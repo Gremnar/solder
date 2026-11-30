@@ -100,6 +100,6 @@ async function main() {
   // A miss whose first line is the wrong one: the closest lines are shown.
   r = await run("edit_file", { path: "g1/Scripts/lib/Get-Report.ps1", old_text: "function Get-Reports {\n    param([int]$Days = 7)\n    Write-Output \"report $Days\"", new_text: "x" });
   log("miss:", r.output);
-  check("a wrong first line still finds the place", r.failed && /closest place is around lines 1-5 \(2 of its 3 lines match there\)/.test(r.output) && /\n1\tfunction Get-Report \{/.test(r.output));
+  check("a wrong first line still finds the place", r.failed && /Closest lines \(1-5, 2\/3 matched\)/.test(r.output) && /\n1\tfunction Get-Report \{/.test(r.output));
   fs.rmSync(g, { recursive: true, force: true });
 }
