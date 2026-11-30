@@ -241,7 +241,7 @@ class GatewayClient {
     Object.assign(payload, { messages, stream });
     if (!assist) {
       if (tools && tools.length) Object.assign(payload, { tools, tool_choice: "auto" });
-      if (effort) payload.reasoning_effort = effort; // nothing = the model's default (answers like low)
+      if (effort) payload.reasoning_effort = effort; // Engine sends "low" by default (omitting it lets thinking models think high)
       payload.max_tokens = this.maxOutputTokens;
     }
     const block = assist ? String(sessionBlock || session?.block || "") : "";

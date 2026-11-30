@@ -9,6 +9,7 @@ const { config: solderSettings, policy, readOnly } = require("./config.js");
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
+const { effortOf } = require("./engine.js");
 const path = require("node:path");
 
 class SettingsScreen {
@@ -67,7 +68,7 @@ class SettingsScreen {
       hasKey: !!(await this.key.get()), keyElsewhere: await this.key.elsewhere(),
       model: String(config.get("model", "")),
       models: this.hooks.models(),
-      effort: String(config.get("effort", "default")),
+      effort: effortOf(config.get("effort", "low")),
       access: readOnly() ? "read" : "change",
       rules: String(config.get("rules", "")),
       instructionFiles: (config.get("instructionFiles", ["AGENTS.md"]) || []).join(", "),
@@ -160,7 +161,7 @@ class SettingsScreen {
           await save("endpoint", endpoint, field);
           if (endpoint && view.keyElsewhere) note("The saved key is another gateway's, so it isn't sent to this one. Enter this gateway's key.", "bad");
         } else if (field === "model") await save("model", String(value || "").trim(), field);
-        else if (field === "effort" && ["default", "low", "medium", "high"].includes(value)) await save("effort", value, field);
+        else if (field === "effort" && ["low", "medium", "high"].includes(value)) await save("effort", value, field);
         // Read-only mode: only ever changed here, by you (Solder never turns it on by itself).
         else if (field === "access" && ["read", "change"].includes(value)) await save("readOnly", value === "read", field);
         else if (field === "rules") await save("rules", String(value ?? "").trim(), field);

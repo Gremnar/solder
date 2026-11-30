@@ -116,6 +116,11 @@ test("values of the wrong kind aren't used (and are reported), but a malformed g
   assert.deepEqual(config.get("modelNames", {}), { "model-a": "A" });
   assert.equal(policy.orgRules, "Line one.\nLine two.");
   assert.deepEqual(policy.problems, ["Effort: not a usable choice", "MaxRounds: not a usable number"]);
+  // A legacy GPO value of "default" for Effort still locks the setting and maps to "low".
+  const legacy = await policyWith({ Effort: "default" });
+  assert.equal(legacy.wrap(userConfig({ effort: "high" })).get("effort", "low"), "low");
+  assert.ok(legacy.locked("effort"));
+  assert.deepEqual(legacy.problems, []);
 });
 
 test("a policy that can't be read fails closed; off Windows there's none", async () => {

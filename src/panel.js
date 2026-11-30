@@ -13,7 +13,7 @@ const crypto = require("node:crypto");
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { bracesBalance } = require("./paste.js");
-const { Engine, labelOf, parseArguments, tokenReport, removeTurn, laterMessages } = require("./engine.js");
+const { Engine, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, STARTERS, SELECTION, SKILL, CONTEXT } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
@@ -1149,7 +1149,7 @@ class SolderPanel {
   settings() {
     const config = solderSettings();
     const lanes = { toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String) };
-    return { model: config.get("model", ""), effort: config.get("effort", "default"), modelLocked: policy.locked("model"), effortLocked: policy.locked("effort"),
+    return { model: config.get("model", ""), effort: effortOf(config.get("effort", "low")), modelLocked: policy.locked("model"), effortLocked: policy.locked("effort"),
       // Held to their ranges here too, not only in the Settings form: a value from anywhere else can't make one task
       // run without end, or stop a chat ever being summarised.
       compactAt: clamp(config.get("compactAtTokens", 100_000), 30_000, 2_000_000, 100_000), maxRounds: Math.round(clamp(config.get("maxRounds", 30), 1, 100, 30)),
@@ -1534,7 +1534,7 @@ class SolderPanel {
       }
       case "effort":
         if (policy.locked("effort")) { vscode.window.showInformationMessage("Your organization sets the effort Solder uses."); return; }
-        this.chat.effort = message.level; await this.store.save(this.chat); this.post(); return;
+        this.chat.effort = effortOf(message.level); await this.store.save(this.chat); this.post(); return;
       case "undo": return this.undo(message.id);
       case "undoTask": return this.undoTask(Number(message.at));
       case "reviewTask": return this.reviewTask(Number(message.at));
@@ -1667,7 +1667,7 @@ class SolderPanel {
         return this.onMessage({ type: "model", id: found.id });
       }
       case "effort": {
-        const levels = ["default", "low", "medium", "high"];
+        const levels = ["low", "medium", "high"];
         const level = arg ? levels.find((l) => l.startsWith(arg.toLowerCase())) : await vscode.window.showQuickPick(levels, { title: "How hard this chat thinks" });
         if (!level) return arg ? info(`Effort is one of: ${levels.join(", ")}.`) : undefined;
         return this.onMessage({ type: "effort", level });
@@ -1956,7 +1956,7 @@ class SolderPanel {
         (policy.problems.length ? ` · not used: ${policy.problems.join("; ")}` : ""),
       `Endpoint set: ${config.get("endpoint", "") ? "yes" : "no"} · key saved: ${this._key ? "yes" : "no"} · models listed: ${this.models.length}` +
         (this.modelsProblem ? ` · models problem: ${this.modelsProblem === "setup" ? "not set up" : this.modelsProblem}` : ""),
-      `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${this.chat.effort || config.get("effort", "default")} · compact at: ${config.get("compactAtTokens", 100000)} · max rounds: ${config.get("maxRounds", 30)}`,
+      `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${effortOf(this.chat.effort || config.get("effort", "low"))} · compact at: ${config.get("compactAtTokens", 100000)} · max rounds: ${config.get("maxRounds", 30)}`,
       `Docs: ${docs.folders} folder(s), ${docs.indexed} files indexed${docs.active ? ", indexing" : ""}${docs.available ? "" : ", no SQLite"} · backups: ${(backups / 1024 ** 2).toFixed(1)} MB`,
       `Skills: ${this.tools.skillsFolders().length} folder(s), ${skills.length} found, ${this.skillsOffered(this.projectOf(this.chat)?.path || "").length} offered, ${offNames(config.get("skillsOff", [])).length} switched off` +
         (skills.some((skill) => skill.problem) ? `, ${skills.filter((skill) => skill.problem).length} with a problem` : ""),
@@ -2133,7 +2133,7 @@ class SolderPanel {
       model: current,
       // The default for new chats (and chats that haven't picked a model): marked in the picker, and set from it.
       defaultModel: String(settings.model || ""),
-      effort: settings.effortLocked ? settings.effort : chat.effort || settings.effort,
+      effort: effortOf(settings.effortLocked ? settings.effort : chat.effort || settings.effort),
       locks: { model: settings.modelLocked, effort: settings.effortLocked, endpoint: policy.locked("endpoint") },
       busy: this.engine.busy && !this.awayBusy(),
       elsewhere: this.elsewhere(),
@@ -2271,12 +2271,16 @@ class SolderPanel {
     const left = this.credits ? ` · ${compact(this.credits.remaining)} left` : "";
     // An Assist model's tokens aren't counted against the allowance: shown apart, so a chat on one doesn't read as 0.
     const unbilled = Number(this.chat.usage.assistTokens) || 0;
+    const u = /** @type {any} */ (this.chat.usage);
+    const split = u.prompt || u.output ? `\nPrompt: ${(u.prompt || 0).toLocaleString()}` +
+      (u.cached ? ` (${u.cached.toLocaleString()} cached, ${Math.round(u.cached / Math.max(1, u.prompt) * 100)}%)` : "") +
+      ` · Output: ${(u.output || 0).toLocaleString()}` + (u.thinking ? ` (${u.thinking.toLocaleString()} thinking)` : "") : "";
     this.statusBar.text = `$(symbol-misc) ${!tokens && unbilled ? `${compact(unbilled)} unbilled` : compact(tokens)}${left}`;
     this.statusBar.tooltip = `Solder: this chat has used ${tokens.toLocaleString()} tokens` +
       (unbilled ? ` of your allowance, and ${unbilled.toLocaleString()} on Assist models (not counted against it)` : "") +
       (answer ? `, the latest answer ${answer.toLocaleString()}` : "") +
       (this.credits ? `.\n${this.credits.remaining.toLocaleString()} of ${this.credits.limit.toLocaleString()} left (${this.credits.bucket})` +
-        (this.credits.resetSeconds ? `, resets in about ${Math.round(this.credits.resetSeconds / 3600)} h` : "") : "") + ".";
+        (this.credits.resetSeconds ? `, resets in about ${Math.round(this.credits.resetSeconds / 3600)} h` : "") : "") + "." + split;
     this.statusBar.show();
   }
 

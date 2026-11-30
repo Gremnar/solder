@@ -1,0 +1,123 @@
+# Solder: harness log (Self-Improvement Memory)
+
+A structured notebook of every deliberate change to Solder's agent harness (prompts, tool definitions, trimming, batching, recovery, and effort defaults).
+
+**Why this exists:** A coding harness accumulates patches for specific models' failure modes alongside universal guardrails. Without knowing *why* a heuristic exists and what was measured, later changes either inherit obsolete workarounds or accidentally break load-bearing safety checks.
+
+## Rules for entries
+
+- **Public repo hygiene:** Never write company names, gateway addresses, model IDs, pricing, or private share paths here. Use generic labels (`Model A`, `thinking model`, `Tool lane`, `Assist lane`).
+- **Log failures and reverts too:** Failed experiments are as valuable as kept ones so future tuning does not repeat them.
+- **Record predicted vs. measured outcomes:** Include pass rates, token counts (input / cached / output / thinking where known), request counts, and edit-miss rates from `live/run.js`.
+- **Mark revisit triggers:** State what would invalidate a decision (for example, a gateway beginning to discount cached prefix tokens, or a model family change).
+
+## Entry template
+
+```markdown
+### SIM-NNN — Short title (YYYY-MM-DD)
+- **Scope:** Universal guardrail | Model-specific workaround | Cost / quota tuning
+- **Lane:** Tool | Assist | Both
+- **Status:** Kept | Reverted | Marginal / Re-evaluate
+- **Failure mode:** What went wrong or wasted tokens/latency.
+- **Change & rationale:** What was changed (with file pointers) and why.
+- **Predicted vs. measured:** Expected effect vs. actual numbers from unit/live runs.
+- **Revisit when:** Conditions under which this should be re-tested or removed.
+```
+
+---
+
+## Entries
+
+### SIM-001 — Remove the `plan` tool (2026-11-16)
+- **Scope:** Cost / quota tuning
+- **Lane:** Both
+- **Status:** Reverted (tool removed)
+- **Failure mode:** Extra round trips to create and check off a tool-backed checklist multiplied full-chat prompt resends on every step.
+- **Change & rationale:** Removed the `plan` tool; kept legacy `plan` calls filtered out of outbound history in `src/engine.js` (`outbound`) so old saved chats still load cleanly.
+- **Predicted vs. measured:** A/B across 6 multi-step scenarios × 3 runs × 2 models passed **36/36** both ways; removing `plan` cut tokens by **36%** and **53%** with roughly half the requests.
+- **Revisit when:** Only if much longer tasks (dozens of files / cross-session work) show drift without externalized state—and even then, avoid round-trip-heavy checklist updates.
+
+### SIM-002 — Earlier-turn trimming, in-task protection, and `supersedeReads` (2026-11-18)
+- **Scope:** Cost / quota tuning + Universal guardrail
+- **Lane:** Tool (Assist is unbilled and not auto-trimmed)
+- **Status:** Kept
+- **Failure mode:** Resending whole earlier reads, duplicate reads of the same file within a task, and large inline pastes burned context rapidly on multi-step tasks. Conversely, trimming reads from the *current* task mid-task triggered re-read loops.
+- **Change & rationale:**
+  - `src/engine.js` (`trim`): Cut earlier tasks' large tool results past `KEEP_RESULTS_TOKENS` + `TRIM_SLACK_TOKENS`; keep the current task's reads whole up to `IN_TASK_CEILING × compactAt`.
+  - `src/engine.js` (`supersedeReads`): Within the current task, replace an earlier `read_file` with a stand-in once a later `read_file` covers the same lines (or a `write_file` replaces the whole file). Never supersedes results carrying `keep` (skills, folder `AGENTS.md`) or capped/truncated reads.
+  - `src/panel.js` (`MAX_INLINE_CHARS = 40_000`): Send larger attachments/pastes by path instead of inline.
+- **Predicted vs. measured:**
+  - Cutting in-task reads: **0/5** finished (re-read loops) vs. **5/5** left whole for roughly the same tokens.
+  - `supersedeReads` on read-edit-read: **~15%** fewer tokens.
+  - `trim` on `long-session` (6 turns × 6 large files): **961k → 546k** tokens (**-43%**), 1/1 pass both ways (14 vs 15 req).
+- **Revisit when:** If the target gateway starts discounting implicit prompt prefix cache hits (`cached_tokens`) against quota, mid-prefix mutations (`supersedeReads`, `trim`, and downgrading earlier images to `detail: "low"`) will invalidate the KV cache and should be re-measured against effective billed quota.
+
+### SIM-003 — Uncap per-reply tool batches and remove "up to 8 reads" advice (2026-11-23, 2026-11-27)
+- **Scope:** Cost / quota tuning
+- **Lane:** Both
+- **Status:** Kept
+- **Failure mode:** Capping calls at 8 (earlier 5 changes) and telling Tool models "up to 8 reads" caused models to split 16-file reads and 25-file renames across extra replies, resending the entire chat each time.
+- **Change & rationale:** Raised guard to `MAX_BATCH = 50` in `src/engine.js`, removed the "up to 8 reads" phrasing from `src/prompt.js`, and increased read-only concurrency (`READS_AT_ONCE`) from 4 to 8 while keeping `MAX_BATCH_RESULT_CHARS` and order preservation.
+- **Predicted vs. measured:** On `wide-rename` (25 files) and `wide-read` (16 files), removing the advice cut total tokens on `wide-rename` by **37%** (18 → 13 requests across the 4-run wide pair, 86k → 58k tokens) with 38/38 pass on the full live suite.
+- **Revisit when:** If a model begins emitting runaway duplicate calls in one reply, tune `MAX_BATCH` rather than re-adding a low prompt cap.
+
+### SIM-004 — Partial-failure batch isolation, batched diagnostics, `replace_all`, and `search(context_lines)` (2026-11-24)
+- **Scope:** Universal guardrail + Cost / quota tuning
+- **Lane:** Both
+- **Status:** Kept
+- **Failure mode:** One missed edit in a multi-file batch aborted all remaining independent file edits; per-edit diagnostic waits added latency and false errors mid-refactor; renames required many `edit_file` calls; searches without surrounding lines required follow-up `read_file` round trips.
+- **Change & rationale:**
+  - `src/engine.js` (`_batch`): Track `failedFiles`; a failed `edit_file`/`write_file` skips later changes to that same file and any `move_item`/`remove_item`, while independent files' edits and reads continue. A user decline or failed move/remove still stops the rest.
+  - `src/tools.js` (`settleEdits`): Check diagnostics once together after all edits/writes in a reply finish.
+  - `src/tools.js` / `src/prompt.js`: Added exact-match `replace_all` on `edit_file` and `context_lines` (1–5) on `search`.
+- **Predicted vs. measured:** With an injected edit miss (`--miss`), pass rate improved from **14/16 → 16/16** at **~20% fewer tokens** on Tool lane. `replace_all` cut requests roughly in half on an 8-file rename.
+- **Revisit when:** Universal; keep unless tool semantics fundamentally change.
+
+### SIM-005 — Leaving out earlier turns' long `write_file`/`edit_file` arguments (`SHORTEN_EARLIER_CALLS`) (2026-11-26)
+- **Scope:** Model-specific workaround (reverted)
+- **Lane:** Tool (open audit on Assist `carryPieces`)
+- **Status:** Reverted (`SHORTEN_EARLIER_CALLS = false`)
+- **Failure mode:** To save tokens on multi-turn chats, earlier tasks' `write_file`/`edit_file` calls were sent with long `content`/`old_text`/`new_text` deleted (with `TEXTS.argumentsLeftOut` on the tool result). Some models copied the shape of their own earlier tool calls and sent new `write_file` calls with no `content`, failing and burning round trips.
+- **Change & rationale:** Set `SHORTEN_EARLIER_CALLS = false` in `src/engine.js`; rely on compaction to bound long chats instead. Kept `standInArgument()` safety guard in `src/engine.js` so legacy stand-in strings can never be written into files.
+- **Predicted vs. measured:** On `big-writes` (4 runs each): shortened = **0/4 pass** (8.5 req, ~33k input tokens); sent whole = **4/4 pass** (6 req, ~25k input tokens).
+- **Revisit when:** Note that `src/assist.js` (`carryPieces`) still calls `shortCall()` when shortening an over-budget Assist carry-over—audit and remove/test that before relying heavily on large Assist carry-overs.
+
+### SIM-006 — Assist-lane promised-action nudge and partial-cut recovery (2026-11-23, 2026-11-26)
+- **Scope:** Model-specific workaround / Assist-lane reliability
+- **Lane:** Assist
+- **Status:** Kept
+- **Failure mode:** Assist models occasionally ended a turn with a short narration of their next action ("I'll inspect X first.") and no ` ```tool ` block, terminating the turn prematurely. Dropped streams also left partial replies needing manual Resume.
+- **Change & rationale:** Added `promisesAction()` in `src/assist.js` + one-shot `ASSIST.promised` nudge per turn in `src/engine.js`, and automatic once-per-cut carry-on (`partwayStep` / `cutOffPartway`) that runs complete requests and reports incomplete trailing requests.
+- **Predicted vs. measured:** Eliminated silent stalls on Assist models without adding false nudges on normal answers (`0` nudges needed on newer Assist models in 36-scenario runs, while still protecting older/flakier models and stream cuts).
+- **Revisit when:** Keep `partwayStep` (network safety); `promisesAction` is cheap and low-risk as long as its false-positive guards (`?`, code fences, `DONE_WORDS`, `OFFER`) remain strict.
+
+### SIM-007 — Deduplicated Tool preamble and conditional `search.docs` schema (2026-11-26)
+- **Scope:** Cost / quota tuning
+- **Lane:** Both
+- **Status:** Kept
+- **Failure mode:** System rules and tool descriptions made up over half of prompt tokens on short tasks, repeating tool lists and path rules across every parameter.
+- **Change & rationale:** Removed the duplicate tool list from `RULES`, stated path resolution once in `systemPrompt`, and omitted `search.docs` from `toolDefinitions` when no docs folders are configured (`src/prompt.js`).
+- **Predicted vs. measured:** **~350 fewer tokens per request** (~1,400 chars on Tool, ~1,000 chars on Assist); **~8% fewer tokens** across the live suite with unchanged pass rate.
+- **Revisit when:** Further schema trimming (for example omitting `changes` outside git repositories, and tightening remaining prose) is still a candidate for targeted A/B testing.
+
+### SIM-008 — `TEXTS.groupChanges` cue after reading 3+ files (2026-11-26)
+- **Scope:** Model-specific workaround
+- **Lane:** Tool
+- **Status:** Marginal / Re-evaluate
+- **Failure mode:** Some models batched reads across several files, then applied independent edits one per reply instead of batching them.
+- **Change & rationale:** Appended `TEXTS.groupChanges` once per task after a read-only reply that read `>= 3` distinct files (`src/engine.js` `_groupCue`).
+- **Predicted vs. measured:** A/B (`cue-on` vs `cue-off`, 16 runs each on a newer thinking model): both **16/16 pass**; **267k tokens / 55 req** with cue vs. **274k tokens / 57 req** without (~2.5% difference, within run-to-run variance).
+- **Revisit when:** Re-test or simplify if further prompt tuning makes batching consistent without injecting mid-task cues.
+
+### SIM-009 — `solder.effort` default sends `"low"` instead of omitting `reasoning_effort` (2026-11-29)
+- **Scope:** Cost / quota tuning + UI truthfulness bug
+- **Lane:** Tool
+- **Status:** Kept
+- **Failure mode:** `solder.effort` defaulted to `"default"`, which omitted `reasoning_effort` on the wire—based on an earlier assumption that omitting it behaved like `"low"`—while the composer UI displayed `"default"` as **Low** (`media/panel.js`). On newer thinking models, omitting `reasoning_effort` triggers dynamic/high thinking, silently burning output/thinking tokens (which often carry a higher quota weight than input).
+- **Change & rationale:** Made `"low"` the default for `solder.effort`, narrowed the choices to `low` / `medium` / `high`, and mapped any legacy `"default"` value (saved settings or existing org policy) to `"low"` so `reasoning_effort: "low"` is explicitly sent (`src/engine.js`, `src/panel.js`, `src/settings.js`, `src/policy.js`, `media/panel.js`, `package.json`, `policy/`).
+- **Predicted vs. measured:** Measured across 9 diverse live scenarios on a thinking model (all 100% pass):
+  - explicit `low`: **187.3k tokens / 38.3 req** (108/108 pass on full suite at `low`)
+  - `medium`: **237.8k tokens / 43.0 req** (+27%)
+  - `default` (omitted): **287.4k tokens / 43.0 req** (**+53% vs `low`**; e.g., `walkthrough` 119.7k vs 55.2k, `skill-plan` 47.6k vs 25.1k)
+  - `high`: **293.3k tokens / 49.0 req** (+57%)
+- **Revisit when:** If a future model/endpoint rejects `reasoning_effort: "low"` or adds a cheaper usable tier (such as `minimal`), test before changing the default.

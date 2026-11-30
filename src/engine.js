@@ -90,7 +90,7 @@ function estimate(text) {
  * @typedef {{role: string, content: string, tool_calls?: any[], tool_call_id?: string, meta?: any}} Stored
  * @typedef {{id: string, title: string, created: number, updated: number, messages: Stored[],
  *            compaction: {through: number, summary: string} | null,
- *            usage: {tokens: number, assistTokens?: number, requests?: number, prompt?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
+ *            usage: {tokens: number, assistTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
  *            effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
  *            titleSource?: "auto" | "user", titledAt?: number}} Chat
  * @typedef {{output: string, summary: string, failed?: boolean, change?: any, keep?: string, ms?: number}} ToolResult
@@ -150,8 +150,9 @@ class Engine {
     else {
       u.requests = (u.requests || 0) + 1;
       u.prompt = (u.prompt || 0) + (usage?.prompt_tokens || 0);
+      u.cached = (u.cached || 0) + cachedTokens(usage);
       u.output = (u.output || 0) + (usage?.completion_tokens || 0);
-      u.thinking = (u.thinking || 0) + (usage?.completion_tokens_details?.reasoning_tokens || 0);
+      u.thinking = (u.thinking || 0) + thinkingTokens(usage);
       // How big the chat is now, as the gateway counted it: the last request and its reply (shown as "in context").
       if (usage?.prompt_tokens) u.context = usage.prompt_tokens + (usage.completion_tokens || 0);
     }
@@ -429,7 +430,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this._spend(chat, reply.usage, reply.credits);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
-          completion: reply.usage?.completion_tokens || 0, finish: reply.finishReason || "", calls: reply.calls.length });
+          cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
+          finish: reply.finishReason || "", calls: reply.calls.length });
         assistant = { role: "assistant", content: reply.content };
         if (reply.calls.length) {
           const used = new Set(chat.messages.flatMap((m) => (m.tool_calls || []).map((/** @type {any} */ c) => c.id)));
@@ -914,7 +916,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       // once it's used up); if the twin fails, by the chat's own model.
       const own = () => assistLane
         ? this._patient(chat, { model: modelOf(chat, settings), signal, assist: true, stream: false, messages: [{ role: "user", content: ask }] }, true)
-        : this._patient(chat, { model: modelOf(chat, settings), signal, effort: undefined, messages: [
+        : this._patient(chat, { model: modelOf(chat, settings), signal, effort: "low", messages: [
           { role: "system", content: TEXTS.compactionSystem }, { role: "user", content: ask }] }, true);
       const twin = assistLane ? "" : twinOf(modelOf(chat, settings), settings);
       if (twin) {
@@ -965,7 +967,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // or if the twin fails.
     const twin = assistLane ? "" : twinOf(modelOf(chat, settings), settings);
     const ask = (/** @type {string} */ model, /** @type {boolean} */ assist) => this.client.reply({ model, signal: controller.signal,
-      ...(assist ? { assist: true, stream: false } : {}), messages: [{ role: "user", content: TEXTS.titleRequest(excerpt) }] })
+      ...(assist ? { assist: true, stream: false } : { effort: "low" }), messages: [{ role: "user", content: TEXTS.titleRequest(excerpt) }] })
       .then((/** @type {any} */ reply) => ({ reply, free: assist }));
     Promise.resolve().then(() => twin
       ? ask(twin, true).then((done) => cleanTitle(done.reply.content || "") ? done : ask(modelOf(chat, settings), assistLane),
@@ -1210,7 +1212,8 @@ function tokenReport(chat, system, tools) {
   const lines = [];
   if (u.requests) {
     const counted = (u.prompt || 0) + (u.output || 0) + (u.side || 0);
-    lines.push(`Where this chat's tokens went: ${n(u.requests)} request${u.requests === 1 ? "" : "s"} · ${n(u.prompt)} in · ${n(u.output)} out` +
+    lines.push(`Where this chat's tokens went: ${n(u.requests)} request${u.requests === 1 ? "" : "s"} · ${n(u.prompt)} in` +
+      (u.cached ? ` (${n(u.cached)} cached, ${Math.round(u.cached / Math.max(1, u.prompt) * 100)}%)` : "") + ` · ${n(u.output)} out` +
       (u.thinking ? ` (${n(u.thinking)} of it thinking)` : "") + (u.side ? ` · ${n(u.side)} on summaries and titles` : "") +
       (chat.usage.tokens - counted > 100 ? ` · ${n(chat.usage.tokens - counted)} from before this was recorded` : ""));
     if (u.by) lines.push("What the tokens in carried, over every request:", ...table(u.by));
@@ -1588,9 +1591,19 @@ function titleFrom(/** @type {string} */ text) {
   return line.length > 60 ? line.slice(0, 59) + "…" : line || "New chat";
 }
 
-/** "default" sends nothing. @param {string | undefined} value */
+/** Cached prompt tokens reported by OpenAI-compatible usage objects. @param {any} usage */
+function cachedTokens(usage) {
+  return Number(usage?.prompt_tokens_details?.cached_tokens ?? usage?.cached_tokens) || 0;
+}
+
+/** Reasoning/thinking tokens reported by OpenAI-compatible usage objects. @param {any} usage */
+function thinkingTokens(usage) {
+  return Number(usage?.completion_tokens_details?.reasoning_tokens) || 0;
+}
+
+/** Thinking effort sent on the Tool lane: low by default (legacy "default" maps to "low"). @param {string | undefined} value @returns {"low" | "medium" | "high"} */
 function effortOf(value) {
-  return value === "low" || value === "medium" || value === "high" ? value : undefined;
+  return value === "medium" || value === "high" ? value : "low";
 }
 
 function estimateMessages(/** @type {any[]} */ messages) {
@@ -1649,4 +1662,4 @@ function sleep(ms, signal) {
 }
 
 module.exports = { Engine, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
-  estimateMessages, KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS };
+  estimateMessages, effortOf, KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS };

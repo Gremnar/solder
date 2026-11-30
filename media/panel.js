@@ -426,8 +426,8 @@
     const fresh = !settingsShape;
     settingsShape = shape;
     const saved = (/** @type {string} */ field) => `<span class="saved-slot" data-saved-for="${field}" aria-hidden="true">${s.saved === field ? `<span class="saved">Saved</span>` : ""}</span>`;
-    const efforts = ["default", "low", "medium", "high"].map((level) =>
-      `<button class="seg${s.effort === level ? " on" : ""}" data-sfield="effort" data-value="${level}" aria-pressed="${s.effort === level}">${level === "default" ? "Default" : level[0].toUpperCase() + level.slice(1)}</button>`).join("");
+    const efforts = ["low", "medium", "high"].map((level) =>
+      `<button class="seg${s.effort === level ? " on" : ""}" data-sfield="effort" data-value="${level}" aria-pressed="${s.effort === level}">${level[0].toUpperCase() + level.slice(1)}</button>`).join("");
     const modelField = s.models.length
       ? `<select class="field" id="sf-model" data-field="model">${s.models.some((/** @type {any} */ m) => m.id === s.model) ? "" : `<option value="${escape(s.model)}">${escape(s.model || "Choose a model")}</option>`}` +
         modelOptions(s) + `</select>`
@@ -450,7 +450,7 @@
         `<div class="actions-row"><button class="link-button" data-sact="check">Check connection</button></div>`) +
       section("Model",
         label("Default model", "model", saved("model")) + modelField +
-        `<div class="field-label" id="sf-effort-label"><span>Effort</span>${orgMark("effort")}${saved("effort")}</div><div class="segs" role="group" aria-labelledby="sf-effort-label">${efforts}</div><div class="hint">Default sends nothing: the model's own choice, usually like Low. High is slower and uses many more tokens.</div>`) +
+        `<div class="field-label" id="sf-effort-label"><span>Effort</span>${orgMark("effort")}${saved("effort")}</div><div class="segs" role="group" aria-labelledby="sf-effort-label">${efforts}</div><div class="hint">Low is the default: quick answers and fewer tokens. High is slower and uses many more tokens.</div>`) +
       section("Changes",
         `<div class="field-label" id="sf-access-label"><span>What Solder may do</span>${orgMark("access")}${saved("access")}</div><div class="segs" role="group" aria-labelledby="sf-access-label">` +
         [["read", "Read only"], ["change", "Read and change files"]].map(([value, text]) => `<button class="seg${s.access === value ? " on" : ""}" data-sfield="access" data-value="${value}" aria-pressed="${s.access === value}">${text}</button>`).join("") + `</div>` +
@@ -1274,7 +1274,7 @@
     if (models !== shownModels) { shownModels = models; $("model-menu").innerHTML = models; } // an open menu doesn't flicker
     // effort (Assist models take no thinking level)
     $("effort").classList.toggle("hidden", !!state.assist);
-    const level = state.effort === "default" ? "low" : state.effort;
+    const level = state.effort === "medium" || state.effort === "high" ? state.effort : "low";
     for (const button of $("effort").querySelectorAll("button")) {
       button.classList.toggle("active", button.dataset.level === level);
       /** @type {HTMLButtonElement} */ (button).disabled = !!locks.effort;

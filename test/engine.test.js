@@ -2,7 +2,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { Engine, outbound, trim, parseArguments, transcriptOf } = require("../src/engine.js");
+const { Engine, outbound, trim, parseArguments, transcriptOf, effortOf, tokenReport } = require("../src/engine.js");
 const { GatewayError, Cancelled } = require("../src/gateway.js");
 const { TEXTS } = require("../src/prompt.js");
 
@@ -1170,4 +1170,60 @@ test("a turn's working time is kept on its first message: a Resume adds to it, a
   const before = chat.messages[0].meta.worked;
   await engine(fakeClient([{ content: "SUMMARY" }]), host).compactNow(chat);
   assert.equal(chat.messages[0].meta.worked, before);
+});
+
+test("effort defaults to low (including legacy 'default'), and Tool-lane side calls send low too", async () => {
+  assert.equal(effortOf(undefined), "low");
+  assert.equal(effortOf("default"), "low");
+  assert.equal(effortOf("low"), "low");
+  assert.equal(effortOf("medium"), "medium");
+  assert.equal(effortOf("high"), "high");
+
+  const efforts = [];
+  const client = {
+    async reply(request) {
+      efforts.push(request.effort);
+      const isTitle = String(request.messages.at(-1)?.content || "").startsWith("Give a short title");
+      return { content: isTitle ? "Short title" : "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }, credits: null };
+    },
+  };
+  const chat = Engine.newChat();
+  const host = fakeHost();
+  await engine(client, host, [], { effort: "default" }).ask(chat, "hi");
+  await new Promise((r) => setTimeout(r, 20)); // let background _title run
+  await engine(client, host, [], { effort: "high" }).compactNow(chat);
+  assert.deepEqual(efforts, ["low", "low", "low"], "ask with legacy 'default', background title, and fallback compaction all send low");
+
+  // Explicit medium/high on the chat still goes through on ask.
+  const explicit = [];
+  await engine({ async reply(request) { explicit.push(request.effort); return { content: "ok", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null }; } },
+    host, [], { effort: "medium" }).ask(Engine.newChat(), "think");
+  assert.equal(explicit[0], "medium");
+});
+
+test("cached_tokens and reasoning_tokens are tracked in usage, reply events, and tokenReport", async () => {
+  const events = [];
+  const client = fakeClient([
+    { content: "one", usage: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200,
+      prompt_tokens_details: { cached_tokens: 600 }, completion_tokens_details: { reasoning_tokens: 120 } } },
+    { content: "two", usage: { prompt_tokens: 1500, completion_tokens: 100, total_tokens: 1600,
+      cached_tokens: 900, completion_tokens_details: { reasoning_tokens: 40 } } },
+  ]);
+  const chat = Engine.newChat();
+  chat.titleSource = "user"; // keep background _title from consuming the second scripted reply
+  const e = engine(client, fakeHost(), events);
+  await e.ask(chat, "first");
+  await e.ask(chat, "second");
+  const u = /** @type {any} */ (chat.usage);
+  assert.equal(u.prompt, 2500);
+  assert.equal(u.cached, 1500);
+  assert.equal(u.output, 300);
+  assert.equal(u.thinking, 160);
+  const replies = events.filter((ev) => ev.type === "reply");
+  assert.equal(replies[0].cached, 600);
+  assert.equal(replies[0].thinking, 120);
+  assert.equal(replies[1].cached, 900);
+  assert.equal(replies[1].thinking, 40);
+  const report = tokenReport(chat, "SYSTEM", []).join("\n");
+  assert.match(report, /2,500 in \(1,500 cached, 60%\) · 300 out \(160 of it thinking\)/);
 });

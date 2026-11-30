@@ -43,9 +43,8 @@ Enabled: these are the Assist models, and users can't change which models are wh
       <string id="ModelNames">Model display names</string>
       <string id="ModelNames_Help">Short names for model ids in the picker, as JSON, for example {"model-a": "Model A"}.</string>
       <string id="Effort">Effort</string>
-      <string id="Effort_Help">How hard the model thinks. Default sends nothing (the model's own choice). Enabled: users can't change it, in settings or per chat.</string>
-      <string id="Effort_Default">Default (the model's own choice)</string>
-      <string id="Effort_Low">Low</string>
+      <string id="Effort_Help">How hard the model thinks. Low is the default. Enabled: users can't change it, in settings or per chat.</string>
+      <string id="Effort_Low">Low (default)</string>
       <string id="Effort_Medium">Medium</string>
       <string id="Effort_High">High (slower, many more tokens)</string>
 

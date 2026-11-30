@@ -58,7 +58,7 @@ test("a project's skills folder that's a junction out of the project lists no sk
     assert.equal(ownSkillsFolder(folder), null);
 
     // A junction to a folder inside the project is still the project's (as the model's tools have it).
-    fs.rmSync(skillsFolder(folder));
+    fs.rmSync(skillsFolder(folder), { recursive: true });
     const inner = path.join(folder, "skills-here");
     fs.mkdirSync(inner);
     fs.writeFileSync(path.join(inner, "inner.md"), "When to use: Inner.\n\nBody.\n");

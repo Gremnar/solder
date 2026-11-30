@@ -1,6 +1,6 @@
 # Working on Solder
 
-Solder is a lean coding agent in a VS Code side panel. It talks to any OpenAI-compatible Chat Completions endpoint that supports tool calling. Start by reading `docs/DESIGN.md` (the plan and its decisions).
+Solder is a lean coding agent in a VS Code side panel. It talks to any OpenAI-compatible Chat Completions endpoint that supports tool calling. Start by reading `docs/DESIGN.md` (the plan and its decisions) and `docs/HARNESS_LOG.md` (the Self-Improvement Memory log of harness experiments, rationales, and measured outcomes).
 
 ## Hard rules
 
@@ -8,7 +8,7 @@ Solder is a lean coding agent in a VS Code side panel. It talks to any OpenAI-co
 - **This repo is public.** Nothing deployment-specific goes in it: no company or gateway names, addresses, model names, rate-limit header names, keys, logs or share paths. Use generic placeholders in tests (`model-a`, `x-ratelimit-*-tokens`). Grep for leaks before every commit.
 - **Contact only the configured endpoint.** No telemetry, no CDNs and no other network calls; the webview loads nothing remote.
 - **No shell.** Solder reads and edits code; it never starts PowerShell or any other shell, so there is no `run` tool. If running things is ever needed, add a narrow tool that starts one program directly (for example `git diff`), never a general shell.
-- **Every model-facing text** lives in `src/prompt.js`. Change it deliberately and live-test any change to it.
+- **Every model-facing text** lives in `src/prompt.js`. Change it deliberately, live-test any change to it, and record the hypothesis and measured result (including reverts) in `docs/HARNESS_LOG.md`.
 - **Reliability over breadth.** If something can't be made extremely reliable, leave it out.
 
 ## Layout

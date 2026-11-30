@@ -41,7 +41,7 @@ class Log {
     const n = (/** @type {number} */ x) => Number(x || 0).toLocaleString("en-US");
     const s = (/** @type {number} */ ms) => (Number(ms || 0) / 1000).toFixed(1) + "s";
     switch (event.type) {
-      case "reply": this.write(`reply ${event.model} ${s(event.ms)} prompt=${n(event.prompt)} out=${n(event.completion)} finish=${event.finish} calls=${event.calls}`); break;
+      case "reply": this.write(`reply ${event.model} ${s(event.ms)} prompt=${n(event.prompt)}${event.cached ? ` (${n(event.cached)} cached)` : ""} out=${n(event.completion)}${event.thinking ? ` (${n(event.thinking)} thinking)` : ""} finish=${event.finish} calls=${event.calls}`); break;
       case "ran": this.write(`tool ${event.name} ${s(event.ms)} ${event.failed ? "failed" : "ok"} ${n(event.chars)} chars`); break;
       case "retrying": this.write(event.carriedOn ? `cut off partway (${event.why}): carried on by itself` : `retrying (${event.why === "empty" ? "empty reply" : "connection"})`); break;
       case "compacting": this.write("compacting"); break;

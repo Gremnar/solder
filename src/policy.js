@@ -32,7 +32,7 @@ const SETTINGS = {
   assistModels: { value: "AssistModels", kind: "list" },
   assistSessionBlock: { value: "AssistSessionBlock", kind: "text" },
   modelNames: { value: "ModelNames", kind: "names" },
-  effort: { value: "Effort", kind: "choice", choices: ["default", "low", "medium", "high"] },
+  effort: { value: "Effort", kind: "choice", choices: ["low", "medium", "high"] },
   compactAtTokens: { value: "CompactAtTokens", kind: "number" },
   maxRounds: { value: "MaxRounds", kind: "number" },
   assistMaxRounds: { value: "AssistMaxRounds", kind: "number" },
@@ -180,7 +180,8 @@ class Policy {
     for (const [setting, { value, kind, choices }] of Object.entries(SETTINGS)) {
       if (!raw.has(value.toLowerCase())) continue;
       const given = raw.get(value.toLowerCase());
-      const read = coerce(given, kind, choices);
+      // Legacy GPO value "default" now maps to "low" so existing deployments stay enforced cleanly.
+      const read = setting === "effort" && String(given).trim().toLowerCase() === "default" ? "low" : coerce(given, kind, choices);
       // The gateway is enforced even when it's malformed: connecting then fails, rather than falling back to the user's.
       if (read === undefined && setting !== "endpoint") { this.problems.push(`${value}: not a usable ${kind}`); continue; }
       this.values.set(setting, read === undefined ? String(given) : read);

@@ -162,9 +162,11 @@ async function once(scenario, run) {
   const replies = chat.messages.filter((/** @type {any} */ m) => m.role === "assistant");
   const withCalls = replies.filter((/** @type {any} */ m) => m.tool_calls?.length);
   const plan = /** @type {any} */ (chat).plan;
+  const u = /** @type {any} */ (chat.usage || {});
   const row = {
     label, model, scenario: scenario.name, run, ok: !why, why: why || "",
-    tokens: chat.usage.tokens + (chat.usage.assistTokens || 0), requests, minutes: +((Date.now() - started) / 60000).toFixed(2),
+    tokens: chat.usage.tokens + (chat.usage.assistTokens || 0), prompt: u.prompt || 0, cached: u.cached || 0, output: u.output || 0, thinking: u.thinking || 0,
+    requests, minutes: +((Date.now() - started) / 60000).toFixed(2),
     calls: ws.calls.length, failed: ws.calls.filter((/** @type {any} */ c) => c.failed).length, edits: ws.edits,
     failedCalls: ws.calls.filter((/** @type {any} */ c) => c.failed).map((/** @type {any} */ c) => `${c.name}(${c.args.path || c.args.glob || c.args.query || c.args.name || ""})`),
     reads: ws.calls.filter((/** @type {any} */ c) => c.name === "read_file").length,
@@ -218,7 +220,12 @@ function table(rows, base) {
       (theirs.length ? `   | ${(theirs.filter((r) => r.ok).length + "/" + theirs.length).padStart(9)} ${k(mean(theirs, "tokens"))} ${mean(theirs, "requests").toFixed(1).padStart(5)}` : ""));
   }
   const passed = rows.filter((r) => r.ok).length;
-  lines.push(`\n${passed}/${rows.length} passed · ${(total / 1e6).toFixed(2)}M tokens · results in ${path.relative(process.cwd(), resultsFile)}`);
+  const prompt = rows.reduce((s, r) => s + (r.prompt || 0), 0);
+  const cached = rows.reduce((s, r) => s + (r.cached || 0), 0);
+  const output = rows.reduce((s, r) => s + (r.output || 0), 0);
+  const thinking = rows.reduce((s, r) => s + (r.thinking || 0), 0);
+  const split = prompt || output ? ` (${(prompt / 1e3).toFixed(0)}k in${cached ? `/${(cached / 1e3).toFixed(0)}k cached` : ""}, ${(output / 1e3).toFixed(1)}k out${thinking ? `/${(thinking / 1e3).toFixed(1)}k thinking` : ""})` : "";
+  lines.push(`\n${passed}/${rows.length} passed · ${(total / 1e6).toFixed(2)}M tokens${split} · results in ${path.relative(process.cwd(), resultsFile)}`);
   return lines.join("\n");
 }
 

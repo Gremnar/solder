@@ -173,7 +173,7 @@ async function main() {
         check("Show or hide the pet hides it", after.length > 0 && !after.some((i) => /showing/.test(i.description || "")) && !after.some((i) => i.label === "Hide the pet"),
           after.map((i) => `${i.label} ${i.description || ""}`));
         await vscode.commands.executeCommand("solder.setEffort");
-        check("Set this chat's effort offers the levels", JSON.stringify(shown[3]?.list) === JSON.stringify(["default", "low", "medium", "high"]), shown[3]?.list);
+        check("Set this chat's effort offers the levels", JSON.stringify(shown[3]?.list) === JSON.stringify(["low", "medium", "high"]), shown[3]?.list);
       } finally {
         own.window.showQuickPick = realPick;
       }

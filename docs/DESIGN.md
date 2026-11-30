@@ -163,7 +163,7 @@ Embedding the same docs on every PC spends the same tokens each time, against a 
 | `solder.model` | "" | picked from `/models` |
 | `solder.modelFilter` | "" | a regex: only models matching it are offered (for example, only tool-capable ones) |
 | `solder.modelNames` | {} | `{ "<id>": "<short name>" }` for the picker. Deployments set this privately or by policy |
-| `solder.effort` | "default" | per chat in the picker; "default" sends nothing |
+| `solder.effort` | "low" | per chat in the picker (`low`, `medium`, `high`); legacy `"default"` maps to `"low"` |
 | `solder.compactAtTokens` | 100,000 | 30,000 at least; see Decisions |
 | `solder.rules` | "" | plain lines added to the system prompt |
 | `solder.instructionFiles` | ["AGENTS.md"] | |
