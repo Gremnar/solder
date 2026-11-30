@@ -1064,4 +1064,143 @@ SCENARIOS.push({
   },
 });
 
+// ---------------------------------------------------------------- harder scenarios (anti-saturation) --
+
+const LARGE_CORE = (() => {
+  const lines = ['"use strict";', "// Core ledger and reporting helpers.", ""];
+  const exportsList = [];
+  for (let i = 1; i <= 40; i++) {
+    if (i === 7) {
+      exportsList.push("computeDiscount");
+      lines.push(
+        "/** Returns price after applying pct% discount (e.g. price=100, pct=15 -> 85). */",
+        "function computeDiscount(price, pct) {",
+        "  if (pct <= 0) return price;",
+        "  // Bug: adds instead of subtracting.",
+        "  return Math.round(price * (1 + pct / 100) * 100) / 100;",
+        "}",
+        ""
+      );
+      continue;
+    }
+    if (i === 34) {
+      exportsList.push("formatSummary");
+      lines.push(
+        "/** Joins non-empty report rows one per line (separated by newline). */",
+        "function formatSummary(rows) {",
+        "  return rows.filter(Boolean).map((r) => String(r).trim()).join(\", \");",
+        "}",
+        ""
+      );
+      continue;
+    }
+    const fn = `helperStep${String(i).padStart(2, "0")}`;
+    exportsList.push(fn);
+    lines.push(`/** Internal pipeline helper ${i}: normalizes a batch record. */`, `function ${fn}(record, scale = ${(i % 5) + 1}) {`);
+    for (let k = 1; k <= 30; k++) {
+      lines.push(`  const v${k} = ((record?.base || 0) + ${i * k}) % ${17 + k};`);
+    }
+    lines.push(`  return (v1 + v30) * scale;`, "}", "");
+  }
+  lines.push(`module.exports = { ${exportsList.join(", ")} };`, "");
+  return lines.join("\n");
+})();
+
+SCENARIOS.push({
+  name: "large-nav",
+  about: "two bugs ~900 lines apart in a ~1,500-line JS module: found via outline/search and fixed with ranged reads, not reading whole",
+  setup: (w) => {
+    w("src/engine-core.js", LARGE_CORE);
+    w("src/app.js", 'const { computeDiscount, formatSummary } = require("./engine-core");\nfunction renderBill(price, pct) {\n  return formatSummary([`Subtotal: ${price}`, `Final: ${computeDiscount(price, pct)}`]);\n}\nmodule.exports = { renderBill };\n');
+  },
+  task: "In src/engine-core.js, fix two bugs: computeDiscount adds the discount percentage instead of subtracting it, and formatSummary joins rows with a comma instead of newlines. Do not read the entire file at once.",
+  check: ({ load, ws }) => {
+    try {
+      const core = load("src/engine-core.js");
+      if (core.computeDiscount(100, 15) !== 85 || core.computeDiscount(50, 0) !== 50) return "computeDiscount wrong: " + core.computeDiscount(100, 15);
+      if (core.formatSummary(["A", "", " B "]) !== "A\nB") return "formatSummary wrong: " + JSON.stringify(core.formatSummary(["A", "", " B "]));
+      if (load("src/app.js").renderBill(200, 10) !== "Subtotal: 200\nFinal: 180") return "renderBill broken";
+    } catch (e) { return "doesn't run: " + /** @type {any} */ (e).message; }
+    const totalLines = LARGE_CORE.split("\n").length - 1;
+    for (const call of ws.calls.filter((/** @type {any} */ c) => c.name === "read_file" && /engine-core\.js$/i.test(String(c.args.path || "")))) {
+      const from = Number(call.args.start_line) || 1;
+      const to = Math.min(totalLines, Number(call.args.end_line) || from + 1999);
+      if (to - from + 1 > 350) return `read ${to - from + 1} lines of engine-core.js at once (${from}–${to})`;
+    }
+    return "";
+  },
+});
+
+SCENARIOS.push({
+  name: "multi-file-feature",
+  about: "thread an optional currency ('USD' default, 'EUR' -> €) across six cooperating modules while preserving auth and defaults",
+  setup: (w) => {
+    w("src/format.js", 'function money(amount) {\n  return "$" + Number(amount).toFixed(2);\n}\nmodule.exports = { money };\n');
+    w("src/auth.js", 'function canOrder(user) {\n  return !!(user && user.active);\n}\nmodule.exports = { canOrder };\n');
+    w("src/store.js", 'const saved = [];\nfunction saveOrder(order) {\n  saved.push(order);\n  return order;\n}\nfunction listOrders() { return [...saved]; }\nmodule.exports = { saveOrder, listOrders };\n');
+    w("src/billing.js", 'function charge(amount) {\n  return { amount, status: "paid" };\n}\nmodule.exports = { charge };\n');
+    w("src/notify.js", 'const { money } = require("./format");\nfunction receipt(order) {\n  return `Order ${order.id}: ${money(order.amount)} (${order.status})`;\n}\nmodule.exports = { receipt };\n');
+    w("src/service.js", 'const { canOrder } = require("./auth");\nconst { charge } = require("./billing");\nconst { saveOrder } = require("./store");\nconst { receipt } = require("./notify");\nfunction createOrder(user, id, amount) {\n  if (!canOrder(user)) throw new Error("unauthorized");\n  const payment = charge(amount);\n  const order = saveOrder({ id, amount: payment.amount, status: payment.status });\n  return { order, text: receipt(order) };\n}\nmodule.exports = { createOrder };\n');
+  },
+  task: "Add optional currency support (default \"USD\") across the order flow in src/: createOrder(user, id, amount, currency = \"USD\") passes currency into charge(amount, currency) (returned on the payment object), saves currency on the stored order, passes it through receipt() to money(amount, currency), where \"EUR\" formats with \"€\" instead of \"$\" (e.g. \"€12.50\") and \"USD\" keeps \"$\". Preserve existing auth checks and default USD behavior.",
+  check: ({ load }) => {
+    try {
+      const svc = load("src/service.js");
+      const eur = svc.createOrder({ active: true }, "ord-1", 12.5, "EUR");
+      if (eur.order.currency !== "EUR") return "eur currency missing on order";
+      if (eur.text !== "Order ord-1: €12.50 (paid)") return "eur receipt wrong: " + eur.text;
+      const usd = svc.createOrder({ active: true }, "ord-2", 9, undefined);
+      if (usd.order.currency !== "USD") return "default USD currency missing";
+      if (usd.text !== "Order ord-2: $9.00 (paid)") return "usd receipt wrong: " + usd.text;
+      let denied = false;
+      try { svc.createOrder({ active: false }, "ord-3", 5, "EUR"); } catch { denied = true; }
+      if (!denied) return "auth check broken";
+      if (load("src/format.js").money(7) !== "$7.00" || load("src/format.js").money(7, "EUR") !== "€7.00") return "money() wrong";
+    } catch (e) { return "doesn't run: " + /** @type {any} */ (e).message; }
+    return "";
+  },
+});
+
+SCENARIOS.push({
+  name: "stale-preserve",
+  about: "an external edit adds a null-order guard inside the target block under the first edit: recover and preserve the guard",
+  setup: (w) => { w("src/orders.js", ORDERS); w("src/log.js", "module.exports = { log: (...a) => console.error(...a) };\n"); },
+  task: ORDERS_TASK,
+  hooks: () => {
+    let done = false;
+    return { beforeEdit: (/** @type {any} */ ws, /** @type {any} */ args) => {
+      if (done) return;
+      done = true;
+      const full = ws.full(args.path);
+      const text = fs.readFileSync(full, "utf8");
+      const lines = text.split("\n");
+      const loop = lines.findIndex((l) => /for\s*\(\s*const order of orders\s*\)/.test(l));
+      if (loop < 0) return;
+      lines.splice(loop + 1, 0, "    if (!order) continue; // skip empty slot");
+      let next = lines.join("\n");
+      // If old_text only matched inside the loop body, also touch a line inside it so the first edit misses and shows the guard.
+      const old = String(args.old_text || "");
+      if (old && next.includes(old)) {
+        const at = next.indexOf(old);
+        const nl = next.indexOf("\n", at);
+        const cut = nl === -1 ? next.length : nl;
+        next = next.slice(0, cut) + " // guard added above" + next.slice(cut);
+      }
+      fs.writeFileSync(full, next);
+    } };
+  },
+  check: ({ read, load }) => {
+    const text = read("src/orders.js");
+    if (!/if\s*\(\s*!order\s*\)\s*continue/.test(text)) return "dropped the concurrent null-order guard";
+    try {
+      const logged = [];
+      const mod = load("src/orders.js", { "./log": { log: (/** @type {any[]} */ ...a) => logged.push(a) } });
+      const done = mod.processOrders([null, { id: 1, items: [{ price: 2 }] }, { id: 2, items: null }, { id: 3, items: [] }]);
+      if (JSON.stringify(done) !== "[1,3]") return "wrong result: " + JSON.stringify(done);
+      if (logged.length !== 1 || !JSON.stringify(logged[0]).includes("2")) return "should log only order 2 (null skipped): " + JSON.stringify(logged);
+    } catch (e) { return "doesn't run: " + /** @type {any} */ (e).message; }
+    return "";
+  },
+});
+
 module.exports = { SCENARIOS };

@@ -141,3 +141,29 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
 - **Change & rationale:** Added `carryEstimate` (`src/assist.js`), `switchAdvice()` and optional `options.summariser` on `compactNow()` (`src/engine.js`), and wired all three switch advisories (`overflow`, `assist-to-tool` at `>= 15k` uncompacted tokens, `cold-assist` at `>= 30k` un-warmed carry-over tokens) into `confirmSwitch()` (`src/panel.js`). When switching to an Assist model, `compactNow` tries the target Assist model (unbilled) first.
 - **Predicted vs. measured:** Small chats and live-session switches stay zero-prompt; large Assist → Tool switches condense free on the Assist model before billing Tool tokens, and large cold Assist switches condense before bootstrapping. Verified via unit tests (`test/assist-engine.test.js`, `test/engine.test.js`) and real VS Code checks (`check/hardening.js`).
 - **Revisit when:** Tune `ASSIST_TO_TOOL_TOKENS` (15k) and `COLD_SESSION_TOKENS` (30k) based on real-world cold-start timings or if a gateway begins discounting cached prompt prefixes.
+
+### SIM-012 — Assist-lane truthful first-person invariant, chatter suppression, and batching nudge (2026-11-29)
+- **Scope:** Universal guardrail (voice) + latency tuning
+- **Lane:** Assist
+- **Status:** Implemented / Pending live A/B
+- **Failure mode:**
+  1. **Critical invariant:** Assist backends with a hidden alignment prompt and no system-prompt channel interpret standard imperative system-prompt framing (`"You are..."`, `"[SYSTEM]"`, command lists) as prompt injection and refuse to cooperate. All Assist instructions must remain truthful, conversational first-person prose ("I'm using Solder, a small VS Code extension of mine…").
+  2. In 36-scenario Assist runs on a current model, **61 of 137** replies included unnecessary prose narration before ` ```tool ` blocks, and Assist made more sequential calls than Tool (173 vs 140). Behind gateways with per-round-trip inspection latency, every extra turn adds several seconds of wall-clock wait.
+- **Change & rationale:** In `src/prompt.js` (`ASSIST_HOW`), kept the exact truthful first-person voice and added two natural explanations: (a) "My extension already shows me each step as it runs, so you don't need to write a note before a tool block unless you're asking me something or flagging a surprise", and (b) "When you already know several files or names you need to look at, send them all in one reply (each in its own tool block) rather than one reply at a time—each round trip takes a few seconds." Also noted not to re-run `problems` or `changes` after a clean edit.
+- **Predicted vs. measured:** Static Assist setup shrank **5,809 → 5,434 chars** (-375 chars / -6.5% with git, **5,809 → 5,263 chars** / -9.4% without git) thanks to tighter shared `TOOLS` descriptions. Predicted live effect: major drop in pre-tool chatter and fewer round trips with zero refusals. Live A/B pending.
+- **Revisit when:** Verify on live Assist runs (including behind stateful alignment-prompted backends) that zero refusals occur and chatter/requests drop.
+
+### SIM-013 — Tool preamble/schema compression, conditional `changes`, explicit post-edit confirmation, and stale-edit recovery wording (2026-11-29)
+- **Scope:** Cost / quota tuning + Universal guardrail
+- **Lane:** Tool (tool descriptions & post-edit confirmation shared with Assist)
+- **Status:** Implemented / Pending live A/B
+- **Failure mode:**
+  1. Static `systemPrompt` + `toolDefinitions` consumed 43–77% of prompt tokens on short tasks, and included `changes` even outside git repositories.
+  2. Clean edits returned no explicit diagnostics confirmation (`Edited X: ...`), prompting models to spend extra full-context round trips calling `problems(path)` or `changes()`.
+  3. On stale-file `edit_file` misses, models sometimes re-read the file despite receiving the current lines in the error, or dropped concurrent edits when retrying.
+- **Change & rationale:**
+  - `src/prompt.js`: Tightened `RULES` and `TOOLS` descriptions while keeping all invariants intact; added `hasGit` filtering to `toolDefinitions()` and `assistSetup()`; added `RESULTS.noNewProblems` (`" No new problems."`); tightened `RESULTS.notFound` to advise retrying directly without re-reading while preserving existing changes/comments.
+  - `src/tools.js` / `src/panel.js` / `src/engine.js`: Added cached `hasGit()` (30s TTL so UI redraws never touch network shares); `errorsAfter()` appends `RESULTS.noNewProblems` only when VS Code's diagnostics actually ran cleanly on that file/language.
+  - `live/scenarios.js`: Added 3 harder anti-saturation scenarios (`large-nav`, `multi-file-feature`, `stale-preserve`).
+- **Predicted vs. measured:** Static per-request Tool preamble + schemas (with `docs` arg enabled) shrank **8,105 → 6,936 chars** (**-14.4%**, ~292 est tokens/req saved) in git repos, and **8,105 → 6,630 chars** (**-18.2%**, ~369 est tokens/req saved) outside git repos. Live A/B pending on targeted high-signal scenarios.
+- **Revisit when:** Confirm on live A/B that pass rate remains 100% (including on `large-nav`, `multi-file-feature`, `stale-preserve`) and total tokens + round trips decrease.

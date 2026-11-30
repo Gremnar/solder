@@ -42,7 +42,7 @@ async function main() {
   // Uneven indentation: refused, with the lines.
   r = await run({ old_text: "for (const item of items) {\n  if (item > 0 && item < 100) {", new_text: "x" });
   log("A2:", r.output);
-  check("A2: uneven refused with the file's lines", r.failed && /closest place is around lines \d+-\d+/.test(r.output) && /\n3\t    for \(const item of items\) \{/.test(r.output));
+  check("A2: uneven refused with the file's lines", r.failed && /Closest lines \(\d+-\d+/.test(r.output) && /\n3\t    for \(const item of items\) \{/.test(r.output));
 
   // P. Show diff on an approval card: what it shows is what the edit then makes, and looking changes nothing.
   {
@@ -95,7 +95,7 @@ async function main() {
   const s1 = await run({ old_text: "    let sum = 0;", new_text: "    let sum = start;" }, { group: "g2", more: true });
   const s2 = await run({ old_text: "export function total(items: number[]): number {", new_text: "export function total(items: number[], start = 0): number {" }, { group: "g2", more: false });
   log("C2:", s1.output, "|", s2.output, `(${Date.now() - began} ms)`);
-  check("C2: a break the later edit fixes is never reported", !/problem/i.test(s1.output + s2.output), s1.output + " | " + s2.output);
+  check("C2: a break the later edit fixes is never reported (clean confirmation only)", !/New problems|Errors in|\bstart\b/.test(s1.output + s2.output) && s2.output.endsWith(" No new problems."), s1.output + " | " + s2.output);
   // A waiting check whose later edit failed: settled.
   fs.writeFileSync(file, start);
   await new Promise((res) => setTimeout(res, 1500));
@@ -122,7 +122,9 @@ async function main() {
   const both = await tools.settleEdits("g4");
   log("D:", d1.output, "|", d2.output, "|", JSON.stringify(both), `(edits ${waited} ms, all ${Date.now() - began} ms)`);
   check("D: neither edit waited for its own check or reported anything", d1.output.split("\n").length === 1 && d2.output.split("\n").length === 1 && waited < 2000, `${waited} ms`);
-  check("D: the files are checked together at the end: the error that's left is found, in its file", both.length === 1 && both[0].path === "tax.ts" && /nope/.test(both[0].text), JSON.stringify(both));
+  const dCalc = both.find((b) => b.path === "calc.ts");
+  const dTax = both.find((b) => b.path === "tax.ts");
+  check("D: the files are checked together at the end: clean file confirmed, error found in its file", both.length === 2 && dCalc?.text === " No new problems." && dCalc?.summary === "" && !!dTax && /nope/.test(dTax.text), JSON.stringify(both));
   check("D: ... and the break the second edit fixed (a missing argument) isn't reported", !/Expected 2 arguments/.test(JSON.stringify(both)), JSON.stringify(both));
 
   // E. A file with no tab: TypeScript checks only files in one, so the check opens it in a background tab, says the

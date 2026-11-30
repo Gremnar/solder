@@ -1227,3 +1227,27 @@ test("cached_tokens and reasoning_tokens are tracked in usage, reply events, and
   const report = tokenReport(chat, "SYSTEM", []).join("\n");
   assert.match(report, /2,500 in \(1,500 cached, 60%\) · 300 out \(160 of it thinking\)/);
 });
+
+test("settleEdits inserts clean confirmation before any trailing keep block", async () => {
+  const host = fakeHost({
+    tools: {
+      edit_file: (args) => ({ output: `Edited ${args.path}: replaced 1 line with 1, from line 1.`, summary: `Edited ${args.path}`, keep: "FOLDER RULES" }),
+    },
+  });
+  host.settleEdits = async () => [
+    { path: "a.ts", text: " No new problems.", summary: "" },
+    { path: "b.ts", text: "\n\nNew problems in b.ts now:\n- line 1: bad", summary: " · 1 new problem" },
+  ];
+  const client = fakeClient([
+    { calls: [call("1", "edit_file", { path: "a.ts", old_text: "x", new_text: "y" }), call("2", "edit_file", { path: "b.ts", old_text: "x", new_text: "z" })] },
+    { content: "Done." },
+  ]);
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  await engine(client, host).ask(chat, "edit both");
+  const m1 = chat.messages.find((m) => m.tool_call_id === "1");
+  const m2 = chat.messages.find((m) => m.tool_call_id === "2");
+  assert.equal(m1?.content, "Edited a.ts: replaced 1 line with 1, from line 1. No new problems.\n\nFOLDER RULES");
+  assert.equal(m2?.content, "Edited b.ts: replaced 1 line with 1, from line 1.\n\nNew problems in b.ts now:\n- line 1: bad\n\nFOLDER RULES");
+  assert.equal(m2?.meta.summary, "Edited b.ts · 1 new problem");
+});

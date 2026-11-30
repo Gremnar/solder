@@ -135,6 +135,8 @@ class WorkspaceTools {
     this._pendingProblems = new Map();
     /** Files already said to be unchecked, each once a task ("task|path"). @type {Set<string>} */
     this._notChecked = new Set();
+    /** Cached git-repo check for the current workspace roots (avoids hitting network shares on every UI redraw). */
+    this._gitCache = { key: "", value: false, at: 0 };
   }
 
   /** The first workspace folder ("" when none is open). */
@@ -145,6 +147,28 @@ class WorkspaceTools {
   /** Every folder in the window's workspace (on disk), the first being the main one. */
   roots() {
     return (vscode.workspace.workspaceFolders || []).filter((folder) => folder.uri.scheme === "file").map((folder) => folder.uri.fsPath);
+  }
+
+  /** Whether any open workspace folder (or an ancestor folder) is inside a git repository (cached briefly). */
+  hasGit() {
+    const roots = this.roots();
+    if (!roots.length) return false;
+    const key = roots.join("\0").toLowerCase();
+    const now = Date.now();
+    if (this._gitCache.key === key && now - this._gitCache.at < 30_000) return this._gitCache.value;
+    let found = false;
+    for (const root of roots) {
+      let dir = path.resolve(root);
+      for (;;) {
+        try { if (fs.existsSync(path.join(dir, ".git"))) { found = true; break; } } catch { /* unreadable parent */ }
+        const up = path.dirname(dir);
+        if (up === dir) break;
+        dir = up;
+      }
+      if (found) break;
+    }
+    this._gitCache = { key, value: found, at: now };
+    return found;
   }
 
   /** The workspace folder a path is in (the innermost, if they nest), or "". @param {string} full */
@@ -1651,8 +1675,10 @@ class WorkspaceTools {
       const count = `${fresh.length}${before.checked ? " new" : ""} problem${fresh.length === 1 ? "" : "s"}`;
       return { text: (before.checked ? RESULTS.newProblems : RESULTS.problemsNow)(file.shown, lines, fresh.length - 10), summary: ` · ${count}` };
     }
+    // Checked cleanly by VS Code's language support: confirm explicitly so models don't run a follow-up problems call.
+    if (heard || this._diagnosed.has(plan.language)) return { text: RESULTS.noNewProblems, summary: "" };
     // Code only an extension checks, in a kind nothing has reported on: once a task for each file.
-    if (heard || this._diagnosed.has(plan.language) || !NEEDS_EXTENSION.test(file.full)) return { text: "", summary: "" };
+    if (!NEEDS_EXTENSION.test(file.full)) return { text: "", summary: "" };
     const noted = `${plan.task}|${file.full.toLowerCase()}`;
     if (this._notChecked.has(noted)) return { text: "", summary: "" };
     if (this._notChecked.size > 1000) this._notChecked.clear();

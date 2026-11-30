@@ -376,8 +376,9 @@ class Workspace {
   }
 
   newProblems(/** @type {string} */ full, /** @type {string} */ shown, /** @type {string[]} */ before) {
+    if (!/\.(c|m)?js$/i.test(full)) return "";
     const now = this.syntaxProblems(full, fs.readFileSync(full, "utf8")).filter((p) => !before.includes(p));
-    return now.length ? this.R.newProblems(shown, now, 0) : "";
+    return now.length ? this.R.newProblems(shown, now, 0) : (this.R.noNewProblems || "");
   }
 
   problems(/** @type {any} */ args) {

@@ -383,7 +383,7 @@ test("a missed edit shows the file's lines around where it was meant to go; seve
   const lines = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`);
   lines[29] = "    target();";
   const error = notFound("a.js", lines.join("\n"), "target();\nnot there", "\n");
-  assert.match(error.message, /closest place is around lines 28-34 \(1 of its 2 lines match there\)/);
+  assert.match(error.message, /Closest lines \(28-34, 1\/2 matched\)/);
   assert.equal(error.detail.split("\n")[0], "28\tline 28");
   assert.equal(error.detail.split("\n")[2], "30\t    target();");
   assert.equal(error.detail.split("\n").length, 7);
@@ -399,11 +399,11 @@ test("a missed edit: the place most of old_text's lines point to, not just its f
     "function b() {", "  const list = [];", "  for (const y of ys) {", "  }", "  return list.filter(Boolean);", "}"].join("\n");
   // a generic first line ("}" is in both functions): the rest says b
   const generic = notFound("a.js", file, "  }\n  return list.filter(Boolean);\n}\nnot in the file", "\n");
-  assert.match(generic.message, /closest place is around lines 8-12 \(3 of its 4 lines match there\)/);
+  assert.match(generic.message, /Closest lines \(8-12, 3\/4 matched\)/);
   assert.match(generic.detail, /^8\t  const list = \[\];/);
   // the first line is the wrong one: the next two still find b
   const wrongFirst = notFound("a.js", file, "  for (const y of zs) {\n  }\n  return list.filter(Boolean);", "\n");
-  assert.match(wrongFirst.message, /closest place is around lines 7-12 \(2 of its 3 lines match there\)/);
+  assert.match(wrongFirst.message, /Closest lines \(7-12, 2\/3 matched\)/);
   // only generic lines, as likely in a as in b: no guess
   const tie = notFound("a.js", file, "  }\nnothing like this", "\n");
   assert.equal(tie.detail, "");
@@ -458,7 +458,7 @@ test("edit_file: old_text that loosely matches two places is refused, not matche
 test("a missed edit whose first line is a wrong extra one still finds the place", () => {
   const { notFound } = require("../src/tools.js");
   const error = notFound("a.js", "first line of file\nsecond line of file\nthird\n", "// a wrong extra line\nfirst line of file\nsecond line of file", "\n");
-  assert.match(error.message, /closest place is around lines 1-/);
+  assert.match(error.message, /Closest lines \(1-/);
   assert.match(error.detail, /^1\tfirst line of file/);
 });
 

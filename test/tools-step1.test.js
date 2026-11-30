@@ -342,13 +342,23 @@ test("a kind of file nothing checks: said once a task for each file, so silence 
     assert.ok(next.output.endsWith(RESULTS.changeNotChecked("run.ps1")), "a new task: said again");
     for (const file of ["notes.md", "notes.txt"]) {
       const quiet = await tools.writeFile({ path: file, content: "b\n" }, task);
-      assert.ok(!/checked/.test(quiet.output), quiet.output);
+      assert.ok(!/checked/.test(quiet.output) && !quiet.output.includes(RESULTS.noNewProblems), quiet.output);
     }
-    // Once its kind has reported problems somewhere, silence is "no errors" again.
+    // Once its kind has reported problems somewhere, a clean check confirms "No new problems." explicitly.
     report(path.join(ws, "run.ps1"), []);
     hooks.onTab = (file) => report(file, []);
     const known = await tools.editFile({ path: "run.ps1", old_text: "4", new_text: "5" }, { id: "c10", messages: [] });
-    assert.ok(!/checked/.test(known.output), known.output);
+    assert.ok(!/checked/.test(known.output) && known.output.endsWith(RESULTS.noNewProblems), known.output);
+  } finally { done(); }
+});
+
+test("hasGit detects a git repository at or above a workspace folder, and returns false outside one", () => {
+  const { ws, tools, done } = workspace("git");
+  try {
+    assert.equal(tools.hasGit(), false, "fresh temp folder has no .git");
+    fs.mkdirSync(path.join(ws, ".git"));
+    tools._gitCache.at = 0; // expire short cache for the test
+    assert.equal(tools.hasGit(), true, ".git at workspace root detected");
   } finally { done(); }
 });
 

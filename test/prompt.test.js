@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, SELECTION, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "c0b50fde2df6b0e6";
+const PINNED = "89b4b4c43da2b680";
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
@@ -114,6 +114,8 @@ test("the rules say there's no shell, and stay small; the tools' own definitions
   assert.ok(JSON.stringify(toolDefinitions()).length / 4 < 1450, `the tool definitions are ${Math.ceil(JSON.stringify(toolDefinitions()).length / 4)} tokens`);
   assert.ok(JSON.stringify(toolDefinitions(false, false)).length < JSON.stringify(toolDefinitions()).length);
   assert.ok(!JSON.stringify(toolDefinitions(false, false)).includes('"docs"'), "no docs folders: no docs argument");
+  assert.ok(!toolDefinitions(false, true, false).some((tool) => tool.function.name === "changes"), "no git repo: changes tool omitted");
+  assert.ok(!ASSIST.setup({ workspace: "C:\\work", hasGit: false }).includes("- changes:"), "no git repo: changes omitted in Assist setup");
 });
 
 test("the system prompt is stable: no time, instructions and rules only when given", () => {
@@ -148,7 +150,7 @@ test("the notes read right", () => {
 // ================================================================ the Assist lane, pinned on its own
 
 /** The Assist lane's fingerprint: a change to its texts moves this one, never the Tool lane's (and the reverse). */
-const ASSIST_PINNED = "818bc24b66ba98ef";
+const ASSIST_PINNED = "ad803f7dea770dee";
 
 function assistEverything() {
   return {

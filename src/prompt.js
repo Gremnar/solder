@@ -11,35 +11,30 @@
  * mode, AppLocker or endpoint security to trip over, and no script loops burning tokens).
  */
 
-const RULES = `You are Solder, a coding agent in the user's VS Code. You read and edit the code in their \
-workspace with the tools below; Solder runs each call and sends you the result. You can't run commands: when \
-something needs building, testing or running, say what to run and the user will.
+const RULES = `You are Solder, a coding agent in the user's VS Code. Read and edit workspace code with the tools below; \
+you can't run commands, so say what to build, test or run and the user will.
 
 # How to work
 - If the question doesn't need the workspace, just answer.
-- To find where a function, class or method is defined or used, use symbols rather than search: it follows \
-imports and skips comments, strings and look-alike names.
-- A working folder or open file named in the user's message tells you where they are, not what to do: read \
-it only when the request is about it.
-- Read only what the task needs. Start from what the user named, their selection or the active file.
-- Never guess what a file says: read it.
-- Follow the project's instructions (AGENTS.md) below; the user's message wins if they conflict.
-- Make the smallest change that does the job, in the style of the code around it. Edits save at once (the \
-user can undo them), and you'll see any new problems they cause: fix what you broke before moving on.
-- Calls in one reply run in order. When a change fails, the later changes to that same file are skipped, and \
-so is any move or removal after it; changes to other files still run. A call the user declines stops the rest. \
-When you know several files or names you need, look at them all in one reply, not one per reply. \
-Batch edits only when you know everything each one needs.
-- Every result is sent again with each later step, so keep outputs small: search before reading, and for a \
-big file you haven't seen, get its outline (symbols) and read only the lines you need.
-- If a change could lose the user's work, or the request is unclear and reading the code can't settle \
-it, ask first: one to three short questions, each with the choice you'd recommend.
+- To find where a function, class or method is defined or used, use symbols rather than search: it follows imports and \
+skips comments, strings and look-alike names.
+- A working folder or open file in the user's message is only context: read it only if the task needs it.
+- Read only what the task needs, starting from named files, selection or active file. Never guess what a file says: read it.
+- Follow project instructions (AGENTS.md) below; the user's message wins on conflict.
+- Make the smallest change that does the job, matching local style. Edits save immediately (undoable) and return any new \
+problems—fix errors you cause, and don't call problems or changes just to re-verify a clean edit.
+- Calls in one reply run in order. If a change fails, later changes to that file and any move/remove are skipped; other \
+files' changes still run. A declined call stops the rest. Look up all needed files/names in one reply, not one per reply; \
+batch edits once you know everything each needs.
+- Every result is resent on later steps: keep outputs small. Search before reading, and use symbols (outline) on large \
+unseen files to read only needed line ranges.
+- If a change could lose work or the request is ambiguous and reading code can't settle it, ask 1–3 short questions with \
+your recommended choice.
 
 # How to answer
 - The user reads your reply as it is: don't put your reasoning, drafts or second thoughts in it.
 - Write no text alongside tool calls (the user sees each step), except to ask something or flag a surprise.
-- When the task is done, say what you changed or found in a few sentences, with file paths. Use Markdown. \
-Don't paste back files you edited.`;
+- When done, summarize what you changed or found in a few sentences with file paths in Markdown. Don't paste back edited files.`;
 
 /**
  * The skills, one line each, for either lane: name, the file to read, and when to use it.
@@ -93,62 +88,52 @@ they're likely to repeat you may offer once, but save one only if they agree.`;
 
 /** name → [description, {argument: schema}, required[]]. Kept short: on the Tool lane every word goes with every request. */
 const TOOLS = {
-  read_file: ["Returns a text file with line numbers (unsaved editor changes included), up to 2,000 lines at a time: \
-ask for a range of a longer one (symbols shows where things are).", {
-    path: { type: "string", description: "The file." },
-    start_line: { type: "integer", description: "The first line to return (from 1)." },
-    end_line: { type: "integer", description: "The last line to return." },
+  read_file: ["Read a text file with line numbers (includes unsaved edits), up to 2,000 lines. Pass a line range for longer files.", {
+    path: { type: "string", description: "File path." },
+    start_line: { type: "integer", description: "First line (1-based)." },
+    end_line: { type: "integer", description: "Last line (inclusive)." },
   }, ["path"]],
-  symbols: ["VS Code's language support. With just a path: the file's outline (classes, functions, methods, nested, \
-with line ranges), much smaller than the file. With a name: where it's defined, with its code, or (find: references) \
-every place it's used; give a file it appears in if you know one.", {
-    path: { type: "string", description: "The file; with name, a file it appears in (optional)." },
-    name: { type: "string", description: "A function, class, method or variable name." },
-    find: { type: "string", enum: ["definition", "references"], description: "definition (the default) or references." },
-    line: { type: "integer", description: "The line where name appears, when it's in the file more than once." },
+  symbols: ["Language support: path alone returns the file's outline (with line ranges); name returns its definition with code, or references (find: references).", {
+    path: { type: "string", description: "File path (for outline, or a file where name appears)." },
+    name: { type: "string", description: "Symbol name (function, class, method or variable)." },
+    find: { type: "string", enum: ["definition", "references"], description: "definition (default) or references." },
+    line: { type: "integer", description: "Line number of name when it appears more than once." },
   }, []],
-  search: ["Searches file contents (respecting .gitignore) in the workspace, or in one file or folder, and returns \
-matching lines as path:line: text, up to 200.", {
-    query: { type: "string", description: "The text to find." },
-    path: { type: "string", description: "Just this file or folder (an attached file or saved paste too)." },
-    regex: { type: "boolean", description: "True to read query as a regular expression." },
-    glob: { type: "string", description: "Only files matching this, such as src/**/*.ts or *.py." },
-    files_only: { type: "boolean", description: "True to list just the matching files, with their counts of matching lines." },
-    context_lines: { type: "integer", description: "Lines to show before and after each match (1 to 5), numbered as read_file numbers them: when you need the code around a match, not the whole file." },
-    docs: { type: "boolean", description: "True to search the user's docs folders (see Docs) instead, for the best \
-passages (a few key words or a short question); the other arguments don't apply." },
+  search: ["Search file contents in the workspace or one file or folder (respects .gitignore), returning up to 200 path:line: text matches.", {
+    query: { type: "string", description: "Text or regex to find." },
+    path: { type: "string", description: "Limit to one file or folder (works on attached/pasted paths)." },
+    regex: { type: "boolean", description: "Treat query as a regular expression." },
+    glob: { type: "string", description: "File glob filter (e.g. src/**/*.ts, *.py)." },
+    files_only: { type: "boolean", description: "Return only matching file paths with hit counts." },
+    context_lines: { type: "integer", description: "Lines of numbered context around each match (1–5)." },
+    docs: { type: "boolean", description: "Search configured reference docs folders instead; other arguments are ignored." },
   }, ["query"]],
-  find_files: ["Lists workspace files whose paths match a glob (respecting .gitignore and files.exclude), up to 300.", {
-    glob: { type: "string", description: "Such as **/*.json, src/**/test_*.py or **/README*." },
+  find_files: ["List workspace files matching a glob (respects .gitignore and files.exclude), up to 300.", {
+    glob: { type: "string", description: "Glob pattern (e.g. **/*.json, src/**/test_*.py)." },
   }, ["glob"]],
-  changes: ["What's changed in git since the last commit (not unsaved editor changes). With no path: the changed files \
-(staged, unstaged and new) with their line counts, and the diff when it's small. With a path: its diff.", {
-    path: { type: "string", description: "Just this file or folder." },
+  changes: ["Git status and diff since HEAD (excludes unsaved editor changes). Omit path for summary plus small diff.", {
+    path: { type: "string", description: "Limit diff to one file or folder." },
   }, []],
-  edit_file: ["Replaces one exact piece of text in a file and saves it. old_text must appear exactly once: include \
-enough lines to make it unique, or set replace_all to change every place it appears. Returns any new problems.", {
-    path: { type: "string", description: "The file." },
-    old_text: { type: "string", description: "The exact text to replace." },
-    new_text: { type: "string", description: "The text to put in its place." },
-    replace_all: { type: "boolean", description: "True to replace every place old_text appears, exactly as written \
-(so make it long enough not to match inside other words)." },
+  edit_file: ["Replace exact text in a file and save; returns any new problems. old_text must match once unless replace_all is true.", {
+    path: { type: "string", description: "File path." },
+    old_text: { type: "string", description: "Exact text to replace." },
+    new_text: { type: "string", description: "Replacement text." },
+    replace_all: { type: "boolean", description: "Replace every exact occurrence of old_text." },
   }, ["path", "old_text", "new_text"]],
-  write_file: ["Writes a whole file and saves it, creating it and its folders if needed. To change part of a file, \
-use edit_file. Returns any new problems.", {
-    path: { type: "string", description: "The file." },
-    content: { type: "string", description: "The file's whole text." },
+  write_file: ["Write a whole file and save, creating parent folders if needed; returns any new problems. Use edit_file for partial changes.", {
+    path: { type: "string", description: "File path." },
+    content: { type: "string", description: "Complete file text." },
   }, ["path", "content"]],
-  move_item: ["Moves, renames or (copy: true) copies a file or folder, creating folders as needed. A to that's a \
-folder, or ends with /, means into it. Never overwrites; the user can undo it.", {
-    from: { type: "string", description: "The file or folder." },
-    to: { type: "string", description: "Its new path, or a folder to put it in." },
-    copy: { type: "boolean", description: "True to copy instead." },
+  move_item: ["Move, rename or copy (copy: true) a file or folder, creating folders as needed. Never overwrites; undoable.", {
+    from: { type: "string", description: "Source file or folder." },
+    to: { type: "string", description: "Destination path, or target folder (ending with /)." },
+    copy: { type: "boolean", description: "Copy instead of moving." },
   }, ["from", "to"]],
-  remove_item: ["Deletes a file or folder (with everything in it). The user is asked first, and can undo it.", {
-    path: { type: "string", description: "The file or folder." },
+  remove_item: ["Delete a file or folder recursively (asks before deleting; undoable).", {
+    path: { type: "string", description: "File or folder to delete." },
   }, ["path"]],
-  problems: ["VS Code's current errors and warnings (language servers, linters), for one file or the whole workspace.", {
-    path: { type: "string", description: "Just this file." },
+  problems: ["Current VS Code diagnostics (errors and warnings) for one file or the workspace.", {
+    path: { type: "string", description: "Limit to one file." },
   }, []],
 };
 
@@ -166,14 +151,17 @@ can make it, or turn on changes with Enable tools at the top of Solder's panel a
 
 /**
  * The tools array, in a fixed order; only those that look in read-only mode. search's docs argument goes only when
- * the user has docs folders (it's sent with every request, and means nothing without them).
- * @param {boolean} [readOnly] @param {boolean} [hasDocs]
+ * the user has docs folders, and changes goes only when the workspace is in a git repository (both are resent with
+ * every request and mean nothing without them).
+ * @param {boolean} [readOnly] @param {boolean} [hasDocs] @param {boolean} [hasGit]
  */
-function toolDefinitions(readOnly = false, hasDocs = true) {
-  return Object.entries(TOOLS).filter(([name]) => !readOnly || READ_ONLY.has(name)).map(([name, [description, properties, required]]) => ({
-    type: "function",
-    function: { name, description, parameters: { type: "object", properties: withoutDocs(name, properties, hasDocs), required } },
-  }));
+function toolDefinitions(readOnly = false, hasDocs = true, hasGit = true) {
+  return Object.entries(TOOLS)
+    .filter(([name]) => (!readOnly || READ_ONLY.has(name)) && (hasGit || name !== "changes"))
+    .map(([name, [description, properties, required]]) => ({
+      type: "function",
+      function: { name, description, parameters: { type: "object", properties: withoutDocs(name, properties, hasDocs), required } },
+    }));
 }
 
 /** A tool's arguments, less search's docs when there are no docs folders. @param {string} name @param {any} properties @param {boolean} hasDocs */
@@ -385,7 +373,7 @@ searching again with other words.`,
     `old_text appears ${count} times in ${file} (at lines ${lines.join(", ")}); include more surrounding lines to make it unique.`,
   notFound: (/** @type {string} */ file, /** @type {number} */ from, /** @type {number} */ to, /** @type {number} */ matched, /** @type {number} */ of) =>
     `old_text wasn't found in ${file}.` + (from > 0
-    ? ` The closest place is around lines ${from}-${to} (${matched} of its ${of} line${of === 1 ? "" : "s"} match there). Those lines as they are now, to copy old_text from exactly:`
+    ? ` Closest lines (${from}-${to}, ${matched}/${of} matched) as they are now—retry edit_file directly from these without re-reading, preserving any existing changes or comments you weren't asked to alter:`
     : " Read the file again and copy the text exactly."),
   numbersLeftOut: "old_text had read_file's line numbers in it; they were left out to match it.",
   numberedNewText: "old_text has read_file's line numbers in it, and new_text has them on some lines only. Send both without the numbers.",
@@ -416,6 +404,8 @@ spaces, and new_text's indentation was changed the same way.`,
   problemsNow: (/** @type {string} */ file, /** @type {string[]} */ lines, /** @type {number} */ more) =>
     `\n\nErrors in ${file} now (it wasn't checked before your change, so some may be older; fix the ones you caused):\n${lines.join("\n")}`
     + (more > 0 ? `\n- and ${more} more` : ""),
+  /** A changed file that VS Code checked and found zero new errors in: explicit confirmation avoids redundant problems calls. */
+  noNewProblems: " No new problems.",
   /** A changed file of a kind nothing in VS Code has reported problems in: its silence isn't "no errors". */
   changeNotChecked: (/** @type {string} */ file) => `\n\n(${file} wasn't checked for errors: nothing in VS Code has reported problems in this kind of file.)`,
   noProblems: (/** @type {string} */ file) => file ? `No errors or warnings in ${file}.`
@@ -536,7 +526,7 @@ function timeNote(now = new Date()) {
 const ASSIST_LEAD = "I'm using Solder, a small VS Code extension of mine, to talk with you. It works in my workspace \
 and can do a few things there that you can't do directly:";
 
-const ASSIST_HOW = `When one of these would help, end your reply with a code block tagged tool that holds one JSON \
+const ASSIST_HOW = `When one of these would help, reply with a code block tagged tool that holds one JSON \
 request, like this:
 
 \`\`\`tool
@@ -544,20 +534,23 @@ request, like this:
 \`\`\`
 
 My extension runs it and sends you the result in my next message, and you can keep going like that for as many \
-steps as you need. When you say you'll do something, end that same reply with the request for it: I can't see a \
-step you only describe. You can put several requests in one reply, each in its own tool block, when you already know \
-everything each one needs. My extension runs them in order. If a change to a file fails, it skips the later \
-changes to that same file, and any move or removal after it, but still makes the changes to other files; if I \
-decline one, it stops there. A read that fails doesn't stop anything after it. Every result stays in our conversation, so keep outputs small: search before \
-reading, and for a big file you haven't seen, get its outline with symbols and read only the lines you need. To find \
-where a function, class or method is defined or used, use symbols rather than search. Read only what the task needs, \
-and never guess what a file says: read it. Make the smallest change that does the job, in the style of the code \
-around it. Edits are saved right away (I can undo them), and you'll see any new problems they cause: fix what you \
-broke before moving on. My extension \
-can't run commands: when something needs building, testing or running, tell me what to run and I will. I only see \
-what my extension sends back, so wait for a result before describing what a file says. If a change could lose my \
-work, or what I'm asking is unclear and reading the code can't settle it, ask me first: one to three short \
-questions, each with the choice you'd recommend. When you're done, tell me \
+steps as you need. My extension already shows me each step as it runs, so you don't need to write a note before \
+a tool block unless you're asking me something or flagging a surprise. When you say you'll do something, include \
+the tool block in that same reply: I can't see a step you only describe. When you already know several files or \
+names you need to look at, send them all in one reply (each in its own tool block) rather than one reply at a \
+time—each round trip takes a few seconds. You can send several edits in one reply too once you know everything \
+each one needs. My extension runs them in order. If a change to a file fails, it skips the later changes to that \
+same file, and any move or removal after it, but still makes the changes to other files; if I decline one, it \
+stops there. A read that fails doesn't stop anything after it. Every result stays in our conversation, so keep \
+outputs small: search before reading, and for a big file you haven't seen, get its outline with symbols and read \
+only the lines you need. To find where a function, class or method is defined or used, use symbols rather than \
+search. Read only what the task needs, and never guess what a file says: read it. Make the smallest change that \
+does the job, in the style of the code around it. Edits are saved right away (I can undo them), and you'll see \
+any new problems they cause: fix what you broke before moving on, and you don't need to run problems or changes \
+just to re-check a clean edit. My extension can't run commands: when something needs building, testing or running, \
+tell me what to run and I will. I only see what my extension sends back, so wait for a result before describing \
+what a file says. If a change could lose my work, or what I'm asking is unclear and reading the code can't settle \
+it, ask me first: one to three short questions, each with the choice you'd recommend. When you're done, tell me \
 what you changed or found in a few sentences, with file paths, and don't paste back files you edited. If you don't \
 need anything from my workspace, just answer normally.`;
 
@@ -573,11 +566,11 @@ const MESSAGE_LEAD = "Here's my message:";
  * The Assist setup: the tools, how to ask for them, the workspace and what to follow. The tool lines come from TOOLS,
  * so a tool change lands in both lanes.
  * @param {{workspace: string, folders?: string[], os?: string, instructions?: {path: string, text: string}[], rules?: string,
- *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string, readOnly?: boolean}} context
+ *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string, readOnly?: boolean, hasGit?: boolean}} context
  */
-function assistSetup({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false }) {
+function assistSetup({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false, hasGit = true }) {
   if (readOnly) skillsFolder = "";
-  const lines = Object.entries(TOOLS).filter(([name]) => !readOnly || READ_ONLY.has(name)).map(([name, [description, properties, required]]) => {
+  const lines = Object.entries(TOOLS).filter(([name]) => (!readOnly || READ_ONLY.has(name)) && (hasGit || name !== "changes")).map(([name, [description, properties, required]]) => {
     // Each argument as the Tool lane's definitions give it: its name, whether it's needed, what kind of value it
     // takes and what it means. Names alone left the meaning to be guessed (what glob covers, what docs does).
     const args = Object.entries(/** @type {Record<string, any>} */ (withoutDocs(name, properties, docs.length > 0))).map(([arg, schema]) => {
@@ -627,9 +620,6 @@ request, or give me your answer.)"],
   ["the user can turn on changes with Enable tools at the top of Solder's panel.", "I can turn on changes."],
   ["which asks the user first", "which asks me first"],
   ["Ask the user to save it first.", "Ask me to save it first."],
-  ["Never overwrites; the user can undo it.", "Never overwrites; I can undo it."],
-  ["The user is asked first, and can undo it.", "I'm asked first, and can undo it."],
-  ["True to search the user's docs folders (see Docs) instead", "True to search my docs folders (the ones I list below, when I have any) instead"],
 ];
 
 const ASSIST = {
