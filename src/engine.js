@@ -18,18 +18,20 @@ const { READ_ONLY, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, ass
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
 const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
-  shortCall } = require("./assist.js");
+  shortCall, requestBlock } = require("./assist.js");
 
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
 const MAX_REPAIRS = 2;
 
 const CHARS_PER_TOKEN = 4;
-/** Within the chat, the newest results stay whole up to about this many tokens… */
-const KEEP_RESULTS_TOKENS = 30_000;
-/** …and may run this far past it before the older ones are cut, all at once (a stable prefix for longer). */
-const TRIM_SLACK_TOKENS = 10_000;
+/** Within the chat, earlier turns' newest results stay whole up to about this many tokens… */
+const KEEP_RESULTS_TOKENS = 12_000;
+/** …and may run this far past it before the older ones are cut (small slack: cached prefixes aren't discounted). */
+const TRIM_SLACK_TOKENS = 2_000;
 /** One reply's results together: past this (in characters, scaled by the chat's token ratio), its other reads wait. */
-const MAX_BATCH_RESULT_CHARS = 90_000;
+const MAX_BATCH_RESULT_CHARS = 110_000;
+/** Assist-lane replies aren't billed per token, so a larger batch cap avoids extra WAF round trips. */
+const ASSIST_BATCH_RESULT_CHARS = 240_000;
 /** Compaction runs only when what it can summarise is at least this share of the limit. */
 const MIN_COMPACT_SHARE = 0.15;
 /** How often the panel hears that a tool call is still being written. */
@@ -41,7 +43,7 @@ const IN_TASK_CEILING = 2;
 /** No single result is longer than this (a read is capped lower; this catches everything else). */
 const MAX_RESULT_CHARS = 40_000;
 /** Results this short are never cut. */
-const STUB_MIN_CHARS = 2_000;
+const STUB_MIN_CHARS = 1_200;
 /**
  * One reply's calls all run, on either lane: this is a guard against a reply gone wrong (the same call written over
  * and over), not a limit a task meets. There was a limit (8, and 5 for changes before that), and it only cost steps:
@@ -157,6 +159,8 @@ class Engine {
       u.cached = (u.cached || 0) + cachedTokens(usage);
       u.output = (u.output || 0) + (usage?.completion_tokens || 0);
       u.thinking = (u.thinking || 0) + thinkingTokens(usage);
+      const extraThinking = implicitThinkingTokens(usage);
+      if (extraThinking) u.thinkingExtra = (u.thinkingExtra || 0) + extraThinking;
       // How big the chat is now, as the gateway counted it: the last request and its reply (shown as "in context").
       if (usage?.prompt_tokens) u.context = usage.prompt_tokens + (usage.completion_tokens || 0);
     }
@@ -337,7 +341,8 @@ class Engine {
     }
     if (fromLane === "assist" && toLane === "tool") {
       if (chat.messages.length - since < 2) return null;
-      const tokens = Math.round(chat.messages.slice(since).reduce((sum, m) => sum + sizeOf(m), 0) * (chat.tokenRatio || 1));
+      const cur = taskStart(chat);
+      const tokens = Math.round(chat.messages.slice(since).reduce((sum, m, idx) => sum + sizeOf(m, since + idx < cur), 0) * (chat.tokenRatio || 1));
       if (tokens >= ASSIST_TO_TOOL_TOKENS) return { kind: "assist-to-tool", tokens };
     }
     return null;
@@ -537,7 +542,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const context = (await this.host.assistContext?.(chat)) || { workspace: "" };
     const block = String(settings.assistSessionBlock || "").trim();
     let plan = sessionPlan(chat, model, settings, context, resultText);
-    const send = (/** @type {any} */ p) => this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, signal });
+    // An idle (>12h) or small (<15k tok) Assist session that answers 502 is carried over immediately without a 6-12s retry.
+    const fastFail = (/** @type {any} */ p) => p.kind === "stateful"
+      && (Date.now() - (chat.assist?.usedAt || 0) >= 12 * 3600_000 || estimateMessages(chat.messages) < 15_000);
+    const send = (/** @type {any} */ p) => this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p), signal });
     this.emit({ type: "thinking", chat: chat.id, assistKind: plan.kind });
     /** @type {any} */
     let reply;
@@ -620,7 +628,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     /** @type {Stored[]} */
     const added = [];
     let batchChars = 0;
-    const batchLimit = MAX_BATCH_RESULT_CHARS / Math.max(1, chat.tokenRatio || 1);
+    const settings = this.settings();
+    const assistLane = laneOf(modelOf(chat, settings), settings) === "assist";
+    const batchLimit = (assistLane ? ASSIST_BATCH_RESULT_CHARS : MAX_BATCH_RESULT_CHARS) / Math.max(1, chat.tokenRatio || 1);
     // Several edits and writes in a reply: their files' problems are checked once, together, after the last of them.
     // (One file's check waits a moment for its language server; one after each change made twenty changes twenty
     // waits, checked files before the rest were written, and reported the errors a half-made change always has.)
@@ -639,7 +649,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     };
     /** Start the looks that follow the one at `from`, while they're next to each other, up to READS_AT_ONCE in all. */
     const startAhead = (/** @type {number} */ from) => {
-      if (batchChars >= batchLimit) return; // the reply's results are already as much as one may bring back
+      if (signal.aborted || batchChars >= batchLimit) return; // stopped, or the reply's results are already as much as one may bring back
       const prints = new Set([...seen, fingerprint(calls[from].function.name, parsedAll[from].args)]);
       let running = [...ahead.keys()].filter((at) => at > from).length + 1;
       for (let at = from + 1; at < calls.length && running < READS_AT_ONCE; at++) {
@@ -751,8 +761,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       await this._save(chat);
       this.emit({ type: "message", chat: chat.id });
     }
-    // A file read again in this task: its older copy is cut (the newer one holds the same lines). A file written whole in this task: its earlier reads are cut too (the write's call holds its text).
-    if (added.some((m) => (m.meta?.name === "read_file" || m.meta?.name === "write_file") && !m.meta.failed) && supersedeReads(chat)) await this._save(chat);
+    // A file read/outlined/checked again, overwritten whole, or edited after a miss: cut stale earlier copies.
+    if (added.some((m) => SUPERSEDE_TOOLS.has(m.meta?.name) && !m.meta.failed) && supersedeReads(chat)) await this._save(chat);
     // Notes ride on the last result: the step limit near, and anything you typed meanwhile.
     const last = added[added.length - 1];
     if (last && unread) {
@@ -908,7 +918,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           this.emit({ type: "retrying", chat: chat.id, why: "empty" });
           continue;
         }
-        if (!e.transient || !e.uncertain || e.exhausted || uncertainTried) throw error;
+        if (!e.transient || !e.uncertain || e.exhausted || uncertainTried || request.noUncertainRetry
+          || (request.fastFail502 && request.assist && request.session && e.status === 502)) throw error;
         uncertainTried = true;
         this.emit({ type: "retrying", chat: chat.id, why: e.message });
         await sleep(this.retryDelays[0] ?? 0, request.signal);
@@ -943,13 +954,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let kept = 0;
     for (let index = limit - 1; index > start; index--) {
       const message = chat.messages[index];
-      kept += sizeOf(message);
+      kept += sizeOf(message, true);
       if (kept > keep) break;
       if (message.role === "user" && !message.meta?.resume) cut = index;
     }
     if (cut <= start) return force ? "nothing" : "skipped";
     // Summarising a sliver (a warm-up turn before a huge one) costs a request and saves nothing.
-    const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m), 0) * ratio;
+    const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, true), 0) * ratio;
     if (!force && summarisable < settings.compactAt * MIN_COMPACT_SHARE) return "skipped";
     // A summary that failed isn't asked for again before every step of the same task: once per task and model.
     const attempt = `${start}:${cut}:${limit}:${modelOf(chat, settings)}`;
@@ -960,21 +971,27 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let reply;
     let freeSide = assistLane; // what wrote it was an Assist model (free)
     try {
-      const transcript = transcriptOf(chat, start, cut, Math.floor(settings.compactAt * CHARS_PER_TOKEN * 0.8));
-      const ask = `${TEXTS.compactionTranscript}\n\n${transcript}\n\n${TEXTS.compaction}` + (focus ? `\n\n${TEXTS.compactionFocus(focus)}` : "");
+      const rawBudget = Math.floor(settings.compactAt * CHARS_PER_TOKEN * 0.8);
+      const toolBudget = Math.min(rawBudget, 320_000);
+      const assistBudget = Math.min(rawBudget, 160_000);
+      const askFor = (/** @type {number} */ budget) => {
+        const transcript = transcriptOf(chat, start, cut, budget);
+        return `${TEXTS.compactionTranscript}\n\n${transcript}\n\n${TEXTS.compaction}` + (focus ? `\n\n${TEXTS.compactionFocus(focus)}` : "");
+      };
       // An Assist model takes no system message, and a side request there goes whole (not streamed), without a session.
       // A Tool model's chat is summarised by its Assist twin when it has one (free of the allowance, and still there
       // once it's used up); if the twin fails, by the chat's own model.
-      const own = () => assistLane
-        ? this._patient(chat, { model: modelOf(chat, settings), signal, assist: true, stream: false, messages: [{ role: "user", content: ask }] }, true)
-        : this._patient(chat, { model: modelOf(chat, settings), signal, effort: "low", messages: [
-          { role: "system", content: TEXTS.compactionSystem }, { role: "user", content: ask }] }, true);
       const preferred = !assistLane && options.summariser && laneOf(options.summariser, settings) === "assist"
         && (!settings.modelAllowed || settings.modelAllowed(options.summariser)) ? String(options.summariser) : "";
       const freeModels = assistLane ? [] : [...new Set([preferred, twinOf(modelOf(chat, settings), settings)].filter(Boolean))];
+      const assistAsk = assistLane || freeModels.length ? askFor(assistBudget) : "";
+      const own = () => assistLane
+        ? this._patient(chat, { model: modelOf(chat, settings), signal, assist: true, stream: false, messages: [{ role: "user", content: assistAsk }] }, true)
+        : this._patient(chat, { model: modelOf(chat, settings), signal, effort: "low", messages: [
+          { role: "system", content: TEXTS.compactionSystem }, { role: "user", content: toolBudget === assistBudget && assistAsk ? assistAsk : askFor(toolBudget) }] }, true);
       for (const candidate of freeModels) {
         try {
-          reply = await this._patient(chat, { model: candidate, signal, assist: true, stream: false, messages: [{ role: "user", content: ask }] }, true);
+          reply = await this._patient(chat, { model: candidate, signal, assist: true, stream: false, noUncertainRetry: true, messages: [{ role: "user", content: assistAsk }] }, true);
           freeSide = true;
           if (!String(reply.content || "").trim()) reply = null;
           else break;
@@ -1105,23 +1122,56 @@ function outbound(chat, system, imageUrl = () => "") {
   const current = taskStart(chat);
   /** @type {Set<string>} calls sent without their long text: each one's result says so */
   const shortened = new Set();
+  /** @type {Map<string, string>} mid-turn Assist calls folded to text (no thought_signature, avoids HTTP 400 on strict endpoints) */
+  const foldedAssist = new Map();
+  const pushUser = (/** @type {any} */ content) => {
+    const prev = out[out.length - 1];
+    if (prev && prev.role === "user" && typeof prev.content === "string" && typeof content === "string") {
+      prev.content += "\n\n" + content;
+    } else if (prev && prev.role === "user" && Array.isArray(prev.content) && typeof content === "string") {
+      prev.content = [...prev.content, { type: "text", text: content }];
+    } else {
+      out.push({ role: "user", content });
+    }
+  };
   for (const [offset, message] of chat.messages.slice(start).entries()) {
-    if (message.role === "user") out.push({ role: "user", content: withImages(message, start + offset < current, imageUrl) });
+    const earlier = start + offset < current;
+    if (message.role === "user") pushUser(withImages(message, earlier, imageUrl));
     else if (message.role === "assistant") {
       if (!message.content && !message.tool_calls?.length) continue;
       // An earlier task's big writes and edits are sent as they came (SHORTEN_EARLIER_CALLS, below, says why).
       // Plan calls from before plans were taken out (0.2.14): left out, their results with them (below).
       const kept = message.tool_calls?.filter((/** @type {any} */ c) => c.function.name !== "plan");
       if (!message.content && !kept?.length) continue;
-      const calls = SHORTEN_EARLIER_CALLS && start + offset < current ? kept?.map((/** @type {any} */ call) => {
+      // Mid-turn Assist calls have no native thought_signature; folding them to text avoids HTTP 400 on strict Tool endpoints
+      // without emitting provider-specific sentinel fields. Completed earlier turns (< current) stay native tool_calls.
+      if (!earlier && message.meta?.lane === "assist" && kept?.length && !kept.some((/** @type {any} */ c) => c.extra_content)) {
+        for (const call of kept) foldedAssist.set(call.id, labelOf(call.function.name, argumentsOf(call)));
+        const text = message.meta?.raw || [message.content, ...kept.map(requestBlock)].filter(Boolean).join("\n\n");
+        out.push({ role: "assistant", content: text });
+        continue;
+      }
+      let calls = SHORTEN_EARLIER_CALLS && earlier ? kept?.map((/** @type {any} */ call) => {
         const short = shortCall(call);
         if (short !== call) shortened.add(call.id);
         return short;
       }) : kept;
+      // Completed earlier turns don't need thought_signatures re-billed on every later step; current turn keeps them intact.
+      if (earlier && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
+        calls = calls.map((/** @type {any} */ c) => {
+          if (c.extra_content === undefined) return c;
+          const { extra_content: _sig, ...rest } = c;
+          return rest;
+        });
+      }
       out.push({ role: "assistant", content: message.content, ...(calls?.length ? { tool_calls: calls } : {}) });
     } else if (message.role === "tool") {
-      out.push({ role: "tool", tool_call_id: message.tool_call_id,
-        content: resultText(message, start + offset < current) + (shortened.has(message.tool_call_id) ? "\n\n" + TEXTS.argumentsLeftOut : "") });
+      const text = resultText(message, earlier) + (shortened.has(message.tool_call_id) ? "\n\n" + TEXTS.argumentsLeftOut : "");
+      if (foldedAssist.has(message.tool_call_id)) {
+        pushUser(`Result of ${foldedAssist.get(message.tool_call_id)}:\n${text}`);
+      } else {
+        out.push({ role: "tool", tool_call_id: message.tool_call_id, content: text });
+      }
     }
   }
   // A recap's kept part may start with results whose calls were summarised away: drop those.
@@ -1188,9 +1238,14 @@ function breakdown(chat, system, tools) {
       // In characters as the rest is (what an image costs in tokens, as that many characters would).
       parts.images += imagesOf(message).length * (start + offset < current ? IMAGE_TOKENS_LOW : IMAGE_TOKENS) * CHARS_PER_TOKEN;
     } else if (message.role === "assistant") {
+      const earlier = start + offset < current;
       parts.text += message.content.length;
       for (const call of message.tool_calls || []) {
-        const sent = SHORTEN_EARLIER_CALLS && start + offset < current ? shortCall(call) : call;
+        let sent = SHORTEN_EARLIER_CALLS && earlier ? shortCall(call) : call;
+        if (earlier && sent.extra_content !== undefined) {
+          const { extra_content: _sig, ...rest } = sent;
+          sent = rest;
+        }
         const signature = sent.extra_content === undefined ? 0 : JSON.stringify(sent.extra_content).length;
         offered.add(call.id);
         parts.signatures += signature;
@@ -1271,10 +1326,10 @@ function tokenReport(chat, system, tools) {
   };
   const lines = [];
   if (u.requests) {
-    const counted = (u.prompt || 0) + (u.output || 0) + (u.side || 0);
+    const counted = (u.prompt || 0) + (u.output || 0) + (u.thinkingExtra || 0) + (u.side || 0);
     lines.push(`Where this chat's tokens went: ${n(u.requests)} request${u.requests === 1 ? "" : "s"} · ${n(u.prompt)} in` +
       (u.cached ? ` (${n(u.cached)} cached, ${Math.round(u.cached / Math.max(1, u.prompt) * 100)}%)` : "") + ` · ${n(u.output)} out` +
-      (u.thinking ? ` (${n(u.thinking)} of it thinking)` : "") + (u.side ? ` · ${n(u.side)} on summaries and titles` : "") +
+      (u.thinking ? ` (${n(u.thinking)} ${u.thinkingExtra ? "thinking" : "of it thinking"})` : "") + (u.side ? ` · ${n(u.side)} on summaries and titles` : "") +
       (chat.usage.tokens - counted > 100 ? ` · ${n(chat.usage.tokens - counted)} from before this was recorded` : ""));
     if (u.by) lines.push("What the tokens in carried, over every request:", ...table(u.by));
   } else if (chat.usage.tokens) lines.push(`Where this chat's tokens went: not recorded (its ${n(chat.usage.tokens)} tokens were used before Solder kept count by kind).`);
@@ -1443,55 +1498,115 @@ function linesRead(message) {
 const SHORTENED_LINE = new RegExp([true, false].map((readable) => RESULTS.longLine(98765, 43210, readable)
   .replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/98765/g, "\\d+").replace(/43,?210/, "[\\d,]+")).join("|"));
 
+/** Tools whose succeeded result can supersede stale earlier copies in the chat. */
+const SUPERSEDE_TOOLS = new Set(["read_file", "write_file", "edit_file", "changes", "symbols"]);
+
+/** Extract the path argument from a call, accounting for argument aliases (file_path, file, …). @param {any} args */
+function argPath(args) {
+  if (!args || typeof args !== "object") return "";
+  if (typeof args.path === "string" && args.path) return args.path;
+  for (const alias of ALIASES.path || []) {
+    if (typeof args[alias] === "string" && args[alias]) return args[alias];
+  }
+  return "";
+}
+
+/** Stubbable content length of a tool message, excluding any trailing `meta.keep` block. @param {Stored} message */
+function stubbableLen(message) {
+  const keepLen = message.meta?.keep && String(message.content).endsWith(String(message.meta.keep))
+    ? String(message.meta.keep).length + 2 : 0;
+  return Math.max(0, String(message.content || "").length - keepLen);
+}
+
 /**
- * When the task reads lines of a file it has read before, the older copy is cut to a line: the newer one, right
- * after it in the chat, has the same lines (or, after an edit, the right ones). Every result is sent again with each
- * step, so two copies of a file cost double for the rest of the task, and the older may be out of date. Unlike other
- * cuts, this one can't send the model back to read again: what it reads is still there, once.
- * Only within the task in progress; only a read the newer one covers whole; never a result that carries something to
- * keep (a skill, a folder's AGENTS.md), nor on the strength of a read that was itself cut short.
- * A write_file of the whole file does the same for every read of it before: the write's call, sent with the task,
- * holds the file's text now.
+ * Cut stale earlier tool results once a newer call supersedes them (across turns since compaction):
+ * - read_file: a newer whole covering read cuts earlier covered reads of the same file (matching aliases & onlyOfName);
+ * - write_file: a whole-file write cuts earlier reads of the same file;
+ * - changes: a newer changes snapshot for the same path cuts earlier snapshots;
+ * - symbols (outline): a newer outline for the same file cuts earlier outlines;
+ * - edit_file: a succeeded edit cuts earlier failed edit_file error dumps (e.g. notFound context lines) on the same file.
+ * Preserves `meta.keep` (e.g. folder AGENTS.md) because `resultText()` always retains `meta.keep` beside the stand-in.
  * @param {Chat} chat @returns {number} how many older copies were cut
  */
 function supersedeReads(chat) {
   /** @type {Map<string, {name: string, args: any}>} */
   const calls = new Map();
   /** @type {Map<string, {from: number, to: number, message: Stored}[]>} */
-  const seen = new Map();
+  const seenReads = new Map();
+  /** @type {Map<string, Stored[]>} */
+  const seenChanges = new Map();
+  /** @type {Map<string, Stored[]>} */
+  const seenOutlines = new Map();
+  /** @type {Map<string, Stored[]>} */
+  const failedEdits = new Map();
   let cut = 0;
-  for (const message of chat.messages.slice(Math.max(chat.compaction ? chat.compaction.through : 0, taskStart(chat)))) {
+  const stubIfBig = (/** @type {Stored} */ old, /** @type {"superseded" | "writtenOver"} */ flag) => {
+    if (old.meta?.stub || stubbableLen(old) <= STUB_MIN_CHARS) return;
+    old.meta.stub = true;
+    old.meta[flag] = true;
+    cut++;
+  };
+  const start = chat.compaction ? chat.compaction.through : 0;
+  for (const message of chat.messages.slice(start)) {
     for (const call of message.tool_calls || []) calls.set(call.id, { name: call.function?.name, args: argumentsOf(call) });
-    if (message.role !== "tool" || message.meta?.failed) continue;
+    if (message.role !== "tool") continue;
     const call = calls.get(String(message.tool_call_id));
-    if (!call || (call.name !== "read_file" && call.name !== "write_file")) continue;
-    const key = pathKey(call.args.path);
+    if (!call || !SUPERSEDE_TOOLS.has(call.name)) continue;
+    if (message.meta?.failed) {
+      if (call.name === "edit_file") {
+        const key = pathKey(argPath(call.args));
+        if (key) {
+          const list = failedEdits.get(key) || [];
+          list.push(message);
+          failedEdits.set(key, list);
+        }
+      }
+      continue;
+    }
+    if (call.name === "edit_file") {
+      const key = pathKey(argPath(call.args));
+      if (key) {
+        for (const old of failedEdits.get(key) || []) stubIfBig(old, "superseded");
+        failedEdits.delete(key);
+      }
+      continue;
+    }
+    if (call.name === "changes") {
+      const key = pathKey(argPath(call.args));
+      for (const old of seenChanges.get(key) || []) stubIfBig(old, "superseded");
+      seenChanges.set(key, [message]);
+      continue;
+    }
+    if (call.name === "symbols") {
+      if (call.args.name) continue; // only file outlines (no symbol name)
+      const shown = /^Outline of (.+?) · /.exec(String(message.meta?.summary ?? ""))?.[1];
+      const key = pathKey(shown || argPath(call.args));
+      if (!key) continue;
+      for (const old of seenOutlines.get(key) || []) stubIfBig(old, "superseded");
+      seenOutlines.set(key, [message]);
+      continue;
+    }
+    // read_file or write_file
+    const shownRead = call.name === "read_file" ? /^Read (.+?) · /.exec(String(message.meta?.summary ?? ""))?.[1] : "";
+    const key = pathKey(shownRead || argPath(call.args));
     if (!key) continue;
     if (call.name === "write_file") {
-      // The whole file written: what the task read of it before is out of date, and the write's call holds the text.
-      // (The call itself stays whole: this task's calls are sent as they came.)
-      for (const old of seen.get(key) || []) {
-        if (old.message.meta?.stub || old.message.meta?.keep || old.message.content.length <= STUB_MIN_CHARS) continue;
-        old.message.meta.stub = true;
-        old.message.meta.writtenOver = true;
-        cut++;
-      }
-      seen.delete(key);
+      for (const old of seenReads.get(key) || []) stubIfBig(old.message, "writtenOver");
+      seenReads.delete(key);
       continue;
     }
     const now = linesRead(message);
     if (!now) continue; // no lines of the file came back (past its end, a skill): it covers nothing
-    const before = seen.get(key) || [];
+    const before = seenReads.get(key) || [];
     // A read that came back capped (its middle left out), or with long lines shown only by their start, doesn't hold
     // all the lines it names.
     const whole = !message.meta?.stub && message.content.length < MAX_RESULT_CHARS && !SHORTENED_LINE.test(message.content);
     if (whole) {
       for (const old of before) {
-        if (old.message.meta?.stub || old.message.meta?.keep || old.message.content.length <= STUB_MIN_CHARS) continue;
-        if (old.from >= now.from && old.to <= now.to) { old.message.meta.stub = true; old.message.meta.superseded = true; cut++; }
+        if (old.from >= now.from && old.to <= now.to) stubIfBig(old.message, "superseded");
       }
     }
-    seen.set(key, [...before, { ...now, message }]);
+    seenReads.set(key, [...before, { ...now, message }]);
   }
   return cut;
 }
@@ -1657,9 +1772,19 @@ function cachedTokens(usage) {
   return Number(usage?.prompt_tokens_details?.cached_tokens ?? usage?.cached_tokens) || 0;
 }
 
-/** Reasoning/thinking tokens reported by OpenAI-compatible usage objects. @param {any} usage */
+/** Implicit thinking tokens included in total_tokens outside completion_tokens (when reasoning_tokens isn't populated). @param {any} usage */
+function implicitThinkingTokens(usage) {
+  if (Number(usage?.completion_tokens_details?.reasoning_tokens) > 0) return 0;
+  const total = Number(usage?.total_tokens) || 0;
+  const prompt = Number(usage?.prompt_tokens) || 0;
+  const completion = Number(usage?.completion_tokens) || 0;
+  return total > 0 && prompt > 0 && total > prompt + completion ? total - prompt - completion : 0;
+}
+
+/** Reasoning/thinking tokens reported explicitly or inferred from total - prompt - completion. @param {any} usage */
 function thinkingTokens(usage) {
-  return Number(usage?.completion_tokens_details?.reasoning_tokens) || 0;
+  const explicit = Number(usage?.completion_tokens_details?.reasoning_tokens) || 0;
+  return explicit > 0 ? explicit : implicitThinkingTokens(usage);
 }
 
 /** Thinking effort sent on the Tool lane: low by default (legacy "default" maps to "low"). @param {string | undefined} value @returns {"low" | "medium" | "high"} */
@@ -1671,10 +1796,19 @@ function estimateMessages(/** @type {any[]} */ messages) {
   return messages.reduce((sum, m) => sum + contentTokens(m.content) + estimate(JSON.stringify(m.tool_calls || "")) + 4, 0);
 }
 
-/** One stored message's size as it's sent (a cut result as its stand-in). @param {Stored} message */
-function sizeOf(message) {
-  return estimate(message.role === "tool" ? resultText(message) : message.content) + imagesOf(message).length * IMAGE_TOKENS
-    + estimate(JSON.stringify((SHORTEN_EARLIER_CALLS ? message.tool_calls?.map(shortCall) : message.tool_calls) || "")) + 4; // as earlier turns' calls are sent
+/** One stored message's size as it's sent (a cut result as its stand-in; earlier turns use low-detail images and no signatures). @param {Stored} message @param {boolean} [earlier] */
+function sizeOf(message, earlier = false) {
+  let calls = SHORTEN_EARLIER_CALLS && earlier ? message.tool_calls?.map(shortCall) : message.tool_calls;
+  if (earlier && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
+    calls = calls.map((/** @type {any} */ c) => {
+      if (c.extra_content === undefined) return c;
+      const { extra_content: _sig, ...rest } = c;
+      return rest;
+    });
+  }
+  return estimate(message.role === "tool" ? resultText(message, earlier) : message.content)
+    + imagesOf(message).length * (earlier ? IMAGE_TOKENS_LOW : IMAGE_TOKENS)
+    + estimate(JSON.stringify(calls || "")) + 4;
 }
 
 /**

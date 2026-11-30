@@ -398,3 +398,23 @@ test("a session block can't rewrite the request: its model, messages, stream, to
   assert.deepEqual(Object.keys(sent), ["model", "session", "token", "sess", "messages", "stream"]);
   assert.deepEqual(sent.sess, { session: "s1", token: "t1" });
 });
+
+test("fastFail502 skips retry on a dead Assist session's 502 while still retrying 503", async () => {
+  const gw = await fakeGateway([
+    (res) => { res.writeHead(502); res.end("bad gateway"); },
+    (res) => { res.writeHead(503); res.end("busy"); },
+    (res) => sse(res, [{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }]),
+  ]);
+  const client = new GatewayClient({ endpoint: gw.endpoint, apiKey: "", maxRetries: 2 });
+  const session = { block: "sess", fields: { session: "s1" } };
+  await assert.rejects(
+    client.reply({ model: "m", messages: [{ role: "user", content: "hi" }], assist: true, session, sessionBlock: "sess", fastFail502: true }),
+    (err) => err instanceof GatewayError && err.status === 502,
+  );
+  assert.equal(gw.seen.length, 1, "502 failed immediately with 0 retries");
+  const ok = await client.reply({ model: "m", messages: [{ role: "user", content: "hi" }], assist: true, session, sessionBlock: "sess", fastFail502: true });
+  assert.equal(ok.content, "ok", "503 still retried once and succeeded");
+  assert.equal(gw.seen.length, 3);
+  gw.server.closeAllConnections();
+  gw.server.close();
+});

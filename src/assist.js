@@ -634,7 +634,9 @@ function requestBlock(call) {
  */
 
 /** Earlier turns' results longer than this are a stand-in in a carry-over that's too long (as the Tool lane cuts them). */
-const STUB_MIN_CHARS = 2_000;
+const STUB_MIN_CHARS = 1_200;
+/** Soft carry-over size (chars, ~20k tokens) past which earlier turns' raw results shorten to stand-ins to keep cold-start fast. */
+const CARRY_SOFT_CHARS = 80_000;
 
 /**
  * The stored chat as Assist pieces, in order.
@@ -879,7 +881,10 @@ function carryFit(setup, rendered, budget) {
     sizes[i] = size;
     modes[i] = mode;
   };
-  for (let i = 0; i < history.length && over(); i++) if (history[i].short !== undefined) set(i, "short");
+  // Past CARRY_SOFT_CHARS (~20k tokens), shorten earlier turns' raw tool results first (never dropping turns or current-task reads)
+  // so 502 recoveries and cold lane switches stay fast instead of sending huge cold-start payloads.
+  const soft = Math.min(budget, CARRY_SOFT_CHARS);
+  for (let i = 0; i < history.length && used > soft; i++) if (history[i].short !== undefined) set(i, "short");
   for (let i = 0; i < history.length && over(); i++) if (!history[i].must) set(i, history[i].reduced ? "reduced" : "out");
   /** @type {string[]} */
   const leftOut = [];
@@ -902,7 +907,7 @@ function carryFit(setup, rendered, budget) {
   if (run) entries.push(ASSIST.carryOverLeftOut(run));
   const left = modes.filter((mode) => mode === "out" || mode === "reduced").length;
   const first = history.some((m, i) => (m.index ?? i) === 0 && modes[i] === "out");
-  return { entries, newest, any: history.length > 0, left, chars, first, leftOut };
+  return { entries, newest, any: history.length > 0, left, chars, used, first, leftOut };
 }
 
 /**
@@ -922,8 +927,9 @@ function carryEstimate(chat, model, settings, context, resultText) {
   const budget = carryBudget(/** @type {any} */ (settings));
   const setup = ASSIST.setup(context);
   const fit = carryFit(setup, pieces, budget);
-  const historyTokens = Math.ceil(Math.max(0, fit.chars - setup.length) / 4);
-  return { tokens: Math.ceil(fit.chars / 4), historyTokens, budget: Math.floor(budget / 4), left: fit.left, first: !chat.compaction && fit.first };
+  const actual = fit.left ? fit.chars : fit.used;
+  const historyTokens = Math.ceil(Math.max(0, fit.used - setup.length) / 4);
+  return { tokens: Math.ceil(actual / 4), historyTokens, budget: Math.floor(budget / 4), left: fit.left, first: !chat.compaction && fit.first };
 }
 
 /**

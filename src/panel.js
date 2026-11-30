@@ -1193,8 +1193,13 @@ class SolderPanel {
       modelAllowed: modelAllowed(), readOnly: readOnly(),
       // search's docs argument goes with the tools only when there are docs folders to search; changes only in a git repo.
       hasDocs: this.tools.docsFolders().length > 0, hasGit: this.tools.hasGit(),
-      // A Tool model's Assist twin on offer: it writes summaries and titles, free of the allowance.
-      assistTwinOf: (/** @type {string} */ model) => assistTwin(model, lanes, this.models.map((m) => m.id)) };
+      // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
+      assistTwinOf: (/** @type {string} */ model) => {
+        const ids = this.models.map((m) => m.id);
+        const allowed = modelAllowed();
+        const pick = allowed ? ids.filter(allowed) : ids;
+        return assistTwin(model, lanes, pick) || (laneOf(model, lanes) === "tool" ? bestModel(pick.filter((id) => laneOf(id, lanes) === "assist")) : "");
+      } };
   }
 
   /**

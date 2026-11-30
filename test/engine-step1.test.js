@@ -161,13 +161,14 @@ test("a file written whole: the task's earlier reads of it become a line pointin
   const chat = Engine.newChat();
   await engine(client, host).ask(chat, "rewrite a");
   const of = (/** @type {string} */ id) => chat.messages.find((m) => m.tool_call_id === id);
-  assert.deepEqual(["1", "2", "3", "4", "5", "6", "7"].map((id) => !!of(id)?.meta.writtenOver), [true, true, false, false, false, false, false],
-    "both reads of a.js (any range, the path written another way) went; b.js, the read carrying what's kept, the tiny one, the failed write's file and the read after the write stay");
+  assert.deepEqual(["1", "2", "3", "4", "5", "6", "7"].map((id) => !!of(id)?.meta.writtenOver), [true, true, false, true, false, false, false],
+    "both reads of a.js and notes.md (whose keep stays intact) went; b.js, the tiny one, the failed write's file and the read after the write stay");
   const sent = (/** @type {number} */ step, /** @type {string} */ id) => client.sent[step].find((/** @type {any} */ m) => m.tool_call_id === id)?.content;
   assert.equal(sent(1, "1"), body("a"), "whole until the write");
   assert.equal(sent(2, "1"), TEXTS.writtenOver("Read a.js · 400 lines"));
   assert.equal(sent(2, "2"), TEXTS.writtenOver("Read a.js · lines 10–50 of 400"));
   assert.equal(sent(2, "3"), body("b"));
+  assert.equal(sent(2, "4"), TEXTS.writtenOver("Read notes.md · 300 lines") + "\n\nKEPT", "meta.keep survives beside the stand-in");
   assert.equal(sent(2, "6"), body("f") + "\n\n" + TEXTS.groupChanges, "(the reply read six files: its last result says to group the changes)");
   assert.equal(sent(3, "7"), body("a"), "a read after the write is whole");
   assert.doesNotMatch(TEXTS.writtenOver("x"), /read it again/i, "it doesn't send the model back to read");
@@ -182,7 +183,7 @@ test("a file written whole: the task's earlier reads of it become a line pointin
   assert.equal(later.find((m) => m.tool_call_id === "1").content, TEXTS.stub("Read a.js · 400 lines"));
 });
 
-test("a write that came before a read, or in another task, cuts nothing", async () => {
+test("a write before a read cuts nothing; a later task's whole-file write cuts an earlier task's stale read", async () => {
   const host = fakeHost({ read_file: (args) => ({ output: "r".repeat(3000), summary: `Read ${args.path} · 400 lines` }) });
   const client = fakeClient([
     { calls: [call("w", "write_file", { path: "a.js", content: "x" })] },
@@ -199,7 +200,7 @@ test("a write that came before a read, or in another task, cuts nothing", async 
   assert.ok(!chat.messages.find((m) => m.tool_call_id === "r").meta.stub);
   await e.ask(chat, "read b");
   await e.ask(chat, "write b");
-  assert.ok(!chat.messages.find((m) => m.tool_call_id === "r2").meta.stub, "an earlier task's read is left to the budget, as ever");
+  assert.ok(chat.messages.find((m) => m.tool_call_id === "r2").meta.writtenOver, "stale earlier-turn read is superseded once overwritten whole");
 });
 
 test("assist: a whole-file write cuts the earlier reads there too (a carry-over sends their stand-ins)", async () => {

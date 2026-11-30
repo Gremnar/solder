@@ -428,3 +428,42 @@ test("compactNow with options.summariser uses the free target Assist model even 
     assert.equal(chat.usage.tokens, 0, "cost zero Tool allowance");
   } finally { gw.close(); }
 });
+
+test("Phase 7 assist: fast-fail 502 skips retry on expired/small sessions, and Assist batchLimit fits 5 × 39k reads in one step", async () => {
+  const { gw, engine } = await setup();
+  try {
+    const chat = Engine.newChat();
+    await engine.ask(chat, "What's in a.js?");
+    // Mark session expired/garbled: small chat fast-fails 502 on the very first attempt (1 failed 502, no retry).
+    chat.assist.fields = { ...chat.assist.fields, token: "t-garbled" };
+    await engine.ask(chat, "And b.js?");
+    assert.equal(gw.requests.filter((r) => r.status === 502).length, 1, "no wasted retry before carrying over");
+
+    // Assist lane batch limit (240k chars): 5 × 39k = 195k chars all run in one reply instead of waiting at 90k.
+    const bigHost = {
+      async systemPrompt() { return "SYS"; },
+      async assistContext() { return { workspace: "C:\\w" }; },
+      needsApproval: () => null,
+      async runTool(_name, args) { return { output: "x".repeat(39_000), summary: `Read ${args.path}` }; },
+      async save() {},
+    };
+    let step = 0;
+    const batchClient = {
+      async reply() {
+        step++;
+        if (step === 1) {
+          const blocks = ["a", "b", "c", "d", "e"].map((p) => "```tool\n" + JSON.stringify({ tool: "read_file", path: p + ".js" }) + "\n```").join("\n\n");
+          return { content: blocks, calls: [], finishReason: "stop", usage: { prompt_tokens: 10, completion_tokens: 10 }, credits: null };
+        }
+        return { content: "All read.", calls: [], finishReason: "stop", usage: { prompt_tokens: 10, completion_tokens: 10 }, credits: null };
+      },
+    };
+    const batchEngine = new Engine({ client: batchClient, host: bigHost, retryDelays: [0], onEvent() {},
+      settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 10, toolModels: "-tools$" }) });
+    const batchChat = Engine.newChat();
+    await batchEngine.ask(batchChat, "read 5");
+    const toolMsgs = batchChat.messages.filter((m) => m.role === "tool");
+    assert.equal(toolMsgs.length, 5);
+    assert.ok(toolMsgs.every((m) => m.content.length === 39_000), "all 5 reads completed in one Assist batch");
+  } finally { gw.close(); }
+});

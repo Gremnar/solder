@@ -143,3 +143,23 @@ test("assist rendering: file text, search hits and a line's trailing tab reach t
   // Trailing line breaks are still trimmed before the closing fence.
   assert.equal(resultMessage("read_file a.js", "1\tx\t\n\n", false, false), `${ASSIST.resultOk("read_file a.js")}\n\n\`\`\`\n1\tx\t\n\`\`\``);
 });
+
+test("carry-over soft threshold (~80k chars) shortens earlier turns' raw reads to speed up cold-start without dropping any turns", () => {
+  const c = chat({ currentRead: 12_000 });
+  // Add 3 big earlier-turn reads (3 × 30k = 90k chars), total ~135k chars — well under the default 800k-char (200k-token) hard cap.
+  const extra = [];
+  for (let i = 0; i < 3; i++) {
+    extra.push(
+      assistant(`old${i}`, "Reading.", { tool: "read_file", path: `big${i}.js` }),
+      tool(`old${i}`, "read_file", `BIG${i}_`.repeat(5000), { summary: `Read big${i}.js · 500 lines` }),
+    );
+  }
+  c.messages.splice(7, 0, ...extra);
+  const { plan, text } = carried(c, { assistCarryTokens: 200_000 });
+  assert.equal(plan.left, 0, "no turns dropped");
+  assert.ok(!text.includes("BIG0_BIG0_"), "earliest huge raw read shortened to a stand-in under soft cap");
+  assert.ok(text.includes(TEXTS.stub("Read big0.js · 500 lines")));
+  assert.ok(text.includes("W".repeat(20_000)), "earlier write_file call stays whole");
+  assert.ok(text.includes("R".repeat(12_000)), "current task's read stays whole");
+  assert.ok(text.length < 95_000, `cold-start payload shrunk dramatically: ${text.length}`);
+});

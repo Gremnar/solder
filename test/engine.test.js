@@ -1043,10 +1043,10 @@ test("a file read again in a task: the older copy is cut to a line that points a
   assert.doesNotMatch(TEXTS.superseded("x"), /read it again/i, "it doesn't send the model back to read");
   assert.equal(supersedeReads(chat), 0, "nothing more to cut the second time round");
 
-  // Another task: a read there doesn't reach back into the task before it.
+  // Another task re-reading b.js supersedes the stale earlier-turn copy immediately.
   const later = fakeClient([{ calls: [call("10", "read_file", { path: "b.js" })] }, { content: "Done." }]);
   await engine(later, host).ask(chat, "now look at b");
-  assert.equal(!!of("2").meta.superseded, false, "an earlier task's read is left to the usual trimming");
+  assert.equal(!!of("2").meta.superseded, true, "stale earlier-turn read of b.js is superseded by the fresh copy");
 
   // A newer read that came back capped (its middle left out) doesn't hold every line it names: the older stays.
   const capped = Engine.newChat();
@@ -1295,4 +1295,102 @@ test("trim skips short results whose size comes only from meta.keep; forced comp
   await engine(client, fakeHost(), [], { assistModels: ["assist-a"] }).compactNow(assistChat);
   assert.equal(assistChat.messages[2].meta.stub, undefined, "forced /compact never mutates Assist chat stubs");
   assert.ok(promptSeen.includes("SECRET_FACT"), "summariser received actual result content");
+});
+
+test("Phase 7: earlier-turn extra_content stripping, mid-turn Assist folding, expanded supersedeReads, implicit thinking, and compaction caps", async () => {
+  const { supersedeReads, breakdown, tokenReport } = require("../src/engine.js");
+  const sig = { google: { thought_signature: "SIG".repeat(120) } };
+  const stored = (id, name, args, extra) => ({ id, type: "function", ...(extra ? { extra_content: extra } : {}), function: { name, arguments: JSON.stringify(args) } });
+
+  // 1. Completed earlier turns strip extra_content in outbound() and breakdown(); active turn keeps extra_content.
+  const sigChat = Engine.newChat();
+  sigChat.messages.push(
+    { role: "user", content: "turn 1" },
+    { role: "assistant", content: "", tool_calls: [stored("c1", "read_file", { path: "a.js" }, sig)] },
+    { role: "tool", tool_call_id: "c1", content: "1\ta", meta: { name: "read_file", summary: "Read a.js · 1 line" } },
+    { role: "assistant", content: "Done 1." },
+    { role: "user", content: "turn 2" },
+    { role: "assistant", content: "", tool_calls: [stored("c2", "read_file", { path: "b.js" }, sig)] },
+    { role: "tool", tool_call_id: "c2", content: "1\tb", meta: { name: "read_file", summary: "Read b.js · 1 line" } },
+  );
+  const sent = outbound(sigChat, "SYS");
+  const turn1Call = sent.find((m) => m.tool_calls?.some((c) => c.id === "c1"))?.tool_calls[0];
+  const turn2Call = sent.find((m) => m.tool_calls?.some((c) => c.id === "c2"))?.tool_calls[0];
+  assert.equal(turn1Call?.extra_content, undefined, "completed earlier turn strips extra_content");
+  assert.deepEqual(turn2Call?.extra_content, sig, "active turn preserves extra_content");
+  assert.equal(breakdown(sigChat, "SYS", []).signatures, JSON.stringify(sig).length, "breakdown counts only active-turn signature");
+
+  // 2. Mid-turn Assist -> Tool switch folds signature-less Assist calls into plain assistant/user text (avoiding HTTP 400).
+  const midChat = Engine.newChat();
+  midChat.messages.push(
+    { role: "user", content: "old turn" },
+    { role: "assistant", content: "", meta: { lane: "assist" }, tool_calls: [stored("a0", "read_file", { path: "old.js" })] },
+    { role: "tool", tool_call_id: "a0", content: "old", meta: { name: "read_file", summary: "Read old.js" } },
+    { role: "assistant", content: "Done old." },
+    { role: "user", content: "current turn" },
+    { role: "assistant", content: "Checking.", meta: { lane: "assist", raw: 'Checking.\n```tool\n{"tool":"read_file","path":"cur.js"}\n```' }, tool_calls: [stored("a1", "read_file", { path: "cur.js" })] },
+    { role: "tool", tool_call_id: "a1", content: "1\tconst cur = 1;", meta: { name: "read_file", summary: "Read cur.js · 1 line" } },
+    { role: "user", content: "Carry on", meta: { resume: true } },
+  );
+  const midOut = outbound(midChat, "SYS");
+  assert.ok(midOut.some((m) => m.tool_calls?.some((c) => c.id === "a0")), "completed earlier Assist turn keeps native tool_calls");
+  assert.ok(!midOut.some((m) => m.tool_calls?.some((c) => c.id === "a1")), "mid-turn Assist call is folded out of tool_calls");
+  assert.equal(midOut.at(-1)?.role, "user", "folded tool result + resume merge cleanly into one user message");
+  assert.ok(String(midOut.at(-1)?.content).includes("const cur = 1;") && String(midOut.at(-1)?.content).includes("Carry on"));
+
+  // 3. Expanded supersedeReads: repeated changes(), symbols outline, resolved failed edit_file dump, and alias/onlyOfName reads.
+  const supChat = Engine.newChat();
+  const big = "Z".repeat(1500);
+  supChat.messages.push(
+    { role: "user", content: "work" },
+    { role: "assistant", content: "", tool_calls: [
+      stored("r1", "read_file", { file_path: "sub/x.js" }),
+      stored("ch1", "changes", {}),
+      stored("sym1", "symbols", { path: "sub/x.js" }),
+      stored("e1", "edit_file", { path: "sub/x.js", old_text: "a", new_text: "b" }),
+    ] },
+    { role: "tool", tool_call_id: "r1", content: big, meta: { name: "read_file", summary: "Read sub/x.js · 100 lines" } },
+    { role: "tool", tool_call_id: "ch1", content: big, meta: { name: "changes", summary: "Changes · 2 files" } },
+    { role: "tool", tool_call_id: "sym1", content: big, meta: { name: "symbols", summary: "Outline of sub/x.js · 10 entries" } },
+    { role: "tool", tool_call_id: "e1", content: "Error: old_text wasn't found.\n" + big, meta: { name: "edit_file", summary: "edit_file failed", failed: true } },
+    { role: "assistant", content: "", tool_calls: [
+      stored("r2", "read_file", { path: "x.js" }), // onlyOfName redirected to sub/x.js in summary
+      stored("ch2", "changes", {}),
+      stored("sym2", "symbols", { path: "sub/x.js" }),
+      stored("e2", "edit_file", { path: "sub/x.js", old_text: "a", new_text: "b" }),
+    ] },
+    { role: "tool", tool_call_id: "r2", content: big, meta: { name: "read_file", summary: "Read sub/x.js · 100 lines" } },
+    { role: "tool", tool_call_id: "ch2", content: big, meta: { name: "changes", summary: "Changes · 1 file" } },
+    { role: "tool", tool_call_id: "sym2", content: big, meta: { name: "symbols", summary: "Outline of sub/x.js · 10 entries" } },
+    { role: "tool", tool_call_id: "e2", content: "Edited sub/x.js.", meta: { name: "edit_file", summary: "Edited sub/x.js" } },
+  );
+  assert.equal(supersedeReads(supChat), 4, "all 4 stale earlier results superseded");
+  for (const id of ["r1", "ch1", "sym1", "e1"]) assert.equal(supChat.messages.find((m) => m.tool_call_id === id)?.meta.superseded, true, id);
+
+  // 4. Implicit thinking tokens (total > prompt + completion without reasoning_tokens) counted accurately in usage & tokenReport.
+  const tChat = Engine.newChat();
+  const tClient = fakeClient([{ content: "Hi.", usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 370 } }]);
+  await engine(tClient, fakeHost()).ask(tChat, "hi");
+  assert.equal(tChat.usage.thinking, 250);
+  const report = tokenReport(tChat, "SYS", []).join("\n");
+  assert.match(report, /250 thinking/);
+  assert.doesNotMatch(report, /from before this was recorded/);
+
+  // 5. Free Assist compaction candidate caps transcript at 160k and skips uncertain retry on timeout before falling back to own model.
+  const cChat = Engine.newChat();
+  for (let i = 0; i < 6; i++) {
+    cChat.messages.push({ role: "user", content: `q${i} ` + "Q".repeat(60_000), meta: { typed: `q${i}` } }, { role: "assistant", content: `a${i}` });
+  }
+  const seenReqs = [];
+  const cClient = {
+    async reply(req) {
+      seenReqs.push(req);
+      if (req.model === "assist-twin") throw new GatewayError("The gateway went quiet.", { transient: true, uncertain: true });
+      return { content: "OWN SUMMARY", calls: [], finishReason: "stop", usage: { total_tokens: 50 }, credits: null };
+    },
+  };
+  await engine(cClient, fakeHost(), [], { model: "model-a-tools", compactAt: 500_000, toolModels: "-tools$", assistTwinOf: () => "assist-twin" }).compactNow(cChat);
+  assert.equal(seenReqs.filter((r) => r.model === "assist-twin").length, 1, "no second uncertain retry on timed-out free Assist twin");
+  assert.ok(seenReqs[0].messages[0].content.length <= 165_000, `Assist compaction transcript capped (~160k): ${seenReqs[0].messages[0].content.length}`);
+  assert.equal(cChat.compaction?.summary, "OWN SUMMARY");
 });
