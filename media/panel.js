@@ -497,7 +497,7 @@
         ((s.kinds || []).some((/** @type {any} */ k) => k.assist)
           ? `<div class="pair"><div>${label("Assist max rounds", "assistMaxRounds", saved("assistMaxRounds"))}<input class="field" id="sf-assistMaxRounds" data-field="assistMaxRounds" type="number" min="1" max="200" value="${s.assistMaxRounds}"></div>` +
             `<div>${label("Assist carry-over tokens", "assistCarryTokens", saved("assistCarryTokens"))}<input class="field" id="sf-assistCarryTokens" data-field="assistCarryTokens" type="number" min="20000" max="900000" step="10000" value="${s.assistCarryTokens}"></div></div>` +
-            `<div class="hint">Assist models aren't billed, so nothing of theirs is trimmed or summarised by itself, and a message may take more steps. Carry-over is how much of a chat goes to an Assist model in one request (on a switch to one, or when the gateway's session has ended): keep it well inside what the model can hold.</div>` : "")) +
+            `<div class="hint">On gateways that don't bill Assist models, nothing of theirs is trimmed or summarised by itself, and a message may take more steps (billing depends on your gateway). Carry-over is how much of a chat goes to an Assist model in one request (on a switch to one, or when the gateway's session has ended): keep it well inside what the model can hold.</div>` : "")) +
       section("Models",
         label("Model filter", "modelFilter", saved("modelFilter")) + `<input class="field" id="sf-modelFilter" data-field="modelFilter" spellcheck="false" placeholder="A regular expression, such as -tools$" value="${escape(s.modelFilter)}">` +
         `<div class="hint">Only models whose id matches are offered.</div>` +
@@ -609,7 +609,7 @@
     const assists = s.models.filter((/** @type {any} */ m) => assist.has(m.id));
     if (!tools.length || !assists.length) return s.models.map(option).join("");
     return `<optgroup label="Tool models">${tools.map(option).join("")}</optgroup>` +
-      `<optgroup label="Assist models (no allowance used)">${assists.map(option).join("")}</optgroup>`;
+      `<optgroup label="Assist models (free — depends on gateway)">${assists.map(option).join("")}</optgroup>`;
   }
 
   function orgMark(field) {
@@ -835,14 +835,14 @@
         : !both ? `<div class="pick" role="radiogroup" aria-labelledby="setup-title" aria-describedby="setup-intro">${s.models.map(option).join("")}</div>`
         : `<div class="pick" role="radiogroup" aria-labelledby="setup-title" aria-describedby="setup-intro">` +
           `<div class="pick-head">Tool models</div>${tools.map(option).join("")}` +
-          `<details class="fallback"${fallbackOpen ? " open" : ""}><summary>Assist models (${assists.length}): no allowance used</summary>${assists.map((m, i) => option(m, tools.length + i)).join("")}</details></div>` +
+          `<details class="fallback"${fallbackOpen ? " open" : ""}><summary>Assist models (${assists.length}) — free (depends on gateway)</summary>${assists.map((m, i) => option(m, tools.length + i)).join("")}</details></div>` +
           `<details class="compare" open><summary>Tool or Assist: what's the difference?</summary><table>` +
           `<thead><tr><th></th><th>Tool</th><th>Assist</th></tr></thead><tbody>` +
           [["Works by", "Using Solder's tools directly", "Writing requests as text for Solder to run"],
             ["Each step", "Faster", "A few seconds more"],
             ["A long task", "30 steps a message; older results are trimmed to save tokens", "60 steps a message; nothing is trimmed"],
             ["Effort", "Low to High", "None"],
-            ["Your allowance", "Uses it", "Doesn't use it"],
+            ["Your allowance", "Uses it", "Free (depends on gateway)"],
             ["Good for", "Quick, exact changes", "Long work, and when your allowance is low"]]
             .map(([what, tool, assist]) => `<tr><th scope="row">${what}</th><td>${tool}</td><td>${assist}</td></tr>`).join("") +
           `</tbody></table></details>`;
@@ -1232,9 +1232,9 @@
     const bannerClass = state.error && !state.busy ? "banner" + (state.error.stopped || state.error.paused ? " soft" : "") + (state.error.paused ? " paused" : "") + (state.error.switchTo ? " offer" : "")
       : away ? "banner soft" + (away.waiting ? " waiting" : "") : "banner hidden";
     const bannerHtml = state.error && !state.busy ? (state.error.stopped || state.error.paused ? ICONS.pause : ICONS.alert) + `<span class="msg">${escape(state.error.message)}` +
-      (state.error.switchTo ? ` Everything so far is saved. To carry on now, switch this chat to ${escape(state.error.switchTo.name)} (an Assist model, which doesn't use the allowance), then resume.`
+      (state.error.switchTo ? ` Everything so far is saved. To carry on now, switch this chat to ${escape(state.error.switchTo.name)} (an Assist model — free depending on your gateway), then resume.`
         : state.error.exhausted ? " Resume once it resets; everything so far is saved." : "") + "</span>" +
-      (state.error.switchTo && !(away && !away.done) ? `<button class="primary" data-switch="${escape(state.error.switchTo.model)}" title="Assist models don't use the daily allowance. Each step takes a few seconds longer, and there's no thinking level.">Switch to ${escape(state.error.switchTo.name)} and resume</button>` : "") +
+      (state.error.switchTo && !(away && !away.done) ? `<button class="primary" data-switch="${escape(state.error.switchTo.model)}" title="Assist models are free on gateways that don't count them against your daily allowance. Each step takes a few seconds longer, and there's no thinking level.">Switch to ${escape(state.error.switchTo.name)} and resume</button>` : "") +
       (state.error.paused && !(away && !away.done) ? `<button class="primary" data-action="resume" title="Carry on with another ${escape(String(state.error.message.match(/\d+/)?.[0] || ""))} steps">Continue</button><button class="quiet" data-action="dismiss">Stop here</button>`
         : state.error.resumable && !(away && !away.done) ? `<button data-action="resume">Resume</button>` : "")
       : away ? (away.done ? (away.problem ? ICONS.pause : ICONS.check) : `<span class="spinner" aria-hidden="true"></span>`) + `<span class="msg">${escape(awayText)}</span>` +
@@ -1282,7 +1282,7 @@
     $("model-tag").classList.toggle("hidden", !state.assist);
     const locks = state.locks || {};
     /** @type {HTMLButtonElement} */ ($("model-button")).disabled = !!locks.model;
-    $("model-button").title = locks.model ? "Set by your organization" : state.assist ? "Model (Assist: free, no thinking level)" : "Model";
+    $("model-button").title = locks.model ? "Set by your organization" : state.assist ? "Model (Assist: free — depends on gateway, no thinking level)" : "Model";
     const models = modelMenuHtml(state.models, state.model, state.defaultModel);
     if (models !== shownModels) { shownModels = models; $("model-menu").innerHTML = models; } // an open menu doesn't flicker
     // effort (Assist models take no thinking level)
@@ -1311,13 +1311,13 @@
   function modelMenuHtml(list, current, defaultModel) {
     if (!list.length) return `<div class="empty" role="menuitem" aria-disabled="true" tabindex="-1">No models listed.</div>`;
     const row = (/** @type {any} */ m) => `<button role="menuitemradio" aria-checked="${m.id === current}" tabindex="-1" data-model="${escape(m.id)}" class="${m.id === current ? "active" : ""}">` +
-      `<span>${escape(m.name)}${m.assist ? ` <span class="tag" title="Assist: doesn't use your allowance, and a message may take more steps. Each step is a few seconds slower, and there's no thinking level.">Assist</span>` : ""}</span>` +
+      `<span>${escape(m.name)}${m.assist ? ` <span class="tag" title="Assist: free (depends on your gateway), and a message may take more steps. Each step is a few seconds slower, and there's no thinking level.">Assist</span>` : ""}</span>` +
       `${m.name !== m.id ? `<span class="grey">${escape(m.id)}</span>` : ""}${m.id === defaultModel ? `<span class="grey" title="New chats start on it. Right-click a model to change it.">default</span>` : ""}</button>`;
     const tool = list.filter((m) => !m.assist);
     const assist = list.filter((m) => m.assist);
     if (!tool.length || !assist.length) return list.map(row).join("");
     return `<div class="group" role="presentation">Tool models</div>` + tool.map(row).join("") +
-      `<div class="group" role="presentation">Assist models · free</div>` + assist.map(row).join("");
+      `<div class="group" role="presentation">Assist models · free (depends on gateway)</div>` + assist.map(row).join("");
   }
 
   /**
@@ -1334,8 +1334,8 @@
     }
     const showAssistContext = !!(s.assist && s.chat.assistContext);
     if (s.chat.freeTokens || showAssistContext) {
-      footer.push(`<span title="Free: tokens on Assist models over all this chat's requests, the conversation each one held included. They don't use the allowance.${showAssistContext ? " In context: the conversation the model holds now; a switch to another model sends it in one message, up to Assist carry-over tokens." : ""}">` +
-        [s.chat.freeTokens ? `${compact(s.chat.freeTokens)} free` : "", showAssistContext ? `${compact(s.chat.assistContext)} in context` : ""].filter(Boolean).join(" · ") + `</span>`);
+      footer.push(`<span title="Assist: tokens on Assist models over all this chat's requests, the conversation each one held included (free — depends on your gateway).${showAssistContext ? " In context: the conversation the model holds now; a switch to another model sends it in one message, up to Assist carry-over tokens." : ""}">` +
+        [s.chat.freeTokens ? `${compact(s.chat.freeTokens)} assist` : "", showAssistContext ? `${compact(s.chat.assistContext)} in context` : ""].filter(Boolean).join(" · ") + `</span>`);
     }
     const share = s.credits && s.credits.limit ? Math.max(0, Math.min(1, s.credits.remaining / s.credits.limit)) : 0;
     if (s.credits) footer.push(`<span class="left" title="${s.credits.remaining.toLocaleString()} of ${s.credits.limit.toLocaleString()} left">` +
@@ -2076,7 +2076,7 @@
     { name: "fork", about: "Carry on in a copy of this chat" },
     { name: "compact", hint: "what to keep", about: "Summarise this chat now, to save tokens" },
     { name: "rename", hint: "name", about: "Rename this chat" },
-    { name: "assist", about: "Switch this chat to an Assist model (free)" },
+    { name: "assist", about: "Switch this chat to an Assist model (free — depends on gateway)" },
     { name: "tool", about: "Switch this chat to a Tool model" },
     { name: "model", hint: "name", about: "Switch this chat's model" },
     { name: "effort", hint: "low, medium or high", about: "How hard this chat thinks" },

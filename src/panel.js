@@ -1420,13 +1420,13 @@ class SolderPanel {
       headline = `This chat is about ${compact(advice.tokens)} tokens. ${name} would be sent only the newest ${compact(advice.budget)} of it.`;
       detail = `${advice.left.toLocaleString()} earlier message${advice.left === 1 ? "" : "s"} would be left out` +
         (advice.first ? ", your first request in this chat among them" : "") + `. A summary keeps what matters from them: ` +
-        `${laneOf(target, settings) === "assist" ? `${name} (unbilled)` : "the model this chat is on now"} writes it, then ${name} is sent the summary and the recent turns. (Assist carry-over tokens, in Settings → Advanced, sets how much is sent.)`;
+        `${laneOf(target, settings) === "assist" ? `${name} (Assist — free depending on your gateway)` : "the model this chat is on now"} writes it, then ${name} is sent the summary and the recent turns. (Assist carry-over tokens, in Settings → Advanced, sets how much is sent.)`;
     } else if (advice.kind === "assist-to-tool") {
       headline = `This Assist chat is about ${compact(advice.tokens)} tokens. Switching to ${name} as-is will send that history against your allowance on every step.`;
-      detail = `Summarising first uses your current Assist model (unbilled) to condense the conversation into a short recap before ${name} takes over.`;
+      detail = `Summarising first uses your current Assist model (free depending on your gateway) to condense the conversation into a short recap before ${name} takes over.`;
     } else {
       headline = `This chat is about ${compact(advice.tokens)} tokens. Starting a new ${name} session with the whole history can be slow.`;
-      detail = `Summarising first keeps the key facts, file paths and decisions in a short recap so ${name} starts faster (using the free Assist model when available).`;
+      detail = `Summarising first keeps the key facts, file paths and decisions in a short recap so ${name} starts faster (using the Assist model when available — free depending on your gateway).`;
     }
     const pick = await vscode.window.showWarningMessage(
       headline,
@@ -1753,7 +1753,7 @@ class SolderPanel {
           if (!this.models.length) return info("No models are listed yet. Check the connection (Solder: Check connection), or refresh the models from the panel's … menu.");
           const current = this.chat.model || settings.model;
           const picked = await vscode.window.showQuickPick(this.models.map((m) => ({ label: m.name, description: [m.id !== m.name ? m.id : "",
-            laneOf(m.id, settings) === "assist" ? "Assist: free, slower, no thinking level" : "", m.id === current ? "(this chat's)" : ""].filter(Boolean).join(" · "), id: m.id })),
+            laneOf(m.id, settings) === "assist" ? "Assist: free (depends on gateway), slower, no thinking level" : "", m.id === current ? "(this chat's)" : ""].filter(Boolean).join(" · "), id: m.id })),
           { title: "This chat's model", matchOnDescription: true });
           return picked ? this.onMessage({ type: "model", id: picked.id }) : undefined;
         }
@@ -2382,9 +2382,9 @@ class SolderPanel {
     const split = u.prompt || u.output ? `\nPrompt: ${(u.prompt || 0).toLocaleString()}` +
       (u.cached ? ` (${u.cached.toLocaleString()} cached, ${Math.round(u.cached / Math.max(1, u.prompt) * 100)}%)` : "") +
       ` · Output: ${(u.output || 0).toLocaleString()}` + (u.thinking ? ` (${u.thinking.toLocaleString()} thinking)` : "") : "";
-    this.statusBar.text = `$(symbol-misc) ${!tokens && unbilled ? `${compact(unbilled)} unbilled` : compact(tokens)}${left}`;
+    this.statusBar.text = `$(symbol-misc) ${!tokens && unbilled ? `${compact(unbilled)} assist` : compact(tokens)}${left}`;
     this.statusBar.tooltip = `Solder: this chat has used ${tokens.toLocaleString()} tokens` +
-      (unbilled ? ` of your allowance, and ${unbilled.toLocaleString()} on Assist models (not counted against it)` : "") +
+      (unbilled ? ` on Tool models, and ${unbilled.toLocaleString()} on Assist models (free — depends on your gateway)` : "") +
       (answer ? `, the latest answer ${answer.toLocaleString()}` : "") +
       (this.credits ? `.\n${this.credits.remaining.toLocaleString()} of ${this.credits.limit.toLocaleString()} left (${this.credits.bucket})` +
         (this.credits.resetSeconds ? `, resets in about ${Math.round(this.credits.resetSeconds / 3600)} h` : "") : "") + "." + split;

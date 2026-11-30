@@ -195,7 +195,7 @@ test("modelMenuHtml groups Tool and Assist models when both lanes exist, omits h
     { id: "model-a", name: 'Model <A>', assist: true },
   ], "model-a-tools", "model-a-tools");
   assert.match(mixed, /<div class="group" role="presentation">Tool models<\/div>/);
-  assert.match(mixed, /<div class="group" role="presentation">Assist models · free<\/div>/);
+  assert.match(mixed, /<div class="group" role="presentation">Assist models · free \(depends on gateway\)<\/div>/);
   assert.doesNotMatch(mixed, /<A>/);
   assert.match(mixed, /Model &lt;A&gt;/);
   const toolOnly = panel.modelMenuHtml([{ id: "model-a", name: "Model A", assist: false }], "model-a", "model-a");
@@ -207,12 +207,12 @@ test("footerHtml shows 'in context' only on the active lane after switching betw
   const baseChat = { tokens: 41_000, context: 13_000, freeTokens: 18_000, assistContext: 14_000, compactAt: 100_000 };
   const onTool = panel.footerHtml({ assist: false, chat: baseChat, credits: null }).html;
   assert.match(onTool, /41k spent · 13k in context/);
-  assert.match(onTool, /18k free</);
+  assert.match(onTool, /18k assist</);
   assert.equal((onTool.match(/in context/g) || []).length, 1);
 
   const onAssist = panel.footerHtml({ assist: true, chat: baseChat, credits: null }).html;
   assert.match(onAssist, /41k spent</);
-  assert.match(onAssist, /18k free · 14k in context/);
+  assert.match(onAssist, /18k assist · 14k in context/);
   assert.equal((onAssist.match(/in context/g) || []).length, 1);
 });
 

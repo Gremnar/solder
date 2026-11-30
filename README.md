@@ -220,7 +220,7 @@ What an Assist model is, and how to tell Solder which models are, is at the top:
 - **Sessions:** if your gateway keeps Assist conversations in a session, set **Assist session block** to the name of the object its responses carry it in. Solder then sends only each new message.
 - **Switching:** a chat can move between the two at any point. If your Tool models' daily allowance runs out mid-task, Solder offers to switch the chat to the Assist version of the same model and carry on.
 - **Switching a long chat to an Assist model:** when the conversation is bigger than **Assist carry-over tokens**, so the new model would be sent only its newest part, Solder asks first. **Summarise, then switch** has the model the chat is on now write a summary of it (as `/compact` does), and the new model is sent that and the recent turns; **Switch anyway** sends the newest part only. A chat that fits, or a switch to a Tool model, isn't asked about.
-- **What the footer counts:** on an Assist model it shows the tokens the chat has taken (**free**: every request's own, the conversation the model's session held included) and the conversation the model holds now (**in context**). A gateway that keeps the session reports only each new message, so these are Solder's own estimates when they're larger.
+- **What the footer counts:** on an Assist model it shows the tokens the chat has taken (**assist**: every request's own, the conversation the model's session held included — free depending on your gateway) and the conversation the model holds now (**in context**). A gateway that keeps the session reports only each new message, so these are Solder's own estimates when they're larger.
 
 ## Instructions it follows
 
@@ -236,7 +236,7 @@ Each step sends the whole chat again, so long chats cost more per step. Solder k
 - when a file is read again in the same task, it keeps the newer copy and cuts the older to a line;
 - what you attach goes whole only up to about 40,000 characters a message, and by its path past that;
 - it summarises the older part of a chat once it passes **Compact at tokens**, 100,000 by default;
-- when a Tool model has an Assist twin (see [Assist models in detail](#assist-models-in-detail)), the twin writes those summaries and the chats' titles, so they don't use your allowance and still work once it's used up.
+- when a Tool model has an Assist twin (see [Assist models in detail](#assist-models-in-detail)), the twin writes those summaries and the chats' titles — free on gateways that don't bill Assist models, so they still work once your Tool allowance is used up.
 
 Under the box, the chat shows what it has **spent** (every request added up) and how much is **in context** (what each step sends now, as your gateway counted it): older turns are summarised once that passes **Compact at tokens**. The status bar shows the allowance left when your gateway reports one. **A new chat for each new task is the cheapest habit.**
 
