@@ -561,24 +561,17 @@ function carryPieces(chat, resultText, current, from = 0) {
     start = chat.compaction.through;
   }
   const messages = chat.messages;
-  /** @type {Set<string>} calls whose long text an earlier turn's shorter form leaves out: their results say so */
-  const shortened = new Set();
   for (let i = start; i < messages.length; i++) {
     const m = messages[i];
     if (m.role === "user") {
       pieces.push({ role: "user", content: m.meta?.sent ?? m.content, index: i, must: i >= current });
     } else if (m.role === "assistant") {
       // The model's own words as it wrote them; a Tool-lane reply is shown with its calls as tool blocks.
+      // Earlier write_file/edit_file calls stay whole (never stripped via shortCall): models copy the shape of
+      // their own earlier tool blocks and send write_file without content (SIM-005).
       const text = m.meta?.raw ?? [m.content, ...(m.tool_calls || []).map(requestBlock)].filter(Boolean).join("\n\n");
       if (!String(text).trim()) continue;
-      /** @type {Piece} */
-      const piece = { role: "assistant", content: text, index: i };
-      if (i < current && m.tool_calls?.length) {
-        const calls = m.tool_calls.map((/** @type {any} */ call) => shortCall(call));
-        calls.forEach((/** @type {any} */ call, /** @type {number} */ n) => { if (call !== m.tool_calls[n]) shortened.add(call.id); });
-        if (calls.some((/** @type {any} */ call, /** @type {number} */ n) => call !== m.tool_calls[n])) piece.short = [m.content, ...calls.map(requestBlock)].filter(Boolean).join("\n\n");
-      }
-      pieces.push(piece);
+      pieces.push({ role: "assistant", content: text, index: i });
     } else if (m.role === "tool") {
       // Every tool message in a row is one batch: one user message, the closing line on the last result only.
       const at = i;
@@ -597,9 +590,8 @@ function carryPieces(chat, resultText, current, from = 0) {
       const piece = { role: "user", content: all(batch.map((t) => resultText(t))), index: at };
       if (at < current) {
         const short = all(batch.map((t) => {
-          const left = shortened.has(t.tool_call_id) ? "\n\n" + TEXTS.argumentsLeftOut : "";
-          if (t.meta?.stub || String(t.content).length <= STUB_MIN_CHARS) return resultText(t, true) + left;
-          return TEXTS.stub(t.meta?.summary || label(t)) + (t.meta?.keep ? "\n\n" + t.meta.keep : "") + left;
+          if (t.meta?.stub || String(t.content).length <= STUB_MIN_CHARS) return resultText(t, true);
+          return TEXTS.stub(t.meta?.summary || label(t)) + (t.meta?.keep ? "\n\n" + t.meta.keep : "");
         }));
         if (short !== piece.content) piece.short = short;
       }
@@ -818,6 +810,27 @@ function carryFit(setup, rendered, budget) {
 }
 
 /**
+ * How a chat would carry over to this Assist model (null when its session already holds the chat, or there's no
+ * history yet). Includes both total tokens (setup + history) and historyTokens (beyond setup, what drives cold-start
+ * bootstrap latency).
+ * @param {any} chat @param {string} model @param {{assistSessionBlock?: string, assistCarryTokens?: number}} settings
+ * @param {any} context the setup's facts @param {(message: any) => string} resultText
+ * @returns {{tokens: number, historyTokens: number, budget: number, left: number, first: boolean} | null}
+ */
+function carryEstimate(chat, model, settings, context, resultText) {
+  if (String(settings.assistSessionBlock || "").trim() && sessionHolds(chat, model)) return null;
+  // What would go, as sessionPlan would carry it over: the conversation (all of it earlier turns by then), then your next
+  // message (not typed yet: it's the small part).
+  const pieces = [...carryPieces(chat, resultText, chat.messages.length), { role: "user", content: "", index: chat.messages.length, must: true }];
+  if (pieces.length < 2) return null;
+  const budget = carryBudget(/** @type {any} */ (settings));
+  const setup = ASSIST.setup(context);
+  const fit = carryFit(setup, pieces, budget);
+  const historyTokens = Math.ceil(Math.max(0, fit.chars - setup.length) / 4);
+  return { tokens: Math.ceil(fit.chars / 4), historyTokens, budget: Math.floor(budget / 4), left: fit.left, first: !chat.compaction && fit.first };
+}
+
+/**
  * Whether a chat would lose its start if it went to this Assist model now: the conversation as it would be carried
  * over (a session belongs to the model that holds it, so another model starts with nothing), against the carry-over
  * budget. Null when nothing would be left out: it fits, or that model's session already holds the chat.
@@ -827,15 +840,9 @@ function carryFit(setup, rendered, budget) {
  *   among those left out (no summary stands in for it)
  */
 function wouldLeaveOut(chat, model, settings, context, resultText) {
-  if (String(settings.assistSessionBlock || "").trim() && sessionHolds(chat, model)) return null;
-  // What would go, as sessionPlan would carry it over: the conversation (all of it earlier turns by then), then your next
-  // message (not typed yet: it's the small part).
-  const pieces = [...carryPieces(chat, resultText, chat.messages.length), { role: "user", content: "", index: chat.messages.length, must: true }];
-  if (pieces.length < 2) return null;
-  const budget = carryBudget(/** @type {any} */ (settings));
-  const fit = carryFit(ASSIST.setup(context), pieces, budget);
-  if (!fit.left) return null;
-  return { tokens: Math.ceil(fit.chars / 4), budget: Math.floor(budget / 4), left: fit.left, first: !chat.compaction && fit.first };
+  const est = carryEstimate(chat, model, settings, context, resultText);
+  if (!est || !est.left) return null;
+  return { tokens: est.tokens, budget: est.budget, left: est.left, first: est.first };
 }
 
 /** What a carry-over holds when the setting doesn't say: tokens, at about four characters each. */
@@ -898,5 +905,5 @@ function stableJson(value) {
 }
 
 module.exports = { findRequests, parseReply, promisesAction, visibleText, draftingRequests, ALIASES, decode, salvage, pathsAsWritten, canonical, fence, resultMessage, requestBlock,
-  assistOutbound, carryPieces, carryOver, carryFit, wouldLeaveOut, stripSetup, sessionPlan, holdSession, heldThroughCut, prefixHash, canonicalOf, carryBudget, fp,
+  assistOutbound, carryPieces, carryOver, carryFit, carryEstimate, wouldLeaveOut, stripSetup, sessionPlan, holdSession, heldThroughCut, prefixHash, canonicalOf, carryBudget, fp,
   assistResult, shortCall, LONG_ARGUMENT_CHARS };

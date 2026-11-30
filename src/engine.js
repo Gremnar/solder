@@ -17,7 +17,7 @@ const { Cancelled, sessionId } = require("./gateway.js");
 const { READ_ONLY, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
-const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, wouldLeaveOut, pathsAsWritten,
+const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
   shortCall } = require("./assist.js");
 
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
@@ -76,6 +76,10 @@ const ANY_FILE = "\u0000any";
 const CUT_AT_LIMIT = "The reply reached the model's output limit before it ended. Resume asks it to carry on from there.";
 const WRAP_UP_ROUNDS = 3;
 const RETRY_DELAYS_MS = [2000];
+/** Uncompacted Assist history past this many tokens offers a free summary before switching to a billed Tool model. */
+const ASSIST_TO_TOOL_TOKENS = 15_000;
+/** Un-warmed Assist carry-over history past this many tokens offers a summary to avoid slow cold-session bootstrap. */
+const COLD_SESSION_TOKENS = 30_000;
 /** The chat is named after these answers (Alloy's rhythm: a first guess, then a better one). */
 const TITLE_AFTER = [1, 3];
 const TITLE_EXCERPT_CHARS = 1_500;
@@ -184,13 +188,14 @@ class Engine {
   /**
    * /compact: summarise the whole chat now, whatever its size; the next message starts from the summary.
    * @param {Chat} chat @param {string} [focus] what you want the summary to keep in particular
+   * @param {{summariser?: string}} [options] optional free Assist model to try first when compacting a Tool chat
    * @returns {Promise<"done" | "nothing" | "failed" | "stopped">}
    */
-  async compactNow(chat, focus = "") {
+  async compactNow(chat, focus = "", options = {}) {
     /** @type {"done" | "nothing" | "failed" | "stopped"} */
     let result = "stopped";
     await this._run(chat, async (signal) => {
-      result = await this._compactIfDue(chat, signal, chat.messages.length, { force: true, focus });
+      result = await this._compactIfDue(chat, signal, chat.messages.length, { force: true, focus, summariser: options.summariser });
     }, false);
     return result;
   }
@@ -300,6 +305,42 @@ class Engine {
     if (!model || laneOf(model, settings) !== "assist" || !chat.messages.length) return null;
     const context = (await this.host.assistContext?.(chat)) || { workspace: "" };
     return wouldLeaveOut(chat, model, settings, context, resultText);
+  }
+
+  /**
+   * Whether switching this chat to `model` warrants offering a summary first:
+   * - "overflow": target Assist model's carry-over would drop earlier messages (past assistCarryTokens);
+   * - "cold-assist": target Assist model has no live session and carrying over the whole history is large (slow bootstrap);
+   * - "assist-to-tool": moving an untrimmed Assist chat to a billed Tool model would resend its full history on every step.
+   * Null when switching directly is fast and cheap (small chat, same model, Tool → Tool, or target already holds the session).
+   * @param {Chat} chat @param {string} model
+   * @returns {Promise<{kind: "overflow", tokens: number, budget: number, left: number, first: boolean}
+   *   | {kind: "cold-assist", tokens: number, budget: number}
+   *   | {kind: "assist-to-tool", tokens: number} | null>}
+   */
+  async switchAdvice(chat, model) {
+    const settings = this.settings();
+    const current = modelOf(chat, settings);
+    if (!model || model === current || !chat.messages.length) return null;
+    const fromLane = current ? laneOf(current, settings) : "";
+    const toLane = laneOf(model, settings);
+    const since = chat.compaction ? chat.compaction.through : 0;
+    if (toLane === "assist") {
+      const context = (await this.host.assistContext?.(chat)) || { workspace: "" };
+      const est = carryEstimate(chat, model, settings, context, resultText);
+      if (!est) return null;
+      if (est.left) return { kind: "overflow", tokens: est.tokens, budget: est.budget, left: est.left, first: est.first };
+      if (chat.messages.length > since && est.historyTokens >= COLD_SESSION_TOKENS) {
+        return { kind: "cold-assist", tokens: est.historyTokens, budget: est.budget };
+      }
+      return null;
+    }
+    if (fromLane === "assist" && toLane === "tool") {
+      if (chat.messages.length - since < 2) return null;
+      const tokens = Math.round(chat.messages.slice(since).reduce((sum, m) => sum + sizeOf(m), 0) * (chat.tokenRatio || 1));
+      if (tokens >= ASSIST_TO_TOOL_TOKENS) return { kind: "assist-to-tool", tokens };
+    }
+    return null;
   }
 
   /** @param {Chat} chat @param {(signal: AbortSignal) => Promise<void>} start */
@@ -873,7 +914,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * If the summary request fails, the chat goes on as it is: compaction only saves tokens.
    * With `force` (/compact) it runs whatever the size, keeps nothing word for word, and can be told what to keep.
    * @param {Chat} chat @param {AbortSignal} signal @param {number} limit
-   * @param {{force?: boolean, focus?: string}} [options]
+   * @param {{force?: boolean, focus?: string, summariser?: string}} [options]
    * @returns {Promise<"done" | "skipped" | "nothing" | "failed">}
    */
   async _compactIfDue(chat, signal, limit, options = {}) {
@@ -918,12 +959,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         ? this._patient(chat, { model: modelOf(chat, settings), signal, assist: true, stream: false, messages: [{ role: "user", content: ask }] }, true)
         : this._patient(chat, { model: modelOf(chat, settings), signal, effort: "low", messages: [
           { role: "system", content: TEXTS.compactionSystem }, { role: "user", content: ask }] }, true);
-      const twin = assistLane ? "" : twinOf(modelOf(chat, settings), settings);
-      if (twin) {
+      const preferred = !assistLane && options.summariser && laneOf(options.summariser, settings) === "assist"
+        && (!settings.modelAllowed || settings.modelAllowed(options.summariser)) ? String(options.summariser) : "";
+      const freeModels = assistLane ? [] : [...new Set([preferred, twinOf(modelOf(chat, settings), settings)].filter(Boolean))];
+      for (const candidate of freeModels) {
         try {
-          reply = await this._patient(chat, { model: twin, signal, assist: true, stream: false, messages: [{ role: "user", content: ask }] }, true);
+          reply = await this._patient(chat, { model: candidate, signal, assist: true, stream: false, messages: [{ role: "user", content: ask }] }, true);
           freeSide = true;
           if (!String(reply.content || "").trim()) reply = null;
+          else break;
         } catch (error) {
           if (error instanceof Cancelled || signal.aborted) throw error;
           reply = null;
@@ -1662,4 +1706,4 @@ function sleep(ms, signal) {
 }
 
 module.exports = { Engine, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
-  estimateMessages, effortOf, KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS };
+  estimateMessages, effortOf, KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, ASSIST_TO_TOOL_TOKENS, COLD_SESSION_TOKENS };

@@ -373,3 +373,58 @@ test("assist: a switch is checked for what it would leave out; a Tool model, or 
   assert.equal(await engine.leftOutBySwitch(Engine.newChat(), "model-b"), null);
   } finally { gw.close(); }
 });
+
+test("switchAdvice: warns on overflow, large cold Assist carry-over, and large Assist → Tool; silent on small, live-session, or Tool → Tool switches", async () => {
+  const { gw, engine } = await setup();
+  try {
+    // About 40k tokens of history (within default 200k carry-over, above both 15k Assist→Tool and 30k cold-Assist thresholds).
+    const big = Engine.newChat();
+    big.model = "model-a-tools";
+    for (let turn = 0; turn < 20; turn++) big.messages.push({ role: "user", content: "q".repeat(300) }, { role: "assistant", content: "a".repeat(7700) });
+
+    // Tool → Tool: never warns.
+    assert.equal(await engine.switchAdvice(big, "model-z-tools"), null);
+    // Tool → cold Assist (fits in 200k, >30k history): cold-assist warning.
+    const cold = await engine.switchAdvice(big, "model-b");
+    assert.equal(cold?.kind, "cold-assist");
+    assert.ok(cold && cold.tokens >= 30_000, JSON.stringify(cold));
+    // Once model-b already holds the live session, switching back to model-b is silent.
+    const { prefixHash } = require("../src/assist.js");
+    big.assist = { model: "model-b", fields: { session: "s1", token: "t1" }, held: big.messages.length, heldHash: prefixHash(big.messages, big.messages.length), told: "x", usedAt: Date.now() };
+    assert.equal(await engine.switchAdvice(big, "model-b"), null, "live session needs no summary");
+    // Assist → Tool on the same large chat: assist-to-tool warning.
+    big.model = "model-b";
+    const toTool = await engine.switchAdvice(big, "model-a-tools");
+    assert.equal(toTool?.kind, "assist-to-tool");
+    assert.ok(toTool && toTool.tokens >= 15_000, JSON.stringify(toTool));
+    // After compaction, both directions are silent.
+    big.compaction = { through: big.messages.length, summary: "Compact summary." };
+    assert.equal(await engine.switchAdvice(big, "model-a-tools"), null);
+    assert.equal(await engine.switchAdvice(big, "model-c"), null);
+    // Small Assist chat → Tool: silent.
+    const small = Engine.newChat();
+    small.model = "model-b";
+    small.messages.push({ role: "user", content: "hi" }, { role: "assistant", content: "hello" });
+    assert.equal(await engine.switchAdvice(small, "model-a-tools"), null);
+    // Overflow takes precedence over cold-assist when carry-over exceeds assistCarryTokens.
+    big.compaction = null;
+    big.assist = null;
+    engine.settings = () => ({ model: "model-a", compactAt: 100_000, maxRounds: 10, toolModels: "-tools$", assistSessionBlock: "test_session", assistCarryTokens: 20_000 });
+    const over = await engine.switchAdvice(big, "model-c");
+    assert.equal(over?.kind, "overflow");
+  } finally { gw.close(); }
+});
+
+test("compactNow with options.summariser uses the free target Assist model even when it isn't the twin", async () => {
+  const { gw, engine } = await setup();
+  try {
+    const chat = Engine.newChat();
+    chat.model = "model-a-tools";
+    chat.messages.push({ role: "user", content: "Find the bug" }, { role: "assistant", content: "Found it in app.js." });
+    const result = await engine.compactNow(chat, "", { summariser: "other-assist" });
+    assert.equal(result, "done");
+    assert.equal(gw.requests.at(-1).payload.model, "other-assist", "summarised on the free target Assist model");
+    assert.equal(gw.requests.at(-1).payload.stream, false, "side request didn't stream");
+    assert.equal(chat.usage.tokens, 0, "cost zero Tool allowance");
+  } finally { gw.close(); }
+});

@@ -53,20 +53,23 @@ const carried = (/** @type {any} */ c, /** @type {any} */ settings) => {
   return { plan, text: plan.messages[0].content };
 };
 
-test("carry-over: too long, earlier turns are shortened first (their long write texts and results), and nothing else is left out", () => {
+test("carry-over: too long, earlier long results shorten to stand-ins first while earlier write calls stay whole (never stripped)", () => {
   const c = chat();
-  const { text } = carried(c, budget(9_000));
+  // Budget fits the intact 20k write + stubbed 10k read, not both whole (30k+).
+  const { text } = carried(c, budget(26_000));
   assert.ok(!/earlier messages? (is|are) left out here/.test(text), "no message left out");
-  assert.ok(!text.includes("W".repeat(100)), "the earlier write's text isn't sent again");
-  assert.ok(text.includes('"tool":"write_file"') && text.includes('"path":"big.js"'), "the request itself is still there");
-  assert.ok(text.includes(assistText(TEXTS.argumentsLeftOut)), "its result says its text was left out");
+  assert.ok(text.includes("W".repeat(20_000)), "the earlier write stays whole so the model never mimics a content-less write_file");
   assert.ok(!text.includes("O".repeat(100)) && text.includes(TEXTS.stub("Read old.js · 300 lines")), "the earlier long result is a stand-in");
   assert.ok(text.includes("KEEP-THE-SKILL") && text.includes("FIRST-REQUEST") && text.endsWith("CURRENT-REQUEST: fix c.js"));
+  // Tighter budget than the 20k write: drops the old write turn whole instead of emitting a stripped write_file block.
+  const tight = carried(chat(), budget(9_000)).text;
+  assert.ok(!tight.includes('"tool":"write_file"'), "dropped whole, never stripped to a content-less write_file block");
+  assert.ok(tight.includes("KEEP-THE-SKILL") && tight.endsWith("CURRENT-REQUEST: fix c.js"));
   // Room for all of it: sent whole, as ever.
   const whole = carried(chat(), budget(100_000)).text;
   assert.ok(whole.includes("W".repeat(20_000)) && whole.includes("O".repeat(10_000)));
-  // wouldLeaveOut agrees: shortened, nothing is left out.
-  assert.equal(wouldLeaveOut(chat({ endWithAnswer: true }), "model-b", budget(9_000), context, resultText), null);
+  // wouldLeaveOut agrees: shortened results fit without dropping anything.
+  assert.equal(wouldLeaveOut(chat({ endWithAnswer: true }), "model-b", budget(26_000), context, resultText), null);
 });
 
 test("carry-over: the task's own request, its steers and kept skills stay, while the oldest and the task's big reads go", () => {

@@ -343,7 +343,7 @@ async function main() {
       const ask = stub(own.window, "showWarningMessage", async (text, options, ...buttons) => { warnings.push({ text: String(text), detail: options?.detail || "", buttons }); return reply; });
       const realCompact = panel.engine.compactNow;
       const compacted = [];
-      panel.engine.compactNow = async (chat) => { compacted.push(chat.id); chat.compaction = { summary: "SUMMARY", through: chat.messages.length }; return "done"; };
+      panel.engine.compactNow = async (chat, _focus, opts) => { compacted.push({ id: chat.id, summariser: opts?.summariser || "" }); chat.compaction = { summary: "SUMMARY", through: chat.messages.length }; return "done"; };
       await raw().update("toolModels", "-tools$", vscode.ConfigurationTarget.Global);
       await raw().update("assistCarryTokens", 20000, vscode.ConfigurationTarget.Global);
       panel.models = [{ id: "model-a-tools", name: "Model A" }, { id: "model-b", name: "Model B" }, { id: "model-c", name: "Model C" }];
@@ -360,16 +360,28 @@ async function main() {
         check("... and closing the question leaves the chat on its model", long.model === "model-b" && !compacted.length, long.model);
         reply = "Summarise, then switch";
         await panel.onMessage({ type: "model", id: "model-c" });
-        check("Summarise, then switch: the chat is summarised by the model it's on, then switched", compacted.length === 1 && long.model === "model-c", [compacted, long.model]);
+        check("Summarise, then switch: the chat is summarised by the free target Assist model, then switched", compacted.length === 1 && compacted[0].summariser === "model-c" && long.model === "model-c", [compacted, long.model]);
         reply = undefined;
         warnings.length = 0;
         long.compaction = null;
+        long.model = "model-b";
+        reply = "Switch anyway";
         await panel.onMessage({ type: "model", id: "model-a-tools" });
-        check("a Tool model isn't asked about: it's sent the whole chat, trimmed and summarised as ever", warnings.length === 0 && long.model === "model-a-tools");
+        check("a large Assist chat moved to a Tool model: offers a free summary first, and Switch anyway goes ahead",
+          warnings.length === 1 && /Assist chat is about 8\dk tokens/.test(warnings[0].text) && /allowance on every step/.test(warnings[0].text) && long.model === "model-a-tools", [warnings[0], long.model]);
+        warnings.length = 0;
+        long.model = "model-a-tools";
+        await raw().update("assistCarryTokens", 200000, vscode.ConfigurationTarget.Global);
+        reply = "Summarise, then switch";
+        await panel.onMessage({ type: "model", id: "model-c" });
+        check("a large Tool chat moved to a cold Assist model (within budget): warns about slow start and summarises on the target Assist model",
+          warnings.length === 1 && /can be slow/.test(warnings[0].text) && compacted.length === 2 && compacted[1].summariser === "model-c" && long.model === "model-c", [warnings[0], compacted, long.model]);
+        await raw().update("assistCarryTokens", 20000, vscode.ConfigurationTarget.Global);
+        long.compaction = null;
         long.model = "model-b";
         reply = "Switch anyway";
         await panel.onMessage({ type: "model", id: "model-c" });
-        check("Switch anyway switches, unsummarised", long.model === "model-c" && !long.compaction && compacted.length === 1);
+        check("Switch anyway switches, unsummarised", long.model === "model-c" && !long.compaction && compacted.length === 2);
         const small = Engine.newChat();
         small.model = "model-b";
         small.messages.push({ role: "user", content: "hello" }, { role: "assistant", content: "hi" });
@@ -377,6 +389,8 @@ async function main() {
         warnings.length = 0;
         await panel.onMessage({ type: "model", id: "model-c" });
         check("a chat that fits is switched without a question", warnings.length === 0 && small.model === "model-c");
+        await panel.onMessage({ type: "model", id: "model-a-tools" });
+        check("a small Assist chat moved to a Tool model switches without a question", warnings.length === 0 && small.model === "model-a-tools");
       } finally {
         ask();
         panel.engine.compactNow = realCompact;

@@ -80,7 +80,7 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
 - **Failure mode:** To save tokens on multi-turn chats, earlier tasks' `write_file`/`edit_file` calls were sent with long `content`/`old_text`/`new_text` deleted (with `TEXTS.argumentsLeftOut` on the tool result). Some models copied the shape of their own earlier tool calls and sent new `write_file` calls with no `content`, failing and burning round trips.
 - **Change & rationale:** Set `SHORTEN_EARLIER_CALLS = false` in `src/engine.js`; rely on compaction to bound long chats instead. Kept `standInArgument()` safety guard in `src/engine.js` so legacy stand-in strings can never be written into files.
 - **Predicted vs. measured:** On `big-writes` (4 runs each): shortened = **0/4 pass** (8.5 req, ~33k input tokens); sent whole = **4/4 pass** (6 req, ~25k input tokens).
-- **Revisit when:** Note that `src/assist.js` (`carryPieces`) still calls `shortCall()` when shortening an over-budget Assist carry-over—audit and remove/test that before relying heavily on large Assist carry-overs.
+- **Revisit when:** Resolved on Assist lane too in `SIM-010` (`src/assist.js` no longer calls `shortCall()` in `carryPieces`).
 
 ### SIM-006 — Assist-lane promised-action nudge and partial-cut recovery (2026-11-23, 2026-11-26)
 - **Scope:** Model-specific workaround / Assist-lane reliability
@@ -121,3 +121,23 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
   - `default` (omitted): **287.4k tokens / 43.0 req** (**+53% vs `low`**; e.g., `walkthrough` 119.7k vs 55.2k, `skill-plan` 47.6k vs 25.1k)
   - `high`: **293.3k tokens / 49.0 req** (+57%)
 - **Revisit when:** If a future model/endpoint rejects `reasoning_effort: "low"` or adds a cheaper usable tier (such as `minimal`), test before changing the default.
+
+### SIM-010 — Remove `shortCall()` from Assist carry-over (2026-11-29)
+- **Scope:** Model-specific workaround / cross-lane consistency
+- **Lane:** Assist
+- **Status:** Kept
+- **Failure mode:** `SIM-005` proved that stripping `content`/`old_text`/`new_text` from earlier `write_file`/`edit_file` calls caused models to mimic the stripped shape and emit `write_file` without `content` (`0/4` vs `4/4`). Tool lane had disabled `SHORTEN_EARLIER_CALLS`, but `src/assist.js` (`carryPieces`) still ran `shortCall()` when shortening over-budget carry-overs, emitting incomplete ` ```tool ` blocks into the transcript.
+- **Change & rationale:** Stopped calling `shortCall()` in `carryPieces` (`src/assist.js`). Earlier long tool *results* (`> 2,000` chars) still shorten to stand-ins (`TEXTS.stub`), and if a carry-over is still past `assistCarryTokens`, oldest whole turns drop cleanly instead of presenting malformed tool blocks.
+- **Predicted vs. measured:** Eliminates call-shape mimicry in Assist carry-overs while keeping result-shortening savings intact; verified by unit tests in `test/assist-step2.test.js`.
+- **Revisit when:** Never reintroduce stripped ` ```tool ` blocks; if earlier write sizes ever matter in carry-over, replace the block with plain prose outside any tool fence and live-test on `big-writes`.
+
+### SIM-011 — Two-way cross-lane handoff and free-target summarisation (2026-11-29)
+- **Scope:** Cost / quota tuning + latency ergonomics
+- **Lane:** Both
+- **Status:** Kept
+- **Failure mode:** Switching lanes had two hidden penalties:
+  1. **Assist → Tool:** Assist chats are never auto-trimmed, so moving a long Assist exploration chat to a billed Tool model dumped the entire raw history into every subsequent Tool step.
+  2. **Tool → cold Assist:** Switching a medium-to-large chat (30k–190k tokens) into an un-warmed Assist session fell below the 200k `assistCarryTokens` warning threshold, silently sending a huge cold carry-over that triggered long session-bootstrap latency. Also, when a Tool allowance hit 0 and the user chose **Summarise, then switch** to an Assist model whose id didn't match `assistTwin`, compaction fell back to the exhausted Tool model.
+- **Change & rationale:** Added `carryEstimate` (`src/assist.js`), `switchAdvice()` and optional `options.summariser` on `compactNow()` (`src/engine.js`), and wired all three switch advisories (`overflow`, `assist-to-tool` at `>= 15k` uncompacted tokens, `cold-assist` at `>= 30k` un-warmed carry-over tokens) into `confirmSwitch()` (`src/panel.js`). When switching to an Assist model, `compactNow` tries the target Assist model (unbilled) first.
+- **Predicted vs. measured:** Small chats and live-session switches stay zero-prompt; large Assist → Tool switches condense free on the Assist model before billing Tool tokens, and large cold Assist switches condense before bootstrapping. Verified via unit tests (`test/assist-engine.test.js`, `test/engine.test.js`) and real VS Code checks (`check/hardening.js`).
+- **Revisit when:** Tune `ASSIST_TO_TOOL_TOKENS` (15k) and `COLD_SESSION_TOKENS` (30k) based on real-world cold-start timings or if a gateway begins discounting cached prompt prefixes.

@@ -1343,31 +1343,44 @@ class SolderPanel {
   }
 
   /**
-   * Before a chat moves to another model: when that's an Assist model that would be sent only the newest part of a long
-   * conversation (its start, your first request among it, left out), ask first, and offer to summarise it with the
-   * model it's on now. True to go ahead with the switch; false to leave the chat as it is.
+   * Before a chat moves to another model: offer to summarise first when switching would drop the start of an Assist
+   * carry-over ("overflow"), carry a large history into a cold Assist session ("cold-assist"), or carry a large
+   * untrimmed Assist chat into a billed Tool model ("assist-to-tool"). True to go ahead; false to stay as it is.
    * @param {any} chat @param {string} target
    */
   async confirmSwitch(chat, target) {
     const settings = this.settings();
     const current = String(chat.model || settings.model || "");
     if (!target || target === current) return true;
-    let left;
-    try { left = await this.engine.leftOutBySwitch(chat, target); } catch { return true; }
-    if (!left) return true;
+    let advice;
+    try { advice = await this.engine.switchAdvice(chat, target); } catch { return true; }
+    if (!advice) return true;
     const name = this.models.find((m) => m.id === target)?.name || target;
     const SUMMARISE = "Summarise, then switch";
+    let headline = "";
+    let detail = "";
+    if (advice.kind === "overflow") {
+      headline = `This chat is about ${compact(advice.tokens)} tokens. ${name} would be sent only the newest ${compact(advice.budget)} of it.`;
+      detail = `${advice.left.toLocaleString()} earlier message${advice.left === 1 ? "" : "s"} would be left out` +
+        (advice.first ? ", your first request in this chat among them" : "") + `. A summary keeps what matters from them: the model this chat is on now ` +
+        `writes it, then ${name} is sent the summary and the recent turns. (Assist carry-over tokens, in Settings → Advanced, sets how much is sent.)`;
+    } else if (advice.kind === "assist-to-tool") {
+      headline = `This Assist chat is about ${compact(advice.tokens)} tokens. Switching to ${name} as-is will send that history against your allowance on every step.`;
+      detail = `Summarising first uses your current Assist model (unbilled) to condense the conversation into a short recap before ${name} takes over.`;
+    } else {
+      headline = `This chat is about ${compact(advice.tokens)} tokens. Starting a new ${name} session with the whole history can be slow.`;
+      detail = `Summarising first keeps the key facts, file paths and decisions in a short recap so ${name} starts faster (using the free Assist model when available).`;
+    }
     const pick = await vscode.window.showWarningMessage(
-      `This chat is about ${compact(left.tokens)} tokens. ${name} would be sent only the newest ${compact(left.budget)} of it.`,
-      { modal: true, detail: `${left.left.toLocaleString()} earlier message${left.left === 1 ? "" : "s"} would be left out` +
-        (left.first ? ", your first request in this chat among them" : "") + `. A summary keeps what matters from them: the model this chat is on now ` +
-        `writes it, then ${name} is sent the summary and the recent turns. (Assist carry-over tokens, in Settings → Advanced, sets how much is sent.)` },
+      headline,
+      { modal: true, detail },
       ...(this.engine.busy ? [] : [SUMMARISE]), "Switch anyway"); // a summary waits its turn while Solder works in another chat
     if (pick === "Switch anyway") return true;
     if (pick !== SUMMARISE) return false;
     this.error = null;
     this.compactProblem = "";
-    const result = await this.engine.compactNow(chat);
+    const summariser = laneOf(target, settings) === "assist" ? target : "";
+    const result = await this.engine.compactNow(chat, "", summariser ? { summariser } : {});
     if (result === "done" || result === "nothing") return true;
     vscode.window.showWarningMessage(`Couldn't summarise this chat${this.compactProblem ? ` (${this.compactProblem})` : ""}, so it's still on ${current || "its model"}. ` +
       `Switch again to go ahead without a summary.`);
