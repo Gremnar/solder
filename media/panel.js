@@ -1025,12 +1025,22 @@
     }
     // no entrance: an answer arrives word by word, through the fade-in
     if (item.kind === "answer") return `<div class="answer${item.incomplete ? " incomplete" : ""}">${renderedOnce(item.text)}</div>`;
-    if (item.kind === "note") return `<div class="note" data-enter="${key}">${escape(item.text)}</div>`;
+    if (item.kind === "note") {
+      if (item.summary) {
+        const nkey = (state?.chat?.id || "") + "|" + key;
+        return `<details class="note-fold" data-enter="${key}" data-note="${escape(key)}"${notesOpen.has(nkey) ? " open" : ""}>` +
+          `<summary class="note" title="Click to read the summary kept for this chat"><span class="note-label">${escape(item.text)}</span>${ICONS.more}</summary>` +
+          `<div class="note-body answer">${renderedOnce(item.summary)}</div></details>`;
+      }
+      return `<div class="note" data-enter="${key}">${escape(item.text)}</div>`;
+    }
     return "";
   }
 
   /** Turns you've opened (by chat and turn): they stay open when the chat is redrawn. */
   const openTurns = new Set();
+  /** Compaction dividers you've opened (by chat and note key): they stay open when the chat is redrawn. */
+  const notesOpen = new Set();
 
   /**
    * A finished turn's steps as one row: how many, how many changed something, how long; click to see them (Review and
@@ -1267,15 +1277,13 @@
     }
     // model
     const model = state.models.find((/** @type {any} */ m) => m.id === state.model);
-    $("model-name").textContent = (model ? model.name : state.model || "Choose a model") + (state.assist ? " · Assist" : "");
+    $("model-name").textContent = model ? model.name : state.model || "Choose a model";
+    $("model-tag").textContent = state.assist ? "Assist" : "";
+    $("model-tag").classList.toggle("hidden", !state.assist);
     const locks = state.locks || {};
     /** @type {HTMLButtonElement} */ ($("model-button")).disabled = !!locks.model;
-    $("model-button").title = locks.model ? "Set by your organization" : "Model";
-    const models = state.models.length
-      ? state.models.map((/** @type {any} */ m) => `<button role="menuitemradio" aria-checked="${m.id === state.model}" tabindex="-1" data-model="${escape(m.id)}" class="${m.id === state.model ? "active" : ""}">` +
-        `<span>${escape(m.name)}${m.assist ? ` <span class="tag" title="Assist: doesn't use your allowance, and a message may take more steps. Each step is a few seconds slower, and there's no thinking level.">Assist</span>` : ""}</span>` +
-        `${m.name !== m.id ? `<span class="grey">${escape(m.id)}</span>` : ""}${m.id === state.defaultModel ? `<span class="grey" title="New chats start on it. Right-click a model to change it.">default</span>` : ""}</button>`).join("")
-      : `<div class="empty" role="menuitem" aria-disabled="true" tabindex="-1">No models listed.</div>`;
+    $("model-button").title = locks.model ? "Set by your organization" : state.assist ? "Model (Assist: free, no thinking level)" : "Model";
+    const models = modelMenuHtml(state.models, state.model, state.defaultModel);
     if (models !== shownModels) { shownModels = models; $("model-menu").innerHTML = models; } // an open menu doesn't flicker
     // effort (Assist models take no thinking level)
     $("effort").classList.toggle("hidden", !!state.assist);
@@ -1291,21 +1299,48 @@
     $("send").classList.toggle("idle", !input.value.trim());
     $("send").title = state.busy ? "Send with the next step (Enter)" : "Send (Enter)";
     // footer
-    const footer = [];
-    // What the chat has spent, and how big it is now (its last request, as the gateway counted it): it's summarised once
-    // that passes Compact at. One item: "41k spent · 13k in context".
-    if (state.chat.tokens || state.chat.context) {
-      footer.push(`<span title="Spent: tokens over all this chat's requests. In context: what each step sends now; older turns are summarised past ${Number(state.chat.compactAt).toLocaleString()}.">` +
-        [state.chat.tokens ? `${compact(state.chat.tokens)} spent` : "", state.chat.context ? `${compact(state.chat.context)} in context` : ""].filter(Boolean).join(" · ") + `</span>`);
-    }
-    // On an Assist model: what it has taken in over the chat (free), and the conversation its session holds now.
-    if (state.chat.freeTokens) footer.push(`<span title="Free: tokens on Assist models over all this chat's requests, the conversation each one held included. They don't use the allowance.${state.assist ? " In context: the conversation the model holds now; a switch to another model sends it in one message, up to Assist carry-over tokens." : ""}">` +
-      [`${compact(state.chat.freeTokens)} free`, state.assist && state.chat.assistContext ? `${compact(state.chat.assistContext)} in context` : ""].filter(Boolean).join(" · ") + `</span>`);
-    const share = state.credits && state.credits.limit ? Math.max(0, Math.min(1, state.credits.remaining / state.credits.limit)) : 0;
-    if (state.credits) footer.push(`<span class="left" title="${state.credits.remaining.toLocaleString()} of ${state.credits.limit.toLocaleString()} left">` +
-      `${state.credits.limit ? `<span class="meter${share < 0.15 ? " low" : ""}"></span>` : ""}${compact(state.credits.remaining)} left</span>`);
-    $("footer").innerHTML = footer.join("");
+    const { html: footHtml, share } = footerHtml(state);
+    $("footer").innerHTML = footHtml;
     /** @type {HTMLElement | null} */ (document.querySelector("#footer .meter"))?.style.setProperty("--fill", share.toFixed(3));
+  }
+
+  /**
+   * The model picker's menu HTML. When both Tool and Assist models are offered, groups them under clear headers
+   * (role="presentation", skipped by arrow-key menu navigation). @param {any[]} list @param {string} current @param {string} defaultModel
+   */
+  function modelMenuHtml(list, current, defaultModel) {
+    if (!list.length) return `<div class="empty" role="menuitem" aria-disabled="true" tabindex="-1">No models listed.</div>`;
+    const row = (/** @type {any} */ m) => `<button role="menuitemradio" aria-checked="${m.id === current}" tabindex="-1" data-model="${escape(m.id)}" class="${m.id === current ? "active" : ""}">` +
+      `<span>${escape(m.name)}${m.assist ? ` <span class="tag" title="Assist: doesn't use your allowance, and a message may take more steps. Each step is a few seconds slower, and there's no thinking level.">Assist</span>` : ""}</span>` +
+      `${m.name !== m.id ? `<span class="grey">${escape(m.id)}</span>` : ""}${m.id === defaultModel ? `<span class="grey" title="New chats start on it. Right-click a model to change it.">default</span>` : ""}</button>`;
+    const tool = list.filter((m) => !m.assist);
+    const assist = list.filter((m) => m.assist);
+    if (!tool.length || !assist.length) return list.map(row).join("");
+    return `<div class="group" role="presentation">Tool models</div>` + tool.map(row).join("") +
+      `<div class="group" role="presentation">Assist models · free</div>` + assist.map(row).join("");
+  }
+
+  /**
+   * The footer under the composer: token spend, active lane's live context size, and remaining allowance meter.
+   * Only the active lane displays "in context", avoiding duplicate labels after switching lanes mid-chat.
+   * @param {any} s
+   */
+  function footerHtml(s) {
+    const footer = [];
+    const showToolContext = !s.assist && s.chat.context;
+    if (s.chat.tokens || showToolContext) {
+      footer.push(`<span title="Spent: tokens over all this chat's requests.${showToolContext ? ` In context: what each step sends now; older turns are summarised past ${Number(s.chat.compactAt).toLocaleString()}.` : ""}">` +
+        [s.chat.tokens ? `${compact(s.chat.tokens)} spent` : "", showToolContext ? `${compact(s.chat.context)} in context` : ""].filter(Boolean).join(" · ") + `</span>`);
+    }
+    const showAssistContext = !!(s.assist && s.chat.assistContext);
+    if (s.chat.freeTokens || showAssistContext) {
+      footer.push(`<span title="Free: tokens on Assist models over all this chat's requests, the conversation each one held included. They don't use the allowance.${showAssistContext ? " In context: the conversation the model holds now; a switch to another model sends it in one message, up to Assist carry-over tokens." : ""}">` +
+        [s.chat.freeTokens ? `${compact(s.chat.freeTokens)} free` : "", showAssistContext ? `${compact(s.chat.assistContext)} in context` : ""].filter(Boolean).join(" · ") + `</span>`);
+    }
+    const share = s.credits && s.credits.limit ? Math.max(0, Math.min(1, s.credits.remaining / s.credits.limit)) : 0;
+    if (s.credits) footer.push(`<span class="left" title="${s.credits.remaining.toLocaleString()} of ${s.credits.limit.toLocaleString()} left">` +
+      `${s.credits.limit ? `<span class="meter${share < 0.15 ? " low" : ""}"></span>` : ""}${compact(s.credits.remaining)} left</span>`);
+    return { html: footer.join(""), share };
   }
 
   /** A finished step's time: "1.4s", "12s", "1:05". @param {number} ms */
@@ -1790,9 +1825,14 @@
     const el = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (event.target).closest("[data-ppage]"));
     if (el) vscode.postMessage({ type: "projects", path: el.dataset.ppage });
   });
-  // A skill opened to read stays open when the page is redrawn.
+  // A skill or compaction summary opened to read stays open when the page is redrawn.
   transcript.addEventListener("toggle", (event) => {
     const el = /** @type {HTMLDetailsElement} */ (event.target);
+    if (el.dataset?.note && state?.chat?.id) {
+      const key = state.chat.id + "|" + el.dataset.note;
+      if (el.open) notesOpen.add(key); else notesOpen.delete(key);
+      return;
+    }
     const page = state?.projects?.page?.path;
     if (!page || !el.dataset?.pskill) return;
     const key = page + "|" + el.dataset.pskill;
@@ -1983,11 +2023,18 @@
   window.addEventListener("message", (event) => {
     const message = event.data;
     if (message.type === "state") {
-      // While words are still appearing, the next state (the finished answer, the next step) waits. Not when another
-      // screen is involved, though: opening Settings, the guided setup or Projects, working in one, and coming back all
-      // happen at once (they waited for the reply to finish, so Settings couldn't be opened while one streamed).
+      // While words are still appearing, the next state (the finished answer, the next step) waits — except when
+      // another screen opens/closes, or an approval card / error needs attention right away.
       const screen = (/** @type {any} */ s) => !!(s.setup || s.settings || s.projects);
-      if (reveal.timer && state && message.chat.id === state.chat.id && !screen(message) && !screen(state)) { reveal.pending = message; return; }
+      const urgent = (message.approvals && message.approvals.length > 0) || !!message.error;
+      if (reveal.timer && state && message.chat.id === state.chat.id && !screen(message) && !screen(state)) {
+        if (!urgent) { reveal.pending = message; return; }
+        clearTimeout(reveal.timer);
+        reveal.timer = null;
+        reveal.pending = null;
+        reveal.spans = [];
+        if (message.live) { reveal.received = message.live; reveal.shown = message.live; reveal.buffer = ""; }
+      }
       applyState(message);
     } else if (message.type === "live" && state) {
       if (!message.text.startsWith(reveal.received)) {
@@ -2029,6 +2076,8 @@
     { name: "fork", about: "Carry on in a copy of this chat" },
     { name: "compact", hint: "what to keep", about: "Summarise this chat now, to save tokens" },
     { name: "rename", hint: "name", about: "Rename this chat" },
+    { name: "assist", about: "Switch this chat to an Assist model (free)" },
+    { name: "tool", about: "Switch this chat to a Tool model" },
     { name: "model", hint: "name", about: "Switch this chat's model" },
     { name: "effort", hint: "low, medium or high", about: "How hard this chat thinks" },
     { name: "review", about: "Review what's changed since the last commit" },
@@ -2389,5 +2438,6 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
+  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml,
+    projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

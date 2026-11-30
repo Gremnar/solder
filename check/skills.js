@@ -334,9 +334,22 @@ async function main() {
     await panel.onMessage({ type: "settingsScreen", action: "moveModel", name: "model-a", index: 1 });
     check("moving one makes it an Assist model, saved as the Assist models list", JSON.stringify(settings().get("assistModels")) === JSON.stringify(["model-a"])
       && panel.settingsScreen.view.kinds.find((m) => m.id === "model-a").assist === true, settings().get("assistModels"));
-    const { laneOf, assistTwin } = require(path.join(REPO, "src", "lanes.js"));
-    check("... which the engine follows, with model-a as the Tool model's twin", laneOf("model-a", panel.settings()) === "assist" && laneOf("model-a-tools", panel.settings()) === "tool"
-      && assistTwin("model-a-tools", panel.settings(), ["model-a", "model-a-tools"]) === "model-a");
+    const { laneOf, assistTwin, toolTwin } = require(path.join(REPO, "src", "lanes.js"));
+    check("... which the engine follows, with model-a as the Tool model's twin (and model-a-tools as its inverse)", laneOf("model-a", panel.settings()) === "assist" && laneOf("model-a-tools", panel.settings()) === "tool"
+      && assistTwin("model-a-tools", panel.settings(), ["model-a", "model-a-tools"]) === "model-a"
+      && toolTwin("model-a", panel.settings(), ["model-a", "model-a-tools"]) === "model-a-tools");
+    panel.chat.model = "model-a-tools";
+    await panel.onMessage({ type: "command", name: "assist", arg: "" });
+    check("/assist switches the chat to its Assist twin", panel.chat.model === "model-a", panel.chat.model);
+    await panel.onMessage({ type: "command", name: "assist", arg: "" });
+    check("/assist when already on Assist says so without switching", panel.chat.model === "model-a" && /already on an Assist model/.test(told[told.length - 1] || ""), told[told.length - 1]);
+    await panel.onMessage({ type: "command", name: "tool", arg: "" });
+    check("/tool switches the chat back to its Tool twin", panel.chat.model === "model-a-tools", panel.chat.model);
+    panel.chat.compaction = { through: 0, summary: "Summary text kept." };
+    const compactNote = panel.items().items.find((it) => it.kind === "note");
+    check("compaction divider carries its summary for inline inspection", compactNote && compactNote.summary === "Summary text kept.", compactNote);
+    panel.chat.compaction = null;
+    panel.chat.model = "";
     await panel.onMessage({ type: "settingsScreen", action: "moveModel", name: "model-a", index: 0 });
     check("... and back", (settings().get("assistModels") || []).length === 0, settings().get("assistModels"));
     await settings().update("assistModels", undefined, vscode.ConfigurationTarget.Global);

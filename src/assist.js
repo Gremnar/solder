@@ -458,7 +458,7 @@ const DONE_WORDS = /^(?:done|saved|updated|fixed|changed|renamed|added|removed|c
 /** "I'll inspect…", "Let me first check…": what it says it will do next in the workspace. */
 const WILL_ACT = /\b(?:i'll|i will|let me|i'm going to|i am going to|next i'll|now i'll)(?:\s+[\w-]+){0,3}?\s+(?:inspect|read|check|look|locate|find|search|open|edit|update|change|add|rename|fix|write|create|move|remove|apply|implement|make)\b/i;
 /** Waiting on you (an offer, or something you're asked to do first), not a step it means to take now. */
-const OFFER = /\b(?:if you|let me know|want me|would you|you'd like|happy to)\b/i;
+const OFFER = /\b(?:if you|when you(?:'re| are) ready|once you|just say|let me know|want me|would you|you'd like|happy to)\b/i;
 
 /**
  * Whether an Assist reply with no request only says what it will do next ("I'll inspect `processOrders` first."): a
@@ -588,34 +588,6 @@ function assistResult(text) {
   }).join("\n");
 }
 
-/** Earlier turns' write and edit texts longer than this are left out of what's sent. */
-const LONG_ARGUMENT_CHARS = 1_500;
-/** Arguments a write or edit no longer needs in full (they're in the file). */
-const LONG_ARGUMENTS = { write_file: ["content"], edit_file: ["old_text", "new_text"] };
-
-/**
- * A call from an earlier task without its long text arguments. They're left out whole, never replaced by a note: a
- * note in a call's arguments reads to the model as something it wrote, and it wrote the same again as the text of a
- * new edit (which went into the user's file). A call copied from one of these lacks a required argument, so it's
- * refused before anything runs. What's said about it goes with the call's result instead (TEXTS.argumentsLeftOut).
- * @param {any} call
- */
-function shortCall(call) {
-  const fields = LONG_ARGUMENTS[/** @type {keyof LONG_ARGUMENTS} */ (call.function?.name)];
-  if (!fields || (call.function.arguments || "").length <= LONG_ARGUMENT_CHARS) return call;
-  let args;
-  try { args = JSON.parse(call.function.arguments); } catch { return call; }
-  if (!args || typeof args !== "object") return call;
-  let changed = false;
-  for (const field of fields) {
-    if (typeof args[field] === "string" && args[field].length > LONG_ARGUMENT_CHARS) {
-      delete args[field];
-      changed = true;
-    }
-  }
-  return changed ? { ...call, function: { ...call.function, arguments: JSON.stringify(args) } } : call;
-}
-
 /** A stored tool call as the ```tool block the model would have written. @param {any} call */
 function requestBlock(call) {
   /** @type {Record<string, any>} */
@@ -660,8 +632,8 @@ function carryPieces(chat, resultText, current, from = 0) {
       pieces.push({ role: "user", content: m.meta?.sent ?? m.content, index: i, must: i >= current });
     } else if (m.role === "assistant") {
       // The model's own words as it wrote them; a Tool-lane reply is shown with its calls as tool blocks.
-      // Earlier write_file/edit_file calls stay whole (never stripped via shortCall): models copy the shape of
-      // their own earlier tool blocks and send write_file without content (SIM-005).
+      // Earlier write_file/edit_file calls stay whole: models copy the shape of earlier tool blocks and send
+      // write_file without content if long arguments are stripped (SIM-005).
       const text = m.meta?.raw ?? [m.content, ...(m.tool_calls || []).map(requestBlock)].filter(Boolean).join("\n\n");
       if (!String(text).trim()) continue;
       pieces.push({ role: "assistant", content: text, index: i });
@@ -1008,4 +980,4 @@ function stableJson(value) {
 
 module.exports = { findRequests, parseReply, promisesAction, visibleText, draftingRequests, ALIASES, decode, salvage, pathsAsWritten, canonical, fence, resultMessage, requestBlock,
   assistOutbound, carryPieces, carryOver, carryFit, carryEstimate, wouldLeaveOut, stripSetup, sessionPlan, holdSession, heldThroughCut, prefixHash, canonicalOf, carryBudget, fp,
-  assistResult, shortCall, LONG_ARGUMENT_CHARS };
+  assistResult };

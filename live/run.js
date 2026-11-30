@@ -161,7 +161,6 @@ async function once(scenario, run) {
   if (error || failure) why = "error: " + (error || failure);
   const replies = chat.messages.filter((/** @type {any} */ m) => m.role === "assistant");
   const withCalls = replies.filter((/** @type {any} */ m) => m.tool_calls?.length);
-  const plan = /** @type {any} */ (chat).plan;
   const u = /** @type {any} */ (chat.usage || {});
   const row = {
     label, model, scenario: scenario.name, run, ok: !why, why: why || "",
@@ -172,7 +171,6 @@ async function once(scenario, run) {
     reads: ws.calls.filter((/** @type {any} */ c) => c.name === "read_file").length,
     chatter: withCalls.filter((/** @type {any} */ m) => (m.content || "").trim()).length,
     maxReads: Math.max(0, ...withCalls.map((/** @type {any} */ m) => m.tool_calls.filter((/** @type {any} */ c) => c.function.name === "read_file").length)),
-    planned: !!plan, planLeft: plan ? plan.steps.filter((/** @type {any} */ s) => s.state !== "done").length : 0,
     summarisedBy: summarisedBy.length ? summarisedBy : undefined, compacted: !!chat.compaction,
     // First-try edits: how many edit_file calls there were, and how many of them failed.
     editCalls: ws.calls.filter((/** @type {any} */ c) => c.name === "edit_file").length, editFails: ws.calls.filter((/** @type {any} */ c) => c.name === "edit_file" && c.failed).length,

@@ -50,6 +50,19 @@ function assistTwin(model, settings, offered) {
   return twin && twin !== model && offered.includes(twin) && laneOf(twin, settings) === "assist" ? twin : "";
 }
 
+/**
+ * An Assist model's Tool twin ("" when there's none): the inverse of assistTwin, used when switching back to the
+ * Tool lane (/tool). Picks the shortest offered Tool model whose assistTwin is this model.
+ * @param {string} model @param {LaneSettings} settings @param {string[]} offered the ids the gateway lists
+ */
+function toolTwin(model, settings, offered) {
+  if (laneOf(model, settings) !== "assist") return "";
+  const id = String(model || "").toLowerCase();
+  const matches = offered.filter((other) => other.toLowerCase() !== id && laneOf(other, settings) === "tool"
+    && assistTwin(other, settings, offered).toLowerCase() === id);
+  return matches.sort((a, b) => a.length - b.length)[0] ?? "";
+}
+
 /** Words that mark a model as a small one (as whole words in its id: "x-lite", "x_mini"). */
 const SMALL = /(^|[^a-z])(lite|mini|nano|small|tiny|micro)([^a-z]|$)/i;
 /** Words that mark the bigger variant of a model. */
@@ -117,4 +130,4 @@ function withAssist(offered, kinds, model) {
   return [...new Set([...(kinds.assistModels || []), ...now, model])];
 }
 
-module.exports = { laneOf, assistTwin, bestModel, versionOf, probeTools, withAssist };
+module.exports = { laneOf, assistTwin, toolTwin, bestModel, versionOf, probeTools, withAssist };

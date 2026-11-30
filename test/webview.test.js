@@ -188,3 +188,127 @@ test("code inside a link stays the link's own: plain code in its label, its back
   // A code span outside any link still becomes a file link, as before.
   assert.match(markdown("Open `src/app.js` now."), /class="path-link" data-path="src\/app\.js"/);
 });
+
+test("modelMenuHtml groups Tool and Assist models when both lanes exist, omits headers for a single lane, and escapes text", () => {
+  const mixed = panel.modelMenuHtml([
+    { id: "model-a-tools", name: "Model A", assist: false },
+    { id: "model-a", name: 'Model <A>', assist: true },
+  ], "model-a-tools", "model-a-tools");
+  assert.match(mixed, /<div class="group" role="presentation">Tool models<\/div>/);
+  assert.match(mixed, /<div class="group" role="presentation">Assist models · free<\/div>/);
+  assert.doesNotMatch(mixed, /<A>/);
+  assert.match(mixed, /Model &lt;A&gt;/);
+  const toolOnly = panel.modelMenuHtml([{ id: "model-a", name: "Model A", assist: false }], "model-a", "model-a");
+  assert.doesNotMatch(toolOnly, /class="group"/);
+  assert.match(panel.modelMenuHtml([], "", ""), /No models listed/);
+});
+
+test("footerHtml shows 'in context' only on the active lane after switching between Tool and Assist", () => {
+  const baseChat = { tokens: 41_000, context: 13_000, freeTokens: 18_000, assistContext: 14_000, compactAt: 100_000 };
+  const onTool = panel.footerHtml({ assist: false, chat: baseChat, credits: null }).html;
+  assert.match(onTool, /41k spent · 13k in context/);
+  assert.match(onTool, /18k free</);
+  assert.equal((onTool.match(/in context/g) || []).length, 1);
+
+  const onAssist = panel.footerHtml({ assist: true, chat: baseChat, credits: null }).html;
+  assert.match(onAssist, /41k spent</);
+  assert.match(onAssist, /18k free · 14k in context/);
+  assert.equal((onAssist.match(/in context/g) || []).length, 1);
+});
+
+test("itemHtml renders an expandable compaction divider with escaped Markdown summary, and a plain note otherwise", () => {
+  const compact = panel.itemHtml({ kind: "note", key: "n4", text: "Older messages were summarised here to save tokens.", summary: "Kept `src/app.js` and <script>x</script>." });
+  assert.match(compact, /^<details class="note-fold"/);
+  assert.match(compact, /<summary class="note"[^>]*><span class="note-label">Older messages were summarised here to save tokens\.<\/span>/);
+  assert.match(compact, /<code class="path">src\/app\.js<\/code>/);
+  assert.doesNotMatch(compact, /<script>/);
+  const plain = panel.itemHtml({ kind: "note", key: "fork", text: "A copy of \"chat\"." });
+  assert.match(plain, /^<div class="note"/);
+});
+
+test("model button keeps Assist in a separate non-truncating tag, and urgent approvals/errors flush word fade-in immediately", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
+  /** @type {Map<string, any>} */
+  const elements = new Map();
+  const makeEl = () => {
+    const classes = new Set();
+    const bag = {
+      textContent: "", innerHTML: "", value: "", disabled: false, title: "", children: [], style: { setProperty() {} }, dataset: {},
+      classList: {
+        toggle(/** @type {string} */ c, /** @type {boolean} */ force) { if (force === undefined ? !classes.has(c) : force) classes.add(c); else classes.delete(c); },
+        add(/** @type {string} */ c) { classes.add(c); },
+        remove(/** @type {string} */ c) { classes.delete(c); },
+        contains(/** @type {string} */ c) { return classes.has(c); },
+      },
+      setAttribute() {}, removeAttribute() {}, focus() {}, addEventListener() {},
+      querySelectorAll: () => [], querySelector: () => null, closest: () => null, contains: () => false,
+    };
+    return new Proxy(bag, {
+      get(target, key) {
+        if (key in target) return target[/** @type {string} */ (key)];
+        if (key === Symbol.iterator) return function* () {};
+        return (/** @type {any} */ target)[/** @type {string} */ (key)] = () => makeEl();
+      },
+    });
+  };
+  const doc = makeEl();
+  doc.getElementById = (/** @type {string} */ id) => {
+    if (!elements.has(id)) elements.set(id, makeEl());
+    return elements.get(id);
+  };
+  doc.body = makeEl();
+  doc.createTreeWalker = () => ({ nextNode: () => false });
+  /** @type {((e: any) => void) | null} */
+  let onMessage = null;
+  let nextTimer = 1;
+  /** @type {Set<number>} */
+  const revealTimers = new Set();
+  const sandbox = /** @type {any} */ ({
+    document: doc,
+    NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+    setInterval: () => 0,
+    setTimeout: (/** @type {any} */ _fn, /** @type {number} */ ms) => { const id = nextTimer++; if (ms === 30) revealTimers.add(id); return id; },
+    clearTimeout: (/** @type {number} */ id) => { revealTimers.delete(id); },
+    console,
+    performance: { now: () => 0 },
+  });
+  sandbox.window = sandbox;
+  sandbox.window.addEventListener = (/** @type {string} */ name, /** @type {(e: any) => void} */ fn) => { if (name === "message") onMessage = fn; };
+  sandbox.window.matchMedia = () => ({ matches: false });
+  sandbox.window.innerHeight = 800;
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+  assert.ok(onMessage, "registered message listener");
+  const baseState = (/** @type {any} */ extra = {}) => ({
+    type: "state",
+    chat: { id: "c1", title: "Test", items: [], tokens: 0, freeTokens: 0, context: 0, assistContext: 0, compactAt: 100_000 },
+    chats: [], projectList: [], starters: [], attachments: [], steers: [],
+    models: [{ id: "model-a", name: "Long Model Name", assist: true }, { id: "model-a-tools", name: "Long Model Name", assist: false }],
+    model: "model-a", defaultModel: "model-a-tools", assist: true, effort: "low", locks: {},
+    busy: true, status: "", live: "", approvals: [], error: null, ...extra,
+  });
+  onMessage({ data: baseState() });
+  assert.equal(elements.get("model-name").textContent, "Long Model Name");
+  assert.equal(elements.get("model-tag").textContent, "Assist");
+  assert.equal(elements.get("model-tag").classList.contains("hidden"), false);
+
+  // Start streaming fade-in (reveal.timer becomes active).
+  onMessage({ data: { type: "live", text: "Working on your request right now." } });
+  assert.ok(revealTimers.size > 0, "fade-in timer is running");
+
+  // Non-urgent state update defers while reveal.timer is active.
+  onMessage({ data: baseState({ assist: false, model: "model-a-tools", live: "Working on your request right now." }) });
+  assert.equal(elements.get("model-tag").textContent, "Assist", "non-urgent state deferred behind fade-in");
+
+  // Urgent state with an approval card flushes the fade-in timer and applies immediately.
+  onMessage({ data: baseState({ assist: false, model: "model-a-tools", approvals: [{ id: "a1", label: "Edit app.js", reason: "Change", diff: false }] }) });
+  assert.equal(revealTimers.size, 0, "fade-in timer flushed on approval");
+  assert.equal(elements.get("model-tag").textContent, "", "urgent state applied immediately");
+  assert.equal(elements.get("model-tag").classList.contains("hidden"), true);
+
+  // Urgent state with an error also flushes an active fade-in immediately.
+  onMessage({ data: { type: "live", text: "Partial reply before error." } });
+  assert.ok(revealTimers.size > 0, "fade-in timer active again");
+  onMessage({ data: baseState({ busy: false, error: { message: "Stopped.", resumable: true } }) });
+  assert.equal(revealTimers.size, 0, "fade-in timer flushed on error");
+  assert.equal(elements.get("model-tag").textContent, "Assist");
+});

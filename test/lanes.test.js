@@ -2,7 +2,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { laneOf, assistTwin } = require("../src/lanes.js");
+const { laneOf, assistTwin, toolTwin } = require("../src/lanes.js");
 const { GatewayClient, GatewayError } = require("../src/gateway.js");
 const { fakeAssist } = require("./fake-assist.js");
 
@@ -21,6 +21,19 @@ test("an Assist twin is offered only when it's really there, and only for a Tool
   assert.equal(assistTwin("model-a-tools", settings, ["model-a-tools"]), "", "not on offer");
   assert.equal(assistTwin("model-a", settings, ["model-a", "model-a-tools"]), "", "already Assist");
   assert.equal(assistTwin("model-a-tools", {}, ["model-a"]), "", "no pattern, no lanes");
+});
+
+test("toolTwin is the inverse of assistTwin for both pattern and list configurations", () => {
+  const byPattern = { toolModels: "-tools$" };
+  assert.equal(toolTwin("model-a", byPattern, ["model-a", "model-a-tools", "model-b-tools"]), "model-a-tools");
+  assert.equal(toolTwin("model-a", byPattern, ["model-a", "model-b-tools"]), "", "no matching Tool twin");
+  assert.equal(toolTwin("model-a-tools", byPattern, ["model-a", "model-a-tools"]), "", "already Tool");
+  assert.equal(toolTwin("model-a", {}, ["model-a", "model-a-tools"]), "", "no lanes configured");
+  const byList = { assistModels: ["model-a", "model-b"] };
+  const offered = ["model-a", "model-a-tools-fast", "model-a-tools", "model-b"];
+  assert.equal(toolTwin("model-a", byList, offered), "model-a-tools", "shortest matching Tool twin wins");
+  assert.equal(assistTwin(toolTwin("model-a", byList, offered), byList, offered), "model-a", "round-trip symmetry");
+  assert.equal(toolTwin("model-b", byList, offered), "", "no Tool twin for model-b");
 });
 
 test("an Assist request: plain text only, no tools, effort or limit; the session at the top level and in its block, in order", async () => {

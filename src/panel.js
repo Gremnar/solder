@@ -6,7 +6,7 @@
  */
 const vscode = require("vscode");
 const { config: solderSettings, policy, readOnly, allowChanges, modelAllowed, MODEL_FILTER_BROKEN } = require("./config.js");
-const { laneOf, assistTwin, bestModel } = require("./lanes.js");
+const { laneOf, assistTwin, toolTwin, bestModel } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW, MAX_IMAGE_BYTES, fromDataUrl, keepImage, imageUrl, pruneImages, imageLabel } = require("./images.js");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
@@ -1194,12 +1194,20 @@ class SolderPanel {
       // search's docs argument goes with the tools only when there are docs folders to search; changes only in a git repo.
       hasDocs: this.tools.docsFolders().length > 0, hasGit: this.tools.hasGit(),
       // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
-      assistTwinOf: (/** @type {string} */ model) => {
-        const ids = this.models.map((m) => m.id);
-        const allowed = modelAllowed();
-        const pick = allowed ? ids.filter(allowed) : ids;
-        return assistTwin(model, lanes, pick) || (laneOf(model, lanes) === "tool" ? bestModel(pick.filter((id) => laneOf(id, lanes) === "assist")) : "");
-      } };
+      assistTwinOf: (/** @type {string} */ model) => laneOf(model, lanes) === "tool" ? this.laneTarget(model, "assist", lanes) : "" };
+  }
+
+  /**
+   * The model to switch to on `lane` ("assist" or "tool"): the current model's paired twin when on offer, else the
+   * best allowed model in that lane ("" when none are available).
+   * @param {string} current @param {"assist" | "tool"} lane @param {{toolModels?: string, assistModels?: string[]}} lanes
+   */
+  laneTarget(current, lane, lanes) {
+    const ids = this.models.map((m) => m.id);
+    const allowed = modelAllowed();
+    const pick = allowed ? ids.filter(allowed) : ids;
+    const twin = lane === "assist" ? assistTwin(current, lanes, pick) : toolTwin(current, lanes, pick);
+    return twin || bestModel(pick.filter((id) => laneOf(id, lanes) === lane));
   }
 
   /**
@@ -1212,12 +1220,9 @@ class SolderPanel {
     const settings = this.settings();
     if (settings.modelLocked) return null;
     const chat = event.chat === this.chat.id ? this.chat : this.runChat;
-    const ids = this.models.map((m) => m.id);
     const current = String(chat?.model || settings.model || "");
-    // The same model's Assist version when there is one; else the best Assist model on offer, by its name (a gateway's
-    // names don't always pair up, and with no offer at all the only way on was to wait for the allowance).
-    const twin = assistTwin(current, settings, ids)
-      || (laneOf(current, settings) === "tool" ? bestModel(ids.filter((id) => laneOf(id, settings) === "assist")) : "");
+    if (laneOf(current, settings) !== "tool") return null;
+    const twin = this.laneTarget(current, "assist", settings);
     return twin ? { model: twin, name: this.models.find((m) => m.id === twin)?.name || twin } : null;
   }
 
@@ -1665,8 +1670,8 @@ class SolderPanel {
 
   /** @param {{text: string, selection?: boolean, file?: boolean}} message */
   /**
-   * A slash command typed in the box: /new, /fork, /compact [what to keep], /rename [name], /model [name],
-   * /effort [level], /review, /settings. (/help opens the guide from the panel; /model with no name, the model menu.)
+   * A slash command typed in the box: /new, /fork, /compact [what to keep], /rename [name], /assist, /tool,
+   * /model [name], /effort [level], /review, /settings. (/help opens the guide from the panel; /model with no name, the model menu.)
    * @param {string} name @param {string} arg
    */
   async command(name, arg) {
@@ -1720,6 +1725,25 @@ class SolderPanel {
         await this.store.save(this.chat);
         this.post();
         return;
+      }
+      case "assist":
+      case "tool": {
+        const settings = this.settings();
+        if (settings.modelLocked) return info("Your organization sets Solder's model, so it can't be changed here.");
+        if (this.engine.busy && this.runId === this.chat.id) return busy();
+        const current = String(this.chat.model || settings.model || "");
+        const lane = /** @type {"assist" | "tool"} */ (name);
+        if (current && laneOf(current, settings) === lane) {
+          const shown = this.models.find((m) => m.id === current)?.name || current;
+          return info(`This chat is already on ${lane === "assist" ? "an Assist" : "a Tool"} model (${shown}).`);
+        }
+        const target = this.laneTarget(current, lane, settings);
+        if (!target) {
+          return info(lane === "assist"
+            ? "No Assist models are configured or listed. Configure Assist models in Settings → Advanced."
+            : "No Tool models are listed right now.");
+        }
+        return this.onMessage({ type: "model", id: target });
       }
       case "model": {
         // No name (from the Command Palette: the panel opens its own menu for a bare /model): a list to pick from.
@@ -2199,7 +2223,7 @@ class SolderPanel {
     this.view.webview.postMessage({
       type: "state",
       chat: { id: chat.id, title: chat.title, ...this.items(), tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: /** @type {any} */ (chat.usage).assistContext || 0,
-        context: /** @type {any} */ (chat.usage).context || 0, compactAt: this.settings().compactAt },
+        context: /** @type {any} */ (chat.usage).context || 0, compactAt: settings.compactAt },
       // The title's dropdown: your projects' chats (whichever window they were started in), each marked with its
       // project, and this window's chats that are in none. The panel groups them.
       chats: chatList([...this.store.all().filter((item) => item.project && this.projects.has(item.project)).map((item) => ({ ...item, project: projectKey(item.project) })),
@@ -2278,7 +2302,7 @@ class SolderPanel {
       const message = messages[index];
       if (message.role === "user" && !message.meta?.resume) turn = index;
       if (this.chat.compaction && index === this.chat.compaction.through) {
-        flat.push({ kind: "note", key: "n" + index, text: "Older messages were summarised here to save tokens.", turn });
+        flat.push({ kind: "note", key: "n" + index, text: "Older messages were summarised here to save tokens.", summary: this.chat.compaction.summary || "", turn });
       }
       if (message.role === "user") {
         flat.push({ kind: "user", key: "u" + index, text: message.meta?.typed ?? message.content, chips: message.meta?.chips || [], resume: !!message.meta?.resume, turn,
@@ -2304,7 +2328,7 @@ class SolderPanel {
       }
     }
     if (this.chat.compaction && this.chat.compaction.through >= messages.length) {
-      flat.push({ kind: "note", key: "n" + messages.length, text: "Older messages were summarised here to save tokens.", turn });
+      flat.push({ kind: "note", key: "n" + messages.length, text: "Older messages were summarised here to save tokens.", summary: this.chat.compaction.summary || "", turn });
     }
     for (const step of steps.values()) {
       if (!step.pending) continue;

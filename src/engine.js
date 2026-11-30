@@ -18,7 +18,7 @@ const { READ_ONLY, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, ass
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
 const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
-  shortCall, requestBlock } = require("./assist.js");
+  requestBlock } = require("./assist.js");
 
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
 const MAX_REPAIRS = 2;
@@ -62,14 +62,6 @@ const TOGETHER = new Set(["read_file", "symbols", "search", "find_files", "chang
 /** Changes whose problems check waits for the reply's other changes, and is made once for them all (settleEdits). */
 const GROUPED = new Set(["edit_file", "write_file"]);
 
-/**
- * Whether an earlier task's long write_file and edit_file texts are left out of what's sent (the call goes with its
- * path only). Off since 2026-11-26: some models copy the shape of their own earlier calls, and sent a later
- * write_file with no content, which failed and cost a round trip each time. Measured on such a model (big-writes, 4 runs
- * each): left out, 0 of 4 passed at 8.5 requests and ~33k input tokens a run; sent whole, 4 of 4 at 6 requests and
- * ~25k. A long chat is still kept in bounds by compaction.
- */
-const SHORTEN_EARLIER_CALLS = false;
 /** A reply that read this many different files (and changed nothing) gets the cue to group the changes that follow. */
 const GROUP_CUE_FILES = 3;
 /** In a batch's failed files: a change refused whose file can't be told, so any later change may have been built on it. */
@@ -1120,8 +1112,6 @@ function outbound(chat, system, imageUrl = () => "") {
   }
   // The task being worked on, a Resume's "carry on" included: its own calls are sent as they came.
   const current = taskStart(chat);
-  /** @type {Set<string>} calls sent without their long text: each one's result says so */
-  const shortened = new Set();
   /** @type {Map<string, string>} mid-turn Assist calls folded to text (no thought_signature, avoids HTTP 400 on strict endpoints) */
   const foldedAssist = new Map();
   const pushUser = (/** @type {any} */ content) => {
@@ -1139,7 +1129,7 @@ function outbound(chat, system, imageUrl = () => "") {
     if (message.role === "user") pushUser(withImages(message, earlier, imageUrl));
     else if (message.role === "assistant") {
       if (!message.content && !message.tool_calls?.length) continue;
-      // An earlier task's big writes and edits are sent as they came (SHORTEN_EARLIER_CALLS, below, says why).
+      // Earlier write_file/edit_file calls stay whole (stripping arguments made models copy empty calls).
       // Plan calls from before plans were taken out (0.2.14): left out, their results with them (below).
       const kept = message.tool_calls?.filter((/** @type {any} */ c) => c.function.name !== "plan");
       if (!message.content && !kept?.length) continue;
@@ -1151,11 +1141,7 @@ function outbound(chat, system, imageUrl = () => "") {
         out.push({ role: "assistant", content: text });
         continue;
       }
-      let calls = SHORTEN_EARLIER_CALLS && earlier ? kept?.map((/** @type {any} */ call) => {
-        const short = shortCall(call);
-        if (short !== call) shortened.add(call.id);
-        return short;
-      }) : kept;
+      let calls = kept;
       // Completed earlier turns don't need thought_signatures re-billed on every later step; current turn keeps them intact.
       if (earlier && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
         calls = calls.map((/** @type {any} */ c) => {
@@ -1166,7 +1152,7 @@ function outbound(chat, system, imageUrl = () => "") {
       }
       out.push({ role: "assistant", content: message.content, ...(calls?.length ? { tool_calls: calls } : {}) });
     } else if (message.role === "tool") {
-      const text = resultText(message, earlier) + (shortened.has(message.tool_call_id) ? "\n\n" + TEXTS.argumentsLeftOut : "");
+      const text = resultText(message, earlier);
       if (foldedAssist.has(message.tool_call_id)) {
         pushUser(`Result of ${foldedAssist.get(message.tool_call_id)}:\n${text}`);
       } else {
@@ -1241,7 +1227,7 @@ function breakdown(chat, system, tools) {
       const earlier = start + offset < current;
       parts.text += message.content.length;
       for (const call of message.tool_calls || []) {
-        let sent = SHORTEN_EARLIER_CALLS && earlier ? shortCall(call) : call;
+        let sent = call;
         if (earlier && sent.extra_content !== undefined) {
           const { extra_content: _sig, ...rest } = sent;
           sent = rest;
@@ -1472,12 +1458,12 @@ function standInArgument(args) {
 
 /**
  * A result as the model gets it: whole, or (once cut) its stand-in plus what must be kept.
- * @param {Stored} message @param {boolean} [earlier] it's from an earlier task, whose long write texts aren't sent again
+ * @param {Stored} message @param {boolean} [earlier] it's from an earlier task (a later turn may have changed files on disk)
  */
 function resultText(message, earlier = false) {
   if (!message.meta?.stub) return message.content;
   // Cut because a later read covers it, or a later write_file holds the file's text: the stand-in points at that, and
-  // doesn't say to read again. In an earlier task the write's text may be left out (shortCall): then it's a plain stub.
+  // doesn't say to read again. In an earlier task it falls back to a plain stub so a new turn checks disk if needed.
   const stand = message.meta.superseded ? TEXTS.superseded(message.meta.summary)
     : message.meta.writtenOver && !earlier ? TEXTS.writtenOver(message.meta.summary) : TEXTS.stub(message.meta.summary);
   return stand + (message.meta.keep ? "\n\n" + message.meta.keep : "");
@@ -1798,7 +1784,7 @@ function estimateMessages(/** @type {any[]} */ messages) {
 
 /** One stored message's size as it's sent (a cut result as its stand-in; earlier turns use low-detail images and no signatures). @param {Stored} message @param {boolean} [earlier] */
 function sizeOf(message, earlier = false) {
-  let calls = SHORTEN_EARLIER_CALLS && earlier ? message.tool_calls?.map(shortCall) : message.tool_calls;
+  let calls = message.tool_calls;
   if (earlier && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
     calls = calls.map((/** @type {any} */ c) => {
       if (c.extra_content === undefined) return c;

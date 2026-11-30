@@ -3026,11 +3026,6 @@ function aroundLongMatches(lines, root, query, regex, caseSensitive) {
   });
 }
 
-/** 1.2M, 340k, 900. @param {number} n */
-function compactCount(n) {
-  return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n);
-}
-
 /** A glob that matches regardless of case: each letter as [xX] (outside a [...] class). @param {string} glob */
 function caseless(glob) {
   let out = "";
