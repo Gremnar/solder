@@ -145,18 +145,18 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
 ### SIM-012 — Assist-lane truthful first-person invariant, chatter suppression, and batching nudge (2026-11-29)
 - **Scope:** Universal guardrail (voice) + latency tuning
 - **Lane:** Assist
-- **Status:** Implemented / Pending live A/B
+- **Status:** Kept
 - **Failure mode:**
   1. **Critical invariant:** Assist backends with a hidden alignment prompt and no system-prompt channel interpret standard imperative system-prompt framing (`"You are..."`, `"[SYSTEM]"`, command lists) as prompt injection and refuse to cooperate. All Assist instructions must remain truthful, conversational first-person prose ("I'm using Solder, a small VS Code extension of mine…").
   2. In 36-scenario Assist runs on a current model, **61 of 137** replies included unnecessary prose narration before ` ```tool ` blocks, and Assist made more sequential calls than Tool (173 vs 140). Behind gateways with per-round-trip inspection latency, every extra turn adds several seconds of wall-clock wait.
 - **Change & rationale:** In `src/prompt.js` (`ASSIST_HOW`), kept the exact truthful first-person voice and added two natural explanations: (a) "My extension already shows me each step as it runs, so you don't need to write a note before a tool block unless you're asking me something or flagging a surprise", and (b) "When you already know several files or names you need to look at, send them all in one reply (each in its own tool block) rather than one reply at a time—each round trip takes a few seconds." Also noted not to re-run `problems` or `changes` after a clean edit.
-- **Predicted vs. measured:** Static Assist setup shrank **5,809 → 5,434 chars** (-375 chars / -6.5% with git, **5,809 → 5,263 chars** / -9.4% without git) thanks to tighter shared `TOOLS` descriptions. Predicted live effect: major drop in pre-tool chatter and fewer round trips with zero refusals. Live A/B pending.
-- **Revisit when:** Verify on live Assist runs (including behind stateful alignment-prompted backends) that zero refusals occur and chatter/requests drop.
+- **Predicted vs. measured:** Static Assist setup shrank **5,809 → 5,434 chars** (-375 chars / -6.5% with git, **5,809 → 5,263 chars** / -9.4% without git) thanks to tighter shared `TOOLS` descriptions. Measured on a 12-run live Assist A/B (`five-files`, `feature`, `miss-second`, `ps-big`, `wide-rename`, `multi-file-feature` × 2): **12/12 → 12/12 pass**, pre-tool chatter dropped **27 → 0 (-100%)**, total tokens dropped **120,485 → 112,211 (-6.9%)**, tool calls **137 → 134 (-2.2%)**, wall time **-7.4%**, with **0** repairs, **0** nudges, and **0** refusals.
+- **Revisit when:** Confirm zero refusals behind stateful alignment-prompted gateways during daily use.
 
 ### SIM-013 — Tool preamble/schema compression, conditional `changes`, explicit post-edit confirmation, and stale-edit recovery wording (2026-11-29)
 - **Scope:** Cost / quota tuning + Universal guardrail
 - **Lane:** Tool (tool descriptions & post-edit confirmation shared with Assist)
-- **Status:** Implemented / Pending live A/B
+- **Status:** Kept
 - **Failure mode:**
   1. Static `systemPrompt` + `toolDefinitions` consumed 43–77% of prompt tokens on short tasks, and included `changes` even outside git repositories.
   2. Clean edits returned no explicit diagnostics confirmation (`Edited X: ...`), prompting models to spend extra full-context round trips calling `problems(path)` or `changes()`.
@@ -165,8 +165,8 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
   - `src/prompt.js`: Tightened `RULES` and `TOOLS` descriptions while keeping all invariants intact; added `hasGit` filtering to `toolDefinitions()` and `assistSetup()`; added `RESULTS.noNewProblems` (`" No new problems."`); tightened `RESULTS.notFound` to advise retrying directly without re-reading while preserving existing changes/comments.
   - `src/tools.js` / `src/panel.js` / `src/engine.js`: Added cached `hasGit()` (30s TTL so UI redraws never touch network shares); `errorsAfter()` appends `RESULTS.noNewProblems` only when VS Code's diagnostics actually ran cleanly on that file/language.
   - `live/scenarios.js`: Added 3 harder anti-saturation scenarios (`large-nav`, `multi-file-feature`, `stale-preserve`).
-- **Predicted vs. measured:** Static per-request Tool preamble + schemas (with `docs` arg enabled) shrank **8,105 → 6,936 chars** (**-14.4%**, ~292 est tokens/req saved) in git repos, and **8,105 → 6,630 chars** (**-18.2%**, ~369 est tokens/req saved) outside git repos. Live A/B pending on targeted high-signal scenarios.
-- **Revisit when:** Confirm on live A/B that pass rate remains 100% (including on `large-nav`, `multi-file-feature`, `stale-preserve`) and total tokens + round trips decrease.
+- **Predicted vs. measured:** Static per-request Tool preamble + schemas (with `docs` arg enabled) shrank **8,105 → 6,936 chars** (**-14.4%**, ~292 est tokens/req saved) in git repos, and **8,105 → 6,630 chars** (**-18.2%**, ~369 est tokens/req saved) outside git repos. Measured on a 12-run live Tool A/B (`five-files`, `feature`, `wide-rename`, `large-nav`, `multi-file-feature`, `stale-preserve` × 2, `effort: low`): **12/12 → 12/12 pass**, prompt tokens **132,018 → 113,128 (-14.3%)**, total tokens **146,273 → 126,379 (-13.6%)**, output tokens **9,299 → 8,947 (-3.8%)**, every scenario improved (-10.6% to -20.6%), with **0** rereads and **0** unforced edit failures.
+- **Revisit when:** Re-benchmark if new tools are added or tool descriptions grow.
 
 ### SIM-014 — Phase 4 reliability, clean-edit truthfulness, Assist parser hardening, and compaction/UI race fixes (2026-11-29)
 - **Scope:** Universal guardrail + reliability
