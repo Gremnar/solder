@@ -52,8 +52,11 @@ function paused(ms, signal) {
 
 /** The shared embeddings folder is asked again for what it didn't have, and gone over again with nothing changed, this often. */
 const SHARED_AGAIN_MS = 10 * 60 * 1000;
-/** Passages sent to the embeddings model at once. */
+/** Passages sent to the embeddings model at once (and max total chars per batch so long-line passages stay well under gateway limits). */
 const EMBED_BATCH = 32;
+const EMBED_BATCH_CHARS = 24_000;
+/** How old a cross-window embed.lock file must be before another window treats it as stale. */
+const EMBED_LEASE_MS = 90_000;
 /** How many each search takes from the keyword ranking and from the meaning ranking before they're merged. */
 const CANDIDATES = 50;
 /**
@@ -91,7 +94,10 @@ const BINARY = new Set([".pdf", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico",
   ".mp3", ".mp4", ".wav", ".avi", ".mov", ".mkv", ".ttf", ".otf", ".woff", ".woff2", ".iso", ".img", ".vhd",
   ".vhdx", ".vsix", ".nupkg", ".db", ".sqlite", ".mdb", ".accdb", ".psd", ".dwg",
   // Build output and other machine files (2026-11-27: a docs folder held a Rust build's).
-  ".rlib", ".rmeta", ".pch", ".ipch", ".idb", ".ilk", ".exp", ".node", ".wasm", ".dmp", ".lnk", ".pak"]);
+  ".rlib", ".rmeta", ".pch", ".ipch", ".idb", ".ilk", ".exp", ".node", ".wasm", ".dmp", ".lnk", ".pak", ".map"]);
+/** Generated lockfiles and minified bundles that waste index space and embedding tokens without holding docs. */
+const SKIP_FILES = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "composer.lock", "poetry.lock", "gemfile.lock"]);
+const MINIFIED_FILE = /\.min\.(?:js|css)$/i;
 /** A folder holding this file is a cache (the Cache Directory Tagging convention: Rust's target folder, among others). */
 const CACHE_TAG = "cachedir.tag";
 
@@ -244,27 +250,48 @@ function textsOf(xml, tag) {
 }
 
 /**
- * Each <name …>…</name> in `xml`, in order: [the whole element, what's inside it]. Linear time: it stops at the first
- * one with no closing tag (a lazy regex would scan to the end again from every start, which a crafted file can make
- * take hours). @param {string} xml @param {string} name such as w:p
+ * Each top-level <name …>…</name> in `xml`, in order: [the whole element, what's inside it]. Depth-aware (so a
+ * textbox `<w:txbxContent><w:p>…</w:p></w:txbxContent>` inside a Word paragraph never cuts the outer paragraph short)
+ * and linear time (stops cleanly on unclosed tags). @param {string} xml @param {string} name such as w:p
  * @returns {Generator<[string, string]>}
  */
 function* elements(xml, name) {
   const open = "<" + name;
   const close = "</" + name + ">";
+  const isDelim = (/** @type {string | undefined} */ ch) => ch === ">" || ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "/";
   let at = 0;
   for (;;) {
     const start = xml.indexOf(open, at);
     if (start < 0) return;
-    const next = xml[start + open.length];
-    // <w:p> or <w:p …>, not <w:pPr> or <w:p/>
-    if (next !== ">" && next !== " " && next !== "\t" && next !== "\r" && next !== "\n") { at = start + open.length; continue; }
+    if (!isDelim(xml[start + open.length])) { at = start + open.length; continue; }
     const headEnd = xml.indexOf(">", start);
     if (headEnd < 0) return;
-    const end = xml.indexOf(close, headEnd);
-    if (end < 0) return;
-    yield [xml.slice(start, end + close.length), xml.slice(headEnd + 1, end)];
-    at = end + close.length;
+    if (xml[headEnd - 1] === "/") { at = headEnd + 1; continue; } // self-closing <w:p/>
+    let depth = 1;
+    let scan = headEnd + 1;
+    while (depth > 0) {
+      const nextOpen = xml.indexOf(open, scan);
+      const nextClose = xml.indexOf(close, scan);
+      if (nextClose < 0) return;
+      if (nextOpen >= 0 && nextOpen < nextClose) {
+        if (isDelim(xml[nextOpen + open.length])) {
+          const innerEnd = xml.indexOf(">", nextOpen);
+          if (innerEnd < 0) return;
+          if (xml[innerEnd - 1] !== "/") depth++;
+          scan = innerEnd + 1;
+        } else {
+          scan = nextOpen + open.length;
+        }
+      } else {
+        depth--;
+        if (depth === 0) {
+          yield [xml.slice(start, nextClose + close.length), xml.slice(headEnd + 1, nextClose)];
+          at = nextClose + close.length;
+          break;
+        }
+        scan = nextClose + close.length;
+      }
+    }
   }
 }
 
@@ -272,7 +299,7 @@ function* elements(xml, name) {
 function officeText(data, ext) {
   if (ext.startsWith(".doc")) return wordText(unzip(data, (name) => name === "word/document.xml"));
   if (ext.startsWith(".xls")) return excelText(unzip(data, (name) => name.startsWith("xl/") && name.endsWith(".xml") || name.endsWith(".rels")));
-  return slidesText(unzip(data, (name) => /^ppt\/slides\/slide\d+\.xml$/.test(name)));
+  return slidesText(unzip(data, (name) => /^ppt\/(?:slides\/slide\d+\.xml|notesSlides\/notesSlide\d+\.xml|slides\/_rels\/slide\d+\.xml\.rels)$/.test(name)));
 }
 
 /** Word: one line per paragraph, headings as Markdown headings, tabs kept. @param {Map<string, Buffer>} files */
@@ -292,10 +319,20 @@ function wordText(files) {
   return lines.join("\n");
 }
 
+/** Excel column letters from a cell ref ("D2" → 3, "AA5" → 26), or -1 if absent/invalid. @param {string} ref */
+function cellCol(ref) {
+  const letters = /^([A-Z]+)\d+$/i.exec(ref)?.[1];
+  if (!letters) return -1;
+  let col = 0;
+  for (const ch of letters.toUpperCase()) col = col * 26 + (ch.charCodeAt(0) - 64);
+  return col - 1;
+}
+
 /** Excel: "## Sheet: name", then one line per row, cells separated by " | ". @param {Map<string, Buffer>} files */
 function excelText(files) {
   const read = (/** @type {string} */ name) => files.get(name)?.toString("utf8") ?? "";
-  const shared = [...elements(read("xl/sharedStrings.xml"), "si")].map(([, inside]) => textsOf(inside, "t"));
+  // Strip <rPh> phonetic ruby runs so CJK shared strings don't concatenate readings onto the cell text.
+  const shared = [...elements(read("xl/sharedStrings.xml"), "si")].map(([, inside]) => textsOf(inside.replace(/<rPh\b[^>]*>[\s\S]*?<\/rPh>/g, ""), "t"));
   /** @type {Map<string, string>} */
   const targets = new Map();
   for (const [tag] of read("xl/_rels/workbook.xml.rels").matchAll(/<Relationship\s[^<>]*>/g)) {
@@ -312,12 +349,21 @@ function excelText(files) {
     let rows = 0;
     for (const [, row] of elements(xml, "row")) {
       if (++rows > MAX_SHEET_ROWS) break;
+      /** @type {string[]} */
       const cells = [];
       for (const [head, body] of cellsOf(row)) {
-        const type = attributes(head).t ?? "";
+        const attr = attributes(head);
+        const type = attr.t ?? "";
         const value = decode(/<v>([^<]*)<\/v>/.exec(body)?.[1] ?? "");
-        cells.push(type === "s" ? shared[Number(value)] ?? "" : type === "inlineStr" ? textsOf(body, "t")
-          : type === "b" ? (value === "1" ? "TRUE" : "FALSE") : value);
+        const text = type === "s" ? shared[Number(value)] ?? "" : type === "inlineStr" ? textsOf(body, "t")
+          : type === "b" ? (value === "1" ? "TRUE" : "FALSE") : value;
+        const col = attr.r ? cellCol(attr.r) : -1;
+        if (col >= 0 && col < 500) {
+          while (cells.length < col) cells.push("");
+          cells[col] = text;
+        } else {
+          cells.push(text);
+        }
       }
       while (cells.length && !cells[cells.length - 1].trim()) cells.pop();
       if (cells.some((cell) => cell.trim())) out.push(cells.join(" | ").replace(/\s*\n\s*/g, " "));
@@ -348,16 +394,40 @@ function* cellsOf(row) {
   }
 }
 
-/** PowerPoint: "## Slide n", then one line per paragraph. @param {Map<string, Buffer>} files */
+/** PowerPoint: "## Slide n", then one line per paragraph, plus speaker notes when present. @param {Map<string, Buffer>} files */
 function slidesText(files) {
-  const names = [...files.keys()].sort((a, b) => Number(/(\d+)\.xml$/.exec(a)?.[1]) - Number(/(\d+)\.xml$/.exec(b)?.[1]));
+  const names = [...files.keys()].filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+    .sort((a, b) => Number(/(\d+)\.xml$/.exec(a)?.[1]) - Number(/(\d+)\.xml$/.exec(b)?.[1]));
   const out = [];
   for (const name of names) {
-    out.push(`## Slide ${/(\d+)\.xml$/.exec(name)?.[1]}`);
+    const num = /(\d+)\.xml$/.exec(name)?.[1] ?? "";
+    out.push(`## Slide ${num}`);
     const xml = files.get(name)?.toString("utf8") ?? "";
     for (const [paragraph] of elements(xml, "a:p")) {
       const text = textsOf(paragraph, "a:t").trim();
       if (text) out.push(text);
+    }
+    // Speaker notes: resolved via slide's .rels when present, else matching notesSlide<n>.xml.
+    let notesPath = "";
+    const rels = files.get(`ppt/slides/_rels/slide${num}.xml.rels`)?.toString("utf8") ?? "";
+    for (const [tag] of rels.matchAll(/<Relationship\s[^<>]*>/g)) {
+      const a = attributes(tag);
+      if (/notesSlide/i.test(a.Type || "") && a.Target) {
+        const clean = a.Target.replace(/^\.\.\//, "ppt/").replace(/^\//, "");
+        notesPath = clean.startsWith("ppt/") ? clean : "ppt/slides/" + clean;
+        break;
+      }
+    }
+    if (!notesPath && files.has(`ppt/notesSlides/notesSlide${num}.xml`)) notesPath = `ppt/notesSlides/notesSlide${num}.xml`;
+    const notesXml = notesPath ? files.get(notesPath)?.toString("utf8") ?? "" : "";
+    if (notesXml) {
+      const notes = [];
+      for (const [paragraph] of elements(notesXml, "a:p")) {
+        const text = textsOf(paragraph, "a:t").trim();
+        // Skip bare slide-number placeholders on notes slides.
+        if (text && text !== num) notes.push(text);
+      }
+      if (notes.length) out.push("Notes: " + notes.join(" "));
     }
   }
   return out.join("\n");
@@ -386,7 +456,11 @@ function sections(text, headings = true) {
     size = 0;
   };
   lines.forEach((raw, index) => {
-    const line = raw.length > MAX_LINE_CHARS ? raw.slice(0, MAX_LINE_CHARS) : raw;
+    let line = raw.length > MAX_LINE_CHARS ? raw.slice(0, MAX_LINE_CHARS) : raw;
+    // Never leave a lone trailing UTF-16 high surrogate at the cut boundary (breaks JSON/embedding encoders).
+    if (line.length === MAX_LINE_CHARS && line.charCodeAt(line.length - 1) >= 0xd800 && line.charCodeAt(line.length - 1) <= 0xdbff) {
+      line = line.slice(0, -1);
+    }
     const title = headings ? /^#{1,6}\s+(.+)$/.exec(line)?.[1] : undefined;
     if ((title && size > 0) || size + line.length > SECTION_CHARS) flush(index);
     else if (!line.trim() && size > SECTION_CHARS * 0.4) { flush(index); return; } // a blank line ends a well-filled piece
@@ -478,8 +552,10 @@ class DocsIndex {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const create = () => {
       const db = new DatabaseSync(this.file);
-      db.exec(`PRAGMA journal_mode = WAL;
+      db.exec(`PRAGMA busy_timeout = 5000;
+        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY, root TEXT NOT NULL, stamp TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS files_root ON files(root);
         CREATE VIRTUAL TABLE IF NOT EXISTS sections USING fts5(key UNINDEXED, path UNINDEXED, location UNINDEXED,
           heading, body, tokenize = 'porter unicode61');
         CREATE TABLE IF NOT EXISTS vectors(sid INTEGER PRIMARY KEY, key TEXT NOT NULL, model TEXT NOT NULL, vec BLOB NOT NULL);
@@ -496,13 +572,20 @@ class DocsIndex {
       }
       return db;
     };
+    const isCorrupt = (/** @type {any} */ err) => {
+      const msg = String(err?.message || err || "");
+      const code = String(err?.errstr || err?.code || "");
+      return /SQLITE_CORRUPT|SQLITE_NOTADB|malformed|not a database|file is encrypted|corrupt/i.test(msg + " " + code);
+    };
     try {
       this.db = create();
       if (Number(this.db.prepare("PRAGMA user_version").get().user_version) < INDEX_VERSION) {
         this.db.exec(`DELETE FROM vectors; DELETE FROM sections; DELETE FROM owners; DELETE FROM files; PRAGMA user_version = ${INDEX_VERSION};`);
       }
-    } catch {
-      // A damaged index is only a cache: start it again.
+    } catch (error) {
+      // Only wipe the cache when SQLite actually reports corruption: transient SQLITE_BUSY from another window must
+      // never destroy paid embeddings.
+      if (!isCorrupt(error)) throw error;
       for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(this.file + suffix, { force: true });
       this.db = create();
       this.db.exec(`PRAGMA user_version = ${INDEX_VERSION};`);
@@ -553,6 +636,43 @@ class DocsIndex {
    *   left: today's embedding budget still to spend (none: no budget); spend: counts what a batch used;
    *   perMinute: the most tokens to send in a minute (0 or none: as fast as it goes) @param {number} stop @param {AbortSignal} [signal]
    */
+  /**
+   * Acquire a lightweight cross-window lease beside docs.sqlite so two VS Code windows never send duplicate
+   * /embeddings batches for the same unembedded rows. Returns a release/touch handle, or null if another live window holds it.
+   */
+  _acquireEmbedLease() {
+    if (!this.file || this.file === ":memory:") return { touch() {}, release() {} };
+    const lock = path.join(path.dirname(this.file), "embed.lock");
+    const tryCreate = () => {
+      const fd = fs.openSync(lock, "wx");
+      try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), "utf8"); } finally { fs.closeSync(fd); }
+    };
+    try {
+      fs.mkdirSync(path.dirname(lock), { recursive: true });
+      tryCreate();
+    } catch (error) {
+      if (/** @type {any} */ (error)?.code !== "EEXIST") return { touch() {}, release() {} };
+      let stale = false;
+      try {
+        const stat = fs.statSync(lock);
+        if (Date.now() - stat.mtimeMs > EMBED_LEASE_MS) stale = true;
+        else {
+          const info = JSON.parse(fs.readFileSync(lock, "utf8"));
+          const pid = Number(info?.pid);
+          if (pid && pid !== process.pid) {
+            try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+          }
+        }
+      } catch { stale = true; }
+      if (!stale) return null;
+      try { fs.rmSync(lock, { force: true }); tryCreate(); } catch { return null; }
+    }
+    return {
+      touch() { const now = new Date(); try { fs.utimesSync(lock, now, now); } catch { /* best effort */ } },
+      release() { try { fs.rmSync(lock, { force: true }); } catch { /* gone */ } },
+    };
+  }
+
   async _embed(embed, stop, signal) {
     const cache = embed.cache || null;
     this.embedding.sharedProblem = "";
@@ -560,12 +680,17 @@ class DocsIndex {
       cache.again();
       await this._share(cache, embed.model, stop, signal);
     }
-    const before = this.embedding.done;
+    const lease = this._acquireEmbedLease();
+    if (!lease) return; // another VS Code window is actively embedding the shared index
+    const embeddedKeys = new Set();
     try {
-      await this._embedMissing(embed, stop, signal);
+      await this._embedMissing(embed, stop, signal, lease, embeddedKeys);
     } finally {
-      // What this run embedded goes to the shared folder now, not at the next start.
-      if (cache && this.embedding.done > before && !signal?.aborted) await this._share(cache, embed.model, Math.max(stop, Date.now() + 20_000), signal);
+      lease.release();
+      // Upload only the files that actually received new vectors in this run instead of re-hashing the whole DB.
+      if (cache && embeddedKeys.size > 0 && !signal?.aborted) {
+        await this._share(cache, embed.model, Math.max(stop, Date.now() + 20_000), signal, embeddedKeys);
+      }
       if (cache) this.embedding.sharedProblem = cache.off ? cache.problem || "it can't be used" : "";
     }
   }
@@ -575,32 +700,45 @@ class DocsIndex {
    * folder's, if it has them for exactly these passages; a file whose passages all have one is put there, unless it's
    * there. Nothing here throws or takes long over one file: the folder is a convenience, never needed.
    * @param {EmbedCache} cache @param {string} model @param {number} stop @param {AbortSignal} [signal]
+   * @param {Set<string> | null} [onlyKeys] when set, only process these file keys (fast post-embed upload)
    */
-  async _share(cache, model, stop, signal) {
+  async _share(cache, model, stop, signal, onlyKeys = null) {
     try {
       const db = this._open();
       const listed = this._inListed("key");
       // Nothing changed since a pass that got through everything (and not long ago): nothing to do.
-      const shape = db.prepare("SELECT count(*) AS n, coalesce(max(rowid), 0) AS top FROM sections").get();
+      const shape = db.prepare("SELECT count(*) AS n, coalesce(max(sid), 0) AS top FROM owners").get();
       const mark = [cache.folder, model, this.version, shape.n, shape.top, listed.values.join("|")].join("\n");
-      if (this.sharedPass && this.sharedPass.mark === mark && Date.now() - this.sharedPass.at < SHARED_AGAIN_MS) return;
+      if (!onlyKeys && this.sharedPass && this.sharedPass.mark === mark && Date.now() - this.sharedPass.at < SHARED_AGAIN_MS) return;
       // One pass over the passages, in pages: each file's ids, and the hash of its passages' text.
       /** @type {Map<string, {hash: PassagesHash, sids: number[]}>} */
       const files = new Map();
-      const page = db.prepare(`SELECT rowid AS sid, key, path, heading, body FROM sections WHERE rowid > ? AND ${listed.sql} ORDER BY rowid LIMIT 500`);
-      for (let after = 0; ;) {
-        if (Date.now() > stop || signal?.aborted) return;
-        const rows = page.all(after, ...listed.values);
-        if (!rows.length) break;
-        for (const row of rows) {
-          const key = String(row.key);
-          let file = files.get(key);
-          if (!file) files.set(key, file = { hash: new PassagesHash(model), sids: [] });
-          file.hash.add(passageText(row));
-          file.sids.push(Number(row.sid));
+      if (onlyKeys) {
+        const byKey = db.prepare("SELECT s.rowid AS sid, s.key, s.path, s.heading, s.body FROM owners o JOIN sections s ON s.rowid = o.sid WHERE o.key = ? ORDER BY o.sid");
+        for (const key of onlyKeys) {
+          if (Date.now() > stop || signal?.aborted) return;
+          const rows = byKey.all(key);
+          if (!rows.length) continue;
+          const file = { hash: new PassagesHash(model), sids: /** @type {number[]} */ ([]) };
+          for (const row of rows) { file.hash.add(passageText(row)); file.sids.push(Number(row.sid)); }
+          files.set(key, file);
         }
-        after = Number(rows[rows.length - 1].sid);
-        await new Promise((resolve) => setImmediate(resolve));
+      } else {
+        const page = db.prepare(`SELECT rowid AS sid, key, path, heading, body FROM sections WHERE rowid > ? AND ${listed.sql} ORDER BY rowid LIMIT 500`);
+        for (let after = 0; ;) {
+          if (Date.now() > stop || signal?.aborted) return;
+          const rows = page.all(after, ...listed.values);
+          if (!rows.length) break;
+          for (const row of rows) {
+            const key = String(row.key);
+            let file = files.get(key);
+            if (!file) files.set(key, file = { hash: new PassagesHash(model), sids: [] });
+            file.hash.add(passageText(row));
+            file.sids.push(Number(row.sid));
+          }
+          after = Number(rows[rows.length - 1].sid);
+          await new Promise((resolve) => setImmediate(resolve));
+        }
       }
       const have = new Map(db.prepare("SELECT key, count(*) AS n FROM vectors WHERE model = ? GROUP BY key").all(model).map((row) => [String(row.key), Number(row.n)]));
       const known = new Map(db.prepare("SELECT key, hash FROM shared WHERE model = ? AND folder = ?").all(model, cache.folder).map((row) => [String(row.key), String(row.hash)]));
@@ -643,8 +781,8 @@ class DocsIndex {
         await new Promise((resolve) => setImmediate(resolve));
       }
       if (this.sharedMisses.size > 50_000) this.sharedMisses.clear();
-      if (finished) {
-        const now = db.prepare("SELECT count(*) AS n, coalesce(max(rowid), 0) AS top FROM sections").get();
+      if (finished && !onlyKeys) {
+        const now = db.prepare("SELECT count(*) AS n, coalesce(max(sid), 0) AS top FROM owners").get();
         this.sharedPass = { mark: [cache.folder, model, this.version, now.n, now.top, listed.values.join("|")].join("\n"), at: Date.now() };
       }
     } catch (error) {
@@ -654,11 +792,12 @@ class DocsIndex {
   }
 
   /**
-   * Vectors from the gateway for the passages that still have none. Stops at `stop`, or at the gateway's first
-   * refusal (kept in this.embedding.error); the keyword index works either way.
-   * @param {any} embed as _embed's @param {number} stop @param {AbortSignal} [signal]
+   * Vectors from the gateway for the passages that still have none. Uses the indexed `owners` table (not an FTS5 scan),
+   * caps batches by character budget, isolates HTTP 400 poison-pill passages by bisecting, and yields while the Tool
+   * lane is actively working. @param {any} embed @param {number} stop @param {AbortSignal | undefined} signal
+   * @param {{touch: () => void}} [lease] @param {Set<string>} [embeddedKeys]
    */
-  async _embedMissing(embed, stop, signal) {
+  async _embedMissing(embed, stop, signal, lease, embeddedKeys) {
     const db = this._open();
     this.embedding.runTokens = 0;
     this.embedding.error = "";
@@ -666,9 +805,9 @@ class DocsIndex {
     this.embedding.waiting = null;
     // Another model's vectors aren't deleted (a model switched by mistake would cost a rebuild): they're replaced one by
     // one as this model's come, and only after the run below is agreed to.
-    const listed = this._inListed("key");
-    const where = `rowid NOT IN (SELECT sid FROM vectors WHERE model = ?) AND ${listed.sql}`;
-    const todo = db.prepare(`SELECT count(*) AS n, coalesce(sum(length(body) + length(heading) + 40), 0) AS chars FROM sections WHERE ${where}`)
+    const listed = this._inListed("o.key");
+    const where = `NOT EXISTS (SELECT 1 FROM vectors v WHERE v.sid = o.sid AND v.model = ?) AND ${listed.sql}`;
+    const todo = db.prepare(`SELECT count(*) AS n, coalesce(sum(length(s.body) + length(s.heading) + 40), 0) AS chars FROM owners o JOIN sections s ON s.rowid = o.sid WHERE ${where}`)
       .get(embed.model, ...listed.values);
     const passages = Number(todo.n);
     if (!passages) return;
@@ -676,44 +815,31 @@ class DocsIndex {
       const tokens = Math.round(Number(todo.chars) / 4);
       if (!await embed.confirm(passages, tokens)) { this.embedding.waiting = { passages, tokens }; return; }
     }
-    const pending = db.prepare(`SELECT rowid AS sid, key, path, heading, body FROM sections WHERE ${where} LIMIT ?`);
+    const pending = db.prepare(`SELECT o.sid AS sid, o.key AS key, s.path, s.heading, s.body FROM owners o JOIN sections s ON s.rowid = o.sid WHERE o.sid > ? AND ${where} ORDER BY o.sid LIMIT ?`);
     const add = db.prepare("INSERT OR REPLACE INTO vectors (sid, key, model, vec) VALUES (?, ?, ?, ?)");
-    for (;;) {
-      if (Date.now() > stop || signal?.aborted) return;
-      const rows = pending.all(embed.model, ...listed.values, EMBED_BATCH);
-      if (!rows.length) return;
-      // Today's embedding budget used up: the rest waits for tomorrow (keyword search, and meaning over what has its
-      // vectors, go on as ever). A batch can take it a little past the budget, never further.
-      if (embed.left && embed.left() <= 0) { this.embedding.paused = true; return; }
-      let answer;
-      const began = Date.now();
-      const texts = rows.map(passageText);
-      try {
-        answer = await embed.fn(texts, signal);
-      } catch (error) {
-        this.embedding.error = error instanceof Error ? error.message : String(error);
-        return;
-      }
+    /** @type {Set<number>} passages that caused HTTP 400 on their own (skipped for this run so the rest keep going) */
+    const skipped = new Set();
+    let afterSid = 0;
+    /** Save one completed sub-batch to SQLite and update counters/budget. @param {any[]} chunk @param {string[]} texts @param {any} answer @param {number} began */
+    const commitChunk = async (chunk, texts, answer, began) => {
       db.exec("BEGIN");
       try {
-        rows.forEach((row, index) => add.run(Number(row.sid), String(row.key), embed.model, packed(answer.vectors[index])));
+        chunk.forEach((row, index) => {
+          add.run(Number(row.sid), String(row.key), embed.model, packed(answer.vectors[index]));
+          embeddedKeys?.add(String(row.key));
+        });
         db.exec("COMMIT");
       } catch (error) {
         db.exec("ROLLBACK");
         throw error;
       }
       this.version++;
-      this.embedding.done += rows.length;
+      this.embedding.done += chunk.length;
       this.embedding.tokens += answer.tokens;
       this.embedding.runTokens += answer.tokens;
-      // What the batch used: the gateway's own count where it gives one, else four characters a token (so a gateway
-      // that sends no count still spends from today's budget, and is still paced).
       const used = answer.tokens > 0 ? answer.tokens : Math.ceil(texts.reduce((sum, text) => sum + text.length, 0) / 4);
       embed.spend?.(used);
-      embed.onBatch?.(rows.length, answer.tokens);
-      // Paced to a rate (tokens a minute), where one is set: a gateway that allows so many a minute refuses the rest,
-      // and a big folder sent as fast as it goes passes that within the first minute. Each batch takes at least the
-      // time its tokens are worth at the rate, so no minute goes over.
+      embed.onBatch?.(chunk.length, answer.tokens);
       const rate = embed.perMinute ? Number(embed.perMinute()) : 0;
       if (rate > 0) {
         const wait = Math.min(PACE_MAX_MS, used / rate * 60_000 - (Date.now() - began));
@@ -723,15 +849,71 @@ class DocsIndex {
           this.embedding.pacing = false;
         }
       }
+    };
+    /** Embed `chunk`; on HTTP 400 bisect to isolate any poison-pill passage instead of stalling forever. @param {any[]} chunk @returns {Promise<boolean>} false if a non-400 error stopped the run */
+    const sendChunk = async (chunk) => {
+      if (Date.now() > stop || signal?.aborted) return false;
+      const began = Date.now();
+      const texts = chunk.map(passageText);
+      try {
+        const answer = await embed.fn(texts, signal);
+        await commitChunk(chunk, texts, answer, began);
+        return true;
+      } catch (error) {
+        if (signal?.aborted) return false;
+        const status = Number(/** @type {any} */ (error)?.status || 0);
+        if (status === 400 && chunk.length > 1) {
+          const mid = Math.ceil(chunk.length / 2);
+          const leftOk = await sendChunk(chunk.slice(0, mid));
+          if (!leftOk) return false;
+          return sendChunk(chunk.slice(mid));
+        }
+        if (status === 400 && chunk.length === 1) {
+          skipped.add(Number(chunk[0].sid));
+          return true; // skip this one bad passage and keep embedding the rest
+        }
+        this.embedding.error = error instanceof Error ? error.message : String(error);
+        return false;
+      }
+    };
+    for (;;) {
+      if (Date.now() > stop || signal?.aborted) return;
+      // Yield quietly while the Tool lane is actively sending requests so background embedding doesn't trigger per-minute 429s.
+      while (embed.pause?.() && Date.now() <= stop && !signal?.aborted) {
+        lease?.touch();
+        await paused(1500, signal);
+      }
+      if (Date.now() > stop || signal?.aborted) return;
+      const fetched = pending.all(afterSid, embed.model, ...listed.values, EMBED_BATCH).filter((r) => !skipped.has(Number(r.sid)));
+      if (!fetched.length) return;
+      // Cap each batch by character budget so 32 long-line passages never blow past gateway token/payload limits.
+      /** @type {any[]} */
+      const rows = [];
+      let chars = 0;
+      for (const row of fetched) {
+        const len = passageText(row).length;
+        if (rows.length && chars + len > EMBED_BATCH_CHARS) break;
+        rows.push(row);
+        chars += len;
+      }
+      // Today's embedding budget used up: the rest waits for tomorrow (keyword search, and meaning over what has its
+      // vectors, go on as ever). A batch can take it a little past the budget, never further.
+      if (embed.left && embed.left() <= 0) { this.embedding.paused = true; return; }
+      lease?.touch();
+      const ok = await sendChunk(rows);
+      if (!ok) return;
+      // Only advance past skipped poison-pill rows so newly skipped sids aren't re-fetched in an infinite loop.
+      const lastSid = Number(rows[rows.length - 1].sid);
+      if (rows.some((r) => skipped.has(Number(r.sid)))) afterSid = lastSid;
       await new Promise((resolve) => setImmediate(resolve));
     }
   }
 
-  /** How many passages there are, and how many have this model's vectors. @param {string} model */
+  /** How many passages there are, and how many have this model's vectors (uses indexed owners table, not an FTS5 scan). @param {string} model */
   vectorCount(model) {
     const db = this._open();
     const listed = this._inListed("key");
-    return { passages: Number(db.prepare(`SELECT count(*) AS n FROM sections WHERE ${listed.sql}`).get(...listed.values).n),
+    return { passages: Number(db.prepare(`SELECT count(*) AS n FROM owners WHERE ${listed.sql}`).get(...listed.values).n),
       embedded: Number(db.prepare(`SELECT count(*) AS n FROM vectors WHERE model = ? AND ${listed.sql}`).get(model, ...listed.values).n) };
   }
 
@@ -745,17 +927,25 @@ class DocsIndex {
     this.lastNearest = { best: 0, floor, kept: 0 };
     // Another window may have changed the shared file: its commits move this connection's data_version (ours don't;
     // this.version covers those).
-    const shared = Number(this._open().prepare("PRAGMA data_version").get().data_version);
+    const db = this._open();
+    const shared = Number(db.prepare("PRAGMA data_version").get().data_version);
     if (!this.loaded || this.loaded.model !== model || this.loaded.version !== this.version || this.loaded.shared !== shared) {
       const listed = this._inListed("key");
-      const rows = this._open().prepare(`SELECT sid, vec FROM vectors WHERE model = ? AND ${listed.sql}`).all(model, ...listed.values);
-      const dims = rows.length ? rows[0].vec.byteLength / 4 : 0;
-      const all = new Float32Array(rows.length * dims);
+      // Stream rows with .iterate() instead of .all() to halve peak RAM on 3,072-dim embeddings.
+      const total = Number(db.prepare(`SELECT count(*) AS n FROM vectors WHERE model = ? AND ${listed.sql}`).get(model, ...listed.values).n);
+      let dims = 0;
+      /** @type {Float32Array} */
+      let all = new Float32Array(0);
+      /** @type {number[]} */
       const ids = [];
-      rows.forEach((row, index) => {
-        const vec = new Float32Array(row.vec.buffer, row.vec.byteOffset, row.vec.byteLength / 4);
-        if (vec.length === dims) { all.set(vec, ids.length * dims); ids.push(Number(row.sid)); }
-      });
+      if (total > 0) {
+        const stmt = db.prepare(`SELECT sid, vec FROM vectors WHERE model = ? AND ${listed.sql}`);
+        for (const row of stmt.iterate(model, ...listed.values)) {
+          const vec = new Float32Array(row.vec.buffer, row.vec.byteOffset, row.vec.byteLength / 4);
+          if (!dims) { dims = vec.length; all = new Float32Array(total * dims); }
+          if (vec.length === dims && ids.length < total) { all.set(vec, ids.length * dims); ids.push(Number(row.sid)); }
+        }
+      }
       this.loaded = { model, version: this.version, shared, ids, dims, all: all.subarray(0, ids.length * dims) };
     }
     const { ids, dims, all } = this.loaded;
@@ -977,8 +1167,8 @@ class DocsIndex {
     const byId = new Map(keyword.map((row) => [Number(row.rowid), row]));
     const missing = order.filter((sid) => !byId.has(sid));
     if (missing.length) {
-      const rows = db.prepare(`SELECT rowid, path, location, heading, substr(body, 1, 240) AS excerpt FROM sections WHERE rowid IN (${missing.map(() => "?").join(",")})`).all(...missing);
-      for (const row of rows) byId.set(Number(row.rowid), { ...row, excerpt: String(row.excerpt) + "…" });
+      const rows = db.prepare(`SELECT rowid, path, location, heading, length(body) AS len, substr(body, 1, 240) AS excerpt FROM sections WHERE rowid IN (${missing.map(() => "?").join(",")})`).all(...missing);
+      for (const row of rows) byId.set(Number(row.rowid), { ...row, excerpt: String(row.excerpt) + (Number(row.len) > 240 ? "…" : "") });
     }
     return order.map((sid) => byId.get(sid)).filter(Boolean);
   }
@@ -1054,7 +1244,8 @@ async function listFiles(root, late) {
         continue;
       }
       if (!entry.isFile() || entry.name.startsWith("~$")) continue; // ~$ is an Office lock file
-      if (BINARY.has(path.extname(entry.name).toLowerCase())) continue;
+      const lowerName = entry.name.toLowerCase();
+      if (BINARY.has(path.extname(lowerName)) || SKIP_FILES.has(lowerName) || MINIFIED_FILE.test(lowerName)) continue;
       if (files.length >= MAX_FOLDER_FILES) return { files, complete: false, truncated: true, failed };
       try {
         const stat = await fs.promises.stat(full);
@@ -1288,17 +1479,35 @@ class EmbedBudget {
     } catch { return { day: utcDay(this.now()), used: 0 }; }
   }
 
-  _current() {
-    if (this.state.day !== utcDay(this.now())) this.state = { day: utcDay(this.now()), used: 0 }; // today's raise ends too
+  /** Sync with another VS Code window's updates to embed-budget.json (same UTC day). */
+  _sync() {
+    const today = utcDay(this.now());
+    if (this.state.day !== today) this.state = { day: today, used: 0 };
+    try {
+      const data = JSON.parse(fs.readFileSync(this.file, "utf8"));
+      if (String(data?.day) === today) {
+        const diskUsed = Math.max(0, Math.floor(Number(data.used) || 0));
+        if (diskUsed > this.state.used) this.state.used = diskUsed;
+        if (Number.isInteger(data.today) && data.today >= 0) this.state.today = data.today;
+        else if (data.today === undefined) delete this.state.today;
+      }
+    } catch { /* file not yet written or unreadable: keep in-memory state */ }
     return this.state;
   }
 
+  _current() {
+    return this._sync();
+  }
+
   _save() {
+    const temp = `${this.file}.${process.pid}.tmp`;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file + ".tmp", JSON.stringify(this.state));
-      fs.renameSync(this.file + ".tmp", this.file);
-    } catch { /* the count lives on in memory */ }
+      fs.writeFileSync(temp, JSON.stringify(this.state));
+      fs.renameSync(temp, this.file);
+    } catch {
+      try { fs.rmSync(temp, { force: true }); } catch { /* left */ }
+    }
   }
 
   /** Tokens embedded today. */
@@ -1314,11 +1523,15 @@ class EmbedBudget {
   raisedToday() { return this._current().today; }
 
   /** @param {number} tokens */
-  spend(tokens) { this._current().used += Math.max(0, Math.floor(Number(tokens) || 0)); this._save(); }
+  spend(tokens) {
+    const state = this._sync();
+    state.used += Math.max(0, Math.floor(Number(tokens) || 0));
+    this._save();
+  }
 
   /** Today's budget is `tokens` until midnight UTC (null: back to the setting). @param {number | null} tokens */
   raiseToday(tokens) {
-    const state = this._current();
+    const state = this._sync();
     if (tokens === null) delete state.today; else state.today = Math.max(0, Math.floor(tokens));
     this._save();
   }

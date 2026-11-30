@@ -985,9 +985,11 @@ class WorkspaceTools {
 
   /** The docs index's state, for the settings screen. */
   docsState() {
-    const folders = this.docsFolders().length;
+    const list = this.docsFolders();
+    const folders = list.length;
     const index = folders ? this.docsIndex() : null;
     if (!index) return { available: folders === 0 || this.docsIndex() !== null, folders, indexed: 0, active: false };
+    index.setRoots(list.map((f) => f.path));
     let indexed = 0;
     try { indexed = index.active ? Math.max(index.progress.indexed, index.count()) : index.count(); } catch { indexed = 0; }
     const model = this.semantic();
@@ -1059,9 +1061,12 @@ class WorkspaceTools {
    * folders take a while the first time; searches meanwhile say the index is still being built.
    */
   async refreshDocs() {
+    const folders = this.docsFolders().map((folder) => folder.path);
+    const dbFile = path.join(this.context.globalStorageUri.fsPath, "docs", "docs.sqlite");
+    // Avoid creating/opening docs.sqlite on startup when no docs folders are configured and no index exists yet.
+    if (!folders.length && this._docs === undefined && !fs.existsSync(dbFile)) return;
     const index = this.docsIndex();
     if (!index) return;
-    const folders = this.docsFolders().map((folder) => folder.path);
     const model = this.semantic();
     // What this run is for. A run started for something else (a folder since removed, search by meaning since turned
     // off, another model, gateway or shared folder) is stopped at once: it sends nothing more of what was withdrawn.
@@ -1090,6 +1095,8 @@ class WorkspaceTools {
           spend: (/** @type {number} */ tokens) => { if (!this.embedFree()) this.embedBudget().spend(tokens); },
           // Paced to the gateway's tokens a minute (a gateway on this PC has no such limit).
           perMinute: () => this.embedFree() ? 0 : this.embedRateSetting(),
+          // Yield quietly while the Tool lane is actively sending requests so background embedding doesn't collide with per-minute limits.
+          pause: () => !!this.pauseEmbedding?.(),
           onBatch: () => {
             const { passages, embedded } = index.vectorCount(model);
             progress?.report({ message: `${embedded.toLocaleString("en-US")} of ${passages.toLocaleString("en-US")} passages` });
@@ -1200,21 +1207,39 @@ class WorkspaceTools {
     let meaning = null;
     const model = this.semantic();
     const counts = model && this.embedder ? index.vectorCount(model) : null;
-    // Passages without vectors (a file changed or was added since the last run): the background run makes them
-    // now, so the next search has them. This one goes on with what's there; keywords find the new text already.
-    if (counts && counts.embedded < counts.passages && !index.active) setTimeout(() => this.refreshDocs(), 0);
+    // Passages without vectors (a file changed or was added since the last run): kick off the background run once,
+    // unless the user stopped it, a big run is waiting, today's budget is paused, or embedding stopped on an error.
+    if (counts && counts.embedded < counts.passages && !index.active && !this.embedState().held
+      && !index.embedding.waiting && !index.embedding.paused && !index.embedding.error) {
+      setTimeout(() => this.refreshDocs(), 0);
+    }
     if (counts && counts.embedded) {
-      try {
-        const { vectors, tokens } = await this.embedder(model, [query], AbortSignal.any([signal, AbortSignal.timeout(20_000)]));
-        // How near a passage must be to count: Solder's own floor, or yours.
-        meaning = { vector: vectors[0], model, floor: meaningFloor(solderSettings().get("meaningFloor", 0)) };
-        // Counted, but a search is never held back by the budget. A gateway that gives no count: about four characters
-        // a token, as the docs index estimates it.
-        if (!this.embedFree()) this.embedBudget().spend(Number(tokens) > 0 ? Number(tokens) : Math.ceil(query.length / 4));
-        this.onDocsLog?.(`docs search by meaning · ${tokens} tokens`);
-      } catch (error) {
-        if (signal.aborted) throw error;
-        this.onDocsLog?.(`docs search by meaning failed, keywords only: ${error instanceof Error ? error.message : String(error)}`);
+      const cacheKey = `${model}\0${query}`;
+      /** @type {Map<string, number[]>} */
+      const qCache = (this._queryVectors ??= new Map());
+      const cached = qCache.get(cacheKey);
+      if (cached) {
+        // Refresh LRU order without paying another /embeddings round trip.
+        qCache.delete(cacheKey);
+        qCache.set(cacheKey, cached);
+        meaning = { vector: cached, model, floor: meaningFloor(solderSettings().get("meaningFloor", 0)) };
+      } else if (!this.embedFree() && this.isExhausted?.()) {
+        this.onDocsLog?.("docs search by meaning skipped (daily allowance used up): keywords only");
+      } else {
+        try {
+          const { vectors, tokens } = await this.embedder(model, [query], AbortSignal.any([signal, AbortSignal.timeout(20_000)]));
+          if (qCache.size >= 64) qCache.delete(qCache.keys().next().value);
+          qCache.set(cacheKey, vectors[0]);
+          // How near a passage must be to count: Solder's own floor, or yours.
+          meaning = { vector: vectors[0], model, floor: meaningFloor(solderSettings().get("meaningFloor", 0)) };
+          // Counted, but a search is never held back by the budget. A gateway that gives no count: about four characters
+          // a token, as the docs index estimates it.
+          if (!this.embedFree()) this.embedBudget().spend(Number(tokens) > 0 ? Number(tokens) : Math.ceil(query.length / 4));
+          this.onDocsLog?.(`docs search by meaning · ${tokens} tokens`);
+        } catch (error) {
+          if (signal.aborted) throw error;
+          this.onDocsLog?.(`docs search by meaning failed, keywords only: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
     }
     const hits = await index.search(query, undefined, meaning);

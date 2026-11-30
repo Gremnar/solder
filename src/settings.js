@@ -218,6 +218,7 @@ class SettingsScreen {
         else if (field === "embedBudget") {
           const tokens = Number(String(value ?? "").replace(/[,_\s]/g, ""));
           if (!Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { note("A whole number of tokens, from 0 to 100,000,000.", "bad"); return; }
+          this.hooks.clearEmbedRaise?.();
           await save("embedDailyBudget", tokens, field);
         }
         else if (field === "embedRate") {

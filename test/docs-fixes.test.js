@@ -101,3 +101,154 @@ test("the gateway's own token count is what's spent when it gives one", async ()
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------- Phase 5: multi-window safety, poison pills, Office & noise --
+
+test("EmbedBudget syncs spend and raises across windows without clobbering", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-budget-"));
+  const file = path.join(base, "embed-budget.json");
+  const now = () => new Date("2026-11-29T12:00:00Z");
+  try {
+    const winA = new docs.EmbedBudget(file, now);
+    const winB = new docs.EmbedBudget(file, now);
+    winA.spend(1_000);
+    assert.equal(winB.used(), 1_000, "window B sees window A's spend");
+    winB.spend(500);
+    assert.equal(winA.used(), 1_500, "window A sees combined spend");
+    assert.equal(winB.used(), 1_500);
+    winA.raiseToday(500_000);
+    assert.equal(winB.allowed(250_000), 500_000, "window B sees window A's raise");
+    winB.raiseToday(null);
+    assert.equal(winA.allowed(250_000), 250_000, "clearing raise syncs across windows");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("cross-window embed lease blocks concurrent double-embedding and recovers stale locks", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-lease-"));
+  const folder = path.join(base, "docs");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "a.md"), "# Doc\nSome searchable content.");
+  const dbFile = path.join(base, "index", "docs.sqlite");
+  const lockFile = path.join(base, "index", "embed.lock");
+  const index = new docs.DocsIndex(dbFile);
+  let calls = 0;
+  const embed = { model: "embed-a", fn: (/** @type {string[]} */ texts) => { calls++; return fakeEmbed(texts); } };
+  try {
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+    // Live lease held by current PID: skips embedding without calling gateway.
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now() }));
+    await index.refresh([folder], { ms: 20_000, embed });
+    assert.equal(calls, 0, "did not double-embed while active lock exists");
+    assert.equal(index.vectorCount("embed-a").embedded, 0);
+    // Stale lease (>90s old): cleared and embedding proceeds.
+    const old = new Date(Date.now() - 120_000);
+    fs.utimesSync(lockFile, old, old);
+    await index.refresh([folder], { ms: 20_000, embed });
+    assert.equal(calls, 1, "recovered stale lock and embedded once");
+    assert.equal(index.vectorCount("embed-a").embedded, 1);
+    assert.equal(fs.existsSync(lockFile), false, "lock removed on completion");
+  } finally {
+    index.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("HTTP 400 poison-pill passage is bisected and skipped while remaining passages embed cleanly", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-poison-"));
+  const folder = path.join(base, "docs");
+  fs.mkdirSync(folder);
+  for (let i = 0; i < 6; i++) {
+    fs.writeFileSync(path.join(folder, `doc${i}.md`), i === 2 ? "# Bad\nPOISON_PASSAGE triggers 400" : `# Good ${i}\nNormal text ${i}`);
+  }
+  const index = new docs.DocsIndex(path.join(base, "index", "docs.sqlite"));
+  const embed = {
+    model: "embed-a",
+    fn: async (/** @type {string[]} */ texts) => {
+      if (texts.some((t) => t.includes("POISON_PASSAGE"))) throw Object.assign(new Error("Bad Request"), { status: 400 });
+      return fakeEmbed(texts);
+    },
+  };
+  try {
+    await index.refresh([folder], { ms: 20_000, embed });
+    const counts = index.vectorCount("embed-a");
+    assert.equal(counts.passages, 6);
+    assert.equal(counts.embedded, 5, "all 5 good passages embedded despite 1 poison pill");
+    assert.equal(index.embedding.error, "", "single 400 poison pill did not stall the run");
+  } finally {
+    index.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("Office extraction fixes: Word nested textbox <w:p>, Excel sparse columns + <rPh>, PowerPoint notes, surrogate safety, and noise skip", async () => {
+  const zlib = require("node:zlib");
+  const zip = (/** @type {Record<string, string>} */ entries) => {
+    const locals = [], centrals = [];
+    let offset = 0;
+    for (const [name, text] of Object.entries(entries)) {
+      const raw = Buffer.from(text, "utf8");
+      const packed = zlib.deflateRawSync(raw);
+      const nameBytes = Buffer.from(name, "utf8");
+      const crc = zlib.crc32(raw);
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(8, 8);
+      local.writeUInt32LE(crc, 14); local.writeUInt32LE(packed.length, 18); local.writeUInt32LE(raw.length, 22);
+      local.writeUInt16LE(nameBytes.length, 26);
+      const central = Buffer.alloc(46);
+      central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(8, 10);
+      central.writeUInt32LE(crc, 16); central.writeUInt32LE(packed.length, 20); central.writeUInt32LE(raw.length, 24);
+      central.writeUInt16LE(nameBytes.length, 28); central.writeUInt32LE(offset, 42);
+      locals.push(local, nameBytes, packed);
+      centrals.push(central, nameBytes);
+      offset += 30 + nameBytes.length + packed.length;
+    }
+    const directory = Buffer.concat(centrals);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(Object.keys(entries).length, 8); end.writeUInt16LE(Object.keys(entries).length, 10);
+    end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, directory, end]);
+  };
+  // Word: nested <w:p> inside a textbox doesn't truncate the outer paragraph's trailing text.
+  const nestedDocx = zip({
+    "word/document.xml": `<w:document><w:body><w:p><w:r><w:t>Before </w:t></w:r><w:r><w:txbxContent><w:p><w:r><w:t>[Box] </w:t></w:r></w:p></w:txbxContent></w:r><w:r><w:t>After</w:t></w:r></w:p></w:body></w:document>`,
+  });
+  assert.equal(docs.officeText(nestedDocx, ".docx"), "Before [Box] After");
+  // Excel: sparse cell ref D2 stays in column 4, and <rPh> phonetic runs are stripped from shared strings.
+  const sparseXlsx = zip({
+    "xl/workbook.xml": `<workbook><sheets><sheet name="S" sheetId="1" r:id="r1"/></sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>`,
+    "xl/sharedStrings.xml": `<sst><si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si></sst>`,
+    "xl/worksheets/sheet1.xml": `<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="D1"><v>42</v></c></row></sheetData></worksheet>`,
+  });
+  assert.equal(docs.officeText(sparseXlsx, ".xlsx"), "## Sheet: S\n東京 |  |  | 42");
+  // PowerPoint: speaker notes included under their slide.
+  const notedPptx = zip({
+    "ppt/slides/slide1.xml": `<p:sld><a:p><a:r><a:t>Title</a:t></a:r></a:p></p:sld>`,
+    "ppt/slides/_rels/slide1.xml.rels": `<Relationships><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>`,
+    "ppt/notesSlides/notesSlide1.xml": `<p:notes><a:p><a:r><a:t>Talk about latency here.</a:t></a:r></a:p><a:p><a:r><a:t>1</a:t></a:r></a:p></p:notes>`,
+  });
+  assert.equal(docs.officeText(notedPptx, ".pptx"), "## Slide 1\nTitle\nNotes: Talk about latency here.");
+  // Surrogate pair at MAX_LINE_CHARS boundary: no lone trailing high surrogate.
+  const emojiBoundary = "a".repeat(3999) + "😀rest";
+  const cutLine = docs.sections(emojiBoundary, false)[0].body;
+  const lastCode = cutLine.charCodeAt(cutLine.length - 1);
+  assert.ok(!(lastCode >= 0xd800 && lastCode <= 0xdbff), "no split UTF-16 surrogate pair");
+  // Lockfiles, sourcemaps, and minified bundles skipped when indexing a docs folder.
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-skip-"));
+  const folder = path.join(base, "docs");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "guide.md"), "# Guide\nReal doc");
+  fs.writeFileSync(path.join(folder, "package-lock.json"), '{"name":"x"}');
+  fs.writeFileSync(path.join(folder, "bundle.min.js"), "var a=1;");
+  fs.writeFileSync(path.join(folder, "app.js.map"), "{}");
+  const index = new docs.DocsIndex(path.join(base, "index", "docs.sqlite"));
+  try {
+    const res = await index.refresh([folder]);
+    assert.equal(res.files, 1, "only guide.md indexed; lockfile, .min.js, and .map skipped");
+  } finally {
+    index.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

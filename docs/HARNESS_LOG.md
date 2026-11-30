@@ -180,3 +180,19 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
 - **Change & rationale:** Fixed each root cause cleanly with zero prompt-text changes (`PINNED` and `ASSIST_PINNED` unchanged).
 - **Predicted vs. measured:** Verified by new unit tests (`test/tools-step1.test.js`, `test/assist.test.js`, `test/engine.test.js`, `test/lanes.test.js`, `test/store.test.js`) and real VS Code checks (`check/run.js`: `edits`, `problems`, `hardening`, `fixes`).
 - **Revisit when:** Re-check `MAX_IMAGE_BYTES` (4.5 MB raw / 5 MB combined) if `GatewayClient.maxResponseBytes` is raised or paperclip images get client-side `<canvas>` resizing.
+
+### SIM-015 — Docs SQLite multi-window safety, indexed queries, batch resilience, and Office extraction fixes (2026-11-29)
+- **Scope:** Universal guardrail + quota protection + performance
+- **Lane:** Both (shared docs index & 1×-input embeddings against the daily allowance)
+- **Status:** Kept
+- **Failure mode:**
+  1. `DocsIndex._open()` enabled WAL with `busy_timeout = 0` and wiped `docs.sqlite` + `-wal` + `-shm` on *any* catch error (including transient `SQLITE_BUSY` across multiple VS Code windows), risking destruction of the paid vector cache.
+  2. With no cross-window embedding lease and non-reloading `EmbedBudget`, two windows double-embedded the same passages and clobbered daily spend.
+  3. `vectorCount()` and `_embedMissing()` scanned the FTS5 `sections` virtual table instead of the indexed `owners` table; `nearest()` used `.all()` instead of `.iterate()` (2× peak RAM on 3,072-dim vectors); post-embed `_share()` re-hashed the full DB twice; fixed 32-row batches had no char cap and deadlocked permanently on a single HTTP 400 passage.
+  4. `searchDocs()` re-triggered `refreshDocs()` on every search even when embedding was held/waiting/paused/errored, didn't cache query vectors, and stalled on doomed 429 query embeddings after exhausting the daily allowance; `embed()` dropped returned `credits`.
+  5. Office extraction dropped paragraph text after Word textboxes (`elements()` wasn't depth-aware), shifted sparse Excel columns left, kept CJK `<rPh>` phonetic runs, and skipped PowerPoint speaker notes.
+- **Change & rationale:**
+  - **Preserved empirically calibrated RAG invariants:** kept the `0.58` similarity floor, bare query embedding, and `passageText()` format completely unchanged so calibrated precision and existing team shared-cache hashes stay 100% intact.
+  - Added `PRAGMA busy_timeout = 5000`, `files_root` index, corruption-only DB reset, PID+mtime `embed.lock` lease, cross-window `EmbedBudget` disk sync + `.${process.pid}.tmp` writes, `owners`-index queries, `.iterate()` vector loading, targeted post-embed `_share()`, `EMBED_BATCH_CHARS` (24k) + HTTP 400 batch bisection, busy-Tool pause hook, 64-entry query-vector LRU + exhausted short-circuit, `searchDocs` rescan guard, and Word/Excel/PowerPoint/surrogate/noise-file fixes.
+- **Predicted vs. measured:** Verified via new unit tests in `test/docs-fixes.test.js` (multi-window `EmbedBudget`, `embed.lock` lease + stale recovery, HTTP 400 poison-pill bisection, Word/Excel/PowerPoint/surrogate/noise skip) plus full `node --test` and real VS Code checks.
+- **Revisit when:** If a new embeddings model is adopted, re-calibrate `MEANING_FLOOR` against real queries before altering ranking/fusion logic.

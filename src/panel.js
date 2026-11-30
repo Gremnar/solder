@@ -181,9 +181,23 @@ class SolderPanel {
         if (policy.locked("skillsFolders") || this.skillsFolder()) return;
         try { fs.mkdirSync(DEFAULT_SKILLS(), { recursive: true }); await this.addSkillsFolder(DEFAULT_SKILLS()); } catch { /* made later, when it's needed */ }
       } });
-    // Docs search by meaning: embeddings from the same gateway, and what they cost in the log.
-    this.tools.embedder = (/** @type {string} */ model, /** @type {string[]} */ input, /** @type {AbortSignal | undefined} */ signal) =>
-      this.client().embed({ model, input, signal });
+    // Docs search by meaning: embeddings from the same gateway, and what they cost in the log (credits flow back to the status bar).
+    this.tools.embedder = async (/** @type {string} */ model, /** @type {string[]} */ input, /** @type {AbortSignal | undefined} */ signal) => {
+      try {
+        const result = await this.client().embed({ model, input, signal });
+        if (result.credits) { this.credits = result.credits; this.updateStatusBar(); }
+        return result;
+      } catch (error) {
+        const e = /** @type {any} */ (error);
+        if (e?.exhausted) {
+          this.credits = e.credits || (this.credits ? { ...this.credits, remaining: 0 } : null);
+          this.updateStatusBar();
+        }
+        throw error;
+      }
+    };
+    this.tools.pauseEmbedding = () => this.engine.busy && !this.onAssistModel();
+    this.tools.isExhausted = () => !!this.credits && this.credits.remaining === 0;
     this.tools.onDocsLog = (/** @type {string} */ line) => this.log.write(line);
     // A big embedding run waits in Settings → Docs / RAG, where Start is: said once, with the way there.
     this.tools.onEmbedWaiting = (/** @type {number} */ passages, /** @type {number} */ tokens) => {
@@ -202,6 +216,7 @@ class SolderPanel {
       refreshDocs: () => this.tools.refreshDocs(),
       startEmbedding: () => this.tools.startEmbedding(), stopEmbedding: () => this.tools.stopEmbedding(),
       raiseEmbedBudget: () => this.tools.raiseEmbedBudget(),
+      clearEmbedRaise: () => this.tools.embedBudget().raiseToday(null),
       instructions: () => this.instructionsStatus(), openInstructions: () => this.openInstructions(), refreshModels: () => this.refreshModels(),
       visible: () => this.view?.visible !== false }, () => this.post());
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
