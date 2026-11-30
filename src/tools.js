@@ -123,6 +123,13 @@ class WorkspaceTools {
     this._docs = undefined;
     /** Languages whose diagnostics VS Code has reported: an edit there is worth waiting for. */
     this._diagnosed = new Set();
+    try {
+      for (const [uri, list] of vscode.languages.getDiagnostics?.() || []) {
+        if (!list?.length) continue;
+        const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+        if (doc) this._diagnosed.add(doc.languageId);
+      }
+    } catch { /* startup or test mock without getDiagnostics() */ }
     context.subscriptions?.push(vscode.languages.onDidChangeDiagnostics((event) => {
       for (const uri of event.uris) {
         const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
@@ -1600,19 +1607,19 @@ class WorkspaceTools {
    * first change to it (a later change in the same reply keeps that). `checked` says whether they're worth comparing
    * with: the file was in a tab (where language servers check it), had problems reported, or is new.
    * @param {any} file @param {{group: string, more: boolean}} [hint] @param {boolean} [created] a new file
-   * @returns {{keys: Set<string>, checked: boolean}}
+   * @returns {{keys: Map<string, number>, checked: boolean}}
    */
   baseline(file, hint, created = false) {
     const waiting = hint && this._pendingProblems.get(file.full.toLowerCase());
     if (waiting && waiting.group === hint.group) return waiting.before;
-    if (created) return { keys: new Set(), checked: true };
+    if (created) return { keys: new Map(), checked: true };
     const keys = problemKeys(file.uri);
     return { keys, checked: keys.size > 0 || shownInEditor(file.full) };
   }
 
   /**
    * After a change: its problems check now, or, when the reply changes more files (hint.more), kept for settleEdits,
-   * which checks them all together at the end. @param {any} file @param {{keys: Set<string>, checked: boolean}} before
+   * which checks them all together at the end. @param {any} file @param {{keys: Map<string, number>, checked: boolean}} before
    * @param {{group: string, more: boolean} | undefined} hint @param {any} chat @param {string} given the path as the model gave it
    * @returns {Promise<{text: string, summary: string}>}
    */
@@ -1628,7 +1635,7 @@ class WorkspaceTools {
    * Changed files' errors, checked all at once (each waits on its own language server). VS Code checks only open
    * files, and some language servers (TypeScript's) only those in a tab: a changed file that isn't in one is opened
    * in a background tab as problems does, up to MAX_CHECK_TABS at a time, and closed again whatever happens.
-   * @param {{file: any, before: {keys: Set<string>, checked: boolean}, task: string}[]} entries
+   * @param {{file: any, before: {keys: Map<string, number>, checked: boolean}, task: string}[]} entries
    * @returns {Promise<{text: string, summary: string}[]>}
    */
   async checkChanged(entries) {
@@ -1637,21 +1644,29 @@ class WorkspaceTools {
       const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === entry.file.full.toLowerCase());
       const language = doc?.languageId ?? "";
       const reports = this._diagnosed.has(language);
+      const wasOpen = shownInEditor(entry.file.full);
       // Only where something may check it: plain text gets no tab.
-      const tab = !!doc && language !== "plaintext" && (reports || CODE_FILE.test(entry.file.full) || NEEDS_EXTENSION.test(entry.file.full))
-        && tabs < MAX_CHECK_TABS && !shownInEditor(entry.file.full);
+      const checkable = !!doc && language !== "plaintext" && (reports || CODE_FILE.test(entry.file.full) || NEEDS_EXTENSION.test(entry.file.full));
+      const tab = checkable && !wasOpen && tabs < MAX_CHECK_TABS;
       if (tab) tabs++;
+      // Files past MAX_CHECK_TABS aren't opened in a tab: skip waiting and never claim "No new problems." on them.
+      const overflow = checkable && !wasOpen && !tab;
       // A language that has never reported diagnostics (Markdown) isn't worth the full wait; a file opened for the
       // check gives its language server time to start.
-      const ms = tab ? (reports ? PROBLEMS_COLD_MS : PROBLEMS_UNKNOWN_MS) : reports ? DIAGNOSTICS_WAIT_MS : DIAGNOSTICS_SHORT_MS;
-      return { ...entry, language, tab, ms };
+      const ms = overflow ? 0 : tab ? (reports ? PROBLEMS_COLD_MS : PROBLEMS_UNKNOWN_MS) : reports ? DIAGNOSTICS_WAIT_MS : DIAGNOSTICS_SHORT_MS;
+      return { ...entry, language, tab, checked: wasOpen, ms };
     });
     // Listening first, then the tabs: problems reported as a tab opens aren't missed.
-    const heard = plans.map((plan) => this.diagnosticsFor(plan.file, plan.ms));
+    const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms) : Promise.resolve(false));
     /** @type {any[]} */
     const opened = [];
     try {
-      for (const plan of plans) if (plan.tab && await openInBackground(plan.file)) opened.push(plan.file);
+      for (const plan of plans) {
+        if (plan.tab && await openInBackground(plan.file)) {
+          opened.push(plan.file);
+          plan.checked = true;
+        }
+      }
       const changed = await Promise.all(heard);
       // Read before the tabs close (a closed file's problems may be cleared).
       return plans.map((plan, index) => this.errorsAfter(plan, changed[index]));
@@ -1663,20 +1678,30 @@ class WorkspaceTools {
   /**
    * A changed file's errors the change brought (all of them, said so, when it wasn't checked before); or, where
    * nothing has ever reported problems in its kind of file, that it wasn't checked, so silence isn't read as none.
-   * @param {{file: any, before: {keys: Set<string>, checked: boolean}, task: string, language: string}} plan
+   * @param {{file: any, before: {keys: Map<string, number>, checked: boolean}, task: string, language: string, checked?: boolean}} plan
    * @param {boolean} heard whether its problems changed during the check
    */
   errorsAfter(plan, heard) {
     const { file, before } = plan;
-    const fresh = vscode.languages.getDiagnostics(file.uri)
-      .filter((d) => d.severity === vscode.DiagnosticSeverity.Error && !before.keys.has(keyOf(d)));
+    const remaining = new Map(before.keys);
+    const fresh = [];
+    for (const d of vscode.languages.getDiagnostics(file.uri)) {
+      if (d.severity !== vscode.DiagnosticSeverity.Error) continue;
+      const k = keyOf(d);
+      const had = remaining.get(k) || 0;
+      if (had > 0) { remaining.set(k, had - 1); continue; }
+      fresh.push(d);
+    }
     if (fresh.length) {
       const lines = fresh.slice(0, 10).map((d) => `- line ${d.range.start.line + 1}: ${d.message.split("\n")[0]}` + (d.source ? ` (${d.source})` : ""));
       const count = `${fresh.length}${before.checked ? " new" : ""} problem${fresh.length === 1 ? "" : "s"}`;
       return { text: (before.checked ? RESULTS.newProblems : RESULTS.problemsNow)(file.shown, lines, fresh.length - 10), summary: ` · ${count}` };
     }
     // Checked cleanly by VS Code's language support: confirm explicitly so models don't run a follow-up problems call.
-    if (heard || this._diagnosed.has(plan.language)) return { text: RESULTS.noNewProblems, summary: "" };
+    // Built-in VS Code code languages (CODE_FILE) check open tabs even in clean workspaces before any error occurs.
+    if (heard || (plan.checked && (this._diagnosed.has(plan.language) || CODE_FILE.test(file.full)))) {
+      return { text: RESULTS.noNewProblems, summary: "" };
+    }
     // Code only an extension checks, in a kind nothing has reported on: once a task for each file.
     if (!NEEDS_EXTENSION.test(file.full)) return { text: "", summary: "" };
     const noted = `${plan.task}|${file.full.toLowerCase()}`;
@@ -3207,7 +3232,13 @@ function keyOf(/** @type {vscode.Diagnostic} */ d) {
 }
 
 function problemKeys(/** @type {vscode.Uri} */ uri) {
-  return new Set(vscode.languages.getDiagnostics(uri).map(keyOf));
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const d of vscode.languages.getDiagnostics(uri)) {
+    const k = keyOf(d);
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  return counts;
 }
 
 function short(/** @type {string} */ text, limit = 40) {

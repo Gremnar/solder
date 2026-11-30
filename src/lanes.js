@@ -97,12 +97,12 @@ async function probeTools(client, model, signal) {
   const tools = [PROBE.tool];
   /** @type {any[]} */
   const messages = [{ role: "system", content: PROBE.system }, { role: "user", content: PROBE.ask }];
-  const first = await client.reply({ model, messages, tools, signal });
+  const first = await client.reply({ model, messages, tools, effort: "low", signal });
   if (!first.calls.length) return { calls: false, used: false, first, second: null };
   messages.push({ role: "assistant", content: first.content, tool_calls: first.calls.map((/** @type {any} */ call) => ({ id: call.id,
     type: "function", function: { name: call.name, arguments: call.arguments }, ...(call.extra ? { extra_content: call.extra } : {}) })) });
   for (const call of first.calls) messages.push({ role: "tool", tool_call_id: call.id, content: PROBE.result });
-  const second = await client.reply({ model, messages, tools, signal });
+  const second = await client.reply({ model, messages, tools, effort: "low", signal });
   return { calls: true, used: String(second.content || "").includes(PROBE.canary), first, second };
 }
 

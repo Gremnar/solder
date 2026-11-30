@@ -33,17 +33,23 @@ class SettingsScreen {
     this.view = null;
     /** @type {any} */
     this.timer = null;
+    /** Increments on every open()/close() so an older awaiting open() never clobbers a later close(). */
+    this._seq = 0;
   }
 
   /** @param {string} [tab] the tab to open at (connection, docs, skills, rules or advanced); the last one used otherwise */
   async open(tab = "", extra = {}) {
+    const seq = ++this._seq;
     // Read the policy again; if it changed, the panel follows it too (its connection, models and docs).
     if (await policy.refresh().catch(() => false)) this.hooks.policyChanged?.();
-    this.view = { open: true, tab, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "", ...(await this.values()), ...extra };
-    // While it's open, the docs index's progress keeps the screen current, and so do skills added or edited elsewhere.
+    if (seq !== this._seq) return;
+    const values = await this.values();
+    if (seq !== this._seq) return;
+    this.view = { open: true, tab, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "", ...values, ...extra };
+    // While it's open and visible, the docs index's progress keeps the screen current, and so do skills added or edited elsewhere.
     clearInterval(this.timer);
     this.timer = setInterval(async () => {
-      if (!this.view) return;
+      if (!this.view || this.hooks.visible?.() === false) return;
       const docs = this.hooks.docs();
       if (JSON.stringify(docs) !== JSON.stringify(this.view.docsStatus)) { this.view.docsStatus = docs; this.changed(); }
       const skills = this.skills();
@@ -53,9 +59,23 @@ class SettingsScreen {
   }
 
   close() {
+    this._seq++;
     clearInterval(this.timer);
+    this.timer = null;
     this.view = null;
     this.changed();
+  }
+
+  /** Refresh models and tool/assist kinds on an open Settings view after model list or lane config changes. */
+  syncModels() {
+    if (!this.view) return;
+    const config = solderSettings();
+    const models = this.hooks.models();
+    const kinds = models.map((/** @type {any} */ m) => ({ id: m.id, name: m.name, assist: laneOf(m.id, { toolModels: String(config.get("toolModels", "")),
+      assistModels: config.get("assistModels", []) || [] }) === "assist" }));
+    this.view.models = models;
+    this.view.kinds = kinds;
+    this.view.kindsListed = (config.get("assistModels", []) || []).length > 0;
   }
 
   async values() {
@@ -144,7 +164,12 @@ class SettingsScreen {
     const action = String(message.action || "");
     const config = solderSettings();
     const save = async (/** @type {string} */ name, /** @type {any} */ value, /** @type {string} */ field) => {
-      await config.update(name, value, vscode.ConfigurationTarget.Global);
+      try {
+        await config.update(name, value, vscode.ConfigurationTarget.Global);
+      } catch (error) {
+        note(`Couldn't save that setting: ${messageOf(error)}`, "bad");
+        return;
+      }
       Object.assign(view, await this.values(), { saved: field, notice: "", noticeKind: "" });
       changed();
     };
@@ -222,9 +247,9 @@ class SettingsScreen {
       case "key": {
         const key = String(message.key || "").trim();
         await this.key.save(key);
+        await this.hooks.refreshModels();
         Object.assign(view, await this.values(), { saved: "key" });
         note(key ? "Key saved." : "Key removed.", "ok");
-        await this.hooks.refreshModels();
         return;
       }
       case "check": {
@@ -241,7 +266,7 @@ class SettingsScreen {
           view.checking = false;
           note(`Connected: the gateway lists ${ids.length} model${ids.length === 1 ? "" : "s"}.`, "ok");
           await this.hooks.refreshModels();
-          Object.assign(view, { models: this.hooks.models() });
+          if (current()) this.syncModels();
           changed();
         } catch (error) {
           view.checking = false;

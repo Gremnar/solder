@@ -18,7 +18,7 @@ const TOOLISH = /^\s*\[?\s*\{\s*['"\u201c\u201d]?(?:tool|tool_name|name|function
 /** Nothing but a request starts like this, whatever its block's tag. */
 const SURELY_TOOL = /^\s*\[?\s*\{\s*['"\u201c\u201d]?(?:tool|tool_name|function|action)['"\u201c\u201d]?\s*:/i;
 const PLAIN_TAGS = new Set(["", "json", "json5", "jsonc", "js", "javascript"]);
-const CLOSING_FENCE = /\n[ \t]*`{2,}[ \t]*(?=\n|$)/g;
+const CLOSING_FENCE = /\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/g;
 
 /**
  * Every request in a reply, in order: {start, end, call, problem, tagged}.
@@ -57,10 +57,15 @@ function findRequests(text) {
     }
   }
   if (!found.length) {
-    // The fence forgotten: a line that starts a request.
-    for (const match of text.matchAll(/(?:^|\n)[ \t]*(?=\[?\{)/g)) {
+    // The fence forgotten: one or more lines starting bare requests (even with trailing prose).
+    let bareEnd = -1;
+    for (const match of text.matchAll(/(?:^|\r?\n)[ \t]*(?=\[?\{)/g)) {
       const at = /** @type {number} */ (match.index) + match[0].length;
-      if (SURELY_TOOL.test(text.slice(at))) { found.push(...attempt(text.slice(at)).map((tried) => ({ start: /** @type {number} */ (match.index), ...tried, tagged: true }))); break; }
+      if (at < bareEnd) continue;
+      if (SURELY_TOOL.test(text.slice(at))) {
+        found.push(...attempt(text.slice(at)).map((tried) => ({ start: /** @type {number} */ (match.index), ...tried, tagged: true })));
+        bareEnd = requestEnd(text, at);
+      }
     }
   }
   const spans = found.map((r) => [r.start, requestEnd(text, r.start)]);
@@ -77,38 +82,74 @@ function findRequests(text) {
   });
 }
 
+/**
+ * Scan one or more consecutive balanced JSON values starting at `text` (handles {..}\n{..} inside a block or trailing bare JSON).
+ * @param {string} text @returns {{blocks: string[], consumed: number}}
+ */
+function balancedSequence(text) {
+  /** @type {string[]} */
+  const blocks = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const rest = text.slice(pos);
+    const ws = rest.length - rest.trimStart().length;
+    const trimmed = rest.slice(ws);
+    if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) break;
+    try {
+      const one = balanced(trimmed);
+      blocks.push(one);
+      pos += ws + one.length;
+    } catch { break; }
+  }
+  return { blocks, consumed: pos };
+}
+
 /** Where a request starting at `start` ends: after its closing fence, or after its JSON. @param {string} text @param {number} start */
 function requestEnd(text, start) {
   const open = new RegExp(FENCE.source, "y");
   open.lastIndex = start;
   const fenced = open.exec(text);
   if (fenced) {
-    // The closing fence after its JSON, not the first one: the JSON may hold a fenced example of its own.
+    // Scan past consecutive balanced JSON blocks inside this fence, then consume a closing fence ONLY if it follows
+    // directly (so an unclosed block never swallows the next ```tool block).
     const from = start + fenced[0].length;
     const body = text.slice(from);
-    let after = from;
-    try { after = from + (body.length - body.trimStart().length) + balanced(body.trimStart()).length; } catch { /* unreadable: the first fence */ }
-    const close = new RegExp(CLOSING_FENCE.source, "g");
-    close.lastIndex = after;
-    const found = close.exec(text);
-    return found ? found.index + found[0].length : text.length;
+    const seq = balancedSequence(body);
+    if (seq.blocks.length) {
+      const after = from + seq.consumed;
+      const tail = text.slice(after);
+      // If another broken JSON object starts right after a valid one inside the same fence, treat the rest as broken below.
+      const rem = tail.trimStart();
+      if (!rem.startsWith("{") && !rem.startsWith("[")) {
+        const closeHere = /^[ \t]*\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail) || /^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail);
+        return closeHere ? after + closeHere[0].length : after;
+      }
+    }
+    // Unreadable/broken JSON: search up to nextRequestAt(body), preferring a closing fence preceded by "}" so an
+    // inner code fence inside write_file's content doesn't prematurely end the block.
+    const next = nextRequestAt(body);
+    const fences = [...body.matchAll(CLOSING_FENCE)].filter((m) => /** @type {number} */ (m.index) <= next);
+    const afterBrace = [...fences].reverse().find((m) => body.slice(0, m.index).trimEnd().endsWith("}"));
+    const chosen = afterBrace || fences[0];
+    return chosen ? from + /** @type {number} */ (chosen.index) + chosen[0].length : from + next;
   }
   const body = text.slice(start);
-  const lead = body.length - body.trimStart().length;
-  try { return start + lead + balanced(body.trimStart()).length; } catch { return text.length; }
+  const seq = balancedSequence(body);
+  return seq.blocks.length ? start + seq.consumed : text.length;
 }
 
-/** Where an unfenced JSON request that ends the reply begins, or null. @param {string} text */
+/** Where one or more unfenced JSON requests that end the reply begin, or null. @param {string} text */
 function trailingStart(text) {
   const tail = text.trimEnd().replace(/`+$/, "").trimEnd();
   if (!/[}\]]$/.test(tail)) return null;
-  const opens = [...text.matchAll(/[{[]/g)].map((m) => /** @type {number} */ (m.index)).reverse();
+  const opens = [...text.matchAll(/[{[]/g)].map((m) => /** @type {number} */ (m.index));
   for (const at of opens) {
     if (!TOOLISH.test(text.slice(at))) continue;
-    try {
-      const block = balanced(text.slice(at));
-      if (text.slice(at).trimEnd().replace(/`+$/, "").trimEnd() === block) return at;
-    } catch { /* not this one */ }
+    const slice = text.slice(at);
+    const seq = balancedSequence(slice);
+    if (!seq.blocks.length) continue;
+    const endTrimmed = slice.trimEnd().replace(/`+$/, "").trimEnd();
+    if (seq.consumed === endTrimmed.length) return at;
   }
   return null;
 }
@@ -216,22 +257,45 @@ function salvage(text) {
   // start of the reply's next request (that one is read, and run, on its own).
   const next = nextRequestAt(body);
   let closed = false;
-  for (const f of [...body.matchAll(/\n[ \t]*`{2,}/g)].reverse()) {
+  for (const f of [...body.matchAll(/\r?\n[ \t]*`{2,}/g)].reverse()) {
     if (/** @type {number} */ (f.index) > next) continue;
     if (body.slice(0, f.index).trimEnd().endsWith("}")) { body = body.slice(0, f.index); closed = true; break; }
   }
   if (!closed && next < body.length) throw new Error("runs into the next request");
-  const nameMatch = /[{,]\s*["']?(?:tool|tool_name|name|function|action)["']?\s*:\s*["']?([A-Za-z_-]+)/i.exec(body);
+  const nameMatch = /[{,]\s*["'\u201c\u201d]?(?:tool|tool_name|name|function|action)["'\u201c\u201d]?\s*:\s*["'\u201c\u201d]?([A-Za-z_-]+)/i.exec(body);
   const tool = nameMatch && canonical(nameMatch[1]);
   if (!tool || !Object.hasOwn(TOOLS, tool)) throw new Error("no tool");
-  const names = ["tool", "tool_name", "name", "function", "action", "arguments", "args", "parameters",
-    ...Object.keys(TOOLS[/** @type {keyof TOOLS} */ (tool)][1])];
-  const field = new RegExp(`([{,])\\s*["']?(${names.map(escapeRe).join("|")})["']?\\s*:\\s*`, "gi");
+  const propNames = Object.keys(TOOLS[/** @type {keyof TOOLS} */ (tool)][1]);
+  const aliasNames = propNames.flatMap((p) => ALIASES[p] || []);
+  const names = [...new Set(["tool", "tool_name", "name", "function", "action", "arguments", "args", "parameters", "params", "input",
+    ...propNames, ...aliasNames])];
+  // Require quoted JSON keys so unquoted JS objects (e.g. { path: "other.js" }) inside content cannot hijack fields.
+  const field = new RegExp(`([{,])\\s*["'\u201c\u201d](${names.map(escapeRe).join("|")})["'\u201c\u201d]\\s*:\\s*`, "gi");
+  const allMatches = [...body.matchAll(field)];
+  const bodyKeys = new Set(["content", "old_text", "new_text", "old", "old_string", "new", "new_string", "text", "contents", "data"]);
+  const firstBodyIndex = allMatches.find((m) => bodyKeys.has(m[2].toLowerCase()))?.index ?? Infinity;
+  // On file-writing tools, if a field first appears after a text-body field AND occurs more than once, refuse salvage
+  // so code inside content holding {"path": ...} can never corrupt a write target (let ASSIST.repair ask again safely).
+  if (tool === "write_file" || tool === "edit_file") {
+    /** @type {Map<string, number>} */
+    const counts = new Map();
+    /** @type {Map<string, number>} */
+    const firstAt = new Map();
+    for (const m of allMatches) {
+      const k = m[2].toLowerCase();
+      counts.set(k, (counts.get(k) || 0) + 1);
+      if (!firstAt.has(k)) firstAt.set(k, /** @type {number} */ (m.index));
+    }
+    for (const [k, count] of counts) {
+      if (count > 1 && (firstAt.get(k) ?? 0) > firstBodyIndex) throw new Error(`ambiguous field '${k}'`);
+    }
+  }
   const seen = new Set();
-  const fields = [...body.matchAll(field)].filter((m) => !seen.has(m[2].toLowerCase()) && seen.add(m[2].toLowerCase()));
+  const fields = allMatches.filter((m) => !seen.has(m[2].toLowerCase()) && seen.add(m[2].toLowerCase()));
   /** @type {Record<string, any>} */
   const data = {};
   fields.forEach((m, n) => {
+    const key = m[2].toLowerCase();
     const from = /** @type {number} */ (m.index) + m[0].length;
     const to = n + 1 < fields.length ? /** @type {number} */ (fields[n + 1].index) : body.length;
     let value = body.slice(from, to).trim().replace(/,$/, "").trim();
@@ -241,14 +305,14 @@ function salvage(text) {
       const close = inner.lastIndexOf(value[0]);
       if (close <= 0) throw new Error(`'${m[2]}' has no closing quote`);
       value = inner.slice(1, close);
-      value = PATH_FIELDS.has(m[2]) ? value.replace(/\\([\\"/])/g, "$1")
+      value = PATH_FIELDS.has(key) ? value.replace(/\\([\\"/])/g, "$1")
         : value.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])/g, (_, e) => e[0] === "u" ? String.fromCharCode(parseInt(e.slice(1), 16))
           : /** @type {Record<string, string>} */ ({ '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" })[e]);
     } else {
       value = value.replace(/[}\]\s]+$/, "");
       try { value = JSON.parse(value); } catch { /* kept as text */ }
     }
-    if (!(m[2] in data)) data[m[2]] = value;
+    if (!(key in data)) data[key] = value;
   });
   return data;
 }
@@ -258,7 +322,7 @@ function salvage(text) {
  * a request. The text's length when there's none. @param {string} body
  */
 function nextRequestAt(body) {
-  for (const close of body.matchAll(/\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/g)) {
+  for (const close of body.matchAll(/\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/g)) {
     const open = new RegExp(FENCE.source, "g");
     open.lastIndex = /** @type {number} */ (close.index) + close[0].length;
     const m = open.exec(body);
@@ -285,10 +349,37 @@ const canonical = (name) => String(name).trim().replace(/([a-z])([A-Z])/g, "$1_$
  * @param {string} text @returns {{call: {name: string, args: Record<string, any>, salvaged?: boolean} | null, problem: string, unknown?: string}[]}
  */
 function attempt(text) {
-  let value;
-  try { value = decode(text); } catch { /* try salvage */ }
-  if (value !== undefined) {
-    return Array.isArray(value) && value.length ? value.map(toCall) : [toCall(value)];
+  const seq = balancedSequence(text);
+  if (seq.blocks.length) {
+    /** @type {{call: {name: string, args: Record<string, any>, salvaged?: boolean} | null, problem: string, unknown?: string}[]} */
+    const out = [];
+    for (const block of seq.blocks) {
+      let value;
+      try { value = decode(block); } catch { /* try salvage on this block */ }
+      if (value !== undefined) {
+        out.push(...(Array.isArray(value) && value.length ? value.map(toCall) : [toCall(value)]));
+      } else {
+        try {
+          const result = toCall(salvage(block));
+          if (result.call) result.call.salvaged = true;
+          out.push(result);
+        } catch {
+          out.push({ call: null, problem: "the block didn't hold valid JSON; quotes and backslashes inside strings need escaping" });
+        }
+      }
+    }
+    // If another broken JSON object follows immediately inside the same block, parse/report it rather than dropping it.
+    const rest = text.slice(seq.consumed).trimStart();
+    if (rest.startsWith("{") || rest.startsWith("[")) {
+      try {
+        const result = toCall(salvage(rest));
+        if (result.call) result.call.salvaged = true;
+        out.push(result);
+      } catch {
+        out.push({ call: null, problem: "the block didn't hold valid JSON; quotes and backslashes inside strings need escaping" });
+      }
+    }
+    return out;
   }
   try {
     const result = toCall(salvage(text));
@@ -588,9 +679,11 @@ function carryPieces(chat, resultText, current, from = 0) {
       };
       /** @type {Piece} */
       const piece = { role: "user", content: all(batch.map((t) => resultText(t))), index: at };
+      const hasKeep = (/** @type {any} */ t) => !!(t.meta?.keep && String(t.content).endsWith(String(t.meta.keep)));
+      const stubbable = (/** @type {any} */ t) => hasKeep(t) ? Math.max(0, String(t.content).length - String(t.meta.keep).length - 2) : String(t.content).length;
       if (at < current) {
         const short = all(batch.map((t) => {
-          if (t.meta?.stub || String(t.content).length <= STUB_MIN_CHARS) return resultText(t, true);
+          if (t.meta?.stub || stubbable(t) <= STUB_MIN_CHARS) return resultText(t, true);
           return TEXTS.stub(t.meta?.summary || label(t)) + (t.meta?.keep ? "\n\n" + t.meta.keep : "");
         }));
         if (short !== piece.content) piece.short = short;
@@ -598,7 +691,10 @@ function carryPieces(chat, resultText, current, from = 0) {
       const kept = batch.filter((t) => t.meta?.keep);
       if (kept.length) {
         piece.keeps = kept.map((t) => t.tool_call_id);
-        piece.reduced = kept.map((t) => one(t, TEXTS.stub(t.meta?.summary || label(t)) + "\n\n" + t.meta.keep, false)).join("\n\n");
+        piece.reduced = kept.map((t) => {
+          const body = hasKeep(t) && stubbable(t) <= STUB_MIN_CHARS ? resultText(t, true) : TEXTS.stub(t.meta?.summary || label(t)) + "\n\n" + t.meta.keep;
+          return one(t, body, false);
+        }).join("\n\n");
       }
       pieces.push(piece);
     }

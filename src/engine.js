@@ -453,11 +453,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       } else {
         // Before every step, not just a new message, so a long task can't run far past the limit. Only
         // earlier turns are summarised: this one's calls carry thought signatures some models check.
-        await this._compactIfDue(chat, signal, taskStart(chat));
+        const system = await this.host.systemPrompt(chat);
+        await this._compactIfDue(chat, signal, taskStart(chat), { system });
         trim(chat, settings.compactAt);
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
-        const system = await this.host.systemPrompt(chat);
         const messages = outbound(chat, system, (image) => this.host.imageUrl ? this.host.imageUrl(image) : null);
         const made = breakdown(chat, system, tools); // what this request is made of, as it goes out
         this.emit({ type: "thinking", chat: chat.id });
@@ -538,7 +538,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const block = String(settings.assistSessionBlock || "").trim();
     let plan = sessionPlan(chat, model, settings, context, resultText);
     const send = (/** @type {any} */ p) => this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, signal });
-    this.emit({ type: "thinking", chat: chat.id });
+    this.emit({ type: "thinking", chat: chat.id, assistKind: plan.kind });
     /** @type {any} */
     let reply;
     // A reply cut off partway in the session: the session has what was sent, so a carry-on sends only what's new (it
@@ -882,6 +882,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (side || Date.now() - told < DRAFTING_EVERY_MS) return;
           told = Date.now();
           this.emit({ type: "drafting", chat: chat.id, calls });
+        }, onRetry: ({ waitMs, status }) => {
+          if (side) return;
+          this.emit({ type: "retrying", chat: chat.id, why: status === 429 ? "busy" : `HTTP ${status}`, waitMs });
         } });
       } catch (error) {
         const e = /** @type {any} */ (error);
@@ -919,7 +922,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * If the summary request fails, the chat goes on as it is: compaction only saves tokens.
    * With `force` (/compact) it runs whatever the size, keeps nothing word for word, and can be told what to keep.
    * @param {Chat} chat @param {AbortSignal} signal @param {number} limit
-   * @param {{force?: boolean, focus?: string, summariser?: string}} [options]
+   * @param {{force?: boolean, focus?: string, summariser?: string, system?: string}} [options]
    * @returns {Promise<"done" | "skipped" | "nothing" | "failed">}
    */
   async _compactIfDue(chat, signal, limit, options = {}) {
@@ -927,11 +930,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const settings = this.settings();
     const assistLane = laneOf(modelOf(chat, settings), settings) === "assist";
     if (assistLane && !force) return "skipped";
-    trim(chat, settings.compactAt);
-    const system = await this.host.systemPrompt(chat);
     const ratio = chat.tokenRatio || 1;
-    const size = estimateMessages(outbound(chat, system)) + estimate(JSON.stringify(toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false)));
-    if (!force && size * ratio < settings.compactAt) return "skipped";
+    if (!force) {
+      trim(chat, settings.compactAt);
+      const system = options.system ?? await this.host.systemPrompt(chat);
+      const size = estimateMessages(outbound(chat, system)) + estimate(JSON.stringify(toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false)));
+      if (size * ratio < settings.compactAt) return "skipped";
+    }
     const start = chat.compaction ? chat.compaction.through : 0;
     const keep = force ? 0 : settings.compactAt / 5 / ratio; // in estimated tokens
     let cut = limit;
@@ -988,6 +993,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     this._spend(chat, reply.usage, reply.credits, freeSide, true); // free when an Assist model wrote it
     if (!reply.content.trim()) { if (!force) failed.set(chat.id, attempt); return force ? "failed" : "skipped"; }
     chat.compaction = { through: cut, summary: reply.content.trim() };
+    // Refresh displayed context estimate so the footer immediately reflects the condensed history.
+    if (chat.usage) {
+      const afterTokens = estimate(chat.compaction.summary) + chat.messages.slice(cut).reduce((sum, m) => sum + sizeOf(m), 0);
+      if (chat.usage.context) chat.usage.context = afterTokens;
+      if (chat.usage.assistContext) chat.usage.assistContext = 0;
+    }
     // The session no longer matches the chat: the next Assist message starts afresh, with the recap carried over.
     if (chat.assist) chat.assist = { lost: true, why: "compacted", since: Date.now() };
     await this._save(chat);
@@ -1514,7 +1525,8 @@ function trim(/** @type {Chat} */ chat, compactAt = 100_000) {
     const message = results[index];
     kept += estimate(message.content) * ratio;
     const budget = thisTask.has(message) ? ceiling : KEEP_RESULTS_TOKENS;
-    if (!fresh.has(message) && kept > budget && message.content.length > STUB_MIN_CHARS) {
+    const keepLen = message.meta?.keep && String(message.content).endsWith(String(message.meta.keep)) ? String(message.meta.keep).length + 2 : 0;
+    if (!fresh.has(message) && kept > budget && message.content.length - keepLen > STUB_MIN_CHARS) {
       message.meta.stub = true;
       cut = true;
     }
@@ -1681,13 +1693,17 @@ function transcriptOf(chat, start, end, budget) {
     else if (message.role === "assistant") {
       if (message.content.trim()) parts.push({ text: `You: ${short(message.content.trim(), 3000)}`, yours: false });
       for (const call of message.tool_calls || []) {
-        parts.push({ text: `You called ${call.function.name} ${short(call.function.arguments, 600)}`, yours: false });
+        const fn = call.function || call;
+        const label = labelOf(fn.name, argumentsOf(call));
+        const head = label && label !== fn.name ? `${fn.name} (${label})` : fn.name;
+        parts.push({ text: `You called ${head} ${short(fn.arguments, 600)}`, yours: false });
       }
     } else if (message.role === "tool") {
-      const whole = !message.meta?.stub && message.content.length <= 1500;
-      parts.push({ text: `Result: ${message.meta?.stub ? `(${message.meta.summary})` : short(message.content, 1500)}`, yours: false });
-      // A cut or shortened result may have lost your note or a folder's instructions: they go in on their own.
-      if (message.meta?.keep && !whole) parts.push({ text: message.meta.keep, yours: true });
+      const replaced = !!(message.meta?.superseded || message.meta?.writtenOver);
+      const whole = !replaced && message.content.length <= 1500;
+      parts.push({ text: `Result: ${replaced ? `(${message.meta.summary})` : short(message.content, 1500)}`, yours: false });
+      // A cut or shortened result may have lost your note or a folder's instructions: they go in on their own (capped so one skill can't push out earlier turns).
+      if (message.meta?.keep && !whole) parts.push({ text: short(message.meta.keep, 4000), yours: true });
     }
   }
   let total = parts.reduce((sum, part) => sum + part.text.length + 2, 0);
@@ -1697,7 +1713,17 @@ function transcriptOf(chat, start, end, budget) {
     parts[index].text = "…";
   }
   let text = parts.filter((part, index) => part.text !== "…" || parts[index - 1]?.text !== "…").map((part) => part.text).join("\n\n");
-  if (text.length > budget) text = "…(the earliest part is left out)…\n\n" + text.slice(-budget); // only your own words left
+  if (text.length > budget) {
+    // Keep the prior compaction summary when present so multi-compaction chats never lose their foundation.
+    const prior = chat.compaction && parts[0] ? short(parts[0].text, Math.floor(budget * 0.35)) : "";
+    const lead = "…(the earliest part is left out)…\n\n";
+    if (prior && text.startsWith(parts[0].text)) {
+      const tailBudget = Math.max(0, budget - prior.length - lead.length - 2);
+      text = `${prior}\n\n${lead}${text.slice(-tailBudget)}`;
+    } else {
+      text = lead + text.slice(-budget);
+    }
+  }
   return text;
 }
 

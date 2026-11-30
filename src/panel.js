@@ -110,7 +110,7 @@ const KEY = "solder.apiKey";
 const PASTE_UNASKED = "Paste, and don't ask again in this chat";
 /** Messages from the panel that act on the open chat: it's brought up to date first (see syncChat). */
 const ON_THE_CHAT = new Set(["send", "starter", "command", "chatAction", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
-  "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste"]);
+  "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "folder", "clearFolder"]);
 /** Of those, the ones that name a message or a step by its place in the chat. */
 const BY_PLACE = new Set(["editMessage", "deleteMessage", "undo", "undoTask", "review", "reviewTask"]);
 const MAX_SELECTION_CHARS = 12_000;
@@ -202,7 +202,8 @@ class SolderPanel {
       refreshDocs: () => this.tools.refreshDocs(),
       startEmbedding: () => this.tools.startEmbedding(), stopEmbedding: () => this.tools.stopEmbedding(),
       raiseEmbedBudget: () => this.tools.raiseEmbedBudget(),
-      instructions: () => this.instructionsStatus(), openInstructions: () => this.openInstructions(), refreshModels: () => this.refreshModels() }, () => this.post());
+      instructions: () => this.instructionsStatus(), openInstructions: () => this.openInstructions(), refreshModels: () => this.refreshModels(),
+      visible: () => this.view?.visible !== false }, () => this.post());
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     this.statusBar.command = "solder.focus";
     context.subscriptions.push(this.statusBar);
@@ -210,16 +211,25 @@ class SolderPanel {
       host: this.host(), settings: () => this.settings(), onEvent: (event) => this.onEvent(event) });
     const last = this.store.list().find((c) => !c.archived);
     if (last) this.chat = this.store.load(last.id) ?? this.chat;
+    this.useChat(this.chat);
     context.subscriptions.push(
       vscode.window.onDidChangeActiveTextEditor(() => this.postEditor()),
       // Back in this window: a chat another window went on with shows its newer turns before anything is typed.
       vscode.window.onDidChangeWindowState((state) => { if (state.focused && this.syncChat() !== "same") this.post(); }),
       vscode.window.onDidChangeTextEditorSelection(() => this.postEditor()),
       vscode.workspace.onDidChangeConfiguration((event) => {
-        if (event.affectsConfiguration("solder")) { this._client = null; this.refreshModels(); }
-        if (event.affectsConfiguration("solder.readOnly")) this.post();
-        if (event.affectsConfiguration("solder.docsFolders") || event.affectsConfiguration("solder.docsSearch")
-          || event.affectsConfiguration("solder.embeddingModel") || event.affectsConfiguration("solder.embeddingsCache")) this.tools.refreshDocs();
+        if (!event.affectsConfiguration("solder")) return;
+        const connChanged = ["endpoint", "modelsEndpoint", "embeddingsEndpoint", "maxOutputTokens", "quietMs"]
+          .some((k) => event.affectsConfiguration(`solder.${k}`));
+        const modelsChanged = connChanged || ["modelFilter", "modelNames"].some((k) => event.affectsConfiguration(`solder.${k}`));
+        if (connChanged) this._client = null;
+        if (modelsChanged) this.refreshModels();
+        else if (["readOnly", "model", "effort", "toolModels", "assistModels"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
+          this.settingsScreen.syncModels();
+          this.post();
+        }
+        if (["docsFolders", "docsSearch", "embeddingModel", "embeddingsCache", "embedDailyBudget", "embedTokensPerMinute"]
+          .some((k) => event.affectsConfiguration(`solder.${k}`))) this.tools.refreshDocs();
       }),
     );
     // The organisation's policy, read again every so often (Group Policy refreshes about every 90 minutes).
@@ -405,13 +415,15 @@ class SolderPanel {
     }
     const typed = removeTurn(chat, index, edit);
     if (typed === null) return;
+    if (!chat.messages.length && chat.usage) { chat.usage.context = 0; chat.usage.assistContext = 0; }
     if (this.errorChat === chat.id || !this.errorChat) this.error = null;
     await this.store.save(chat);
     this.useChat(chat); // what the removed turns had attached is no longer read without asking
     this.post();
     if (edit) {
-      // What the message had attached comes back above the box with its words.
-      const back = Array.isArray(message.meta?.attachments) ? message.meta.attachments : [];
+      // What the message had attached comes back above the box with its words (skipping images on an Assist model).
+      const back = (Array.isArray(message.meta?.attachments) ? message.meta.attachments : [])
+        .filter((/** @type {any} */ a) => !(a.kind === "image" && this.onAssistModel()));
       if (back.length) {
         this.attachments = back.map((/** @type {any} */ a) => ({ ...a, id: attachmentId() }));
         this.post();
@@ -876,7 +888,10 @@ class SolderPanel {
     const bytes = fromDataUrl(data);
     try {
       if (!bytes) throw new Error("it isn't a PNG or JPEG image");
+      const usedBytes = this.attachments.reduce((sum, a) => sum + (a.kind === "image" ? Number(a.bytes) || 0 : 0), 0);
+      if (usedBytes + bytes.length > 5_000_000) throw new Error("the attached images together are too large for one request");
       const kept = keepImage(this.imagesFolder(), bytes);
+      if (this.attachments.some((a) => a.kind === "image" && a.file === kept.file)) return;
       this.attachments.push({ id: attachmentId(), kind: "image", name: String(name || "Pasted image").slice(0, 80), ...kept, full: path.join(this.imagesFolder(), kept.file) });
     } catch (error) {
       vscode.window.showInformationMessage(`That image can't be attached: ${/** @type {Error} */ (error).message}.`);
@@ -906,8 +921,12 @@ class SolderPanel {
       if (IMAGE_FILE.test(name)) {
         if (this.onAssistModel()) { refused.push(`${name}: ${IMAGES_NEED_TOOLS_SHORT}`); continue; }
         try {
-          if (fs.statSync(full).size > MAX_IMAGE_BYTES) throw new Error(`it's bigger than ${MAX_IMAGE_BYTES / 1_000_000} MB`);
+          const size = fs.statSync(full).size;
+          if (size > MAX_IMAGE_BYTES) throw new Error(`it's bigger than ${MAX_IMAGE_BYTES / 1_000_000} MB (paste a screenshot or resize it first)`);
+          const usedBytes = into.reduce((sum, a) => sum + (a.kind === "image" ? Number(a.bytes) || 0 : 0), 0);
+          if (usedBytes + size > 5_000_000) throw new Error("the attached images together are too large for one request");
           const kept = keepImage(this.imagesFolder(), fs.readFileSync(full));
+          if (into.some((a) => a.kind === "image" && a.file === kept.file)) continue;
           into.push({ id: attachmentId(), kind: "image", name, ...kept, full: path.join(this.imagesFolder(), kept.file) });
         } catch (error) { refused.push(`${name}: ${/** @type {Error} */ (error).message}`); }
         continue;
@@ -1254,6 +1273,7 @@ class SolderPanel {
       this.models = [];
       this.modelsProblem = error instanceof GatewayError ? error.message : "Couldn't list the models.";
     }
+    this.settingsScreen.syncModels();
     this.post();
   }
 
@@ -1277,10 +1297,22 @@ class SolderPanel {
     if (event.chat !== this.runId) { this.post(); return; }
     switch (event.type) {
       case "delta": this.live += event.text; this.status = ""; if (this.chat.id === this.runId) this.postLive(); return;
-      case "thinking": this.status = "Thinking…"; this.running = ""; break;
+      case "thinking": this.status = event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
+        : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…"; this.running = ""; break;
+      case "assist":
+        if (event.kind === "ended") { this.status = "Assist session expired; carrying chat over…"; break; }
+        return;
+      case "reply": case "ran": return;
       case "drafting": this.status = draftingLabel(event.calls); break;
-      case "retrying": this.live = ""; this.status = event.why === "empty" ? "The reply came back empty; asking again…"
-        : event.carriedOn ? "The reply was cut off partway; carrying on…" : "Connection trouble; trying again…"; break;
+      case "retrying": {
+        this.live = "";
+        const wait = event.waitMs >= 1000 ? ` (${Math.ceil(event.waitMs / 1000)}s)` : "";
+        this.status = event.why === "empty" ? "The reply came back empty; asking again…"
+          : event.carriedOn ? "The reply was cut off partway; carrying on…"
+          : event.why === "busy" ? `Gateway busy; retrying${wait}…`
+          : `Connection trouble; trying again${wait}…`;
+        break;
+      }
       case "compacting": this.status = "Summarising the older part of this chat to save tokens…"; break;
       case "compaction-failed": this.status = "Couldn't summarise the older part of this chat; sending it as it is."; this.compactProblem = event.message || ""; break;
       case "message": this.live = ""; this.running = ""; this.status = ""; break;
@@ -1362,8 +1394,8 @@ class SolderPanel {
     if (advice.kind === "overflow") {
       headline = `This chat is about ${compact(advice.tokens)} tokens. ${name} would be sent only the newest ${compact(advice.budget)} of it.`;
       detail = `${advice.left.toLocaleString()} earlier message${advice.left === 1 ? "" : "s"} would be left out` +
-        (advice.first ? ", your first request in this chat among them" : "") + `. A summary keeps what matters from them: the model this chat is on now ` +
-        `writes it, then ${name} is sent the summary and the recent turns. (Assist carry-over tokens, in Settings → Advanced, sets how much is sent.)`;
+        (advice.first ? ", your first request in this chat among them" : "") + `. A summary keeps what matters from them: ` +
+        `${laneOf(target, settings) === "assist" ? `${name} (unbilled)` : "the model this chat is on now"} writes it, then ${name} is sent the summary and the recent turns. (Assist carry-over tokens, in Settings → Advanced, sets how much is sent.)`;
     } else if (advice.kind === "assist-to-tool") {
       headline = `This Assist chat is about ${compact(advice.tokens)} tokens. Switching to ${name} as-is will send that history against your allowance on every step.`;
       detail = `Summarising first uses your current Assist model (unbilled) to condense the conversation into a short recap before ${name} takes over.`;
@@ -1382,6 +1414,7 @@ class SolderPanel {
     const summariser = laneOf(target, settings) === "assist" ? target : "";
     const result = await this.engine.compactNow(chat, "", summariser ? { summariser } : {});
     if (result === "done" || result === "nothing") return true;
+    if (result === "stopped") { this.post(); return false; }
     vscode.window.showWarningMessage(`Couldn't summarise this chat${this.compactProblem ? ` (${this.compactProblem})` : ""}, so it's still on ${current || "its model"}. ` +
       `Switch again to go ahead without a summary.`);
     this.post();
@@ -1426,7 +1459,7 @@ class SolderPanel {
       case "resume":
         if (this.folderMissing(this.chat)) return;
         if (this.engine.busy) { vscode.window.showInformationMessage(`Solder is working in "${this.runChat?.title ?? "another chat"}". Resume this one when it's done.`); return; }
-        this.error = null; this.useChat(this.chat); this.engine.resume(this.chat); return;
+        this.error = null; this.useChat(this.chat); this.engine.resume(this.chat).catch(() => {}); return;
       case "decide": this.engine.decide(message.id, { decision: message.decision, note: message.note }); return;
       case "previewApproval": {
         // The change a card is asking about, opened as a diff before you answer (nothing is changed by looking).
@@ -1501,14 +1534,14 @@ class SolderPanel {
         const chat = message.id === this.runId && this.runChat ? this.runChat : this.store.load(message.id);
         if (!chat) return;
         this.chat = chat;
-        this.syncChat(); // as its file has it now, if another window went on with it
+        if (this.syncChat() === "gone") { this.post(); return; } // deleted in another window meanwhile
         this.useChat(this.chat); // the tools follow the chat shown (not while a task runs: it keeps its own)
         this.projectsView = null;
-        if (chat.id === this.awayDone) this.awayDone = "";
+        if (this.chat.id === this.awayDone) this.awayDone = "";
         // A project's chat opened in a window its folder isn't in: the folder is added (after asking), so it can work there.
-        if (chat.project && this.projects.has(chat.project) && this.tools.root() && !this.tools.rootOf(chat.project) && !this.engine.busy) await this.setFolder(chat.project);
+        if (this.chat.project && this.projects.has(this.chat.project) && this.tools.root() && !this.tools.rootOf(this.chat.project) && !this.engine.busy) await this.setFolder(this.chat.project);
         this.post();
-        if (this.engine.busy && chat.id === this.runId && this.live) this.postLive();
+        if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive();
         return;
       }
       case "delete": {
@@ -1520,6 +1553,8 @@ class SolderPanel {
         this.tools.removeBackups(chat.id);
         this.drafts.delete(chat.id);
         if (this.awayDone === chat.id) this.awayDone = "";
+        if (this.runId === chat.id) { this.runId = ""; this.runChat = null; }
+        if (this.errorChat === chat.id) this.error = null;
         if (this.chat === chat) {
           const next = this.store.list().find((c) => !c.archived);
           this.chat = (next && this.store.load(next.id)) || Engine.newChat();
@@ -1528,12 +1563,20 @@ class SolderPanel {
         this.post();
         return;
       }
-      case "model":
+      case "model": {
         if (policy.locked("model")) { vscode.window.showInformationMessage("Your organization sets the model Solder uses."); return; }
+        const id = String(message.id || "");
+        if (!id || (this.models.length && !this.models.some((m) => m.id === id))) return;
         if (this.engine.busy && this.runId === this.chat.id) { vscode.window.showInformationMessage("Solder can switch models once this reply is done, or press Stop first."); return; }
-        { const chat = this.chat;
-          if (!(await this.confirmSwitch(chat, String(message.id || "")))) { this.post(); return; }
-          chat.model = message.id; await this.store.save(chat); this.post(); return; }
+        const chat = this.chat;
+        if (!(await this.confirmSwitch(chat, id))) { this.post(); return; }
+        if (this.engine.busy && this.runId === chat.id) { this.post(); return; }
+        chat.model = id;
+        if (this.error && this.errorChat === chat.id && this.error.switchTo?.model === id) this.error = { ...this.error, switchTo: null };
+        await this.store.save(chat);
+        this.post();
+        return;
+      }
       case "defaultModel": {
         // From the model picker's right-click menu: the default for new chats, as Settings → Connection sets it.
         const id = String(message.id || "");
@@ -1631,6 +1674,7 @@ class SolderPanel {
         await this.store.save(this.chat);
         this.chat = Engine.fork(this.chat);
         await this.store.save(this.chat);
+        this.useChat(this.chat);
         this.error = null;
         this.post();
         return;
@@ -1742,6 +1786,7 @@ class SolderPanel {
         if (current) await this.store.save(chat);
         this.chat = Engine.fork(chat);
         await this.store.save(this.chat);
+        this.useChat(this.chat);
         this.error = null;
         this.post();
         return;
@@ -1752,9 +1797,14 @@ class SolderPanel {
         if (pick !== "Delete") return;
         this.store.remove(chat.id);
         this.tools.removeBackups(chat.id);
+        this.drafts.delete(chat.id);
+        if (this.awayDone === chat.id) this.awayDone = "";
+        if (this.runId === chat.id) { this.runId = ""; this.runChat = null; }
+        if (this.errorChat === chat.id) this.error = null;
         if (current) {
           const next = this.store.list().find((c) => !c.archived);
           this.chat = (next && this.store.load(next.id)) || Engine.newChat();
+          this.useChat(this.chat);
           this.error = null;
         }
         this.post();
@@ -1800,7 +1850,7 @@ class SolderPanel {
   async sendQueued(queued) {
     if (this.engine.busy) { this.engine.steer(queued.text, { context: queued.context, chips: queued.chips }); this.post(); return; }
     this.error = null;
-    this.engine.ask(this.runChat ?? this.chat, queued.text, { context: queued.context, chips: queued.chips });
+    this.engine.ask(this.runChat ?? this.chat, queued.text, { context: queued.context, chips: queued.chips }).catch(() => {});
   }
 
   async send(message) {
@@ -1889,7 +1939,7 @@ class SolderPanel {
     this.attachments = [];
     this.error = null;
     this.engine.ask(this.chat, text, { context: parts.join("\n\n"), chips, attachments: kept,
-      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) });
+      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) }).catch(() => {});
   }
 
   /** The selected text as context for the model, and its chip ("cart.js:12–18"), or null with nothing selected. @param {vscode.TextEditor} editor */
@@ -1990,7 +2040,7 @@ class SolderPanel {
 
   /** @param {string} id */
   async undo(id) {
-    if (this.awayBusy()) { vscode.window.showInformationMessage("Solder is working in another chat: undo this once it's done, so the two don't change files at once."); return; }
+    if (this.engine.busy) { vscode.window.showInformationMessage("Solder is working: undo this once it's done, or press Stop first."); return; }
     const message = this.chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id);
     const change = message?.meta?.change;
     if (!change || message.meta.undone) return;

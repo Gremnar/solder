@@ -118,6 +118,8 @@ test("the tool-calling test: a model that calls the tool, and uses its result; o
   assert.deepEqual([yes.calls, yes.used], [true, true]);
   assert.deepEqual(sent[0].tools, [PROBE.tool]);
   assert.equal(sent[0].messages[0].content, PROBE.system);
+  assert.equal(sent[0].effort, "low", "tool probe runs at low effort");
+  assert.equal(sent[1].effort, "low", "tool probe follow-up runs at low effort");
   assert.equal(sent[1].messages.at(-1).role, "tool");
   assert.equal(sent[1].messages.at(-1).content, PROBE.result);
   const prose = { reply: async () => ({ content: "I can't open files, but version.txt usually holds a version number.", calls: [], ms: 5 }) };

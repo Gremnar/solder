@@ -196,8 +196,10 @@ test("two windows, one chat: when both added turns, both are kept, the other win
     mine.assist = { fields: { session: "s1" }, model: "model-a", held: 3 };
     await a.save(mine);
     theirs.messages.push({ role: "user", content: "asked in the second window" });
+    theirs.assist = { fields: { session: "s1" }, model: "model-a", held: 3 };
     await b.save(theirs);
     assert.equal(onDisk().messages.at(-1).content, "asked in the second window", "this window's turns are the chat's");
+    assert.equal(onDisk().assist.lost, true, "shared server-side Assist session is invalidated on both diverged copies");
     const copies = () => files().filter((name) => name !== "shared1.json").map((name) => JSON.parse(fs.readFileSync(path.join(folder, "chats", name), "utf8")));
     assert.equal(copies().length, 1);
     const copy = copies()[0];

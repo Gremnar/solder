@@ -1251,3 +1251,48 @@ test("settleEdits inserts clean confirmation before any trailing keep block", as
   assert.equal(m2?.content, "Edited b.ts: replaced 1 line with 1, from line 1.\n\nNew problems in b.ts now:\n- line 1: bad\n\nFOLDER RULES");
   assert.equal(m2?.meta.summary, "Edited b.ts · 1 new problem");
 });
+
+test("trim skips short results whose size comes only from meta.keep; forced compactNow keeps Assist untrimmed and preserves transcript snippets", async () => {
+  const storedCall = (id, name, args) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } });
+  const skillBody = "Skill: lint\n\n" + "K".repeat(5_000);
+  const chat = Engine.newChat();
+  chat.messages.push(
+    { role: "user", content: "turn 1" },
+    { role: "assistant", content: "", tool_calls: [storedCall("s1", "read_file", { path: "skills/lint.md" }), storedCall("r1", "read_file", { path: "big.js" })] },
+    { role: "tool", tool_call_id: "s1", content: "Read skill lint.\n\n" + skillBody, meta: { name: "read_file", summary: "Read skill lint", keep: skillBody } },
+    { role: "tool", tool_call_id: "r1", content: "B".repeat(160_000), meta: { name: "read_file", summary: "Read big.js · 2000 lines" } },
+    { role: "assistant", content: "Done turn 1." },
+    { role: "user", content: "turn 2" },
+    { role: "assistant", content: "Done turn 2." },
+  );
+  // trim() stubs the 160k big.js read, but leaves the short skill-read header unstubbed (its length is only meta.keep).
+  trim(chat, 100_000);
+  assert.equal(chat.messages[2].meta.stub, undefined, "short output + large meta.keep is not stubbed");
+  assert.equal(chat.messages[3].meta.stub, true, "large plain result is stubbed");
+  // transcriptOf() still includes snippets from ordinary trimmed stubs (not superseded ones) and keeps prior summary under tight budget.
+  chat.compaction = { through: 0, summary: "PRIOR-SUMMARY-FOUNDATION" };
+  const full = transcriptOf(chat, 0, chat.messages.length, 10_000);
+  assert.ok(full.includes("BBBBBB"), "ordinary trimmed stub still feeds snippet to summariser");
+  const tight = transcriptOf(chat, 0, chat.messages.length, 3_000);
+  assert.ok(tight.includes("PRIOR-SUMMARY-FOUNDATION"), "prior compaction summary survives budget slicing");
+
+  // Forced compactNow on an Assist chat does NOT mutate meta.stub on Assist results.
+  const assistChat = Engine.newChat();
+  assistChat.model = "assist-a";
+  assistChat.messages.push(
+    { role: "user", content: "read it" },
+    { role: "assistant", content: "", tool_calls: [storedCall("a1", "read_file", { path: "huge.js" })] },
+    { role: "tool", tool_call_id: "a1", content: "SECRET_FACT " + "X".repeat(160_000), meta: { name: "read_file", summary: "Read huge.js" } },
+    { role: "assistant", content: "Read." },
+  );
+  let promptSeen = "";
+  const client = {
+    async reply(req) {
+      promptSeen = String(req.messages.at(-1)?.content || "");
+      return { content: "Condensed recap.", calls: [], finishReason: "stop", usage: { total_tokens: 50 }, credits: null };
+    },
+  };
+  await engine(client, fakeHost(), [], { assistModels: ["assist-a"] }).compactNow(assistChat);
+  assert.equal(assistChat.messages[2].meta.stub, undefined, "forced /compact never mutates Assist chat stubs");
+  assert.ok(promptSeen.includes("SECRET_FACT"), "summariser received actual result content");
+});

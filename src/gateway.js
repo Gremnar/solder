@@ -214,11 +214,12 @@ class GatewayClient {
    * `stream: false` (Assist side requests) waits for the whole answer instead.
    * @param {{model: string, messages: Message[], tools?: object[], effort?: "low"|"medium"|"high",
    *          assist?: boolean, session?: {block: string, fields: Record<string, string>} | null, sessionBlock?: string,
-   *          stream?: boolean, onText?: (text: string) => void, signal?: AbortSignal}} request
+   *          stream?: boolean, onText?: (text: string) => void, onCalls?: (calls: any[]) => void,
+   *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal}} request
    * @returns {Promise<Reply>}
    */
   async reply({ model, messages, tools, effort, assist = false, session = null, sessionBlock = "", stream = true,
-    onText = () => {}, onCalls = () => {}, signal }) {
+    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal }) {
     if (typeof model !== "string" || !model.trim() || model.length > 500) {
       throw new GatewayError("Choose a model before sending a message.");
     }
@@ -265,6 +266,7 @@ class GatewayClient {
         // Never resend once words have reached the user, or when the model may have seen it.
         if (!error.transient || error.uncertain || streamed || error.exhausted || attempt >= retries) throw error;
         const wait = /** @type {any} */ (error).retryAfterMs ?? BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+        onRetry({ waitMs: wait, status: error.status, attempt: attempt + 1 });
         await sleep(wait, signal);
       }
     }

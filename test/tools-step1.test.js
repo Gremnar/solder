@@ -403,14 +403,36 @@ test("at most 8 background tabs a reply; every one closed, even when the check f
     for (let i = 0; i < 10; i++) {
       await tools.run("edit_file", { path: `f${i}.ts`, old_text: "1", new_text: "2" }, /** @type {any} */ ({ chat, signal: AbortSignal.timeout(10_000), edit: { group: "g2", more: true } }));
     }
-    await tools.settleEdits("g2");
+    const settled = await tools.settleEdits("g2");
     assert.equal(opened.length, 8);
     assert.deepEqual(tabs, []);
+    // Only the 8 checked files get "No new problems."; unchecked overflow file f9.ts never claims it.
+    assert.deepEqual(settled.map((s) => s.path).sort(), opened.map((p) => path.basename(p)).sort());
+    assert.ok(!settled.some((s) => s.path === "f9.ts"), "overflow file past MAX_CHECK_TABS does not falsely claim No new problems.");
+    assert.ok(settled.every((s) => s.text === RESULTS.noNewProblems));
     // A check that throws: its tab is closed all the same.
     opened.length = 0;
     hooks.onTab = (file) => { hooks.onGet = () => { throw new Error("language service gone"); }; report(file, []); };
     await assert.rejects(tools.editFile({ path: "f0.ts", old_text: "2", new_text: "3" }, chat), /language service gone/);
     assert.equal(opened.length, 1);
     assert.deepEqual(tabs, [], "closed after the failure");
+  } finally { done(); }
+});
+
+test("clean built-in code files confirm No new problems. even before any error occurs, and duplicate identical errors are caught", async () => {
+  const { ws, tools, done } = workspace("clean-and-dup");
+  try {
+    const clean = path.join(ws, "clean.ts");
+    fs.writeFileSync(clean, "export const x = 1;\n");
+    tabs.push({ input: { uri: uriOf(clean) }, isDirty: false });
+    // No diagnostics ever fired (_diagnosed is empty, heard is false): CODE_FILE in a tab still confirms cleanly.
+    const ok = await tools.editFile({ path: "clean.ts", old_text: "1", new_text: "2" }, chat);
+    assert.ok(ok.output.endsWith(RESULTS.noNewProblems), ok.output);
+    // Duplicate identical error: file already has one "Cannot find name 'nope'.", edit adds a second identical one.
+    report(clean, ["Cannot find name 'nope'."]);
+    hooks.onSave = (file) => report(file, ["Cannot find name 'nope'.", "Cannot find name 'nope'."]);
+    const dup = await tools.editFile({ path: "clean.ts", old_text: "2", new_text: "nope" }, chat);
+    assert.ok(dup.output.includes("Cannot find name 'nope'."), dup.output);
+    assert.ok(dup.summary.endsWith(" · 1 new problem"), dup.summary);
   } finally { done(); }
 });

@@ -409,6 +409,10 @@
           slot.innerHTML = slot.dataset.savedFor === savedNow ? `<span class="saved">Saved</span>` : "";
         }
       }
+      if (savedNow === "key") {
+        const keyEl = /** @type {HTMLInputElement | null} */ ($("settings-key"));
+        if (keyEl) keyEl.value = "";
+      }
       const el = $("docs-status");
       if (el) { el.textContent = status.text; el.className = "status-pill" + (status.busy ? " busy" : ""); }
       const today = $("embed-today");
@@ -718,7 +722,7 @@
     const stop = `<button class="link-button" data-sact="stopEmbedding">Stop embedding</button>`;
     if (m.held) return `<span class="embed-state"><b>Embedding is stopped.</b> ${n(m.embedded)} of ${n(m.passages)} passages have theirs${left ? "; search by meaning covers those" : ""}.</span>${start("Start embedding")}`;
     if (m.waiting) return `<span class="embed-state"><b>${n(m.waiting.passages)} passages are waiting to be embedded:</b> about ${compact(m.waiting.tokens)} tokens, sent to the gateway once${m.free ? "" : ", within the daily budget above"}.</span>${start("Start embedding")}`;
-    if (m.error) return `<span class="embed-state warn"><b>Embedding stopped on an error</b> (the log has it). ${n(m.embedded)} of ${n(m.passages)} passages are done.</span>${start("Try again")}`;
+    if (m.error) return `<span class="embed-state warn"><b>Embedding stopped:</b> ${escape(m.error)} (${n(m.embedded)} of ${n(m.passages)} passages are done.)</span>${start("Try again")}`;
     if (m.paused) return `<span class="embed-state"><b>Waiting for tomorrow's budget.</b> ${n(m.embedded)} of ${n(m.passages)} passages are done.</span>${stop}`;
     if (left) return `<span class="embed-state"><b>${s.docsStatus.active ? "Embedding…" : "Embedding shortly:"}</b> ${n(m.embedded)} of ${n(m.passages)} passages${m.pacing ? ", at the pace below" : ""}.</span>${stop}`;
     return `<span class="embed-state"><b>All ${n(m.passages)} passages are embedded.</b> New and changed files are embedded as they're indexed.</span>${stop}`;
@@ -1248,8 +1252,9 @@
     for (const a of state.attachments || []) {
       // What it will cost: sent whole, about that many tokens with this message and again with every step of the
       // task; by its path, only the lines the model reads.
-      const cost = a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
-      const why = a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
+      const cost = a.image && state.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
+      const why = a.image && state.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
+        : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
         : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
         : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
       chips.push(`<button class="chip on attached" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
@@ -1814,7 +1819,7 @@
     return m < 1 ? "now" : m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
   }
 
-  const STILL_WORKING = "Still working: a long file or answer can take a minute or two…";
+  const STILL_WORKING = "Still working — long files arrive whole once finished, which can take a minute or two…";
   /** When the streamed words last moved: a reply that's gone quiet after them is writing a tool call. */
   let liveMovedAt = Date.now();
   /** @param {number} [seconds] */
@@ -1822,7 +1827,7 @@
     return seconds >= 20 ? STILL_WORKING : "Thinking…";
   }
 
-  // the "Thinking…" clock: after 15 s of quiet, show how long it's been
+  // the "Thinking…" clock: after 8 s of quiet, show how long it's been
   setInterval(() => {
     const after = document.getElementById("after-live");
     if (after) {
@@ -1831,7 +1836,7 @@
       const what = after.querySelector(".what");
       if (what && !state?.status) what.textContent = quietLabel(quiet);
       const clock = after.querySelector(".clock");
-      if (clock) clock.textContent = quiet >= 15 ? `${Math.floor(quiet / 60)}:${String(Math.floor(quiet % 60)).padStart(2, "0")}` : "";
+      if (clock) clock.textContent = quiet >= 8 ? `${Math.floor(quiet / 60)}:${String(Math.floor(quiet % 60)).padStart(2, "0")}` : "";
     }
     for (const time of document.querySelectorAll(".step .time[data-since]")) {
       time.textContent = elapsed(Date.now() - Number(/** @type {HTMLElement} */ (time).dataset.since));
@@ -1839,10 +1844,11 @@
     const clock = document.querySelector("#status .clock");
     if (!clock) return;
     const seconds = Math.floor((Date.now() - thinkingSince) / 1000);
-    clock.textContent = seconds >= 15 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : "";
+    clock.textContent = seconds >= 8 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : "";
     const label = document.querySelector("#status .what");
-    if (label && seconds >= 15 && state?.effort === "high" && !state.status.includes("…")) label.textContent = "Thinking hard on High effort…";
-    else if (label && seconds >= 20 && (!state?.status || state.status === "Thinking…")) label.textContent = STILL_WORKING;
+    const isThinking = !state?.status || state.status === "Thinking…";
+    if (label && seconds >= 15 && !state?.assist && state?.effort === "high" && isThinking) label.textContent = "Thinking hard on High effort…";
+    else if (label && seconds >= 20 && isThinking) label.textContent = STILL_WORKING;
   }, 1000);
 
   // ------------------------------------------------- the fade-in (as Alloy) --
@@ -1880,7 +1886,8 @@
   /** @param {any} message */
   function applyState(message) {
     const was = state;
-    if (!was || was.status !== message.status || !message.busy) thinkingSince = Date.now();
+    const drafting = (/** @type {string} */ s) => String(s || "").endsWith(" so far");
+    if (!was || !message.busy || (was.status !== message.status && !(drafting(was.status) && drafting(message.status)))) thinkingSince = Date.now();
     if (!was || was.chat.id !== message.chat.id) { open.clear(); stickToBottom = true; resetReveal(); }
     if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
     announceChanges(was, message);
@@ -2150,6 +2157,7 @@
     const images = [...(event.clipboardData?.files || [])].filter((file) => /^image\//.test(file.type));
     if (state && !state.setup && !state.settings && images.length && !text.trim()) {
       event.preventDefault();
+      if (state.assist) { vscode.postMessage({ type: "attachImage", data: "", name: "Pasted image" }); return; }
       for (const file of images.slice(0, 10)) attachImage(file).catch(() => vscode.postMessage({ type: "attachImage", data: "", name: "Pasted image" }));
       announce(images.length === 1 ? "Image attached" : `${images.length} images attached`);
       return;

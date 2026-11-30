@@ -244,9 +244,15 @@ class ChatStore {
     const text = JSON.stringify(chat);
     const body = bodyOf(chat);
     const set = settable(chat);
-    await fs.promises.writeFile(temporary, text, "utf8");
-    if (this.removed.has(chat.id)) { await fs.promises.rm(temporary, { force: true }); return; }
-    await fs.promises.rename(temporary, target);
+    try {
+      await fs.promises.writeFile(temporary, text, "utf8");
+      if (this.removed.has(chat.id)) { await fs.promises.rm(temporary, { force: true }); return; }
+      await renameWithRetry(temporary, target);
+    } catch (error) {
+      await fs.promises.rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    }
+    this.summaries.delete(chat.id + ".json");
     this.known.set(chat.id, { stamp: stampOf(target) ?? "", hash: sha(text), body, set });
     this.listed = null;
   }
@@ -306,11 +312,23 @@ class ChatStore {
       this.copies.set(chat.id, id);
     }
     const copy = { ...theirs, id, title: `${String(theirs.title || "New chat").replace(/ \(from another window\)$/, "").slice(0, 96)} (from another window)`, titleSource: "user" };
-    // A gateway's session goes on with one conversation: the copy starts its own.
-    if (copy.assist) copy.assist = { lost: true, why: "fork", since: Date.now() };
+    // A gateway's session goes on with one conversation: the copy starts its own, and if both windows wrote into
+    // the same server-side session, this chat's session is diverged too.
+    if (copy.assist) {
+      if (chat.assist && !chat.assist.lost && !copy.assist.lost && same(chat.assist.fields, copy.assist.fields)) {
+        chat.assist = { lost: true, why: "fork", since: Date.now() };
+      }
+      copy.assist = { lost: true, why: "fork", since: Date.now() };
+    }
     const temporary = `${this.file(id)}.${process.pid}.tmp`;
-    await fs.promises.writeFile(temporary, JSON.stringify(copy), "utf8");
-    await fs.promises.rename(temporary, this.file(id));
+    try {
+      await fs.promises.writeFile(temporary, JSON.stringify(copy), "utf8");
+      await renameWithRetry(temporary, this.file(id));
+    } catch (error) {
+      await fs.promises.rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    }
+    this.summaries.delete(id + ".json");
     this.listed = null;
     return true;
   }
@@ -329,6 +347,18 @@ class ChatStore {
   file(id) {
     if (!/^[a-z0-9]+$/i.test(id)) throw new Error("Not a chat id.");
     return path.join(this.folder, id + ".json");
+  }
+}
+
+/** Rename with brief retries for transient Windows antivirus/multi-window reader locks. @param {string} from @param {string} to */
+async function renameWithRetry(from, to) {
+  const waits = [40, 100, 200];
+  for (let attempt = 0; ; attempt++) {
+    try { await fs.promises.rename(from, to); return; } catch (error) {
+      const code = /** @type {any} */ (error)?.code;
+      if ((code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") || attempt >= waits.length) throw error;
+      await new Promise((resolve) => setTimeout(resolve, waits[attempt]));
+    }
   }
 }
 

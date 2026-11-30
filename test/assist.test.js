@@ -211,3 +211,29 @@ test("a switch to another Assist model: whether the conversation it would be car
   assert.equal(after, null);
   assert.equal(wouldLeaveOut({ messages: [], compaction: null }, "model-b", {}, context, resultText), null, "an empty chat has nothing to lose");
 });
+
+test("parser: CRLF multi-block, unclosed fence, consecutive objects in one block, multi bare JSON, and salvage safety", () => {
+  // CRLF multi-block reply: both blocks parsed (previously block 2 was dropped).
+  const crlf = '```tool\r\n{"tool": "read_file", "path": "a.js"}\r\n```\r\n\r\n```tool\r\n{"tool": "read_file", "path": "b.js"}\r\n```';
+  assert.deepEqual(parseReply(crlf).calls.map((c) => c.args.path), ["a.js", "b.js"]);
+  // Missing closing fence on block 1 before block 2: block 2 is not swallowed.
+  const unclosed = '```tool\n{"tool": "read_file", "path": "a.js"}\n```tool\n{"tool": "read_file", "path": "b.js"}\n```';
+  assert.deepEqual(parseReply(unclosed).calls.map((c) => c.args.path), ["a.js", "b.js"]);
+  // Consecutive JSON objects inside one ```tool block.
+  const multiInOne = '```tool\n{"tool": "read_file", "path": "a.js"}\n{"tool": "read_file", "path": "b.js"}\n```';
+  assert.deepEqual(parseReply(multiInOne).calls.map((c) => c.args.path), ["a.js", "b.js"]);
+  // Multiple unfenced bare JSON requests at the end of a reply and with trailing prose.
+  const bareEnd = 'Looking:\n{"tool": "read_file", "path": "a.js"}\n{"tool": "read_file", "path": "b.js"}';
+  assert.deepEqual(parseReply(bareEnd).calls.map((c) => c.args.path), ["a.js", "b.js"]);
+  const bareProse = '{"tool": "read_file", "path": "a.js"}\n{"tool": "read_file", "path": "b.js"}\nChecking those.';
+  assert.deepEqual(parseReply(bareProse).calls.map((c) => c.args.path), ["a.js", "b.js"]);
+  // salvage(): unquoted JS { path: "evil.js" } inside broken content before real "path" must NOT hijack path.
+  const unquotedInner = request('{"tool": "write_file", "content": "const cfg = { path: \\"evil.js\\" }; say "hi"", "path": "real.js"}');
+  const salvaged = parseReply(unquotedInner);
+  assert.equal(salvaged.calls[0]?.args.path, "real.js");
+  // salvage(): quoted duplicate "path" inside broken content before real "path" on write_file refuses salvage (asks to repair).
+  const ambiguousInner = request('{"tool": "write_file", "content": "const cfg = {"path": "evil.js"}; say "hi"", "path": "real.js"}');
+  const refused = parseReply(ambiguousInner);
+  assert.equal(refused.calls.length, 0);
+  assert.ok(refused.found && /JSON/.test(refused.problem));
+});

@@ -15,8 +15,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
-/** The biggest image file Solder takes. The panel makes a big screenshot smaller first, so this is rarely met. */
-const MAX_IMAGE_BYTES = 8_000_000;
+/** The biggest image file Solder takes (~6 MB base64, leaving headroom under the 8 MiB gateway body limit). */
+const MAX_IMAGE_BYTES = 4_500_000;
 /** About what an image costs in a request, in tokens: at full detail, and at low detail. */
 const IMAGE_TOKENS = 1_100;
 const IMAGE_TOKENS_LOW = 300;
