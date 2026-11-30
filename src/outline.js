@@ -243,12 +243,46 @@ function powershell(text, lines) {
       if (starts[line - 1] > from) inside.add(line);
     }
   }
-  /** The braces that open after `from` with only `between` before them, within a few lines; null when not sure. */
+  const pairByOpen = new Map(pairs.map((p) => [p.open, p]));
+  const commentSkips = skips.filter(([from]) => text[from] === "#" || (text[from] === "<" && text[from + 1] === "#"));
+  /** Strip comment skips overlapping [from, to) so comments before "{" don't break header checks. */
+  const withoutComments = (/** @type {number} */ from, /** @type {number} */ to) => {
+    let out = "";
+    let at = from;
+    for (const [s, e] of commentSkips) {
+      if (e <= at) continue;
+      if (s >= to) break;
+      if (s > at) out += text.slice(at, s);
+      out += " ";
+      at = Math.min(to, e);
+    }
+    return out + text.slice(at, to);
+  };
+  /** The braces that open after `from` (outside strings, comments, parens and attributes) with only `between` before them, within 30 lines; null when not sure. */
   const bodyAfter = (/** @type {number} */ from, /** @type {RegExp} */ between) => {
     if (!ok) return null;
-    const pair = pairs.find((p) => p.open >= from);
-    if (!pair || lineOf(pair.open) - lineOf(from) > 30) return null;
-    return between.test(text.slice(from, pair.open)) ? pair : null;
+    const startLine = lineOf(from);
+    let skipIdx = 0;
+    while (skipIdx < skips.length && skips[skipIdx][1] <= from) skipIdx++;
+    let parens = 0;
+    let brackets = 0;
+    let open = -1;
+    for (let i = from; i < text.length; i++) {
+      if (lineOf(i) - startLine > 30) return null;
+      while (skipIdx < skips.length && skips[skipIdx][1] <= i) skipIdx++;
+      if (skipIdx < skips.length && skips[skipIdx][0] <= i) { i = skips[skipIdx][1] - 1; continue; }
+      const ch = text[i];
+      if (ch === "`") { i++; continue; }
+      if (ch === "(") parens++;
+      else if (ch === ")") parens = Math.max(0, parens - 1);
+      else if (ch === "[") brackets++;
+      else if (ch === "]") brackets = Math.max(0, brackets - 1);
+      else if (ch === "{" && parens === 0 && brackets === 0) { open = i; break; }
+    }
+    if (open < 0) return null;
+    const pair = pairByOpen.get(open);
+    if (!pair) return null;
+    return between.test(withoutComments(from, open)) ? pair : null;
   };
   /** @type {Entry[]} */
   const out = [];
@@ -347,8 +381,8 @@ function structuredText(lines, cdata) {
           if (entry) entry.end = at;
           stack = stack.slice(0, found);
         }
-      } else if (word && /^VAR(_\w+)?$/.test(key) && /^\s*(?:(?:CONSTANT|RETAIN|PERSISTENT|NON_RETAIN)\b\s*)*(?:\(\*.*|\/\/.*|\/\*.*|\{.*)?$/i.test(word[2])) {
-        const extra = /^\s+(CONSTANT|RETAIN|PERSISTENT|NON_RETAIN)\b/i.exec(word[2]);
+      } else if (word && /^VAR(_\w+)?$/.test(key) && /^\s*(?:(?:CONSTANT|RETAIN|PERSISTENT|NON_RETAIN|PUBLIC|PRIVATE|PROTECTED|INTERNAL)\b\s*)*(?:\(\*.*|\/\/.*|\/\*.*|\{.*)?$/i.test(word[2])) {
+        const extra = /^\s+(CONSTANT|RETAIN|PERSISTENT|NON_RETAIN|PUBLIC|PRIVATE|PROTECTED|INTERNAL)\b/i.exec(word[2]);
         const entry = { kind: key.toLowerCase() + (extra ? " " + extra[1].toLowerCase() : ""), name: "", start: at };
         out.push(entry);
         stack.push({ family: "VAR", entry });
@@ -373,7 +407,7 @@ function structuredText(lines, cdata) {
       }
       // A STRUCT or UNION opened later on the line (`data : STRUCT`): not listed, but its END_ is its own.
       if (word) {
-        const later = word[2].replace(/\(\*.*?\*\)|\/\/.*$|'[^']*'/g, "");
+        const later = word[2].replace(/\(\*.*?\*\)|\/\*.*?\*\/|\/\/.*$|'(?:[^'$]|\$.)*'|"(?:[^"$]|\$.)*"/g, "");
         for (const m of later.matchAll(/\b(STRUCT|UNION)\b/gi)) stack.push({ family: m[1].toUpperCase(), entry: null });
       }
     }
@@ -436,7 +470,7 @@ function twincat(text, lines) {
  */
 function xmlElements(text) {
   const { lineOf } = lineFinder(text);
-  const TOKEN = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\])?\s*>|<\/([\w:.-]+)\s*>|<([\w:.-]+)((?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/g;
+  const TOKEN = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\])?\s*>|<\/([\p{L}\p{N}_:.-]+)\s*>|<([\p{L}\p{N}_:.-]+)((?:\s+[\p{L}\p{N}_:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/gu;
   /** @type {{tag: string, name: string, start: number, end: number, empty: boolean, at: number}[]} */
   const all = [];
   /** @type {{tag: string, element: any}[]} */
@@ -450,7 +484,7 @@ function xmlElements(text) {
       continue;
     }
     if (!m[2]) continue;
-    const named = /(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(m[3] ?? "");
+    const named = /(?:^|\s)(?:x:)?name\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(m[3] ?? "");
     const element = { tag: m[2], name: named ? (named[1] ?? named[2] ?? "") : "", start: lineOf(at), end: lineOf(at), empty: !!m[4], at };
     all.push(element);
     if (m[4]) continue;
@@ -500,6 +534,7 @@ function python(lines) {
   for (const line of lines) {
     starts.push(!quote && depth === 0 && !joined);
     joined = false;
+    let codeEnd = line.length;
     for (let i = 0; i < line.length; i++) {
       if (quote) {
         if (line[i] === "\\") { i++; continue; }
@@ -507,7 +542,7 @@ function python(lines) {
         continue;
       }
       const ch = line[i];
-      if (ch === "#") break;
+      if (ch === "#") { codeEnd = i; break; }
       if (ch === "'" || ch === '"') {
         const triple = ch.repeat(3);
         if (line.startsWith(triple, i)) { quote = triple; i += 2; continue; }
@@ -519,7 +554,7 @@ function python(lines) {
       if ("([{".includes(ch)) depth++;
       else if (")]}".includes(ch)) depth = Math.max(0, depth - 1);
     }
-    if (!quote && /\\$/.test(line)) joined = true;
+    if (!quote && /\\$/.test(line.slice(0, codeEnd))) joined = true;
   }
   const sure = !quote && depth === 0;
   const indent = (/** @type {string} */ line) => /^[ \t]*/.exec(line)?.[0].replace(/\t/g, "        ").length ?? 0;
@@ -554,7 +589,7 @@ function sql(lines) {
   let comment = false;
   lines.forEach((line, k) => {
     if (!comment) {
-      const m = /^\s*(?:CREATE\s+OR\s+(?:ALTER|REPLACE)|CREATE|ALTER)\s+(PROCEDURE|PROC|FUNCTION|VIEW|TABLE|TRIGGER)\s+((?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#@$]+)(?:\.(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#@$]+))*)/i.exec(line);
+      const m = /^\s*(?:CREATE\s+OR\s+(?:ALTER|REPLACE)|CREATE|ALTER)\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?\s+|MATERIALIZED\s+|UNLOGGED\s+)?(PROCEDURE|PROC|FUNCTION|VIEW|TABLE|TRIGGER)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?((?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#@$]+)(?:\.(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#@$]+))*)/i.exec(line);
       if (m) out.push({ kind: m[1].toUpperCase() === "PROC" ? "procedure" : m[1].toLowerCase(), name: m[2], start: k + 1 });
     }
     const code = line.replace(/--.*$/, "");

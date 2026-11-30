@@ -694,3 +694,118 @@ test("search with the lines around each match: a stretch a place, numbered as re
   const plan = planEdit("src/a.js", text, { old_text: "5\tline 5 MATCH\n6\tline 6", new_text: "5\tline five\n6\tline 6" }, "\n");
   assert.equal(text.slice(0, plan.found.start) + plan.found.replaced + text.slice(plan.found.start + plan.found.length), text.replace("line 5 MATCH", "line five"));
 });
+
+test("edit_file recovery: IDF weighting beats boilerplate ties, nearby same-region ties merge, 0-vote token overlap catches minor mismatches", () => {
+  const { notFound, withoutLineNumbers, aroundPlaces, planEdit } = require("../src/tools.js");
+  // Boilerplate "  }" appears 3 times, unique line appears once: IDF tie-breaker picks the region with the unique line.
+  const idfFile = [
+    "function first() {",
+    "  common();",
+    "  }",
+    "  }",
+    "function target() {",
+    "  computeUniqueChecksum(payload);",
+    "  }",
+  ].join("\n");
+  const idfErr = notFound("a.js", idfFile, "  computeUniqueChecksum(payload);\n  missingLine();", "\n");
+  assert.match(idfErr.message, /Closest lines \(4-7, 1\/2 matched\)/);
+  assert.match(idfErr.detail, /6\t  computeUniqueChecksum\(payload\);/);
+
+  // Nearby same-region tie: a 1-line concurrent insert splits old_text across two adjacent offsets (delta 1).
+  const splitFile = [
+    "function run() {",
+    "  const a = initAlpha();",
+    "  const extra = insertedByUser();",
+    "  const b = finishBeta();",
+    "}",
+  ].join("\n");
+  const splitErr = notFound("a.js", splitFile, "  const a = initAlpha();\n  const b = finishBeta();", "\n");
+  assert.match(splitErr.message, /Closest lines \(1-5, 2\/2 matched\)/);
+  assert.match(splitErr.detail, /3\t  const extra = insertedByUser\(\);/);
+
+  // 0-vote token-overlap fallback: a unique line with an added inline comment still locates the block, while ambiguous lines don't.
+  const tokFile = [
+    "const alpha = 1;",
+    "const timeoutMs = computeBackoffDelay(attempt, maxRetries); // tuned",
+    "const omega = 2;",
+  ].join("\n");
+  const tokErr = notFound("a.js", tokFile, "const timeoutMs = computeBackoffDelay(attempt, maxRetries);", "\n");
+  assert.match(tokErr.message, /Closest lines \(1-3, 1\/1 matched\)/);
+  assert.match(tokErr.detail, /2\tconst timeoutMs = computeBackoffDelay/);
+  const ambigFile = "const a = computeDelay(x, y, z); // 1\nconst b = computeDelay(x, y, z); // 2\n";
+  const ambigErr = notFound("a.js", ambigFile, "const c = computeDelay(x, y, z);", "\n");
+  assert.equal(ambigErr.detail, "", "ambiguous token overlap refuses to guess");
+
+  // withoutLineNumbers accepts bare digit lines for blank lines when other lines have number+tab, but rejects bare digits alone.
+  assert.equal(withoutLineNumbers("12\tfoo();\n13\n14\tbar();", "\n"), "foo();\n\nbar();");
+  assert.equal(withoutLineNumbers("12\n13\n14", "\n"), null);
+
+  // aroundPlaces shows up to 5 places when <= 5, and covers multi-line span.
+  const five = Array.from({ length: 15 }, (_, i) => i % 3 === 1 ? "dup()\nbody()" : `sep ${i}`).join("\n");
+  const places = aroundPlaces(five, [2, 6, 10, 14, 18], "\n", 2);
+  assert.equal(places.split("\n…\n").length, 5, "shows all 5 occurrences");
+  assert.ok(places.includes("3\tbody()"), "includes full 2-line span");
+
+  // retabbedMatch ignores JSDoc " * " odd-space lines when inferring 4-space indent unit.
+  const jsdocFile = "/**\n * Doc line.\n */\nfunction f() {\n    return 1;\n}\n";
+  const retabbed = planEdit("a.js", jsdocFile, { old_text: "\treturn 1;", new_text: "\treturn 2;" }, "\n");
+  assert.equal(retabbed.found.replaced, "    return 2;");
+});
+
+test("outlineEntries hides arrow-function locals, keeps describe/test callbacks, and flattens other callback wrappers", () => {
+  const symbols = [
+    { name: "config", kind: SymbolKind.Constant, range: at(1, 4), children: [
+      { name: "host", kind: SymbolKind.Property, range: at(2, 2) },
+    ] },
+    { name: "Widget", kind: SymbolKind.Constant, range: at(6, 15), children: [
+      { name: "localState", kind: SymbolKind.Constant, range: at(7, 7) },
+      { name: "tmp", kind: SymbolKind.Variable, range: at(8, 8) },
+      { name: "onClick", kind: SymbolKind.Function, range: at(9, 12) },
+    ] },
+    { name: 'describe("auth") callback', kind: SymbolKind.Function, range: at(20, 40), children: [
+      { name: 'test("logs in") callback', kind: SymbolKind.Function, range: at(21, 30), children: [
+        { name: "token", kind: SymbolKind.Constant, range: at(22, 22) },
+      ] },
+    ] },
+    { name: "reduce() callback", kind: SymbolKind.Function, range: at(45, 55), children: [
+      { name: "acc", kind: SymbolKind.Variable, range: at(46, 46) },
+      { name: "nestedHelper", kind: SymbolKind.Function, range: at(48, 52) },
+    ] },
+  ];
+  assert.deepEqual(outlineEntries(symbols, kind), [
+    "constant config 1–4",
+    "  property host 2",
+    "constant Widget 6–15",
+    "  function onClick 9–12",
+    'function describe("auth") 20–40',
+    '  function test("logs in") 21–30',
+    "function nestedHelper 48–52",
+  ]);
+});
+
+test("namedPaths parses outline headers; nestedAgents avoids self-duplication; readFile compacts repeated long-line notes", async () => {
+  const { WorkspaceTools, namedPaths } = require("../src/tools.js");
+  assert.equal(namedPaths("sub/app.js: 42 lines. Each entry: kind, name, lines.\nfunction main 1–10")[0], "sub/app.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-p6-"));
+  try {
+    fs.mkdirSync(path.join(top, "sub", "deep"), { recursive: true });
+    fs.writeFileSync(path.join(top, "sub", "AGENTS.md"), "parent rules\n");
+    fs.writeFileSync(path.join(top, "sub", "deep", "AGENTS.md"), "deep rules\n");
+    const long1 = "a".repeat(2500);
+    const long2 = "b".repeat(2600);
+    fs.writeFileSync(path.join(top, "multi.log"), `${long1}\n${long2}\nok\n`);
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [top];
+    const chat = { agentsSeen: [] };
+    const deepFile = path.join(top, "sub", "deep", "AGENTS.md");
+    const notes = tools.nestedAgents({ full: deepFile, inside: true }, chat);
+    assert.ok(!notes.includes("deep rules"), "reading deep/AGENTS.md does not duplicate itself into keep");
+    assert.ok(notes.includes("parent rules"), "parent folder rules still attach");
+    assert.ok(chat.agentsSeen.includes(deepFile.toLowerCase()), "self rules file is marked seen");
+    const read = await tools.readFile({ path: "multi.log" }, {});
+    assert.equal((read.output.match(/To see it whole, read just that line/g) || []).length, 1, "full long-line advice emitted once");
+    assert.match(read.output, /\(2,600 chars; truncated\)/, "second long line uses compact length marker");
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});

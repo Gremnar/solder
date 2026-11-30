@@ -273,8 +273,59 @@ test("symbols on a file VS Code has no outline for: Solder's outline by its text
     fs.writeFileSync(path.join(top, "notes.txt"), "a=1\n");
     const txt = await tools.symbols({ path: "notes.txt" }, signal);
     assert.equal(txt.output, RESULTS.noOutline("notes.txt", 2));
+    // Case-insensitive textFallback for PowerShell finds Get-Used when queried as get-used with no path.
+    const caselessDef = await tools.symbols({ name: "get-used" }, signal);
+    assert.match(caselessDef.output, /Scripts\/maint\.ps1 7–10:/);
   } finally {
     provider.symbols = () => [];
     fs.rmSync(top, { recursive: true, force: true });
   }
+});
+
+test("Phase 6 outline fixes: PowerShell comments & ValidateScript braces, ST VAR modifiers & comments, XML non-ASCII & x:Name, Python comment backslash, SQL IF NOT EXISTS", () => {
+  const ps = [
+    "function Set-Count( # header comment",
+    "    [ValidateScript({ $_ -gt 0 })]",
+    "    [int]$Count",
+    ") # trailing comment",
+    "{",
+    "    return $Count",
+    "}",
+  ].join("\n");
+  assert.deepEqual(outline(ps, "count.ps1"), ["function Set-Count 1–7"]);
+
+  const st = [
+    "FUNCTION_BLOCK FB_Valve",
+    "VAR PRIVATE",
+    "  s : WSTRING := \"STRUCT\"; /* STRUCT */",
+    "END_VAR",
+    "VAR PROTECTED RETAIN",
+    "  n : INT;",
+    "END_VAR",
+    "END_FUNCTION_BLOCK",
+  ].join("\n");
+  assert.deepEqual(outline(st, "valve.st"), [
+    "function_block FB_Valve 1–8",
+    "  var private 2–4",
+    "  var protected 5–7",
+  ]);
+
+  const xmlDoc = "<Root>\n  <Gerät Name=\"Pumpe1\">\n    <Grid x:Name=\"MainGrid\">\n      <Item />\n    </Grid>\n  </Gerät>\n</Root>\n";
+  assert.deepEqual(outline(xmlDoc, "plant.xml"), ["Gerät Pumpe1 2–6", "  Grid MainGrid 3–5"]);
+
+  const py = "# path C:\\temp\\\ndef after_comment():\n    return 1\n";
+  assert.deepEqual(outline(py, "paths.py"), ["function after_comment 2–3"]);
+
+  const sqlText = [
+    "CREATE TABLE IF NOT EXISTS users (id INT);",
+    "CREATE TEMP TABLE tmp_rows (id INT);",
+    "CREATE MATERIALIZED VIEW mv_totals AS SELECT 1;",
+    "ALTER TABLE IF EXISTS public.orders ADD COLUMN x INT;",
+  ].join("\n");
+  assert.deepEqual(outline(sqlText, "schema.sql"), [
+    "table users 1",
+    "table tmp_rows 2",
+    "view mv_totals 3",
+    "table public.orders 4",
+  ]);
 });

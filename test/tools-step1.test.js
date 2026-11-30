@@ -88,6 +88,7 @@ const vscodeStub = {
       writeFile: async (/** @type {any} */ uri, /** @type {Buffer} */ bytes) => fs.writeFileSync(uri.fsPath, bytes),
       createDirectory: async (/** @type {any} */ uri) => { fs.mkdirSync(uri.fsPath, { recursive: true }); },
       delete: async (/** @type {any} */ uri) => { fs.rmSync(uri.fsPath, { recursive: true, force: true }); },
+      rename: async (/** @type {any} */ from, /** @type {any} */ to) => { fs.renameSync(from.fsPath, to.fsPath); },
     },
     findFiles: async () => [],
     openTextDocument: async (/** @type {any} */ uri) => docs.find((d) => same(d.uri, uri.fsPath)) ?? openDoc(uri.fsPath),
@@ -435,4 +436,117 @@ test("clean built-in code files confirm No new problems. even before any error o
     assert.ok(dup.output.includes("Cannot find name 'nope'."), dup.output);
     assert.ok(dup.summary.endsWith(" · 1 new problem"), dup.summary);
   } finally { done(); }
+});
+
+test("Phase 6: search glob prefix stripping, multi-file cap summary, single context cap, find_files '.' & folder fast-path", async () => {
+  const { ws, tools, done } = workspace("p6-search");
+  try {
+    /** @type {any} */ (tools)._rg = null;
+    fs.mkdirSync(path.join(ws, "src", "nested"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "docs"));
+    fs.writeFileSync(path.join(ws, "src", "nested", "a.js"), "needle();\n");
+    fs.writeFileSync(path.join(ws, "docs", "readme.md"), "needle in docs\n");
+    const signal = AbortSignal.timeout(15_000);
+    // Redundant path prefix inside glob: path: "src", glob: "src/**/*.js" still finds src/nested/a.js.
+    const stripped = await tools.run("search", { query: "needle", path: "src", glob: "src/**/*.js" }, /** @type {any} */ ({ chat, signal }));
+    assert.equal(stripped.output, "src/nested/a.js:1:needle();");
+
+    // Multi-file search with >50 hits in one file reports (50+ matches in: ...), and >200 total summarizes unshown files without double cap on context_lines.
+    for (let i = 0; i < 6; i++) {
+      fs.writeFileSync(path.join(ws, "src", `busy${i}.js`), Array.from({ length: 55 }, (_, k) => `hitToken_${k}();`).join("\n") + "\n");
+    }
+    const capped = await tools.run("search", { query: "hitToken_", path: "src" }, /** @type {any} */ ({ chat, signal }));
+    assert.match(capped.output, /\(50\+ matches in: src\/busy0\.js/);
+    assert.match(capped.output, /More matches in: src\/busy4\.js/);
+    assert.ok(capped.output.endsWith(RESULTS.searchCapped(200)));
+    const ctxCapped = await tools.run("search", { query: "hitToken_", path: "src", context_lines: 1 }, /** @type {any} */ ({ chat, signal }));
+    assert.match(ctxCapped.output, /more match(?:es)? not shown/);
+    assert.match(ctxCapped.output, /More matches in: src\/busy4\.js/);
+    assert.ok(!ctxCapped.output.includes(RESULTS.searchCapped(200)), "context_lines does not emit a second contradicting searchCapped note");
+
+    // find_files: "." maps to "**/*", folder fast-path works without duplicate scan, and >300 files lists top-level folders.
+    const dot = await tools.run("find_files", { glob: "." }, /** @type {any} */ ({ chat, signal }));
+    assert.ok(dot.output.includes("docs/readme.md") && dot.output.includes("src/nested/a.js"));
+    const srcOnly = await tools.run("find_files", { glob: "src" }, /** @type {any} */ ({ chat, signal }));
+    assert.ok(srcOnly.output.includes("src/nested/a.js") && !srcOnly.output.includes("docs/readme.md"));
+    fs.mkdirSync(path.join(ws, "many"));
+    for (let i = 0; i < 310; i++) fs.writeFileSync(path.join(ws, "many", `f${String(i).padStart(3, "0")}.txt`), "x");
+    const over = await tools.run("find_files", { glob: "**/*" }, /** @type {any} */ ({ chat, signal }));
+    assert.match(over.output, /Top-level folders: .*docs\/.*many\/.*src\//);
+  } finally { done(); }
+});
+
+test("Phase 6: references dedup beyond 100 & doc filter, problems file-only error-first & active tab preservation, move_item word boundary", async () => {
+  const { ws, tools, done } = workspace("p6-tools");
+  const origGetDiag = vscodeStub.languages.getDiagnostics;
+  const origFindFiles = vscodeStub.workspace.findFiles;
+  try {
+    /** @type {any} */ (tools)._rg = null;
+    const signal = AbortSignal.timeout(15_000);
+    // references: 105 LSP hits in big.js + doc mention in notes.md + 20 extra hits in extra.js -> deduped beyond 100, docs skipped, capped at 15 with (5 more).
+    const bigPath = path.join(ws, "big.js");
+    fs.writeFileSync(bigPath, Array.from({ length: 105 }, () => "mySym();").join("\n") + "\n");
+    fs.writeFileSync(path.join(ws, "notes.md"), "mySym in markdown\n");
+    fs.writeFileSync(path.join(ws, "extra.js"), Array.from({ length: 20 }, () => "// mySym here").join("\n") + "\n");
+    const lspHits = Array.from({ length: 105 }, (_, i) => ({ uri: uriOf(bigPath), range: { start: { line: i, character: 0 } } }));
+    const refs = await tools.references("mySym", lspHits, signal);
+    assert.ok(!refs.output.includes("notes.md"), "doc files skipped from alsoText when LSP answered");
+    assert.ok(!refs.output.includes("big.js:105:"), "LSP hit beyond 100 is not duplicated into alsoText");
+    assert.match(refs.output, /\(5 more\)$/, "extra text matches capped at 15 with (+N more)");
+
+    // problems() workspace-wide filters non-file schemes and sorts errors before warnings before slicing to 100.
+    const warnFile = path.join(ws, "warn.ts");
+    const errFile = path.join(ws, "err.ts");
+    vscodeStub.languages.getDiagnostics = /** @type {any} */ ((uri) => {
+      if (uri) return origGetDiag(uri);
+      return [
+        [{ fsPath: "preview.ts", scheme: "solder-preview" }, [{ severity: 0, message: "phantom", range: { start: { line: 0, character: 0 } } }]],
+        [uriOf(warnFile), Array.from({ length: 105 }, (_, i) => ({ severity: 1, message: `warn ${i}`, range: { start: { line: i, character: 0 } } }))],
+        [uriOf(errFile), [{ severity: 0, message: "real error", range: { start: { line: 0, character: 0 } } }]],
+      ];
+    });
+    const probs = await tools.problems({});
+    assert.ok(!probs.output.includes("phantom"), "non-file URI diagnostics excluded");
+    assert.ok(probs.output.startsWith("err.ts:1:1 error: real error"), "errors sorted before warnings before slicing to 100");
+    assert.match(probs.output, /\(6 more\)$/);
+
+    // closeTab does not close a tab the user activated during a problems check.
+    vscodeStub.languages.getDiagnostics = origGetDiag;
+    const actFile = path.join(ws, "active.ts");
+    fs.writeFileSync(actFile, "export const a = 1;\n");
+    hooks.onTab = (file) => {
+      const t = tabs.find((x) => x.input.uri.fsPath.toLowerCase() === file.toLowerCase());
+      if (t) t.isActive = true;
+      report(file, []);
+    };
+    await tools.problems({ path: "active.ts" });
+    assert.equal(tabs.length, 1, "active tab is not closed");
+    tabs.length = 0;
+
+    // read_file on missing path with 2 same-name files reuses onlyOfName candidates (only 1 findFiles call, not 2).
+    let findCalls = 0;
+    const dupA = path.join(ws, "a", "item.js");
+    const dupB = path.join(ws, "b", "item.js");
+    fs.mkdirSync(path.join(ws, "a"));
+    fs.mkdirSync(path.join(ws, "b"));
+    fs.writeFileSync(dupA, "1\n");
+    fs.writeFileSync(dupB, "2\n");
+    vscodeStub.workspace.findFiles = async () => { findCalls++; return [uriOf(dupA), uriOf(dupB)]; };
+    await assert.rejects(tools.readFile({ path: "item.js" }, chat), /doesn't exist/);
+    assert.equal(findCalls, 1, "onlyOfName candidates passed straight into nearby without a second findFiles scan");
+    vscodeStub.workspace.findFiles = origFindFiles;
+
+    // move_item matches whole-word/path-boundary stem (ignores wrapper/application) and reports (+N more) past 20.
+    fs.writeFileSync(path.join(ws, "app.js"), "module.exports = 1;\n");
+    fs.writeFileSync(path.join(ws, "noise.js"), "const wrapper = 1;\nconst application = 2;\n");
+    fs.writeFileSync(path.join(ws, "uses.js"), Array.from({ length: 23 }, (_, i) => `const u${i} = require('./app');`).join("\n") + "\n");
+    const moved = await tools.moveItem({ from: "app.js", to: "core/app.js" }, chat);
+    assert.ok(!moved.output.includes("noise.js"), "substring matches (wrapper, application) ignored");
+    assert.ok(moved.output.includes("uses.js:1:"), "path-boundary import matched");
+    assert.match(moved.output, /\(3 more\)$/, "mentions capped at 20 with (+N more)");
+  } finally {
+    vscodeStub.languages.getDiagnostics = origGetDiag;
+    vscodeStub.workspace.findFiles = origFindFiles;
+    done();
+  }
 });

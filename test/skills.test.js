@@ -156,3 +156,28 @@ test("skills switched off: the names in the setting, without case; a project's o
   assert.equal(switchedOn("constructor", off, {}), true, "a name that's on every object isn't a switch");
   assert.equal(switchedOn("notes", off, /** @type {any} */ ({ notes: "no" })), true, "only true or false counts");
 });
+
+test("Phase 6 skills: YAML front matter # comments, UTF-16 BE decoding, and stat-validated caching", () => {
+  assert.deepEqual(
+    parse("---\n# skill metadata\ndescription: Handle migrations.\n# trailing comment\n---\nRun checks.\n"),
+    { when: "Handle migrations.", text: "Run checks." },
+  );
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-skills-p6-"));
+  try {
+    const beFile = path.join(top, "be.md");
+    const le = Buffer.from("When to use: Big-endian skill.\n\nBody BE.", "utf16le");
+    for (let i = 0; i + 1 < le.length; i += 2) { const b = le[i]; le[i] = le[i + 1]; le[i + 1] = b; }
+    fs.writeFileSync(beFile, Buffer.concat([Buffer.from([0xfe, 0xff]), le]));
+    const first = readSkill(beFile);
+    assert.deepEqual([first.when, first.text, first.problem], ["Big-endian skill.", "Body BE.", ""]);
+    // Cached read returns a fresh object with identical fields; modifying the file invalidates the cache immediately.
+    const again = readSkill(beFile);
+    assert.notEqual(again, first, "returns a clone so callers cannot mutate the cache");
+    assert.equal(again.text, "Body BE.");
+    fs.writeFileSync(beFile, "When to use: Updated.\n\nNew body content.");
+    const updated = readSkill(beFile);
+    assert.deepEqual([updated.when, updated.text], ["Updated.", "New body content."]);
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});

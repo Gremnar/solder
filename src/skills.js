@@ -47,10 +47,10 @@ const MAX_FILE_BYTES = 1024 * 1024;
 function parse(raw) {
   let text = String(raw).replace(/^﻿/, "").replace(/\r\n?/g, "\n");
   let when = "";
-  // Front matter: a --- line, then lines up to the next --- line, every one of them "key: value" (or indented, or
-  // blank): a skill that just opens with a --- rule isn't front matter.
+  // Front matter: a --- line, then lines up to the next --- line, every one of them "key: value" (or indented,
+  // a YAML # comment, or blank): a skill that just opens with a --- rule isn't front matter.
   const front = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
-  if (front && front[1].split("\n").every((line) => !line.trim() || /^\s/.test(line) || /^[A-Za-z_][\w-]*\s*:/.test(line))) {
+  if (front && front[1].split("\n").every((line) => !line.trim() || /^\s/.test(line) || /^#/.test(line) || /^[A-Za-z_][\w-]*\s*:/.test(line))) {
     when = frontDescription(front[1]);
     text = text.slice(front[0].length);
   }
@@ -98,28 +98,56 @@ function isSkillFile(entry) {
   return entry.toLowerCase().endsWith(SUFFIX) && entry.length > SUFFIX.length && !/^[.~]/.test(entry);
 }
 
+/** Parsed skill cache keyed by lower-cased full path + stat signature (mtimeNs, ctimeNs, size). */
+/** @type {Map<string, {mtimeNs: bigint, ctimeNs: bigint, size: bigint, skill: Skill}>} */
+const SKILL_CACHE = new Map();
+const MAX_SKILL_CACHE = 500;
+
 /**
- * One skill file, read. A file that can't be read (or is far too big) comes back with a problem and no text.
+ * One skill file, read (using the stat-validated cache when unchanged). A file that can't be read (or is far too big)
+ * comes back with a problem and no text.
  * @param {string} file the full path @returns {Skill}
  */
 function readSkill(file) {
   const name = nameOf(file);
+  const key = path.resolve(file).toLowerCase();
   /** @type {Skill} */
   const skill = { name, when: "", text: "", path: file, cut: false, problem: "" };
+  let stat;
   let raw;
   try {
-    const size = fs.statSync(file).size;
-    if (size > MAX_FILE_BYTES) return { ...skill, problem: "It's over 1 MB, so it isn't read: a skill should be a page or two." };
+    stat = fs.statSync(file, { bigint: true });
+    if (stat.size > BigInt(MAX_FILE_BYTES)) {
+      SKILL_CACHE.delete(key);
+      return { ...skill, problem: "It's over 1 MB, so it isn't read: a skill should be a page or two." };
+    }
+    const cached = SKILL_CACHE.get(key);
+    if (cached && cached.mtimeNs === stat.mtimeNs && cached.ctimeNs === stat.ctimeNs && cached.size === stat.size) {
+      return { ...cached.skill, path: file };
+    }
     raw = fs.readFileSync(file);
   } catch (error) {
+    SKILL_CACHE.delete(key);
     return { ...skill, problem: `It can't be read (${/** @type {any} */ (error)?.code || "error"}).` };
   }
-  // UTF-16 with its byte-order mark (Notepad's "Unicode"), otherwise UTF-8.
-  const decoded = raw[0] === 0xff && raw[1] === 0xfe ? raw.toString("utf16le") : raw.toString("utf8");
+  // UTF-16 LE or BE with its byte-order mark (Notepad's "Unicode"), otherwise UTF-8.
+  let decoded;
+  if (raw[0] === 0xff && raw[1] === 0xfe) {
+    decoded = raw.toString("utf16le");
+  } else if (raw[0] === 0xfe && raw[1] === 0xff) {
+    const body = Buffer.from(raw.subarray(2, raw.length - (raw.length % 2)));
+    for (let i = 0; i + 1 < body.length; i += 2) { const b = body[i]; body[i] = body[i + 1]; body[i + 1] = b; }
+    decoded = body.toString("utf16le");
+  } else {
+    decoded = raw.toString("utf8");
+  }
   const { when, text } = parse(decoded);
   const cut = text.length > MAX_SKILL_CHARS;
-  return { ...skill, when, text: cut ? text.slice(0, MAX_SKILL_CHARS) : text, cut,
+  const parsed = { ...skill, when, text: cut ? text.slice(0, MAX_SKILL_CHARS) : text, cut,
     problem: !text ? "It has no instructions." : !when ? "It has no \"When to use:\" line, so the model isn't told about it. Add one as its first line." : "" };
+  if (SKILL_CACHE.size >= MAX_SKILL_CACHE) SKILL_CACHE.clear();
+  SKILL_CACHE.set(key, { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, skill: parsed });
+  return { ...parsed };
 }
 
 /**

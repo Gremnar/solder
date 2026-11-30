@@ -54,7 +54,11 @@ const NEEDS_EXTENSION = /\.(ps1|psm1|psd1|bat|cmd|st|scl|xml|sql|py|cs|vb|java|c
 /** A definition's code: at most this many characters (a minified line can be enormous). */
 const MAX_DEFINITION_CHARS = 8_000;
 /** Whole-word text matches added to references the language server didn't count. */
-const MAX_EXTRA_MATCHES = 30;
+const MAX_EXTRA_MATCHES = 15;
+/** Matches kept per file in a multi-file search, so one busy file can't crowd out the rest. */
+const MAX_PER_FILE = 50;
+/** Languages Solder outlines by text whose identifiers are case-insensitive. */
+const CASELESS_KIND = new Set(["powershell", "st", "twincat", "sql", "batch"]);
 const MAX_OUTLINE = 400;
 /** A language server that's still starting answers with nothing: how long to keep asking. */
 const OUTLINE_WAITS_MS = [500, 1000, 1500];
@@ -305,9 +309,9 @@ class WorkspaceTools {
       switch (name) {
         case "read_file": return await this.readFile(args, ctx.chat);
         // The folder rules of the files a search or symbols result names come with it (a few at most).
-        case "symbols": return this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : []);
+        case "symbols": return this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
         case "changes": return await this.changes(args, ctx.signal);
-        case "search": return args.docs ? await this.search(args, ctx.signal) : this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, []);
+        case "search": return args.docs ? await this.search(args, ctx.signal) : this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
         case "find_files": return await this.findFiles(args);
         case "edit_file": return await this.editFile(args, ctx.chat, ctx.edit);
         case "write_file": return await this.writeFile(args, ctx.chat, ctx.edit);
@@ -327,9 +331,10 @@ class WorkspaceTools {
   async readFile(/** @type {any} */ args, /** @type {any} */ chat) {
     let file = this.resolve(args.path);
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
-    const instead = await this.onlyOfName(file);
+    const hits = { done: false, found: /** @type {string[]} */ ([]) };
+    const instead = await this.onlyOfName(file, hits);
     if (instead) file = instead;
-    await this.mustBeFile(file);
+    await this.mustBeFile(file, hits.done ? hits.found : undefined);
     const head = instead ? RESULTS.readInstead(path.basename(String(args.path).trim().replace(/^["']|["']$/g, "")), file.shown) + "\n" : "";
     const read = await this.readResolved(file, args, chat);
     return head ? { ...read, output: head + read.output } : read;
@@ -339,25 +344,29 @@ class WorkspaceTools {
    * For read_file or symbols of a path that isn't there: the one file in the workspace with that name (any case, the same
    * extension), resolved as any read is, when reading it needs no approval. null when the path is there, when there
    * are none or several, or when the path asked for is outside the workspace. Never used for a change.
-   * @param {any} file resolve()'s @returns {Promise<any>}
+   * When `hits` is given, records the found paths so a subsequent nearby() call reuses them without a second scan.
+   * @param {any} file resolve()'s @param {{done: boolean, found: string[]}} [hits] @returns {Promise<any>}
    */
-  async onlyOfName(file) {
+  async onlyOfName(file, hits) {
     if (!file.inside) return null;
     try { await vscode.workspace.fs.stat(file.uri); return null; } catch { /* not there */ }
     const name = path.basename(file.full);
     if (!name || /[*?[\]{}]/.test(name)) return null;
     /** @type {string[]} */
     const found = [];
+    const cap = hits ? NEARBY_MAX + 1 : 2;
     for (const root of this.roots()) {
       try {
-        const uris = await deadline(vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless("**/" + name)), "**/node_modules/**", 2), NEARBY_MS);
+        const uris = await deadline(vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless("**/" + name)), "**/node_modules/**", cap), NEARBY_MS);
         if (!Array.isArray(uris)) return null; // it didn't answer in time: another file of that name may be there
         for (const uri of uris) {
           if (!found.some((other) => other.toLowerCase() === uri.fsPath.toLowerCase())) found.push(uri.fsPath);
         }
       } catch { return null; } // the search didn't answer: as today, the error with what it can suggest
-      if (found.length > 1) return null;
+      if (!hits && found.length > 1) return null;
+      if (hits && found.length > NEARBY_MAX) break;
     }
+    if (hits) { hits.done = true; hits.found = found; }
     if (found.length !== 1 || path.basename(found[0]).toLowerCase() !== name.toLowerCase()) return null;
     let other;
     try { other = this.resolve(found[0]); } catch { return null; }
@@ -401,6 +410,8 @@ class WorkspaceTools {
     if (end < start) end = start;
     const lines = [];
     let size = 0;
+    let notedLongReadable = false;
+    let notedLongHuge = false;
     // A digital signature's lines (several thousand tokens of base64) are one line here.
     const signature = SIGNED.test(document.getText())
       ? signatureBlocks(Array.from({ length: total }, (_, index) => document.lineAt(index).text)) : [];
@@ -415,8 +426,17 @@ class WorkspaceTools {
       }
       const raw = document.lineAt(line - 1).text;
       // A long line is shown by its start (minified code would swamp the chat), unless just a few lines were asked for.
-      const text = raw.length > LONG_LINE_CHARS && !narrow
-        ? `${line}\t${raw.slice(0, LONG_LINE_SHOWN)}…\n${RESULTS.longLine(line, raw.length, raw.length < MAX_OUTPUT_CHARS - 100)}` : `${line}\t${raw}`;
+      // Emit the full advice once per kind, then a compact length marker on further long lines to save tokens.
+      let text;
+      if (raw.length > LONG_LINE_CHARS && !narrow) {
+        const readable = raw.length < MAX_OUTPUT_CHARS - 100;
+        const already = readable ? notedLongReadable : notedLongHuge;
+        if (readable) notedLongReadable = true; else notedLongHuge = true;
+        const marker = already ? `(${raw.length.toLocaleString("en-US")} chars; truncated)` : RESULTS.longLine(line, raw.length, readable);
+        text = `${line}\t${raw.slice(0, LONG_LINE_SHOWN)}…\n${marker}`;
+      } else {
+        text = `${line}\t${raw}`;
+      }
       if (size + text.length > MAX_OUTPUT_CHARS) {
         if (lines.length) { end = line - 1; break; }
         // One line longer than the whole cap (minified code, a data file): its start only.
@@ -499,22 +519,32 @@ class WorkspaceTools {
   nestedAgents(/** @type {any} */ file, /** @type {any} */ chat) {
     const root = this.rootOf(file.full);
     if (!file.inside || !root || !chat) return "";
-    return giveRules(folderRules(file.full, root, ruleNames()), chat).notes;
+    // Reading a rules file directly already returns its content: mark it seen without duplicating it into keep.
+    const rules = folderRules(file.full, root, ruleNames());
+    const selfKey = file.full.toLowerCase();
+    if (rules.some((rule) => rule.key === selfKey)) {
+      chat.agentsSeen = Array.isArray(chat.agentsSeen) ? chat.agentsSeen : [];
+      if (!chat.agentsSeen.includes(selfKey)) chat.agentsSeen.push(selfKey);
+    }
+    return giveRules(rules.filter((rule) => rule.key !== selfKey), chat).notes;
   }
 
   /**
    * A search or symbols result, with the folder rules of the files it names that this chat hasn't been given (at most
    * MAX_RULES_A_RESULT of them: a broad search would bring many; the rest come before a change, see rulesFirst).
    * @param {any} result @param {any} chat @param {string[]} first paths to take first (the file a symbols call named)
+   * @param {AbortSignal} [signal]
    */
-  withFolderRules(result, chat, first) {
-    if (!result || result.failed || !chat) return result;
+  withFolderRules(result, chat, first, signal) {
+    if (!result || result.failed || !chat || signal?.aborted) return result;
     const names = ruleNames();
+    const seen = new Set(Array.isArray(chat.agentsSeen) ? chat.agentsSeen : []);
     /** @type {{key: string, file: string, shown: string}[]} */
     const rules = [];
     const folders = new Set();
+    let unseen = 0;
     for (const given of [...first, ...namedPaths(String(result.output ?? ""))]) {
-      if (folders.size >= 100) break;
+      if (signal?.aborted || folders.size >= 100 || unseen >= MAX_RULES_A_RESULT) break;
       let file;
       try { file = this.resolve(given); } catch { continue; }
       const root = this.rootOf(file.full);
@@ -522,7 +552,13 @@ class WorkspaceTools {
       if (!file.inside || !root || folders.has(folder)) continue;
       try { if (!fs.statSync(file.full).isFile()) continue; } catch { continue; }
       folders.add(folder);
-      for (const rule of folderRules(file.full, root, names)) if (!rules.some((other) => other.key === rule.key)) rules.push(rule);
+      for (const rule of folderRules(file.full, root, names)) {
+        if (rules.some((other) => other.key === rule.key)) continue;
+        rules.push(rule);
+        if (!seen.has(rule.key)) {
+          try { if (fs.statSync(rule.file).size > 0) unseen++; } catch { /* skip */ }
+        }
+      }
     }
     const { notes } = giveRules(rules, chat, MAX_RULES_A_RESULT);
     return notes ? { ...result, keep: [result.keep, notes].filter(Boolean).join("\n\n") } : result;
@@ -552,17 +588,21 @@ class WorkspaceTools {
   async symbols(/** @type {any} */ args, /** @type {AbortSignal} */ signal) {
     // A path that isn't there, and the workspace has just one file of that name: that one is looked at, as read_file
     // does, and the result says so (it only looks, so nothing can land in the wrong file).
+    /** @type {string[] | undefined} */
+    let sameName;
     if (args.path) {
-      const instead = await this.onlyOfName(this.resolve(args.path));
+      const hits = { done: false, found: /** @type {string[]} */ ([]) };
+      const instead = await this.onlyOfName(this.resolve(args.path), hits);
       if (instead) {
         const done = await this.symbols({ ...args, path: instead.full }, signal);
         const asked = path.basename(String(args.path).trim().replace(/^["']|["']$/g, ""));
         return { ...done, output: RESULTS.readInstead(asked, instead.shown) + "\n" + done.output };
       }
+      if (hits.done) sameName = hits.found;
     }
     if (!args.name) {
       if (!args.path) throw new ToolError(RESULTS.symbolsNeedsPath);
-      return this.outline(args);
+      return this.outline(args, sameName);
     }
     const find = args.find ?? "definition";
     if (find !== "definition" && find !== "references") throw new ToolError(RESULTS.badFind);
@@ -585,7 +625,7 @@ class WorkspaceTools {
       args = { ...args, path: exact[0].location.uri.fsPath, line: exact[0].location.range.start.line + 1 };
     }
     const file = this.resolve(args.path);
-    await this.mustBeFile(file);
+    await this.mustBeFile(file, sameName);
     let document;
     try { document = await vscode.workspace.openTextDocument(file.uri); } catch { throw new ToolError(RESULTS.notText(file.shown)); }
     const symbols = await this.symbolsOf(document); // also gives a cold language server its moment
@@ -667,42 +707,70 @@ class WorkspaceTools {
       files.set(key, entry);
     }
     const out = [];
+    /** Every LSP reference (not just the first MAX_REFERENCES), normalized as resolvedPath:line for deduplication. */
+    const counted = new Set();
     let count = 0;
     for (const { uri, lines } of files.values()) {
       let document = null;
+      const norm = uri.fsPath ? path.resolve(uri.fsPath).toLowerCase() : "";
       try { if (uri.scheme === "file" && this.mayRead(uri.fsPath)) document = await vscode.workspace.openTextDocument(uri); } catch { /* listed without text */ }
       for (const line of lines.sort((a, b) => a - b)) {
         count++;
+        if (norm) counted.add(`${norm}:${line + 1}`);
         if (out.length >= MAX_REFERENCES) continue;
         const text = document && line < document.lineCount ? document.lineAt(line).text.trim().slice(0, 200) : "";
         out.push(`${this.shown(uri.fsPath)}:${line + 1}: ${text}`);
       }
     }
     // Language servers miss uses (plain JavaScript through require, dynamic access): whole-word text matches it
-    // didn't count go along, labelled, so the list is never silently short.
-    const counted = new Set(out.map((line) => line.slice(0, line.indexOf(": "))));
-    const extra = (await this.wordMatches(name, signal).catch(() => []))
-      .filter((line) => !counted.has(line.slice(0, line.indexOf(":", line.indexOf(":") + 1)))).slice(0, MAX_EXTRA_MATCHES);
+    // didn't count go along, labelled, so the list is never silently short. Skip doc files and cap noise.
+    const base = this.base();
+    /** @type {string[]} */
+    const allExtra = [];
+    for (const line of await this.wordMatches(name, signal).catch(() => [])) {
+      const m = /^(.+?):(\d+):/.exec(line);
+      if (!m || /\.(?:md|txt)$/i.test(m[1])) continue;
+      const key = `${path.resolve(base, m[1]).toLowerCase()}:${m[2]}`;
+      if (counted.has(key)) continue;
+      const body = line.slice(m[0].length).trim();
+      allExtra.push(body.length > 200 ? m[0] + body.slice(0, 200) + "…" : m[0] + body);
+    }
+    const extra = allExtra.slice(0, MAX_EXTRA_MATCHES);
+    const extraTail = allExtra.length > MAX_EXTRA_MATCHES ? "\n" + RESULTS.moreProblems(allExtra.length - MAX_EXTRA_MATCHES) : "";
     return { output: RESULTS.references(name, count, files.size) + "\n" + out.join("\n")
       + (count > out.length ? "\n" + RESULTS.referencesCapped(count - out.length) : "")
-      + (extra.length ? "\n\n" + RESULTS.alsoText(name) + "\n" + extra.join("\n") : ""),
+      + (extra.length ? "\n\n" + RESULTS.alsoText(name) + "\n" + extra.join("\n") + extraTail : ""),
       summary: `Uses of ${short(name)} · ${count} in ${files.size} file${files.size === 1 ? "" : "s"}` };
   }
 
-  /** Whole-word, case-sensitive text matches for a name under the working folder, as path:line:text. */
-  async wordMatches(/** @type {string} */ name, /** @type {AbortSignal} */ signal) {
-    const root = this.base();
-    if (!root) return [];
+  /** Whole-word text matches for a name across the search roots, as path:line:text. */
+  async wordMatches(/** @type {string} */ name, /** @type {AbortSignal} */ signal, caseSensitive = true) {
+    const roots = this.searchRoots();
+    if (!roots.length) return [];
     // No lookarounds: ripgrep's own engine has none. The character either side is matched instead (or a line's end).
     const edge = nameChars(name);
     const query = `(?:^|[^${edge}])${escapeRegex(name)}(?:$|[^${edge}])`;
     const rg = this.ripgrep();
-    return rg ? this.searchWithRipgrep(rg, root, query, true, undefined, signal, true) : this.searchInJs(root, query, true, undefined, true);
+    const base = this.base();
+    const opts = { ignoreCase: !caseSensitive, signal };
+    /** @type {string[]} */
+    const lines = [];
+    for (const root of roots) {
+      const found = rg
+        ? await this.searchWithRipgrep(rg, root, query, true, undefined, signal, caseSensitive, opts)
+        : await this.searchInJs(root, query, true, undefined, caseSensitive, opts);
+      lines.push(...(root === base || !rg || /** @type {any} */ (found).shownPaths ? found : found.map((line) => {
+        const m = /^(.+?):(\d+:)/.exec(line);
+        return m ? this.shown(path.join(root, m[1])) + ":" + m[2] + line.slice(m[0].length) : line;
+      })));
+      if (lines.length > MAX_SEARCH_LINES) break;
+    }
+    return lines;
   }
 
   /** No language support answered: whole-word text matches, clearly labelled as such (saves the model a search). */
-  async textMatches(/** @type {string} */ name, /** @type {AbortSignal} */ signal) {
-    let lines = await this.wordMatches(name, signal);
+  async textMatches(/** @type {string} */ name, /** @type {AbortSignal} */ signal, /** @type {string[] | null} */ prefetched = null) {
+    let lines = prefetched ?? await this.wordMatches(name, signal);
     if (!lines.length) return { output: RESULTS.noHitsAtAll(name), summary: `${short(name)} · not found` };
     const more = lines.length > MAX_SEARCH_LINES;
     lines = lines.slice(0, MAX_SEARCH_LINES);
@@ -715,22 +783,44 @@ class WorkspaceTools {
    * (PowerShell, Structured Text, batch, …): where one defines it, its body. Else whole-word text matches.
    */
   async textFallback(/** @type {string} */ name, /** @type {string} */ find, /** @type {AbortSignal} */ signal) {
-    if (find === "definition") {
-      const lines = await this.wordMatches(name, signal).catch(() => []);
-      const files = [...new Set(lines.map((line) => /^(.+?):\d+:/.exec(line)?.[1] ?? "").filter((p) => p && textKind(p)))].slice(0, TEXT_LOOKUP_FILES);
+    const exact = await this.wordMatches(name, signal, true).catch(() => []);
+    let lines = exact;
+    const tried = new Set();
+    const tryDefs = async (/** @type {string[]} */ list) => {
+      const files = [...new Set(list.map((line) => /^(.+?):\d+:/.exec(line)?.[1] ?? "").filter((p) => p && textKind(p) && !tried.has(p.toLowerCase())))].slice(0, TEXT_LOOKUP_FILES);
       /** @type {{full: string, document: vscode.TextDocument}[]} */
       const places = [];
       for (const shown of files) {
+        tried.add(shown.toLowerCase());
         try {
           const file = this.resolve(shown);
           if (!this.mayRead(file.full)) continue;
           places.push({ full: file.full, document: await vscode.workspace.openTextDocument(file.uri) });
         } catch { /* gone, or not text: left out */ }
       }
-      const own = this.textDefinitions(name, places);
+      return places.length ? this.textDefinitions(name, places) : null;
+    };
+    if (find === "definition") {
+      const own = await tryDefs(exact);
       if (own) return own;
     }
-    return this.textMatches(name, signal);
+    // Case-insensitive languages (PowerShell, ST/SCL, TwinCAT, SQL, batch): retry case-insensitively when exact missed.
+    if (!exact.length || exact.some((line) => CASELESS_KIND.has(textKind(/^(.+?):\d+:/.exec(line)?.[1] ?? "")))) {
+      const looseLines = (await this.wordMatches(name, signal, false).catch(() => []))
+        .filter((line) => CASELESS_KIND.has(textKind(/^(.+?):\d+:/.exec(line)?.[1] ?? "")));
+      if (find === "definition" && looseLines.length) {
+        const own = await tryDefs(looseLines);
+        if (own) return own;
+      }
+      if (looseLines.length) {
+        if (!lines.length) lines = looseLines;
+        else {
+          const seen = new Set(lines);
+          lines = [...lines, ...looseLines.filter((line) => !seen.has(line))];
+        }
+      }
+    }
+    return this.textMatches(name, signal, lines);
   }
 
   /**
@@ -794,8 +884,10 @@ class WorkspaceTools {
     // Literal, so a folder like app/[slug] isn't read as a pattern.
     const pathspec = ["--", spec && spec !== "." ? ":(literal)" + spec : "."];
     const where = target ? target.shown : (this.folder || "");
-    const quiet = await quietFilters(git, top, signal);
-    const hasHead = await runGit(git, top, ["rev-parse", "--verify", "--quiet", "HEAD"], signal).then(() => true, () => false);
+    const [quiet, hasHead] = await Promise.all([
+      quietFilters(git, top, signal),
+      runGit(git, top, ["rev-parse", "--verify", "--quiet", "HEAD"], signal).then(() => true, () => false),
+    ]);
     const fail = (/** @type {any} */ error) => { throw new ToolError(RESULTS.gitFailed(error.message)); };
     const entries = parseStatus(await runGit(git, top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ...pathspec], signal, quiet).catch(fail));
     const unsaved = vscode.workspace.textDocuments
@@ -804,23 +896,35 @@ class WorkspaceTools {
     if (!entries.length) return { output: RESULTS.noChanges(where) + tail, summary: "Changes · none" };
     const fullOf = (/** @type {string} */ file) => path.join(top, ...file.split("/"));
     const fresh = entries.filter((entry) => entry.state === "new").map((entry) => this.shown(fullOf(entry.path)));
+    const hasTracked = entries.some((entry) => entry.state !== "new");
     if (!target) {
       /** @type {Map<string, string>} */
       const counts = new Map();
-      if (hasHead) {
-        const numstat = await runGit(git, top, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", "HEAD", ...pathspec], signal, quiet).catch(() => "");
+      let diff = "";
+      if (hasHead && hasTracked) {
+        const [numstat, rawDiff] = await Promise.all([
+          runGit(git, top, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", "HEAD", ...pathspec], signal, quiet).catch(() => ""),
+          runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(() => ""),
+        ]);
         for (const [file, count] of parseNumstat(numstat)) counts.set(file, count);
+        diff = withoutSignatureLines(rawDiff);
       }
       const lines = entries.slice(0, MAX_CHANGED).map((entry) =>
         `${this.shown(fullOf(entry.path))} · ${entry.label}${counts.has(entry.path) ? " · " + counts.get(entry.path) : ""}`);
-      const diff = hasHead ? withoutSignatureLines(await runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(() => "")) : "";
       const inline = diff.trim() && diff.length <= INLINE_DIFF_CHARS ? "\n\n" + diff.trim() : "";
       return { output: RESULTS.changedFiles(entries.length, !!inline) + "\n" + lines.join("\n")
         + (entries.length > MAX_CHANGED ? "\n" + RESULTS.changedCapped(entries.length - MAX_CHANGED) : "") + inline + tail,
         summary: `Changes · ${entries.length} file${entries.length === 1 ? "" : "s"}` };
     }
-    let diff = hasHead ? withoutSignatureLines(await runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(fail)) : "";
-    if (diff.length > MAX_DIFF_CHARS) diff = diff.slice(0, MAX_DIFF_CHARS) + "\n" + TEXTS.resultCut(diff.length - MAX_DIFF_CHARS);
+    let diff = hasHead && hasTracked ? withoutSignatureLines(await runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(fail)) : "";
+    if (diff.length > MAX_DIFF_CHARS) {
+      const shownPart = diff.slice(0, MAX_DIFF_CHARS);
+      const shownHeaders = new Set([...shownPart.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]));
+      const moreFiles = [...new Set([...diff.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]).filter((f) => !shownHeaders.has(f)))]
+        .map((f) => this.shown(fullOf(f)));
+      const restNote = moreFiles.length ? `\nRemaining files in diff: ${moreFiles.slice(0, 30).join(", ")}${moreFiles.length > 30 ? `, … (+${moreFiles.length - 30})` : ""}` : "";
+      diff = shownPart + "\n" + TEXTS.resultCut(diff.length - MAX_DIFF_CHARS) + restNote;
+    }
     const parts = [diff.trim(), fresh.length ? RESULTS.newFiles(fresh) : ""].filter(Boolean);
     return { output: (parts.join("\n\n") || RESULTS.noChanges(where)) + tail,
       summary: `Changes in ${target.shown} · ${entries.length} file${entries.length === 1 ? "" : "s"}` };
@@ -835,9 +939,10 @@ class WorkspaceTools {
     return process.platform === "win32" ? "git.exe" : "git";
   }
 
-  async outline(/** @type {any} */ args) {
+  /** @param {any} args @param {string[]} [sameName] */
+  async outline(args, sameName) {
     const file = this.resolve(args.path);
-    await this.mustBeFile(file);
+    await this.mustBeFile(file, sameName);
     let document;
     try {
       document = await vscode.workspace.openTextDocument(file.uri); // opening it wakes its language support
@@ -917,16 +1022,34 @@ class WorkspaceTools {
     const rg = this.ripgrep();
     const base = this.base();
     const limit = filesOnly ? MAX_FOUND : MAX_SEARCH_LINES;
+    // If args.path is a folder and args.glob repeats that folder prefix (e.g. path: "src", glob: "src/**/*.js"), strip it.
+    let glob = args.glob ? String(args.glob) : undefined;
+    if (glob && where && places.length === 1 && places[0].target === ".") {
+      const normWhere = where.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+      const normGlob = glob.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+      if (normWhere && !fs.existsSync(path.join(places[0].root, normWhere))) {
+        if (normGlob.replace(/\/+$/, "").toLowerCase() === normWhere.toLowerCase()) glob = undefined;
+        else if (normGlob.toLowerCase().startsWith(normWhere.toLowerCase() + "/")) glob = normGlob.slice(normWhere.length + 1);
+      }
+    }
     /** @type {string[]} */
     let lines = [];
+    /** @type {string[]} */
+    const busyFiles = [];
     let incomplete = false;
+    let capped = false;
     for (const { root, target } of places) {
-      const options = { target, count: filesOnly };
-      const found = rg ? await this.searchWithRipgrep(rg, root, query, !!args.regex, args.glob, signal, false, options)
-        : await this.searchInJs(root, query, !!args.regex, args.glob, false, options);
+      const options = { target, count: filesOnly, signal };
+      const found = rg ? await this.searchWithRipgrep(rg, root, query, !!args.regex, glob, signal, false, options)
+        : await this.searchInJs(root, query, !!args.regex, glob, false, options);
       if (/** @type {any} */ (found).incomplete) incomplete = true;
+      if (/** @type {any} */ (found).capped) capped = true;
+      const remap = !(root === base || !rg || /** @type {any} */ (found).shownPaths);
+      for (const file of /** @type {string[]} */ (/** @type {any} */ (found).busyFiles || [])) {
+        busyFiles.push(remap ? this.shown(path.join(root, file)) : file);
+      }
       // ripgrep's paths are relative to where it ran: as the model sees paths, for the other folders.
-      lines.push(...(root === base || !rg || /** @type {any} */ (found).shownPaths ? found : found.map((line) => {
+      lines.push(...(!remap ? found : found.map((line) => {
         const cut = line.indexOf(":");
         return cut > 0 ? this.shown(path.join(root, line.slice(0, cut))) + line.slice(cut) : line;
       })));
@@ -936,18 +1059,23 @@ class WorkspaceTools {
     if (!count) {
       return { output: RESULTS.noMatches(query, [where, args.glob].filter(Boolean).join(", ")), summary: `Searched "${short(query)}" · no matches` };
     }
+    const singleFile = places.length === 1 && places[0].target !== ".";
     let note = incomplete ? "\n\n" + RESULTS.searchIncomplete(SEARCH_MS / 1000) : "";
+    const busyNote = busyFiles.length && !filesOnly
+      ? `\n\n(${MAX_PER_FILE}+ matches in: ${busyFiles.slice(0, 10).join(", ")}${busyFiles.length > 10 ? `, … (+${busyFiles.length - 10})` : ""})`
+      : "";
     if (filesOnly) {
       // Each file once, with how many of its lines match: path (N).
       const files = lines.map((line) => { const cut = line.lastIndexOf(":"); return `${line.slice(0, cut)} (${line.slice(cut + 1)})`; })
         .sort((a, b) => a.localeCompare(b));
-      return { output: files.slice(0, MAX_FOUND).join("\n") + (count > MAX_FOUND ? "\n\n" + RESULTS.filesCapped(MAX_FOUND) : "") + note,
-        summary: `Searched "${short(query)}" · ${count > MAX_FOUND ? MAX_FOUND + "+" : count} file${count === 1 ? "" : "s"}` };
+      const over = count > MAX_FOUND || capped;
+      return { output: files.slice(0, MAX_FOUND).join("\n") + (over ? "\n\n" + RESULTS.filesCapped(MAX_FOUND) : "") + note,
+        summary: `Searched "${short(query)}" · ${over ? MAX_FOUND + "+" : count} file${count === 1 ? "" : "s"}` };
     }
     // With the lines around each match: read from the files as the editor has them (unsaved changes included).
     const around = Math.min(5, Math.max(0, Math.round(Number(args.context_lines) || 0)));
     if (around) {
-      const shown = withContext(lines.slice(0, MAX_SEARCH_LINES), (file) => {
+      const { output: shown, unshown, left } = formatWithContext(lines, (file) => {
         try {
           const full = this.resolve(file).full;
           const open = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === full.toLowerCase());
@@ -955,14 +1083,21 @@ class WorkspaceTools {
           return text === null ? null : text.split(/\r\n|\r|\n/);
         } catch { return null; }
       }, around, MAX_SEARCH_LINES);
-      return { output: shown + (count > MAX_SEARCH_LINES ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : "") + note,
-        summary: `Searched "${short(query)}" · ${count > MAX_SEARCH_LINES ? MAX_SEARCH_LINES + "+" : count} matches, with the lines around them` };
+      const moreFiles = !singleFile ? formatUnshownFiles(unshown) : "";
+      const over = count > MAX_SEARCH_LINES || capped;
+      const cap = left ? "" : capped ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : "";
+      return { output: shown + (moreFiles ? "\n" + moreFiles : "") + busyNote + cap + note,
+        summary: `Searched "${short(query)}" · ${over ? MAX_SEARCH_LINES + "+" : count} matches, with the lines around them` };
     }
-    if (count > MAX_SEARCH_LINES) {
+    if (count > MAX_SEARCH_LINES || capped) {
+      const overflow = lines.slice(MAX_SEARCH_LINES);
       lines = lines.slice(0, MAX_SEARCH_LINES);
-      note += "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES);
+      const moreFiles = !singleFile ? formatUnshownFiles(countByFile(overflow)) : "";
+      note = busyNote + (moreFiles ? "\n\n" + moreFiles : "") + "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) + note;
+    } else {
+      note = busyNote + note;
     }
-    return { output: lines.join("\n") + note, summary: `Searched "${short(query)}" · ${count > MAX_SEARCH_LINES ? MAX_SEARCH_LINES + "+" : count} lines` };
+    return { output: lines.join("\n") + note, summary: `Searched "${short(query)}" · ${count > MAX_SEARCH_LINES || capped ? MAX_SEARCH_LINES + "+" : count} lines` };
   }
 
   // ----------------------------------------------------------------------- docs --
@@ -1257,10 +1392,14 @@ class WorkspaceTools {
       summary: `Searched docs for "${short(query)}" · ${hits.length} passage${hits.length === 1 ? "" : "s"}` };
   }
 
-  /** Lines containing this exact text under a folder (ripgrep, or the JS fallback), as path:line:text. @param {string} root @param {string} text */
+  /** Lines matching this whole-word/path-boundary stem under a folder (ripgrep, or JS fallback), as path:line:text. @param {string} root @param {string} text */
   textLines(root, text) {
     const rg = this.ripgrep();
-    return rg ? this.searchWithRipgrep(rg, root, text, false, undefined, AbortSignal.timeout(15_000)) : this.searchInJs(root, text, false, undefined);
+    const edge = nameChars(text);
+    const query = `(?:^|[^${edge}])${escapeRegex(text)}(?:$|[^${edge}])`;
+    const signal = AbortSignal.timeout(15_000);
+    return rg ? this.searchWithRipgrep(rg, root, query, true, undefined, signal, false, { ignoreCase: true })
+      : this.searchInJs(root, query, true, undefined, false, { ignoreCase: true, signal });
   }
 
   /** VS Code's own rg.exe, or null (then a JS search is used). */
@@ -1296,7 +1435,7 @@ class WorkspaceTools {
   }
 
   /**
-   * @param {{target?: string, count?: boolean}} [options] what to search in root ("." for all of it, else one file
+   * @param {{target?: string, count?: boolean, ignoreCase?: boolean, signal?: AbortSignal}} [options] what to search in root ("." for all of it, else one file
    * there), and whether to count each file's matching lines (path:count) instead of listing them
    * @returns {Promise<string[]>}
    */
@@ -1304,13 +1443,14 @@ class WorkspaceTools {
     /** @type {boolean} */ regex, /** @type {string | undefined} */ glob, /** @type {AbortSignal} */ signal, caseSensitive = false, options = {}) {
     const target = options.target || ".";
     const one = target !== ".";
-    const args = ["--line-number", "--no-heading", "--with-filename", "--color", "never", caseSensitive ? "--case-sensitive" : "--smart-case", "--max-columns", "300",
+    const caseFlag = caseSensitive ? "--case-sensitive" : options.ignoreCase ? "--ignore-case" : "--smart-case";
+    const args = ["--line-number", "--no-heading", "--with-filename", "--color", "never", caseFlag, "--max-columns", "300",
       "--max-columns-preview", "--no-messages"];
     // A file asked for by name is searched whatever its size, and as far as the line limit (a long log); in a folder,
-    // big files are skipped and each file gives at most 50 lines, so one can't crowd out the rest. A count counts all.
+    // big files are skipped and each file gives at most MAX_PER_FILE lines (+1 to detect overflow). A count counts all.
     if (!one) args.push("--max-filesize", "5M");
     if (options.count) args.push("--count");
-    else args.push("--max-count", one ? String(MAX_SEARCH_LINES + 1) : "50");
+    else args.push("--max-count", one ? String(MAX_SEARCH_LINES + 1) : String(MAX_PER_FILE + 1));
     if (!regex) args.push("--fixed-strings");
     // As find_files reads a glob: any case, backslashes as slashes, and a folder (or "folder/") as everything in it.
     if (glob && !one) args.push("--glob-case-insensitive", "--glob", rgGlob(root, String(glob)));
@@ -1321,12 +1461,18 @@ class WorkspaceTools {
       let out = "";
       let errors = "";
       let timedOut = false;
+      let capped = false;
       // Whether the spawn failed and the fallback search gives the answer (close then comes too, with nothing).
       let fallingBack = false;
       // A character split between two chunks is decoded whole.
       const outText = new StringDecoder("utf8");
       const errorText = new StringDecoder("utf8");
-      child.stdout.on("data", (chunk) => { if (out.length < 2_000_000) out += outText.write(chunk); });
+      child.stdout.on("data", (chunk) => {
+        if (out.length < 2_000_000) {
+          out += outText.write(chunk);
+          if (out.length >= 2_000_000) { capped = true; child.kill(); }
+        }
+      });
       child.stderr.on("data", (chunk) => { errors += errorText.write(chunk); });
       const timer = setTimeout(() => { timedOut = true; child.kill(); }, SEARCH_MS);
       child.on("error", (error) => {
@@ -1334,12 +1480,13 @@ class WorkspaceTools {
         fallingBack = true;
         if (signal.aborted) { reject(new ToolError(RESULTS.stopped)); return; }
         this._rg = null; // blocked or missing: fall back from now on
-        this.searchInJs(root, query, regex, glob, caseSensitive, options).then((lines) => { /** @type {any} */ (lines).shownPaths = true; resolve(lines); }, reject);
+        this.searchInJs(root, query, regex, glob, caseSensitive, { ...options, signal }).then((lines) => { /** @type {any} */ (lines).shownPaths = true; resolve(lines); }, reject);
       });
       child.on("close", (code) => {
         clearTimeout(timer);
         if (fallingBack) return;
         if (out.length < 2_000_000) out += outText.end();
+        else if (capped) { const cut = out.lastIndexOf("\n"); if (cut > 0) out = out.slice(0, cut); }
         errors += errorText.end();
         if (code === 2 && !out) {
           const lines = errors.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -1349,10 +1496,28 @@ class WorkspaceTools {
           return;
         }
         // Stopped at the time limit: what it found so far isn't the whole answer, and nothing found isn't "none".
-        if (timedOut && !out.trim()) { reject(new ToolError(RESULTS.searchTimedOut(SEARCH_MS / 1000))); return; }
-        const lines = out.split(/\r?\n/).filter(Boolean).map((line) => line.replace(/^\.[\\/]/, ""));
+        if (timedOut && !capped && !out.trim()) { reject(new ToolError(RESULTS.searchTimedOut(SEARCH_MS / 1000))); return; }
+        let lines = out.split(/\r?\n/).filter(Boolean).map((line) => line.replace(/^\.[\\/]/, ""));
+        /** @type {string[]} */
+        const busyFiles = [];
+        if (!one && !options.count) {
+          /** @type {Map<string, number>} */
+          const perFile = new Map();
+          const kept = [];
+          for (const line of lines) {
+            const m = /^(.+?):\d+:/.exec(line);
+            if (!m) { kept.push(line); continue; }
+            const seen = (perFile.get(m[1]) || 0) + 1;
+            perFile.set(m[1], seen);
+            if (seen <= MAX_PER_FILE) kept.push(line);
+            else if (seen === MAX_PER_FILE + 1) busyFiles.push(m[1]);
+          }
+          lines = kept;
+        }
         const shown = !options.count && lines.some((line) => line.endsWith(RG_OMITTED)) ? aroundLongMatches(lines, root, query, regex, caseSensitive) : lines;
-        if (timedOut) /** @type {any} */ (shown).incomplete = true;
+        if (timedOut && !capped) /** @type {any} */ (shown).incomplete = true;
+        if (capped) /** @type {any} */ (shown).capped = true;
+        if (busyFiles.length) /** @type {any} */ (shown).busyFiles = busyFiles;
         resolve(shown);
       });
     });
@@ -1360,14 +1525,14 @@ class WorkspaceTools {
 
   /**
    * The search with no ripgrep. Paths come out as the model sees them.
-   * @param {{target?: string, count?: boolean, text?: {file: string, text: string}}} [options] as searchWithRipgrep's;
+   * @param {{target?: string, count?: boolean, ignoreCase?: boolean, signal?: AbortSignal, text?: {file: string, text: string}}} [options] as searchWithRipgrep's;
    * text: search this text, as this file's, instead of reading files
    * @returns {Promise<string[]>}
    */
   async searchInJs(/** @type {string} */ root, /** @type {string} */ query, /** @type {boolean} */ regex,
     /** @type {string | undefined} */ glob, caseSensitive = false, options = {}) {
     let pattern;
-    const flags = caseSensitive || /[A-Z]/.test(query) ? "" : "i";
+    const flags = caseSensitive ? "" : options.ignoreCase ? "i" : /[A-Z]/.test(query) ? "" : "i";
     try {
       pattern = regex ? new RegExp(query, flags) : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags);
     } catch (error) {
@@ -1376,7 +1541,13 @@ class WorkspaceTools {
     const one = options.text ? options.text.file : options.target && options.target !== "." ? path.join(root, options.target) : "";
     const files = one ? [{ fsPath: one }] : await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000);
     const lines = [];
+    /** @type {string[]} */
+    const busyFiles = [];
+    const deadlineAt = Date.now() + SEARCH_MS;
+    let timedOut = false;
     for (const uri of files) {
+      if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
+      if (Date.now() > deadlineAt) { timedOut = true; break; }
       /** @type {string | null} */
       let text;
       if (options.text) text = options.text.text;
@@ -1395,11 +1566,20 @@ class WorkspaceTools {
         if (lines.length > MAX_FOUND) break;
         continue;
       }
-      text.split(/\r\n|\r|\n/).forEach((line, index) => {
-        if (lines.length <= MAX_SEARCH_LINES && pattern.test(line)) lines.push(`${shown}:${index + 1}:${line.length > 300 ? around(line, pattern) : line}`);
-      });
+      let inFile = 0;
+      const all = text.split(/\r\n|\r|\n/);
+      for (let index = 0; index < all.length; index++) {
+        if (!pattern.test(all[index])) continue;
+        inFile++;
+        if (!one && inFile > MAX_PER_FILE) { busyFiles.push(shown); break; }
+        if (lines.length <= MAX_SEARCH_LINES) lines.push(`${shown}:${index + 1}:${all[index].length > 300 ? around(all[index], pattern) : all[index]}`);
+        else break;
+      }
       if (lines.length > MAX_SEARCH_LINES) break;
     }
+    if (timedOut && !lines.length) throw new ToolError(RESULTS.searchTimedOut(SEARCH_MS / 1000));
+    if (timedOut) /** @type {any} */ (lines).incomplete = true;
+    if (busyFiles.length) /** @type {any} */ (lines).busyFiles = busyFiles;
     return lines;
   }
 
@@ -1421,6 +1601,8 @@ class WorkspaceTools {
   async findFiles(/** @type {any} */ args) {
     const roots = this.searchRoots();
     if (!roots.length) throw new ToolError(RESULTS.noWorkspace);
+    const rawGlob = String(args.glob ?? "").trim();
+    const clean = rawGlob.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
     const find = async (/** @type {string} */ glob) => {
       const uris = [];
       for (const root of roots) {
@@ -1429,15 +1611,33 @@ class WorkspaceTools {
       }
       return uris;
     };
-    let uris = await find(globOf(String(args.glob)));
-    // A plain name ("lib") with no files of that name: the folder of that name, if there is one.
-    if (!uris.length && !/[*?[\]{}]/.test(String(args.glob))) {
-      uris = await find(globOf(String(args.glob)).replace(/\/+$/, "") + "/**");
+    let pattern = !clean || clean === "." ? "**/*" : globOf(rawGlob);
+    // If a plain name/path is already a folder under a root, search it directly (avoids a fruitless findFiles + sync walkFiles).
+    if (clean && clean !== "." && !/[*?[\]{}]/.test(clean)
+      && (rawGlob.endsWith("/") || rawGlob.endsWith("\\") || roots.some((root) => { try { return fs.statSync(path.join(root, clean)).isDirectory(); } catch { return false; } }))) {
+      pattern = clean + "/**";
+    }
+    let uris = await find(pattern);
+    // A plain name ("lib") with no files of that name (e.g. nested subfolder): the folder of that name, if there is one.
+    if (!uris.length && clean && clean !== "." && !/[*?[\]{}]/.test(clean) && !pattern.endsWith("/**")) {
+      uris = await find(globOf(rawGlob).replace(/\/+$/, "") + "/**");
     }
     const shown = uris.map((uri) => this.shown(uri.fsPath)).sort((a, b) => a.localeCompare(b));
     if (!shown.length) return { output: RESULTS.noFiles(args.glob), summary: `Found no ${args.glob}` };
     const more = shown.length > MAX_FOUND;
-    return { output: shown.slice(0, MAX_FOUND).join("\n") + (more ? "\n\n" + RESULTS.filesCapped(MAX_FOUND) : ""),
+    let foldersNote = "";
+    if (more) {
+      const dirs = new Set();
+      for (const root of roots) {
+        try {
+          for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+            if (e.isDirectory() && !WALK_SKIP.has(e.name.toLowerCase())) dirs.add(e.name + "/");
+          }
+        } catch { /* ignore */ }
+      }
+      if (dirs.size) foldersNote = `\nTop-level folders: ${[...dirs].sort((a, b) => a.localeCompare(b)).slice(0, 30).join(", ")}`;
+    }
+    return { output: shown.slice(0, MAX_FOUND).join("\n") + (more ? "\n\n" + RESULTS.filesCapped(MAX_FOUND) + foldersNote : ""),
       summary: `Found ${more ? MAX_FOUND + "+" : shown.length} file${shown.length === 1 ? "" : "s"} · ${args.glob}` };
   }
 
@@ -1584,21 +1784,26 @@ class WorkspaceTools {
         if (!this._diagnosed.has(doc.languageId)) return { output: RESULTS.notReported(file.shown), summary: `Problems · ${file.shown} maybe not checked` };
       }
     } else {
-      list = vscode.languages.getDiagnostics();
+      list = vscode.languages.getDiagnostics().filter(([uri]) => uri?.scheme === "file");
     }
-    const lines = [];
+    /** @type {{severity: number, line: string}[]} */
+    const items = [];
     for (const [uri, diagnostics] of /** @type {any[]} */ (list)) {
       for (const d of diagnostics) {
         if (d.severity > vscode.DiagnosticSeverity.Warning) continue;
-        lines.push(`${this.shown(uri.fsPath)}:${d.range.start.line + 1}:${d.range.start.character + 1} ` +
-          `${d.severity === vscode.DiagnosticSeverity.Error ? "error" : "warning"}: ${d.message.split("\n")[0]}` + (d.source ? ` (${d.source})` : ""));
+        items.push({
+          severity: d.severity,
+          line: `${this.shown(uri.fsPath)}:${d.range.start.line + 1}:${d.range.start.character + 1} ` +
+            `${d.severity === vscode.DiagnosticSeverity.Error ? "error" : "warning"}: ${d.message.split("\n")[0]}` + (d.source ? ` (${d.source})` : ""),
+        });
       }
     }
-    const errors = lines.filter((line) => / error: /.test(line)).length;
-    if (!lines.length) return { output: RESULTS.noProblems(args.path || ""), summary: "Problems · none" };
-    const shown = lines.slice(0, 100);
-    return { output: shown.join("\n") + (lines.length > 100 ? "\n\n" + RESULTS.moreProblems(lines.length - 100) : ""),
-      summary: `Problems · ${errors} error${errors === 1 ? "" : "s"}, ${lines.length - errors} warning${lines.length - errors === 1 ? "" : "s"}` };
+    items.sort((a, b) => a.severity - b.severity);
+    const errors = items.filter((item) => item.severity === vscode.DiagnosticSeverity.Error).length;
+    if (!items.length) return { output: RESULTS.noProblems(args.path || ""), summary: "Problems · none" };
+    const shown = items.slice(0, 100).map((item) => item.line);
+    return { output: shown.join("\n") + (items.length > 100 ? "\n\n" + RESULTS.moreProblems(items.length - 100) : ""),
+      summary: `Problems · ${errors} error${errors === 1 ? "" : "s"}, ${items.length - errors} warning${items.length - errors === 1 ? "" : "s"}` };
   }
 
   /**
@@ -1791,9 +1996,16 @@ class WorkspaceTools {
       const name = path.basename(source.full).replace(/\.[^.]+$/, "");
       if (name.length >= 3) {
         const base = this.base();
-        const lines = (await this.textLines(base, name).catch(() => []))
-          .filter((line) => !within(path.resolve(base, line.slice(0, line.indexOf(":"))), target.full)).slice(0, MOVE_MENTIONS);
-        if (lines.length) mentions = "\n\n" + RESULTS.moveMentions(name, lines);
+        const allLines = (await this.textLines(base, name).catch(() => []))
+          .filter((line) => {
+            const m = /^(.+?):\d+:/.exec(line);
+            return !!m && !within(path.resolve(base, m[1]), target.full);
+          });
+        const lines = allLines.slice(0, MOVE_MENTIONS);
+        if (lines.length) {
+          const extra = allLines.length > MOVE_MENTIONS ? "\n" + RESULTS.moreProblems(allLines.length - MOVE_MENTIONS) : "";
+          mentions = "\n\n" + RESULTS.moveMentions(name, lines) + extra;
+        }
       }
     }
     return { output: RESULTS.moved(copy, source.shown, target.shown, files) + mentions,
@@ -2018,9 +2230,10 @@ class WorkspaceTools {
     }
   }
 
-  async mustBeFile(/** @type {any} */ file) {
+  /** @param {any} file @param {string[]} [sameName] */
+  async mustBeFile(file, sameName) {
     let stat;
-    try { stat = await vscode.workspace.fs.stat(file.uri); } catch { throw new ToolError(RESULTS.missing(file.shown), await this.nearby(file)); }
+    try { stat = await vscode.workspace.fs.stat(file.uri); } catch { throw new ToolError(RESULTS.missing(file.shown), await this.nearby(file, sameName)); }
     if (stat.type & vscode.FileType.Directory) throw new ToolError(RESULTS.readFolder(file.shown), folderEntries(file.full));
     if (stat.size > 20 * 1024 * 1024) throw new ToolError(RESULTS.tooLarge(file.shown, Math.round(stat.size / 1048576)));
   }
@@ -2028,9 +2241,10 @@ class WorkspaceTools {
   /**
    * A path that doesn't exist: files in the workspace with the same name (any case), or else the same name with
    * another extension, most alike first. Only suggested: nothing is read or changed in their place.
-   * @param {any} file @returns {Promise<string>} the suggestion, or ""
+   * @param {any} file @param {string[]} [sameName] already-found same-name candidates from onlyOfName()
+   * @returns {Promise<string>} the suggestion, or ""
    */
-  async nearby(file) {
+  async nearby(file, sameName) {
     const name = path.basename(file.full);
     if (!name || /[*?[\]{}]/.test(name)) return "";
     const look = async (/** @type {string} */ glob) => {
@@ -2044,7 +2258,9 @@ class WorkspaceTools {
       }
       return out.filter((p) => p.toLowerCase() !== file.full.toLowerCase());
     };
-    let found = await look("**/" + name);
+    let found = sameName !== undefined
+      ? sameName.filter((p) => p.toLowerCase() !== file.full.toLowerCase())
+      : await look("**/" + name);
     let same = true;
     const stem = name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : "";
     if (!found.length && stem) { found = await look("**/" + stem + ".*"); same = false; }
@@ -2055,8 +2271,10 @@ class WorkspaceTools {
 
 /**
  * Outline lines from DocumentSymbol trees (nested, indented) or flat SymbolInformation lists, in file
- * order: "  method start 20–45". A function's own variables are left out (noise); nesting stops at
- * three levels. @param {any[]} symbols @param {(kind: number) => string} kindName @returns {string[]}
+ * order: "  method start 20–45". A function's own variables (and local variables inside arrow-function
+ * Variable/Constant wrappers) are left out; describe()/test() callbacks are kept cleanly and other noisy
+ * callback wrappers are flattened rather than hiding nested symbols; nesting stops at three levels.
+ * @param {any[]} symbols @param {(kind: number) => string} kindName @returns {string[]}
  */
 function outlineEntries(symbols, kindName) {
   /** @type {string[]} */
@@ -2064,17 +2282,28 @@ function outlineEntries(symbols, kindName) {
   const rangeOf = (/** @type {any} */ symbol) => symbol.range ?? symbol.location?.range;
   const LOCAL = new Set(["Variable", "Constant", "Property", "Field", "Key", "String", "Number", "Boolean", "Array", "Object", "Null"]);
   const BODY = new Set(["Function", "Method", "Constructor"]);
+  const VAR_PARENT = new Set(["Variable", "Constant"]);
+  const TEST_CALLBACK = /^(?:describe|suite|context|it|test)\s*\(/i;
   const walk = (/** @type {any[]} */ list, /** @type {number} */ depth, /** @type {string} */ parent) => {
     const sorted = list.filter((symbol) => symbol && rangeOf(symbol))
       .sort((a, b) => rangeOf(a).start.line - rangeOf(b).start.line);
     for (const symbol of sorted) {
       const kind = String(kindName(symbol.kind));
       if (BODY.has(parent) && LOCAL.has(kind)) continue;
+      if (VAR_PARENT.has(parent) && VAR_PARENT.has(kind)) continue;
       const range = rangeOf(symbol);
       const first = range.start.line + 1;
       const last = range.end.line + 1;
-      const name = String(symbol.name ?? "").replace(/\s+/g, " ").trim().slice(0, 100) || "(unnamed)";
-      if (/ callback$/.test(name)) continue; // "reduce() callback" and the like: noise
+      let name = String(symbol.name ?? "").replace(/\s+/g, " ").trim().slice(0, 100) || "(unnamed)";
+      if (/ callback$/.test(name)) {
+        if (TEST_CALLBACK.test(name)) {
+          name = name.replace(/ callback$/, "");
+        } else {
+          // Flatten other callback wrappers so nested named functions/tests survive while local vars stay hidden.
+          if (Array.isArray(symbol.children) && symbol.children.length && depth <= 2) walk(symbol.children, depth, "Function");
+          continue;
+        }
+      }
       // Markdown headings come as "string" symbols: their name ("# Demo") says enough.
       const what = kind === "String" ? "" : kind.toLowerCase() + " ";
       out.push(`${"  ".repeat(depth)}${what}${name} ${last > first ? `${first}–${last}` : first}`);
@@ -2373,18 +2602,18 @@ async function openInBackground(file) {
   catch { return false; }
   const now = vscode.window.activeTextEditor;
   if (before && now && now !== before && now.document.uri.fsPath.toLowerCase() === file.full.toLowerCase()) {
-    await closeTab(file); // this VS Code ignored "background": put the view back as it was
+    await closeTab(file, true); // this VS Code ignored "background": put the view back as it was
     return false;
   }
   return shownInEditor(file.full);
 }
 
-/** Close the tabs Solder opened on a file for a check (one with unsaved changes stays). @param {any} file */
-async function closeTab(file) {
+/** Close the tabs Solder opened on a file for a check (one with unsaved changes, or one the user activated, stays). @param {any} file @param {boolean} [force] */
+async function closeTab(file, force = false) {
   const key = file.full.toLowerCase();
   const tabs = vscode.window.tabGroups.all.flatMap((group) => group.tabs).filter((tab) => {
     const uri = /** @type {any} */ (tab.input)?.uri;
-    return !!uri && uri.scheme === "file" && uri.fsPath.toLowerCase() === key && !tab.isDirty;
+    return !!uri && uri.scheme === "file" && uri.fsPath.toLowerCase() === key && !tab.isDirty && (force || !tab.isActive);
   });
   if (tabs.length) await Promise.resolve(vscode.window.tabGroups.close(tabs, true)).catch(() => {});
 }
@@ -2669,8 +2898,8 @@ function namedPaths(output) {
   /** @type {string[]} */
   const out = [];
   for (const line of output.split("\n").slice(0, 2000)) {
-    const match = /^(.+?):\d+[:\s]/.exec(line) || /^(.+?) \(lines \d+–\d+\):$/.exec(line) || /^(.+?) \(\d+\)$/.exec(line)
-      || /^(.+?) \d+(?:–\d+)?:?(?: \(|$)/.exec(line);
+    const match = /^(.+?):\d+[:\s]/.exec(line) || /^(.+?):\s+[\d,]+ lines?\./.exec(line) || /^(.+?) \(lines \d+–\d+\):$/.exec(line)
+      || /^(.+?) \(\d+\)$/.exec(line) || /^(.+?) \d+(?:–\d+)?:?(?: \(|$)/.exec(line);
     const found = match?.[1].trim();
     if (found && !/^\d+\t/.test(found) && !out.includes(found)) out.push(found);
   }
@@ -2911,9 +3140,9 @@ function looseMatch(/** @type {string} */ text, /** @type {string} */ old, /** @
 
 /**
  * old_text wasn't there: the place in the file most of its lines point to, with the file's lines around it (so the
- * next try can copy them, with no read in between). Each old_text line found in the file (spacing aside) votes for
- * where old_text would start; the place with the most votes wins, if it has at least two (or old_text is one line)
- * and no other place ties with it. Otherwise nothing is shown rather than a guess. @returns {ToolError}
+ * next try can copy them, with no read in between). Votes are weighted by line rarity (IDF tie-breaker so unique
+ * lines beat boilerplate "}"), nearby same-region ties (e.g. a 1-line concurrent insert inside a block) merge into
+ * one window, and 0-vote 1–2 line misses get a strict unambiguous token-overlap fallback. @returns {ToolError}
  */
 function notFound(/** @type {string} */ shown, /** @type {string} */ text, /** @type {string} */ old, /** @type {string} */ eol) {
   const squash = (/** @type {string} */ line) => line.trim().replace(/\s+/g, " ");
@@ -2928,25 +3157,72 @@ function notFound(/** @type {string} */ shown, /** @type {string} */ text, /** @
     const list = where.get(key);
     if (list) list.push(index); else where.set(key, [index]);
   });
-  /** @type {Map<number, number>} */
+  /** @type {Map<number, {count: number, weight: number}>} */
   const votes = new Map();
   want.forEach((line, k) => {
     if (!line) return;
-    for (const index of where.get(line) || []) votes.set(index - k, (votes.get(index - k) || 0) + 1);
+    const hits = where.get(line) || [];
+    const w = hits.length ? 1 / hits.length : 0;
+    for (const index of hits) {
+      const at = index - k;
+      const cur = votes.get(at) || { count: 0, weight: 0 };
+      cur.count++;
+      cur.weight += w;
+      votes.set(at, cur);
+    }
   });
-  let best = -1;
-  let most = 0;
-  let tied = false;
-  for (const [at, count] of votes) {
+  /** @type {{at: number, count: number, weight: number}[]} */
+  const ranked = [];
+  for (const [at, v] of votes) {
     if (at <= -want.length || at >= lines.length) continue; // (a place starting above line 1: old_text has a wrong first line)
-    if (count > most) { best = at; most = count; tied = false; } else if (count === most) tied = true;
+    ranked.push({ at, ...v });
   }
-  // One vote is enough when it comes from a line found just once in the file and long enough to mean something.
-  const telling = most === 1 && want.some((line, k) => line.length >= 6 && where.get(line)?.length === 1 && where.get(line)?.[0] === best + k);
-  if (!most || tied || (most < Math.min(2, counted) && !telling)) return new ToolError(RESULTS.notFound(shown, 0, 0, 0, 0));
-  const from = Math.max(0, best - 2);
-  const to = Math.min(lines.length, Math.max(best, 0) + want.length + 3, from + MISS_LINES);
-  return new ToolError(RESULTS.notFound(shown, from + 1, to, most, counted), numbered(lines, from, to));
+  ranked.sort((a, b) => b.count - a.count || b.weight - a.weight || a.at - b.at);
+  const top = ranked[0];
+  if (top) {
+    const tied = ranked.filter((r) => r.count === top.count && Math.abs(r.weight - top.weight) < 1e-6);
+    const span = tied[tied.length - 1].at - tied[0].at;
+    const closeTie = tied.length > 1 && span <= Math.max(4, want.length);
+    const minAt = closeTie ? tied[0].at : top.at;
+    const maxAt = closeTie ? tied[tied.length - 1].at : top.at;
+    // A nearby same-region tie (e.g. a 1-line concurrent insert splitting old_text across two adjacent offsets) merges into one window.
+    const mergedCount = closeTie
+      ? Math.min(counted, want.filter((line) => line && (where.get(line) || []).some((idx) => idx >= Math.max(0, minAt) && idx < maxAt + want.length)).length)
+      : top.count;
+    // One vote is enough when it comes from a line found just once in the file and long enough to mean something.
+    const telling = top.count === 1 && tied.length === 1
+      && want.some((line, k) => line.length >= 6 && where.get(line)?.length === 1 && where.get(line)?.[0] === top.at + k);
+    if ((tied.length === 1 || closeTie) && (mergedCount >= Math.min(2, counted) || telling)) {
+      const from = Math.max(0, minAt - 2);
+      const to = Math.min(lines.length, Math.max(maxAt, 0) + want.length + 3, from + MISS_LINES);
+      return new ToolError(RESULTS.notFound(shown, from + 1, to, mergedCount, counted), numbered(lines, from, to));
+    }
+    return new ToolError(RESULTS.notFound(shown, 0, 0, 0, 0));
+  }
+  // Zero exact-line hits: strict unambiguous token-overlap fallback for slight 1–2 line mismatches (e.g. an added inline comment).
+  const tokenize = (/** @type {string} */ s) => [...new Set((s.toLowerCase().match(/[a-z0-9_$]+/g) || []))];
+  const anchor = want.reduce((best, line, idx) => (line.length > best.line.length ? { line, idx } : best), { line: "", idx: 0 });
+  const wantTokens = tokenize(anchor.line);
+  if (wantTokens.length >= 3) {
+    let bestScore = 0, secondScore = 0, bestIdx = -1;
+    lines.forEach((raw, idx) => {
+      const lineTokens = tokenize(raw);
+      if (!lineTokens.length) return;
+      const set = new Set(lineTokens);
+      let shared = 0;
+      for (const tok of wantTokens) if (set.has(tok)) shared++;
+      const score = shared / Math.max(wantTokens.length, lineTokens.length);
+      if (score > bestScore) { secondScore = bestScore; bestScore = score; bestIdx = idx; }
+      else if (score > secondScore) secondScore = score;
+    });
+    if (bestIdx >= 0 && bestScore >= 0.6 && bestScore - secondScore >= 0.15) {
+      const at = bestIdx - anchor.idx;
+      const from = Math.max(0, at - 2);
+      const to = Math.min(lines.length, Math.max(at, 0) + want.length + 3, from + MISS_LINES);
+      return new ToolError(RESULTS.notFound(shown, from + 1, to, 1, counted), numbered(lines, from, to));
+    }
+  }
+  return new ToolError(RESULTS.notFound(shown, 0, 0, 0, 0));
 }
 
 /**
@@ -2959,7 +3235,7 @@ function locate(/** @type {string} */ shown, /** @type {string} */ text, /** @ty
   if (count === 1) return { start: text.indexOf(old), length: old.length, replaced: replacement, note: "" };
   if (count > 1) {
     const lines = positions(text, old).map((index) => lineOf(text, index));
-    throw new ToolError(RESULTS.manyMatches(count, shown, lines.slice(0, 10)), aroundPlaces(text, lines, eol));
+    throw new ToolError(RESULTS.manyMatches(count, shown, lines.slice(0, 10)), aroundPlaces(text, lines, eol, old.split(eol).length));
   }
   // old_text ending in a line break: match its lines, then take the break after them too.
   let lines = old;
@@ -2972,7 +3248,7 @@ function locate(/** @type {string} */ shown, /** @type {string} */ text, /** @ty
   const grow = (/** @type {number} */ start, /** @type {number} */ length) =>
     breakAfter && text.startsWith(eol, start + length) ? length + eol.length : length;
   const many = looseHits(text, lines, eol);
-  if (many.length > 1) throw new ToolError(RESULTS.manyMatches(many.length, shown, many.slice(0, 10).map((i) => i + 1)), aroundPlaces(text, many.map((i) => i + 1), eol));
+  if (many.length > 1) throw new ToolError(RESULTS.manyMatches(many.length, shown, many.slice(0, 10).map((i) => i + 1)), aroundPlaces(text, many.map((i) => i + 1), eol, lines.split(eol).length));
   const loose = looseMatch(text, lines, eol);
   if (loose) return { start: loose[0], length: grow(loose[0], loose[1]), replaced: swap, note: "" };
   // The same lines, all indented by the same amount more or less (a deep block copied a level off):
@@ -3030,10 +3306,11 @@ function planEdit(shown, text, args, eol) {
 /**
  * Search matches (path:line:text) with the lines around each: for every file, its stretches of lines (those around
  * matches near each other joined into one), numbered as read_file numbers them. Up to `max` lines in all; the matches
- * left over are counted. A file that can't be read keeps its bare matching lines.
+ * left over are counted and grouped by file. A file that can't be read keeps its bare matching lines.
  * @param {string[]} matches @param {(file: string) => string[] | null} linesOf @param {number} around @param {number} max
+ * @returns {{output: string, left: number, unshown: Map<string, number>}}
  */
-function withContext(matches, linesOf, around, max) {
+function formatWithContext(matches, linesOf, around, max) {
   /** @type {Map<string, {lines: number[], bare: string[]}>} */
   const files = new Map();
   for (const match of matches) {
@@ -3046,10 +3323,16 @@ function withContext(matches, linesOf, around, max) {
   }
   /** @type {string[]} */
   const out = [];
+  /** @type {Map<string, number>} */
+  const unshown = new Map();
   let used = 0;
   let left = 0;
   for (const [file, entry] of files) {
-    if (used >= max) { left += entry.lines.length; continue; }
+    if (used >= max) {
+      left += entry.lines.length;
+      unshown.set(file, (unshown.get(file) || 0) + entry.lines.length);
+      continue;
+    }
     let text = linesOf(file);
     if (!text) { out.push(entry.bare.join("\n")); used += entry.bare.length; continue; }
     if (text.length > 1 && text[text.length - 1] === "") text = text.slice(0, -1); // the line break that ends the file isn't a line
@@ -3070,30 +3353,66 @@ function withContext(matches, linesOf, around, max) {
       return [Number(at?.[2]), at ? match.slice(at[0].length) : ""];
     }));
     for (const [from, to, count] of stretches) {
-      if (used >= max) { left += count; continue; }
+      if (used >= max) {
+        left += count;
+        unshown.set(file, (unshown.get(file) || 0) + count);
+        continue;
+      }
       const shown = text.slice(from - 1, to).map((line, k) => `${from + k}\t${line.length <= 300 ? line
         : /^…|…$/.test(found.get(from + k) ?? "") ? /** @type {string} */ (found.get(from + k)) : line.slice(0, 300) + "…"}`);
       out.push(RESULTS.searchAround(file, from, to) + "\n" + shown.join("\n"));
       used += shown.length + 1;
     }
   }
-  return out.join("\n\n") + (left ? "\n\n" + RESULTS.searchAroundCapped(left) : "");
+  return { output: out.join("\n\n") + (left ? "\n\n" + RESULTS.searchAroundCapped(left) : ""), left, unshown };
 }
 
-/** Text copied from read_file with its line numbers ("12\t…" on every line, counting up): without them, else null. */
+/**
+ * Search matches (path:line:text) with the lines around each.
+ * @param {string[]} matches @param {(file: string) => string[] | null} linesOf @param {number} around @param {number} max
+ */
+function withContext(matches, linesOf, around, max) {
+  return formatWithContext(matches, linesOf, around, max).output;
+}
+
+/** Count search match lines (path:line:text) by file path. @param {string[]} lines @returns {Map<string, number>} */
+function countByFile(lines) {
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const line of lines) {
+    const m = /^(.+?):\d+:/.exec(line);
+    if (!m) continue;
+    counts.set(m[1], (counts.get(m[1]) || 0) + 1);
+  }
+  return counts;
+}
+
+/** Compact summary of files whose matches were omitted by a search cap. @param {Map<string, number>} counts */
+function formatUnshownFiles(counts) {
+  if (!counts.size) return "";
+  const entries = [...counts.entries()];
+  const shown = entries.slice(0, 20).map(([file, n]) => `${file} (${n})`);
+  return `More matches in: ${shown.join(", ")}` + (entries.length > 20 ? `, … (+${entries.length - 20} files)` : "");
+}
+
+/** Text copied from read_file with its line numbers ("12\t…" on every line, counting up; bare "13" allowed for blank lines): without them, else null. */
 function withoutLineNumbers(/** @type {string} */ text, /** @type {string} */ eol) {
   const lines = text.split(eol);
   const last = lines.length > 1 && lines[lines.length - 1] === "" ? lines.length - 1 : lines.length;
   let expect = -1;
+  let sawTab = false;
   for (let k = 0; k < last; k++) {
-    const match = /^(\d+)\t/.exec(lines[k]);
+    const tab = /^(\d+)\t/.exec(lines[k]);
+    const bare = !tab ? /^(\d+)$/.exec(lines[k]) : null;
+    const match = tab || bare;
     if (!match) return null;
+    if (tab) sawTab = true;
     const number = Number(match[1]);
     if (expect !== -1 && number !== expect) return null;
     expect = number + 1;
   }
-  if (expect === -1) return null;
-  return lines.map((line, k) => k < last ? line.replace(/^\d+\t/, "") : line).join(eol);
+  if (expect === -1 || !sawTab) return null;
+  return lines.map((line, k) => k < last ? line.replace(/^\d+(?:\t|$)/, "") : line).join(eol);
 }
 
 /** new_text alongside a numbered old_text: true when it's numbered throughout, null when not at all, false when mixed. */
@@ -3134,10 +3453,12 @@ function numbered(/** @type {string[]} */ lines, /** @type {number} */ from, /**
   return lines.slice(from, to).map((line, k) => `${from + k + 1}\t${line.length > 300 ? line.slice(0, 300) + "…" : line}`).join("\n");
 }
 
-/** old_text found in several places: the first few, a line either side, so the next try can add what's unique. */
-function aroundPlaces(/** @type {string} */ text, /** @type {number[]} */ at, /** @type {string} */ eol) {
+/** old_text found in several places: the first few, a line either side of the match span, so the next try can add what's unique. */
+function aroundPlaces(/** @type {string} */ text, /** @type {number[]} */ at, /** @type {string} */ eol, span = 1) {
   const lines = text.split(eol);
-  return at.slice(0, MISS_PLACES).map((line) => numbered(lines, Math.max(0, line - 2), Math.min(lines.length, line + 1))).join("\n…\n");
+  const limit = at.length <= 5 ? at.length : MISS_PLACES;
+  const width = Math.max(1, Math.min(span, 6));
+  return at.slice(0, limit).map((line) => numbered(lines, Math.max(0, line - 2), Math.min(lines.length, line - 1 + width + 1))).join("\n…\n");
 }
 
 /**
@@ -3207,8 +3528,8 @@ function retabbedMatch(/** @type {string} */ shown, /** @type {string} */ text, 
   if (!toTabs && !indents.every((indent) => /^\t+$/.test(indent))) return null;
   let widths = [4, 2];
   if (!toTabs) {
-    // The file's own unit: every line it indents with spaces by a multiple of 4, else of 2.
-    const counts = text.split(eol).filter((line) => line.trim()).map(indentOf).filter((indent) => /^ +$/.test(indent)).map((indent) => indent.length);
+    // The file's own unit: every code line it indents with spaces by a multiple of 4, else of 2 (ignoring JSDoc/block-comment " * " lines).
+    const counts = text.split(eol).filter((line) => line.trim() && !/^\s*\*/.test(line)).map(indentOf).filter((indent) => /^ +$/.test(indent)).map((indent) => indent.length);
     widths = !counts.length ? [] : counts.every((n) => n % 4 === 0) ? [4] : counts.every((n) => n % 2 === 0) ? [2] : [];
   }
   /** @type {({width: number, start: number, length: number, replaced: string, note: string} | null)[]} */
