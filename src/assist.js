@@ -37,16 +37,17 @@ function findRequests(text) {
   // A fence inside a request already found (an example in a file it writes) is part of that request, never another.
   let inside = -1;
   for (const match of text.matchAll(FENCE)) {
-    if (/** @type {number} */ (match.index) < inside) continue;
+    const start = /** @type {number} */ (match.index);
+    if (start < inside) continue;
     const tag = match[1].toLowerCase();
-    const body = text.slice(/** @type {number} */ (match.index) + match[0].length);
+    const body = text.slice(start + match[0].length);
     if (tag.startsWith("tool") || SURELY_TOOL.test(body)) {
-      found.push(...attempt(body).map((tried) => ({ start: /** @type {number} */ (match.index), ...tried, tagged: true })));
-      inside = requestEnd(text, /** @type {number} */ (match.index));
+      found.push(...attempt(body).map((tried) => ({ start, ...tried, tagged: true })));
+      inside = requestEnd(text, start);
     } else if (PLAIN_TAGS.has(tag) && TOOLISH.test(body)) {
       const tried = attempt(body);
       // A list whose first is a request: the rest are requests too (one that can't be used is said, not dropped).
-      if (tried[0].call) { found.push(...tried.map((t, n) => ({ start: /** @type {number} */ (match.index), ...t, tagged: n > 0 }))); inside = requestEnd(text, /** @type {number} */ (match.index)); }
+      if (tried[0].call) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 }))); inside = requestEnd(text, start); }
     }
   }
   if (!found.length) {
@@ -95,6 +96,7 @@ function balancedSequence(text) {
     const ws = rest.length - rest.trimStart().length;
     const trimmed = rest.slice(ws);
     if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) break;
+    if (blocks.length && !TOOLISH.test(trimmed)) break;
     try {
       const one = balanced(trimmed);
       blocks.push(one);
@@ -368,9 +370,9 @@ function attempt(text) {
         }
       }
     }
-    // If another broken JSON object follows immediately inside the same block, parse/report it rather than dropping it.
+    // If another broken JSON request follows immediately inside the same block, parse/report it rather than dropping it.
     const rest = text.slice(seq.consumed).trimStart();
-    if (rest.startsWith("{") || rest.startsWith("[")) {
+    if (TOOLISH.test(rest)) {
       try {
         const result = toCall(salvage(rest));
         if (result.call) result.call.salvaged = true;

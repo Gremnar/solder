@@ -1365,7 +1365,13 @@ test("Phase 7: earlier-turn extra_content stripping, mid-turn Assist folding, ex
     { role: "tool", tool_call_id: "e2", content: "Edited sub/x.js.", meta: { name: "edit_file", summary: "Edited sub/x.js" } },
   );
   assert.equal(supersedeReads(supChat), 4, "all 4 stale earlier results superseded");
-  for (const id of ["r1", "ch1", "sym1", "e1"]) assert.equal(supChat.messages.find((m) => m.tool_call_id === id)?.meta.superseded, true, id);
+  for (const id of ["r1", "ch1", "sym1"]) assert.equal(supChat.messages.find((m) => m.tool_call_id === id)?.meta.superseded, true, id);
+  const e1Msg = supChat.messages.find((m) => m.tool_call_id === "e1");
+  assert.equal(e1Msg?.meta.stub, true, "resolved failed edit_file is stubbed");
+  assert.equal(e1Msg?.meta.superseded, undefined, "resolved failed edit_file does not set superseded");
+  const supOut = outbound(supChat, "SYS");
+  assert.equal(supOut.find((m) => m.tool_call_id === "e1")?.content, TEXTS.stub("edit_file failed"));
+  assert.ok(transcriptOf(supChat, 0, supChat.messages.length, 20_000).includes("Result: (edit_file failed)"));
 
   // 4. Implicit thinking tokens (total > prompt + completion without reasoning_tokens) counted accurately in usage & tokenReport.
   const tChat = Engine.newChat();
@@ -1393,4 +1399,70 @@ test("Phase 7: earlier-turn extra_content stripping, mid-turn Assist folding, ex
   assert.equal(seenReqs.filter((r) => r.model === "assist-twin").length, 1, "no second uncertain retry on timed-out free Assist twin");
   assert.ok(seenReqs[0].messages[0].content.length <= 165_000, `Assist compaction transcript capped (~160k): ${seenReqs[0].messages[0].content.length}`);
   assert.equal(cChat.compaction?.summary, "OWN SUMMARY");
+});
+
+test("audit fixes: unclosed turns keep Tool signatures / fold Assist calls, multimodal pushUser merges, orphan tool_calls dropped, undone writes skipped", () => {
+  const { supersedeReads, breakdown } = require("../src/engine.js");
+  const stored = (id, name, args, extra) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) }, ...(extra ? { extra_content: extra } : {}) });
+  const sig = { google: { thought_signature: "SIG_UNCLOSED" } };
+
+  // 1. Interrupted/unclosed earlier Tool turn (no closing assistant reply before Turn 2 user) preserves extra_content.
+  const unclosedTool = Engine.newChat();
+  unclosedTool.messages.push(
+    { role: "user", content: "turn 1" },
+    { role: "assistant", content: "", tool_calls: [stored("t1", "read_file", { path: "a.js" }, sig)] },
+    { role: "tool", tool_call_id: "t1", content: "1\ta", meta: { name: "read_file", summary: "Read a.js · 1 line" } },
+    { role: "user", content: "turn 2" },
+  );
+  const utOut = outbound(unclosedTool, "SYS");
+  assert.deepEqual(utOut.find((m) => m.tool_calls?.some((c) => c.id === "t1"))?.tool_calls[0].extra_content, sig, "unclosed earlier Tool turn preserves extra_content");
+  assert.equal(breakdown(unclosedTool, "SYS", []).signatures, JSON.stringify(sig).length, "breakdown preserves unclosed Tool turn signature");
+
+  // 2. Interrupted/unclosed earlier Assist turn folds to text and merges cleanly with a Turn 2 multimodal user message (with image).
+  const unclosedAssist = Engine.newChat();
+  unclosedAssist.messages.push(
+    { role: "user", content: "turn 1" },
+    { role: "assistant", content: "Reading.", meta: { lane: "assist" }, tool_calls: [stored("a1", "read_file", { path: "b.js" })] },
+    { role: "tool", tool_call_id: "a1", content: "1\tconst b = 2;", meta: { name: "read_file", summary: "Read b.js · 1 line" } },
+    { role: "user", content: "Look at this screenshot", meta: { images: [{ id: "img1", name: "shot.png", mediaType: "image/png" }] } },
+  );
+  const uaOut = outbound(unclosedAssist, "SYS", () => "data:image/png;base64,AAA");
+  assert.ok(!uaOut.some((m) => m.tool_calls?.some((c) => c.id === "a1")), "unclosed earlier Assist turn folds out of tool_calls");
+  for (let i = 1; i < uaOut.length; i++) assert.ok(!(uaOut[i - 1].role === "user" && uaOut[i].role === "user"), "no consecutive role:user messages");
+  const lastUser = uaOut.at(-1);
+  assert.equal(lastUser?.role, "user");
+  assert.ok(Array.isArray(lastUser?.content), "merged multimodal user message stays an array");
+  assert.ok(lastUser.content.some((p) => p.type === "text" && p.text.includes("const b = 2;")), "folded tool result text preserved");
+  assert.ok(lastUser.content.some((p) => p.type === "text" && p.text.includes("Look at this screenshot")), "Turn 2 user text preserved");
+  assert.ok(lastUser.content.some((p) => p.type === "image_url" && p.image_url?.url === "data:image/png;base64,AAA"), "Turn 2 image preserved");
+
+  // 3. Orphaned assistant.tool_calls (no matching tool result) are dropped cleanly by outbound().
+  const orphanChat = Engine.newChat();
+  orphanChat.messages.push(
+    { role: "user", content: "go" },
+    { role: "assistant", content: "Trying.", tool_calls: [stored("ok1", "read_file", { path: "a.js" }), stored("bad1", "read_file", { path: "b.js" })] },
+    { role: "tool", tool_call_id: "ok1", content: "1\ta", meta: { name: "read_file", summary: "Read a.js" } },
+    { role: "assistant", content: "Also orphaned only.", tool_calls: [stored("bad2", "read_file", { path: "c.js" })] },
+    { role: "user", content: "next" },
+  );
+  const orOut = outbound(orphanChat, "SYS");
+  const firstAsst = orOut.find((m) => m.role === "assistant" && m.content === "Trying.");
+  assert.deepEqual(firstAsst?.tool_calls?.map((c) => c.id), ["ok1"], "only answered tool_calls remain");
+  const secondAsst = orOut.find((m) => m.role === "assistant" && m.content === "Also orphaned only.");
+  assert.equal(secondAsst?.tool_calls, undefined, "all-orphaned tool_calls removed cleanly");
+
+  // 4. supersedeReads() skips undone write_file / edit_file results.
+  const undoneChat = Engine.newChat();
+  const big = "Y".repeat(1500);
+  undoneChat.messages.push(
+    { role: "user", content: "work" },
+    { role: "assistant", content: "", tool_calls: [stored("r1", "read_file", { path: "a.js" }), stored("e1", "edit_file", { path: "a.js", old_text: "x", new_text: "y" })] },
+    { role: "tool", tool_call_id: "r1", content: big, meta: { name: "read_file", summary: "Read a.js · 100 lines" } },
+    { role: "tool", tool_call_id: "e1", content: "Error: old_text wasn't found.\n" + big, meta: { name: "edit_file", summary: "edit_file failed", failed: true } },
+    { role: "assistant", content: "", tool_calls: [stored("w1", "write_file", { path: "a.js", content: "new" })] },
+    { role: "tool", tool_call_id: "w1", content: "Wrote a.js.", meta: { name: "write_file", summary: "Wrote a.js", undone: true } },
+  );
+  assert.equal(supersedeReads(undoneChat), 0, "undone write does not supersede earlier read or failed edit");
+  assert.equal(undoneChat.messages.find((m) => m.tool_call_id === "r1")?.meta.superseded, undefined);
+  assert.equal(undoneChat.messages.find((m) => m.tool_call_id === "e1")?.meta.stub, undefined);
 });

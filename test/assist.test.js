@@ -236,4 +236,18 @@ test("parser: CRLF multi-block, unclosed fence, consecutive objects in one block
   const refused = parseReply(ambiguousInner);
   assert.equal(refused.calls.length, 0);
   assert.ok(refused.found && /JSON/.test(refused.problem));
+  // Unfenced bare request followed by trailing bracketed prose is not misclassified as broken JSON.
+  const bareBracket = parseReply('{"tool": "read_file", "path": "a.js"}\n[Note: checking config next]');
+  assert.equal(bareBracket.calls.length, 1);
+  assert.equal(bareBracket.calls[0].args.path, "a.js");
+  assert.equal(bareBracket.problem, "");
+  // Fenced ```tool block followed by trailing [1] or {example} prose outside the fence parses cleanly.
+  const fencedBracket = parseReply('```tool\n{"tool": "read_file", "path": "a.js"}\n```\n[1] Checking {example} next.');
+  assert.equal(fencedBracket.calls.length, 1);
+  assert.equal(fencedBracket.calls[0].args.path, "a.js");
+  assert.equal(fencedBracket.problem, "");
+  // Two consecutive requests in one ```tool block where the second is broken/unclosed JSON still reports a problem.
+  const brokenSecond = parseReply('```tool\n{"tool": "read_file", "path": "a.js"}\n{"tool": "read_file", "path": "b.js\n```');
+  assert.equal(brokenSecond.calls.length, 1);
+  assert.ok(brokenSecond.found && brokenSecond.problem !== "");
 });

@@ -196,7 +196,7 @@ class SolderPanel {
         throw error;
       }
     };
-    this.tools.pauseEmbedding = () => this.engine.busy && !this.onAssistModel();
+    this.tools.pauseEmbedding = () => this.engine.busy && !this.onAssistModel(this.runChat ?? this.chat);
     this.tools.isExhausted = () => !!this.credits && this.credits.remaining === 0;
     this.tools.onDocsLog = (/** @type {string} */ line) => this.log.write(line);
     // A big embedding run waits in Settings → Docs / RAG, where Start is: said once, with the way there.
@@ -886,9 +886,10 @@ class SolderPanel {
   }
 
   /** Whether the open chat's model is an Assist model, which reads text only (no images). */
-  onAssistModel() {
+  /** @param {any} [chat] */
+  onAssistModel(chat = this.chat) {
     const settings = this.settings();
-    const model = (settings.modelLocked ? settings.model : this.chat?.model || settings.model) || "";
+    const model = (settings.modelLocked ? settings.model : chat?.model || settings.model) || "";
     return !!model && laneOf(model, settings) === "assist";
   }
 

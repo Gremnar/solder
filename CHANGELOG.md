@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.21 (2026-12-01)
+
+- **Substantially fewer tokens on both lanes.** Earlier completed turns no longer carry large raw file dumps, repeated `changes` or `symbols` outlines, or resolved `edit_file` error dumps into every later step, and completed Tool turns drop their internal thinking signatures once a turn finishes (keeping them whenever a turn is still open or paused). On Assist models, cold-start carry-overs after a lane switch or session reset now shorten older results first instead of sending the whole raw transcript, and dead or idle sessions recover without extra 502 retries.
+- **Effort defaults to `low`, with clearer token reporting.** New chats start at `low` effort instead of `medium` (you can still pick `medium` or `high` any time with `/effort` or the bar). `/tokens` now reports thinking tokens even on endpoints that include them only in `total_tokens`, shows cached prompt tokens when reported, and counts earlier-turn images at their low-detail size.
+- **Dual-lane controls and UI polish.**
+  - `/assist` and `/tool` switch directly between your Tool and Assist lanes (and the model menu now groups Tool and Assist models separately, noting that free Assist usage depends on your gateway).
+  - The `Assist` badge stays visible in narrow sidebars instead of being cut off with the model name, and the footer shows `in context` only for the active lane.
+  - Compaction dividers can be expanded to inspect the saved summary, and approval cards and errors appear immediately without waiting for the word fade-in timer.
+- **Fewer wasted tool round trips.** Better `edit_file` mismatch recovery and indentation handling; cleaner `symbols` references, `search` glob/cap handling, `find_files` folder lookup, workspace `problems` sorting, and PowerShell / Structured Text / XML / Python / SQL outlines; faster skill loading with YAML comment and UTF-16 support; and stronger Assist reply parsing for multi-block, CRLF, and trailing-prose replies.
+- **Docs index and multi-window hardening.** Safer concurrent docs index writes and retries across windows, per-chat tracking when pausing background embeddings during a Tool run, and fixes for interrupted mid-turn lane switches and undone edits.
+
 ## 0.3.20 (2026-11-27)
 
 - **More in the Command Palette.** Type *Solder* in the Command Palette for what the slash commands and the panel's bar do: **Rename**, **Fork** and **Summarise this chat**, **Review changes since the last commit**, **Attach files to the next message**, **Switch this chat's model** and **Set this chat's effort** (each a list to pick from), **Open settings**, **Projects**, and for the pet, **Show or hide the pet** and **Choose a pet** (Bit, Flux or Wisp, its corner on or off, or hiding it). Each brings Solder's panel up first, so you see what it did.

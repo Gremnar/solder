@@ -1831,6 +1831,12 @@
     if (el.dataset?.note && state?.chat?.id) {
       const key = state.chat.id + "|" + el.dataset.note;
       if (el.open) notesOpen.add(key); else notesOpen.delete(key);
+      const idx = Array.from(transcript.children || []).indexOf(el);
+      if (idx >= 0 && idx < shownParts.length) {
+        shownParts[idx] = el.open
+          ? shownParts[idx].replace(/^(<details\b[^>]*?)( open)?(>)/, "$1 open$3")
+          : shownParts[idx].replace(/^(<details\b[^>]*?) open(>)/, "$1$2");
+      }
       return;
     }
     const page = state?.projects?.page?.path;

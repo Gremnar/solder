@@ -1095,6 +1095,24 @@ function untilStopped(work, signal) {
   return Promise.race([work, stopped]).finally(() => signal.removeEventListener("abort", onAbort));
 }
 
+/**
+ * Whether the tool-calling loop containing `sliced[offset]` was closed by a plain assistant text reply before the
+ * next user message. An interrupted turn (Stop, declined approval, step limit, error) followed by a new user message
+ * or Resume is NOT closed, so Tool thought_signatures must stay intact and Assist calls must fold to text.
+ * @param {Stored[]} sliced @param {number} offset
+ */
+function isClosedCallTurn(sliced, offset) {
+  for (let j = offset + 1; j < sliced.length; j++) {
+    const m = sliced[j];
+    if (m.role === "user") return false;
+    if (m.role === "assistant") {
+      const hasCalls = m.tool_calls?.some((/** @type {any} */ c) => c.function?.name !== "plan");
+      if (!hasCalls && String(m.content || "").trim()) return true;
+    }
+  }
+  return false;
+}
+
 /** The chat as the model gets it: the system message, the recap (if compacted), then what's after it. */
 /**
  * The request's messages, from the chat. A message with images goes as parts: its text, then each image (at low
@@ -1112,38 +1130,46 @@ function outbound(chat, system, imageUrl = () => "") {
   }
   // The task being worked on, a Resume's "carry on" included: its own calls are sent as they came.
   const current = taskStart(chat);
-  /** @type {Map<string, string>} mid-turn Assist calls folded to text (no thought_signature, avoids HTTP 400 on strict endpoints) */
+  const sliced = chat.messages.slice(start);
+  const answered = new Set(sliced.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
+  /** @type {Map<string, string>} unclosed Assist calls folded to text (no thought_signature, avoids HTTP 400 on strict endpoints) */
   const foldedAssist = new Map();
   const pushUser = (/** @type {any} */ content) => {
     const prev = out[out.length - 1];
-    if (prev && prev.role === "user" && typeof prev.content === "string" && typeof content === "string") {
+    if (!prev || prev.role !== "user") { out.push({ role: "user", content }); return; }
+    if (typeof prev.content === "string" && typeof content === "string") {
       prev.content += "\n\n" + content;
-    } else if (prev && prev.role === "user" && Array.isArray(prev.content) && typeof content === "string") {
-      prev.content = [...prev.content, { type: "text", text: content }];
+    } else if (Array.isArray(prev.content) && typeof content === "string") {
+      prev.content = [...prev.content, { type: "text", text: "\n\n" + content }];
+    } else if (typeof prev.content === "string" && Array.isArray(content)) {
+      prev.content = [{ type: "text", text: prev.content + "\n\n" }, ...content];
+    } else if (Array.isArray(prev.content) && Array.isArray(content)) {
+      prev.content = [...prev.content, ...content];
     } else {
       out.push({ role: "user", content });
     }
   };
-  for (const [offset, message] of chat.messages.slice(start).entries()) {
+  for (const [offset, message] of sliced.entries()) {
     const earlier = start + offset < current;
     if (message.role === "user") pushUser(withImages(message, earlier, imageUrl));
     else if (message.role === "assistant") {
       if (!message.content && !message.tool_calls?.length) continue;
       // Earlier write_file/edit_file calls stay whole (stripping arguments made models copy empty calls).
-      // Plan calls from before plans were taken out (0.2.14): left out, their results with them (below).
-      const kept = message.tool_calls?.filter((/** @type {any} */ c) => c.function.name !== "plan");
+      // Plan calls from before plans were taken out (0.2.14) and orphaned calls without a tool result: left out.
+      const kept = message.tool_calls?.filter((/** @type {any} */ c) => c.function.name !== "plan" && answered.has(c.id));
       if (!message.content && !kept?.length) continue;
-      // Mid-turn Assist calls have no native thought_signature; folding them to text avoids HTTP 400 on strict Tool endpoints
-      // without emitting provider-specific sentinel fields. Completed earlier turns (< current) stay native tool_calls.
-      if (!earlier && message.meta?.lane === "assist" && kept?.length && !kept.some((/** @type {any} */ c) => c.extra_content)) {
+      const closed = kept?.length ? isClosedCallTurn(sliced, offset) : true;
+      // Unclosed Assist calls (mid-turn or interrupted earlier turn) have no thought_signature; folding them to text
+      // avoids HTTP 400 on strict Tool endpoints without emitting provider-specific sentinel fields.
+      if (!closed && message.meta?.lane === "assist" && kept?.length && !kept.some((/** @type {any} */ c) => c.extra_content)) {
         for (const call of kept) foldedAssist.set(call.id, labelOf(call.function.name, argumentsOf(call)));
         const text = message.meta?.raw || [message.content, ...kept.map(requestBlock)].filter(Boolean).join("\n\n");
         out.push({ role: "assistant", content: text });
         continue;
       }
       let calls = kept;
-      // Completed earlier turns don't need thought_signatures re-billed on every later step; current turn keeps them intact.
-      if (earlier && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
+      // Completed earlier turns don't need thought_signatures re-billed on every later step; unclosed turns keep them intact.
+      if (earlier && closed && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
         calls = calls.map((/** @type {any} */ c) => {
           if (c.extra_content === undefined) return c;
           const { extra_content: _sig, ...rest } = c;
@@ -1217,18 +1243,20 @@ function breakdown(chat, system, tools) {
     start = chat.compaction.through;
   }
   const current = taskStart(chat); // as outbound sends it
+  const sliced = chat.messages.slice(start);
   const offered = new Set();
-  for (const [offset, message] of chat.messages.slice(start).entries()) {
+  for (const [offset, message] of sliced.entries()) {
     if (message.role === "user") {
       parts.user += message.content.length;
       // In characters as the rest is (what an image costs in tokens, as that many characters would).
       parts.images += imagesOf(message).length * (start + offset < current ? IMAGE_TOKENS_LOW : IMAGE_TOKENS) * CHARS_PER_TOKEN;
     } else if (message.role === "assistant") {
       const earlier = start + offset < current;
+      const closed = message.tool_calls?.length ? isClosedCallTurn(sliced, offset) : true;
       parts.text += message.content.length;
       for (const call of message.tool_calls || []) {
         let sent = call;
-        if (earlier && sent.extra_content !== undefined) {
+        if (earlier && closed && sent.extra_content !== undefined) {
           const { extra_content: _sig, ...rest } = sent;
           sent = rest;
         }
@@ -1526,10 +1554,10 @@ function supersedeReads(chat) {
   /** @type {Map<string, Stored[]>} */
   const failedEdits = new Map();
   let cut = 0;
-  const stubIfBig = (/** @type {Stored} */ old, /** @type {"superseded" | "writtenOver"} */ flag) => {
+  const stubIfBig = (/** @type {Stored} */ old, /** @type {"superseded" | "writtenOver" | ""} */ flag = "") => {
     if (old.meta?.stub || stubbableLen(old) <= STUB_MIN_CHARS) return;
     old.meta.stub = true;
-    old.meta[flag] = true;
+    if (flag) old.meta[flag] = true;
     cut++;
   };
   const start = chat.compaction ? chat.compaction.through : 0;
@@ -1549,10 +1577,11 @@ function supersedeReads(chat) {
       }
       continue;
     }
+    if (message.meta?.undone) continue;
     if (call.name === "edit_file") {
       const key = pathKey(argPath(call.args));
       if (key) {
-        for (const old of failedEdits.get(key) || []) stubIfBig(old, "superseded");
+        for (const old of failedEdits.get(key) || []) stubIfBig(old);
         failedEdits.delete(key);
       }
       continue;
@@ -1819,7 +1848,7 @@ function transcriptOf(chat, start, end, budget) {
         parts.push({ text: `You called ${head} ${short(fn.arguments, 600)}`, yours: false });
       }
     } else if (message.role === "tool") {
-      const replaced = !!(message.meta?.superseded || message.meta?.writtenOver);
+      const replaced = !!(message.meta?.superseded || message.meta?.writtenOver || (message.meta?.failed && message.meta?.stub));
       const whole = !replaced && message.content.length <= 1500;
       parts.push({ text: `Result: ${replaced ? `(${message.meta.summary})` : short(message.content, 1500)}`, yours: false });
       // A cut or shortened result may have lost your note or a folder's instructions: they go in on their own (capped so one skill can't push out earlier turns).
