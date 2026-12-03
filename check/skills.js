@@ -301,8 +301,9 @@ async function main() {
     warnReply = "Undo anyway";
     await panel.onMessage({ type: "undo", id: sigId });
     const sigWarn = warnings[warnings.length - 1] || {};
-    check("signing a PowerShell file shows an Authenticode warning and Undo anyway restores it", fs.readFileSync(ps1, "utf8") === "Write-Host 'before'\n"
-      && /Authenticode signature/.test(sigWarn.detail || "") && (sigWarn.buttons || []).includes("Review diff"), sigWarn);
+    const restoredPs1 = fs.readFileSync(ps1, "utf8");
+    check("signing a PowerShell file shows an Authenticode warning and Undo anyway restores it", restoredPs1.replace(/\r\n/g, "\n") === "Write-Host 'before'\n"
+      && /Authenticode signature/.test(sigWarn.detail || "") && (sigWarn.buttons || []).includes("Review diff"), { restoredPs1, sigWarn });
     panel.chat.messages.length = 0;
     panel.chat.notes = [];
     for (const name of ["ua1.txt", "ua2.txt", "signed_undo.ps1"]) fs.rmSync(path.join(wsRoot, name), { force: true });
