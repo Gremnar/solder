@@ -261,6 +261,7 @@ class SolderPanel {
         }
         if (["docsFolders", "docsSearch", "embeddingModel", "embeddingsCache", "embedDailyBudget", "embedTokensPerMinute"]
           .some((k) => event.affectsConfiguration(`solder.${k}`))) this.tools.refreshDocs();
+        if (event.affectsConfiguration("solder.scratchFolder") && !this.engine.busy) this.useChat(this.chat);
       }),
     );
     // The organisation's policy, read again every so often (Group Policy refreshes about every 90 minutes).
@@ -328,7 +329,8 @@ class SolderPanel {
       // The organisation's rules go after the user's, so they read as the more recent instruction.
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n"), docs: this.tools.docsFolders(),
       skills: this.skillsOffered(project ? project.path : "").map(({ name, path: file, when }) => ({ name, path: file, when })),
-      skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: this.tools.hasGit() };
+      skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: this.tools.hasGit(),
+      scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
   }
 
   /**
@@ -636,6 +638,7 @@ class SolderPanel {
     // to its own chat's folder or project made while it runs (that applies from the next message, as the task ends).
     if (this.engine?.busy && this.runId) return;
     this.tools.useFolder(this.folderOf(chat));
+    this.tools.scratchDir = chat?.id ? this.tools.scratchPath(chat.id) : "";
     this.tools.attached = this.attachedPaths(chat);
     // No file is read here (this runs on every redraw): where the skills would be is enough.
     const folder = String(chat?.project || "");
@@ -1758,6 +1761,7 @@ class SolderPanel {
         if (pick !== "Delete") return;
         this.store.remove(chat.id);
         this.tools.removeBackups(chat.id);
+        this.tools.removeScratch(chat.id);
         this.drafts.delete(chat.id);
         if (this.awayDone === chat.id) this.awayDone = "";
         if (this.runId === chat.id) { this.runId = ""; this.runChat = null; }
@@ -2023,6 +2027,7 @@ class SolderPanel {
         if (pick !== "Delete") return;
         this.store.remove(chat.id);
         this.tools.removeBackups(chat.id);
+        this.tools.removeScratch(chat.id);
         this.drafts.delete(chat.id);
         if (this.awayDone === chat.id) this.awayDone = "";
         if (this.runId === chat.id) { this.runId = ""; this.runChat = null; }

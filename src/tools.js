@@ -72,6 +72,8 @@ const SILENT_LINES = 50;
 const MAX_DEFINITION_LINES = 80;
 const MAX_REFERENCES = 100;
 const MAX_CHANGED = 200;
+const MAX_BLAME_LINES = 200;
+const MAX_LOG_COMMITS = 50;
 /** Lines that still mention a moved file's name, shown with the move. */
 const MOVE_MENTIONS = 20;
 const MAX_DIFF_CHARS = 30_000;
@@ -115,6 +117,8 @@ class WorkspaceTools {
     this.context = context;
     /** The skills folder of the project the chat being worked in belongs to ("" for none): its skills are offered there. */
     this.projectSkills = "";
+    /** The active chat's per-chat scratch folder ("" for none): throwaway scripts/notes outside git without approval prompts. */
+    this.scratchDir = "";
     /** @type {Set<string>} files you attached by path (lower case): read without asking */
     this.attached = new Set();
     /** @type {string | null | undefined} */
@@ -206,6 +210,38 @@ class WorkspaceTools {
   /** @param {string} folder relative to the workspace folder */
   useFolder(folder) { this.folder = folder || ""; }
 
+  /** Default parent folder for per-chat scratch folders (inside Solder's global storage). */
+  defaultScratchRoot() {
+    return path.join(this.context.globalStorageUri.fsPath, "scratch");
+  }
+
+  /** Configured parent folder for per-chat scratch folders, falling back to default if unset or invalid. */
+  scratchRoot() {
+    const custom = validScratchRoot(String(solderSettings().get("scratchFolder", "") || ""));
+    return custom || this.defaultScratchRoot();
+  }
+
+  /** Per-chat scratch folder path (lazily created on first write). @param {string} chatId */
+  scratchPath(chatId) {
+    if (!/^[\w-]+$/.test(String(chatId || ""))) return "";
+    return path.join(this.scratchRoot(), chatId);
+  }
+
+  /** Whether `full` sits inside the active chat's own scratch folder (resolving symlinks so links can't escape). @param {string} full */
+  inScratch(full) {
+    if (!this.scratchDir) return false;
+    return within(full, this.scratchDir) && within(realPath(full), realPath(this.scratchDir));
+  }
+
+  /** A chat was deleted: remove its per-chat scratch folder from both the active and default roots. @param {string} chatId */
+  removeScratch(chatId) {
+    if (!/^[\w-]+$/.test(String(chatId || ""))) return;
+    const roots = [...new Set([this.scratchRoot(), this.defaultScratchRoot()].map((r) => path.resolve(r)))];
+    for (const root of roots) {
+      fs.rmSync(path.join(root, chatId), { recursive: true, force: true });
+    }
+  }
+
   /**
    * A path as the model sees it: relative to the working folder when it's in the same workspace folder, else its
    * full path (another workspace folder, or outside). @param {string} full
@@ -240,19 +276,21 @@ class WorkspaceTools {
    */
   needsApproval(/** @type {string} */ name, /** @type {any} */ args) {
     if (name === "move_item") {
-      // Anything that leaves the workspace, or lands outside it, is asked about.
+      // Anything that leaves the workspace (and isn't in this chat's scratch folder), or lands outside both, is asked about.
       let from, to;
       try { from = this.resolve(args.from); to = this.resolve(args.to); } catch { return null; }
       const risky = programRisk(from.full) || programRisk(to.full);
       if (risky) return RUNS_PROGRAMS(risky);
-      if (!from.inside || !to.inside) return args.copy ? "It copies to or from outside the workspace folder." : "It moves something into or out of the workspace folder.";
+      const fromOk = from.inside || this.inScratch(from.full);
+      const toOk = to.inside || this.inScratch(to.full);
+      if (!fromOk || !toOk) return args.copy ? "It copies to or from outside the workspace folder." : "It moves something into or out of the workspace folder.";
       return this.followed(from.full) || this.followed(to.full) || null;
     }
     if (name === "read_file" || name === "symbols" || name === "problems" || name === "search") {
       if (!args.path || (name === "search" && args.docs)) return null;
       let file;
       try { file = this.resolve(args.path); } catch { return null; }
-      if (file.inside || this.inReferenceFolder(file.full)) return null;
+      if (file.inside || this.inScratch(file.full) || this.inReferenceFolder(file.full)) return null;
       // A file you attached to a message yourself (too long to send whole): reading or searching it is what you asked for.
       if ((name === "read_file" || name === "search") && this.attached.has(file.full.toLowerCase())) return null;
       return name === "search" ? "It searches outside the workspace folder, your docs folders and your skills folders."
@@ -274,12 +312,13 @@ class WorkspaceTools {
         }
       } catch { return null; } // not there: the tool says so, nothing to ask about
       const unsaved = this.dirty(target.full) ? " Its unsaved changes in the editor will be lost." : "";
-      return what + (target.inside ? "." : ", outside the workspace folder.") + unsaved;
+      const place = target.inside ? "." : this.inScratch(target.full) ? ", in this chat's scratch folder." : ", outside the workspace folder.";
+      return what + place + unsaved;
     }
     if (name !== "write_file" && name !== "edit_file") return null;
     const risky = programRisk(target.full);
     if (risky) return RUNS_PROGRAMS(risky);
-    if (!target.inside) return "It changes a file outside the workspace folder.";
+    if (!target.inside && !this.inScratch(target.full)) return "It changes a file outside the workspace folder.";
     const followed = this.followed(target.full);
     if (followed) return followed;
     // Solder saves what it changes: unsaved typing in that file would be saved along with it.
@@ -902,12 +941,103 @@ class WorkspaceTools {
       runGit(git, top, ["rev-parse", "--verify", "--quiet", "HEAD"], signal).then(() => true, () => false),
     ]);
     const fail = (/** @type {any} */ error) => { throw new ToolError(RESULTS.gitFailed(error.message)); };
+    const fullOf = (/** @type {string} */ file) => path.join(top, ...file.split("/"));
+
+    // Helper: validate a user/model-provided git ref (rejects flags and non-existent commits).
+    const resolveRef = async (/** @type {string} */ raw) => {
+      const ref = String(raw ?? "").trim();
+      if (!validGitRef(ref)) throw new ToolError(RESULTS.badRef(ref || "(empty)"));
+      const ok = await runGit(git, top, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], signal).then(() => true, () => false);
+      if (!ok) throw new ToolError(RESULTS.badRef(ref));
+      return ref;
+    };
+
+    // Helper: cap a diff cleanly and list any remaining files omitted past MAX_DIFF_CHARS.
+    const capDiff = (/** @type {string} */ diff) => {
+      if (diff.length <= MAX_DIFF_CHARS) return diff;
+      const shownPart = diff.slice(0, MAX_DIFF_CHARS);
+      const shownHeaders = new Set([...shownPart.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]));
+      const moreFiles = [...new Set([...diff.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]).filter((f) => !shownHeaders.has(f)))]
+        .map((f) => this.shown(fullOf(f)));
+      const restNote = moreFiles.length ? `\nRemaining files in diff: ${moreFiles.slice(0, 30).join(", ")}${moreFiles.length > 30 ? `, … (+${moreFiles.length - 30})` : ""}` : "";
+      return shownPart + "\n" + TEXTS.resultCut(diff.length - MAX_DIFF_CHARS) + restNote;
+    };
+
+    // Mode 1: git blame on a single file (or line range, capped at MAX_BLAME_LINES).
+    if (args.blame) {
+      if (!target) throw new ToolError(RESULTS.blameNeedsPath);
+      await this.mustBeFile(target);
+      if (!hasHead) return { output: RESULTS.noCommits, summary: `Blame ${target.shown} · no commits` };
+      const start = Math.max(1, Math.trunc(Number(args.start_line) || 1));
+      const requestedEnd = Number(args.end_line) ? Math.max(start, Math.trunc(Number(args.end_line))) : start + MAX_BLAME_LINES - 1;
+      const capped = requestedEnd - start + 1 > MAX_BLAME_LINES;
+      const end = capped ? start + MAX_BLAME_LINES - 1 : requestedEnd;
+      const rel = path.relative(top, target.full).split(path.sep).join("/");
+      const raw = await runGit(git, top, ["blame", "--porcelain", `-L${start},${end}`, "--", rel], signal, quiet).catch(fail);
+      let out = formatBlame(raw);
+      const count = out ? out.split("\n").length : 0;
+      if (out.length > MAX_DIFF_CHARS) out = out.slice(0, MAX_DIFF_CHARS) + "\n" + TEXTS.resultCut(out.length - MAX_DIFF_CHARS);
+      if (capped || (!args.end_line && count >= MAX_BLAME_LINES)) out += "\n\n" + RESULTS.blameCapped(MAX_BLAME_LINES);
+      return { output: out || RESULTS.noChanges(where), summary: `Blame ${target.shown} · lines ${start}–${start + Math.max(0, count - 1)}` };
+    }
+
+    // Mode 2: git log (last N commits, optionally scoped to path and/or since base).
+    if (args.log !== undefined && args.log !== null) {
+      const count = Math.min(MAX_LOG_COMMITS, Math.max(1, Math.trunc(Number(args.log) || 10)));
+      if (!hasHead) return { output: RESULTS.noCommits, summary: "Git log · no commits" };
+      const base = args.base ? await resolveRef(args.base) : "";
+      const rev = base ? `${base}..HEAD` : "HEAD";
+      const logArgs = ["log", `-n${count}`, "--date=short", "--format=%h %ad %an — %s", ...(count <= 10 ? ["--stat"] : []), rev, ...pathspec];
+      let out = (await runGit(git, top, logArgs, signal, quiet).catch(fail)).trim();
+      if (!out) return { output: RESULTS.noLog(where, base), summary: "Git log · none" };
+      if (out.length > MAX_DIFF_CHARS) out = out.slice(0, MAX_DIFF_CHARS) + "\n" + TEXTS.resultCut(out.length - MAX_DIFF_CHARS);
+      const shownCommits = out.split("\n").filter((line) => /^[0-9a-f]{6,} \d{4}-\d{2}-\d{2} /.test(line)).length || count;
+      return { output: out, summary: `Git log · ${shownCommits} commit${shownCommits === 1 ? "" : "s"}${where ? ` · ${where}` : ""}${base ? ` since ${base}` : ""}` };
+    }
+
+    // Mode 3: diff against a base ref (e.g. main for PR self-review), from merge-base to working tree.
+    if (args.base) {
+      const base = await resolveRef(args.base);
+      const compare = hasHead
+        ? (await runGit(git, top, ["merge-base", base, "HEAD"], signal).then((s) => s.trim(), () => base)) || base
+        : base;
+      const unsaved = vscode.workspace.textDocuments
+        .filter((doc) => doc.isDirty && doc.uri.scheme === "file" && within(doc.uri.fsPath, scope)).map((doc) => this.shown(doc.uri.fsPath));
+      const tail = unsaved.length ? "\n\n" + RESULTS.unsaved(unsaved) : "";
+      const [numstat, rawDiff, commitsRaw, statusRaw] = await Promise.all([
+        runGit(git, top, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", compare, ...pathspec], signal, quiet).catch(fail),
+        runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", compare, ...pathspec], signal, quiet).catch(fail),
+        hasHead ? runGit(git, top, ["log", "--oneline", "-n20", `${compare}..HEAD`, ...pathspec], signal, quiet).catch(() => "") : Promise.resolve(""),
+        runGit(git, top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ...pathspec], signal, quiet).catch(() => ""),
+      ]);
+      const diff = withoutSignatureLines(rawDiff);
+      const fresh = parseStatus(statusRaw).filter((e) => e.state === "new").map((e) => this.shown(fullOf(e.path)));
+      const statPairs = parseNumstat(numstat);
+      if (!statPairs.length && !fresh.length) {
+        return { output: RESULTS.noBaseChanges(base, where) + tail, summary: `Changes vs ${base} · none` };
+      }
+      if (!target) {
+        const lines = statPairs.slice(0, MAX_CHANGED).map(([file, count]) => `${this.shown(fullOf(file))} · ${count}`);
+        for (const f of fresh) if (lines.length < MAX_CHANGED) lines.push(`${f} · new`);
+        const total = statPairs.length + fresh.length;
+        const commits = commitsRaw.trim() ? `\n\nCommits since ${base}:\n${commitsRaw.trim()}` : "";
+        const inline = diff.trim() && diff.length <= INLINE_DIFF_CHARS ? "\n\n" + diff.trim() : "";
+        return {
+          output: RESULTS.baseChanges(base, total, !!inline) + "\n" + lines.join("\n")
+            + (total > MAX_CHANGED ? "\n" + RESULTS.changedCapped(total - MAX_CHANGED) : "") + commits + inline + tail,
+          summary: `Changes vs ${base} · ${total} file${total === 1 ? "" : "s"}`,
+        };
+      }
+      const parts = [capDiff(diff).trim(), fresh.length ? RESULTS.newFiles(fresh) : ""].filter(Boolean);
+      return { output: (parts.join("\n\n") || RESULTS.noBaseChanges(base, where)) + tail,
+        summary: `Changes in ${target.shown} vs ${base}` };
+    }
+
     const entries = parseStatus(await runGit(git, top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ...pathspec], signal, quiet).catch(fail));
     const unsaved = vscode.workspace.textDocuments
       .filter((doc) => doc.isDirty && doc.uri.scheme === "file" && within(doc.uri.fsPath, scope)).map((doc) => this.shown(doc.uri.fsPath));
     const tail = (unsaved.length ? "\n\n" + RESULTS.unsaved(unsaved) : "") + (hasHead ? "" : "\n\n" + RESULTS.noCommits);
     if (!entries.length) return { output: RESULTS.noChanges(where) + tail, summary: "Changes · none" };
-    const fullOf = (/** @type {string} */ file) => path.join(top, ...file.split("/"));
     const fresh = entries.filter((entry) => entry.state === "new").map((entry) => this.shown(fullOf(entry.path)));
     const hasTracked = entries.some((entry) => entry.state !== "new");
     if (!target) {
@@ -929,15 +1059,7 @@ class WorkspaceTools {
         + (entries.length > MAX_CHANGED ? "\n" + RESULTS.changedCapped(entries.length - MAX_CHANGED) : "") + inline + tail,
         summary: `Changes · ${entries.length} file${entries.length === 1 ? "" : "s"}` };
     }
-    let diff = hasHead && hasTracked ? withoutSignatureLines(await runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(fail)) : "";
-    if (diff.length > MAX_DIFF_CHARS) {
-      const shownPart = diff.slice(0, MAX_DIFF_CHARS);
-      const shownHeaders = new Set([...shownPart.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]));
-      const moreFiles = [...new Set([...diff.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]).filter((f) => !shownHeaders.has(f)))]
-        .map((f) => this.shown(fullOf(f)));
-      const restNote = moreFiles.length ? `\nRemaining files in diff: ${moreFiles.slice(0, 30).join(", ")}${moreFiles.length > 30 ? `, … (+${moreFiles.length - 30})` : ""}` : "";
-      diff = shownPart + "\n" + TEXTS.resultCut(diff.length - MAX_DIFF_CHARS) + restNote;
-    }
+    const diff = capDiff(hasHead && hasTracked ? withoutSignatureLines(await runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(fail)) : "");
     const parts = [diff.trim(), fresh.length ? RESULTS.newFiles(fresh) : ""].filter(Boolean);
     return { output: (parts.join("\n\n") || RESULTS.noChanges(where)) + tail,
       summary: `Changes in ${target.shown} · ${entries.length} file${entries.length === 1 ? "" : "s"}` };
@@ -2024,7 +2146,9 @@ class WorkspaceTools {
     const root = this.root();
     let stat;
     try { stat = fs.statSync(source.full); } catch { throw new ToolError(RESULTS.missing(source.shown), await this.nearby(source)); }
-    if (this.roots().some((folder) => path.resolve(source.full).toLowerCase() === path.resolve(folder).toLowerCase()) || path.parse(source.full).root === source.full) {
+    if (this.roots().some((folder) => path.resolve(source.full).toLowerCase() === path.resolve(folder).toLowerCase())
+      || (this.scratchDir && path.resolve(source.full).toLowerCase() === path.resolve(this.scratchDir).toLowerCase())
+      || path.parse(source.full).root === source.full) {
       throw new ToolError(RESULTS.moveRoot);
     }
     const given = String(args.to ?? "").trim();
@@ -2081,7 +2205,9 @@ class WorkspaceTools {
     const root = this.root();
     let stat;
     try { stat = fs.statSync(target.full); } catch { throw new ToolError(RESULTS.missing(target.shown), await this.nearby(target)); }
-    if (this.roots().some((folder) => path.resolve(target.full).toLowerCase() === path.resolve(folder).toLowerCase()) || path.parse(target.full).root === target.full) {
+    if (this.roots().some((folder) => path.resolve(target.full).toLowerCase() === path.resolve(folder).toLowerCase())
+      || (this.scratchDir && path.resolve(target.full).toLowerCase() === path.resolve(this.scratchDir).toLowerCase())
+      || path.parse(target.full).root === target.full) {
       throw new ToolError(RESULTS.removeRoot);
     }
     const folder = stat.isDirectory();
@@ -3704,4 +3830,65 @@ function short(/** @type {string} */ text, limit = 40) {
   return line.length > limit ? line.slice(0, limit - 1) + "…" : line;
 }
 
-module.exports = { folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, runsPrograms, followedLater, planEdit, withContext, realPath, withoutSignatureLines, stripSignatureBlock, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };
+/**
+ * Whether `ref` is a safe single git ref (branch, tag, commit SHA, HEAD~3) with no leading dash or range syntax.
+ * @param {string} ref
+ */
+function validGitRef(ref) {
+  const s = String(ref ?? "").trim();
+  if (!s || s.length > 200 || s.startsWith("-") || s.includes("..")) return false;
+  return /^[A-Za-z0-9_][A-Za-z0-9._/@~^-]*$/.test(s);
+}
+
+/**
+ * Format `git blame --porcelain` into compact `line | sha | YYYY-MM-DD | author | code` lines.
+ * @param {string} porcelain
+ */
+function formatBlame(porcelain) {
+  const ZERO = "0000000000000000000000000000000000000000";
+  /** @type {Map<string, {author: string, date: string}>} */
+  const commits = new Map();
+  /** @type {string[]} */
+  const out = [];
+  let sha = "";
+  let lineNo = 0;
+  for (const rawLine of String(porcelain ?? "").split(/\r?\n/)) {
+    if (rawLine.startsWith("\t")) {
+      const meta = commits.get(sha) || { author: "?", date: "" };
+      const tag = sha === ZERO ? "uncommitted" : sha.slice(0, 8);
+      out.push(`${lineNo} | ${tag} | ${meta.date || "          "} | ${meta.author || "?"} | ${rawLine.slice(1)}`);
+      continue;
+    }
+    const header = /^([0-9a-f]{40}) \d+ (\d+)/.exec(rawLine);
+    if (header) {
+      sha = header[1];
+      lineNo = Number(header[2]);
+      if (!commits.has(sha)) commits.set(sha, { author: "", date: "" });
+      continue;
+    }
+    const meta = commits.get(sha);
+    if (!meta) continue;
+    if (rawLine.startsWith("author ")) meta.author = rawLine.slice(7).trim();
+    else if (rawLine.startsWith("author-time ")) {
+      const secs = Number(rawLine.slice(12).trim());
+      if (Number.isFinite(secs) && secs > 0) meta.date = new Date(secs * 1000).toISOString().slice(0, 10);
+    }
+  }
+  return out.join("\n");
+}
+
+/**
+ * Validate a configured scratch root folder: empty returns "", otherwise must be a local absolute non-root path.
+ * @param {string} raw @returns {string} resolved path, or "" if empty/invalid
+ */
+function validScratchRoot(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  const expanded = trimmed.replace(/^~(?=$|[\\/])/, os.homedir());
+  if (isNetwork(expanded) || !path.isAbsolute(expanded)) return "";
+  const full = path.resolve(expanded);
+  if (path.parse(full).root === full) return "";
+  return full;
+}
+
+module.exports = { folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, runsPrograms, followedLater, planEdit, withContext, realPath, withoutSignatureLines, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };

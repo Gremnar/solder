@@ -10,6 +10,7 @@ const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
 const { effortOf } = require("./engine.js");
+const { validScratchRoot } = require("./tools.js");
 const path = require("node:path");
 
 class SettingsScreen {
@@ -113,11 +114,13 @@ class SettingsScreen {
         assistModels: config.get("assistModels", []) || [] }) === "assist" })),
       kindsListed: (config.get("assistModels", []) || []).length > 0,
       storageLimit: Number(config.get("storageLimitGB", 5)),
+      scratchFolder: String(config.get("scratchFolder", "") || ""),
+      scratchDefault: path.join(this.context.globalStorageUri.fsPath, "scratch"),
       notifyWhenAway: notifyWhenAway() ? "on" : "off",
       // What the organisation enforces: those fields are shown locked.
       locked: Object.fromEntries([["endpoint", "endpoint"], ["model", "model"], ["effort", "effort"], ["rules", "rules"], ["instructionFiles", "instructionFiles"],
         ["compactAt", "compactAtTokens"], ["maxRounds", "maxRounds"], ["assistMaxRounds", "assistMaxRounds"], ["assistCarryTokens", "assistCarryTokens"], ["docsSearch", "docsSearch"], ["embeddingModel", "embeddingModel"], ["embedBudget", "embedDailyBudget"], ["embedRate", "embedTokensPerMinute"], ["embeddingsCache", "embeddingsCache"], ["modelFilter", "modelFilter"],
-        ["toolModels", "toolModels"], ["assistSessionBlock", "assistSessionBlock"], ["kinds", "assistModels"], ["storageLimit", "storageLimitGB"],
+        ["toolModels", "toolModels"], ["assistSessionBlock", "assistSessionBlock"], ["kinds", "assistModels"], ["storageLimit", "storageLimitGB"], ["scratchFolder", "scratchFolder"],
         ["access", "readOnly"], ["notifyWhenAway", "notifyWhenAway"]]
         .map(([field, name]) => [field, policy.locked(name)])),
       orgDocs: policy.orgDocs(), docsLocked: policy.locked("docsFolders"), orgRules: policy.orgRules, policyError: policy.error,
@@ -243,6 +246,13 @@ class SettingsScreen {
           const n = Number(value);
           if (!Number.isFinite(n) || n < 0.1) { note("The storage limit needs to be 0.1 GB or more.", "bad"); return; }
           await save("storageLimitGB", n, field);
+        } else if (field === "scratchFolder") {
+          const raw = String(value || "").trim();
+          if (raw && !validScratchRoot(raw)) {
+            note("Scratch folder must be a local full path (not a network share or drive root), such as C:\\Work\\scratch.", "bad");
+            return;
+          }
+          await save("scratchFolder", raw, field);
         } else if (field === "notifyWhenAway" && ["on", "off"].includes(value)) {
           await save("notifyWhenAway", value === "on", field);
         }
@@ -381,6 +391,28 @@ class SettingsScreen {
         const problem = await this.hooks.openInstructions();
         Object.assign(view, { instructionsHere: this.hooks.instructions() });
         note(problem, problem ? "bad" : "");
+        return;
+      }
+      case "pickScratchFolder": {
+        if (view.locked?.scratchFolder) { note("Your organization sets the scratch folder.", "bad"); return; }
+        const start = validScratchRoot(String(config.get("scratchFolder", "") || ""));
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
+          openLabel: "Use as scratch folder", title: "Solder: parent folder for per-chat scratch folders",
+          ...(start ? { defaultUri: vscode.Uri.file(start) } : {}),
+        });
+        const chosen = picked?.[0]?.fsPath;
+        if (!chosen) return;
+        if (!validScratchRoot(chosen)) {
+          note("Scratch folder must be a local full path (not a network share or drive root).", "bad");
+          return;
+        }
+        await save("scratchFolder", chosen, "scratchFolder");
+        return;
+      }
+      case "clearScratchFolder": {
+        if (view.locked?.scratchFolder) { note("Your organization sets the scratch folder.", "bad"); return; }
+        await save("scratchFolder", "", "scratchFolder");
         return;
       }
       case "reindex": this.hooks.refreshDocs(); note("Indexing the docs folders in the background.", "ok"); return;

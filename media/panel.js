@@ -519,7 +519,12 @@
         `<div class="hint">Show a VS Code notification when a reply finishes, fails, or needs approval while VS Code isn't focused or Solder's side bar is hidden.</div>`) +
       section("Storage",
         label("Undo's storage limit (GB)", "storageLimit", saved("storageLimit")) + `<input class="field" id="sf-storageLimit" data-field="storageLimit" type="number" min="0.1" step="0.5" value="${s.storageLimit}">` +
-        `<div class="hint">The most disk space the backups behind Review and Undo may use. Past it, the oldest go first.</div>`),
+        `<div class="hint">The most disk space the backups behind Review and Undo may use. Past it, the oldest go first.</div>` +
+        label("Scratch folder (optional)", "scratchFolder", saved("scratchFolder")) +
+        `<input class="field" id="sf-scratchFolder" data-field="scratchFolder" spellcheck="false" placeholder="${escape(s.scratchDefault || "Solder's storage folder (default)")}" value="${escape(s.scratchFolder || "")}">` +
+        (s.locked?.scratchFolder ? "" : `<div class="actions"><button data-sact="pickScratchFolder">Browse…</button>` +
+          (s.scratchFolder ? `<button data-sact="clearScratchFolder">Reset to default</button>` : "") + `</div>`) +
+        `<div class="hint">Each chat gets its own subfolder here for throwaway scripts, SQL queries or notes outside git (deleted when the chat is deleted). Leave blank for the default, or pick a local folder outside AppData if AppLocker blocks scripts there.</div>`),
     };
     if (!panels[settingsTab]) settingsTab = SETTINGS_TABS[0][0];
     // A tab that wants a look: no gateway or key yet, or a skill with something wrong with it.

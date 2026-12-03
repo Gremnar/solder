@@ -40,6 +40,7 @@ const SETTINGS = {
   rules: { value: "Rules", kind: "text" },
   instructionFiles: { value: "InstructionFiles", kind: "list" },
   storageLimitGB: { value: "StorageLimitGB", kind: "number" },
+  scratchFolder: { value: "ScratchFolder", kind: "text" },
   docsSearch: { value: "DocsSearch", kind: "choice", choices: ["keyword", "hybrid"] },
   embeddingModel: { value: "EmbeddingModel", kind: "text" },
   embedDailyBudget: { value: "EmbedDailyBudget", kind: "number" },

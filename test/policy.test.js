@@ -175,3 +175,11 @@ test("NotifyWhenAway policy enforces 0 or 1 and locks the setting", async () => 
   assert.equal(none.locked("notifyWhenAway"), false);
   assert.equal(none.wrap({ get: (_k, d) => d }).get("notifyWhenAway", true), true);
 });
+
+test("ScratchFolder policy enforces a path and locks the setting", async () => {
+  const enforced = await policyWith({ ScratchFolder: "C:\\Work\\scratch" });
+  assert.equal(enforced.locked("scratchFolder"), true);
+  assert.equal(enforced.wrap({ get: () => "" }).get("scratchFolder", ""), "C:\\Work\\scratch");
+  const none = await policyWith({});
+  assert.equal(none.locked("scratchFolder"), false);
+});

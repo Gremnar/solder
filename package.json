@@ -131,6 +131,8 @@
           "description": "Project instruction files the model follows, by file name only: the one at the workspace root, and the nearest one when it reads files in a subfolder." },
         "solder.storageLimitGB": { "type": "number", "default": 5, "minimum": 0.1, "scope": "machine", "order": 11,
           "markdownDescription": "The most disk space, in GB, that Undo's backups may use (the copies Solder keeps before each change). Past it, the oldest go first; there's no time limit. Deleting a chat removes its backups." },
+        "solder.scratchFolder": { "type": "string", "default": "", "scope": "machine", "order": 11.1,
+          "markdownDescription": "Optional local parent folder for per-chat scratch folders (each chat gets its own subfolder under it, deleted when the chat is deleted). Leave empty to use Solder's default storage folder. Set a local path outside AppData (for example `C:\\Work\\scratch`) if AppLocker blocks running scripts from AppData." },
         "solder.docsSearch": { "type": "string", "enum": ["keyword", "hybrid"], "default": "keyword", "scope": "machine", "order": 10.1,
           "enumDescriptions": ["Words only: the index stays on this PC, and only the passages the model reads are sent.",
             "Words and meaning: each passage of your docs is also sent once to the gateway's embeddings model, so a search finds passages that say the same thing in other words."],

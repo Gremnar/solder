@@ -95,6 +95,8 @@ Enabled: these folders' skills are offered to every user. Users see them in Sett
       <string id="AssistCarryTokens_Help">How much of a conversation is carried over to an Assist model in one request, in tokens at about four characters each (20,000 to 900,000). It applies when a chat switches to an Assist model, when the gateway's session has ended, and on every request if the gateway keeps no session. Absent: 200,000. Keep it well inside what your Assist models can hold, and inside the largest request your gateway accepts.</string>
       <string id="StorageLimitGB">Storage limit (GB)</string>
       <string id="StorageLimitGB_Help">The most disk space Undo's backups may use; past it, the oldest go first.</string>
+      <string id="ScratchFolder">Scratch folder</string>
+      <string id="ScratchFolder_Help">Local parent folder for Solder's per-chat scratch folders (each chat gets its own subfolder, removed when the chat is deleted). Leave not configured to let users use Solder's default storage folder or choose their own local folder (for example outside AppData on AppLocker PCs). Network shares and drive roots are ignored.</string>
 
       <string id="FeedbackAddress">Feedback address</string>
       <string id="FeedbackAddress_Help">The email address Solder's Send feedback goes to, for example solder-feedback@example.com, instead of Solder's own support address (support@gremnar.com). Use it to keep feedback, which may mention your code or projects, inside your organization.
@@ -136,6 +138,7 @@ Not configured: notifications are on by default and each user can turn them off 
       <presentation id="AssistMaxRounds"><decimalTextBox refId="AssistMaxRounds" defaultValue="60">Rounds:</decimalTextBox></presentation>
       <presentation id="AssistCarryTokens"><decimalTextBox refId="AssistCarryTokens" defaultValue="200000">Tokens:</decimalTextBox></presentation>
       <presentation id="StorageLimitGB"><decimalTextBox refId="StorageLimitGB" defaultValue="5">GB:</decimalTextBox></presentation>
+      <presentation id="ScratchFolder"><textBox refId="ScratchFolder"><label>Local folder path:</label></textBox></presentation>
     </presentationTable>
   </resources>
 </policyDefinitionResources>

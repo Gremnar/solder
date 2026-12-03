@@ -47,12 +47,13 @@ function skillLines(skills) {
 /**
  * The system message.
  * @param {{workspace: string, folders?: string[], os?: string, instructions?: {path: string, text: string}[], rules?: string,
- *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string, readOnly?: boolean}} context
+ *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string, readOnly?: boolean, scratchFolder?: string}} context
  *   skills: the skills to offer; skillsFolder: where a new one is saved ("" when the user can't add skills);
- *   readOnly: Solder's read-only mode (the tools that change files are left out)
+ *   readOnly: Solder's read-only mode (the tools that change files are left out);
+ *   scratchFolder: per-chat scratch folder for throwaway drafts outside git ("" when read-only)
  */
-function systemPrompt({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false }) {
-  if (readOnly) skillsFolder = "";
+function systemPrompt({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false, scratchFolder = "" }) {
+  if (readOnly) { skillsFolder = ""; scratchFolder = ""; }
   const several = folders.length > 1;
   const facts = [several
     ? `- Workspace folders: ${folders[0]} (the main one), ${folders.slice(1).join(", ")}. A path in a tool call is relative \
@@ -83,6 +84,9 @@ the instructions, short and specific, for someone who never saw this chat. Do it
 they're likely to repeat you may offer once, but save one only if they agree.`;
   }
   if (rules.trim()) text += "\n\n# The user's rules\n" + rules.trim();
+  if (scratchFolder) {
+    text += `\n\n# Scratch folder\nFor throwaway scripts, SQL queries, analysis notes or drafts that shouldn't dirty the workspace's git status, write to ${scratchFolder} (created on first write, no approval needed, deleted when this chat is deleted).`;
+  }
   return text;
 }
 
@@ -111,8 +115,13 @@ const TOOLS = {
   find_files: ["List workspace files matching a glob (respects .gitignore and files.exclude), up to 300.", {
     glob: { type: "string", description: "Glob pattern (e.g. **/*.json, src/**/test_*.py)." },
   }, ["glob"]],
-  changes: ["Git status and diff since HEAD (excludes unsaved editor changes). Omit path for summary plus small diff.", {
-    path: { type: "string", description: "Limit diff to one file or folder." },
+  changes: ["Git status and diff since HEAD (default), diff against a base ref (e.g. main), recent commit log, or line-by-line blame.", {
+    path: { type: "string", description: "Limit to one file or folder (required for blame)." },
+    base: { type: "string", description: "Compare against a branch, tag or commit (e.g. main, HEAD~3)." },
+    log: { type: "integer", description: "Show the last N commits (1–50) instead of a diff." },
+    blame: { type: "boolean", description: "Show git blame for path (pass start_line/end_line for long files)." },
+    start_line: { type: "integer", description: "First line for blame (1-based)." },
+    end_line: { type: "integer", description: "Last line for blame (inclusive)." },
   }, []],
   edit_file: ["Replace exact text in a file and save; returns any new problems. old_text must match once unless replace_all is true.", {
     path: { type: "string", description: "File path." },
@@ -322,6 +331,13 @@ whole-word text matches either.`,
   newFiles: (/** @type {string[]} */ files) => `New, not in git yet (read the ones that matter for the task): ${files.join(", ")}`,
   noCommits: "The repository has no commits yet, so everything in it is new.",
   unsaved: (/** @type {string[]} */ files) => `Unsaved changes in the editor aren't included: ${files.join(", ")}.`,
+  badRef: (/** @type {string} */ ref) => `${ref} isn't a valid git branch, tag or commit.`,
+  blameNeedsPath: "blame needs a file path.",
+  blameCapped: (/** @type {number} */ shown) => `(Showing ${shown} lines at a time; pass start_line and end_line for the rest.)`,
+  noLog: (/** @type {string} */ where, /** @type {string} */ base) => `No commits found${where ? ` for ${where}` : ""}${base ? ` since ${base}` : ""}.`,
+  noBaseChanges: (/** @type {string} */ base, /** @type {string} */ where) => `No changes against ${base}${where ? ` in ${where}` : ""}.`,
+  baseChanges: (/** @type {string} */ base, /** @type {number} */ count, /** @type {boolean} */ withDiff) =>
+    `Changed against ${base} (${count} file${count === 1 ? "" : "s"})${withDiff ? ", with the diff below" : "; call changes with base and a path for a diff"}:`,
   docsNone: "No docs folders are set up. The user can add them in Solder's settings (Docs folders), or with \
 \"Use as Solder docs\" on a folder in the Explorer.",
   docsUnavailable: "Docs search needs a newer VS Code (its built-in SQLite), so it isn't available here.",
@@ -580,10 +596,10 @@ const MESSAGE_LEAD = "Here's my message:";
  * The Assist setup: the tools, how to ask for them, the workspace and what to follow. The tool lines come from TOOLS,
  * so a tool change lands in both lanes.
  * @param {{workspace: string, folders?: string[], os?: string, instructions?: {path: string, text: string}[], rules?: string,
- *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string, readOnly?: boolean, hasGit?: boolean}} context
+ *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string, readOnly?: boolean, hasGit?: boolean, scratchFolder?: string}} context
  */
-function assistSetup({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false, hasGit = true }) {
-  if (readOnly) skillsFolder = "";
+function assistSetup({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false, hasGit = true, scratchFolder = "" }) {
+  if (readOnly) { skillsFolder = ""; scratchFolder = ""; }
   const lines = Object.entries(TOOLS).filter(([name]) => (!readOnly || READ_ONLY.has(name)) && (hasGit || name !== "changes")).map(([name, [description, properties, required]]) => {
     // Each argument as the Tool lane's definitions give it: its name, whether it's needed, what kind of value it
     // takes and what it means. Names alone left the meaning to be guessed (what glob covers, what docs does).
@@ -613,6 +629,7 @@ it; what I ask in a message wins if they conflict. Read only the skills the task
 the instructions, short and specific, for someone who never saw this conversation. Do it when I ask. After a long task \
 I'm likely to repeat you may offer once, but save one only if I agree.`);
   if (String(rules || "").trim()) parts.push("A few rules of mine, for everything in this conversation:\n\n" + String(rules).trim());
+  if (scratchFolder) parts.push(`For throwaway scripts, SQL queries, analysis notes or drafts that shouldn't dirty my workspace's git status, write to ${scratchFolder} (created on first write, no approval needed, deleted when this conversation is deleted).`);
   return parts.join("\n\n");
 }
 

@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "2e3b0662fd633c3d";
+const PINNED = "29d5a3c5554f944d";
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
@@ -23,6 +23,7 @@ const RESULT_SAMPLES = {
   notText: [["a.bin"]], outlineHead: [["a.js", 412], ["b.js", 1]], outlineCapped: [[52]], noOutline: [["a.txt", 3]], notInFile: [["total", "a.js"]], definitions: [["total", 1], ["total", 3]],
   references: [["total", 1, 1], ["total", 1200, 9]], referencesCapped: [[1100]], noLanguageHits: [["total"]], noHitsAtAll: [["total"]],
   notGit: [["src"]], gitFailed: [["bad"]], noChanges: [[""], ["src"]], changedFiles: [[1, false], [7, true]], changedCapped: [[30]],
+  badRef: [["main"]], blameCapped: [[200]], noLog: [["", ""], ["src/a.js", "main"]], noBaseChanges: [["main", ""], ["main", "src"]], baseChanges: [["main", 1, false], ["main", 4, true]],
   newFiles: [[["a.js", "b.js"]]], unsaved: [[["a.js"]]], docsHits: [["pump", 1], ["pump", 10]], docsLoose: [[1, 6]],
   docsNoMatches: [["pump"]], docsBuilding: [[1234]], longLine: [[1, 250000, false], [14, 3400, true]], alsoDefined: [["parse", ["src/b.js 4", "lib/c.js 10"]]], readPart: [[1, 2000, 4100]], folderAgents: [["sub/AGENTS.md", "TEXT"]], skillRead: [["python_scripts", 0], ["big", 20000]], skillAgain: [["python_scripts"]],
   skillText: [["python_scripts", "WHEN", "TEXT"], ["bare", "", "TEXT"]], noMatches: [["q", ""], ["q", "*.py"]],
@@ -60,7 +61,8 @@ function everything() {
       { name: "bare", path: "C:\\Skills\\bare.md", when: "" }], skillsFolder: "C:\\Skills" }),
     orgSkillsOnly: systemPrompt({ workspace: "C:\\work", skills: [{ name: "review", path: "\\\\share\\skills\\review.md", when: "WHEN" }] }),
     noSkillsYet: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills" }),
-    readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", readOnly: true }),
+    withScratch: systemPrompt({ workspace: "C:\\work", scratchFolder: "C:\\Scratch\\c1" }),
+    readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
     tools: toolDefinitions(),
     readOnlyTools: toolDefinitions(true),
     starters: STARTERS,
@@ -152,7 +154,7 @@ test("the notes read right", () => {
 // ================================================================ the Assist lane, pinned on its own
 
 /** The Assist lane's fingerprint: a change to its texts moves this one, never the Tool lane's (and the reverse). */
-const ASSIST_PINNED = "ad803f7dea770dee";
+const ASSIST_PINNED = "c817748f9dc9e2f4";
 
 function assistEverything() {
   return {
@@ -163,7 +165,8 @@ function assistEverything() {
     withSkills: ASSIST.setup({ workspace: "C:\\work", skills: [{ name: "ps_scripts", path: "C:\\Skills\\ps_scripts.md", when: "WHEN" },
       { name: "bare", path: "C:\\Skills\\bare.md", when: "" }], skillsFolder: "C:\\Skills" }),
     noSkillsYet: ASSIST.setup({ workspace: "C:\\work", skillsFolder: "C:\\Skills" }),
-    readOnly: ASSIST.setup({ workspace: "C:\\work", skillsFolder: "C:\\Skills", readOnly: true }),
+    withScratch: ASSIST.setup({ workspace: "C:\\work", scratchFolder: "C:\\Scratch\\c1" }),
+    readOnly: ASSIST.setup({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
     changed: ASSIST.setupChanged("SETUP"),
     results: [ASSIST.resultOk("read_file a.js"), ASSIST.resultFailed("read_file a.js"), ASSIST.resultClosing],
     unread: [ASSIST.unread("PROBLEM", 0), ASSIST.unread("PROBLEM", 1), ASSIST.unread("PROBLEM", 3)],
@@ -191,13 +194,15 @@ test("read-only mode: only the tools that look are offered, the model is told wh
   const names = toolDefinitions(true).map((t) => t.function.name);
   assert.deepEqual(names, toolDefinitions().map((t) => t.function.name).filter((name) => READ_ONLY.has(name)));
   for (const change of ["edit_file", "write_file", "move_item", "remove_item"]) assert.ok(!names.includes(change), change);
-  const system = systemPrompt({ workspace: "C:\work", skillsFolder: "C:\Skills", readOnly: true });
+  const system = systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true });
   assert.match(system, /# Read-only mode\n.*edit_file, write_file, move_item and remove_item aren't available/);
   assert.doesNotMatch(system, /To save a new skill/);
-  assert.equal(systemPrompt({ workspace: "C:\work" }).includes("Read-only mode"), false, "not a word of it otherwise");
-  const assist = ASSIST.setup({ workspace: "C:\work", skillsFolder: "C:\Skills", readOnly: true });
+  assert.doesNotMatch(system, /# Scratch folder/);
+  assert.equal(systemPrompt({ workspace: "C:\\work" }).includes("Read-only mode"), false, "not a word of it otherwise");
+  const assist = ASSIST.setup({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true });
   assert.match(assist, /read-only mode for now/);
   assert.doesNotMatch(assist, /^- edit_file:/m);
   assert.doesNotMatch(assist, /To save a new skill/);
+  assert.doesNotMatch(assist, /throwaway scripts/);
   assert.equal(assistText(TEXTS.readOnly).includes("the user"), false, "the refusal reads in the first person on the Assist lane");
 });

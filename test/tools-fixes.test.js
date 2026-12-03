@@ -77,7 +77,7 @@ const load = /** @type {any} */ (Module)._load;
 /** @type {any} */ (Module)._load = function (/** @type {string} */ request, /** @type {any[]} */ ...rest) {
   return request === "vscode" ? vscodeStub : load.call(this, request, ...rest);
 };
-const { WorkspaceTools, ToolError, planEdit, parseStatus, stripSignatureBlock } = require("../src/tools.js");
+const { WorkspaceTools, ToolError, planEdit, parseStatus, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot } = require("../src/tools.js");
 const { RESULTS } = require("../src/prompt.js");
 const NUL = String.fromCharCode(0);
 
@@ -330,4 +330,133 @@ test("commitDiff reads staged changes first, falls back to unstaged + untracked,
     assert.match(staged.diff, /\+two/);
     assert.doesNotMatch(staged.diff, /fresh\.txt/);
   } finally { done(); }
+});
+
+test("validGitRef rejects flags and range syntax; formatBlame caches commit metadata; validScratchRoot rejects shares and roots", () => {
+  assert.equal(validGitRef("main"), true);
+  assert.equal(validGitRef("origin/feature-1"), true);
+  assert.equal(validGitRef("HEAD~3"), true);
+  assert.equal(validGitRef("v0.3.22"), true);
+  assert.equal(validGitRef("--output=x"), false);
+  assert.equal(validGitRef("main..HEAD"), false);
+  assert.equal(validGitRef("main branch"), false);
+  assert.equal(validGitRef(""), false);
+
+  const sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+  const porcelain = [
+    `${sha} 1 1 2`,
+    "author Ada Lovelace",
+    "author-time 1700000000",
+    "filename app.js",
+    "\tconst a = 1;",
+    `${sha} 2 2`,
+    "\tconst b = 2;",
+    "0000000000000000000000000000000000000000 3 3 1",
+    "author Not Committed Yet",
+    "author-time 1700000100",
+    "\tconst c = 3;",
+  ].join("\n");
+  const lines = formatBlame(porcelain).split("\n");
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0], "1 | a1b2c3d4 | 2023-11-14 | Ada Lovelace | const a = 1;");
+  assert.equal(lines[1], "2 | a1b2c3d4 | 2023-11-14 | Ada Lovelace | const b = 2;");
+  assert.match(lines[2], /^3 \| uncommitted \| 2023-11-14 \| Not Committed Yet \| const c = 3;$/);
+
+  assert.equal(validScratchRoot(""), "");
+  assert.equal(validScratchRoot("relative/path"), "");
+  assert.equal(validScratchRoot("\\\\server\\share\\scratch"), "");
+  assert.equal(validScratchRoot(path.parse(os.tmpdir()).root), "");
+  assert.ok(validScratchRoot(path.join(os.tmpdir(), "solder-scratch-ok")));
+});
+
+test("changes supports base branch diff, commit log, and line-range blame (and rejects invalid refs)", async () => {
+  const { execFileSync } = require("node:child_process");
+  const { top, tools, done } = workspace("git-ext");
+  const git = (/** @type {string[]} */ args) => execFileSync("git", args, { cwd: top, stdio: "pipe", encoding: "utf8" });
+  try {
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test Author"]);
+    fs.writeFileSync(path.join(top, "app.js"), "line 1\nline 2\nline 3\n");
+    git(["add", "app.js"]);
+    git(["commit", "-q", "-m", "initial commit"]);
+
+    git(["checkout", "-q", "-b", "feat"]);
+    fs.writeFileSync(path.join(top, "app.js"), "line 1\nline 2 changed\nline 3\n");
+    git(["add", "app.js"]);
+    git(["commit", "-q", "-m", "update line 2"]);
+    fs.writeFileSync(path.join(top, "extra.js"), "export const x = 1;\n");
+    git(["add", "extra.js"]);
+    git(["commit", "-q", "-m", "add extra"]);
+
+    // 1. base diff against main (PR review mode)
+    const pr = await tools.changes({ base: "main" }, AbortSignal.timeout(10_000));
+    assert.match(pr.output, /Changed against main \(2 files\)/);
+    assert.match(pr.output, /Commits since main:/);
+    assert.match(pr.output, /update line 2/);
+    assert.match(pr.output, /\+line 2 changed/);
+
+    // 2. base diff scoped to one file
+    const prOne = await tools.changes({ base: "main", path: "app.js" }, AbortSignal.timeout(10_000));
+    assert.match(prOne.output, /\+line 2 changed/);
+    assert.doesNotMatch(prOne.output, /export const x/);
+
+    // 3. log (last 2 commits, and scoped to base..HEAD)
+    const log = await tools.changes({ log: 2 }, AbortSignal.timeout(10_000));
+    assert.match(log.output, /add extra/);
+    assert.match(log.output, /update line 2/);
+    const logSince = await tools.changes({ log: 10, base: "main", path: "app.js" }, AbortSignal.timeout(10_000));
+    assert.match(logSince.output, /update line 2/);
+    assert.doesNotMatch(logSince.output, /initial commit/);
+
+    // 4. blame with line range
+    const blame = await tools.changes({ blame: true, path: "app.js", start_line: 1, end_line: 3 }, AbortSignal.timeout(10_000));
+    assert.match(blame.output, /^1 \| [0-9a-f]{8} \| \d{4}-\d{2}-\d{2} \| Test Author \| line 1$/m);
+    assert.match(blame.output, /^2 \| [0-9a-f]{8} \| \d{4}-\d{2}-\d{2} \| Test Author \| line 2 changed$/m);
+
+    // 5. blame without path & invalid/flag base refs fail cleanly
+    await assert.rejects(tools.changes({ blame: true }, AbortSignal.timeout(10_000)), /blame needs a file path/);
+    await assert.rejects(tools.changes({ base: "--no-index" }, AbortSignal.timeout(10_000)), /isn't a valid git/);
+    await assert.rejects(tools.changes({ base: "no-such-branch-xyz" }, AbortSignal.timeout(10_000)), /isn't a valid git/);
+  } finally { done(); }
+});
+
+test("per-chat scratch folder: lazy creation, no approval inside scratch, guards stay active, and chat deletion cleans only that chat", async () => {
+  const { top, done } = workspace("scratch");
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), "solder-scratch-store-"));
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: store }, subscriptions: [] }));
+  tools.roots = () => [top];
+  /** @type {any} */ (tools)._pruned = Date.now();
+  try {
+    const scratch1 = tools.scratchPath("chat-1");
+    const scratch2 = tools.scratchPath("chat-2");
+    assert.equal(fs.existsSync(scratch1), false, "lazily created only on first write");
+    tools.scratchDir = scratch1;
+
+    const draft = path.join(scratch1, "query.sql");
+    const other = path.join(scratch2, "other.sql");
+    assert.equal(tools.needsApproval("write_file", { path: draft, content: "SELECT 1;" }), null, "write inside own scratch needs no approval");
+    assert.equal(tools.needsApproval("read_file", { path: draft }), null, "read inside own scratch needs no approval");
+    assert.match(String(tools.needsApproval("write_file", { path: other, content: "x" })), /outside the workspace/, "another chat's scratch still asks");
+    assert.match(String(tools.needsApproval("write_file", { path: path.join(scratch1, "AGENTS.md"), content: "x" })), /rules/, "instruction files inside scratch still ask");
+    assert.match(String(tools.needsApproval("write_file", { path: path.join(scratch1, ".vscode", "tasks.json"), content: "{}" })), /make programs run/, "program-running files inside scratch still ask");
+
+    // Lazily writes inside scratch without touching workspace git
+    const written = await tools.writeFile({ path: draft, content: "SELECT 1;\n" }, { id: "chat-1" });
+    assert.equal(written.change.created, true);
+    assert.equal(fs.readFileSync(draft, "utf8"), "SELECT 1;\n");
+
+    // Creating a file in chat-2 scratch and deleting chat-1 must leave chat-2 intact
+    fs.mkdirSync(scratch2, { recursive: true });
+    fs.writeFileSync(other, "SELECT 2;\n");
+    tools.removeScratch("chat-1");
+    assert.equal(fs.existsSync(scratch1), false, "chat-1 scratch removed on delete");
+    assert.equal(fs.existsSync(other), true, "chat-2 scratch untouched");
+    // Cannot remove the scratch root itself via remove_item
+    tools.scratchDir = scratch2;
+    await assert.rejects(tools.removeItem({ path: scratch2 }, { id: "chat-2" }), ToolError);
+  } finally {
+    fs.rmSync(store, { recursive: true, force: true });
+    done();
+  }
 });
