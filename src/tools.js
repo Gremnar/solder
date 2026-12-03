@@ -14,7 +14,7 @@ const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { StringDecoder } = require("node:string_decoder");
 const { RESULTS, TEXTS } = require("./prompt.js");
-const { DocsIndex, EmbedBudget, EmbedCache, meaningFloor, available: docsAvailable, documentText, isOffice, loose, SIGNED, signatureBlocks, decodeText } = require("./docs.js");
+const { DocsIndex, EmbedBudget, EmbedCache, meaningFloor, available: docsAvailable, documentText, isOffice, isSqlite, sqliteOverview, loose, SIGNED, signatureBlocks, decodeText, isWindows1252, encodeWindows1252 } = require("./docs.js");
 const skills = require("./skills.js");
 const { describe } = require("./review.js");
 const { textKind, textOutline, outlineLines, definedIn } = require("./outline.js");
@@ -387,6 +387,12 @@ class WorkspaceTools {
       if (text === null) throw new ToolError(RESULTS.notText(file.shown));
       const all = text.split(/\r\n|\r|\n/);
       document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => text };
+    } else if (isSqlite(file.full)) {
+      // SQLite databases opened read-only: schemas, row counts, and sample rows.
+      const text = sqliteOverview(file.full);
+      if (text === null) throw new ToolError(RESULTS.notText(file.shown));
+      const all = text.split(/\r\n|\r|\n/);
+      document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => text };
     } else {
       try {
         document = await vscode.workspace.openTextDocument(file.uri);
@@ -394,8 +400,15 @@ class WorkspaceTools {
         throw new ToolError(RESULTS.notText(file.shown));
       }
       // VS Code's copy can be behind the disk without knowing (a network drive's changes often don't reach its
-      // watcher): then what's read is the disk's, with nothing written and nothing reloaded.
-      const fresh = diskTextIfNewer(/** @type {any} */ (document), file.full);
+      // watcher): then what's read is the disk's, with nothing written and nothing reloaded. Also decode legacy
+      // Windows-1252 files cleanly if VS Code opened them as UTF-8 with replacement glyphs.
+      let fresh = diskTextIfNewer(/** @type {any} */ (document), file.full);
+      if (fresh === null && !/** @type {any} */ (document).isDirty && document.getText().includes("\uFFFD")) {
+        try {
+          const raw = fs.readFileSync(file.full);
+          if (isWindows1252(raw)) fresh = decodeText(raw);
+        } catch { /* keep VS Code's copy */ }
+      }
       if (fresh !== null) {
         const all = fresh.split(/\r\n|\r|\n/);
         document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => fresh };
@@ -2924,12 +2937,13 @@ function withoutSignatureLines(diff) {
   }
   return out.join("\n");
 }
-const SIGNATURE_LINE = /^[ +-]\s*(?:#|''|\/\/) [A-Za-z0-9+/=]{16,}\s*$/;
+const SIGNATURE_LINE = /^[ +-]\s*(?:(?:#|''|\/\/)\s+[A-Za-z0-9+/=]{16,}|<!--\s*[A-Za-z0-9+/=]{16,}\s*-->)\s*$/;
 
 /** Whether `full` is `folder` or inside it. @param {string} full @param {string} folder */
 /**
  * New text, written as an existing file was: the same byte-order mark and encoding (UTF-8, UTF-8 with BOM, UTF-16 LE
- * or BE), and its line endings when it used CRLF throughout. @param {Buffer} raw the file as it was
+ * or BE, or legacy Windows-1252 when the new text fits in it), and its line endings when it used CRLF throughout.
+ * @param {Buffer} raw the file as it was
  * @param {string | null} previous its text @param {string} text the new text @returns {Buffer}
  */
 function encodedLike(raw, previous, text) {
@@ -2942,6 +2956,10 @@ function encodedLike(raw, previous, text) {
     return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
   }
   const bom = raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
+  if (!bom && isWindows1252(raw)) {
+    const cp = encodeWindows1252(body);
+    if (cp !== null) return cp;
+  }
   return Buffer.concat([bom ? Buffer.from([0xef, 0xbb, 0xbf]) : Buffer.alloc(0), Buffer.from(body, "utf8")]);
 }
 

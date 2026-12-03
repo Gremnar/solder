@@ -252,3 +252,60 @@ test("Office extraction fixes: Word nested textbox <w:p>, Excel sparse columns +
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test(".ps1xml Authenticode signature folding, Windows-1252 decoding/round-trip, and read-only SQLite overview", () => {
+  // 1. .ps1xml XML-comment Authenticode signature folding.
+  const xml = [
+    "<Configuration><ViewDefinitions /></Configuration>",
+    "<!-- SIG # Begin signature block -->",
+    "<!-- MIIEowYJKoZIhvcNAQcCoIIElDCCBJACAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB -->",
+    "<!-- gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR -->",
+    "<!-- SIG # End signature block -->",
+  ].join("\n");
+  assert.equal(docs.SIGNED.test(xml), true);
+  assert.deepEqual(docs.signatureBlocks(xml.split("\n")), [[2, 3]]);
+  const stripped = docs.withoutSignatures(xml);
+  assert.ok(stripped.includes("<Configuration>") && stripped.includes("Begin signature block") && !stripped.includes("MIIEow"));
+
+  // 2. Legacy Windows-1252 / ANSI bytes decode losslessly (no U+FFFD) and round-trip cleanly.
+  // Bytes: "Cost: " + 0xA3 (£) + "10 " + 0x97 (—) + " 20" + 0xB0 (°) + "C " + 0x93 (“) + "ok" + 0x94 (”)
+  const ansiBytes = Buffer.from([0x43, 0x6f, 0x73, 0x74, 0x3a, 0x20, 0xa3, 0x31, 0x30, 0x20, 0x97, 0x20, 0x32, 0x30, 0xb0, 0x43, 0x20, 0x93, 0x6f, 0x6b, 0x94]);
+  assert.equal(docs.isWindows1252(ansiBytes), true);
+  assert.equal(docs.isWindows1252(Buffer.from("plain utf8 — ✓", "utf8")), false);
+  const decoded = docs.decodeText(ansiBytes);
+  assert.equal(decoded, "Cost: £10 — 20°C “ok”");
+  assert.ok(!decoded.includes("\uFFFD"));
+  const reencoded = docs.encodeWindows1252(decoded);
+  assert.ok(reencoded && reencoded.equals(ansiBytes), "exact Windows-1252 round-trip");
+  assert.equal(docs.encodeWindows1252("has checkmark ✓"), null, "non-CP1252 char signals UTF-8 upgrade");
+
+  // 3. Read-only SQLite auto-inspection: magic header check, schema + row count + sample rows + blobs/NULL.
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-db-"));
+  try {
+    const fakeDb = path.join(base, "fake.db");
+    fs.writeFileSync(fakeDb, "not a sqlite database");
+    assert.equal(docs.isSqlite(fakeDb), false);
+    if (docs.available()) {
+      const { DatabaseSync } = require("node:sqlite");
+      const dbPath = path.join(base, "app.sqlite");
+      const db = new DatabaseSync(dbPath);
+      db.exec("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, note TEXT, raw BLOB);");
+      db.exec("CREATE VIEW active_users AS SELECT id, name FROM users WHERE note IS NOT NULL;");
+      db.exec("INSERT INTO users VALUES (1, 'Alice', 'hi', X'deadbeef'), (2, 'Bob', NULL, NULL);");
+      db.close();
+      assert.equal(docs.isSqlite(dbPath), true);
+      const beforeStat = fs.statSync(dbPath);
+      const text = docs.sqliteOverview(dbPath);
+      assert.ok(text);
+      assert.match(text, /## table users · 2 rows/);
+      assert.match(text, /CREATE TABLE users/);
+      assert.match(text, /id \| name \| note \| raw/);
+      assert.match(text, /1 \| Alice \| hi \| <4 bytes>/);
+      assert.match(text, /2 \| Bob \| NULL \| NULL/);
+      assert.match(text, /## view active_users · 1 row/);
+      assert.equal(fs.statSync(dbPath).mtimeMs, beforeStat.mtimeMs, "read-only inspection did not modify DB");
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

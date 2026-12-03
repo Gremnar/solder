@@ -18,6 +18,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
 const crypto = require("node:crypto");
+const { pathToFileURL } = require("node:url");
 
 const SECTION_CHARS = 1_400;
 const MAX_FOLDER_FILES = 20_000;
@@ -133,13 +134,13 @@ async function documentText(full) {
 }
 
 /**
- * Code-signing blocks (Authenticode), as PowerShell, VBScript and JScript files carry them: a begin line, about
- * 100 to 200 lines of base64, an end line. Several thousand tokens the model can do nothing with.
+ * Code-signing blocks (Authenticode), as PowerShell (.ps1/.ps1xml), VBScript and JScript files carry them:
+ * a begin line, about 100 to 200 lines of base64, an end line. Several thousand tokens the model can do nothing with.
  */
-const SIGNATURE_BEGIN = /^\s*(#|''|\/\/) SIG \1 Begin signature block\s*$/;
-const SIGNATURE_END = /^\s*(#|''|\/\/) SIG \1 End signature block\s*$/;
+const SIGNATURE_BEGIN = /^\s*(?:(#|''|\/\/) SIG \1 Begin signature block|<!--\s*SIG # Begin signature block\s*-->)\s*$/i;
+const SIGNATURE_END = /^\s*(?:(#|''|\/\/) SIG \1 End signature block|<!--\s*SIG # End signature block\s*-->)\s*$/i;
 /** A quick test before looking line by line. */
-const SIGNED = /SIG (?:#|''|\/\/) Begin signature block/;
+const SIGNED = /SIG (?:#|''|\/\/) Begin signature block/i;
 
 /**
  * The signature blocks' contents, between their begin and end lines: [first, last] line indexes (0-based).
@@ -169,15 +170,160 @@ function isOffice(full) {
   return OFFICE.has(path.extname(full).toLowerCase());
 }
 
-/** Bytes as text: UTF-16 with a BOM, else UTF-8; null for binary (a NUL early on). @param {Buffer} data */
+/** SQLite 3 magic header (16 bytes). */
+const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "ascii");
+const SQLITE_SAMPLE_ROWS = 5;
+const SQLITE_MAX_TABLES = 60;
+const SQLITE_MAX_CELL_CHARS = 200;
+
+/** Whether `full` begins with the SQLite 3 magic header (independent of extension). @param {string} full */
+function isSqlite(full) {
+  let fd = -1;
+  try {
+    fd = fs.openSync(full, "r");
+    const head = Buffer.alloc(SQLITE_HEADER.length);
+    const n = fs.readSync(fd, head, 0, head.length, 0);
+    return n === SQLITE_HEADER.length && head.equals(SQLITE_HEADER);
+  } catch {
+    return false;
+  } finally {
+    if (fd >= 0) try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+/** @param {string} name */
+const quoteSqliteIdent = (name) => `"${String(name).replace(/"/g, '""')}"`;
+
+/** @param {unknown} value */
+function formatSqliteCell(value) {
+  if (value === null || value === undefined) return "NULL";
+  if (value instanceof Uint8Array) return `<${value.length.toLocaleString("en-US")} bytes>`;
+  const text = String(value).replace(/[\r\n]+/g, " ");
+  return text.length <= SQLITE_MAX_CELL_CHARS ? text : text.slice(0, SQLITE_MAX_CELL_CHARS) + "…";
+}
+
+/**
+ * Read-only overview of a SQLite 3 database: each table and view's schema, row count, and first few rows.
+ * Uses Node's built-in `node:sqlite` opened read-only (falling back to `?mode=ro&immutable=1` for WAL files
+ * on read-only shares). Returns null when `node:sqlite` is unavailable or the file cannot be opened.
+ * @param {string} full @returns {string | null}
+ */
+function sqliteOverview(full) {
+  if (!available()) return null;
+  const { DatabaseSync } = require("node:sqlite");
+  /** @type {any} */
+  let db = null;
+  const uri = pathToFileURL(path.resolve(full)).href + "?mode=ro&immutable=1";
+  for (const target of [full, uri]) {
+    try {
+      db = new DatabaseSync(target, { readOnly: true });
+      db.exec("PRAGMA query_only = ON;");
+      db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
+      break;
+    } catch {
+      if (db) try { db.close(); } catch { /* ignore */ }
+      db = null;
+    }
+  }
+  if (!db) return null;
+  try {
+    const objects = /** @type {{type: string, name: string, sql: string | null}[]} */ (
+      db.prepare("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name").all()
+    );
+    if (!objects.length) return "The database has no tables.";
+    const shown = objects.slice(0, SQLITE_MAX_TABLES);
+    const parts = [`The database has ${objects.length} table${objects.length === 1 ? "" : "s"}/view${objects.length === 1 ? "" : "s"} (read-only):`];
+    for (const obj of shown) {
+      const ident = quoteSqliteIdent(obj.name);
+      let size = "";
+      /** @type {string[]} */
+      let sample = [];
+      try {
+        const row = /** @type {any} */ (db.prepare(`SELECT count(*) AS n FROM ${ident}`).get());
+        const count = Number(row?.n) || 0;
+        size = `${count.toLocaleString("en-US")} row${count === 1 ? "" : "s"}`;
+        if (count > 0) {
+          const stmt = db.prepare(`SELECT * FROM ${ident} LIMIT ${SQLITE_SAMPLE_ROWS}`);
+          const rows = /** @type {Record<string, unknown>[]} */ (stmt.all());
+          const cols = typeof stmt.columns === "function"
+            ? stmt.columns().map((/** @type {any} */ c) => String(c.name))
+            : (rows[0] ? Object.keys(rows[0]) : []);
+          if (cols.length) {
+            sample = [
+              `First ${Math.min(count, rows.length)}:`,
+              cols.join(" | "),
+              ...rows.map((r) => cols.map((c) => formatSqliteCell(r[c])).join(" | ")),
+            ];
+          }
+        }
+      } catch (error) {
+        size = `can't be read here (${error instanceof Error ? error.message : String(error)})`;
+      }
+      parts.push(`\n## ${obj.type} ${obj.name} · ${size}`);
+      if (obj.sql) parts.push(String(obj.sql).trim());
+      if (sample.length) parts.push(...sample);
+    }
+    if (objects.length > shown.length) {
+      parts.push(`\n… and ${objects.length - shown.length} more table(s)/view(s) not shown.`);
+    }
+    return parts.join("\n");
+  } catch {
+    return null;
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+/** Windows-1252 mapping for bytes 0x80-0x9F (0x00-0x7F and 0xA0-0xFF match Unicode 1:1; the 5 undefined gaps keep their code point). */
+const CP1252_HIGH = "\u20AC\x81\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\x8D\u017D\x8F\x90\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\x9D\u017E\u0178";
+/** @type {Map<number, number>} */
+const CP1252_REVERSE = new Map(Array.from(CP1252_HIGH, (ch, i) => [ch.charCodeAt(0), 0x80 + i]));
+
+/** Decode raw bytes as Windows-1252 without ICU dependency (lossless round-trip for legacy ANSI files). @param {Buffer} data */
+function decodeWindows1252(data) {
+  let out = "";
+  for (let i = 0; i < data.length; i++) {
+    const b = data[i];
+    out += b >= 0x80 && b <= 0x9f ? CP1252_HIGH[b - 0x80] : String.fromCharCode(b);
+  }
+  return out;
+}
+
+/** Encode text as Windows-1252, or return null if any character cannot be represented in Windows-1252. @param {string} text */
+function encodeWindows1252(text) {
+  const bytes = Buffer.allocUnsafe(text.length);
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f || (code >= 0xa0 && code <= 0xff)) { bytes[i] = code; continue; }
+    const mapped = CP1252_REVERSE.get(code);
+    if (mapped === undefined) return null;
+    bytes[i] = mapped;
+  }
+  return bytes;
+}
+
+/** Whether raw bytes are legacy single-byte Windows-1252 (not UTF-16, not binary, and invalid UTF-8). @param {Buffer} data */
+function isWindows1252(data) {
+  if (!data || !data.length) return false;
+  if ((data[0] === 0xff && data[1] === 0xfe) || (data[0] === 0xfe && data[1] === 0xff)) return false;
+  if (data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf) return false;
+  if (data.subarray(0, 8192).includes(0)) return false;
+  try { new TextDecoder("utf-8", { fatal: true }).decode(data); return false; } catch { return true; }
+}
+
+/** Bytes as text: UTF-16 with a BOM, else strict UTF-8, else Windows-1252; null for binary (a NUL early on). @param {Buffer} data */
 function decodeText(data) {
   try {
     if (data[0] === 0xff && data[1] === 0xfe) return new TextDecoder("utf-16le").decode(data.subarray(2));
     if (data[0] === 0xfe && data[1] === 0xff) return new TextDecoder("utf-16be").decode(data.subarray(2));
   } catch { return null; }
   if (data.subarray(0, 8192).includes(0)) return null;
-  const text = new TextDecoder("utf-8").decode(data);
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  } catch {
+    return decodeWindows1252(data);
+  }
 }
 
 /**
@@ -1537,5 +1683,5 @@ class EmbedBudget {
   }
 }
 
-module.exports = { DocsIndex, available, documentText, isOffice, decodeText, SIGNED, signatureBlocks, withoutSignatures, unzip, officeText, sections, queryTerms,
+module.exports = { DocsIndex, available, documentText, isOffice, isSqlite, sqliteOverview, decodeText, isWindows1252, encodeWindows1252, SIGNED, signatureBlocks, withoutSignatures, unzip, officeText, sections, queryTerms,
   matchQuery, loose, SECTION_CHARS, MAX_FOLDER_FILES, EmbedBudget, utcDay, EmbedCache, PassagesHash, packShared, unpackShared, meaningFloor, MEANING_FLOOR };

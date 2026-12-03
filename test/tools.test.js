@@ -809,3 +809,36 @@ test("namedPaths parses outline headers; nestedAgents avoids self-duplication; r
     fs.rmSync(top, { recursive: true, force: true });
   }
 });
+
+test("Batch 2 tools: encodedLike preserves Windows-1252 (and upgrades cleanly on Unicode), readFile inspects SQLite read-only", async () => {
+  const { WorkspaceTools, encodedLike } = require("../src/tools.js");
+  const { available, decodeText } = require("../src/docs.js");
+  // Windows-1252 round-trip via encodedLike: "Val — 1\r\n" -> stays CP1252 when compatible, upgrades to UTF-8 on ✓.
+  const rawAnsi = Buffer.from([0x56, 0x61, 0x6c, 0x20, 0x97, 0x20, 0x31, 0x0d, 0x0a]);
+  const prev = decodeText(rawAnsi);
+  assert.equal(prev, "Val — 1\r\n");
+  const keptAnsi = encodedLike(rawAnsi, prev, "Val — 2\n");
+  assert.deepEqual(keptAnsi, Buffer.from([0x56, 0x61, 0x6c, 0x20, 0x97, 0x20, 0x32, 0x0d, 0x0a]));
+  const upgraded = encodedLike(rawAnsi, prev, "Val ✓ 2\n");
+  assert.equal(upgraded.toString("utf8"), "Val ✓ 2\r\n");
+
+  // readFile automatically opens a SQLite DB read-only and returns numbered schema + sample rows.
+  if (available()) {
+    const { DatabaseSync } = require("node:sqlite");
+    const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-read-db-"));
+    try {
+      const dbPath = path.join(top, "data.db");
+      const db = new DatabaseSync(dbPath);
+      db.exec("CREATE TABLE jobs(id INTEGER, status TEXT); INSERT INTO jobs VALUES (1, 'done'), (2, 'queued');");
+      db.close();
+      const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+      tools.roots = () => [top];
+      const read = await tools.readFile({ path: "data.db" }, {});
+      assert.match(read.output, /## table jobs · 2 rows/);
+      assert.match(read.output, /1 \| done/);
+      assert.match(read.summary, /^Read data\.db · /);
+    } finally {
+      fs.rmSync(top, { recursive: true, force: true });
+    }
+  }
+});
