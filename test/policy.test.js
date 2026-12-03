@@ -163,3 +163,15 @@ test("reg.exe: a key that isn't there is no policy; one that can't be exported f
       process.env.TMP = tmp;
     }
   });
+
+test("NotifyWhenAway policy enforces 0 or 1 and locks the setting", async () => {
+  const off = await policyWith({ NotifyWhenAway: 0 });
+  assert.equal(off.locked("notifyWhenAway"), true);
+  assert.equal(off.wrap({ get: () => true }).get("notifyWhenAway", true), 0);
+  const on = await policyWith({ NotifyWhenAway: 1 });
+  assert.equal(on.locked("notifyWhenAway"), true);
+  assert.equal(on.wrap({ get: () => false }).get("notifyWhenAway", true), 1);
+  const none = await policyWith({});
+  assert.equal(none.locked("notifyWhenAway"), false);
+  assert.equal(none.wrap({ get: (_k, d) => d }).get("notifyWhenAway", true), true);
+});

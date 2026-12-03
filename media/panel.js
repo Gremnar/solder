@@ -511,6 +511,11 @@
         `<div class="hint">Used when no model has been moved above: models whose id matches are Tool models, the rest Assist models.</div>` +
         label("Assist session field", "assistSessionBlock", saved("assistSessionBlock")) + `<input class="field" id="sf-assistSessionBlock" data-field="assistSessionBlock" spellcheck="false" placeholder="Empty: no sessions" value="${escape(s.assistSessionBlock)}">` +
         `<div class="hint">Only if your gateway keeps Assist conversations in a session: the name of the field its answers carry it in (your gateway's admin knows it). Empty, Solder sends the whole conversation each time. Short names for models are set in <button class="link" data-sact="vscodeSettings">VS Code's settings</button>.</div></details>`) +
+      section("Notifications",
+        `<div class="field-label" id="sf-notifyWhenAway-label"><span>Notify when away</span>${orgMark("notifyWhenAway")}${saved("notifyWhenAway")}</div>` +
+        `<div class="segs" role="group" aria-labelledby="sf-notifyWhenAway-label">` +
+        [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.notifyWhenAway === value ? " on" : ""}" data-sfield="notifyWhenAway" data-value="${value}" aria-pressed="${s.notifyWhenAway === value}">${text}</button>`).join("") + `</div>` +
+        `<div class="hint">Show a VS Code notification when a reply finishes, fails, or needs approval while VS Code isn't focused or Solder's side bar is hidden.</div>`) +
       section("Storage",
         label("Undo's storage limit (GB)", "storageLimit", saved("storageLimit")) + `<input class="field" id="sf-storageLimit" data-field="storageLimit" type="number" min="0.1" step="0.5" value="${s.storageLimit}">` +
         `<div class="hint">The most disk space the backups behind Review and Undo may use. Past it, the oldest go first.</div>`),

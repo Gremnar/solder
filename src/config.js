@@ -21,6 +21,12 @@ function readOnly() {
   return typeof value === "number" ? value !== 0 : value !== false;
 }
 
+/** Whether Solder shows a VS Code notification when a reply finishes, fails, or needs approval while you're away. */
+function notifyWhenAway() {
+  const value = config().get("notifyWhenAway", true);
+  return typeof value === "number" ? value !== 0 : value !== false;
+}
+
 /** Turns changes on (read-only mode off), unless the organization sets it. @returns {Promise<boolean>} whether it could */
 async function allowChanges() {
   if (policy.locked("readOnly")) return false;
@@ -43,4 +49,4 @@ function modelAllowed() {
   try { const pattern = new RegExp(filter, "i"); return (id) => pattern.test(id); } catch { return () => false; }
 }
 
-module.exports = { config, policy, readOnly, allowChanges, modelAllowed, MODEL_FILTER_BROKEN };
+module.exports = { config, policy, readOnly, notifyWhenAway, allowChanges, modelAllowed, MODEL_FILTER_BROKEN };

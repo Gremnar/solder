@@ -5,7 +5,7 @@
  * API key (secret storage) and the docs index's state, so the everyday ones are a click away.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway } = require("./config.js");
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
@@ -113,11 +113,12 @@ class SettingsScreen {
         assistModels: config.get("assistModels", []) || [] }) === "assist" })),
       kindsListed: (config.get("assistModels", []) || []).length > 0,
       storageLimit: Number(config.get("storageLimitGB", 5)),
+      notifyWhenAway: notifyWhenAway() ? "on" : "off",
       // What the organisation enforces: those fields are shown locked.
       locked: Object.fromEntries([["endpoint", "endpoint"], ["model", "model"], ["effort", "effort"], ["rules", "rules"], ["instructionFiles", "instructionFiles"],
         ["compactAt", "compactAtTokens"], ["maxRounds", "maxRounds"], ["assistMaxRounds", "assistMaxRounds"], ["assistCarryTokens", "assistCarryTokens"], ["docsSearch", "docsSearch"], ["embeddingModel", "embeddingModel"], ["embedBudget", "embedDailyBudget"], ["embedRate", "embedTokensPerMinute"], ["embeddingsCache", "embeddingsCache"], ["modelFilter", "modelFilter"],
         ["toolModels", "toolModels"], ["assistSessionBlock", "assistSessionBlock"], ["kinds", "assistModels"], ["storageLimit", "storageLimitGB"],
-        ["access", "readOnly"]]
+        ["access", "readOnly"], ["notifyWhenAway", "notifyWhenAway"]]
         .map(([field, name]) => [field, policy.locked(name)])),
       orgDocs: policy.orgDocs(), docsLocked: policy.locked("docsFolders"), orgRules: policy.orgRules, policyError: policy.error,
       version: String(this.context.extension?.packageJSON?.version ?? ""),
@@ -242,6 +243,8 @@ class SettingsScreen {
           const n = Number(value);
           if (!Number.isFinite(n) || n < 0.1) { note("The storage limit needs to be 0.1 GB or more.", "bad"); return; }
           await save("storageLimitGB", n, field);
+        } else if (field === "notifyWhenAway" && ["on", "off"].includes(value)) {
+          await save("notifyWhenAway", value === "on", field);
         }
         return;
       }

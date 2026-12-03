@@ -103,6 +103,13 @@ Send feedback only opens the user's own email app with the address filled in; So
 
 Enabled: feedback goes to this address. If it isn't a usable email address, Send feedback says so and opens nothing: it never falls back to Solder's own address. The same happens while your policy can't be read.
 Not configured: feedback goes to Solder's support address.</string>
+
+      <string id="NotifyWhenAway">Notify when away</string>
+      <string id="NotifyWhenAway_Help">Show a VS Code notification when a reply finishes, fails, or waits for approval while VS Code isn't focused or Solder's side bar is hidden.
+
+Enabled: notifications are always on and users can't turn them off.
+Disabled: notifications are always off and users can't turn them on.
+Not configured: notifications are on by default and each user can turn them off in Settings.</string>
     </stringTable>
     <presentationTable>
       <presentation id="Endpoint"><textBox refId="Endpoint"><label>Gateway address:</label></textBox></presentation>

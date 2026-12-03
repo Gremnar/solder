@@ -5,7 +5,7 @@
  * no truth: it renders the state posted here (rebuilt from the saved chat) plus streamed text.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, allowChanges, modelAllowed, MODEL_FILTER_BROKEN } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway, allowChanges, modelAllowed, MODEL_FILTER_BROKEN } = require("./config.js");
 const { laneOf, assistTwin, toolTwin, bestModel } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW, MAX_IMAGE_BYTES, fromDataUrl, keepImage, imageUrl, pruneImages, imageLabel } = require("./images.js");
 const fs = require("node:fs");
@@ -1362,6 +1362,8 @@ class SolderPanel {
           // You're reading another chat: a banner there, and a notification (the task waits for you).
           vscode.window.showInformationMessage(`Solder is waiting for your approval in "${this.runChat?.title ?? "another chat"}".`, "Go back")
             .then((pick) => { if (pick) this.onMessage({ type: "open", id: event.chat }); });
+        } else {
+          this.notifyAway("approval", event.chat, this.runChat?.title || this.chat.title);
         }
         break;
       case "approval-done": this.approvals = this.approvals.filter((a) => a.id !== event.id); break;
@@ -1389,10 +1391,14 @@ class SolderPanel {
         break;
       case "error": this.error = { message: event.message, resumable: event.resumable, exhausted: event.exhausted, switchTo: this.switchOffer(event) }; this.errorChat = event.chat;
         if (event.credits) { this.credits = event.credits; this.updateStatusBar(); } // a used-up allowance shows as 0 left
+        this.notifyAway("error", event.chat, this.runChat?.title || this.chat.title, String(event.message || "").slice(0, 140));
         break;
       case "stopped": this.error = { message: "Stopped.", resumable: true, stopped: true }; this.errorChat = event.chat; break;
       // The step limit is a pause Solder chose, not a failure: Continue or Stop here.
-      case "done": if (event.limit) { this.error = { message: `Paused after ${event.limit} steps, the limit for one message. The work so far is saved.`, resumable: true, paused: true }; this.errorChat = event.chat; } break;
+      case "done":
+        if (event.limit) { this.error = { message: `Paused after ${event.limit} steps, the limit for one message. The work so far is saved.`, resumable: true, paused: true }; this.errorChat = event.chat; }
+        this.notifyAway("done", event.chat, this.runChat?.title || this.chat.title, event.limit ? `paused after ${event.limit} steps` : "");
+        break;
       case "steer-unsent":
         // Typed while it worked but never delivered: the next message (after a Stop, back into the box instead).
         if (event.send) { setImmediate(() => this.sendQueued(event)); return; }
@@ -2234,6 +2240,29 @@ class SolderPanel {
   }
 
   // ------------------------------------------------------------------- posting --
+
+  /** Whether the user is away from Solder (VS Code unfocused or Solder's side bar hidden). */
+  isAwayForNotify() {
+    return vscode.window.state?.focused === false || this.view?.visible === false;
+  }
+
+  /**
+   * Show a VS Code notification when a reply finishes, fails, or pauses for approval while away (and enabled).
+   * @param {"approval" | "done" | "error"} kind @param {string} chatId @param {string} title @param {string} [detail]
+   */
+  notifyAway(kind, chatId, title, detail = "") {
+    if (!notifyWhenAway() || !this.isAwayForNotify()) return;
+    const name = title || "a chat";
+    const text = kind === "approval" ? `Solder is waiting for your approval in "${name}".`
+      : kind === "error" ? `Solder hit a problem in "${name}"${detail ? `: ${detail}` : ""}.`
+      : detail ? `Solder ${detail} in "${name}".` : `Solder finished in "${name}".`;
+    const show = kind === "error" ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+    Promise.resolve(show(text, "Open Solder")).then((pick) => {
+      if (!pick) return;
+      vscode.commands.executeCommand("solder.focus");
+      if (chatId && chatId !== this.chat.id) this.onMessage({ type: "open", id: chatId });
+    }, () => {});
+  }
 
   /** Whether a task is running in a chat other than the one shown. */
   awayBusy() {
