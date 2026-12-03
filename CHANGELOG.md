@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.22 (2026-12-02)
+
+- **Pet animation pacing & mid-turn failure feedback.** Each distinct activity on the pet (`reading`, `searching`, `writing`) now holds for at least 1.6 s (queued up to three beats) so fast reads, searches, and edits are clearly visible before returning to thinking or done, while urgent states (approval cards, fatal errors, Stop) still preempt immediately. Real mid-turn step failures (excluding declined, skipped, or stopped steps) briefly flash red on the working status line with plain-English wording and trigger the pet's error reaction before carrying on.
+- **Search past chats & live status dots.** The chats dropdown now includes a search bar that filters titles immediately and searches across past user messages, answers, and step summaries (never raw tool output) with match snippets, plus colored status dots for chats that are working, waiting for approval, or finished/failed while you were looking elsewhere.
+- **Notify when away.** On by default (toggle under **Settings → Advanced → Notifications**, and enforceable via Group Policy / Intune `NotifyWhenAway`): shows a VS Code notification with an **Open Solder** action when a reply finishes, pauses at the step limit, fails, or needs approval while VS Code isn't focused or Solder's side bar is hidden.
+- **Code-block `Save` & Markdown table `Copy for Excel`.** Fenced code blocks now offer **Save** beside **Copy** (and **Paste in terminal** on shell blocks) using VS Code's native Save dialog, and rendered Markdown tables offer **Copy for Excel** (tab-separated values).
+- **Adaptive cache-discount Tool trimming.** Solder now watches response rate-limit headers against reported `cached_tokens` to detect whether your gateway discounts cached prompt tokens, keeping tight trimming (`12k / 2k`) on uncached gateways and automatically widening earlier-turn retention (`30k / 10k`) when a real discount is measured.
+- **Files, SQLite & Assist parser improvements.**
+  - `read_file` automatically opens SQLite databases (`.db`, `.sqlite`, etc.) read-only via Node's built-in `node:sqlite` and shows table/view schemas, row counts, and sample rows.
+  - Lossless legacy Windows-1252 / ANSI file decoding and write preservation (upgrading cleanly to UTF-8 only when new non-ANSI characters are added, instead of introducing replacement characters).
+  - `.ps1xml` XML-comment Authenticode signature blocks (`<!-- SIG # Begin signature block -->`) are now folded across `read_file`, docs indexing, and `changes` diffs.
+  - Assist parser fallback for Python-style `tool_code` function calls (`read_file(...)` / `print(default_api.read_file(...))`) inside fenced tool blocks without mistaking ordinary Python code in answers for tool calls.
+
 ## 0.3.21 (2026-12-01)
 
 - **Substantially fewer tokens on both lanes.** Earlier completed turns no longer carry large raw file dumps, repeated `changes` or `symbols` outlines, or resolved `edit_file` error dumps into every later step, and completed Tool turns drop their internal thinking signatures once a turn finishes (keeping them whenever a turn is still open or paused). On Assist models, cold-start carry-overs after a lane switch or session reset now shorten older results first instead of sending the whole raw transcript, and dead or idle sessions recover without extra 502 retries.
