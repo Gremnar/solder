@@ -245,6 +245,11 @@ complete, use short headings and bullet points, and reply with only the summary.
   titleRequest: (/** @type {string} */ excerpt) => "Give a short title, two to four words, for a chat that begins like \
 this. Reply with only the title, without quotes.\n\n" + excerpt,
   compactionSystem: "You write concise, complete summaries of coding conversations.",
+  commitMessageSystem: "You write concise, accurate git commit messages from diffs. Reply with only the commit message, no markdown fences or commentary.",
+  commitMessageRequest: (/** @type {string} */ diff, /** @type {boolean} */ staged) =>
+    `Write a clear, concise git commit message for these ${staged ? "staged" : "uncommitted"} changes. ` +
+    "Use a short imperative subject line (under 72 characters); add a blank line and 2–4 short bullet points only if the diff spans multiple distinct changes. " +
+    "Reply with only the commit message, without quotes or code fences.\n\n" + diff,
 };
 
 /** The tools' results and errors (src/tools.js). An error reaches the model as "Error: " + the text. */

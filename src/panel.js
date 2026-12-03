@@ -16,7 +16,7 @@ const { bracesBalance } = require("./paste.js");
 const { createCapture, boundedAppend, boundedText, truncateOutput, formatTerminalText, terminalLabel } = require("./terminal.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
-const { systemPrompt, toolDefinitions, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT } = require("./prompt.js");
+const { systemPrompt, toolDefinitions, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
@@ -2072,6 +2072,130 @@ class SolderPanel {
     await this.send({ text, selection: true, editor, picked });
   }
 
+  /** Put keyboard focus in the composer input box. */
+  focusInput() {
+    this.view?.webview.postMessage({ type: "focusInput" });
+  }
+
+  /**
+   * From VS Code's lightbulb Quick Fix menu (`Ctrl+.` → "Fix with Solder"): grabs a tight window around the
+   * diagnostic(s), attaches them with the exact error text, and sends a fix request.
+   * @param {vscode.Uri} uri @param {vscode.Range} range @param {readonly vscode.Diagnostic[]} diagnostics
+   */
+  async fixDiagnostic(uri, range, diagnostics) {
+    if (!uri || uri.scheme !== "file") return;
+    let document;
+    try { document = await vscode.workspace.openTextDocument(uri); } catch { return; }
+    const relevant = (Array.isArray(diagnostics) && diagnostics.length ? diagnostics : vscode.languages.getDiagnostics(uri)
+      .filter((d) => d.severity <= vscode.DiagnosticSeverity.Warning && (!range || d.range.intersection(range))))
+      .filter((d) => d.severity <= vscode.DiagnosticSeverity.Warning);
+    if (!relevant.length) return;
+    this.useChat(this.chat);
+    const minLine = Math.min(...relevant.map((d) => d.range.start.line));
+    const maxLine = Math.max(...relevant.map((d) => d.range.end.line));
+    const firstLine = Math.max(0, minLine - 10);
+    const lastLine = Math.min(document.lineCount - 1, maxLine + 10);
+    const fullRange = new vscode.Range(firstLine, 0, lastLine, document.lineAt(lastLine).text.length);
+    let snippet = document.getText(fullRange);
+    if (snippet.length > MAX_SELECTION_CHARS) snippet = snippet.slice(0, MAX_SELECTION_CHARS) + CONTEXT.cutShort;
+    const shown = this.tools.shown(uri.fsPath);
+    const fence = fenceFor(snippet);
+    const picked = {
+      block: CONTEXT.selected(shown, firstLine + 1, lastLine + 1, document.languageId, snippet, fence),
+      chip: `${path.basename(shown)}:${firstLine + 1}–${lastLine + 1}`,
+    };
+    const lines = relevant.slice(0, 10).map((d) => `- line ${d.range.start.line + 1}: ${d.message.split("\n")[0]}` + (d.source ? ` (${d.source})` : ""));
+    await vscode.commands.executeCommand("solder.chat.focus");
+    await this.send({ text: `${SELECTION.fix}\n\n${SELECTION.problems(lines)}`, selection: true, picked });
+  }
+
+  /**
+   * Source Control "Generate commit message" action (`scm/title` or Command Palette): reads the staged diff
+   * (or working-tree diff if nothing is staged) via hardened `git`, asks the Assist twin when available (free on
+   * metered setups) else the configured model, and writes the message directly into VS Code's Git commit box.
+   * @param {any} [scmArg]
+   */
+  async generateCommitMessage(scmArg) {
+    try { policy.gate(); } catch (error) {
+      vscode.window.showWarningMessage(`Solder: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    const gitExt = vscode.extensions.getExtension("vscode.git");
+    if (gitExt && !gitExt.isActive) await gitExt.activate().catch(() => {});
+    const api = gitExt?.exports?.getAPI?.(1);
+    const repos = Array.isArray(api?.repositories) ? api.repositories : [];
+    const targetRoot = scmArg?.rootUri?.fsPath?.toLowerCase?.()
+      || vscode.window.activeTextEditor?.document?.uri?.fsPath?.toLowerCase?.()
+      || this.tools.root()?.toLowerCase?.() || "";
+    const repo = repos.find((/** @type {any} */ r) => r.rootUri?.fsPath && targetRoot && (targetRoot === r.rootUri.fsPath.toLowerCase() || targetRoot.startsWith(r.rootUri.fsPath.toLowerCase() + path.sep)))
+      || repos[0];
+    if (!repo?.rootUri?.fsPath) {
+      vscode.window.showInformationMessage("Solder: no Git repository found in this workspace.");
+      return;
+    }
+    const settings = this.settings();
+    if (!settings.endpoint) {
+      vscode.window.showInformationMessage("Solder isn't set up yet. Run Solder: Guided setup first.");
+      return;
+    }
+    if (!this.models.length) await this.refreshModels().catch(() => {});
+    const allowed = settings.modelAllowed;
+    const ok = (/** @type {string} */ id) => !!id && (!allowed || allowed(id));
+    const current = (settings.modelLocked ? settings.model : this.chat?.model || settings.model) || this.models[0]?.id || "";
+    const currentLane = current ? laneOf(current, settings) : "tool";
+    const twin = current && currentLane === "tool" ? this.laneTarget(current, "assist") : "";
+    const anyAssist = this.models.map((m) => m.id).filter((id) => ok(id) && laneOf(id, settings) === "assist");
+    const freeModel = ok(twin) ? twin : (anyAssist.length ? bestModel(anyAssist) : "");
+    const primary = ok(current) ? current : (this.models.find((m) => ok(m.id))?.id || "");
+    if (!freeModel && !primary) {
+      vscode.window.showInformationMessage("Solder: choose a model first before generating a commit message.");
+      return;
+    }
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.SourceControl, title: "Solder: generating commit message…", cancellable: true },
+      async (_progress, token) => {
+        const controller = new AbortController();
+        const sub = token.onCancellationRequested(() => controller.abort());
+        try {
+          const { staged, diff } = await this.tools.commitDiff(repo.rootUri.fsPath, controller.signal);
+          if (!diff) {
+            vscode.window.showInformationMessage("Solder: there are no staged or modified changes to describe.");
+            return;
+          }
+          const prompt = TEXTS.commitMessageRequest(diff, staged);
+          const ask = (/** @type {string} */ model, /** @type {boolean} */ assist) => this.client().reply({
+            model, signal: controller.signal,
+            ...(assist
+              ? { assist: true, stream: false, messages: [{ role: "user", content: prompt }] }
+              : { effort: "low", stream: false, messages: [{ role: "system", content: TEXTS.commitMessageSystem }, { role: "user", content: prompt }] }),
+          });
+          let raw = "";
+          if (freeModel) {
+            try { raw = (await ask(freeModel, true))?.content || ""; } catch (error) {
+              if (controller.signal.aborted) return;
+              raw = "";
+            }
+          }
+          if (!cleanCommitMessage(raw) && primary && primary !== freeModel) {
+            raw = (await ask(primary, laneOf(primary, settings) === "assist"))?.content || "";
+          }
+          const message = cleanCommitMessage(raw);
+          if (!message) {
+            vscode.window.showWarningMessage("Solder couldn't generate a commit message (empty reply).");
+            return;
+          }
+          repo.inputBox.value = message;
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            vscode.window.showWarningMessage(`Solder: couldn't generate commit message. ${error instanceof Error ? error.message : String(error)}`);
+          }
+        } finally {
+          sub.dispose();
+        }
+      },
+    );
+  }
+
   /** A queued message that never went with a step: now as a message of its own. @param {any} queued */
   async sendQueued(queued) {
     if (this.engine.busy) { this.engine.steer(queued.text, { context: queued.context, chips: queued.chips }); this.post(); return; }
@@ -2752,4 +2876,13 @@ function compact(n) {
   return n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k" : String(n);
 }
 
-module.exports = { SolderPanel, KEY, withoutControls };
+/** Strip stray markdown fences, think tags or surrounding quotes from a generated commit message. @param {string} raw */
+function cleanCommitMessage(raw) {
+  let text = String(raw ?? "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/\r\n?/g, "\n").trim();
+  const fenced = /^```[^\n]*\n([\s\S]*?)\n```$/.exec(text);
+  if (fenced) text = fenced[1].trim();
+  if ((text.startsWith("\"") && text.endsWith("\"")) || (text.startsWith("'") && text.endsWith("'"))) text = text.slice(1, -1).trim();
+  return text;
+}
+
+module.exports = { SolderPanel, KEY, withoutControls, cleanCommitMessage };

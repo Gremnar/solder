@@ -59,7 +59,9 @@
       { "command": "solder.fixTerminal", "title": "Fix terminal error", "category": "Solder" },
       { "command": "solder.explainTerminal", "title": "Explain terminal output", "category": "Solder" },
       { "command": "solder.addTerminal", "title": "Add terminal output to chat", "category": "Solder" },
-      { "command": "solder.attachLastTerminal", "title": "Attach last terminal command output", "category": "Solder" }
+      { "command": "solder.attachLastTerminal", "title": "Attach last terminal command output", "category": "Solder" },
+      { "command": "solder.addFileToChat", "title": "Add to Solder chat", "category": "Solder" },
+      { "command": "solder.generateCommitMessage", "title": "Generate commit message", "category": "Solder", "icon": "$(sparkle)" }
     ],
     "submenus": [
       { "id": "solder.editor", "label": "Solder" },
@@ -78,9 +80,15 @@
         { "command": "solder.explainTerminal", "group": "1@2" },
         { "command": "solder.addTerminal", "group": "2@1" }
       ],
-      "explorer/context": [{ "command": "solder.useFolder", "when": "explorerResourceIsFolder", "group": "solder@1" },
+      "explorer/context": [
+        { "command": "solder.addFileToChat", "when": "!explorerResourceIsFolder", "group": "solder@1" },
+        { "command": "solder.useFolder", "when": "explorerResourceIsFolder", "group": "solder@1" },
         { "command": "solder.useAsDocs", "when": "explorerResourceIsFolder", "group": "solder@2" },
-        { "command": "solder.useAsSkills", "when": "explorerResourceIsFolder", "group": "solder@3" }]
+        { "command": "solder.useAsSkills", "when": "explorerResourceIsFolder", "group": "solder@3" }
+      ],
+      "scm/title": [
+        { "command": "solder.generateCommitMessage", "when": "scmProvider == git", "group": "navigation" }
+      ]
     },
     "keybindings": [
       { "command": "solder.focus", "key": "ctrl+shift+;", "mac": "cmd+shift+;" }

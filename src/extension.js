@@ -104,6 +104,27 @@ async function activate(context) {
     vscode.commands.registerCommand("solder.explainSelection", () => panel.fromEditor("explain")),
     vscode.commands.registerCommand("solder.fixSelection", () => panel.fromEditor("fix")),
     vscode.commands.registerCommand("solder.addSelection", () => panel.fromEditor("add")),
+    vscode.commands.registerCommand("solder.fixDiagnostic", (/** @type {vscode.Uri} */ uri, /** @type {vscode.Range} */ range, /** @type {readonly vscode.Diagnostic[]} */ diagnostics) =>
+      panel.fixDiagnostic(uri, range, diagnostics)),
+    vscode.languages.registerCodeActionsProvider({ scheme: "file" }, {
+      provideCodeActions(document, range, context) {
+        const relevant = (context.diagnostics || []).filter((d) => d.severity <= vscode.DiagnosticSeverity.Warning);
+        if (!relevant.length) return [];
+        const action = new vscode.CodeAction("Fix with Solder", vscode.CodeActionKind.QuickFix);
+        action.diagnostics = relevant;
+        action.command = { command: "solder.fixDiagnostic", title: "Fix with Solder", arguments: [document.uri, range, relevant] };
+        return [action];
+      },
+    }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+    vscode.commands.registerCommand("solder.addFileToChat", async (/** @type {vscode.Uri | undefined} */ uri, /** @type {vscode.Uri[] | undefined} */ uris) => {
+      const list = Array.isArray(uris) && uris.length ? uris : uri ? [uri] : [];
+      const files = list.filter((u) => { try { return !!u?.fsPath && fs.statSync(u.fsPath).isFile(); } catch { return false; } });
+      if (!files.length) return;
+      await vscode.commands.executeCommand("solder.chat.focus");
+      await panel.attachFiles(files);
+      panel.focusInput();
+    }),
+    vscode.commands.registerCommand("solder.generateCommitMessage", (/** @type {any} */ scmArg) => panel.generateCommitMessage(scmArg)),
     vscode.commands.registerCommand("solder.explainTerminal", () => panel.fromTerminal("explain")),
     vscode.commands.registerCommand("solder.fixTerminal", () => panel.fromTerminal("fix")),
     vscode.commands.registerCommand("solder.addTerminal", () => panel.fromTerminal("add")),

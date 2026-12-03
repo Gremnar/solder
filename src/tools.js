@@ -952,6 +952,46 @@ class WorkspaceTools {
     return process.platform === "win32" ? "git.exe" : "git";
   }
 
+  /**
+   * Diff for generating a commit message: staged changes first, else working-tree changes against HEAD
+   * (plus untracked file names). Strips Authenticode signature lines and caps output to keep requests small.
+   * @param {string} repoRoot @param {AbortSignal} signal @returns {Promise<{staged: boolean, diff: string}>}
+   */
+  async commitDiff(repoRoot, signal) {
+    const git = this.gitPath();
+    const quiet = await quietFilters(git, repoRoot, signal);
+    const hasHead = await runGit(git, repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD"], signal).then(() => true, () => false);
+    const MAX_COMMIT_DIFF = 16_000;
+    const cap = (/** @type {string} */ stat, /** @type {string} */ body) => {
+      const clean = withoutSignatureLines(body).trim();
+      if (!clean) return stat.trim();
+      if (clean.length <= MAX_COMMIT_DIFF) return clean;
+      const head = stat.trim() ? stat.trim() + "\n\n" : "";
+      const room = Math.max(2_000, MAX_COMMIT_DIFF - head.length);
+      return head + clean.slice(0, room) + `\n…(${(clean.length - room).toLocaleString("en-US")} characters omitted)…`;
+    };
+    const [stagedStat, stagedRaw] = await Promise.all([
+      runGit(git, repoRoot, ["diff", "--cached", "--stat", "--no-ext-diff", "--no-textconv", "--no-color"], signal, quiet).catch(() => ""),
+      runGit(git, repoRoot, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "-U2"], signal, quiet).catch(() => ""),
+    ]);
+    if (stagedRaw.trim() || stagedStat.trim()) return { staged: true, diff: cap(stagedStat, stagedRaw) };
+    const statusRaw = await runGit(git, repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], signal, quiet).catch(() => "");
+    const entries = parseStatus(statusRaw);
+    if (!entries.length) return { staged: false, diff: "" };
+    const untracked = entries.filter((e) => e.state === "new").map((e) => e.path);
+    let wtStat = "";
+    let wtRaw = "";
+    if (hasHead) {
+      [wtStat, wtRaw] = await Promise.all([
+        runGit(git, repoRoot, ["diff", "--stat", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"], signal, quiet).catch(() => ""),
+        runGit(git, repoRoot, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U2", "HEAD"], signal, quiet).catch(() => ""),
+      ]);
+    }
+    const extra = untracked.length ? `New untracked files:\n${untracked.slice(0, 40).map((f) => `- ${f}`).join("\n")}` + (untracked.length > 40 ? `\n- …and ${untracked.length - 40} more` : "") : "";
+    const combined = [cap(wtStat, wtRaw), extra].filter(Boolean).join("\n\n");
+    return { staged: false, diff: combined };
+  }
+
   /** @param {any} args @param {string[]} [sameName] */
   async outline(args, sameName) {
     const file = this.resolve(args.path);

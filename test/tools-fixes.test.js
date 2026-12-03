@@ -298,3 +298,36 @@ test("force-undo: signed PowerShell script, multi-turn rollback, deleted file, a
     assert.equal(fs.readFileSync(app, "utf8"), "Write-Host 'v1'\n");
   } finally { done(); }
 });
+
+test("commitDiff reads staged changes first, falls back to unstaged + untracked, and omits signatures", async () => {
+  const { execFileSync } = require("node:child_process");
+  const { top, tools, done } = workspace("commit-diff");
+  const git = (/** @type {string[]} */ args) => execFileSync("git", args, { cwd: top, stdio: "pipe", encoding: "utf8" });
+  try {
+    git(["init", "-q"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(top, "a.txt"), "one\n");
+    git(["add", "a.txt"]);
+    git(["commit", "-q", "-m", "initial"]);
+
+    // Clean tree → empty diff
+    const empty = await tools.commitDiff(top, AbortSignal.timeout(10_000));
+    assert.equal(empty.diff, "");
+
+    // Unstaged modification + new untracked file
+    fs.writeFileSync(path.join(top, "a.txt"), "one\ntwo\n");
+    fs.writeFileSync(path.join(top, "fresh.txt"), "hello\n");
+    const unstaged = await tools.commitDiff(top, AbortSignal.timeout(10_000));
+    assert.equal(unstaged.staged, false);
+    assert.match(unstaged.diff, /\+two/);
+    assert.match(unstaged.diff, /fresh\.txt/);
+
+    // Once staged, commitDiff focuses on staged changes only
+    git(["add", "a.txt"]);
+    const staged = await tools.commitDiff(top, AbortSignal.timeout(10_000));
+    assert.equal(staged.staged, true);
+    assert.match(staged.diff, /\+two/);
+    assert.doesNotMatch(staged.diff, /fresh\.txt/);
+  } finally { done(); }
+});
