@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.24 (2026-12-03)
+
+- **Move chats into and out of projects.** Drag and drop chats directly between project groups and **Other chats** in both the chats dropdown and the **Projects** screen, or right-click any chat and pick **Move to project…** / **Remove from project**. Moving a chat aligns its working folder with the target project (preserving subfolders already inside it) and refreshes the active project's rules and skills right away.
+- **Reliable new-chat launch on newly created projects.**
+  - Launching a new chat (or opening an existing project chat) in a project outside your single-folder workspace now survives VS Code's single-to-multi-root extension host restart and lands straight into that chat instead of dropping back to the previous chat.
+  - Launching a project chat now also works from an empty VS Code window (**Open folder** prompt) and offers **Open in new window** alongside **Add to workspace**.
+  - Renaming a new project on its page and immediately clicking **New chat in this project** no longer swallows the click during the `"Saved."` notice update.
+  - Added a **`+`** button on every project header and a clickable **New chat in \<project\>** action for empty projects inside the chats dropdown, **Start a chat** links for empty projects on the Projects screen, and a clickable project badge on the welcome screen for new project chats.
+  - Hardened project folder loading with a `realpathSync` fallback for virtual/DFS shares and automatic 60-character truncation for long auto-derived folder names.
+- **Fix: `changes` pathspec under Windows 8.3 short paths.** Resolved canonical paths when computing git-relative scopes so `changes` works reliably on Windows accounts with short-name (`~1`) paths.
+
 ## 0.3.23 (2026-12-03)
 
 - **Undo at will (even after signing or later turns).** Single-step **Undo** and turn-level **Undo all** no longer dead-end when a file changed after that step (such as Authenticode-signing a PowerShell script or rolling back several turns up). Unchanged files still undo immediately; modified files show a confirmation modal with **Undo anyway** and **Review diff** (and **Undo unchanged only** on mixed tasks), specifically calling out when only an Authenticode signature block changed.
