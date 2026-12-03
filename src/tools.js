@@ -1676,11 +1676,13 @@ class WorkspaceTools {
     await saveOrRevert(document, file, text);
     // Solder's version is what was saved (a format-on-save included), taken now: typing while the problems check
     // waits below is yours, and Undo then asks rather than throwing it away.
-    const after = hash(document.getText());
+    const saved = document.getText();
+    const after = hash(saved);
+    const afterCode = hash(stripSignatureBlock(saved));
     const removed = lineCount(old);
     const added = lineCount(replaced);
     const problems = await this.problemsAfter(file, before, hint, chat, String(args.path));
-    const result = this._edited(file, after, text, backup, removed, added, start, shiftNote, problems);
+    const result = this._edited(file, after, afterCode, text, backup, removed, added, start, shiftNote, problems);
     // Every place at once (replace_all): how many, and where, in place of the one range.
     if (found.places) {
       result.output = RESULTS.editedAll(file.shown, found.places.length, found.places.slice(0, 12)) + problems.text + (SIGNED.test(text) ? "\n" + RESULTS.signatureBroken : "");
@@ -1706,11 +1708,11 @@ class WorkspaceTools {
   }
 
   /** An edit's result, once it's made. */
-  _edited(/** @type {any} */ file, /** @type {string} */ after, /** @type {string} */ text, /** @type {string} */ backup, /** @type {number} */ removed, /** @type {number} */ added,
+  _edited(/** @type {any} */ file, /** @type {string} */ after, /** @type {string} */ afterCode, /** @type {string} */ text, /** @type {string} */ backup, /** @type {number} */ removed, /** @type {number} */ added,
     /** @type {number} */ start, /** @type {string} */ shiftNote, /** @type {{text: string, summary: string}} */ problems) {
     return { output: RESULTS.edited(file.shown, removed, added, lineOf(text, start)) + shiftNote + problems.text + (SIGNED.test(text) ? "\n" + RESULTS.signatureBroken : ""),
       summary: `Edited ${file.shown} · −${removed} +${added}` + problems.summary,
-      change: { path: file.full, shown: file.shown, backup, created: false, after } };
+      change: { path: file.full, shown: file.shown, backup, created: false, after, afterCode } };
   }
 
   // ----------------------------------------------------------------- write_file --
@@ -1748,12 +1750,15 @@ class WorkspaceTools {
     let written = null;
     /** @type {string} Solder's version, taken as soon as it's saved (typing during the problems check is yours) */
     let after;
+    let afterCode;
     if (open) {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(file.uri, new vscode.Range(open.positionAt(0), open.positionAt(open.getText().length)), toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n"));
       if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
       await saveOrRevert(open, file, previous);
-      after = hash(open.getText());
+      const saved = open.getText();
+      after = hash(saved);
+      afterCode = hash(stripSignatureBlock(saved));
     } else {
       await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(file.full)));
       // A file that's there keeps its encoding (a UTF-8 BOM, which Windows PowerShell 5.1 needs for non-ASCII text, or
@@ -1761,14 +1766,16 @@ class WorkspaceTools {
       written = raw ? encodedLike(raw, previous, content) : Buffer.from(content, "utf8");
       try { await vscode.workspace.fs.writeFile(file.uri, written); }
       catch { throw new ToolError(RESULTS.notWritable(file.shown)); }
-      after = hash(String(decodeText(written)));
+      const saved = String(decodeText(written));
+      after = hash(saved);
+      afterCode = hash(stripSignatureBlock(saved));
       await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
     }
     const lines = lineCount(content);
     const problems = await this.problemsAfter(file, before, hint, chat, String(args.path));
     return { output: RESULTS.written(exists, file.shown, lines) + problems.text + (exists && SIGNED.test(previous) ? "\n" + RESULTS.signatureBroken : ""),
       summary: `${exists ? "Wrote" : "Created"} ${file.shown} · ${lines} lines` + problems.summary,
-      change: { path: file.full, shown: file.shown, backup, created: !exists, madeFolder, after } };
+      change: { path: file.full, shown: file.shown, backup, created: !exists, madeFolder, after, afterCode } };
   }
 
   // ------------------------------------------------------------------- problems --
@@ -2060,52 +2067,93 @@ class WorkspaceTools {
       change: { path: target.full, shown: target.shown, backup, removed: true, folder } };
   }
 
-  /** Put a changed file back as it was before the step (or remove one the step created). */
-  async undo(/** @type {any} */ change) {
+  /**
+   * Whether undoing this step would overwrite work done since: "" when it matches the step's state, "signed" when
+   * only an Authenticode signature block changed, "exists" when restoring a move/removal would overwrite something
+   * now at the target path, or "changed" when the file or folder changed (or went missing) since.
+   * @param {any} change @returns {"" | "signed" | "changed" | "exists"}
+   */
+  undoStatus(change) {
+    if (!change) return "";
+    if (change.moved && !change.copied) {
+      return fs.existsSync(change.from) ? "exists" : "";
+    }
+    if (change.removed) {
+      return fs.existsSync(change.path) ? "exists" : "";
+    }
+    if (change.after) {
+      const open = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === change.path.toLowerCase());
+      /** @type {string | null} */
+      let now = null;
+      if (open?.isDirty) {
+        now = open.getText();
+      } else {
+        try { now = decodeText(fs.readFileSync(change.path)); } catch { now = null; }
+        if (now === null && open) now = open.getText();
+      }
+      if (now === null) return change.created ? "" : "changed";
+      if (hash(now) === change.after) return "";
+      if (SIGNED.test(now) && change.afterCode && hash(stripSignatureBlock(now)) === change.afterCode) return "signed";
+      return "changed";
+    }
+    if (change.copied && change.folder) {
+      if (vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === "file" && within(d.uri.fsPath, change.path))) return "changed";
+      return !!change.stamp && fs.existsSync(change.path) && treeStamp(change.path) !== change.stamp ? "changed" : "";
+    }
+    return !!change.stamp && fs.existsSync(change.path) && stampOf(change.path) !== change.stamp ? "changed" : "";
+  }
+
+  /**
+   * Put a changed file back as it was before the step (or remove one the step created).
+   * Without `force: true`, refuses if the file has changed since the step so later work isn't lost silently.
+   * @param {any} change @param {{force?: boolean}} [options]
+   */
+  async undo(change, { force = false } = {}) {
     const uri = vscode.Uri.file(change.path);
-    // Undo puts back what the step found; if the file has changed since, that would throw the later work away.
-    const changedSince = () => {
-      if (change.after) {
-        const open = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === change.path.toLowerCase());
-        let now = null;
-        try { now = open ? open.getText() : decodeText(fs.readFileSync(change.path)); } catch { now = null; }
-        return now !== null && hash(now) !== change.after;
-      }
-      if (change.copied && change.folder) {
-        if (vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === "file" && within(d.uri.fsPath, change.path))) return true;
-        return !!change.stamp && fs.existsSync(change.path) && treeStamp(change.path) !== change.stamp;
-      }
-      return !!change.stamp && fs.existsSync(change.path) && stampOf(change.path) !== change.stamp;
-    };
-    // A move is put back whatever happened since: moving it back loses nothing.
-    if ((change.after || change.stamp) && !(change.moved && !change.copied) && changedSince()) throw new Error(`${change.shown} has changed since that step, so undoing it would lose those changes. Use Review to compare, and change it by hand.`);
+    const status = this.undoStatus(change);
+    if (!force && (status === "changed" || status === "signed")) {
+      throw new Error(`${change.shown} has changed since that step, so undoing it would lose those changes. Use Review to compare, and change it by hand.`);
+    }
     if (change.moved) {
-      if (fs.existsSync(change.from)) throw new Error(`Something is already at ${change.fromShown}; move it first.`);
+      if (fs.existsSync(change.from)) {
+        if (!force) throw new Error(`Something is already at ${change.fromShown}; move it first.`);
+        await vscode.workspace.fs.delete(vscode.Uri.file(change.from), { recursive: true, useTrash: true });
+      }
       await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(change.from)));
       await vscode.workspace.fs.rename(uri, vscode.Uri.file(change.from), { overwrite: false });
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
     if (change.copied) {
-      await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
+      if (fs.existsSync(change.path)) await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
     if (change.removed) {
       if (!change.backup) throw new Error("There's no copy to put back (it was too big to keep).");
       if (!fs.existsSync(change.backup)) throw new Error(BACKUP_GONE);
-      if (fs.existsSync(change.path)) throw new Error(`Something is already at ${change.shown}; move it first.`);
+      if (fs.existsSync(change.path)) {
+        if (!force) throw new Error(`Something is already at ${change.shown}; move it first.`);
+        await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
+      }
+      fs.mkdirSync(path.dirname(change.path), { recursive: true });
       fs.cpSync(change.backup, change.path, { recursive: true });
       return;
     }
     if (change.created) {
-      await vscode.workspace.fs.delete(uri, { useTrash: true });
+      if (fs.existsSync(change.path)) await vscode.workspace.fs.delete(uri, { useTrash: true });
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
     if (!fs.existsSync(change.backup)) throw new Error(BACKUP_GONE);
     const text = fs.readFileSync(change.backup, "utf8");
+    if (!fs.existsSync(change.path)) {
+      await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(change.path)));
+      await vscode.workspace.fs.writeFile(uri, Buffer.from(text, "utf8"));
+      return;
+    }
     const document = await vscode.workspace.openTextDocument(uri);
+    if (!document.isDirty) await freshen(document, { full: change.path, uri, shown: change.shown }).catch(() => {});
     const now = document.getText();
     const edit = new vscode.WorkspaceEdit();
     edit.replace(uri, new vscode.Range(document.positionAt(0), document.positionAt(now.length)), text);
@@ -2601,6 +2649,17 @@ function taskOf(chat) {
 /** @param {string} text */
 function hash(text) {
   return crypto.createHash("sha1").update(String(text).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n")).digest("hex");
+}
+
+/** Text with Authenticode signature blocks removed completely (begin through end, plus trailing whitespace). @param {string} text */
+function stripSignatureBlock(text) {
+  const normalized = String(text).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (!SIGNED.test(normalized)) return normalized.trimEnd();
+  const lines = normalized.split("\n");
+  for (const [first, last] of signatureBlocks(lines).reverse()) {
+    if (first > 0) lines.splice(first - 1, last - first + 3);
+  }
+  return lines.join("\n").trimEnd();
 }
 
 /** Whether a file is shown in an editor tab (not just opened by Solder in the background). @param {string} full */
@@ -3605,4 +3664,4 @@ function short(/** @type {string} */ text, limit = 40) {
   return line.length > limit ? line.slice(0, limit - 1) + "…" : line;
 }
 
-module.exports = { folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, runsPrograms, followedLater, planEdit, withContext, realPath, withoutSignatureLines, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };
+module.exports = { folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, runsPrograms, followedLater, planEdit, withContext, realPath, withoutSignatureLines, stripSignatureBlock, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };

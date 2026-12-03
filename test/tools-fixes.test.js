@@ -57,6 +57,8 @@ const vscodeStub = {
       },
       writeFile: async (/** @type {any} */ uri, /** @type {Buffer} */ bytes) => fs.writeFileSync(uri.fsPath, bytes),
       createDirectory: async (/** @type {any} */ uri) => { fs.mkdirSync(uri.fsPath, { recursive: true }); },
+      delete: async (/** @type {any} */ uri, /** @type {any} */ opts) => { fs.rmSync(uri.fsPath, { recursive: !!opts?.recursive, force: true }); },
+      rename: async (/** @type {any} */ from, /** @type {any} */ to) => { fs.renameSync(from.fsPath, to.fsPath); },
     },
     // VS Code's file search takes a moment (and finds nothing here: the walk does).
     findFiles: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return []; },
@@ -75,7 +77,7 @@ const load = /** @type {any} */ (Module)._load;
 /** @type {any} */ (Module)._load = function (/** @type {string} */ request, /** @type {any[]} */ ...rest) {
   return request === "vscode" ? vscodeStub : load.call(this, request, ...rest);
 };
-const { WorkspaceTools, ToolError, planEdit, parseStatus } = require("../src/tools.js");
+const { WorkspaceTools, ToolError, planEdit, parseStatus, stripSignatureBlock } = require("../src/tools.js");
 const { RESULTS } = require("../src/prompt.js");
 const NUL = String.fromCharCode(0);
 
@@ -241,5 +243,58 @@ test("ripgrep that can't start: the first search gives the fallback's answer, no
     const lines = await tools.searchWithRipgrep(path.join(top, "no-such-rg.exe"), top, "hello", false, undefined, AbortSignal.timeout(15_000));
     assert.deepEqual([...lines], ["x.js:1:say hello"]);
     assert.equal(/** @type {any} */ (tools)._rg, null, "falls back from now on");
+  } finally { done(); }
+});
+
+test("stripSignatureBlock removes Authenticode blocks completely across script formats", () => {
+  const ps1 = "Write-Host 'hi'\r\n\r\n# SIG # Begin signature block\r\n# MIIF...\r\n# AAAA==\r\n# SIG # End signature block\r\n";
+  assert.equal(stripSignatureBlock(ps1), "Write-Host 'hi'");
+  const ps1xml = "<Types>\n</Types>\n<!-- SIG # Begin signature block -->\n<!-- MIIF... -->\n<!-- SIG # End signature block -->\n";
+  assert.equal(stripSignatureBlock(ps1xml), "<Types>\n</Types>");
+  assert.equal(stripSignatureBlock("plain\n\n"), "plain");
+});
+
+test("force-undo: signed PowerShell script, multi-turn rollback, deleted file, and removed target collision", async () => {
+  const { top, tools, done } = workspace("force-undo");
+  try {
+    // 1. Newly written .ps1 immediately signed by the user
+    const script = path.join(top, "deploy.ps1");
+    const created = await tools.writeFile({ path: "deploy.ps1", content: "Write-Host 'v1'\n" }, chat);
+    fs.writeFileSync(script, "Write-Host 'v1'\r\n\r\n# SIG # Begin signature block\r\n# MIIF\r\n# SIG # End signature block\r\n");
+    assert.equal(tools.undoStatus(created.change), "signed");
+    await assert.rejects(tools.undo(created.change), /has changed since that step/);
+    await tools.undo(created.change, { force: true });
+    assert.equal(fs.existsSync(script), false, "force-undo removes signed created file");
+
+    // 2. Multi-turn edits + signing, then force-undoing back 3 turns to v0
+    const app = path.join(top, "app.ps1");
+    fs.writeFileSync(app, "Write-Host 'v0'\n");
+    const t1 = await tools.editFile({ path: "app.ps1", old_text: "v0", new_text: "v1" }, chat);
+    const t2 = await tools.editFile({ path: "app.ps1", old_text: "v1", new_text: "v2" }, chat);
+    const t3 = await tools.editFile({ path: "app.ps1", old_text: "v2", new_text: "v3" }, chat);
+    // Signing t3 only changes the signature relative to t3, but changes code relative to t1
+    fs.writeFileSync(app, "Write-Host 'v3'\r\n\r\n# SIG # Begin signature block\r\n# MIIF\r\n# SIG # End signature block\r\n");
+    // Drop open doc so undo reads disk freshly, as after an external signing command
+    docs.length = 0;
+    assert.equal(tools.undoStatus(t3.change), "signed");
+    assert.equal(tools.undoStatus(t2.change), "changed");
+    assert.equal(tools.undoStatus(t1.change), "changed");
+    await tools.undo(t1.change, { force: true });
+    assert.equal(fs.readFileSync(app, "utf8"), "Write-Host 'v0'\n");
+
+    // 3. Force-undoing an edit after the file was deleted restores it from backup
+    fs.rmSync(app, { force: true });
+    docs.length = 0;
+    assert.equal(tools.undoStatus(t2.change), "changed");
+    await tools.undo(t2.change, { force: true });
+    assert.equal(fs.readFileSync(app, "utf8"), "Write-Host 'v1'\n");
+
+    // 4. Force-undoing a remove_item when another file now occupies that path replaces it
+    const rm = await tools.removeItem({ path: "app.ps1" }, chat);
+    fs.writeFileSync(app, "Write-Host 'replacement'\n");
+    assert.equal(tools.undoStatus(rm.change), "exists");
+    await assert.rejects(tools.undo(rm.change), /Something is already at/);
+    await tools.undo(rm.change, { force: true });
+    assert.equal(fs.readFileSync(app, "utf8"), "Write-Host 'v1'\n");
   } finally { done(); }
 });

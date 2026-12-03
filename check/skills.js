@@ -71,11 +71,19 @@ async function main() {
   // VS Code's prompts, answered here.
   /** @type {any[]} */ const asked = [];
   /** @type {string[]} */ const told = [];
+  /** @type {any[]} */ const warnings = [];
   let answers = [];
+  let warnReply = null;
   const undo = [
     stub(own.window, "showInputBox", async (options) => { asked.push(options); return answers.shift(); }),
     stub(own.window, "showInformationMessage", async (text) => { told.push(String(text)); return undefined; }),
-    stub(own.window, "showWarningMessage", async (text, ...rest) => { told.push(String(text)); return rest.find((x) => x === "Delete" || x === "Undo all"); }),
+    stub(own.window, "showWarningMessage", async (text, ...rest) => {
+      told.push(String(text));
+      const detail = typeof rest[0] === "object" && rest[0] ? String(rest[0].detail || "") : "";
+      warnings.push({ text: String(text), detail, buttons: rest.filter((x) => typeof x === "string") });
+      if (warnReply !== null) { const r = warnReply; warnReply = null; return typeof r === "function" ? r(rest) : r; }
+      return rest.find((x) => x === "Delete" || x === "Undo all");
+    }),
   ];
   check("VS Code's prompts can be stood in for", undo.every(Boolean));
 
@@ -270,16 +278,34 @@ async function main() {
     check("Undo all asks, then puts every file back (two edits to one file, and a new file gone)", fs.readFileSync(path.join(wsRoot, "ua1.txt"), "utf8") === "one\n"
       && !fs.existsSync(path.join(wsRoot, "ua3.txt")) && /Undo all 3 changes this task made\?/.test(told.join("\n")) && offers.length === 1 && offers[0].at === 8
       && (panel.chat.notes || []).length === 3 && fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8") === "TWO again\n", [fs.readFileSync(path.join(wsRoot, "ua1.txt"), "utf8"), offers, (panel.chat.notes || []).length]);
-    // The other task's file is changed by hand: nothing of it is undone, and it says why.
+    // The other task's file is changed by hand: Undo all warns and offers "Undo all anyway"; cancelling leaves it alone, confirming forces undo.
     await vscode.commands.executeCommand("workbench.action.closeAllEditors");
     fs.writeFileSync(path.join(wsRoot, "ua2.txt"), "TWO again, then edited by hand\n");
     await sleep(600);
     await panel.onMessage({ type: "undoTask", at: 8 });
-    check("a file changed since is left alone, and Undo all says how far it got", fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8") === "TWO again, then edited by hand\n"
-      && /undid 0 of 2 changes, then stopped: .*has changed since/.test(told[told.length - 1] || ""), told[told.length - 1]);
+    const lastWarn = warnings[warnings.length - 1] || {};
+    check("a file changed since warns before Undo all, and cancelling leaves it alone", fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8") === "TWO again, then edited by hand\n"
+      && /changed since/.test(lastWarn.detail || "") && (lastWarn.buttons || []).includes("Undo all anyway"), lastWarn);
+    warnReply = "Undo all anyway";
+    await panel.onMessage({ type: "undoTask", at: 8 });
+    check("confirming Undo all anyway puts the hand-edited file back to before the task", fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8") === "two\n", fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8"));
+    // Signing a PowerShell script right after Solder edits it: single-step Undo recognizes the signature and restores on "Undo anyway".
+    const ps1 = path.join(wsRoot, "signed_undo.ps1");
+    fs.writeFileSync(ps1, "Write-Host 'before'\n");
+    panel.chat.messages.push({ role: "user", content: "edit ps1" });
+    await change("edit_file", { path: "signed_undo.ps1", old_text: "before", new_text: "after" });
+    const sigId = "ua" + callNo;
+    await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+    fs.writeFileSync(ps1, "Write-Host 'after'\r\n\r\n# SIG # Begin signature block\r\n# MIIF\r\n# SIG # End signature block\r\n");
+    await sleep(400);
+    warnReply = "Undo anyway";
+    await panel.onMessage({ type: "undo", id: sigId });
+    const sigWarn = warnings[warnings.length - 1] || {};
+    check("signing a PowerShell file shows an Authenticode warning and Undo anyway restores it", fs.readFileSync(ps1, "utf8") === "Write-Host 'before'\n"
+      && /Authenticode signature/.test(sigWarn.detail || "") && (sigWarn.buttons || []).includes("Review diff"), sigWarn);
     panel.chat.messages.length = 0;
     panel.chat.notes = [];
-    for (const name of ["ua1.txt", "ua2.txt"]) fs.rmSync(path.join(wsRoot, name), { force: true });
+    for (const name of ["ua1.txt", "ua2.txt", "signed_undo.ps1"]) fs.rmSync(path.join(wsRoot, name), { force: true });
 
     // ---- a chat from before plans were taken out: its plan calls aren't shown, and a finished turn still folds
     panel.chat.messages.push({ role: "user", content: "plan it" },

@@ -2131,7 +2131,22 @@ class SolderPanel {
     const message = this.chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id);
     const change = message?.meta?.change;
     if (!change || message.meta.undone) return;
-    await this.tools.undo(change);
+    const status = this.tools.undoStatus(change);
+    let force = false;
+    if (status) {
+      const reviewable = !change.folder && !change.moved && !change.copied && !change.removed;
+      const detail = status === "signed"
+        ? `Only its Authenticode signature changed since this step. Undoing will ${change.created ? "move the file to the Recycle Bin" : "restore the copy from before this step"}.`
+        : status === "exists"
+          ? `Something already exists at ${change.moved ? change.fromShown : change.shown}. Undoing will replace it (moving the existing copy to the Recycle Bin).`
+          : `${change.shown} has changed since this step (later edits or turns will be overwritten). ${change.created || change.copied ? "Undoing will move it to the Recycle Bin." : "You can press Ctrl+Z in the editor afterwards if you change your mind."}`;
+      const buttons = reviewable ? ["Undo anyway", "Review diff"] : ["Undo anyway"];
+      const pick = await vscode.window.showWarningMessage(`Undo ${change.shown}?`, { modal: true, detail }, ...buttons);
+      if (pick === "Review diff") { await this.tools.review(change); return; }
+      if (pick !== "Undo anyway") return;
+      force = true;
+    }
+    await this.tools.undo(change, { force });
     message.meta.undone = true;
     // The model is told with your next message, so it doesn't build on a change that's gone.
     this.chat.notes = [...(this.chat.notes || []), CONTEXT.undid(change.shown, message.meta.summary)];
@@ -2149,7 +2164,8 @@ class SolderPanel {
 
   /**
    * Undo everything a task changed, newest first (so each file goes back through the states it went through), after
-   * asking. It stops at the first change that can't be undone (a file edited since), and says how far it got.
+   * asking. Files changed since the task (signed, edited by hand, or edited in later turns) are called out in the
+   * warning so you can choose to overwrite them anyway or undo only the unchanged files.
    * @param {number} start the index of the message that began the task
    */
   async undoTask(start) {
@@ -2158,14 +2174,43 @@ class SolderPanel {
     if (!first || first.role !== "user") return;
     const changed = this.taskMessages(start).filter((/** @type {any} */ m) => m.role === "tool" && m.meta?.change && !m.meta.undone).reverse();
     if (!changed.length) return;
-    const names = [...new Set(changed.map((/** @type {any} */ m) => m.meta.change.shown))];
-    const pick = await vscode.window.showWarningMessage(`Undo all ${changed.length} changes this task made?`,
-      { modal: true, detail: names.slice(0, 12).join("\n") + (names.length > 12 ? `\nand ${names.length - 12} more` : "") }, "Undo all");
-    if (pick !== "Undo all") return;
+    // Check only the newest change per file in this task: earlier edits to the same file unwind in order after it.
+    /** @type {Map<string, {shown: string, status: "" | "signed" | "changed" | "exists"}>} */
+    const perFile = new Map();
+    for (const message of changed) {
+      const c = message.meta.change;
+      const key = path.resolve(c.path).toLowerCase();
+      if (!perFile.has(key)) perFile.set(key, { shown: c.shown, status: this.tools.undoStatus(c) });
+    }
+    const entries = [...perFile.entries()];
+    const altered = entries.filter(([, info]) => info.status !== "");
+    const unchangedKeys = new Set(entries.filter(([, info]) => info.status === "").map(([key]) => key));
+    const lines = entries.map(([, info]) => {
+      if (info.status === "signed") return `${info.shown} (signed since)`;
+      if (info.status === "exists") return `${info.shown} (target exists)`;
+      if (info.status === "changed") return `${info.shown} (changed since — later edits will be overwritten)`;
+      return info.shown;
+    });
+    const listText = lines.slice(0, 12).join("\n") + (lines.length > 12 ? `\nand ${lines.length - 12} more` : "");
+    let force = false;
+    let queue = changed;
+    if (!altered.length) {
+      const pick = await vscode.window.showWarningMessage(`Undo all ${changed.length} changes this task made?`,
+        { modal: true, detail: listText }, "Undo all");
+      if (pick !== "Undo all") return;
+    } else {
+      const detail = `Some files changed since this task (undoing them overwrites later edits or signing):\n\n${listText}`;
+      const buttons = unchangedKeys.size ? ["Undo all anyway", "Undo unchanged only"] : ["Undo all anyway"];
+      const pick = await vscode.window.showWarningMessage(`Undo all ${changed.length} changes this task made?`,
+        { modal: true, detail }, ...buttons);
+      if (pick === "Undo all anyway") force = true;
+      else if (pick === "Undo unchanged only") queue = changed.filter((/** @type {any} */ m) => unchangedKeys.has(path.resolve(m.meta.change.path).toLowerCase()));
+      else return;
+    }
     let done = 0;
     let problem = "";
-    for (const message of changed) {
-      try { await this.tools.undo(message.meta.change); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
+    for (const message of queue) {
+      try { await this.tools.undo(message.meta.change, { force }); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
       message.meta.undone = true;
       // The model is told with your next message, so it doesn't build on changes that are gone.
       this.chat.notes = [...(this.chat.notes || []), CONTEXT.undid(message.meta.change.shown, message.meta.summary)];
@@ -2173,7 +2218,7 @@ class SolderPanel {
     }
     await this.store.save(this.chat);
     this.post();
-    if (problem) vscode.window.showWarningMessage(`Solder undid ${done} of ${changed.length} changes, then stopped: ${problem}`);
+    if (problem) vscode.window.showWarningMessage(`Solder undid ${done} of ${queue.length} changes, then stopped: ${problem}`);
   }
 
   /**
