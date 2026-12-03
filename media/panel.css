@@ -824,6 +824,12 @@ body.in-setup #btn-new-more { visibility: hidden; }
 .menu .pfold-body { padding-left: 10px; }
 .menu .pfold-body .group { font-size: 0.72em; padding-top: 5px; }
 .menu .pfold-body .empty { font-size: 0.9em; }
+.menu .pdrop { border-radius: var(--r-sm); transition: background var(--t-fast) ease, outline-color var(--t-fast) ease; }
+.menu .pdrop.drop-over, .projects .pgroup.drop-over {
+  background: color-mix(in srgb, var(--focus) 12%, transparent);
+  outline: 1px dashed var(--focus); outline-offset: -1px; border-radius: var(--r-sm);
+}
+.dragging { opacity: 0.45; }
 /* Settings: the version, at the top of every tab */
 .settings-version { margin: -4px 0 4px; text-align: right; font-size: 0.8em; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* an on/off switch (skills, in Settings and on a project's page) */

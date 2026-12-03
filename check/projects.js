@@ -36,6 +36,7 @@ async function main() {
   const { policy } = require(path.join(REPO, "src", "policy.js"));
   const { SolderPanel } = require(path.join(REPO, "src", "panel.js"));
   const { Engine } = require(path.join(REPO, "src", "engine.js"));
+  const { projectKey } = require(path.join(REPO, "src", "projects.js"));
   const own = require("node:module").createRequire(path.join(REPO, "src", "panel.js"))("vscode");
   const ws = vscode.workspace.workspaceFolders[0].uri.fsPath;
   const mine = path.join(ws, "decloning");
@@ -131,6 +132,25 @@ async function main() {
       && s.projects.other.map((c) => c.title).join() === "Just a question" && s.projects.page === null, s.projects);
     await panel.onMessage({ type: "open", id: chat.id });
     check("opening a chat from the screen closes it", panel.projectsView === null && panel.chat.id === chat.id);
+
+    // ---- moving existing chats into and out of a project (drag-and-drop & right-click)
+    await panel.onMessage({ type: "open", id: plain.id });
+    await panel.onMessage({ type: "moveChatProject", id: plain.id, project: mine });
+    s = state();
+    check("dragging a chat into a project updates its project, working folder, skills, and saved file",
+      panel.chat.project && projectKey(panel.chat.project) === projectKey(mine)
+      && s.project?.name === "decloning" && panel.tools.projectSkills !== ""
+      && panel.store.load(plain.id)?.project && projectKey(panel.store.load(plain.id).project) === projectKey(mine),
+      [panel.chat.project, panel.chat.folder, s.project]);
+    await panel.onMessage({ type: "chatAction", action: "removeFromProject", id: plain.id });
+    s = state();
+    check("Remove from project moves the chat back to Other chats and clears its project skills",
+      !panel.chat.project && !panel.chat.folder && s.project === null && panel.tools.projectSkills === ""
+      && !panel.store.load(plain.id)?.project, [panel.chat.project, panel.chat.folder, s.project]);
+    await panel.onMessage({ type: "moveChatProject", id: plain.id, project: theirs });
+    check("moving a chat into an untrusted project (not on your list) is refused",
+      !panel.chat.project && !panel.store.load(plain.id)?.project, panel.chat.project);
+    await panel.onMessage({ type: "open", id: chat.id });
 
     // ---- a project someone else set up: asked about first
     const opened = Date.now();

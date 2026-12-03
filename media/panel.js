@@ -322,8 +322,8 @@
     // The Projects screen shows in the chat's place as Settings does (never over the setup or the settings).
     const projects = !state.setup && !state.settings && state.projects ? state.projects : null;
     $("chat-title-text").textContent = state.setup ? "Set up Solder" : state.settings ? "Settings" : projects ? (projects.page ? projects.page.name : "Projects") : state.chat.title;
-    // An open dropdown follows the chats (a pin or rename from its right-click menu), keeping its focus.
-    if (!$("chat-menu").classList.contains("hidden")) keepFocus($("chat-menu"), renderChatMenu);
+    // An open dropdown follows the chats (a pin, rename or project move), keeping its focus (never tearing down mid-drag).
+    if (!$("chat-menu").classList.contains("hidden") && !dragChat) keepFocus($("chat-menu"), renderChatMenu);
     // The project this chat is in, before its title (Work › Fix the build), so it shows without opening anything. Not on
     // the other screens, whose title is their own.
     const crumb = $("chat-project");
@@ -1409,11 +1409,80 @@
   /** Tooltip words for a chat row's status dot. @type {Record<string, string>} */
   const DOT_TITLES = { busy: "Working", waiting: "Waiting for your approval", done: "Finished", error: "Failed" };
 
-  /** One chat row in the dropdown (with optional status dot and search match snippet). @param {any} c @param {string} activeId @param {number} now @param {string} [snippet] */
-  function chatRowHtml(c, activeId, now, snippet = "") {
+  /** Active chat drag state (shared between the chats dropdown and Projects screen). @type {{id: string, project: string, archived: boolean} | null} */
+  let dragChat = null;
+  /** Currently highlighted drop target while dragging a chat. @type {HTMLElement | null} */
+  let dropTarget = null;
+
+  function clearChatDrag() {
+    dragChat = null;
+    if (dropTarget) { dropTarget.classList.remove("drop-over"); dropTarget = null; }
+    for (const el of document.querySelectorAll(".dragging, .drop-over")) el.classList.remove("dragging", "drop-over");
+  }
+
+  /** Wire drag-and-drop moving of chat rows onto project drop zones inside `root`. @param {HTMLElement} root */
+  function wireChatDrag(root) {
+    root.addEventListener("dragstart", (event) => {
+      const target = /** @type {HTMLElement | null} */ (event.target);
+      const row = /** @type {HTMLElement | null} */ (target?.closest?.('[data-open][draggable="true"]'));
+      if (!row || !row.dataset.open) return;
+      dragChat = { id: row.dataset.open, project: row.dataset.project || "", archived: row.dataset.archived === "true" };
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        try { event.dataTransfer.setData("text/plain", dragChat.id); } catch { /* ignore */ }
+      }
+      row.classList.add("dragging");
+      closeChatActions(false);
+    });
+    root.addEventListener("dragover", (event) => {
+      if (!dragChat) return;
+      const el = /** @type {HTMLElement | null} */ (event.target);
+      const zone = /** @type {HTMLElement | null} */ (el?.closest?.("[data-drop-project]:not([data-drop-disabled])"));
+      const zoneKey = zone ? (zone.dataset.dropKey ?? "") : "";
+      if (zone && (zoneKey !== dragChat.project || dragChat.archived)) {
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        if (dropTarget !== zone) {
+          dropTarget?.classList.remove("drop-over");
+          dropTarget = zone;
+          zone.classList.add("drop-over");
+        }
+      } else if (dropTarget) {
+        dropTarget.classList.remove("drop-over");
+        dropTarget = null;
+      }
+    });
+    root.addEventListener("dragleave", (event) => {
+      if (!dropTarget) return;
+      const next = /** @type {Node | null} */ (event.relatedTarget);
+      if (!next || !dropTarget.contains(next)) {
+        dropTarget.classList.remove("drop-over");
+        dropTarget = null;
+      }
+    });
+    root.addEventListener("drop", (event) => {
+      if (!dragChat) return;
+      const el = /** @type {HTMLElement | null} */ (event.target);
+      const zone = /** @type {HTMLElement | null} */ (el?.closest?.("[data-drop-project]:not([data-drop-disabled])"));
+      const dragged = dragChat;
+      clearChatDrag();
+      if (!zone) return;
+      const targetProject = zone.dataset.dropProject ?? "";
+      const targetKey = zone.dataset.dropKey ?? "";
+      if (!dragged.id || (targetKey === dragged.project && !dragged.archived)) return;
+      event.preventDefault();
+      menuFolds.set(targetKey, true);
+      if (zone.dataset.dropToggle !== undefined) projectsShut.delete(zone.dataset.dropToggle);
+      vscode.postMessage({ type: "moveChatProject", id: dragged.id, project: targetProject });
+    });
+    root.addEventListener("dragend", () => clearChatDrag());
+  }
+
+  /** One chat row in the dropdown (with optional status dot and search match snippet). @param {any} c @param {string} activeId @param {number} now @param {string} [snippet] @param {boolean} [canDrag] */
+  function chatRowHtml(c, activeId, now, snippet = "", canDrag = false) {
     const dot = c.dot && DOT_TITLES[c.dot] ? `<span class="chat-dot ${escape(c.dot)}" title="${DOT_TITLES[c.dot]}" aria-label="${DOT_TITLES[c.dot]}"></span>` : "";
     const pin = c.pinned ? `<svg class="pin" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5h4l-.5 4 2 2v1h-7v-1l2-2zM8 9.5V14"/></svg>` : "";
-    return `<button role="menuitemradio" aria-checked="${c.id === activeId}" tabindex="-1" data-open="${escape(c.id)}" data-pinned="${!!c.pinned}" data-archived="${!!c.archived}" class="${c.id === activeId ? "active" : ""}${snippet ? " has-snippet" : ""}"` +
+    return `<button role="menuitemradio" aria-checked="${c.id === activeId}" tabindex="-1" data-open="${escape(c.id)}" data-pinned="${!!c.pinned}" data-archived="${!!c.archived}" data-project="${escape(c.project || "")}"${canDrag ? ' draggable="true"' : ""} class="${c.id === activeId ? "active" : ""}${snippet ? " has-snippet" : ""}"` +
       ` aria-haspopup="menu" aria-keyshortcuts="Shift+F10">${dot}${pin}<span class="chat-row-body"><span class="chat-row-title">${escape(c.title)}</span>` +
       (snippet ? `<span class="chat-snippet">${escape(snippet)}</span>` : "") +
       `</span><span class="when">${ago(now - c.updated)}</span></button>`;
@@ -1451,7 +1520,9 @@
     const now = Date.now();
     const day = 86400000;
     const chev = `<svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>`;
-    const item = (/** @type {any} */ c, snippet = "") => chatRowHtml(c, state.chat.id, now, snippet);
+    const projects = /** @type {any[]} */ (state.projectList || []);
+    const canDrag = projects.some((p) => !p.missing);
+    const item = (/** @type {any} */ c, snippet = "") => chatRowHtml(c, state.chat.id, now, snippet, canDrag);
     const q = chatQuery.trim().toLowerCase();
     let html = "";
     if (q) {
@@ -1471,19 +1542,21 @@
       ]).filter(([, chats]) => chats.length).map(([name, chats]) => `<div class="group" role="presentation">${name}</div>` + chats.map((c) => item(c)).join("")).join("");
       const live = state.chats.filter((/** @type {any} */ c) => !c.archived);
       const archived = state.chats.filter((/** @type {any} */ c) => c.archived);
-      const projects = /** @type {any[]} */ (state.projectList || []);
       if (!projects.length) html = byAge(live);
       else {
         const mine = state.project ? state.project.key : "";
-        const group = (/** @type {string} */ key, /** @type {string} */ name, /** @type {any[]} */ chats, /** @type {boolean} */ isProject) => {
+        const group = (/** @type {string} */ key, /** @type {string} */ folderPath, /** @type {string} */ name, /** @type {any[]} */ chats, /** @type {boolean} */ isProject, /** @type {boolean} */ missing) => {
           const open = menuFolds.get(key) ?? (key === mine || key === "");
-          return `<button class="fold pfold${isProject ? "" : " other"}" role="menuitem" tabindex="-1" data-fold="p:${escape(key)}" aria-expanded="${open}">${isProject ? P_FOLDER : ""}` +
+          const dropAttrs = missing ? ` data-drop-disabled="true"` : ` data-drop-project="${escape(folderPath)}" data-drop-key="${escape(key)}"`;
+          return `<div class="pdrop" role="presentation"${dropAttrs}>` +
+            `<button class="fold pfold${isProject ? "" : " other"}" role="menuitem" tabindex="-1" data-fold="p:${escape(key)}" aria-expanded="${open}">${isProject ? P_FOLDER : ""}` +
             `<span class="pfold-name">${escape(name)}</span><span class="grey">${chats.length}</span>${chev}</button>` +
-            (open ? `<div class="pfold-body" role="presentation">${byAge(chats) || `<div class="empty" role="presentation">No chats yet.</div>`}</div>` : "");
+            (open ? `<div class="pfold-body" role="presentation">${byAge(chats) || `<div class="empty" role="presentation">No chats yet.</div>`}</div>` : "") +
+            `</div>`;
         };
         html = [...projects.filter((p) => p.key === mine), ...projects.filter((p) => p.key !== mine)]
-          .map((p) => group(p.key, p.name, live.filter((/** @type {any} */ c) => c.project === p.key), true)).join("") +
-          group("", "Other chats", live.filter((/** @type {any} */ c) => !c.project), false);
+          .map((p) => group(p.key, p.path || "", p.name, live.filter((/** @type {any} */ c) => c.project === p.key), true, !!p.missing)).join("") +
+          group("", "", "Other chats", live.filter((/** @type {any} */ c) => !c.project), false, false);
       }
       if (archived.length) {
         html += `<button class="fold" role="menuitem" tabindex="-1" data-fold="archived" aria-expanded="${archivedOpen}">Archived · ${archived.length}${chev}</button>` +
@@ -1519,11 +1592,15 @@
     actionsFor = row;
     const pinned = row.dataset.pinned === "true";
     const archived = row.dataset.archived === "true";
+    const curProject = row.dataset.project || "";
+    const otherProjects = /** @type {any[]} */ (state?.projectList || []).filter((p) => !p.missing && p.key !== curProject);
     const entry = (/** @type {string} */ action, /** @type {string} */ label) => `<button role="menuitem" tabindex="-1" data-chat-action="${action}">${label}</button>`;
     chatActions.innerHTML = [
       archived ? "" : entry(pinned ? "unpin" : "pin", pinned ? "Unpin" : "Pin"),
       entry("rename", "Rename…"),
       entry("fork", "Fork"),
+      otherProjects.length ? entry("moveToProject", "Move to project…") : "",
+      curProject ? entry("removeFromProject", "Remove from project") : "",
       entry(archived ? "unarchive" : "archive", archived ? "Unarchive" : "Archive"),
       `<div class="sep" role="separator"></div>`,
       entry("delete", "Delete…"),
@@ -1570,10 +1647,12 @@
     const action = button.dataset.chatAction;
     const id = actionsFor.dataset.open;
     closeChatActions(false);
-    // Rename and delete ask in VS Code itself; fork opens the copy: the dropdown closes for those.
-    if (action === "rename" || action === "delete" || action === "fork") closeMenus();
+    // Rename, move-to-project and delete ask in VS Code itself; fork opens the copy: the dropdown closes for those.
+    if (action === "rename" || action === "delete" || action === "fork" || action === "moveToProject") closeMenus();
     vscode.postMessage({ type: "chatAction", action, id });
   });
+  wireChatDrag($("chat-menu"));
+  wireChatDrag(transcript);
 
   // ---- the right-click menu on a model in the model picker: use it in this chat, or make it the default ----
   const modelActions = $("model-actions");
@@ -1654,20 +1733,32 @@
     if (refocus && pathFor && document.body.contains(pathFor)) pathFor.focus();
   }
   transcript.addEventListener("contextmenu", (event) => {
-    const link = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (event.target).closest("a.path-link"));
+    const target = /** @type {HTMLElement} */ (event.target);
+    const pchat = /** @type {HTMLElement | null} */ (target.closest(".pchat[data-open]"));
+    if (pchat) { event.preventDefault(); openChatActions(pchat, event.clientX, event.clientY); return; }
+    const link = /** @type {HTMLElement | null} */ (target.closest("a.path-link"));
     if (!link) return; // anywhere else: VS Code's own menu, for selected text
     event.preventDefault();
     openPathActions(link, event.clientX, event.clientY);
   });
   transcript.addEventListener("keydown", (event) => {
-    const link = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (event.target).closest("a.path-link"));
-    if (!link || !(event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))) return;
+    const target = /** @type {HTMLElement} */ (event.target);
+    if (!(event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))) return;
+    const pchat = /** @type {HTMLElement | null} */ (target.closest(".pchat[data-open]"));
+    if (pchat) {
+      event.preventDefault(); event.stopPropagation();
+      const box = pchat.getBoundingClientRect();
+      openChatActions(pchat, box.left + 24, box.bottom);
+      return;
+    }
+    const link = /** @type {HTMLElement | null} */ (target.closest("a.path-link"));
+    if (!link) return;
     event.preventDefault();
     event.stopPropagation();
     const box = link.getBoundingClientRect();
     openPathActions(link, box.left + 12, box.bottom);
   });
-  transcript.addEventListener("scroll", () => closePathActions(false), { passive: true });
+  transcript.addEventListener("scroll", () => { closePathActions(false); closeChatActions(false); }, { passive: true });
   pathActions.addEventListener("keydown", (event) => {
     const items = /** @type {HTMLElement[]} */ ([...pathActions.querySelectorAll("button")]);
     const at = items.indexOf(/** @type {HTMLElement} */ (document.activeElement));
@@ -1703,25 +1794,26 @@
   const P_FOLDER = `<svg class="pfolder" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5 13.5 5.5 8 8.5 2.5 5.5zM2.5 8.5 8 11.5l5.5-3"/></svg>`;
   const P_CHEV = `<svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>`;
 
-  /** A group's chats: the newest few, and a link to the rest. @param {any[]} chats @param {string} key */
-  function projectChats(chats, key) {
+  /** A group's chats: the newest few, and a link to the rest. @param {any[]} chats @param {string} key @param {string} [projectKeyStr] @param {boolean} [canDrag] */
+  function projectChats(chats, key, projectKeyStr = "", canDrag = false) {
     if (!chats.length) return `<div class="hint pnone">No chats yet.</div>`;
     const all = projectsAll.has(key);
     const now = Date.now();
     const rows = (all ? chats : chats.slice(0, SHOWN_CHATS)).map((/** @type {any} */ c) =>
-      `<li><button class="pchat${c.id === projectsCurrent ? " on" : ""}" data-open="${escape(c.id)}" title="${escape(c.title)}">` +
+      `<li><button class="pchat${c.id === projectsCurrent ? " on" : ""}" data-open="${escape(c.id)}" data-project="${escape(c.project ?? projectKeyStr)}" data-pinned="${!!c.pinned}" data-archived="${!!c.archived}"${canDrag ? ' draggable="true"' : ""} aria-haspopup="menu" aria-keyshortcuts="Shift+F10" title="${escape(c.title)}">` +
       `<span class="ptitle">${escape(c.title)}</span><span class="when">${ago(now - c.updated)}</span></button></li>`).join("");
     return `<ul class="pchats">${rows}</ul>` + (chats.length > SHOWN_CHATS
       ? `<button class="link pmore" data-pmore="${escape(key)}">${all ? "Show fewer" : `Show ${chats.length - SHOWN_CHATS} older`}</button>` : "");
   }
 
   /** One group of the list: a project (or the chats in none), folded or open. */
-  function projectGroup(/** @type {string} */ name, /** @type {string} */ key, /** @type {any[]} */ chats, /** @type {string} */ buttons, /** @type {boolean} */ isProject) {
-    const shut = projectsShut.has(key);
-    return `<section class="pgroup${isProject ? "" : " other"}"><div class="pgroup-head">` +
-      `<button class="ptoggle" data-ptoggle="${escape(key)}" aria-expanded="${!shut}">${P_CHEV}${isProject ? P_FOLDER : ""}<span class="pname">${escape(name)}</span></button>` +
+  function projectGroup(/** @type {string} */ name, /** @type {string} */ folderPath, /** @type {string} */ dropKey, /** @type {any[]} */ chats, /** @type {string} */ buttons, /** @type {boolean} */ isProject, /** @type {boolean} */ canDrag = false, /** @type {boolean} */ missing = false) {
+    const shut = projectsShut.has(folderPath);
+    const dropAttrs = missing ? ` data-drop-disabled="true"` : canDrag ? ` data-drop-project="${escape(folderPath)}" data-drop-key="${escape(dropKey)}" data-drop-toggle="${escape(folderPath)}"` : "";
+    return `<section class="pgroup${isProject ? "" : " other"}"${dropAttrs}><div class="pgroup-head">` +
+      `<button class="ptoggle" data-ptoggle="${escape(folderPath)}" aria-expanded="${!shut}">${P_CHEV}${isProject ? P_FOLDER : ""}<span class="pname">${escape(name)}</span></button>` +
       `<span class="count" title="${chats.length} chat${chats.length === 1 ? "" : "s"}">${chats.length}</span>${buttons}</div>` +
-      (shut ? "" : projectChats(chats, key)) + `</section>`;
+      (shut ? "" : projectChats(chats, folderPath, dropKey, canDrag)) + `</section>`;
   }
 
   /** @param {any} p */
@@ -1730,11 +1822,12 @@
     const notice = p.notice ? `<div class="settings-notice ${escape(p.noticeKind)}">${escape(p.notice)}</div>` : "";
     const found = p.found.map((/** @type {any} */ f) => `<div class="pfound"><div><b>${escape(f.name)}</b> is a project in this window that isn't one of yours yet.` +
       `<div class="grey ppath" title="${escape(f.path)}">${escape(f.path)}</div></div><span class="pfound-acts"><button class="link-button" data-ppreview="${escape(f.path)}" title="See its rules and skills before you decide: nothing of it is used, and nothing can be changed">Read it first</button> <button class="link-button" data-puse="${escape(f.path)}">Use it…</button></span></div>`).join("");
-    const groups = p.projects.map((/** @type {any} */ pr) => projectGroup(pr.name + (pr.missing ? " (folder not found)" : ""), pr.path, pr.chats,
+    const canDrag = p.projects.some((/** @type {any} */ pr) => !pr.missing);
+    const groups = p.projects.map((/** @type {any} */ pr) => projectGroup(pr.name + (pr.missing ? " (folder not found)" : ""), pr.path, pr.key || String(pr.path || "").toLowerCase(), pr.chats,
       (pr.missing ? `<button class="link-button" data-premove="${escape(pr.path)}">Remove</button>`
         : `<button class="icon" data-pchat="${escape(pr.path)}" title="New chat in this project" aria-label="New chat in ${escape(pr.name)}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>` +
-          `<button class="icon" data-ppage="${escape(pr.path)}" title="Open the project: its rules and skills" aria-label="Open the project ${escape(pr.name)}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg></button>`), true)).join("");
-    const other = p.other.length || !p.projects.length ? projectGroup("Other chats", "", p.other, "", false) : "";
+          `<button class="icon" data-ppage="${escape(pr.path)}" title="Open the project: its rules and skills" aria-label="Open the project ${escape(pr.name)}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg></button>`), true, canDrag, !!pr.missing)).join("");
+    const other = projectGroup("Other chats", "", "", p.other, "", false, canDrag, false);
     return `<div class="setup settings projects"><div class="actions-row ptop"><button class="link-button primary" data-padd>New project…</button></div>` +
       (p.projects.length ? "" : `<div class="hint">A project is a folder you work in. Its rules and its own skills are kept in the folder (in a <code>.solder</code> folder beside your files), ` +
         `so the project can be shared by copying the folder. Its chats are grouped here, and work in that folder.</div>`) +
@@ -1821,6 +1914,7 @@
   }
 
   function renderProjects() {
+    if (dragChat) return;
     const p = state.projects;
     const html = p.page ? projectPageHtml(p) : projectListHtml(p);
     const at = p.page ? p.page.path : "";

@@ -112,7 +112,7 @@ const KEY = "solder.apiKey";
 /** The multi-line paste warning's second button: paste, and no more warnings in that chat. */
 const PASTE_UNASKED = "Paste, and don't ask again in this chat";
 /** Messages from the panel that act on the open chat: it's brought up to date first (see syncChat). */
-const ON_THE_CHAT = new Set(["send", "starter", "command", "chatAction", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
+const ON_THE_CHAT = new Set(["send", "starter", "command", "chatAction", "moveChatProject", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
   "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "folder", "clearFolder"]);
 /** Of those, the ones that name a message or a step by its place in the chat. */
 const BY_PLACE = new Set(["editMessage", "deleteMessage", "undo", "undoTask", "review", "reviewTask"]);
@@ -763,13 +763,14 @@ class SolderPanel {
     const every = this.store.all();
     const mine = this.projects.paths().map((folder) => {
       const name = this.projectName(folder);
-      const missing = !!this.projectNames.get(projectKey(folder))?.missing;
-      const chats = every.filter((chat) => !chat.archived && chat.project && projectKey(chat.project) === projectKey(folder));
-      return { path: folder, name, missing, here: !!this.tools.rootOf(folder),
-        chats: chats.slice(0, 200).map(({ id, title, updated }) => ({ id, title, updated })) };
+      const key = projectKey(folder);
+      const missing = !!this.projectNames.get(key)?.missing;
+      const chats = every.filter((chat) => !chat.archived && chat.project && projectKey(chat.project) === key);
+      return { path: folder, key, name, missing, here: !!this.tools.rootOf(folder),
+        chats: chats.slice(0, 200).map(({ id, title, updated, pinned, archived }) => ({ id, title, updated, pinned: !!pinned, archived: !!archived, project: key })) };
     });
     const other = this.store.list().filter((chat) => !chat.archived && !(chat.project && this.projects.has(chat.project)))
-      .slice(0, 200).map(({ id, title, updated }) => ({ id, title, updated }));
+      .slice(0, 200).map(({ id, title, updated, pinned, archived }) => ({ id, title, updated, pinned: !!pinned, archived: !!archived, project: "" }));
     // Projects in this window that aren't yours yet (a folder someone shared, opened here): offered, never just used.
     const found = this.foundProjects().filter((item) => !this.projects.has(item.path));
     let page = null;
@@ -1641,6 +1642,7 @@ class SolderPanel {
       case "starter": return this.start(String(message.id || ""));
       case "command": return this.command(String(message.name || ""), String(message.arg || "").trim());
       case "chatAction": return this.chatAction(String(message.action || ""), String(message.id || ""));
+      case "moveChatProject": return this.moveChatToProject(String(message.id || ""), String(message.project ?? ""));
       case "stop": this.engine.stop(); return;
       case "switch-and-resume": {
         // The allowance ran out: this chat (not the default) moves to the Assist twin, which doesn't use it, and carries on.
@@ -2002,6 +2004,19 @@ class SolderPanel {
       case "unpin": chat.pinned = false; break;
       case "archive": chat.archived = true; chat.pinned = false; break;
       case "unarchive": chat.archived = false; break;
+      case "removeFromProject": return this.moveChatToProject(id, "");
+      case "moveToProject": {
+        const curKey = chat.project && this.projects.has(chat.project) ? projectKey(chat.project) : "";
+        /** @type {(vscode.QuickPickItem & {folder: string})[]} */
+        const items = this.projects.paths()
+          .filter((folder) => projectKey(folder) !== curKey && !this.projectNames.get(projectKey(folder))?.missing && fs.existsSync(folder))
+          .map((folder) => ({ label: this.projectName(folder), description: folder, folder }));
+        if (curKey) items.push({ label: "Other chats", description: "Remove from project", folder: "" });
+        if (!items.length) { vscode.window.showInformationMessage("Solder: there are no other projects to move this chat to."); return; }
+        const pick = await vscode.window.showQuickPick(items, { title: `Move "${chat.title}" to a project`, placeHolder: "Choose a project" });
+        if (!pick) return;
+        return this.moveChatToProject(id, pick.folder);
+      }
       case "rename": {
         const title = await vscode.window.showInputBox({ title: "Rename this chat", value: chat.title,
           validateInput: (value) => value.trim() ? null : "A chat needs a name." });
@@ -2044,6 +2059,61 @@ class SolderPanel {
       default: return;
     }
     await this.store.save(chat);
+    this.post();
+  }
+
+  /**
+   * Move any chat into one of your trusted projects, or back to Other chats (when `targetFolder` is "").
+   * Updates `chat.project` and aligns `chat.folder` (keeping a subfolder already inside the target project),
+   * and refreshes the active chat's tools/skills immediately.
+   * @param {string} id @param {string} targetFolder
+   */
+  async moveChatToProject(id, targetFolder) {
+    const current = id === this.chat.id;
+    const chat = current ? this.chat : id === this.runId && this.runChat ? this.runChat : this.store.load(id);
+    if (!chat) return;
+    if (chat.id === this.runId && this.engine.busy) {
+      vscode.window.showInformationMessage("Solder is working in this chat. Move it once the reply finishes, or press Stop first.");
+      return;
+    }
+    const target = String(targetFolder || "").trim();
+    const curFolder = this.folderOf(chat);
+    const root = this.tools.root();
+    const curFull = curFolder ? (path.isAbsolute(curFolder) ? path.resolve(curFolder) : (root ? path.resolve(root, curFolder) : "")) : "";
+
+    if (target) {
+      if (!this.projects.has(target)) return;
+      const full = path.resolve(target);
+      if (!fs.existsSync(full)) {
+        vscode.window.showWarningMessage(`Solder: the project folder "${full}" couldn't be found.`);
+        return;
+      }
+      const key = projectKey(full);
+      if (chat.project && projectKey(chat.project) === key && !chat.archived) return;
+      chat.project = full;
+      chat.archived = false;
+      const alreadyInside = !!curFull && (projectKey(curFull) === key || curFull.toLowerCase().startsWith(full.toLowerCase() + path.sep));
+      if (!alreadyInside) {
+        if (root && this.tools.rootOf(full)) {
+          const relative = path.relative(root, full);
+          const home = String(chat.home || "");
+          const elsewhere = home && path.isAbsolute(home) && projectKey(home) !== projectKey(root);
+          chat.folder = elsewhere || relative.startsWith("..") || path.isAbsolute(relative) ? full : relative.split(path.sep).join("/");
+        } else {
+          chat.folder = full;
+        }
+      }
+    } else {
+      if (!chat.project) return;
+      const oldKey = projectKey(chat.project);
+      delete chat.project;
+      // Keep the chat visible in this window's Other chats if its old home was the project folder outside this window.
+      if (root && (!chat.home || projectKey(chat.home) === oldKey)) chat.home = root;
+      if (curFull && projectKey(curFull) === oldKey) chat.folder = "";
+    }
+
+    if (chat.messages.length) await this.store.save(chat);
+    if (current) this.useChat(this.chat);
     this.post();
   }
 

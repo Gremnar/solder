@@ -344,4 +344,20 @@ test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, 
   assert.equal(panel.failedStepLabel({ name: "edit_file" }), "An edit didn't go through");
   assert.equal(panel.failedStepLabel({ name: "remove_item" }), "Couldn't remove the file");
   assert.equal(panel.failedStepLabel({ name: "other" }), "A step failed");
+
+  // Drag-and-drop attributes on chat rows and Projects screen drop zones
+  const draggableRow = panel.chatRowHtml({ id: "c3", title: "Work", updated: 1000, project: "c:\\proj", pinned: false, archived: false }, "c2", 1000, "", true);
+  assert.match(draggableRow, /draggable="true"/);
+  assert.match(draggableRow, /data-project="c:\\proj"/);
+  const projHtml = panel.projectsHtml({
+    projects: [
+      { path: "C:\\Work\\App", key: "c:\\work\\app", name: "App", missing: false, here: true, chats: [{ id: "c1", title: "Alpha", updated: 1000, project: "c:\\work\\app" }] },
+      { path: "C:\\Gone", key: "c:\\gone", name: "Gone", missing: true, here: false, chats: [] },
+    ],
+    other: [], found: [], page: null, skillForm: false, notice: "", noticeKind: "", current: "c1",
+  });
+  assert.match(projHtml, /data-drop-project="C:\\Work\\App" data-drop-key="c:\\work\\app"/);
+  assert.match(projHtml, /data-drop-disabled="true"/);
+  assert.match(projHtml, /data-drop-project="" data-drop-key=""/);
+  assert.match(projHtml, /class="pchat on" data-open="c1" data-project="c:\\work\\app"[^>]*draggable="true"/);
 });
