@@ -20,6 +20,10 @@
   const FRAME_MS = 125;
   /** How long it's pleased with a finished reply, and upset by a failed one, before it settles. */
   const DONE_MS = 3600, ERROR_MS = 6000;
+  /** Minimum hold per distinct tool animation and mid-turn step-failure flash, so fast steps are actually seen. */
+  const HOLD_MS = 1600, STEP_ERROR_MS = 1800, MAX_QUEUE = 3;
+  /** Activities that earn a full minimum hold before moving to the next animation, thinking, or done. */
+  const HELD_STATES = new Set(["reading", "searching", "writing"]);
   /** With nothing to do for this long, it falls asleep (typing in the box, or a reply, wakes it). */
   const SLEEP_AFTER_MS = 5 * 60 * 1000;
   /** With reduced motion asked for, it holds one pose: this frame (eyes open, the bubble's dots and marks showing). */
@@ -224,9 +228,18 @@
     return "thinking";
   }
 
+  /** Whether a step item represents an actual tool failure (excluding declined, skipped/Not run, or stopped steps). @param {any} item */
+  function isStepFailure(item) {
+    if (!item || item.kind !== "step" || !item.failed || item.pending) return false;
+    const summary = String(item.summary || "");
+    return !/^(Declined|Not run)\b/.test(summary) && !/ · stopped$/.test(summary);
+  }
+
   /**
    * The pet on the panel's canvas: `update` with each state the panel shows, `wake` when you type. It draws only while
    * it's on, the chat is showing and the panel is visible; with reduced motion asked for it holds one pose per activity.
+   * Distinct tool animations (reading, searching, writing) and mid-turn step failures each hold for HOLD_MS / STEP_ERROR_MS
+   * (queued up to MAX_QUEUE) so fast steps are seen cleanly; urgent states (waiting for approval, fatal error, stop, chat switch) preempt at once.
    * @param {any} canvas @param {any} win the window
    */
   function attach(canvas, win) {
@@ -234,24 +247,51 @@
     const still = win.matchMedia("(prefers-reduced-motion: reduce)");
     /** @type {{ pet: string, corner: boolean } | null} which pet, while it's showing */
     let choice = null;
-    let doing = "idle", began = 0, t = 0, timer = 0, rate = 0, quietSince = Date.now(), until = 0, chat = "", wasBusy = false;
+    let doing = "idle", began = 0, t = 0, timer = 0, rate = 0, quietSince = Date.now(), until = 0, holdUntil = 0, chat = "", wasBusy = false;
+    /** @type {string[]} */
+    let queue = [];
+    let pendingAfter = "";
+    /** @type {Set<string>} */
+    const seenFailed = new Set();
     const draw = () => {
       if (!choice || !ctx) return;
       render(ctx, { pet: choice.pet, corner: choice.corner, state: doing, light: doc.body.classList.contains("vscode-light"), t: still.matches ? STILL_T : t, since: still.matches ? 99 : t - began });
     };
+    const isHeld = () => holdUntil > 0 && Date.now() < holdUntil;
+    const clearQueue = () => { queue = []; holdUntil = 0; pendingAfter = ""; };
     /** @param {string} next */
-    const set = (next) => {
-      if (next === doing) return;
-      doing = next; began = t;
+    const startState = (next) => {
       const now = Date.now();
+      if (next === "stepError") {
+        doing = "error"; began = t;
+        holdUntil = now + STEP_ERROR_MS;
+        until = 0;
+        return;
+      }
+      if (next === doing) {
+        if (HELD_STATES.has(next) && !holdUntil) holdUntil = now + HOLD_MS;
+        return;
+      }
+      doing = next; began = t;
       if (next === "idle") quietSince = now;
-      until = next === "done" ? now + DONE_MS : next === "error" ? now + ERROR_MS : 0;
+      if (HELD_STATES.has(next)) { holdUntil = now + HOLD_MS; until = 0; }
+      else { holdUntil = 0; until = next === "done" ? now + DONE_MS : next === "error" ? now + ERROR_MS : 0; }
+    };
+    /** @param {string} next */
+    const enqueue = (next) => {
+      if (next !== "stepError" && next === doing && !queue.length) return;
+      if (queue.length && queue[queue.length - 1] === next) return;
+      if (queue.length < MAX_QUEUE) queue.push(next);
     };
     const tick = () => {
       t++;
       const now = Date.now();
-      if (until && now >= until) set("idle");
-      else if (doing === "idle" && now - quietSince >= SLEEP_AFTER_MS) set("sleeping");
+      if (holdUntil && now >= holdUntil) {
+        holdUntil = 0;
+        if (queue.length) startState(/** @type {string} */ (queue.shift()));
+        else if (pendingAfter) { const next = pendingAfter; pendingAfter = ""; startState(next); }
+      } else if (until && now >= until) startState("idle");
+      else if (doing === "idle" && now - quietSince >= SLEEP_AFTER_MS) startState("sleeping");
       draw();
     };
     const pace = () => {
@@ -267,15 +307,51 @@
       update(state) {
         const p = state.pet, away = !!(state.setup || state.settings || state.projects);
         choice = p && p.on && !away && PETS[p.pet] ? { pet: p.pet, corner: p.corner !== false } : null;
-        const now = activityOf(state), id = state.chat ? String(state.chat.id) : "";
-        if (now) set(now);
-        // A reply just ended, in the chat that was showing: pleased, or upset at a failure (a stop or a pause is neither).
-        else if (wasBusy && id === chat) set(!state.error ? "done" : state.error.stopped || state.error.paused ? "idle" : "error");
-        else if (doing !== "done" && doing !== "error" && doing !== "sleeping") set("idle");
-        wasBusy = !!now; chat = id;
+        const act = activityOf(state), id = state.chat ? String(state.chat.id) : "";
+        const items = state.chat && state.chat.items || [];
+        if (id !== chat) {
+          clearQueue();
+          seenFailed.clear();
+          for (const item of items) {
+            if (isStepFailure(item) && item.id) seenFailed.add(String(item.id));
+            if (item.kind === "fold" && Array.isArray(item.items)) {
+              for (const sub of item.items) if (isStepFailure(sub) && sub.id) seenFailed.add(String(sub.id));
+            }
+          }
+        } else if (state.busy) {
+          for (const item of items) {
+            if (isStepFailure(item) && item.id && !seenFailed.has(String(item.id))) {
+              seenFailed.add(String(item.id));
+              if (act !== "waiting") {
+                if (isHeld()) enqueue("stepError");
+                else { pendingAfter = act || "thinking"; startState("stepError"); }
+              }
+            }
+          }
+        }
+        if (act === "waiting") {
+          clearQueue();
+          startState("waiting");
+        } else if (HELD_STATES.has(act)) {
+          if (isHeld()) { enqueue(act); pendingAfter = "thinking"; }
+          else { pendingAfter = "thinking"; startState(act); }
+        } else if (act === "thinking") {
+          if (isHeld()) pendingAfter = "thinking";
+          else if (queue.length) { pendingAfter = "thinking"; startState(/** @type {string} */ (queue.shift())); }
+          else { pendingAfter = ""; startState("thinking"); }
+        } else if (wasBusy && id === chat) {
+          // A reply just ended, in the chat that was showing: pleased, or upset at a failure (a stop or a pause is neither).
+          if (state.error && !state.error.stopped && !state.error.paused) { clearQueue(); startState("error"); }
+          else if (state.error && (state.error.stopped || state.error.paused)) { clearQueue(); startState("idle"); }
+          else if (isHeld() || queue.length) pendingAfter = "done";
+          else { clearQueue(); startState("done"); }
+        } else if (doing !== "done" && doing !== "error" && doing !== "sleeping" && !isHeld() && !queue.length) {
+          startState("idle");
+        }
+        wasBusy = !!act; chat = id;
         pace();
       },
-      wake() { if (doing === "sleeping") { set("idle"); draw(); } else if (doing === "idle") quietSince = Date.now(); },
+      wake() { if (doing === "sleeping") { startState("idle"); draw(); } else if (doing === "idle") quietSince = Date.now(); },
       /** What it's doing now (for tests). */
       doing: () => doing,
       /** Whether it's showing (for tests). */
@@ -283,5 +359,5 @@
     };
   }
 
-  return { W, H, NAMES, PETS, STATES, DOING, DONE_MS, ERROR_MS, SLEEP_AFTER_MS, PROPS: { LAPTOP, BOOK, GLASS, BUBBLE, ASK, ALARM, Z, IRON, PLANT, MOON, CLOUD }, render, activityOf, attach };
+  return { W, H, NAMES, PETS, STATES, DOING, DONE_MS, ERROR_MS, HOLD_MS, STEP_ERROR_MS, MAX_QUEUE, SLEEP_AFTER_MS, PROPS: { LAPTOP, BOOK, GLASS, BUBBLE, ASK, ALARM, Z, IRON, PLANT, MOON, CLOUD }, render, activityOf, isStepFailure, attach };
 });

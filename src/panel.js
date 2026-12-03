@@ -155,6 +155,8 @@ class SolderPanel {
     /** @type {any} */
     this.runChat = null;
     this.awayDone = "";    // a task that finished while another chat was open
+    /** @type {Map<string, "done" | "error">} away chats that finished or failed since you last opened them */
+    this.unreadChats = new Map();
     /** @type {any} */
     this.credits = null;
     this.cacheDiscount = this._loadCacheDiscount();
@@ -1375,9 +1377,13 @@ class SolderPanel {
         }
         break;
       case "busy":
-        if (event.busy) { this.error = null; this.answerTokens = 0; } else {
+        if (event.busy) { this.error = null; this.answerTokens = 0; this.unreadChats.delete(event.chat ?? this.runId); } else {
           this.status = ""; this.live = ""; this.running = ""; this.approvals = [];
-          if (this.chat.id !== this.runId) this.awayDone = this.runId; // finished while you were reading another chat
+          if (this.chat.id !== this.runId) {
+            this.awayDone = this.runId; // finished while you were reading another chat
+            const failed = !!(this.error && this.errorChat === this.runId && !this.error.stopped && !this.error.paused);
+            this.unreadChats.set(this.runId, failed ? "error" : "done");
+          }
           setImmediate(() => { if (!this.engine.busy) this.useChat(this.chat); }); // the tools are the open chat's again
         }
         break;
@@ -1560,6 +1566,14 @@ class SolderPanel {
       case "removeAttachment": return this.removeAttachment(String(message.id || ""));
       case "openAttachment": return this.openAttachment(String(message.id || ""));
       case "pasteInTerminal": return this.pasteInTerminal(String(message.text ?? ""));
+      case "saveCode": return this.saveCode(String(message.text ?? ""), String(message.lang ?? ""));
+      case "searchChats": {
+        const query = String(message.query ?? "").trim();
+        const ids = this.scopedChats().map((c) => c.id);
+        const matches = query ? this.store.search(query, ids) : [];
+        this.view?.webview.postMessage({ type: "chatSearch", query, matches });
+        return;
+      }
       case "editMessage": case "deleteMessage": return this.changeMessage(message.type === "editMessage", Number(message.index));
       case "new":
         if (!this.engine.busy) {
@@ -1584,6 +1598,7 @@ class SolderPanel {
         this.useChat(this.chat); // the tools follow the chat shown (not while a task runs: it keeps its own)
         this.projectsView = null;
         if (this.chat.id === this.awayDone) this.awayDone = "";
+        this.unreadChats.delete(this.chat.id);
         // A project's chat opened in a window its folder isn't in: the folder is added (after asking), so it can work there.
         if (this.chat.project && this.projects.has(this.chat.project) && this.tools.root() && !this.tools.rootOf(this.chat.project) && !this.engine.busy) await this.setFolder(this.chat.project);
         this.post();
@@ -2236,6 +2251,39 @@ class SolderPanel {
     return null;
   }
 
+  /** Save a rendered code block to a file picked via VS Code's native Save dialog. @param {string} text @param {string} lang */
+  async saveCode(text, lang) {
+    const body = String(text ?? "");
+    if (!body) return;
+    const ext = CODE_EXT[String(lang || "").trim().toLowerCase()] || ".txt";
+    const base = this.chatFolderPath(this.chat) || this.tools.base() || os.homedir();
+    const uri = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(path.join(base, `snippet${ext}`)),
+      saveLabel: "Save code",
+    });
+    if (!uri) return;
+    try {
+      await vscode.workspace.fs.writeFile(uri, Buffer.from(body, "utf8"));
+      vscode.window.setStatusBarMessage(`Solder: saved ${path.basename(uri.fsPath)}`, 3000);
+    } catch (error) {
+      vscode.window.showWarningMessage(`Solder couldn't save ${path.basename(uri.fsPath)}: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+
+  /** All chats visible in this window's chat menu (projects + this window's own), newest first. */
+  scopedChats() {
+    return chatList([
+      ...this.store.all().filter((item) => item.project && this.projects.has(item.project)).map((item) => ({ ...item, project: projectKey(item.project) })),
+      ...this.store.list().filter((item) => !(item.project && this.projects.has(item.project))).map((item) => ({ ...item, project: "" })),
+    ].sort((a, b) => b.updated - a.updated));
+  }
+
+  /** Status dot for a chat in the dropdown: working, waiting for approval, or finished/failed while away. @param {string} id */
+  chatDot(id) {
+    if (this.engine.busy && id === this.runId) return this.approvals.length > 0 ? "waiting" : "busy";
+    return this.unreadChats.get(id) || "";
+  }
+
   post() {
     this.updateStatusBar(); // the chat shown may have changed (opened, new, deleted): the bar is that chat's
     if (!this.view) return;
@@ -2248,9 +2296,7 @@ class SolderPanel {
         context: /** @type {any} */ (chat.usage).context || 0, compactAt: settings.compactAt },
       // The title's dropdown: your projects' chats (whichever window they were started in), each marked with its
       // project, and this window's chats that are in none. The panel groups them.
-      chats: chatList([...this.store.all().filter((item) => item.project && this.projects.has(item.project)).map((item) => ({ ...item, project: projectKey(item.project) })),
-        ...this.store.list().filter((item) => !(item.project && this.projects.has(item.project))).map((item) => ({ ...item, project: "" }))]
-        .sort((a, b) => b.updated - a.updated)),
+      chats: this.scopedChats().map((item) => ({ ...item, dot: this.chatDot(item.id) })),
       project: chat.project && this.projects.has(chat.project) ? { path: chat.project, key: projectKey(chat.project), name: this.projectName(chat.project) } : null,
       // Your projects, for the dropdown's groups and the New chat menu.
       projectList: this.projects.paths().map((folder) => ({ path: folder, key: projectKey(folder), name: this.projectName(folder), missing: !!this.projectNames.get(projectKey(folder))?.missing })),
@@ -2477,6 +2523,16 @@ function draftingLabel(/** @type {{name: string, chars: number, path: string}[]}
   const more = calls.length > 1 ? ` (step ${calls.length})` : "";
   return `${what} ${target}${more} · ${size} so far`;
 }
+
+/** Default file extension when saving a fenced code block via Save to file. @type {Record<string, string>} */
+const CODE_EXT = {
+  ps1: ".ps1", powershell: ".ps1", pwsh: ".ps1", sh: ".sh", bash: ".sh", zsh: ".sh", bat: ".bat", cmd: ".cmd",
+  js: ".js", javascript: ".js", mjs: ".mjs", cjs: ".cjs", ts: ".ts", typescript: ".ts", jsx: ".jsx", tsx: ".tsx",
+  py: ".py", python: ".py", json: ".json", jsonc: ".json", yaml: ".yml", yml: ".yml", toml: ".toml", xml: ".xml",
+  html: ".html", htm: ".html", css: ".css", scss: ".scss", sql: ".sql", md: ".md", markdown: ".md",
+  cs: ".cs", csharp: ".cs", cpp: ".cpp", c: ".c", h: ".h", go: ".go", rs: ".rs", rust: ".rs", java: ".java",
+  st: ".st", scl: ".scl", vbs: ".vbs", ini: ".ini", reg: ".reg", csv: ".csv",
+};
 
 function compact(n) {
   return n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k" : String(n);

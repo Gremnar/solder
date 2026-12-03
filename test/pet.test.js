@@ -134,6 +134,8 @@ test("it follows a reply: working, pleased when it's done, upset at a failure, n
     p.update({ chat: chat([{ kind: "step", name: "edit_file", running: true }]), busy: true, pet: ON });
     assert.equal(p.doing(), "writing");
     p.update({ chat: chat(), busy: false, pet: ON });
+    assert.equal(p.doing(), "writing", "writing animation holds for HOLD_MS before switching to done");
+    clock += pet.HOLD_MS; w.tick();
     assert.equal(p.doing(), "done");
     clock += pet.DONE_MS - 100; w.tick();
     assert.equal(p.doing(), "done", "still pleased");
@@ -190,4 +192,50 @@ test("the panel's page loads the pet's script under the same nonce, and has its 
   assert.match(html, /<div class="pet-spot" aria-hidden="true"><canvas id="pet" class="hidden" width="44" height="34"><\/canvas><\/div>\s*<main id="transcript"/);
   const css = fs.readFileSync(path.join(__dirname, "..", "media", "panel.css"), "utf8");
   assert.match(css, /#pet \{[^}]*pointer-events: none;/);
+});
+
+test("pet animation queue: fast tools each hold for HOLD_MS, mid-turn failures flash error, and approvals/stops preempt immediately", () => {
+  const realNow = Date.now;
+  let clock = 2_000_000;
+  Date.now = () => clock;
+  try {
+    const w = world();
+    const p = pet.attach(w.canvas, w.win);
+    // 1. Rapid read -> search -> write -> done plays each distinct animation for HOLD_MS before done.
+    p.update({ chat: chat([{ kind: "step", id: "s1", name: "read_file", running: true }]), busy: true, pet: ON });
+    assert.equal(p.doing(), "reading");
+    clock += 200;
+    p.update({ chat: chat([{ kind: "step", id: "s2", name: "search", running: true }]), busy: true, pet: ON });
+    clock += 200;
+    p.update({ chat: chat([{ kind: "step", id: "s3", name: "write_file", running: true }]), busy: true, pet: ON });
+    clock += 200;
+    p.update({ chat: chat(), busy: false, pet: ON });
+    assert.equal(p.doing(), "reading", "still holding reading");
+    clock += pet.HOLD_MS; w.tick();
+    assert.equal(p.doing(), "searching", "advanced to queued searching");
+    clock += pet.HOLD_MS; w.tick();
+    assert.equal(p.doing(), "writing", "advanced to queued writing");
+    clock += pet.HOLD_MS; w.tick();
+    assert.equal(p.doing(), "done", "then transitions to done");
+
+    // 2. Mid-turn real step failure flashes error for STEP_ERROR_MS then resumes thinking; declined/Not run ignored.
+    p.update({ chat: chat(), busy: true, status: "Thinking…", pet: ON });
+    assert.equal(p.doing(), "thinking");
+    p.update({ chat: chat([{ kind: "step", id: "dec", name: "edit_file", failed: true, pending: false, summary: "Declined: edit app.js" }]), busy: true, pet: ON });
+    assert.equal(p.doing(), "thinking", "declined step does not flash error");
+    p.update({ chat: chat([{ kind: "step", id: "fail1", name: "edit_file", failed: true, pending: false, summary: "Edit app.js failed" }]), busy: true, pet: ON });
+    assert.equal(p.doing(), "error", "real mid-turn failure triggers brief error flash");
+    clock += pet.STEP_ERROR_MS; w.tick();
+    assert.equal(p.doing(), "thinking", "returns to thinking after STEP_ERROR_MS");
+
+    // 3. Approval waiting and Stop preempt an active tool hold immediately.
+    p.update({ chat: chat([{ kind: "step", id: "w1", name: "write_file", running: true }]), busy: true, pet: ON });
+    assert.equal(p.doing(), "writing");
+    p.update({ chat: chat(), busy: true, approvals: [{ id: "a1" }], pet: ON });
+    assert.equal(p.doing(), "waiting", "approval card preempts hold immediately");
+    p.update({ chat: chat([{ kind: "step", id: "w2", name: "write_file", running: true }]), busy: true, pet: ON });
+    assert.equal(p.doing(), "writing");
+    p.update({ chat: chat(), busy: false, error: { message: "Stopped.", stopped: true }, pet: ON });
+    assert.equal(p.doing(), "idle", "Stop preempts hold immediately");
+  } finally { Date.now = realNow; }
 });

@@ -312,3 +312,30 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.equal(revealTimers.size, 0, "fade-in timer flushed on error");
   assert.equal(elements.get("model-tag").textContent, "Assist");
 });
+
+test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {
+  const T = "```";
+  const jsBlock = markdown(T + "js\nconst x = 1;\n" + T);
+  assert.match(jsBlock, /<button class="copy">Copy<\/button><button class="save" data-lang="js"/);
+  const psBlock = markdown(T + "powershell\nGet-Date\n" + T);
+  assert.match(psBlock, /class="paste"[\s\S]*class="copy"[\s\S]*class="save" data-lang="powershell"/);
+
+  const tbl = markdown("| Name | Value |\n| --- | --- |\n| Alpha | 10 |\n| Beta | 20 |");
+  assert.match(tbl, /<div class="table-wrap"><button class="table-copy"[^>]*>Copy for Excel<\/button><table>/);
+  const fakeTable = {
+    querySelectorAll: () => [
+      { querySelectorAll: () => [{ textContent: "Name" }, { textContent: "Value" }] },
+      { querySelectorAll: () => [{ textContent: "Alpha\tOne" }, { textContent: "10\n20" }] },
+    ],
+  };
+  assert.equal(panel.tableToTsv(fakeTable), "Name\tValue\nAlpha One\t10 20");
+
+  const row = panel.chatRowHtml({ id: "c1", title: "Deploy <fix>", updated: 1000, dot: "waiting", pinned: false, archived: false }, "c2", 1000, "matched <b>here</b>");
+  assert.match(row, /class="chat-dot waiting"/);
+  assert.match(row, /Deploy &lt;fix&gt;/);
+  assert.match(row, /class="chat-snippet">matched &lt;b&gt;here&lt;\/b&gt;/);
+
+  assert.equal(panel.failedStepLabel({ name: "edit_file" }), "An edit didn't go through");
+  assert.equal(panel.failedStepLabel({ name: "remove_item" }), "Couldn't remove the file");
+  assert.equal(panel.failedStepLabel({ name: "other" }), "A step failed");
+});

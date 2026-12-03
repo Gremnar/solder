@@ -90,7 +90,7 @@
         // A shell's code gets Paste in terminal too: into VS Code's terminal, for you to run (it never presses Enter).
         const shell = SHELL_LANGS.has(fence[2].toLowerCase());
         out.push(`<pre${shell ? ' class="shell"' : ""}>${shell ? `<button class="paste" title="Paste into the terminal, to run it yourself (Enter runs it)">Paste in terminal</button>` : ""}` +
-          `<button class="copy">Copy</button><code>${escape(body.join("\n"))}</code></pre>`);
+          `<button class="copy">Copy</button><button class="save" data-lang="${escape(fence[2])}" title="Save code block to a file">Save</button><code>${escape(body.join("\n"))}</code></pre>`);
         continue;
       }
       const heading = /^(#{1,4})\s+(.*)$/.exec(line);
@@ -103,8 +103,9 @@
         i += 2;
         const rows = [];
         while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
-        out.push(`<table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>` +
-          rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("") + "</tbody></table>");
+        out.push(`<div class="table-wrap"><button class="table-copy" title="Copy table for Excel (tab-separated)">Copy for Excel</button>` +
+          `<table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>` +
+          rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("") + "</tbody></table></div>");
         continue;
       }
       const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
@@ -241,7 +242,7 @@
   function plain(text) {
     const div = document.createElement("div");
     div.innerHTML = renderedOnce(text);
-    for (const copy of div.querySelectorAll(".copy")) copy.remove();
+    for (const btn of div.querySelectorAll(".copy, .paste, .save, .table-copy")) btn.remove();
     for (const block of div.querySelectorAll("p, li, h1, h2, h3, h4, pre, tr, th, td, blockquote")) block.append(" ");
     for (const br of div.querySelectorAll("br")) br.replaceWith(" ");
     return (div.textContent || "").replace(/\s+/g, " ").trim();
@@ -984,7 +985,13 @@
     });
     if (state.busy) {
       const stepRunning = items.some((/** @type {any} */ i) => i.kind === "step" && i.running);
-      if (reveal.shown) {
+      if (failFlash.active) {
+        if (reveal.shown) {
+          endSteps();
+          parts.push(`<div class="answer" id="live" aria-busy="true">${markdown(closeOpenMarks(reveal.shown))}</div>`);
+        }
+        timeline.push(`<div class="status fail" id="status" data-enter="s:fail"><span class="fail-dot"></span><span class="what">${escape(failFlash.active)}</span></div>`);
+      } else if (reveal.shown) {
         endSteps();
         parts.push(`<div class="answer" id="live" aria-busy="true">${markdown(closeOpenMarks(reveal.shown))}</div>`);
         parts.push(`<div class="status after-live${state.status ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(state.status || quietLabel())}</span><span class="clock"></span></div>`);
@@ -1381,50 +1388,99 @@
   let archivedOpen = false;
   /** Groups of the dropdown opened or folded by hand, by project key ("" is Other chats): kept while the panel lives. @type {Map<string, boolean>} */
   const menuFolds = new Map();
+  /** Current chat-menu search query and extension-returned content matches (id -> snippet). */
+  let chatQuery = "";
+  /** @type {Map<string, string> | null} */
+  let chatMatches = null;
+  /** @type {any} */
+  let chatSearchTimer = null;
+
+  /** Tooltip words for a chat row's status dot. @type {Record<string, string>} */
+  const DOT_TITLES = { busy: "Working", waiting: "Waiting for your approval", done: "Finished", error: "Failed" };
+
+  /** One chat row in the dropdown (with optional status dot and search match snippet). @param {any} c @param {string} activeId @param {number} now @param {string} [snippet] */
+  function chatRowHtml(c, activeId, now, snippet = "") {
+    const dot = c.dot && DOT_TITLES[c.dot] ? `<span class="chat-dot ${escape(c.dot)}" title="${DOT_TITLES[c.dot]}" aria-label="${DOT_TITLES[c.dot]}"></span>` : "";
+    const pin = c.pinned ? `<svg class="pin" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5h4l-.5 4 2 2v1h-7v-1l2-2zM8 9.5V14"/></svg>` : "";
+    return `<button role="menuitemradio" aria-checked="${c.id === activeId}" tabindex="-1" data-open="${escape(c.id)}" data-pinned="${!!c.pinned}" data-archived="${!!c.archived}" class="${c.id === activeId ? "active" : ""}${snippet ? " has-snippet" : ""}"` +
+      ` aria-haspopup="menu" aria-keyshortcuts="Shift+F10">${dot}${pin}<span class="chat-row-body"><span class="chat-row-title">${escape(c.title)}</span>` +
+      (snippet ? `<span class="chat-snippet">${escape(snippet)}</span>` : "") +
+      `</span><span class="when">${ago(now - c.updated)}</span></button>`;
+  }
 
   /**
-   * The chats dropdown. With projects: a group per project (this chat's first, open; the others folded until clicked),
-   * then the chats in none. In each group, pinned first, then by age (today, the last 7 and 30 days, older). Archived
-   * chats are folded at the end.
+   * The chats dropdown. Keeps the search input mounted so typing never loses focus on state ticks, while redrawing
+   * the list beneath it. With projects: a group per project, then Other chats; in each group, pinned first, then by age.
    */
   function renderChatMenu() {
+    const menu = $("chat-menu");
+    if (!menu.querySelector("#chat-search-input")) {
+      menu.innerHTML = `<div class="chat-search" role="presentation"><input type="search" id="chat-search-input" placeholder="Search chats…" aria-label="Search chats"></div>` +
+        `<div id="chat-menu-list" role="presentation"></div>`;
+      const box = /** @type {HTMLInputElement | null} */ (menu.querySelector("#chat-search-input"));
+      if (box) {
+        box.addEventListener("input", () => {
+          chatQuery = box.value;
+          chatMatches = null;
+          renderChatMenuList();
+          if (chatSearchTimer) clearTimeout(chatSearchTimer);
+          const q = chatQuery.trim();
+          if (q) chatSearchTimer = setTimeout(() => vscode.postMessage({ type: "searchChats", query: q }), 120);
+        });
+      }
+    }
+    const box = /** @type {HTMLInputElement | null} */ (menu.querySelector("#chat-search-input"));
+    if (box && box.value !== chatQuery) box.value = chatQuery;
+    renderChatMenuList();
+  }
+
+  function renderChatMenuList() {
+    const listEl = $("chat-menu").querySelector("#chat-menu-list");
+    if (!listEl || !state) return;
     const now = Date.now();
     const day = 86400000;
     const chev = `<svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>`;
-    const item = (/** @type {any} */ c) =>
-      `<button role="menuitemradio" aria-checked="${c.id === state.chat.id}" tabindex="-1" data-open="${escape(c.id)}" data-pinned="${!!c.pinned}" data-archived="${!!c.archived}" class="${c.id === state.chat.id ? "active" : ""}"` +
-      ` aria-haspopup="menu" aria-keyshortcuts="Shift+F10">${c.pinned ? `<svg class="pin" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5h4l-.5 4 2 2v1h-7v-1l2-2zM8 9.5V14"/></svg>` : ""}` +
-      `<span>${escape(c.title)}</span><span class="when">${ago(now - c.updated)}</span></button>`;
-    const byAge = (/** @type {any[]} */ list) => /** @type {[string, any[]][]} */ ([
-      ["Pinned", list.filter((c) => c.pinned)],
-      ["Today", list.filter((c) => !c.pinned && now - c.updated < day)],
-      ["Last 7 days", list.filter((c) => !c.pinned && now - c.updated >= day && now - c.updated < 7 * day)],
-      ["Last 30 days", list.filter((c) => !c.pinned && now - c.updated >= 7 * day && now - c.updated < 30 * day)],
-      ["Older", list.filter((c) => !c.pinned && now - c.updated >= 30 * day)],
-    ]).filter(([, chats]) => chats.length).map(([name, chats]) => `<div class="group" role="presentation">${name}</div>` + chats.map(item).join("")).join("");
-    const live = state.chats.filter((/** @type {any} */ c) => !c.archived);
-    const archived = state.chats.filter((/** @type {any} */ c) => c.archived);
-    const projects = /** @type {any[]} */ (state.projectList || []);
+    const item = (/** @type {any} */ c, snippet = "") => chatRowHtml(c, state.chat.id, now, snippet);
+    const q = chatQuery.trim().toLowerCase();
     let html = "";
-    if (!projects.length) html = byAge(live);
-    else {
-      const mine = state.project ? state.project.key : "";
-      const group = (/** @type {string} */ key, /** @type {string} */ name, /** @type {any[]} */ chats, /** @type {boolean} */ isProject) => {
-        const open = menuFolds.get(key) ?? (key === mine || key === "");
-        return `<button class="fold pfold${isProject ? "" : " other"}" role="menuitem" tabindex="-1" data-fold="p:${escape(key)}" aria-expanded="${open}">${isProject ? P_FOLDER : ""}` +
-          `<span class="pfold-name">${escape(name)}</span><span class="grey">${chats.length}</span>${chev}</button>` +
-          (open ? `<div class="pfold-body" role="presentation">${byAge(chats) || `<div class="empty" role="presentation">No chats yet.</div>`}</div>` : "");
-      };
-      html = [...projects.filter((p) => p.key === mine), ...projects.filter((p) => p.key !== mine)]
-        .map((p) => group(p.key, p.name, live.filter((/** @type {any} */ c) => c.project === p.key), true)).join("") +
-        group("", "Other chats", live.filter((/** @type {any} */ c) => !c.project), false);
+    if (q) {
+      const terms = q.split(/\s+/).filter(Boolean);
+      const found = state.chats.filter((/** @type {any} */ c) =>
+        (chatMatches && chatMatches.has(c.id)) || terms.every((t) => String(c.title || "").toLowerCase().includes(t)));
+      html = found.length
+        ? found.map((/** @type {any} */ c) => item(c, chatMatches?.get(c.id) || "")).join("")
+        : `<div class="empty" role="menuitem" aria-disabled="true" tabindex="-1">No matching chats.</div>`;
+    } else {
+      const byAge = (/** @type {any[]} */ list) => /** @type {[string, any[]][]} */ ([
+        ["Pinned", list.filter((c) => c.pinned)],
+        ["Today", list.filter((c) => !c.pinned && now - c.updated < day)],
+        ["Last 7 days", list.filter((c) => !c.pinned && now - c.updated >= day && now - c.updated < 7 * day)],
+        ["Last 30 days", list.filter((c) => !c.pinned && now - c.updated >= 7 * day && now - c.updated < 30 * day)],
+        ["Older", list.filter((c) => !c.pinned && now - c.updated >= 30 * day)],
+      ]).filter(([, chats]) => chats.length).map(([name, chats]) => `<div class="group" role="presentation">${name}</div>` + chats.map((c) => item(c)).join("")).join("");
+      const live = state.chats.filter((/** @type {any} */ c) => !c.archived);
+      const archived = state.chats.filter((/** @type {any} */ c) => c.archived);
+      const projects = /** @type {any[]} */ (state.projectList || []);
+      if (!projects.length) html = byAge(live);
+      else {
+        const mine = state.project ? state.project.key : "";
+        const group = (/** @type {string} */ key, /** @type {string} */ name, /** @type {any[]} */ chats, /** @type {boolean} */ isProject) => {
+          const open = menuFolds.get(key) ?? (key === mine || key === "");
+          return `<button class="fold pfold${isProject ? "" : " other"}" role="menuitem" tabindex="-1" data-fold="p:${escape(key)}" aria-expanded="${open}">${isProject ? P_FOLDER : ""}` +
+            `<span class="pfold-name">${escape(name)}</span><span class="grey">${chats.length}</span>${chev}</button>` +
+            (open ? `<div class="pfold-body" role="presentation">${byAge(chats) || `<div class="empty" role="presentation">No chats yet.</div>`}</div>` : "");
+        };
+        html = [...projects.filter((p) => p.key === mine), ...projects.filter((p) => p.key !== mine)]
+          .map((p) => group(p.key, p.name, live.filter((/** @type {any} */ c) => c.project === p.key), true)).join("") +
+          group("", "Other chats", live.filter((/** @type {any} */ c) => !c.project), false);
+      }
+      if (archived.length) {
+        html += `<button class="fold" role="menuitem" tabindex="-1" data-fold="archived" aria-expanded="${archivedOpen}">Archived · ${archived.length}${chev}</button>` +
+          (archivedOpen ? archived.map((c) => item(c)).join("") : "");
+      }
+      if (!html) html = `<div class="empty" role="menuitem" aria-disabled="true" tabindex="-1">No saved chats yet.</div>`;
     }
-    if (archived.length) {
-      html += `<button class="fold" role="menuitem" tabindex="-1" data-fold="archived" aria-expanded="${archivedOpen}">Archived · ${archived.length}${chev}</button>` +
-        (archivedOpen ? archived.map(item).join("") : "");
-    }
-    $("chat-menu").innerHTML = (html || `<div class="empty" role="menuitem" aria-disabled="true" tabindex="-1">No saved chats yet.</div>`) +
-      `<div class="sep" role="separator"></div><button class="all-projects" role="menuitem" tabindex="-1" data-action="projects">Projects…</button>`;
+    listEl.innerHTML = html + `<div class="sep" role="separator"></div><button class="all-projects" role="menuitem" tabindex="-1" data-action="projects">Projects…</button>`;
   }
 
   /** The New chat menu (the arrow beside +): a chat in no project, or one in a project of yours. */
@@ -1926,6 +1982,77 @@
     Object.assign(reveal, { received: "", shown: "", buffer: "", spans: [], timer: null, pending: null });
   }
 
+  /** Plain-English wording for a failed mid-turn step flash. @param {any} item */
+  function failedStepLabel(item) {
+    const map = /** @type {Record<string, string>} */ ({
+      edit_file: "An edit didn't go through",
+      write_file: "Couldn't write the file",
+      move_item: "Couldn't move the file",
+      remove_item: "Couldn't remove the file",
+      read_file: "Couldn't read the file",
+      search: "A search failed",
+      find_files: "A file search failed",
+    });
+    return map[String(item?.name || "")] || "A step failed";
+  }
+
+  /** Whether a step item represents an actual tool failure (not declined, Not run, or stopped). @param {any} item */
+  function isRealStepFailure(item) {
+    if (!item || item.kind !== "step" || !item.failed || item.pending) return false;
+    const summary = String(item.summary || "");
+    return !/^(Declined|Not run)\b/.test(summary) && !/ · stopped$/.test(summary);
+  }
+
+  /** Mid-turn failed-step red flash queue on the working status line (max 3 queued, 1.8s first / 1.2s queued). */
+  const failFlash = { active: "", /** @type {string[]} */ queue: [], /** @type {any} */ timer: null, /** @type {Set<string>} */ seen: new Set(), chatId: "" };
+  function clearFailFlash() {
+    if (failFlash.timer) clearTimeout(failFlash.timer);
+    failFlash.active = ""; failFlash.queue = []; failFlash.timer = null;
+  }
+  function advanceFailFlash() {
+    failFlash.timer = null;
+    if (failFlash.queue.length && state?.busy) {
+      failFlash.active = /** @type {string} */ (failFlash.queue.shift());
+      failFlash.timer = setTimeout(advanceFailFlash, 1200);
+    } else {
+      failFlash.active = "";
+      failFlash.queue = [];
+    }
+    if (state) renderTranscript();
+  }
+  /** @param {any} message */
+  function trackStepFailures(message) {
+    const id = String(message.chat?.id || "");
+    const items = message.chat?.items || [];
+    if (id !== failFlash.chatId) {
+      clearFailFlash();
+      failFlash.seen.clear();
+      failFlash.chatId = id;
+      for (const item of flatItems(items)) if (isRealStepFailure(item) && item.id) failFlash.seen.add(String(item.id));
+      return;
+    }
+    if (!message.busy) { clearFailFlash(); return; }
+    for (const item of items) {
+      if (!isRealStepFailure(item) || !item.id || failFlash.seen.has(String(item.id))) continue;
+      failFlash.seen.add(String(item.id));
+      const label = failedStepLabel(item);
+      if (!failFlash.active) {
+        failFlash.active = label;
+        failFlash.timer = setTimeout(advanceFailFlash, 1800);
+      } else if (failFlash.queue.length < 3) {
+        failFlash.queue.push(label);
+      }
+    }
+  }
+
+  /** Rendered Markdown table → tab-separated text for Excel. @param {HTMLTableElement | null} table */
+  function tableToTsv(table) {
+    if (!table) return "";
+    return [...table.querySelectorAll("tr")]
+      .map((row) => [...row.querySelectorAll("th, td")].map((cell) => String(cell.textContent || "").replace(/[\t\r\n]+/g, " ").trim()).join("\t"))
+      .join("\n");
+  }
+
   /** The pet (/pet, media/pet.js): it's told each state as it's shown, and that you're typing. */
   const pet = /** @type {any} */ (window).SolderPet ? /** @type {any} */ (window).SolderPet.attach($("pet"), window) : null;
 
@@ -1937,6 +2064,7 @@
     if (!was || was.chat.id !== message.chat.id) { open.clear(); stickToBottom = true; resetReveal(); }
     if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
     announceChanges(was, message);
+    trackStepFailures(message);
     state = message;
     render();
     if (pet) pet.update(state);
@@ -2042,6 +2170,11 @@
         if (message.live) { reveal.received = message.live; reveal.shown = message.live; reveal.buffer = ""; }
       }
       applyState(message);
+    } else if (message.type === "chatSearch") {
+      if (String(message.query || "").trim() === chatQuery.trim()) {
+        chatMatches = new Map((message.matches || []).map((/** @type {any} */ m) => [m.id, String(m.snippet || "")]));
+        if (!$("chat-menu").classList.contains("hidden")) renderChatMenuList();
+      }
     } else if (message.type === "live" && state) {
       if (!message.text.startsWith(reveal.received)) {
         // A new stream: a state still waiting for the last one's words to fade (the step between them) is shown first,
@@ -2293,6 +2426,13 @@
       const hadFocus = !menu.classList.contains("hidden") && menu.contains(document.activeElement);
       menu.classList.add("hidden");
       opener?.setAttribute("aria-expanded", "false");
+      if (menu.id === "chat-menu" && chatQuery) {
+        chatQuery = "";
+        chatMatches = null;
+        if (chatSearchTimer) { clearTimeout(chatSearchTimer); chatSearchTimer = null; }
+        const box = /** @type {HTMLInputElement | null} */ (menu.querySelector("#chat-search-input"));
+        if (box) box.value = "";
+      }
       if (hadFocus) opener?.focus();
     }
   }
@@ -2337,6 +2477,14 @@
     $(menuId).addEventListener("keydown", (event) => {
       const items = menuItems($(menuId));
       const n = items.length;
+      if (/** @type {HTMLElement | null} */ (document.activeElement)?.id === "chat-search-input") {
+        if (event.key === "ArrowDown" && n) { event.preventDefault(); items[0].focus(); }
+        else if (event.key === "Enter") {
+          const first = /** @type {HTMLElement | null} */ ($(menuId).querySelector("[data-open]"));
+          if (first) { event.preventDefault(); first.click(); }
+        }
+        return;
+      }
       const at = items.indexOf(/** @type {HTMLElement} */ (document.activeElement));
       if (event.key === "Tab") { event.preventDefault(); closeMenus(); return; }
       const to = !n ? -1 : event.key === "ArrowDown" ? (at + 1) % n : event.key === "ArrowUp" ? (at <= 0 ? n - 1 : at - 1)
@@ -2350,7 +2498,7 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-open-attachment],[data-remove-attachment],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-open-attachment],[data-remove-attachment],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
@@ -2427,6 +2575,9 @@
       const code = el.parentElement?.querySelector("code")?.textContent || "";
       vscode.postMessage({ type: "pasteInTerminal", text: code });
       announce("Pasted in the terminal");
+    } else if (el.matches("pre .save")) {
+      const code = el.parentElement?.querySelector("code")?.textContent || "";
+      vscode.postMessage({ type: "saveCode", text: code, lang: el.dataset.lang || "" });
     } else if (el.matches("pre .copy")) {
       const code = el.parentElement?.querySelector("code")?.textContent || "";
       navigator.clipboard.writeText(code).then(() => {
@@ -2434,6 +2585,14 @@
         el.textContent = "Copied";
         el.classList.add("done");
         setTimeout(() => { el.textContent = "Copy"; el.classList.remove("done"); }, 1200);
+      });
+    } else if (el.matches(".table-copy")) {
+      const tsv = tableToTsv(/** @type {HTMLTableElement | null} */ (el.parentElement?.querySelector("table") || null));
+      navigator.clipboard.writeText(tsv).then(() => {
+        announce("Table copied for Excel");
+        el.textContent = "Copied";
+        el.classList.add("done");
+        setTimeout(() => { el.textContent = "Copy for Excel"; el.classList.remove("done"); }, 1200);
       });
     } else if (el.matches(".step-head") && !target.closest(".acts")) {
       // the row around a step's label toggles it too, for the mouse
@@ -2445,5 +2604,6 @@
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
   window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml,
+    tableToTsv, failedStepLabel, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

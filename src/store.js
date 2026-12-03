@@ -59,6 +59,8 @@ class ChatStore {
     this.removed = new Set();
     /** @type {Map<string, {stamp: string, summary: any}>} each file's list entry, until the file changes */
     this.summaries = new Map();
+    /** @type {Map<string, {stamp: string, title: string, body: string}>} cached searchable chat text (no raw tool output) */
+    this.searchIndex = new Map();
     /**
      * Each chat's file as this window last read or wrote it: its stamp ("" for no file), its text and what's said in
      * it as hashes, and what was set on it. What another window did since is told from these.
@@ -116,6 +118,65 @@ class ChatStore {
       home: chat.home ?? "", project: typeof chat.project === "string" ? chat.project : "" } : null;
     this.summaries.set(name, { stamp, summary });
     return summary;
+  }
+
+  /**
+   * Search across chats by title, user messages, assistant replies, and step one-line summaries (never raw tool output).
+   * Cached per file stamp so repeated keystrokes are fast and auto-invalidate on changes.
+   * @param {string} query @param {string[]} ids chat ids in display order @returns {{id: string, snippet: string}[]}
+   */
+  search(query, ids) {
+    const terms = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return [];
+    /** @type {{id: string, snippet: string}[]} */
+    const hits = [];
+    for (const id of ids) {
+      if (this.removed.has(id)) continue;
+      const entry = this._searchable(id);
+      if (!entry) continue;
+      const titleLow = entry.title.toLowerCase();
+      const bodyLow = entry.body.toLowerCase();
+      if (!terms.every((t) => titleLow.includes(t) || bodyLow.includes(t))) continue;
+      let snippet = "";
+      if (!terms.every((t) => titleLow.includes(t))) {
+        const firstTerm = terms.find((t) => bodyLow.includes(t)) || terms[0];
+        const at = bodyLow.indexOf(firstTerm);
+        if (at >= 0) {
+          const from = Math.max(0, at - 24);
+          const to = Math.min(entry.body.length, from + 80);
+          snippet = (from > 0 ? "…" : "") + entry.body.slice(from, to).trim() + (to < entry.body.length ? "…" : "");
+        }
+      }
+      hits.push({ id, snippet });
+    }
+    return hits;
+  }
+
+  /** @param {string} id */
+  _searchable(id) {
+    const stamp = stampOf(this.file(id));
+    if (stamp === null) return null;
+    const cached = this.searchIndex.get(id);
+    const mine = this.cache.get(id);
+    if (cached && cached.stamp === stamp && !(mine && this.saving.has(id))) return cached;
+    const chat = mine && (this.saving.has(id) || this.known.get(id)?.stamp === stamp) ? mine : this.read(id) ?? mine;
+    if (!chat) return null;
+    /** @type {string[]} */
+    const parts = [];
+    if (chat.compaction?.summary) parts.push(String(chat.compaction.summary));
+    for (const m of chat.messages || []) {
+      if (m.role === "user") {
+        const text = typeof m.meta?.typed === "string" ? m.meta.typed : String(m.content || "");
+        if (text.trim() && !m.meta?.resume) parts.push(text);
+      } else if (m.role === "assistant") {
+        if (String(m.content || "").trim()) parts.push(String(m.content));
+      } else if (m.role === "tool" && m.meta?.summary) {
+        parts.push(String(m.meta.summary));
+      }
+    }
+    const entry = { stamp, title: String(chat.title || ""), body: parts.join(" · ").replace(/\s+/g, " ").trim() };
+    this.searchIndex.set(id, entry);
+    return entry;
   }
 
   /**

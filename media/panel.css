@@ -147,6 +147,21 @@ svg circle { fill: currentColor; stroke: none; }
 .menu button.fold .chev { width: 12px; height: 12px; margin-left: auto; transition: transform var(--t) var(--ease); }
 .menu button.fold[aria-expanded="true"] .chev { transform: rotate(180deg); }
 .menu .pin { width: 11px; height: 11px; flex: none; align-self: center; color: var(--muted); }
+/* chat-menu search box and live status dots */
+.menu .chat-search { position: sticky; top: 0; z-index: 2; padding: 2px 2px 6px; background: var(--vscode-menu-background, var(--raised)); }
+.menu #chat-search-input { width: 100%; box-sizing: border-box; padding: 5px 8px; border-radius: var(--r-sm); border: 1px solid var(--line);
+  background: var(--vscode-input-background, var(--bg)); color: var(--vscode-input-foreground, var(--fg)); font: inherit; font-size: 0.92em; }
+.menu #chat-search-input:focus { outline: 1px solid var(--focus); border-color: var(--focus); }
+.menu .chat-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; align-self: center; }
+.menu .chat-dot.busy { background: var(--link); animation: dotPulse 1.6s ease-in-out infinite; }
+.menu .chat-dot.waiting { background: var(--warn); animation: dotPulse 1.4s ease-in-out infinite; }
+.menu .chat-dot.done { background: var(--ok); }
+.menu .chat-dot.error { background: var(--bad); }
+.menu .chat-row-body { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 1px; }
+.menu .chat-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu .chat-snippet { font-size: 0.82em; font-weight: 400; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu button:hover .chat-snippet { color: inherit; opacity: 0.8; }
+@keyframes dotPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 /* the right-click menu on a chat: where the pointer is */
 .menu.ctx { position: fixed; top: auto; left: auto; min-width: 170px; z-index: 30; }
 .menu .sep { height: 1px; margin: 4px 6px; background: var(--vscode-menu-separatorBackground, var(--hairline)); }
@@ -316,6 +331,10 @@ body.vscode-high-contrast .to-bottom { box-shadow: none; border-color: var(--vsc
 .status .what { background: linear-gradient(90deg, var(--muted) 0 38%, var(--fg) 50%, var(--muted) 62% 100%) 0 0 / 250% 100%;
   -webkit-background-clip: text; background-clip: text; color: transparent; animation: sheen 2.4s linear infinite; }
 body.vscode-high-contrast .status .what { background: none; color: var(--fg); animation: none; }
+.status.fail { color: var(--bad); animation: failShake 320ms ease-out both; }
+.status.fail .what { background: none; color: var(--bad); animation: none; font-weight: 500; }
+.status.fail .fail-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); flex: none; margin: 0 2px; }
+@keyframes failShake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-3px); } 45% { transform: translateX(3px); } 70% { transform: translateX(-2px); } }
 
 /* queued: typed while it works, waiting for the next step */
 .user.queued { background: none; border: 1px dashed var(--line); color: var(--muted); }
@@ -349,16 +368,25 @@ code.path:hover { background: color-mix(in srgb, var(--link) 14%, var(--code-bg)
 pre { position: relative; margin: 0 0 10px; padding: 9px 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: var(--r);
   background: var(--code-bg); border: 1px solid var(--hairline); font-family: var(--vscode-editor-font-family); font-size: 0.9em; line-height: 1.5; }
 pre code { background: none; padding: 0; font-size: 1em; white-space: inherit; border: 0; }
-pre:has(> .copy) { padding-right: 4.2em; } /* wrapped lines never run under the Copy button */
-pre.shell:has(> .paste) { padding-top: 2.1em; } /* two buttons: the code starts below them */
-pre.shell .paste { right: 4.6em; } /* beside Copy (more specific, so it wins over the shared right: 5px) */
-pre .copy, pre .paste { position: absolute; top: 5px; right: 5px; padding: 2px 8px; border-radius: var(--r-sm); font-family: var(--vscode-font-family); font-size: 0.82em;
+pre:has(> .copy) { padding-top: 2.1em; } /* buttons sit cleanly above the first line of code */
+pre .copy, pre .paste, pre .save { position: absolute; top: 5px; right: 5px; padding: 2px 8px; border-radius: var(--r-sm); font-family: var(--vscode-font-family); font-size: 0.82em;
   opacity: 0; background: var(--vscode-editorWidget-background, var(--bg)); border: 1px solid var(--line);
   transition: opacity var(--t) ease, background var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) ease; }
-pre:hover .copy, pre .copy:focus-visible, pre .copy.done, pre:hover .paste, pre .paste:focus-visible { opacity: 1; }
-pre .copy:hover, pre .paste:hover { background: var(--hover); }
-pre .copy:active, pre .paste:active { transform: scale(0.94); }
+pre .save { right: 4.4em; } /* beside Copy */
+pre.shell .paste { right: 8.3em; } /* beside Save and Copy */
+pre:hover .copy, pre .copy:focus-visible, pre .copy.done, pre:hover .paste, pre .paste:focus-visible, pre:hover .save, pre .save:focus-visible { opacity: 1; }
+pre .copy:hover, pre .paste:hover, pre .save:hover { background: var(--hover); }
+pre .copy:active, pre .paste:active, pre .save:active { transform: scale(0.94); }
 pre .copy.done { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
+.table-wrap { position: relative; margin: 0 0 10px; }
+.table-wrap table { margin: 0; }
+.table-copy { position: absolute; top: 4px; right: 4px; padding: 2px 8px; border-radius: var(--r-sm); font-family: var(--vscode-font-family); font-size: 0.78em;
+  opacity: 0; background: var(--vscode-editorWidget-background, var(--bg)); border: 1px solid var(--line);
+  transition: opacity var(--t) ease, background var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) ease; }
+.table-wrap:hover .table-copy, .table-copy:focus-visible, .table-copy.done { opacity: 1; }
+.table-copy:hover { background: var(--hover); }
+.table-copy:active { transform: scale(0.94); }
+.table-copy.done { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
 table { border-collapse: collapse; margin: 0 0 10px; font-size: 0.95em; display: block; overflow-x: auto; }
 th, td { border: 1px solid var(--line); padding: 4px 9px; text-align: left; }
 th { background: var(--code-bg); font-weight: 600; }
@@ -805,7 +833,7 @@ body.in-setup #btn-new-more { visibility: hidden; }
 .switch[aria-checked="true"] > span { transform: translateX(12px); background: var(--accent-fg); }
 .switch[disabled] { opacity: 0.5; cursor: default; }
 body.vscode-high-contrast .switch { outline: 1px solid var(--vscode-contrastBorder); }
-@media (prefers-reduced-motion: reduce) { .switch, .switch > span { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .switch, .switch > span { transition: none; } .status.fail, .menu .chat-dot.busy, .menu .chat-dot.waiting { animation: none; } }
 .settings .skill.off .skill-name, .settings .skill.off .hint, .projects .pskill.off .pskill-name, .projects .pskill.off .pskill-when, .projects .yskill.off .pskill-name, .projects .yskill.off .hint { opacity: 0.55; }
 .projects .pskill > summary .switch { align-self: center; }
 .projects .yskills { list-style: none; margin: 0 0 8px; padding: 0; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }

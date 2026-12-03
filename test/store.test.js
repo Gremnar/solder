@@ -220,3 +220,36 @@ test("two windows, one chat: when both added turns, both are kept, the other win
     assert.equal(files().every((name) => name.endsWith(".json")), true);
   } finally { fs.rmSync(folder, { recursive: true, force: true }); }
 });
+
+test("ChatStore.search matches titles, user/assistant text, and step summaries, skips raw tool output, and refreshes on save", async () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "solder-store-search-"));
+  try {
+    const store = new ChatStore(folder, { homes: () => ["/work"], homeOf: () => "/work" });
+    const c1 = { id: "c1", title: "Billing retry bug", updated: 200, home: "/work", messages: [
+      { role: "user", content: "Investigate webhook timeout", meta: { typed: "Investigate webhook timeout" } },
+      { role: "tool", tool_call_id: "t1", content: "RAW_SECRET_DUMP_ONLY_IN_TOOL_OUTPUT", meta: { summary: "Read billing.js · 40 lines" } },
+      { role: "assistant", content: "Fixed the backoff timer in billing.js." },
+    ] };
+    const c2 = { id: "c2", title: "CSS layout polish", updated: 100, home: "/work", messages: [
+      { role: "user", content: "Center the dialog", meta: { typed: "Center the dialog" } },
+    ] };
+    await store.save(c1);
+    await store.save(c2);
+    // Title match produces no redundant body snippet.
+    assert.deepEqual(store.search("billing", ["c1", "c2"]), [{ id: "c1", snippet: "" }]);
+    // Body / step summary match returns snippet; raw tool output is NOT indexed.
+    const bodyHit = store.search("backoff", ["c1", "c2"]);
+    assert.equal(bodyHit.length, 1);
+    assert.equal(bodyHit[0].id, "c1");
+    assert.match(bodyHit[0].snippet, /backoff/);
+    assert.equal(store.search("billing.js", ["c1", "c2"]).length, 1);
+    assert.deepEqual(store.search("RAW_SECRET_DUMP_ONLY_IN_TOOL_OUTPUT", ["c1", "c2"]), []);
+    // Multi-term AND across title + body.
+    assert.equal(store.search("billing webhook", ["c1", "c2"]).length, 1);
+    assert.equal(store.search("billing dialog", ["c1", "c2"]).length, 0);
+    // Saving a new message invalidates the cached search entry.
+    c2.messages.push({ role: "assistant", content: "Added flexbox centering for modal." });
+    await store.save(c2);
+    assert.equal(store.search("flexbox", ["c1", "c2"])[0]?.id, "c2");
+  } finally { fs.rmSync(folder, { recursive: true, force: true }); }
+});
