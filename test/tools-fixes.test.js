@@ -300,7 +300,7 @@ test("force-undo: signed PowerShell script, multi-turn rollback, deleted file, a
 });
 
 test("commitDiff reads staged changes first, falls back to unstaged + untracked, and omits signatures", async () => {
-  const { top, tools, done } = workspace("commit-diff");
+  const { top, tools } = workspace("commit-diff");
   const gitBin = process.platform === "win32" ? "git.exe" : "git";
   const git = (/** @type {string[]} */ args) => runGit(gitBin, top, args);
   try {
@@ -329,7 +329,7 @@ test("commitDiff reads staged changes first, falls back to unstaged + untracked,
     assert.equal(staged.staged, true);
     assert.match(staged.diff, /\+two/);
     assert.doesNotMatch(staged.diff, /fresh\.txt/);
-  } finally { done(); }
+  } finally { await fs.promises.rm(top, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); }
 });
 
 test("validGitRef rejects flags and range syntax; formatBlame caches commit metadata; validScratchRoot rejects shares and roots", () => {
@@ -370,7 +370,7 @@ test("validGitRef rejects flags and range syntax; formatBlame caches commit meta
 });
 
 test("changes supports base branch diff, commit log, and line-range blame (and rejects invalid refs)", async () => {
-  const { top, tools, done } = workspace("git-ext");
+  const { top, tools } = workspace("git-ext");
   const gitBin = process.platform === "win32" ? "git.exe" : "git";
   const git = (/** @type {string[]} */ args) => runGit(gitBin, top, args);
   try {
@@ -418,7 +418,7 @@ test("changes supports base branch diff, commit log, and line-range blame (and r
     await assert.rejects(tools.changes({ blame: true }, AbortSignal.timeout(10_000)), /blame needs a file path/);
     await assert.rejects(tools.changes({ base: "--no-index" }, AbortSignal.timeout(10_000)), /isn't a valid git/);
     await assert.rejects(tools.changes({ base: "no-such-branch-xyz" }, AbortSignal.timeout(10_000)), /isn't a valid git/);
-  } finally { done(); }
+  } finally { await fs.promises.rm(top, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); }
 });
 
 test("per-chat scratch folder: lazy creation, no approval inside scratch, guards stay active, and chat deletion cleans only that chat", async () => {
