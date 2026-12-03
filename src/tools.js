@@ -932,7 +932,8 @@ class WorkspaceTools {
       throw new ToolError(RESULTS.gitFailed(e.message));
     }
     const scope = target ? target.full : this.base();
-    const spec = path.relative(top, scope).split(path.sep).join("/");
+    const realTop = realPath(top);
+    const spec = path.relative(realTop, realPath(scope)).split(path.sep).join("/");
     // Literal, so a folder like app/[slug] isn't read as a pattern.
     const pathspec = ["--", spec && spec !== "." ? ":(literal)" + spec : "."];
     const where = target ? target.shown : (this.folder || "");
@@ -972,7 +973,7 @@ class WorkspaceTools {
       const requestedEnd = Number(args.end_line) ? Math.max(start, Math.trunc(Number(args.end_line))) : start + MAX_BLAME_LINES - 1;
       const capped = requestedEnd - start + 1 > MAX_BLAME_LINES;
       const end = capped ? start + MAX_BLAME_LINES - 1 : requestedEnd;
-      const rel = path.relative(top, target.full).split(path.sep).join("/");
+      const rel = path.relative(realTop, realPath(target.full)).split(path.sep).join("/");
       const raw = await runGit(git, top, ["blame", "--porcelain", `-L${start},${end}`, "--", rel], signal, quiet).catch(fail);
       let out = formatBlame(raw);
       const count = out ? out.split("\n").length : 0;
