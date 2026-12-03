@@ -482,6 +482,9 @@ const CONTEXT = {
     `(Attached image: ${name}${width && height ? `, ${width}×${height}` : ""}.)`,
   /** Sent as your message when you attach something and type nothing. */
   attachedOnly: "(See what I've attached.)",
+  /** Output captured from VS Code's integrated terminal (or selected in it). */
+  terminal: (/** @type {string} */ label, /** @type {string} */ text, /** @type {string} */ fence) =>
+    `(${label}:)\n${fence}\n${text}\n${fence}`,
   undid: (/** @type {string} */ file, /** @type {string} */ step) => `(I undid your change to ${file}: ${step}.)`,
 };
 
@@ -490,6 +493,12 @@ const SELECTION = {
   explain: "Explain the selected code: what it does, how it does it, and anything surprising or risky in it. Keep it short.",
   fix: "Fix the selected code with the smallest change that does it, then tell me in a sentence or two what was wrong.",
   problems: (/** @type {string[]} */ lines) => `(VS Code's problems in the selection:)\n${lines.join("\n")}`,
+};
+
+/** What the terminal's right-click menu sends with captured or selected terminal output. */
+const TERMINAL = {
+  explain: "Explain this terminal output: what happened, why, and what to check or do next. Keep it short.",
+  fix: "Fix the error shown in this terminal output with the smallest change that does it, then tell me in a sentence or two what was wrong.",
 };
 
 /**
@@ -688,4 +697,4 @@ const PROBE = {
   canary: "WREN-12",
 };
 
-module.exports = { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, SELECTION, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };
+module.exports = { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };

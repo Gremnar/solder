@@ -104,6 +104,10 @@ async function activate(context) {
     vscode.commands.registerCommand("solder.explainSelection", () => panel.fromEditor("explain")),
     vscode.commands.registerCommand("solder.fixSelection", () => panel.fromEditor("fix")),
     vscode.commands.registerCommand("solder.addSelection", () => panel.fromEditor("add")),
+    vscode.commands.registerCommand("solder.explainTerminal", () => panel.fromTerminal("explain")),
+    vscode.commands.registerCommand("solder.fixTerminal", () => panel.fromTerminal("fix")),
+    vscode.commands.registerCommand("solder.addTerminal", () => panel.fromTerminal("add")),
+    vscode.commands.registerCommand("solder.attachLastTerminal", () => panel.attachLastTerminal()),
     vscode.commands.registerCommand("solder.useAsDocs", async (/** @type {vscode.Uri | undefined} */ uri) => {
       const folder = uri?.fsPath ?? (await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false,
         openLabel: "Use as Solder docs" }))?.[0]?.fsPath;

@@ -55,15 +55,28 @@
       { "command": "solder.showLog", "title": "Show log", "category": "Solder" },
       { "command": "solder.explainSelection", "title": "Explain this", "category": "Solder", "enablement": "editorHasSelection" },
       { "command": "solder.fixSelection", "title": "Fix this", "category": "Solder", "enablement": "editorHasSelection" },
-      { "command": "solder.addSelection", "title": "Add to chat", "category": "Solder", "enablement": "editorHasSelection" }
+      { "command": "solder.addSelection", "title": "Add to chat", "category": "Solder", "enablement": "editorHasSelection" },
+      { "command": "solder.fixTerminal", "title": "Fix terminal error", "category": "Solder" },
+      { "command": "solder.explainTerminal", "title": "Explain terminal output", "category": "Solder" },
+      { "command": "solder.addTerminal", "title": "Add terminal output to chat", "category": "Solder" },
+      { "command": "solder.attachLastTerminal", "title": "Attach last terminal command output", "category": "Solder" }
     ],
-    "submenus": [{ "id": "solder.editor", "label": "Solder" }],
+    "submenus": [
+      { "id": "solder.editor", "label": "Solder" },
+      { "id": "solder.terminal", "label": "Solder" }
+    ],
     "menus": {
       "editor/context": [{ "submenu": "solder.editor", "when": "editorHasSelection", "group": "1_solder@1" }],
       "solder.editor": [
         { "command": "solder.explainSelection", "group": "1@1" },
         { "command": "solder.fixSelection", "group": "1@2" },
         { "command": "solder.addSelection", "group": "2@1" }
+      ],
+      "terminal/context": [{ "submenu": "solder.terminal", "group": "1_solder@1" }],
+      "solder.terminal": [
+        { "command": "solder.fixTerminal", "group": "1@1" },
+        { "command": "solder.explainTerminal", "group": "1@2" },
+        { "command": "solder.addTerminal", "group": "2@1" }
       ],
       "explorer/context": [{ "command": "solder.useFolder", "when": "explorerResourceIsFolder", "group": "solder@1" },
         { "command": "solder.useAsDocs", "when": "explorerResourceIsFolder", "group": "solder@2" },

@@ -282,6 +282,7 @@
     pencil: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.6 3.4l2 2L6 12H4v-2zM9.4 4.6l2 2"/></svg>`,
     clip: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.9 4.6 6.2 9.3a1.3 1.3 0 0 0 1.9 1.9l4.6-4.7a2.6 2.6 0 0 0-3.7-3.7L4.3 7.5a3.9 3.9 0 0 0 5.5 5.5l3.6-3.6"/></svg>`,
     clipboard: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5h-2v10h9v-10h-2M5.5 2.5h5v2h-5zM5.5 7.5h5M5.5 10h3.5"/></svg>`,
+    terminal: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5 6.5 8 3 11.5M8 11.5h5"/></svg>`,
     bin: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 5h9M6.5 5V3.5h3V5M5 5l.6 7.5h4.8L11 5"/></svg>`,
     check: `<svg viewBox="0 0 16 16" aria-hidden="true"><path pathLength="1" d="M4.2 8.4 6.9 11l4.9-5.8"/></svg>`,
     cross: `<svg viewBox="0 0 16 16" aria-hidden="true"><path pathLength="1" d="M5 5l6 6M11 5l-6 6"/></svg>`,
@@ -1279,8 +1280,8 @@
         : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
         : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
         : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
-      chips.push(`<button class="chip on attached" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
-        `${a.image ? ICONS.image : a.paste ? ICONS.clipboard : ICONS.clip}${escape(a.label)}${cost ? `<span class="cost"> · ${escape(cost)}</span>` : ""}</button>` +
+      chips.push(`<button class="chip on attached${a.terminal ? " terminal" : ""}${a.failed ? " terminal-err" : ""}" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
+        `${a.image ? ICONS.image : a.terminal ? ICONS.terminal : a.paste ? ICONS.clipboard : ICONS.clip}${escape(a.label)}${cost ? `<span class="cost"> · ${escape(cost)}</span>` : ""}</button>` +
         `<button class="chip clear" data-remove-attachment="${escape(a.id)}" title="Don't send it" aria-label="Remove ${escape(a.label)}">✕</button>`);
     }
     if (chips.join("") !== shownChips) {
@@ -2208,6 +2209,8 @@
       // "Add to chat" from the editor: the selection chip on, the cursor in the box.
       chipsOn.selection = true;
       if (state) renderComposer();
+      input.focus();
+    } else if (message.type === "focusInput") {
       input.focus();
     }
   });

@@ -13,9 +13,10 @@ const crypto = require("node:crypto");
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { bracesBalance } = require("./paste.js");
+const { createCapture, boundedAppend, boundedText, truncateOutput, formatTerminalText, terminalLabel } = require("./terminal.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
-const { systemPrompt, toolDefinitions, STARTERS, SELECTION, SKILL, CONTEXT } = require("./prompt.js");
+const { systemPrompt, toolDefinitions, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
@@ -61,9 +62,10 @@ function attachmentId() {
 /** Image files the paperclip takes (pasted images can be anything the panel can draw: it makes them PNG or JPEG). */
 const IMAGE_FILE = /\.(png|jpe?g)$/i;
 
-/** An attachment's chip: "app.log · 320 lines", "Pasted · 132 lines", "Pasted image · 1920×1080". @param {any} a */
+/** An attachment's chip: "app.log · 320 lines", "Pasted · 132 lines", "Terminal · exit 1 · 42 lines", "Pasted image · 1920×1080". @param {any} a */
 function attachmentLabel(a) {
   if (a.kind === "image") return imageLabel(a);
+  if (a.kind === "terminal") return a.label || terminalLabel({ exitCode: a.exitCode, lines: a.lines, selection: !!a.selection });
   return `${a.name} · ${a.lines.toLocaleString("en-US")} line${a.lines === 1 ? "" : "s"}`;
 }
 
@@ -157,6 +159,12 @@ class SolderPanel {
     this.awayDone = "";    // a task that finished while another chat was open
     /** @type {Map<string, "done" | "error">} away chats that finished or failed since you last opened them */
     this.unreadChats = new Map();
+    /** Last terminal Solder pasted into, so the next command finished there auto-feeds its output back as a chip. @type {{terminal: vscode.Terminal, at: number, code: string} | null} */
+    this._pastedTerminal = null;
+    /** Most recent command completed in VS Code's integrated terminal (via Terminal Shell Integration). @type {any} */
+    this.lastTerminal = null;
+    /** Active terminal executions streaming chunks via `execution.read()`. @type {WeakMap<any, {buf: any, done: Promise<void>, fromPaste: boolean, command: string, cwd: string, terminal: any}>} */
+    this._terminalRuns = new WeakMap();
     /** @type {any} */
     this.credits = null;
     this.cacheDiscount = this._loadCacheDiscount();
@@ -236,6 +244,10 @@ class SolderPanel {
       // Back in this window: a chat another window went on with shows its newer turns before anything is typed.
       vscode.window.onDidChangeWindowState((state) => { if (state.focused && this.syncChat() !== "same") this.post(); }),
       vscode.window.onDidChangeTextEditorSelection(() => this.postEditor()),
+      ...(typeof vscode.window.onDidStartTerminalShellExecution === "function"
+        ? [vscode.window.onDidStartTerminalShellExecution((event) => this.captureTerminalStart(event))] : []),
+      ...(typeof vscode.window.onDidEndTerminalShellExecution === "function"
+        ? [vscode.window.onDidEndTerminalShellExecution((event) => { this.captureTerminalEnd(event).catch(() => {}); })] : []),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration("solder")) return;
         const connChanged = ["endpoint", "modelsEndpoint", "embeddingsEndpoint", "maxOutputTokens", "quietMs"]
@@ -357,7 +369,8 @@ class SolderPanel {
     const open = vscode.window.activeTerminal ?? vscode.window.terminals[0];
     const terminal = open ?? vscode.window.createTerminal({ name: "Solder" });
     terminal.show(false);
-    if (!code.includes("\n")) { terminal.sendText(code, false); return; }
+    const notePasted = () => { this._pastedTerminal = { terminal, at: Date.now(), code }; };
+    if (!code.includes("\n")) { terminal.sendText(code, false); notePasted(); return; }
     // Several lines into PowerShell go in as one command, inside `. { … }`. Line by line, PowerShell runs each
     // statement as soon as its line ends: an `if { }` runs before the `else` on the next line arrives, and that line
     // then fails on its own (so does a `catch`, or a `|` or `.Method()` starting a line). Inside the braces nothing is
@@ -368,6 +381,7 @@ class SolderPanel {
     // would then run what follows as it arrives.
     if (PWSH.has(await terminalShell(terminal, !open)) && !/^\s*using\s/im.test(code) && bracesBalance(code)) {
       terminal.sendText(`. {\n${code}\n}`, false);
+      notePasted();
       return;
     }
     // Several lines: asked about once, first. A shell that takes a paste as one block waits for Enter, but some
@@ -396,6 +410,7 @@ class SolderPanel {
     const pasted = code;
     try {
       await vscode.commands.executeCommand("workbench.action.terminal.paste");
+      notePasted();
     } finally {
       const mine = this._clipboard;
       if (mine && mine.before === before && !mine.timer) {
@@ -412,6 +427,130 @@ class SolderPanel {
 
   /** Your clipboard's text, while a terminal paste has borrowed it. @type {{before: string, timer: any} | null} */
   _clipboard = null;
+
+  /**
+   * VS Code Terminal Shell Integration: start capturing output chunks as soon as a command begins, so
+   * `execution.read()` doesn't miss anything before `onDidEndTerminalShellExecution` fires.
+   * @param {any} event
+   */
+  captureTerminalStart(event) {
+    const execution = event?.execution;
+    if (!execution) return;
+    const buf = createCapture();
+    const pasted = this._pastedTerminal;
+    const fromPaste = !!pasted && pasted.terminal === event.terminal && (Date.now() - pasted.at) < 5 * 60_000;
+    const command = String(execution.commandLine?.value || (fromPaste ? pasted.code : "") || "").trim();
+    const cwd = execution.cwd?.fsPath ? String(execution.cwd.fsPath) : "";
+    const done = (async () => {
+      if (typeof execution.read !== "function") return;
+      try {
+        for await (const chunk of execution.read()) boundedAppend(buf, chunk);
+      } catch { /* stream closed or unsupported shell */ }
+    })();
+    this._terminalRuns.set(execution, { buf, done, fromPaste, command, cwd, terminal: event.terminal });
+  }
+
+  /**
+   * VS Code Terminal Shell Integration: a command finished. Keep its cleaned, truncated output as `lastTerminal`,
+   * and auto-attach a removable chip when the command came from Paste in terminal OR exited non-zero.
+   * @param {any} event
+   */
+  async captureTerminalEnd(event) {
+    const execution = event?.execution;
+    if (!execution) return;
+    const run = this._terminalRuns.get(execution);
+    if (run) {
+      this._terminalRuns.delete(execution);
+      // Give the async stream a brief moment to finish draining after the end event fires.
+      await Promise.race([run.done, new Promise((resolve) => setTimeout(resolve, 300))]);
+    }
+    const pasted = this._pastedTerminal;
+    const fromPaste = run ? run.fromPaste : (!!pasted && pasted.terminal === event.terminal && (Date.now() - pasted.at) < 5 * 60_000);
+    if (fromPaste && this._pastedTerminal?.terminal === event.terminal) this._pastedTerminal = null;
+    const raw = run ? boundedText(run.buf) : "";
+    const command = String(execution.commandLine?.value || run?.command || (fromPaste && pasted ? pasted.code : "") || "").trim();
+    const cwd = execution.cwd?.fsPath ? String(execution.cwd.fsPath) : (run?.cwd || "");
+    const exitCode = typeof event.exitCode === "number" ? event.exitCode : undefined;
+    const cut = truncateOutput(raw);
+    const info = { command, exitCode, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, cwd, at: Date.now(), fromPaste };
+    this.lastTerminal = info;
+    const failed = typeof exitCode === "number" && exitCode !== 0;
+    if (fromPaste || failed) this.attachTerminal(info, { auto: true });
+  }
+
+  /**
+   * Attach terminal output (or selection) as a removable chip above the composer.
+   * When `auto: true`, replaces any previous auto-captured terminal chip so they never stack up.
+   * @param {{command?: string, exitCode?: number, output: string, lines?: number, cwd?: string, selection?: boolean}} info
+   * @param {{auto?: boolean}} [options]
+   */
+  attachTerminal(info, { auto = false } = {}) {
+    const text = formatTerminalText(info);
+    const lines = info.lines || Math.max(1, text.split("\n").length);
+    const label = terminalLabel({ exitCode: info.exitCode, lines, selection: !!info.selection });
+    const failed = typeof info.exitCode === "number" && info.exitCode !== 0;
+    const next = { id: attachmentId(), kind: "terminal", name: "Terminal", label, lines, text, exitCode: info.exitCode, failed, selection: !!info.selection, autoTerminal: auto };
+    const list = auto ? this.attachments.filter((a) => !a.autoTerminal) : this.attachments;
+    if (list.length >= MAX_ATTACHMENTS) {
+      if (!auto) vscode.window.showInformationMessage(`Up to ${MAX_ATTACHMENTS} things can go with one message.`);
+      return null;
+    }
+    list.push(next);
+    this.attachments = list;
+    this.post();
+    return next;
+  }
+
+  /** Attach the last captured terminal command output on demand (even when exit code was 0). */
+  async attachLastTerminal() {
+    if (!this.lastTerminal) {
+      vscode.window.showInformationMessage("Solder hasn't captured a terminal command yet. Run a command in VS Code's integrated terminal (with shell integration enabled) first.");
+      return;
+    }
+    await vscode.commands.executeCommand("solder.chat.focus");
+    this.attachTerminal(this.lastTerminal, { auto: false });
+    this.view?.webview.postMessage({ type: "focusInput" });
+  }
+
+  /**
+   * From the terminal's right-click menu: copy any selected text in the terminal (without clobbering the clipboard),
+   * or fall back to the last captured command output. "add" attaches it as a chip; "explain" and "fix" send it right away.
+   * @param {"explain" | "fix" | "add"} kind
+   */
+  async fromTerminal(kind) {
+    let selected = "";
+    const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
+    const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
+    try {
+      await vscode.env.clipboard.writeText(sentinel);
+      await vscode.commands.executeCommand("workbench.action.terminal.copySelection");
+      const copied = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
+      if (copied !== sentinel && copied.trim()) selected = copied;
+    } catch { /* no selection or terminal inactive */ } finally {
+      const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
+      if (now === sentinel || now === selected) Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
+    }
+    /** @type {any} */
+    let info = null;
+    if (selected) {
+      const cut = truncateOutput(selected);
+      if (cut.text) info = { output: cut.text, lines: Math.max(1, cut.lines), selection: true };
+    } else if (this.lastTerminal) {
+      info = this.lastTerminal;
+    }
+    if (!info) {
+      vscode.window.showInformationMessage("Select text in the terminal first, or run a command in VS Code's integrated terminal.");
+      return;
+    }
+    await vscode.commands.executeCommand("solder.chat.focus");
+    if (kind === "add") {
+      this.attachTerminal(info, { auto: false });
+      this.view?.webview.postMessage({ type: "focusInput" });
+      return;
+    }
+    this.attachTerminal(info, { auto: false });
+    await this.send({ text: kind === "fix" ? TERMINAL.fix : TERMINAL.explain });
+  }
 
   /**
    * A message of yours, from its bubble: Delete takes it out with its turn; Edit takes it and everything after it, and
@@ -1046,6 +1185,7 @@ class SolderPanel {
       if (a.kind !== "path" && !whole.has(a)) this.sendByPath(a);
       if (a.kind === "path") return { block: a.pasted ? CONTEXT.pastedPath(a.full, a.lines) : CONTEXT.attachedPath(this.tools.shown(a.full), a.lines), chip };
       const fence = fenceFor(a.text);
+      if (a.kind === "terminal") return { block: CONTEXT.terminal(chip, a.text, fence), chip };
       return { block: a.kind === "paste" ? CONTEXT.pasted(a.lines, a.text, fence) : CONTEXT.attached(a.name, a.lines, a.text, fence), chip };
     });
   }
@@ -2407,7 +2547,7 @@ class SolderPanel {
       // the task), or that it goes by its path, for the model to read the lines it needs.
       attachments: ((whole) => this.attachments.map((a) => a.kind === "image"
         ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, later: IMAGE_TOKENS_LOW, byPath: false }
-        : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted,
+        : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", failed: !!a.failed,
           peek: a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400),
           tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments()),
       starters: STARTERS.map((s) => ({ id: s.id, title: s.title, blurb: s.blurb })),

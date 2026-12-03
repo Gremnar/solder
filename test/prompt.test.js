@@ -7,9 +7,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, SELECTION, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "89b4b4c43da2b680";
+const PINNED = "c9284ce87c2b0709";
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
@@ -66,8 +66,10 @@ function everything() {
     starters: STARTERS,
     context: [CONTEXT.workingIn("src"), CONTEXT.openFile("a.js"), CONTEXT.selected("a.js", 1, 2, "js", "X", "```"), CONTEXT.cutShort, CONTEXT.undid("a.js", "Edited a.js"),
       CONTEXT.pasted(132, "LOG", "```"), CONTEXT.pasted(1, "LOG", "```"), CONTEXT.attached("app.log", 320, "LOG", "````"), CONTEXT.attachedPath("logs/big.log", 5000), CONTEXT.pastedPath("C:\\store\\pastes\\abc.txt", 5000), CONTEXT.attachedOnly,
+      CONTEXT.terminal("Terminal · exit 1 · 12 lines", "FAIL", "```"),
       CONTEXT.image("Pasted image", 1920, 1080), CONTEXT.image("chart.png", 0, 0)],
     selection: { explain: SELECTION.explain, fix: SELECTION.fix, problems: SELECTION.problems(["- line 3: X"]) },
+    terminal: { explain: TERMINAL.explain, fix: TERMINAL.fix },
     skill: [SKILL.fromChat, SKILL.about("WHAT"), SKILL.interview],
     texts: filled(TEXTS, SAMPLES, "TEXTS"),
     results: filled(RESULTS, RESULT_SAMPLES, "RESULTS"),

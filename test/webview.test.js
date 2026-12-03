@@ -311,6 +311,12 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   onMessage({ data: baseState({ busy: false, error: { message: "Stopped.", resumable: true } }) });
   assert.equal(revealTimers.size, 0, "fade-in timer flushed on error");
   assert.equal(elements.get("model-tag").textContent, "Assist");
+
+  // Terminal attachment chip renders with terminal icon and error styling on non-zero exit.
+  onMessage({ data: baseState({ busy: false, attachments: [{ id: "t1", label: "Terminal · exit 1 · 12 lines", terminal: true, failed: true, peek: "Command: npm test", tokens: 90, byPath: false }] }) });
+  const chipsHtml = elements.get("chips").innerHTML;
+  assert.match(chipsHtml, /class="chip on attached terminal terminal-err"/);
+  assert.match(chipsHtml, /Terminal · exit 1 · 12 lines/);
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {
