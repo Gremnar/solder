@@ -186,6 +186,11 @@ body.in-setup #pet { display: none; }
 .welcome { color: var(--muted); line-height: 1.55; min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
   text-align: center; padding: 16px 10px 28px; }
 .welcome h2 { color: var(--fg); font-size: 1.4em; font-weight: 600; letter-spacing: -0.015em; margin: 14px 0 4px; }
+.welcome-project { display: inline-flex; align-items: center; gap: 6px; margin: 4px 0 8px; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--raised); color: var(--fg); font-size: 0.9em; font-weight: 500;
+  transition: background var(--t-fast) ease, border-color var(--t-fast) ease; }
+.welcome-project:hover { background: var(--hover); border-color: var(--focus); }
+.welcome-project .pfolder { width: 13px; height: 13px; }
 .welcome .lead { margin: 0; max-width: 300px; }
 .welcome .actions { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; justify-content: center; }
 .welcome .aside { margin-top: 16px; font-size: 0.9em; }
@@ -810,12 +815,20 @@ body.in-projects #transcript { padding-top: 4px; }
 .projects .pskill[open] > summary .chev { transform: none; }
 .projects .pskill-when.warn { color: var(--warn); }
 /* New chat: + starts a chat in no project; the arrow beside it lists your projects */
-.icon.slim { width: 14px; margin-left: -2px; }
+.icon.slim { width: 16px; margin-left: -2px; }
 .icon.slim .chev { width: 10px; height: 10px; }
 body.in-settings #btn-new-more { display: none; }
 body.in-setup #btn-new-more { visibility: hidden; }
 #new-menu button { align-items: center; }
 /* the chats dropdown, grouped by project */
+.menu .pfold-row { display: flex; align-items: center; gap: 2px; margin-top: 2px; }
+.menu .pfold-row button.fold.pfold { flex: 1; min-width: 0; margin-top: 0; }
+.menu button.pfold-new { flex: none; width: 24px; height: 24px; padding: 0; justify-content: center; align-items: center; color: var(--muted); }
+.menu button.pfold-new svg { width: 13px; height: 13px; }
+.menu button.pfold-new:hover, .menu button.pfold-new:focus-visible { color: var(--vscode-menu-selectionForeground, var(--fg)); }
+.menu button.pfold-empty-new { align-items: center; gap: 6px; color: var(--link); font-size: 0.9em; }
+.menu button.pfold-empty-new svg { width: 12px; height: 12px; flex: none; }
+.menu button.pfold-empty-new:hover, .menu button.pfold-empty-new:focus-visible { color: var(--vscode-menu-selectionForeground, inherit); }
 .menu button.fold.pfold { align-items: center; color: var(--fg); font-size: 1em; font-weight: 600; margin-top: 2px; }
 .menu button.fold.pfold.other { font-size: 0.78em; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
 .menu button.fold.pfold .pfold-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -330,6 +330,7 @@
     const inProject = !state.setup && !state.settings && !projects && state.project ? state.project : null;
     crumb.classList.toggle("hidden", !inProject);
     $("chat-project-sep").classList.toggle("hidden", !inProject);
+    $("btn-new").title = inProject ? "New chat (outside this project) — use the arrow beside it for a project chat" : "New chat";
     if (inProject) {
       const html = `${P_FOLDER}<span>${escape(inProject.name)}</span>`;
       if (crumb.innerHTML !== html) crumb.innerHTML = html;
@@ -349,9 +350,10 @@
     renderReadOnly();
     // The setup and settings screens draw into the transcript's place: the chat is redrawn whole afterwards.
     if (state.setup) { shownParts = []; awayFromChat = true; renderSetup(); updateToBottom(); return; }
-    if (state.settings) { shownParts = []; awayFromChat = true; shownProjects = ""; renderSettings(); updateToBottom(); return; }
+    if (state.settings) { shownParts = []; awayFromChat = true; shownProjects = ""; shownProjectsShape = ""; renderSettings(); updateToBottom(); return; }
     if (projects) { shownParts = []; awayFromChat = true; settingsShape = ""; settingsTabShown = ""; renderProjects(); updateToBottom(); return; }
     shownProjects = "";
+    shownProjectsShape = "";
     // Back from settings or setup: the chat was redrawn from nothing, so it opens at its end, not its start.
     if (awayFromChat) { awayFromChat = false; stickToBottom = true; }
     settingsShape = "";
@@ -1204,8 +1206,15 @@
     const cards = (state.starters || []).map((/** @type {any} */ s, /** @type {number} */ i) =>
       `<button class="starter" data-starter="${escape(s.id)}"><span class="starter-title">${escape(s.title)}</span>` +
       `<span class="starter-blurb">${escape(s.blurb)}</span></button>`).join("");
-    return `<div class="welcome" data-enter="w:${state.chat.id}"><div class="logo">${ICONS.solder}</div><h2>Solder</h2>` +
-      `<p class="lead">Ask about your code, or for a change. Every edit can be reviewed and undone.</p>` +
+    const proj = state.project;
+    const projPill = proj
+      ? `<button class="welcome-project" data-ppage="${escape(proj.path)}" title="Open ${escape(proj.name)}'s rules and skills">${P_FOLDER}<span>${escape(proj.name)}</span></button>`
+      : "";
+    const lead = proj
+      ? `New chat in ${escape(proj.name)}. Its rules and skills apply here.`
+      : "Ask about your code, or for a change. Every edit can be reviewed and undone.";
+    return `<div class="welcome" data-enter="w:${state.chat.id}"><div class="logo">${ICONS.solder}</div><h2>Solder</h2>${projPill}` +
+      `<p class="lead">${lead}</p>` +
       (cards && state.workspace ? `<div class="starters">${cards}</div>` : "") +
       (state.workspace ? `<p class="hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a line.</p>`
         : `<p class="aside">Open a folder first: Solder works inside a workspace.</p>`) + "</div>";
@@ -1545,13 +1554,21 @@
       if (!projects.length) html = byAge(live);
       else {
         const mine = state.project ? state.project.key : "";
+        const plusSvg = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>`;
         const group = (/** @type {string} */ key, /** @type {string} */ folderPath, /** @type {string} */ name, /** @type {any[]} */ chats, /** @type {boolean} */ isProject, /** @type {boolean} */ missing) => {
           const open = menuFolds.get(key) ?? (key === mine || key === "");
           const dropAttrs = missing ? ` data-drop-disabled="true"` : ` data-drop-project="${escape(folderPath)}" data-drop-key="${escape(key)}"`;
+          const newBtn = isProject && !missing
+            ? `<button class="pfold-new" role="menuitem" tabindex="-1" data-pchat="${escape(folderPath)}" title="New chat in ${escape(name)}" aria-label="New chat in ${escape(name)}">${plusSvg}</button>`
+            : "";
+          const emptyBody = isProject && !missing
+            ? `<button class="pfold-empty-new" role="menuitem" tabindex="-1" data-pchat="${escape(folderPath)}">${plusSvg}<span>New chat in ${escape(name)}</span></button>`
+            : `<div class="empty" role="presentation">No chats yet.</div>`;
           return `<div class="pdrop" role="presentation"${dropAttrs}>` +
+            `<div class="pfold-row" role="presentation">` +
             `<button class="fold pfold${isProject ? "" : " other"}" role="menuitem" tabindex="-1" data-fold="p:${escape(key)}" aria-expanded="${open}">${isProject ? P_FOLDER : ""}` +
-            `<span class="pfold-name">${escape(name)}</span><span class="grey">${chats.length}</span>${chev}</button>` +
-            (open ? `<div class="pfold-body" role="presentation">${byAge(chats) || `<div class="empty" role="presentation">No chats yet.</div>`}</div>` : "") +
+            `<span class="pfold-name">${escape(name)}</span><span class="grey">${chats.length}</span>${chev}</button>${newBtn}</div>` +
+            (open ? `<div class="pfold-body" role="presentation">${byAge(chats) || emptyBody}</div>` : "") +
             `</div>`;
         };
         html = [...projects.filter((p) => p.key === mine), ...projects.filter((p) => p.key !== mine)]
@@ -1581,6 +1598,13 @@
     closeMenus();
     focusInput = true;
     vscode.postMessage({ type: "projectChat", path: el.dataset.newIn });
+  });
+  $("chat-menu").addEventListener("click", (event) => {
+    const el = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (event.target).closest("[data-pchat]"));
+    if (!el?.dataset.pchat) return;
+    closeMenus();
+    focusInput = true;
+    vscode.postMessage({ type: "projectChat", path: el.dataset.pchat });
   });
 
   // ---- the right-click menu on a chat: pin, rename, fork, archive, delete ----
@@ -1787,6 +1811,7 @@
   const projectsAll = new Set();
   const skillsOpen = new Set();
   let shownProjects = "";
+  let shownProjectsShape = "";
   let projectsPage = "";
   let projectFormShown = false;
   let projectsCurrent = ""; // the chat that's open, marked in the lists
@@ -1794,9 +1819,11 @@
   const P_FOLDER = `<svg class="pfolder" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5 13.5 5.5 8 8.5 2.5 5.5zM2.5 8.5 8 11.5l5.5-3"/></svg>`;
   const P_CHEV = `<svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>`;
 
-  /** A group's chats: the newest few, and a link to the rest. @param {any[]} chats @param {string} key @param {string} [projectKeyStr] @param {boolean} [canDrag] */
-  function projectChats(chats, key, projectKeyStr = "", canDrag = false) {
-    if (!chats.length) return `<div class="hint pnone">No chats yet.</div>`;
+  /** A group's chats: the newest few, and a link to the rest. @param {any[]} chats @param {string} key @param {string} [projectKeyStr] @param {boolean} [canDrag] @param {string} [newChatPath] */
+  function projectChats(chats, key, projectKeyStr = "", canDrag = false, newChatPath = "") {
+    if (!chats.length) {
+      return `<div class="hint pnone">No chats yet.${newChatPath ? ` <button class="link" data-pchat="${escape(newChatPath)}">Start a chat</button>` : ""}</div>`;
+    }
     const all = projectsAll.has(key);
     const now = Date.now();
     const rows = (all ? chats : chats.slice(0, SHOWN_CHATS)).map((/** @type {any} */ c) =>
@@ -1813,7 +1840,7 @@
     return `<section class="pgroup${isProject ? "" : " other"}"${dropAttrs}><div class="pgroup-head">` +
       `<button class="ptoggle" data-ptoggle="${escape(folderPath)}" aria-expanded="${!shut}">${P_CHEV}${isProject ? P_FOLDER : ""}<span class="pname">${escape(name)}</span></button>` +
       `<span class="count" title="${chats.length} chat${chats.length === 1 ? "" : "s"}">${chats.length}</span>${buttons}</div>` +
-      (shut ? "" : projectChats(chats, folderPath, dropKey, canDrag)) + `</section>`;
+      (shut ? "" : projectChats(chats, folderPath, dropKey, canDrag, isProject && !missing ? folderPath : "")) + `</section>`;
   }
 
   /** @param {any} p */
@@ -1877,7 +1904,7 @@
       section("Rules", rules) +
       section("Skills", (skills ? `<div class="pskills">${skills}</div>` : `<div class="hint">No skills of its own yet. A project's skill is instructions for a kind of task here; the model reads it only when a task needs it.</div>`) + skillForm) +
       (yours ? section("Your skills in this project", `<ul class="yskills">${yours}</ul><div class="hint">A switch here is for this project's chats alone, whatever the skill is everywhere else (Settings → Skills). The switches are kept in the project's folder, so they travel with it: someone you share it with gets them, for skills of the same name.</div>`) : "") +
-      section("Chats", projectChats(page.chats, page.path)) +
+      section("Chats", projectChats(page.chats, page.path, "", false, page.path)) +
       section("Sharing", `<div class="hint">Everything above is in the project's own folder: its rules file, and the <code>.solder</code> folder with its name and skills. ` +
         `The folder is the project: copy or zip it (or just those two) and someone else can use it as it is. <b>Export…</b> makes that zip for you, named after the project. Chats aren't in the folder: they stay on this PC.</div>` +
         `<div class="actions-row"><button class="link-button" data-pexport="${at}">Export…</button> <button class="link-button" data-premove="${at}">Remove from my projects</button></div>`) + `</div>`;
@@ -1921,11 +1948,28 @@
     const there = !!transcript.querySelector(".projects");
     if (html === shownProjects && there) return;
     const moved = !there || at !== projectsPage;
+    // Staying on the same project page when only the saved name or status notice changed: update those in place
+    // so editing Name and immediately clicking "New chat in this project" doesn't detach the button mid-click.
+    const shape = p.page && !p.page.preview
+      ? projectPageHtml({ ...p, notice: "", noticeKind: "", page: { ...p.page, name: "" } })
+      : "";
+    if (!moved && there && shape && shape === shownProjectsShape) {
+      shownProjects = html;
+      const noticeEl = document.getElementById("projects-notice");
+      if (noticeEl) {
+        noticeEl.className = `settings-notice ${p.noticeKind || ""}`.trim();
+        noticeEl.textContent = p.notice || "";
+      }
+      const nameEl = /** @type {HTMLInputElement | null} */ (document.getElementById("pf-name"));
+      if (nameEl && document.activeElement !== nameEl && nameEl.value !== p.page.name) nameEl.value = p.page.name;
+      return;
+    }
     // The name being typed isn't thrown away by a redraw.
     const typing = /** @type {HTMLInputElement | null} */ (document.activeElement && /** @type {HTMLElement} */ (document.activeElement).id === "pf-name" ? document.activeElement : null);
     const typed = typing ? typing.value : null;
     const form = { name: /** @type {HTMLInputElement | null} */ (document.getElementById("pf-skillName"))?.value, when: /** @type {HTMLInputElement | null} */ (document.getElementById("pf-skillWhen"))?.value };
     shownProjects = html;
+    shownProjectsShape = shape;
     projectsPage = at;
     const top = transcript.scrollTop;
     keepFocus(transcript, () => { transcript.innerHTML = html; });
@@ -1949,13 +1993,17 @@
   }
 
   transcript.addEventListener("click", (event) => {
-    if (!state?.projects) return;
+    if (!state?.projects) {
+      const pageLink = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (event.target).closest("[data-ppage]"));
+      if (pageLink?.dataset.ppage) vscode.postMessage({ type: "projects", path: pageLink.dataset.ppage });
+      return;
+    }
     const el = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (event.target).closest(
       "[data-padd],[data-puse],[data-ppreview],[data-ptoggle],[data-pmore],[data-pchat],[data-ppage],[data-pback],[data-prules],[data-preveal],[data-premove],[data-pskill-form],[data-pskill-create],[data-pskill-open],[data-pskill-delete],[data-pskill-switch],[data-pexport]"));
     if (!el) return;
     const d = el.dataset;
     const page = state.projects.page?.path || "";
-    const fold = (/** @type {Set<string>} */ set, /** @type {string} */ key) => { if (set.has(key)) set.delete(key); else set.add(key); shownProjects = ""; renderProjects(); };
+    const fold = (/** @type {Set<string>} */ set, /** @type {string} */ key) => { if (set.has(key)) set.delete(key); else set.add(key); shownProjects = ""; shownProjectsShape = ""; renderProjects(); };
     // A switch in a skill's heading: it switches, and the heading doesn't open or close.
     if (d.pskillSwitch !== undefined) { event.preventDefault(); if (!el.hasAttribute("disabled")) vscode.postMessage({ type: "projectSkillSwitch", path: page, name: d.pskillSwitch, on: d.on === "true" }); }
     else if (d.padd !== undefined) vscode.postMessage({ type: "projectAdd" });

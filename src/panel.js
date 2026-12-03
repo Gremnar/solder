@@ -109,6 +109,9 @@ function skillNameProblem(text, folder) {
 }
 
 const KEY = "solder.apiKey";
+/** Pending project chat handoff across a VS Code folder open or single→multi-root extension host restart. */
+const PENDING_CHAT_KEY = "solder.pendingChat";
+const PENDING_CHAT_TTL_MS = 120_000;
 /** The multi-line paste warning's second button: paste, and no more warnings in that chat. */
 const PASTE_UNASKED = "Paste, and don't ask again in this chat";
 /** Messages from the panel that act on the open chat: it's brought up to date first (see syncChat). */
@@ -236,14 +239,22 @@ class SolderPanel {
     context.subscriptions.push(this.statusBar);
     this.engine = new Engine({ client: { reply: (/** @type {any} */ request) => this.client().reply(request) },
       host: this.host(), settings: () => this.settings(), onEvent: (event) => this.onEvent(event) });
-    const last = this.store.list().find((c) => !c.archived);
-    if (last) this.chat = this.store.load(last.id) ?? this.chat;
+    if (!this.consumePendingChat()) {
+      const last = this.store.list().find((c) => !c.archived);
+      if (last) this.chat = this.store.load(last.id) ?? this.chat;
+    }
     this.useChat(this.chat);
     context.subscriptions.push(
       vscode.window.onDidChangeActiveTextEditor(() => this.postEditor()),
       // Back in this window: a chat another window went on with shows its newer turns before anything is typed.
       vscode.window.onDidChangeWindowState((state) => { if (state.focused && this.syncChat() !== "same") this.post(); }),
       vscode.window.onDidChangeTextEditorSelection(() => this.postEditor()),
+      ...(typeof vscode.workspace.onDidChangeWorkspaceFolders === "function"
+        ? [vscode.workspace.onDidChangeWorkspaceFolders(() => {
+            this.foundCache = null;
+            if (!this.engine.busy) this.useChat(this.chat);
+            this.post();
+          })] : []),
       ...(typeof vscode.window.onDidStartTerminalShellExecution === "function"
         ? [vscode.window.onDidStartTerminalShellExecution((event) => this.captureTerminalStart(event))] : []),
       ...(typeof vscode.window.onDidEndTerminalShellExecution === "function"
@@ -886,18 +897,115 @@ class SolderPanel {
   }
 
   /**
-   * A new chat in a project: it works in the project's folder (added to this window's workspace first if it isn't
-   * in it, after asking). @param {string} folder
+   * Compute `chat.folder` for a folder already inside this window's workspace: relative to the main workspace folder
+   * when inside it (and not a chat homed elsewhere), otherwise its full path. @param {string} full @param {any} chat
+   */
+  relativeOrFull(full, chat) {
+    const root = this.tools.root();
+    if (!full || !root) return full ? path.resolve(full) : "";
+    const resolved = path.resolve(full);
+    const relative = path.relative(root, resolved);
+    const home = String(chat?.home || "");
+    const elsewhere = home && path.isAbsolute(home) && projectKey(home) !== projectKey(root);
+    return elsewhere || relative.startsWith("..") || path.isAbsolute(relative) ? resolved : relative.split(path.sep).join("/");
+  }
+
+  /**
+   * Remember a project chat being launched or opened right before VS Code reloads the window or restarts the extension
+   * host (opening a folder in an empty window, opening in a new window, or adding a second root to a single-folder
+   * workspace). @param {{kind: "newProject" | "open", folder: string, id?: string}} entry
+   */
+  async savePendingChat(entry) {
+    try { await this.context.globalState?.update(PENDING_CHAT_KEY, { ...entry, folder: path.resolve(entry.folder), at: Date.now() }); } catch { /* best effort */ }
+  }
+
+  async clearPendingChat() {
+    try { await this.context.globalState?.update(PENDING_CHAT_KEY, undefined); } catch { /* best effort */ }
+  }
+
+  /**
+   * Resume a pending project chat after a workspace reload or extension host restart, when this window now contains
+   * the project's folder. Returns true if a pending chat was picked up.
+   */
+  consumePendingChat() {
+    const pending = /** @type {any} */ (this.context.globalState?.get(PENDING_CHAT_KEY));
+    if (!pending || typeof pending !== "object" || typeof pending.folder !== "string") return false;
+    if (!Number.isFinite(pending.at) || Date.now() - pending.at > PENDING_CHAT_TTL_MS) {
+      this.clearPendingChat();
+      return false;
+    }
+    const full = path.resolve(pending.folder);
+    if (!this.projects.has(full)) { this.clearPendingChat(); return false; }
+    // Only the window that actually contains the project's folder consumes the handoff (e.g. Open in new window).
+    if (!this.tools.rootOf(full)) return false;
+    this.clearPendingChat();
+    if (pending.kind === "open" && typeof pending.id === "string") {
+      const loaded = this.store.load(pending.id);
+      if (loaded) {
+        this.chat = loaded;
+        if (!this.chat.folder || !this.tools.rootOf(this.folderOf(this.chat))) this.chat.folder = this.relativeOrFull(full, this.chat);
+        return true;
+      }
+    }
+    if (pending.kind === "newProject") {
+      this.chat = Engine.newChat();
+      this.chat.project = full;
+      this.chat.folder = this.relativeOrFull(full, this.chat);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * A new chat in a project: it works in the project's folder. If the folder isn't in this window's workspace yet,
+   * offers to open it (empty window) or add it to the workspace / open in a new window, persisting a handoff across
+   * VS Code's reload or extension host restart so the new project chat opens directly afterward. @param {string} folder
    */
   async newProjectChat(folder) {
     if (!this.projects.has(folder)) return;
+    const full = path.resolve(folder);
+    if (!fs.existsSync(full)) {
+      vscode.window.showWarningMessage(`Solder: the project folder "${full}" couldn't be found.`);
+      return;
+    }
     if (this.engine.busy) { vscode.window.showInformationMessage("Solder is working. Start the new chat once it's done, or stop it first."); return; }
-    if (!this.tools.root()) { vscode.window.showInformationMessage("Open a folder in this window first (File → Open Folder): a project's chats work in its folder."); return; }
-    const before = this.chat;
+    const name = this.projectName(full);
+    if (!this.tools.root()) {
+      const pick = await vscode.window.showInformationMessage(`Open "${name}" in this window to start a chat in this project?`,
+        { modal: true, detail: "A project's chats work in its folder. VS Code will open the folder and launch your new chat in this project." },
+        "Open folder");
+      if (pick !== "Open folder") return;
+      await this.savePendingChat({ kind: "newProject", folder: full });
+      await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(full), { forceNewWindow: false });
+      return;
+    }
+    if (!this.tools.rootOf(full)) {
+      const ADD = "Add to workspace";
+      const NEW_WIN = "Open in new window";
+      const pick = await vscode.window.showInformationMessage(`"${name}" isn't in this window's workspace. Add it so Solder can start a chat in this project?`,
+        { modal: true, detail: "Add to workspace adds it alongside your current folder (VS Code may reload the panel briefly). Open in new window opens it in its own VS Code window." },
+        ADD, NEW_WIN);
+      if (pick === NEW_WIN) {
+        await this.savePendingChat({ kind: "newProject", folder: full });
+        await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(full), { forceNewWindow: true });
+        return;
+      }
+      if (pick !== ADD) return;
+      await this.savePendingChat({ kind: "newProject", folder: full });
+      const count = vscode.workspace.workspaceFolders?.length ?? 0;
+      // Watched for, not waited on as an event: in a single-folder window VS Code restarts the extension host here,
+      // and consumePendingChat() picks up the new project chat once the panel restarts.
+      const asked = vscode.workspace.updateWorkspaceFolders(count, 0, { uri: vscode.Uri.file(full) });
+      for (let waited = 0; asked && !this.tools.rootOf(full) && waited < 10_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+      await this.clearPendingChat();
+      if (!asked || !this.tools.rootOf(full)) {
+        vscode.window.showWarningMessage("Solder: VS Code didn't add that folder to the workspace. Try File → Add Folder to Workspace.");
+        return;
+      }
+    }
     this.chat = Engine.newChat();
-    this.chat.project = path.resolve(folder);
-    await this.setFolder(folder);
-    if (!this.tools.rootOf(folder)) { this.chat = before; this.post(); return; } // not added to the workspace: as it was
+    this.chat.project = full;
+    this.chat.folder = this.relativeOrFull(full, this.chat);
     this.error = null;
     this.awayDone = "";
     this.projectsView = null;
@@ -1751,7 +1859,9 @@ class SolderPanel {
         if (this.chat.id === this.awayDone) this.awayDone = "";
         this.unreadChats.delete(this.chat.id);
         // A project's chat opened in a window its folder isn't in: the folder is added (after asking), so it can work there.
-        if (this.chat.project && this.projects.has(this.chat.project) && this.tools.root() && !this.tools.rootOf(this.chat.project) && !this.engine.busy) await this.setFolder(this.chat.project);
+        if (this.chat.project && this.projects.has(this.chat.project) && this.tools.root() && !this.tools.rootOf(this.chat.project) && !this.engine.busy) {
+          await this.setFolder(this.chat.project, { kind: "open", id: this.chat.id, folder: path.resolve(this.chat.project) });
+        }
         this.post();
         if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive();
         return;
@@ -2094,14 +2204,7 @@ class SolderPanel {
       chat.archived = false;
       const alreadyInside = !!curFull && (projectKey(curFull) === key || curFull.toLowerCase().startsWith(full.toLowerCase() + path.sep));
       if (!alreadyInside) {
-        if (root && this.tools.rootOf(full)) {
-          const relative = path.relative(root, full);
-          const home = String(chat.home || "");
-          const elsewhere = home && path.isAbsolute(home) && projectKey(home) !== projectKey(root);
-          chat.folder = elsewhere || relative.startsWith("..") || path.isAbsolute(relative) ? full : relative.split(path.sep).join("/");
-        } else {
-          chat.folder = full;
-        }
+        chat.folder = root && this.tools.rootOf(full) ? this.relativeOrFull(full, chat) : full;
       }
     } else {
       if (!chat.project) return;
@@ -2394,8 +2497,9 @@ class SolderPanel {
   /**
    * The working folder: relative paths and searches start there. One outside the workspace can be added to it, as
    * VS Code's File → Add Folder to Workspace does. @param {string} full "" for the whole workspace
+   * @param {{kind: "newProject" | "open", folder: string, id?: string} | null} [pending] handoff if VS Code restarts the extension host
    */
-  async setFolder(full) {
+  async setFolder(full, pending = null) {
     if (this.awayBusy()) { vscode.window.showInformationMessage("Solder is working in another chat: change this chat's folder once it's done."); return; }
     const chat = this.chat; // the chat asked about, whichever is open once the question below is answered
     const root = this.tools.root();
@@ -2407,10 +2511,12 @@ class SolderPanel {
           { modal: true, detail: "It's added as another folder of the workspace, as File → Add Folder to Workspace does. Save the workspace (File → Save Workspace As…) to open it this way again." },
           "Add to workspace");
         if (pick !== "Add to workspace") return;
+        if (pending) await this.savePendingChat(pending);
         const count = vscode.workspace.workspaceFolders?.length ?? 0;
         // Watched for, not waited on as an event: in a real VS Code the change event didn't always come.
         const asked = vscode.workspace.updateWorkspaceFolders(count, 0, { uri: vscode.Uri.file(full) });
         for (let waited = 0; asked && !this.tools.rootOf(full) && waited < 10_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+        if (pending) await this.clearPendingChat();
         if (!asked || !this.tools.rootOf(full)) {
           vscode.window.showWarningMessage("Solder: VS Code didn't add that folder to the workspace. Try File → Add Folder to Workspace.");
           return;
@@ -2418,10 +2524,7 @@ class SolderPanel {
       }
       // In the main folder: relative to it. In another workspace folder: its full path. So too for a chat made in
       // another window whose main folder isn't this one's: it reads a relative folder against its own (folderOf).
-      const relative = path.relative(root, full);
-      const home = String(chat.home || "");
-      const elsewhere = home && path.isAbsolute(home) && projectKey(home) !== projectKey(root);
-      folder = elsewhere || relative.startsWith("..") || path.isAbsolute(relative) ? path.resolve(full) : relative.split(path.sep).join("/");
+      folder = this.relativeOrFull(full, chat);
     }
     chat.folder = folder;
     // A task running in this chat finishes where it started (its paths, and any change waiting for your answer,

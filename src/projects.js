@@ -51,12 +51,17 @@ function nameProblem(name) {
   return "";
 }
 
+/** Resolve links/junctions, falling back to JS realpath when native realpath isn't supported (e.g. virtual/DFS shares). @param {string} target */
+function realFolderPath(target) {
+  try { return fs.realpathSync.native(target); } catch { return fs.realpathSync(target); }
+}
+
 /** A file that really is in the folder (links followed), so a link by a rule file's name can't bring in another file. */
 function ownFile(file, folder) {
   try {
     if (!fs.statSync(file).isFile()) return false;
-    const real = fs.realpathSync.native(file).toLowerCase();
-    const home = fs.realpathSync.native(folder).toLowerCase().replace(/[\\/]+$/, "");
+    const real = realFolderPath(file).toLowerCase();
+    const home = realFolderPath(folder).toLowerCase().replace(/[\\/]+$/, "");
     return real.startsWith(home + path.sep);
   } catch { return false; }
 }
@@ -114,8 +119,8 @@ function ownSkillsFolder(folder) {
   const full = path.resolve(folder);
   const at = skillsFolder(full);
   try {
-    const home = fs.realpathSync.native(full).toLowerCase().replace(/[\\/]+$/, "");
-    const inside = (/** @type {string} */ place) => fs.realpathSync.native(place).toLowerCase().startsWith(home + path.sep);
+    const home = realFolderPath(full).toLowerCase().replace(/[\\/]+$/, "");
+    const inside = (/** @type {string} */ place) => realFolderPath(place).toLowerCase().startsWith(home + path.sep);
     if (fs.existsSync(at)) return inside(at) ? at : null;
     // Not made yet: made inside .solder, so that must be the project's own.
     const dir = path.dirname(at);
@@ -133,7 +138,8 @@ function createProject(folder, name) {
   if (!fs.statSync(full).isDirectory()) throw new Error("That isn't a folder.");
   const had = readName(full);
   if (had !== null) return { path: full, name: had, existed: true };
-  const given = String(name ?? "").trim() || path.basename(full) || "Project";
+  const explicit = name !== undefined && String(name).trim() !== "";
+  const given = explicit ? String(name).trim() : (path.basename(full) || "Project").slice(0, MAX_NAME_CHARS).trim() || "Project";
   const problem = nameProblem(given);
   if (problem) throw new Error(problem);
   fs.mkdirSync(skillsFolder(full), { recursive: true });

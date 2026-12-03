@@ -360,4 +360,142 @@ test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, 
   assert.match(projHtml, /data-drop-disabled="true"/);
   assert.match(projHtml, /data-drop-project="" data-drop-key=""/);
   assert.match(projHtml, /class="pchat on" data-open="c1" data-project="c:\\work\\app"[^>]*draggable="true"/);
+
+  // Empty non-missing project offers "Start a chat" on both the Projects list and the project page; missing & Other do not.
+  const emptyList = panel.projectsHtml({
+    projects: [
+      { path: "C:\\Work\\Fresh", key: "c:\\work\\fresh", name: "Fresh", missing: false, here: true, chats: [] },
+      { path: "C:\\Gone", key: "c:\\gone", name: "Gone", missing: true, here: false, chats: [] },
+    ],
+    other: [], found: [], page: null, skillForm: false, notice: "", noticeKind: "", current: "",
+  });
+  assert.match(emptyList, /No chats yet\. <button class="link" data-pchat="C:\\Work\\Fresh">Start a chat<\/button>/);
+  assert.equal((emptyList.match(/Start a chat/g) || []).length, 1, "only non-missing project gets Start a chat");
+  const emptyPage = panel.projectsHtml({
+    projects: [], other: [], found: [], skillForm: false, notice: "", noticeKind: "", current: "",
+    page: { path: "C:\\Work\\Fresh", name: "Fresh", here: true, ruleName: "AGENTS.md", skillsLocked: false, chats: [], rules: [], skills: [] },
+  });
+  assert.match(emptyPage, /No chats yet\. <button class="link" data-pchat="C:\\Work\\Fresh">Start a chat<\/button>/);
+});
+
+test("project new-chat UX: chat menu offers + and empty-state New chat, welcome shows project pill, and rename notice updates in place without swallowing clicks", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
+  /** @type {Map<string, any>} */
+  const elements = new Map();
+  let transcriptWrites = 0;
+  const makeEl = (/** @type {string} */ id = "") => {
+    const classes = new Set();
+    /** @type {Record<string, Function[]>} */
+    const listeners = {};
+    let html = "";
+    const bag = {
+      id, textContent: "", value: "", disabled: false, title: "", className: "", children: [], style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 500,
+      get innerHTML() { return html; },
+      set innerHTML(v) {
+        html = String(v);
+        bag.children = html ? [{ html }] : [];
+        if (id === "transcript") transcriptWrites++;
+      },
+      appendChild(/** @type {any} */ node) { bag.children.push(node); if (id === "transcript") html += node?.html || ""; },
+      replaceChild(/** @type {any} */ fresh, /** @type {any} */ old) {
+        const i = bag.children.indexOf(old);
+        if (i >= 0) bag.children[i] = fresh;
+        if (id === "transcript") html = bag.children.map((/** @type {any} */ c) => c?.html || "").join("");
+      },
+      classList: {
+        toggle(/** @type {string} */ c, /** @type {boolean} */ force) { if (force === undefined ? !classes.has(c) : force) classes.add(c); else classes.delete(c); },
+        add(/** @type {string} */ c) { classes.add(c); },
+        remove(/** @type {string} */ c) { classes.delete(c); },
+        contains(/** @type {string} */ c) { return classes.has(c); },
+      },
+      setAttribute() {}, removeAttribute() {}, focus() {},
+      addEventListener(/** @type {string} */ name, /** @type {Function} */ fn) { (listeners[name] ??= []).push(fn); },
+      emit(/** @type {string} */ name, /** @type {any} */ event) { for (const fn of listeners[name] || []) fn(event); },
+      querySelectorAll: () => [],
+      querySelector(/** @type {string} */ sel) {
+        if (id === "transcript" && sel === ".projects") return html.includes('class="setup settings projects') ? {} : null;
+        if (id === "chat-menu" && sel === "#chat-search-input") return elements.get("chat-search-input") || null;
+        if (id === "chat-menu" && sel === "#chat-menu-list") return elements.get("chat-menu-list") || null;
+        return null;
+      },
+      closest: () => null, contains: () => false,
+    };
+    return new Proxy(bag, {
+      get(target, key) {
+        if (key in target) return target[/** @type {string} */ (key)];
+        if (key === Symbol.iterator) return function* () {};
+        return (/** @type {any} */ target)[/** @type {string} */ (key)] = () => makeEl();
+      },
+    });
+  };
+  const doc = makeEl("document");
+  doc.getElementById = (/** @type {string} */ id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  doc.body = makeEl("body");
+  doc.createElement = (/** @type {string} */ tag) => {
+    const el = makeEl(tag);
+    el.content = { get firstElementChild() { return { html: el.innerHTML }; } };
+    return el;
+  };
+  doc.createTreeWalker = () => ({ nextNode: () => false });
+  elements.set("chat-menu-list", makeEl("chat-menu-list"));
+  elements.set("chat-search-input", makeEl("chat-search-input"));
+  elements.set("projects-notice", makeEl("projects-notice"));
+  elements.set("pf-name", makeEl("pf-name"));
+  doc.getElementById("chat-menu").classList.add("hidden");
+  /** @type {((e: any) => void) | null} */
+  let onMessage = null;
+  const sandbox = /** @type {any} */ ({
+    document: doc,
+    NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+    setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
+    console, performance: { now: () => 0 },
+  });
+  sandbox.window = sandbox;
+  sandbox.window.addEventListener = (/** @type {string} */ name, /** @type {(e: any) => void} */ fn) => { if (name === "message") onMessage = fn; };
+  sandbox.window.matchMedia = () => ({ matches: false });
+  sandbox.window.innerHeight = 800;
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+  assert.ok(onMessage);
+
+  const freshProj = { path: "C:\\Work\\Fresh", key: "c:\\work\\fresh", name: "Fresh", missing: false };
+  const baseState = (/** @type {any} */ extra = {}) => ({
+    type: "state",
+    chat: { id: "c1", title: "New chat", items: [], tokens: 0, freeTokens: 0, context: 0, assistContext: 0, compactAt: 100_000 },
+    chats: [], project: null, projectList: [freshProj], projects: null, starters: [], attachments: [], steers: [],
+    models: [{ id: "model-a", name: "Model A", assist: false }],
+    model: "model-a", defaultModel: "model-a", assist: false, effort: "low", locks: {},
+    busy: false, workspace: true, status: "", live: "", approvals: [], error: null, ...extra,
+  });
+
+  // 1. Fresh chat inside a project renders the welcome project pill + project lead text + updated + tooltip.
+  onMessage({ data: baseState({ project: freshProj }) });
+  const welcomeHtml = elements.get("transcript").innerHTML;
+  assert.match(welcomeHtml, /class="welcome-project" data-ppage="C:\\Work\\Fresh"/);
+  assert.match(welcomeHtml, /New chat in Fresh\. Its rules and skills apply here\./);
+  assert.match(elements.get("btn-new").title, /outside this project/);
+
+  // 2. Chats dropdown with an empty project renders BOTH the header + button and the expanded empty New chat button.
+  elements.get("chat-menu").classList.remove("hidden");
+  onMessage({ data: baseState({ project: freshProj }) });
+  const menuHtml = elements.get("chat-menu-list").innerHTML;
+  assert.match(menuHtml, /class="pfold-new"[^>]*data-pchat="C:\\Work\\Fresh"/);
+  assert.match(menuHtml, /class="pfold-empty-new"[^>]*data-pchat="C:\\Work\\Fresh"[^>]*>[\s\S]*New chat in Fresh/);
+
+  // 3. Project page rename notice updates #projects-notice and #pf-name in place without replacing transcript.innerHTML.
+  const projPage = (/** @type {string} */ name, /** @type {string} */ notice, /** @type {string} */ noticeKind) => ({
+    projects: [{ ...freshProj, name, here: true, chats: [] }],
+    other: [], found: [], skillForm: false, notice, noticeKind, current: "c1",
+    page: { path: freshProj.path, name, here: true, ruleName: "AGENTS.md", skillsLocked: false, chats: [], rules: [], skills: [] },
+  });
+  transcriptWrites = 0;
+  onMessage({ data: baseState({ projects: projPage("Fresh", "", "") }) });
+  assert.equal(transcriptWrites, 1, "initial project page render writes transcript once");
+  onMessage({ data: baseState({ projects: projPage("Renamed", "Saved.", "ok") }) });
+  assert.equal(transcriptWrites, 1, "rename save updates notice & name in place without tearing down the button mid-click");
+  assert.equal(elements.get("projects-notice").textContent, "Saved.");
+  assert.equal(elements.get("projects-notice").className, "settings-notice ok");
+  assert.equal(elements.get("pf-name").value, "Renamed");
 });

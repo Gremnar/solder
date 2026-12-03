@@ -49,15 +49,32 @@ async function main() {
   fs.writeFileSync(path.join(theirs, "AGENTS.md"), "Their rules.\n");
 
   const asked = [];
+  const infoAsked = [];
+  const openedFolders = [];
   let answer;
-  const undo = [stub(own.window, "showWarningMessage", async (text, options, ...buttons) => { asked.push({ text: String(text), detail: options?.detail || "", buttons }); return answer; }),
-    stub(own.window, "showInformationMessage", async () => undefined)];
+  let infoAnswer;
+  const origExec = own.commands.executeCommand;
+  const undo = [
+    stub(own.window, "showWarningMessage", async (text, options, ...buttons) => { asked.push({ text: String(text), detail: options?.detail || "", buttons }); return answer; }),
+    stub(own.window, "showInformationMessage", async (text, options, ...buttons) => { infoAsked.push({ text: String(text), detail: options?.detail || "", buttons }); return infoAnswer; }),
+    stub(own.commands, "executeCommand", async (cmd, ...args) => {
+      if (cmd === "vscode.openFolder") { openedFolders.push(args); return undefined; }
+      return origExec.call(own.commands, cmd, ...args);
+    }),
+  ];
   check("VS Code's prompts can be stood in for", undo.every(Boolean));
   const refresh = policy.refresh;
   policy.refresh = async () => false;
+  const gstore = new Map();
+  const makeContext = () => ({
+    secrets: { get: async () => "", store: async () => {}, delete: async () => {} },
+    globalState: { get: (k) => gstore.get(k), update: async (k, v) => { if (v === undefined) gstore.delete(k); else gstore.set(k, v); } },
+    subscriptions: [], extension: ext,
+    globalStorageUri: vscode.Uri.file(path.join(T, "gs-projects")), storageUri: undefined, extensionUri: ext.extensionUri,
+  });
+  const outside = path.join(T, "outside-proj-" + Date.now());
   try {
-    const panel = new SolderPanel({ secrets: { get: async () => "", store: async () => {}, delete: async () => {} }, subscriptions: [], extension: ext,
-      globalStorageUri: vscode.Uri.file(path.join(T, "gs-projects")), storageUri: undefined, extensionUri: ext.extensionUri }, { appendLine() {}, show() {} });
+    const panel = new SolderPanel(makeContext(), { appendLine() {}, show() {} });
     panel.refreshModels = async () => {};
     const posted = [];
     panel.view = { webview: { postMessage: (m) => { posted.push(m); return Promise.resolve(true); } }, visible: true };
@@ -150,6 +167,57 @@ async function main() {
     await panel.onMessage({ type: "moveChatProject", id: plain.id, project: theirs });
     check("moving a chat into an untrusted project (not on your list) is refused",
       !panel.chat.project && !panel.store.load(plain.id)?.project, panel.chat.project);
+    await panel.onMessage({ type: "open", id: chat.id });
+
+    // ---- launching a new chat in a project outside this workspace or in an empty window + reload handoff
+    fs.mkdirSync(outside, { recursive: true });
+    await panel.addProject(outside);
+    check("a project outside the workspace can be created and added", panel.projects.has(outside));
+    infoAsked.length = 0;
+    openedFolders.length = 0;
+    infoAnswer = "Open in new window";
+    await panel.newProjectChat(outside);
+    const pendingOutside = gstore.get("solder.pendingChat");
+    check("newProjectChat outside workspace offers Open in new window, records pending handoff, and invokes vscode.openFolder",
+      infoAsked.length === 1 && /Add to workspace/.test(infoAsked[0].buttons.join(",")) && /Open in new window/.test(infoAsked[0].buttons.join(","))
+      && pendingOutside?.kind === "newProject" && projectKey(pendingOutside.folder) === projectKey(outside)
+      && openedFolders.length === 1 && openedFolders[0][1]?.forceNewWindow === true, [infoAsked, pendingOutside, openedFolders]);
+    // A window that does NOT contain `outside` must leave the pending handoff untouched for the new window.
+    const untouched = new SolderPanel(makeContext(), { appendLine() {}, show() {} });
+    check("a window without the project folder leaves pendingChat for the target window",
+      gstore.get("solder.pendingChat")?.kind === "newProject" && projectKey(untouched.chat.project || "") !== projectKey(outside), [gstore.get("solder.pendingChat"), untouched.chat.project]);
+    // A restarted window that DOES contain the project folder consumes pendingChat and lands straight in a new project chat.
+    gstore.set("solder.pendingChat", { kind: "newProject", folder: path.resolve(mine), at: Date.now() });
+    const afterRestart = new SolderPanel(makeContext(), { appendLine() {}, show() {} });
+    check("restarting with pending newProject chat lands directly in a fresh chat in that project and clears handoff",
+      afterRestart.chat.messages.length === 0 && projectKey(afterRestart.chat.project || "") === projectKey(mine)
+      && afterRestart.chat.folder === "decloning" && afterRestart.tools.projectSkills !== "" && !gstore.has("solder.pendingChat"),
+      [afterRestart.chat.project, afterRestart.chat.folder, afterRestart.tools.projectSkills, gstore.get("solder.pendingChat")]);
+    // Pending "open" handoff reopens the exact chat across a single→multi-root restart.
+    gstore.set("solder.pendingChat", { kind: "open", id: chat.id, folder: path.resolve(mine), at: Date.now() });
+    const afterOpenRestart = new SolderPanel(makeContext(), { appendLine() {}, show() {} });
+    check("restarting with pending open chat reopens that exact chat and clears handoff",
+      afterOpenRestart.chat.id === chat.id && !gstore.has("solder.pendingChat"), [afterOpenRestart.chat.id, gstore.get("solder.pendingChat")]);
+    // Stale pending handoff is ignored and cleared.
+    gstore.set("solder.pendingChat", { kind: "newProject", folder: path.resolve(mine), at: Date.now() - 300_000 });
+    const afterStale = new SolderPanel(makeContext(), { appendLine() {}, show() {} });
+    check("stale pendingChat (>2 min) is ignored and cleared",
+      afterStale.chat.messages.length > 0 && !gstore.has("solder.pendingChat"), [afterStale.chat.id, gstore.get("solder.pendingChat")]);
+    // Empty window (no workspace folder open): offers Open folder, records handoff, and opens folder in current window.
+    const origRoots = panel.tools.roots.bind(panel.tools);
+    panel.tools.roots = () => [];
+    infoAsked.length = 0;
+    openedFolders.length = 0;
+    infoAnswer = "Open folder";
+    await panel.newProjectChat(mine);
+    panel.tools.roots = origRoots;
+    check("newProjectChat with no folder open offers Open folder, records pending handoff, and calls vscode.openFolder",
+      infoAsked.length === 1 && infoAsked[0].buttons.includes("Open folder")
+      && gstore.get("solder.pendingChat")?.kind === "newProject" && projectKey(gstore.get("solder.pendingChat").folder) === projectKey(mine)
+      && openedFolders.length === 1 && openedFolders[0][1]?.forceNewWindow === false, [infoAsked, gstore.get("solder.pendingChat"), openedFolders]);
+    gstore.delete("solder.pendingChat");
+    panel.projects.remove(outside);
+    infoAnswer = undefined;
     await panel.onMessage({ type: "open", id: chat.id });
 
     // ---- a project someone else set up: asked about first
@@ -286,6 +354,6 @@ async function main() {
     for (const back of undo) back?.();
     policy.apply(new Map(), "");
     policy.refresh = refresh;
-    for (const dir of [mine, theirs]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of [mine, theirs, outside]) fs.rmSync(dir, { recursive: true, force: true });
   }
 }

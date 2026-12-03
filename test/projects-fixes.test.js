@@ -75,3 +75,28 @@ test("a project's skills folder that's a junction out of the project lists no sk
     assert.equal(ownSkillsFolder(other), null);
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
+
+test("createProject truncates long folder basenames to 60 chars, and realpathSync fallback keeps projects readable", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-proj-fix-"));
+  const origNative = fs.realpathSync.native;
+  try {
+    const longDir = path.join(base, "a".repeat(75));
+    fs.mkdirSync(longDir);
+    const made = createProject(longDir);
+    assert.equal(made.name.length, 60);
+    assert.equal(readProject(longDir)?.name.length, 60);
+
+    const shortDir = path.join(base, "Short");
+    fs.mkdirSync(shortDir);
+    assert.throws(() => createProject(shortDir, "b".repeat(65)), /up to 60 characters/);
+    createProject(shortDir, "Short");
+
+    // Simulate a virtual/DFS share where fs.realpathSync.native throws EINVAL: JS realpath fallback still reads it.
+    /** @type {any} */ (fs.realpathSync).native = () => { throw Object.assign(new Error("unsupported"), { code: "EINVAL" }); };
+    assert.equal(readProject(shortDir)?.name, "Short");
+    assert.equal(ownSkillsFolder(shortDir), skillsFolder(path.resolve(shortDir)));
+  } finally {
+    /** @type {any} */ (fs.realpathSync).native = origNative;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
