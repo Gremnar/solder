@@ -251,3 +251,37 @@ test("parser: CRLF multi-block, unclosed fence, consecutive objects in one block
   assert.equal(brokenSecond.calls.length, 1);
   assert.ok(brokenSecond.found && brokenSecond.problem !== "");
 });
+
+test("parser: Python-style tool_code call-syntax fallback (and ordinary python code stays text)", () => {
+  const { visibleText, draftingRequests } = require("../src/assist.js");
+  // Single call in ```tool_code with keyword args and Python booleans/numbers.
+  const one = parseReply('Checking that file.\n\n```tool_code\nprint(default_api.read_file(path="src/app.js", start_line=1, end_line=25))\n```');
+  assert.equal(one.calls.length, 1);
+  assert.deepEqual(one.calls[0], { name: "read_file", args: { path: "src/app.js", start_line: 1, end_line: 25 } });
+  assert.equal(one.visible, "Checking that file.");
+  assert.equal(one.problem, "");
+  assert.equal(visibleText('Checking.\n\n```tool_code\nread_file(path="a.js")', true), "Checking.");
+  assert.equal(draftingRequests('Checking.\n\n```tool_code\nprint(default_api.read_file(path="a.js"))\n```')[0]?.name, "read_file");
+
+  // Positional args, raw Windows path, Python booleans, and multiple calls in one block.
+  const multi = parseReply('```tool_code\nread_file(r"C:\\temp\\new.ps1")\nsearch("TODO", regex=False, files_only=True)\n```');
+  assert.equal(multi.calls.length, 2);
+  assert.deepEqual(multi.calls[0], { name: "read_file", args: { path: "C:\\temp\\new.ps1" } });
+  assert.deepEqual(multi.calls[1], { name: "search", args: { query: "TODO", regex: false, files_only: true } });
+
+  // Triple-quoted multiline content containing inner code fences does not prematurely close the block.
+  const multiLine = parseReply('```tool_code\nwrite_file(path="README.md", content="""# Hi\n```js\nconst x = 1;\n```\nDone.""")\n```\n\n```tool_code\nread_file("README.md")\n```');
+  assert.equal(multiLine.calls.length, 2);
+  assert.equal(multiLine.calls[0].args.path, "README.md");
+  assert.equal(multiLine.calls[0].args.content, "# Hi\n```js\nconst x = 1;\n```\nDone.");
+  assert.equal(multiLine.calls[1].args.path, "README.md");
+
+  // Explicit default_api.<tool>(...) works inside ```python blocks, while ordinary Python code does NOT.
+  const pyApi = parseReply('```python\nprint(default_api.find_files(glob="*.js"))\n```');
+  assert.equal(pyApi.calls.length, 1);
+  assert.deepEqual(pyApi.calls[0], { name: "find_files", args: { glob: "*.js" } });
+
+  const normalPy = parseReply('Here is an example:\n\n```python\nsearch("hello")\nprint(read_file("notes.txt"))\n```');
+  assert.equal(normalPy.calls.length, 0);
+  assert.equal(normalPy.found, false);
+});

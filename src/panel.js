@@ -13,7 +13,7 @@ const crypto = require("node:crypto");
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { bracesBalance } = require("./paste.js");
-const { Engine, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf } = require("./engine.js");
+const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, STARTERS, SELECTION, SKILL, CONTEXT } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
@@ -32,6 +32,7 @@ const PET_NAMES = /** @type {string[]} */ (require("../media/pet.js").NAMES);
 /** Each pet's own name ("Bit"), for the Command Palette. */
 const PET_TITLES = /** @type {Record<string, string>} */ (Object.fromEntries(Object.entries(require("../media/pet.js").PETS).map(([key, p]) => [key, /** @type {any} */ (p).name])));
 const PET_KEY = "solder.pet";
+const CACHE_DISCOUNT_KEY = "solder.cacheDiscount";
 
 const READ_ONLY_LOCKED = "Your organization keeps Solder in read-only mode, so it can't change files.";
 /** An image with an Assist model: they read text only. */
@@ -156,6 +157,7 @@ class SolderPanel {
     this.awayDone = "";    // a task that finished while another chat was open
     /** @type {any} */
     this.credits = null;
+    this.cacheDiscount = this._loadCacheDiscount();
     this.answerTokens = 0;
     /** The chat the latest answer's count belongs to. */
     this.answerChat = "";
@@ -237,7 +239,7 @@ class SolderPanel {
         const connChanged = ["endpoint", "modelsEndpoint", "embeddingsEndpoint", "maxOutputTokens", "quietMs"]
           .some((k) => event.affectsConfiguration(`solder.${k}`));
         const modelsChanged = connChanged || ["modelFilter", "modelNames"].some((k) => event.affectsConfiguration(`solder.${k}`));
-        if (connChanged) this._client = null;
+        if (connChanged) { this._client = null; this.cacheDiscount = this._loadCacheDiscount(); }
         if (modelsChanged) this.refreshModels();
         else if (["readOnly", "model", "effort", "toolModels", "assistModels"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
           this.settingsScreen.syncModels();
@@ -1195,7 +1197,15 @@ class SolderPanel {
       // search's docs argument goes with the tools only when there are docs folders to search; changes only in a git repo.
       hasDocs: this.tools.docsFolders().length > 0, hasGit: this.tools.hasGit(),
       // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
-      assistTwinOf: (/** @type {string} */ model) => laneOf(model, lanes) === "tool" ? this.laneTarget(model, "assist", lanes) : "" };
+      assistTwinOf: (/** @type {string} */ model) => laneOf(model, lanes) === "tool" ? this.laneTarget(model, "assist", lanes) : "",
+      cacheDiscount: this.cacheDiscount?.state?.value ?? null };
+  }
+
+  /** Load persisted cache-discount verdict for the currently configured gateway (resetting if gateway changed). */
+  _loadCacheDiscount() {
+    const gw = gatewayOf(String(solderSettings().get("endpoint", "") || ""));
+    const saved = /** @type {any} */ (this.context.globalState?.get(CACHE_DISCOUNT_KEY));
+    return new CacheDiscount(saved && saved.gateway === gw ? saved.state : null);
   }
 
   /**
@@ -1353,7 +1363,17 @@ class SolderPanel {
         }
         break;
       case "approval-done": this.approvals = this.approvals.filter((a) => a.id !== event.id); break;
-      case "usage": this.answerTokens = event.answer; this.answerChat = event.chat ?? this.runId; this.credits = event.credits || this.credits; this.updateStatusBar(); break;
+      case "usage":
+        this.answerTokens = event.answer; this.answerChat = event.chat ?? this.runId; this.credits = event.credits || this.credits; this.updateStatusBar();
+        if (!event.free && event.credits && event.used > 0) {
+          const verdict = this.cacheDiscount.record(event.used, event.cached || 0, event.credits);
+          if (verdict) {
+            const gw = gatewayOf(String(solderSettings().get("endpoint", "") || ""));
+            this.context.globalState?.update(CACHE_DISCOUNT_KEY, { gateway: gw, state: verdict.state });
+            if (verdict.changed) this.log.write(`Cache discount: ${verdict.state.value === "on" ? "cached tokens are discounted" : "cached tokens cost the same as the rest"} (${verdict.state.how})`);
+          }
+        }
+        break;
       case "busy":
         if (event.busy) { this.error = null; this.answerTokens = 0; } else {
           this.status = ""; this.live = ""; this.running = ""; this.approvals = [];
@@ -2065,6 +2085,7 @@ class SolderPanel {
       `Endpoint set: ${config.get("endpoint", "") ? "yes" : "no"} · key saved: ${this._key ? "yes" : "no"} · models listed: ${this.models.length}` +
         (this.modelsProblem ? ` · models problem: ${this.modelsProblem === "setup" ? "not set up" : this.modelsProblem}` : ""),
       `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${effortOf(this.chat.effort || config.get("effort", "low"))} · compact at: ${config.get("compactAtTokens", 100000)} · max rounds: ${config.get("maxRounds", 30)}`,
+      `Cache discount: ${this.cacheDiscount?.state ? `${this.cacheDiscount.state.value} (${this.cacheDiscount.state.how})` : "not measured yet"}`,
       `Docs: ${docs.folders} folder(s), ${docs.indexed} files indexed${docs.active ? ", indexing" : ""}${docs.available ? "" : ", no SQLite"} · backups: ${(backups / 1024 ** 2).toFixed(1)} MB`,
       `Skills: ${this.tools.skillsFolders().length} folder(s), ${skills.length} found, ${this.skillsOffered(this.projectOf(this.chat)?.path || "").length} offered, ${offNames(config.get("skillsOff", [])).length} switched off` +
         (skills.some((skill) => skill.problem) ? `, ${skills.filter((skill) => skill.problem).length} with a problem` : ""),

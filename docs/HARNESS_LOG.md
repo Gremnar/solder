@@ -255,3 +255,17 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
   - `src/panel.js` & `media/panel.js`: Scoped `pauseEmbedding` to `this.onAssistModel(this.runChat ?? this.chat)` and synced `shownParts[idx]` on `<details>` toggle.
 - **Predicted vs. measured:** Verified by new unit tests in `test/engine.test.js` and `test/assist.test.js`, full `node --test`, leak scan, `node --check`, and targeted real VS Code checks.
 - **Revisit when:** Re-verify `outbound()` message folding if a future gateway introduces new multimodal content block types beyond `text` and `image_url`.
+
+### SIM-020 — Live `cache_discount` adaptive Tool trimming and Assist `tool_code` call-syntax fallback (2026-12-02)
+- **Scope:** Adaptive cost optimization + Assist parser resilience (zero `src/prompt.js` changes)
+- **Lane:** Both (`CacheDiscount` + adaptive `trim()` on Tool; `tool_code` fallback on Assist)
+- **Status:** Kept
+- **Failure mode:**
+  1. **Static Tool trimming across gateways (`src/gateway.js`, `src/engine.js`, `src/panel.js`):** `SIM-017` tuned earlier-turn trimming (`12k / 2k`) for uncached gateways where cached prompt tokens cost full price, leaving gateways that *do* discount cached prompt tokens without wider prefix-cache retention.
+  2. **Gemini `tool_code` format slips on Assist (`src/assist.js`):** Assist models occasionally emit Python-style `read_file(path="...")` or `print(default_api.read_file(...))` inside `tool_code` (or `default_api.*` inside `python`) blocks, costing a wasted repair turn.
+- **Change & rationale:**
+  - `src/gateway.js`: Parsed generic `x-ratelimit-used-<bucket>` / `x-ratelimit-<bucket>-used` headers into `allowanceOf(headers)` as `credits.used`.
+  - `src/engine.js` & `src/panel.js`: Added pure `CacheDiscount` tracker (single-reply check when `credits.used` is sent, streamed stretch check across requests using pre-request allowance headers, plus a concurrent-client guard when `spent > stretchTokens * 1.15`), persisted per gateway in `globalState` and logged on changes; `trim()` widens automatically to `30k / 10k` when `cacheDiscount === "on"` and keeps `12k / 2k` otherwise.
+  - `src/assist.js`: Added hand-written recursive-descent `callSyntaxSequence()` (no `eval`) as a fallback in `attempt()` / `requestEnd()` for `tool*` blocks and explicit `default_api.<tool>(...)` calls in `python`/`py`/plain blocks (keeping ordinary Python code untouched), and hid streaming `tool_code` blocks in `visibleText()`.
+- **Predicted vs. measured:** Verified by unit tests in `test/gateway.test.js`, `test/engine.test.js`, and `test/assist.test.js`, `node --check`, public-repo leak scan, and full `node --test`. `PINNED` and `ASSIST_PINNED` unchanged.
+- **Revisit when:** Re-tune `CACHED_KEEP_RESULTS_TOKENS` / `CACHED_TRIM_SLACK_TOKENS` if a future benchmark shows higher net savings at a different cached-prefix slack.

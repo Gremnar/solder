@@ -28,6 +28,13 @@ const CHARS_PER_TOKEN = 4;
 const KEEP_RESULTS_TOKENS = 12_000;
 /** …and may run this far past it before the older ones are cut (small slack: cached prefixes aren't discounted). */
 const TRIM_SLACK_TOKENS = 2_000;
+/** Wider earlier-turn budget & slack used automatically when live cache-discount detection measures discounted cached prompt tokens. */
+const CACHED_KEEP_RESULTS_TOKENS = 30_000;
+const CACHED_TRIM_SLACK_TOKENS = 10_000;
+/** Live cache-discount detector thresholds: single complete reply vs multi-request stretch. */
+const CHECK_CACHED = 2_000;
+const STRETCH_CACHED = 20_000;
+const STRETCH_TOKENS = 40_000;
 /** One reply's results together: past this (in characters, scaled by the chat's token ratio), its other reads wait. */
 const MAX_BATCH_RESULT_CHARS = 110_000;
 /** Assist-lane replies aren't billed per token, so a larger batch cap avoids extra WAF round trips. */
@@ -103,7 +110,7 @@ function estimate(text) {
  * }} Host
  *   imageUrl: an image attached to a message (meta.images) as a data URL, or null when it's gone
  * @typedef {{model: string, effort?: string, compactAt: number, maxRounds: number, assistMaxRounds?: number, assistCarryTokens?: number, modelAllowed?: ((id: string) => boolean) | null,
- *            readOnly?: boolean, assistTwinOf?: (model: string) => string}} Settings
+ *            readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
  *   assistTwinOf: a Tool model's Assist twin on offer ("" for none): it writes summaries and titles, free of the allowance
  *   readOnly: Solder's read-only mode: the tools that change files are neither offered nor run
  */
@@ -157,7 +164,7 @@ class Engine {
       if (usage?.prompt_tokens) u.context = usage.prompt_tokens + (usage.completion_tokens || 0);
     }
     this.emit({ type: "usage", chat: chat.id, answer: this.answerTokens, total: chat.usage.tokens,
-      prompt: usage?.prompt_tokens || 0, credits: credits || null });
+      prompt: usage?.prompt_tokens || 0, used, cached: cachedTokens(usage), credits: credits || null });
   }
 
   /** A new, empty chat. */
@@ -452,7 +459,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // earlier turns are summarised: this one's calls carry thought signatures some models check.
         const system = await this.host.systemPrompt(chat);
         await this._compactIfDue(chat, signal, taskStart(chat), { system });
-        trim(chat, settings.compactAt);
+        trim(chat, settings.compactAt, { cacheDiscount: settings.cacheDiscount });
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
         const messages = outbound(chat, system, (image) => this.host.imageUrl ? this.host.imageUrl(image) : null);
@@ -935,7 +942,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (assistLane && !force) return "skipped";
     const ratio = chat.tokenRatio || 1;
     if (!force) {
-      trim(chat, settings.compactAt);
+      trim(chat, settings.compactAt, { cacheDiscount: settings.cacheDiscount });
       const system = options.system ?? await this.host.systemPrompt(chat);
       const size = estimateMessages(outbound(chat, system)) + estimate(JSON.stringify(toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false)));
       if (size * ratio < settings.compactAt) return "skipped";
@@ -1628,12 +1635,14 @@ function supersedeReads(chat) {
 
 /**
  * Cut older large results to one-line stand-ins once the chat's results pass the budget (sticky).
- * Earlier tasks' results are cut past KEEP_RESULTS_TOKENS. This task's stay whole: cutting them mid-task made
- * models that re-read what was cut go round in circles (an A/B run: 0 of 5 finished, against 5 of 5 left whole,
- * for about the same tokens). Only a runaway task, past IN_TASK_CEILING × the compaction limit, has its oldest
- * results cut; the newest two steps' results are never cut, as the model reads across a step or two.
+ * Earlier tasks' results are cut past KEEP_RESULTS_TOKENS (or CACHED_KEEP_RESULTS_TOKENS when live detection
+ * measures discounted cached prompt tokens). This task's stay whole: cutting them mid-task made models that re-read
+ * what was cut go round in circles (an A/B run: 0 of 5 finished, against 5 of 5 left whole, for about the same tokens).
+ * Only a runaway task, past IN_TASK_CEILING × the compaction limit, has its oldest results cut; the newest two steps'
+ * results are never cut, as the model reads across a step or two.
+ * @param {Chat} chat @param {number} [compactAt] @param {{cacheDiscount?: string | null}} [options]
  */
-function trim(/** @type {Chat} */ chat, compactAt = 100_000) {
+function trim(chat, compactAt = 100_000, options = {}) {
   const start = chat.compaction ? chat.compaction.through : 0;
   let latest = chat.messages.length - 1;
   while (latest >= start && chat.messages[latest].role === "tool") latest--;
@@ -1646,15 +1655,18 @@ function trim(/** @type {Chat} */ chat, compactAt = 100_000) {
   // What this task read stays whole up to the in-task ceiling (cutting it mid-task makes models read it again).
   const thisTask = new Set(chat.messages.slice(Math.max(start, taskStart(chat))));
   const ceiling = compactAt * IN_TASK_CEILING;
+  const cachedOn = options?.cacheDiscount === "on";
+  const keepBudget = cachedOn ? CACHED_KEEP_RESULTS_TOKENS : KEEP_RESULTS_TOKENS;
+  const slack = cachedOn ? CACHED_TRIM_SLACK_TOKENS : TRIM_SLACK_TOKENS;
   const results = chat.messages.slice(start).filter((m) => m.role === "tool" && !m.meta?.stub);
   const whole = results.reduce((sum, m) => sum + estimate(m.content), 0) * ratio;
-  if (whole <= KEEP_RESULTS_TOKENS + TRIM_SLACK_TOKENS) return false;
+  if (whole <= keepBudget + slack) return false;
   let kept = 0;
   let cut = false;
   for (let index = results.length - 1; index >= 0; index--) {
     const message = results[index];
     kept += estimate(message.content) * ratio;
-    const budget = thisTask.has(message) ? ceiling : KEEP_RESULTS_TOKENS;
+    const budget = thisTask.has(message) ? ceiling : keepBudget;
     const keepLen = message.meta?.keep && String(message.content).endsWith(String(message.meta.keep)) ? String(message.meta.keep).length + 2 : 0;
     if (!fresh.has(message) && kept > budget && message.content.length - keepLen > STUB_MIN_CHARS) {
       message.meta.stub = true;
@@ -1662,6 +1674,89 @@ function trim(/** @type {Chat} */ chat, compactAt = 100_000) {
     }
   }
   return cut;
+}
+
+/**
+ * How much of the cached tokens' cost was taken off: ~0 when cached tokens cost the same as uncached ones,
+ * ~0.75-0.9+ when discounted. @param {number} tokens @param {number} charged @param {number} cached
+ */
+function discountShare(tokens, charged, cached) {
+  return cached > 0 ? (tokens - charged) / cached : 0;
+}
+
+/** "on", "off", or null when the numbers don't clearly say. @param {number} share */
+function discountVerdict(share) {
+  return share < 0.25 ? "off" : share > 0.5 ? "on" : null;
+}
+
+/**
+ * Watches whether the gateway discounts cached prompt tokens by comparing reported token usage against
+ * rate-limit allowance charges (both per-request `used` headers on complete replies and allowance drops
+ * across streamed stretches). No vscode import: tested under plain node.
+ */
+class CacheDiscount {
+  /** @param {any} [saved] */
+  constructor(saved = null) {
+    /** @type {{value: "on" | "off", asOf: string, how: string} | null} */
+    this.state = null;
+    /** @type {{tokens: number, cached: number, remaining: number, bucket: string} | null} */
+    this.anchor = null;
+    this.counted = { tokens: 0, cached: 0 };
+    this.reset(saved);
+  }
+
+  /** @param {any} [saved] */
+  reset(saved = null) {
+    this.state = saved && (saved.value === "on" || saved.value === "off") && typeof saved.asOf === "string"
+      ? { value: saved.value, asOf: saved.asOf, how: String(saved.how || "").slice(0, 200) }
+      : null;
+    this.anchor = null;
+    this.counted = { tokens: 0, cached: 0 };
+  }
+
+  /**
+   * Record one billed Tool-lane reply. Returns `{ changed, state }` when a clear verdict is measured, else null.
+   * @param {number} total @param {number} cached @param {{bucket: string, remaining: number, used?: number} | null | undefined} credits
+   */
+  record(total, cached, credits) {
+    if (!credits || !Number.isFinite(credits.remaining) || !(total > 0)) return null;
+    const before = { tokens: this.counted.tokens, cached: this.counted.cached };
+    this.counted.tokens += total;
+    this.counted.cached += Math.max(0, cached || 0);
+    const used = Number.isFinite(credits.used) && /** @type {number} */ (credits.used) > 0 ? /** @type {number} */ (credits.used) : 0;
+    /** @type {{value: "on" | "off", how: string} | null} */
+    let found = null;
+    if (used && cached >= CHECK_CACHED) {
+      const value = discountVerdict(discountShare(total, used, cached));
+      if (value) {
+        found = { value, how: `one request: ${total.toLocaleString("en-US")} tokens with ${cached.toLocaleString("en-US")} cached, charged ${used.toLocaleString("en-US")}` };
+      }
+    }
+    // Streamed replies send headers before generation (showing allowance BEFORE this reply); complete replies include `used` (AFTER).
+    const counted = used ? this.counted : before;
+    const bucket = String(credits.bucket || "");
+    if (!this.anchor || this.anchor.bucket !== bucket || credits.remaining > this.anchor.remaining) {
+      this.anchor = { tokens: counted.tokens, cached: counted.cached, remaining: credits.remaining, bucket };
+    } else {
+      const spent = this.anchor.remaining - credits.remaining;
+      const stretchTokens = counted.tokens - this.anchor.tokens;
+      const stretchCached = counted.cached - this.anchor.cached;
+      if (stretchCached >= STRETCH_CACHED && stretchTokens >= STRETCH_TOKENS) {
+        // Guard against another client sharing the same API key during the stretch (spent >> stretchTokens).
+        if (!found && spent >= 0 && spent <= stretchTokens * 1.15) {
+          const value = discountVerdict(discountShare(stretchTokens, spent, stretchCached));
+          if (value) {
+            found = { value, how: `${stretchTokens.toLocaleString("en-US")} tokens with ${stretchCached.toLocaleString("en-US")} cached, allowance down ${spent.toLocaleString("en-US")}` };
+          }
+        }
+        this.anchor = { tokens: counted.tokens, cached: counted.cached, remaining: credits.remaining, bucket };
+      }
+    }
+    if (!found) return null;
+    const prev = this.state?.value ?? null;
+    this.state = { value: found.value, asOf: new Date().toISOString(), how: found.how };
+    return { changed: found.value !== prev, state: this.state };
+  }
 }
 
 /** A tool's output, capped (head and tail) so no single result can swamp the chat. @param {string} text */
@@ -1886,4 +1981,4 @@ function sleep(ms, signal) {
 }
 
 module.exports = { Engine, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
-  estimateMessages, effortOf, KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, ASSIST_TO_TOOL_TOKENS, COLD_SESSION_TOKENS };
+  estimateMessages, effortOf, CacheDiscount, discountShare, discountVerdict, KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, CACHED_KEEP_RESULTS_TOKENS, CACHED_TRIM_SLACK_TOKENS, ASSIST_TO_TOOL_TOKENS, COLD_SESSION_TOKENS };

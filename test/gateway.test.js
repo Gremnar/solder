@@ -418,3 +418,30 @@ test("fastFail502 skips retry on a dead Assist session's 502 while still retryin
   gw.server.closeAllConnections();
   gw.server.close();
 });
+
+test("allowanceOf captures per-request used headers generically without deployment-specific names", () => {
+  const { allowanceOf } = require("../src/gateway.js");
+  // Prefix match: tokens-used matches tokens-day bucket.
+  const a = allowanceOf({
+    "x-ratelimit-limit-tokens-day": "1000000",
+    "x-ratelimit-remaining-tokens-day": "950000",
+    "x-ratelimit-reset-tokens-day": "3600",
+    "x-ratelimit-tokens-used": "1250",
+  });
+  assert.deepEqual(a, { bucket: "tokens-day", limit: 1000000, remaining: 950000, resetSeconds: 3600, used: 1250 });
+  // Exact match: x-ratelimit-used-<bucket> wins over another bucket's used header.
+  const b = allowanceOf({
+    "x-ratelimit-limit-tokens": "500000",
+    "x-ratelimit-remaining-tokens": "490000",
+    "x-ratelimit-used-tokens": "420",
+    "x-ratelimit-used-requests": "1",
+  });
+  assert.equal(b?.used, 420);
+  // Invalid/non-numeric values are ignored cleanly.
+  const c = allowanceOf({
+    "x-ratelimit-limit-tokens": "500000",
+    "x-ratelimit-remaining-tokens": "490000",
+    "x-ratelimit-used-tokens": "abc",
+  });
+  assert.equal(c?.used, undefined);
+});

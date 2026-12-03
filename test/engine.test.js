@@ -1466,3 +1466,60 @@ test("audit fixes: unclosed turns keep Tool signatures / fold Assist calls, mult
   assert.equal(undoneChat.messages.find((m) => m.tool_call_id === "r1")?.meta.superseded, undefined);
   assert.equal(undoneChat.messages.find((m) => m.tool_call_id === "e1")?.meta.stub, undefined);
 });
+
+test("CacheDiscount live detection (single complete reply, streamed stretch, concurrent-client guard) and adaptive trim()", () => {
+  const { CacheDiscount, discountShare, discountVerdict, KEEP_RESULTS_TOKENS, CACHED_KEEP_RESULTS_TOKENS } = require("../src/engine.js");
+  assert.ok(discountShare(10_000, 1_900, 9_000) > 0.8);
+  assert.equal(discountVerdict(0.9), "on");
+  assert.equal(discountVerdict(0.05), "off");
+  assert.equal(discountVerdict(0.35), null);
+
+  // 1. Single complete reply with per-request `used` header detects "on" and "off" immediately.
+  const single = new CacheDiscount();
+  assert.equal(single.record(10_000, 1_500, { bucket: "tokens-day", remaining: 990_000, used: 10_000 }), null, "below CHECK_CACHED is inconclusive");
+  const off = single.record(20_000, 15_000, { bucket: "tokens-day", remaining: 970_000, used: 20_000 });
+  assert.equal(off?.changed, true);
+  assert.equal(off?.state.value, "off");
+  const on = single.record(20_000, 15_000, { bucket: "tokens-day", remaining: 963_500, used: 6_500 });
+  assert.equal(on?.changed, true);
+  assert.equal(on?.state.value, "on");
+
+  // 2. Streamed stretch (no `used` header: headers show allowance BEFORE each reply).
+  const streamed = new CacheDiscount();
+  // Reply 1: sets anchor at remaining=1,000,000, before={0, 0}; adds 25k total (20k cached), actually billed 7k (90% off 20k -> 2k + 5k).
+  assert.equal(streamed.record(25_000, 20_000, { bucket: "tokens-day", remaining: 1_000_000 }), null);
+  // Reply 2: headers arrive before reply 2, so remaining=993,000 (down 7k for reply 1); before={25k, 20k} -> under 40k stretch.
+  assert.equal(streamed.record(25_000, 20_000, { bucket: "tokens-day", remaining: 993_000 }), null);
+  // Reply 3: headers arrive showing remaining=986,000 (down 14k for replies 1+2); before={50k, 40k} -> stretch triggers!
+  const stretchOn = streamed.record(5_000, 4_000, { bucket: "tokens-day", remaining: 986_000 });
+  assert.equal(stretchOn?.changed, true);
+  assert.equal(stretchOn?.state.value, "on");
+
+  // 3. Concurrent-client guard: if another machine drains far more than stretchTokens, do NOT falsely flip to "off".
+  const shared = new CacheDiscount({ value: "on", asOf: "2026-12-01T00:00:00.000Z", how: "seed" });
+  shared.record(25_000, 20_000, { bucket: "tokens-day", remaining: 900_000 });
+  shared.record(25_000, 20_000, { bucket: "tokens-day", remaining: 890_000 });
+  // Another PC spent 200k on the same key before reply 3: spent=210k >> 50k * 1.15 -> inconclusive, stays "on".
+  assert.equal(shared.record(5_000, 0, { bucket: "tokens-day", remaining: 690_000 }), null);
+  assert.equal(shared.state?.value, "on");
+
+  // 4. Adaptive trim(): ~20k tokens of earlier results (> 12k+2k uncached, < 30k+10k cached) trims only when discount !== "on".
+  const makeChat = () => {
+    const c = Engine.newChat();
+    const chunk = "A".repeat(40_000); // ~10,000 tokens
+    c.messages.push(
+      { role: "user", content: "turn 1" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.js"}' } }, { id: "c2", type: "function", function: { name: "read_file", arguments: '{"path":"b.js"}' } }] },
+      { role: "tool", tool_call_id: "c1", content: chunk, meta: { name: "read_file", summary: "Read a.js" } },
+      { role: "tool", tool_call_id: "c2", content: chunk, meta: { name: "read_file", summary: "Read b.js" } },
+      { role: "assistant", content: "Done 1." },
+      { role: "user", content: "turn 2" },
+    );
+    return c;
+  };
+  assert.ok(KEEP_RESULTS_TOKENS < 20_000 && CACHED_KEEP_RESULTS_TOKENS > 20_000);
+  const uncachedChat = makeChat();
+  assert.equal(trim(uncachedChat, 100_000, { cacheDiscount: "off" }), true, "uncached gateway trims 20k earlier results");
+  const cachedChat = makeChat();
+  assert.equal(trim(cachedChat, 100_000, { cacheDiscount: "on" }), false, "discounted-cache gateway keeps 20k earlier results for prefix reuse");
+});

@@ -18,6 +18,10 @@ const TOOLISH = /^\s*\[?\s*\{\s*['"\u201c\u201d]?(?:tool|tool_name|name|function
 /** Nothing but a request starts like this, whatever its block's tag. */
 const SURELY_TOOL = /^\s*\[?\s*\{\s*['"\u201c\u201d]?(?:tool|tool_name|function|action)['"\u201c\u201d]?\s*:/i;
 const PLAIN_TAGS = new Set(["", "json", "json5", "jsonc", "js", "javascript"]);
+/** Tags where explicit `default_api.<tool>(...)` call-syntax blocks are accepted as tool requests. */
+const CALL_SYNTAX_TAGS = new Set(["", "python", "py"]);
+/** Explicit `default_api.<tool>(...)` or `print(default_api.<tool>(...))` — never ordinary user Python code. */
+const DEFAULT_API_CALL = /^\s*(?:print\s*\(\s*)?default_api\.[A-Za-z_][A-Za-z0-9_]*\s*\(/;
 const CLOSING_FENCE = /\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/g;
 
 /**
@@ -48,6 +52,9 @@ function findRequests(text) {
       const tried = attempt(body);
       // A list whose first is a request: the rest are requests too (one that can't be used is said, not dropped).
       if (tried[0].call) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 }))); inside = requestEnd(text, start); }
+    } else if (CALL_SYNTAX_TAGS.has(tag) && DEFAULT_API_CALL.test(body)) {
+      const tried = attempt(body);
+      if (tried[0]?.call) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 }))); inside = requestEnd(text, start); }
     }
   }
   if (!found.length) {
@@ -126,6 +133,13 @@ function requestEnd(text, start) {
         const closeHere = /^[ \t]*\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail) || /^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail);
         return closeHere ? after + closeHere[0].length : after;
       }
+    }
+    const py = callSyntaxSequence(body);
+    if (py.calls.length && !py.broken) {
+      const after = from + py.consumed;
+      const tail = text.slice(after);
+      const closeHere = /^[ \t]*(?:#[^\r\n]*)?\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail) || /^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail);
+      return closeHere ? after + closeHere[0].length : after;
     }
     // Unreadable/broken JSON: search up to nextRequestAt(body), preferring a closing fence preceded by "}" so an
     // inner code fence inside write_file's content doesn't prematurely end the block.
@@ -347,6 +361,201 @@ const ALIASES = { path: ["file_path", "file", "filename", "filepath"], old_text:
 const canonical = (name) => String(name).trim().replace(/([a-z])([A-Z])/g, "$1_$2").replace(/[-\s]+/g, "_").toLowerCase();
 
 /**
+ * Python-style `tool_code` call fallback: `read_file(path="x")`, `default_api.read_file("x")`, or
+ * `print(default_api.read_file(path="x", start_line=1))`, one or more per block up to the closing fence.
+ * Hand-written recursive-descent parser (no eval) supporting raw/triple-quoted strings, True/False/None,
+ * numbers, flat arrays/dicts, and positional arguments mapped in tool schema order.
+ * @param {string} text @returns {{calls: {tool: string, arguments: Record<string, any>}[], consumed: number, broken: boolean}}
+ */
+function callSyntaxSequence(text) {
+  /** @type {{tool: string, arguments: Record<string, any>}[]} */
+  const calls = [];
+  let pos = 0;
+  let broken = false;
+
+  const skipWs = () => {
+    while (pos < text.length) {
+      if (/\s/.test(text[pos])) { pos++; continue; }
+      if (text[pos] === "#") { while (pos < text.length && text[pos] !== "\n") pos++; continue; }
+      break;
+    }
+  };
+  const atFence = () => {
+    if (text[pos] !== "`") return false;
+    return /^`{2,}[ \t]*(?=\r?\n|$)/.test(text.slice(pos));
+  };
+  const readIdent = () => {
+    const m = /^[A-Za-z_][A-Za-z0-9_-]*/.exec(text.slice(pos));
+    if (!m) return "";
+    pos += m[0].length;
+    return m[0];
+  };
+  const readString = () => {
+    let raw = false;
+    if ((text[pos] === "r" || text[pos] === "R" || text[pos] === "u" || text[pos] === "U")
+      && (text[pos + 1] === '"' || text[pos + 1] === "'")) {
+      raw = text[pos] === "r" || text[pos] === "R";
+      pos++;
+    }
+    const q = text[pos];
+    if (q !== '"' && q !== "'") throw new Error("expected string");
+    const triple = text.slice(pos, pos + 3) === q.repeat(3);
+    pos += triple ? 3 : 1;
+    let out = "";
+    while (pos < text.length) {
+      if (triple && text.slice(pos, pos + 3) === q.repeat(3)) { pos += 3; return out; }
+      if (!triple && text[pos] === q) { pos++; return out; }
+      if (!triple && (text[pos] === "\n" || text[pos] === "\r")) throw new Error("unterminated string");
+      if (text[pos] === "\\" && pos + 1 < text.length) {
+        const next = text[pos + 1];
+        if (raw) {
+          // Raw Python strings keep backslashes verbatim (e.g. r"C:\temp\new.ps1"), while \" still escapes the quote.
+          if (next === q) { out += "\\" + next; pos += 2; continue; }
+          out += "\\"; pos++; continue;
+        }
+        if (next === "n") { out += "\n"; pos += 2; continue; }
+        if (next === "r") { out += "\r"; pos += 2; continue; }
+        if (next === "t") { out += "\t"; pos += 2; continue; }
+        if (next === "b") { out += "\b"; pos += 2; continue; }
+        if (next === "f") { out += "\f"; pos += 2; continue; }
+        if (next === "\\" || next === '"' || next === "'" || next === "/") { out += next; pos += 2; continue; }
+        if (next === "u" && /^[0-9a-fA-F]{4}$/.test(text.slice(pos + 2, pos + 6))) {
+          out += String.fromCharCode(Number.parseInt(text.slice(pos + 2, pos + 6), 16));
+          pos += 6; continue;
+        }
+        // Unknown escape (e.g. \W in a Windows path): keep backslash + char literally, as Python does.
+        out += "\\" + next; pos += 2; continue;
+      }
+      out += text[pos++];
+    }
+    throw new Error("unterminated string");
+  };
+  /** @param {number} depth @returns {any} */
+  const readValue = (depth) => {
+    if (depth > 8) throw new Error("too deep");
+    skipWs();
+    if (pos >= text.length) throw new Error("eof");
+    const c = text[pos];
+    if (c === '"' || c === "'" || ((c === "r" || c === "R" || c === "u" || c === "U") && (text[pos + 1] === '"' || text[pos + 1] === "'"))) {
+      return readString();
+    }
+    if (c === "[") {
+      pos++;
+      /** @type {any[]} */
+      const items = [];
+      for (;;) {
+        skipWs();
+        if (text[pos] === "]") { pos++; return items; }
+        items.push(readValue(depth + 1));
+        skipWs();
+        if (text[pos] === ",") { pos++; continue; }
+        if (text[pos] === "]") { pos++; return items; }
+        throw new Error("expected , or ]");
+      }
+    }
+    if (c === "{") {
+      pos++;
+      /** @type {Record<string, any>} */
+      const obj = {};
+      for (;;) {
+        skipWs();
+        if (text[pos] === "}") { pos++; return obj; }
+        const key = String(readValue(depth + 1));
+        skipWs();
+        if (text[pos] !== ":") throw new Error("expected :");
+        pos++;
+        obj[key] = readValue(depth + 1);
+        skipWs();
+        if (text[pos] === ",") { pos++; continue; }
+        if (text[pos] === "}") { pos++; return obj; }
+        throw new Error("expected , or }");
+      }
+    }
+    const num = /^-?\d+(?:\.\d+)?(?![A-Za-z0-9_])/.exec(text.slice(pos));
+    if (num) { pos += num[0].length; return Number(num[0]); }
+    const word = /^(?:True|False|None|true|false|null)(?![A-Za-z0-9_])/.exec(text.slice(pos));
+    if (word) {
+      pos += word[0].length;
+      if (word[0] === "True" || word[0] === "true") return true;
+      if (word[0] === "False" || word[0] === "false") return false;
+      return null;
+    }
+    throw new Error("unexpected value");
+  };
+
+  let lastGood = 0;
+  for (;;) {
+    skipWs();
+    if (pos >= text.length || atFence()) break;
+    const start = pos;
+    let wrappedPrint = false;
+    if (/^print\s*\(/.test(text.slice(pos))) {
+      pos += /** @type {RegExpExecArray} */ (/^print\s*\(/.exec(text.slice(pos)))[0].length;
+      skipWs();
+      wrappedPrint = true;
+    }
+    let name = readIdent();
+    if (!name) { pos = start; break; }
+    while (text[pos] === ".") {
+      pos++;
+      const next = readIdent();
+      if (!next) { name = ""; break; }
+      name = next;
+    }
+    skipWs();
+    if (!name || text[pos] !== "(") {
+      pos = start;
+      if (calls.length) broken = true;
+      break;
+    }
+    pos++; // consume "("
+    try {
+      /** @type {Record<string, any>} */
+      const args = {};
+      /** @type {any[]} */
+      const positional = [];
+      for (;;) {
+        skipWs();
+        if (text[pos] === ")") { pos++; break; }
+        const kw = /^([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?!=)/.exec(text.slice(pos));
+        if (kw) {
+          pos += kw[0].length;
+          args[kw[1]] = readValue(0);
+        } else {
+          positional.push(readValue(0));
+        }
+        skipWs();
+        if (text[pos] === ",") { pos++; continue; }
+        if (text[pos] === ")") { pos++; break; }
+        throw new Error("expected , or )");
+      }
+      if (wrappedPrint) {
+        skipWs();
+        if (text[pos] !== ")") throw new Error("expected ) for print");
+        pos++;
+      }
+      if (text[pos] === ";") pos++;
+      const canon = canonical(name);
+      if (Object.hasOwn(TOOLS, canon) && positional.length) {
+        const [, properties, required] = TOOLS[/** @type {keyof TOOLS} */ (canon)];
+        const order = [...required, ...Object.keys(properties).filter((k) => !required.includes(k))];
+        positional.forEach((value, idx) => {
+          const key = order[idx];
+          if (key && !(key in args)) args[key] = value;
+        });
+      }
+      calls.push({ tool: name, arguments: args });
+      lastGood = pos;
+    } catch {
+      pos = lastGood;
+      broken = true;
+      break;
+    }
+  }
+  return { calls, consumed: lastGood, broken };
+}
+
+/**
  * A block's request, or its requests when it holds a list of them (each in order, as if written one after another).
  * @param {string} text @returns {{call: {name: string, args: Record<string, any>, salvaged?: boolean} | null, problem: string, unknown?: string}[]}
  */
@@ -381,6 +590,12 @@ function attempt(text) {
         out.push({ call: null, problem: "the block didn't hold valid JSON; quotes and backslashes inside strings need escaping" });
       }
     }
+    return out;
+  }
+  const py = callSyntaxSequence(text);
+  if (py.calls.length) {
+    const out = py.calls.map(toCall);
+    if (py.broken) out.push({ call: null, problem: "the block didn't hold valid JSON; quotes and backslashes inside strings need escaping" });
     return out;
   }
   try {
@@ -483,7 +698,7 @@ function promisesAction(text) {
  */
 function visibleText(text, streaming = false) {
   const s = String(text || "");
-  const fence = /`{2,}[ \t]*(?:tool|json|jsonc|json5)?[ \t]*(?:\r?\n|$|(?=[{[]))/i.exec(s);
+  const fence = /`{2,}[ \t]*(?:tool[A-Za-z0-9_-]*|json|jsonc|json5)?[ \t]*(?:\r?\n|$|(?=[{[]))/i.exec(s);
   const bare = /(?:^|\n)[ \t]*\{\s*["']?(?:tool|tool_name)["']?\s*:/i.exec(s);
   const cuts = [fence ? (/`{2,}[ \t]*(?:tool|json)/i.test(fence[0]) || /\{|\[/.test(s.slice(fence.index + fence[0].length, fence.index + fence[0].length + 2)) ? fence.index : -1) : -1,
     bare ? bare.index : -1].filter((n) => n >= 0);
@@ -510,7 +725,8 @@ function draftingRequests(text) {
     const body = s.slice(from, from + 600);
     if (!(match[1].toLowerCase().startsWith("tool") || SURELY_TOOL.test(body))) continue;
     inside = requestEnd(s, start);
-    const name = /["'“”]?(?:tool|tool_name|name|function|action)["'“”]?\s*:\s*["'“”]?([A-Za-z_-]+)/.exec(body)?.[1] || "";
+    const name = /["'“”]?(?:tool|tool_name|name|function|action)["'“”]?\s*:\s*["'“”]?([A-Za-z_-]+)/.exec(body)?.[1]
+      || /^\s*(?:print\s*\(\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_-]*)\s*\(/.exec(body)?.[1] || "";
     // The file it's about, when that's said before any long text (which may hold a "path" of its own).
     const long = body.search(/"(?:content|new_text|old_text)"\s*:/);
     const found = /"(?:path|file_path|file|to)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(body);

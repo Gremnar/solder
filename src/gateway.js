@@ -43,6 +43,8 @@ const TOOL_QUIET_MS = 480_000;
 
 /** Rate-limit headers in the common x-ratelimit-{limit,remaining,reset}-<bucket> shape. */
 const RATE_HEADER = /^x-ratelimit-(limit|remaining|reset)-(.+)$/;
+/** Per-request charge header in the common x-ratelimit-used-<bucket> or x-ratelimit-<bucket>-used shape. */
+const RATE_USED = /^x-ratelimit-(?:used-(.+)|(.+)-used)$/;
 
 class GatewayError extends Error {
   /**
@@ -71,7 +73,7 @@ class Cancelled extends GatewayError {
 }
 
 /**
- * @typedef {{bucket: string, limit: number, remaining: number, resetSeconds?: number}} Credits
+ * @typedef {{bucket: string, limit: number, remaining: number, resetSeconds?: number, used?: number}} Credits
  * @typedef {{id: string, name: string, arguments: string, extra?: object}} ToolCall
  * @typedef {{role: "system"|"user"|"assistant"|"tool", content: string, tool_calls?: object[],
  *            tool_call_id?: string}} Message
@@ -125,6 +127,28 @@ function credits(headers) {
 }
 
 /**
+ * Per-request allowance charge from response headers, when reported (complete replies on gateways that send a
+ * `x-ratelimit-used-<bucket>` or `x-ratelimit-<bucket>-used` header). @param {import("node:http").IncomingHttpHeaders} headers @param {string} bucket
+ */
+function usedFor(headers, bucket) {
+  /** @type {[string, number][]} */
+  const entries = [];
+  for (const [name, raw] of Object.entries(headers)) {
+    const match = RATE_USED.exec(name.toLowerCase());
+    if (!match) continue;
+    const text = String(Array.isArray(raw) ? raw[0] : raw ?? "").trim();
+    if (!/^\d+$/.test(text)) continue;
+    const value = Number.parseInt(text, 10);
+    if (Number.isFinite(value) && value >= 0) entries.push([match[1] || match[2], value]);
+  }
+  const exact = entries.find(([key]) => key === bucket);
+  if (exact) return exact[1];
+  const prefixed = entries.find(([key]) => bucket.startsWith(key + "-") || key.startsWith(bucket + "-"));
+  if (prefixed) return prefixed[1];
+  return entries.length === 1 ? entries[0][1] : undefined;
+}
+
+/**
  * The allowance to show as what's left: the one with the longest window (the latest reset, so a daily allowance
  * over a per-minute one, which is nearly empty just after a big request), else the largest. null when none.
  * @param {import("node:http").IncomingHttpHeaders} headers @returns {Credits | null}
@@ -136,7 +160,9 @@ function allowanceOf(headers) {
       || ((bucket.resetSeconds ?? -1) === (best.resetSeconds ?? -1) && bucket.limit > best.limit);
     if (longer) best = bucket;
   }
-  return best;
+  if (!best) return null;
+  const used = usedFor(headers, best.bucket);
+  return used !== undefined ? { ...best, used } : best;
 }
 
 /** The longest a session field may be (a session id, a token). */
@@ -832,4 +858,4 @@ function sleep(ms, signal) {
   });
 }
 
-module.exports = { sessionOf, sessionId, GatewayClient, GatewayError, Cancelled, credits, SseParser, NATIVE_MAX_TOKENS, TOOL_QUIET_MS };
+module.exports = { sessionOf, sessionId, GatewayClient, GatewayError, Cancelled, credits, allowanceOf, SseParser, NATIVE_MAX_TOKENS, TOOL_QUIET_MS };
