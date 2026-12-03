@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.23 (2026-12-03)
+
+- **Undo at will (even after signing or later turns).** Single-step **Undo** and turn-level **Undo all** no longer dead-end when a file changed after that step (such as Authenticode-signing a PowerShell script or rolling back several turns up). Unchanged files still undo immediately; modified files show a confirmation modal with **Undo anyway** and **Review diff** (and **Undo unchanged only** on mixed tasks), specifically calling out when only an Authenticode signature block changed.
+- **Terminal Bridge (Phase 1).** Still zero shell execution (Solder never presses Enter): VS Code's Terminal Shell Integration now captures command output with ANSI/OSC stripping and head+tail truncation for large logs, automatically surfacing a removable **Terminal chip** above the composer whenever a command pasted via **Paste in terminal** finishes or any command exits non-zero. Also adds a **Solder** right-click menu in VS Code's terminal (**Fix terminal error**, **Explain terminal output**, **Add terminal output to chat**) and Command Palette **Attach last terminal command output**.
+- **IDE-native quick wins.**
+  - **Lightbulb Quick Fix (`Ctrl+.` → Fix with Solder)** on editor lines with errors or warnings.
+  - **Explorer right-click on files → Add to Solder chat** (supports multi-select).
+  - **Source Control Generate commit message** (`$(sparkle)` button in the Git Source Control bar) using hardened `git` and preferring a free Assist twin when available, filling VS Code's commit box directly.
+- **Git `base`, `log`, and `blame` in `changes`.** The `changes` tool now accepts optional `base` (merge-base PR review diff + commit list against a branch, tag, or commit such as `main`), `log` (last 1–50 commits), and `blame` (line-by-line blame on a file/line range, capped at 200 lines) — all on hardened direct `git` with strict ref validation.
+- **Per-chat scratch folder.** Each chat now gets its own lazily created scratch folder (`globalStorageUri/scratch/<chatId>/`, auto-deleted when the chat is deleted) for throwaway scripts, SQL queries, or analysis notes without dirtying `git status` or triggering outside-workspace approval prompts. Configurable in **Settings → Advanced → Storage → Scratch folder** (`solder.scratchFolder`) and enforceable via Group Policy / Intune (`ScratchFolder`) so you can keep drafts outside `%APPDATA%` on AppLocker PCs.
+
 ## 0.3.22 (2026-12-02)
 
 - **Pet animation pacing & mid-turn failure feedback.** Each distinct activity on the pet (`reading`, `searching`, `writing`) now holds for at least 1.6 s (queued up to three beats) so fast reads, searches, and edits are clearly visible before returning to thinking or done, while urgent states (approval cards, fatal errors, Stop) still preempt immediately. Real mid-turn step failures (excluding declined, skipped, or stopped steps) briefly flash red on the working status line with plain-English wording and trigger the pet's error reaction before carrying on.
