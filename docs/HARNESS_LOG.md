@@ -269,3 +269,18 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
   - `src/assist.js`: Added hand-written recursive-descent `callSyntaxSequence()` (no `eval`) as a fallback in `attempt()` / `requestEnd()` for `tool*` blocks and explicit `default_api.<tool>(...)` calls in `python`/`py`/plain blocks (keeping ordinary Python code untouched), and hid streaming `tool_code` blocks in `visibleText()`.
 - **Predicted vs. measured:** Verified by unit tests in `test/gateway.test.js`, `test/engine.test.js`, and `test/assist.test.js`, `node --check`, public-repo leak scan, and full `node --test`. `PINNED` and `ASSIST_PINNED` unchanged.
 - **Revisit when:** Re-tune `CACHED_KEEP_RESULTS_TOKENS` / `CACHED_TRIM_SLACK_TOKENS` if a future benchmark shows higher net savings at a different cached-prefix slack.
+
+### SIM-021 — Git `base`/`log`/`blame` in `changes`, per-chat scratch folder, Terminal Bridge, and commit-message prompts (2026-12-03)
+- **Scope:** Universal capability expansion (IDE feedback loop, git archaeology, throwaway drafting outside git)
+- **Lane:** Both (`PINNED` → `29d5a3c5554f944d`, `ASSIST_PINNED` → `c817748f9dc9e2f4`)
+- **Status:** Kept (unit + VS Code integration verified; live-model verification pending before final release cut)
+- **Failure mode:**
+  1. **No branch/history/blame visibility (`src/tools.js`, `src/prompt.js`):** `changes` only diffed the working tree against `HEAD`, leaving PR self-reviews (`main...HEAD`), commit history inspection, and line-level blame unavailable without the user pasting git output manually.
+  2. **Throwaway drafts dirtied git (`src/tools.js`, `src/panel.js`, `src/prompt.js`):** Drafting one-off scripts, SQL queries, or analysis notes either polluted `git status` in the workspace or triggered outside-workspace approval cards on every write.
+  3. **Manual copy-paste loop after Paste in terminal (`src/terminal.js`, `src/panel.js`, `src/prompt.js`):** Solder had no way to receive output back from VS Code's integrated terminal after the user pressed Enter or hit a failing build/test command.
+- **Change & rationale:**
+  - Extended `TOOLS.changes` (and `assistSetup`, automatically) with optional `base`, `log` (1–50 commits), and `blame` (`start_line`/`end_line`, capped at 200 lines) on hardened `GIT_SAFE` (`validGitRef` rejects flags and range syntax). Kept total Tool-lane schema well under the 1,450-token cap.
+  - Added per-chat scratch folder (`globalStorageUri/scratch/<chatId>/`, configurable via `solder.scratchFolder` + Group Policy `ScratchFolder` for AppLocker setups) appended at the **tail** of `systemPrompt` and `assistSetup` (omitted in read-only mode) so cross-chat prefix caching of static `RULES`, `AGENTS.md`, docs, and skills stays intact.
+  - Added `CONTEXT.terminal`, `TERMINAL` (`explain`/`fix`), and `TEXTS.commitMessageSystem`/`commitMessageRequest` in `src/prompt.js` so all model-facing text remains centralized and pinned.
+- **Predicted vs. measured:** Schema + prompt overhead is ~75 tokens in `TOOLS.changes` and ~38 tokens at the tail of `systemPrompt` (only when writable). Verified across unit tests (`test/terminal.test.js`, `test/tools-fixes.test.js`, `test/prompt.test.js`, `test/policy.test.js`, `test/admx.test.js`, `test/webview.test.js`) and real VS Code integration checks (`node check/run.js`). Live-model pass/token A/B against real models should be recorded here when tested against the gateway.
+- **Revisit when:** After live-model testing on Tool and Assist lanes; trim or tighten `TOOLS.changes` argument descriptions if models mis-specify `base`/`log`/`blame` combinations.

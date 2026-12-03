@@ -72,6 +72,23 @@ async function main() {
     await panel.onMessage({ type: "pasteInTerminal", text: `Get-Date\n}\n'ran early' | Set-Content '${early}'\n{` });
     await sleep(2500);
     check("code with a stray } isn't wrapped: it's asked about first, and nothing runs", warned.length === 1 && read(early) === null, [warned, read(early)]);
+
+    // Terminal Bridge Phase 1: auto-capture after Paste in terminal (exit 0) and on failed commands (exit != 0), replacing prior auto-chip.
+    panel.attachments = [];
+    panel._pastedTerminal = { terminal: term, at: Date.now(), code: "npm test" };
+    const execOk = { commandLine: { value: "npm test" }, read: async function* () { yield "\x1b[32mPASS\x1b[0m 10 tests\r\n"; } };
+    panel.captureTerminalStart({ terminal: term, execution: execOk });
+    await panel.captureTerminalEnd({ terminal: term, execution: execOk, exitCode: 0 });
+    check("Terminal Bridge: pasted command output auto-feeds back as a chip (ANSI stripped)", panel.attachments.length === 1
+      && panel.attachments[0].kind === "terminal" && panel.attachments[0].failed === false
+      && /PASS 10 tests/.test(panel.attachments[0].text) && !/\x1b/.test(panel.attachments[0].text), panel.attachments[0]);
+
+    const execFail = { commandLine: { value: "node --test" }, read: async function* () { yield "\x1b[31mFAIL\x1b[0m app.test.js\r\n"; } };
+    panel.captureTerminalStart({ terminal: term, execution: execFail });
+    await panel.captureTerminalEnd({ terminal: term, execution: execFail, exitCode: 1 });
+    check("Terminal Bridge: failed command replaces prior auto-chip with a failed exit-1 chip", panel.attachments.length === 1
+      && panel.attachments[0].failed === true && /Terminal · exit 1/.test(panel.attachments[0].label)
+      && /FAIL app\.test\.js/.test(panel.attachments[0].text), panel.attachments[0]);
   } finally {
     own.window.showWarningMessage = old;
     term.dispose();

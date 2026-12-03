@@ -437,6 +437,43 @@ async function main() {
       }
       check("the policy is back as it was on this PC", policy.error === "" && policy.feedbackAddress === null, [policy.error, policy.names]);
     }
+
+    // ---- Scratch folder setting + Group Policy lock + per-chat scratch path
+    const customScratch = path.join(T, "custom-scratch");
+    await panel.onMessage({ type: "settings" });
+    await panel.onMessage({ type: "settingsScreen", action: "set", field: "scratchFolder", value: "\\\\server\\share\\nope" });
+    check("Settings rejects a network share for scratchFolder", /local full path/i.test(panel.settingsScreen.view?.notice || "")
+      && !settings().get("scratchFolder"), panel.settingsScreen.view?.notice);
+    await panel.onMessage({ type: "settingsScreen", action: "set", field: "scratchFolder", value: customScratch });
+    panel.useChat(panel.chat);
+    check("Settings saves a local scratchFolder and promptContext points at <root>/<chatId>",
+      String(settings().get("scratchFolder") || "").toLowerCase() === customScratch.toLowerCase()
+      && panel.promptContext().scratchFolder.toLowerCase() === path.join(customScratch, panel.chat.id).toLowerCase(),
+      [settings().get("scratchFolder"), panel.promptContext().scratchFolder]);
+    await enforce({ ScratchFolder: path.join(T, "org-scratch") });
+    await panel.onMessage({ type: "settings" });
+    check("ScratchFolder policy locks the setting and overrides the user path",
+      panel.settingsScreen.view?.locked?.scratchFolder === true
+      && panel.promptContext().scratchFolder.toLowerCase() === path.join(T, "org-scratch", panel.chat.id).toLowerCase(),
+      [panel.settingsScreen.view?.locked?.scratchFolder, panel.promptContext().scratchFolder]);
+    policy.read = realRead;
+    await policy.refresh();
+    await settings().update("scratchFolder", undefined, vscode.ConfigurationTarget.Global);
+
+    // ---- Lightbulb Quick Fix ("Fix with Solder") on a TypeScript error in bad.ts
+    const badUri = vscode.Uri.file(path.join(wsRoot, "bad.ts"));
+    await vscode.window.showTextDocument(badUri);
+    let actions = [];
+    for (let waited = 0; waited < 10_000; waited += 400) {
+      if (vscode.languages.getDiagnostics(badUri).length) {
+        actions = (await vscode.commands.executeCommand("vscode.executeCodeActionProvider", badUri, new vscode.Range(0, 0, 0, 35))) || [];
+        if (actions.some((a) => a.title === "Fix with Solder")) break;
+      }
+      await sleep(400);
+    }
+    check("Lightbulb Quick Fix offers 'Fix with Solder' on a diagnostic", actions.some((a) => a.title === "Fix with Solder"),
+      actions.map((a) => a.title));
+
     for (const item of subscriptions) { try { item.dispose(); } catch { /* best effort */ } }
   } finally {
     for (const back of undo) back?.();
@@ -444,6 +481,7 @@ async function main() {
     process.env.APPDATA = realAppData;
     await settings().update("readOnly", undefined, vscode.ConfigurationTarget.Global); // as a fresh profile has it, for the checks after
     await settings().update("skillsFolders", undefined, vscode.ConfigurationTarget.Global);
+    await settings().update("scratchFolder", undefined, vscode.ConfigurationTarget.Global);
     await vscode.commands.executeCommand("workbench.action.closeAllEditors");
     await sleep(300);
   }
