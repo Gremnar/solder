@@ -77,7 +77,7 @@ const load = /** @type {any} */ (Module)._load;
 /** @type {any} */ (Module)._load = function (/** @type {string} */ request, /** @type {any[]} */ ...rest) {
   return request === "vscode" ? vscodeStub : load.call(this, request, ...rest);
 };
-const { WorkspaceTools, ToolError, planEdit, parseStatus, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot } = require("../src/tools.js");
+const { WorkspaceTools, ToolError, planEdit, parseStatus, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, runGit } = require("../src/tools.js");
 const { RESULTS } = require("../src/prompt.js");
 const NUL = String.fromCharCode(0);
 
@@ -300,16 +300,16 @@ test("force-undo: signed PowerShell script, multi-turn rollback, deleted file, a
 });
 
 test("commitDiff reads staged changes first, falls back to unstaged + untracked, and omits signatures", async () => {
-  const { execFileSync } = require("node:child_process");
   const { top, tools, done } = workspace("commit-diff");
-  const git = (/** @type {string[]} */ args) => execFileSync("git", args, { cwd: top, stdio: "pipe", encoding: "utf8" });
+  const gitBin = process.platform === "win32" ? "git.exe" : "git";
+  const git = (/** @type {string[]} */ args) => runGit(gitBin, top, args);
   try {
-    git(["init", "-q"]);
-    git(["config", "user.email", "test@example.com"]);
-    git(["config", "user.name", "Test"]);
+    await git(["init", "-q"]);
+    await git(["config", "user.email", "test@example.com"]);
+    await git(["config", "user.name", "Test"]);
     fs.writeFileSync(path.join(top, "a.txt"), "one\n");
-    git(["add", "a.txt"]);
-    git(["commit", "-q", "-m", "initial"]);
+    await git(["add", "a.txt"]);
+    await git(["commit", "-q", "-m", "initial"]);
 
     // Clean tree → empty diff
     const empty = await tools.commitDiff(top, AbortSignal.timeout(10_000));
@@ -324,7 +324,7 @@ test("commitDiff reads staged changes first, falls back to unstaged + untracked,
     assert.match(unstaged.diff, /fresh\.txt/);
 
     // Once staged, commitDiff focuses on staged changes only
-    git(["add", "a.txt"]);
+    await git(["add", "a.txt"]);
     const staged = await tools.commitDiff(top, AbortSignal.timeout(10_000));
     assert.equal(staged.staged, true);
     assert.match(staged.diff, /\+two/);
@@ -370,24 +370,24 @@ test("validGitRef rejects flags and range syntax; formatBlame caches commit meta
 });
 
 test("changes supports base branch diff, commit log, and line-range blame (and rejects invalid refs)", async () => {
-  const { execFileSync } = require("node:child_process");
   const { top, tools, done } = workspace("git-ext");
-  const git = (/** @type {string[]} */ args) => execFileSync("git", args, { cwd: top, stdio: "pipe", encoding: "utf8" });
+  const gitBin = process.platform === "win32" ? "git.exe" : "git";
+  const git = (/** @type {string[]} */ args) => runGit(gitBin, top, args);
   try {
-    git(["init", "-q", "-b", "main"]);
-    git(["config", "user.email", "test@example.com"]);
-    git(["config", "user.name", "Test Author"]);
+    await git(["init", "-q", "-b", "main"]);
+    await git(["config", "user.email", "test@example.com"]);
+    await git(["config", "user.name", "Test Author"]);
     fs.writeFileSync(path.join(top, "app.js"), "line 1\nline 2\nline 3\n");
-    git(["add", "app.js"]);
-    git(["commit", "-q", "-m", "initial commit"]);
+    await git(["add", "app.js"]);
+    await git(["commit", "-q", "-m", "initial commit"]);
 
-    git(["checkout", "-q", "-b", "feat"]);
+    await git(["checkout", "-q", "-b", "feat"]);
     fs.writeFileSync(path.join(top, "app.js"), "line 1\nline 2 changed\nline 3\n");
-    git(["add", "app.js"]);
-    git(["commit", "-q", "-m", "update line 2"]);
+    await git(["add", "app.js"]);
+    await git(["commit", "-q", "-m", "update line 2"]);
     fs.writeFileSync(path.join(top, "extra.js"), "export const x = 1;\n");
-    git(["add", "extra.js"]);
-    git(["commit", "-q", "-m", "add extra"]);
+    await git(["add", "extra.js"]);
+    await git(["commit", "-q", "-m", "add extra"]);
 
     // 1. base diff against main (PR review mode)
     const pr = await tools.changes({ base: "main" }, AbortSignal.timeout(10_000));
