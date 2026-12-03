@@ -91,7 +91,7 @@ function workspace(/** @type {string} */ name) {
   hooks.stat = null;
   hooks.onDiagnostics = null;
   const backups = () => { try { return fs.readdirSync(path.join(top, ".store", "backups", "c1")); } catch { return []; } };
-  return { top, tools, backups, done: () => fs.rmSync(top, { recursive: true, force: true }) };
+  return { top, tools, backups, done: () => fs.rmSync(top, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) };
 }
 const chat = { id: "c1" };
 
@@ -456,7 +456,7 @@ test("per-chat scratch folder: lazy creation, no approval inside scratch, guards
     tools.scratchDir = scratch2;
     await assert.rejects(tools.removeItem({ path: scratch2 }, { id: "chat-2" }), ToolError);
   } finally {
-    fs.rmSync(store, { recursive: true, force: true });
+    fs.rmSync(store, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     done();
   }
 });
