@@ -23,7 +23,7 @@ function surface() {
 }
 
 test("each pet's drawing is 16 by 16, in colours it has, with its eyes on it", () => {
-  assert.deepEqual(pet.NAMES, ["bit", "flux", "wisp"]);
+  assert.deepEqual(pet.NAMES, ["bit", "flux", "wisp", "bloop", "spark", "pip"]);
   for (const [key, p] of Object.entries(pet.PETS)) {
     assert.equal(p.body.length, 16, `${key}: 16 rows`);
     for (const row of [...p.body, ...Object.values(p.tail || {})]) {

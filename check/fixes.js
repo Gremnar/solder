@@ -136,11 +136,11 @@ async function main() {
       told.length = 0;
       const before = states.length;
       await panel.command("pet", "dragon");
-      check("/pet with a name it doesn't have says what it takes, and changes nothing", told.some((t) => /bit, flux, wisp, corner, on or off/.test(t)) && states.length === before && last().pet === "flux", told);
+      check("/pet with a name it doesn't have says what it takes, and changes nothing", told.some((t) => /bit, flux, wisp, bloop, spark, pip, corner, on or off/.test(t)) && states.length === before && last().pet === "flux", told);
       await panel.command("pet", "");
       check("/pet again hides it, and it's remembered which one it was", last().on === false && last().pet === "flux", last());
-      await panel.command("pet", "wisp");
-      check("picking one shows it", last().on === true && last().pet === "wisp", last());
+      await panel.command("pet", "bloop");
+      check("picking one shows it", last().on === true && last().pet === "bloop", last());
       await panel.command("pet", "off");
       // The page: the pet's script is loaded under the page's nonce, from Solder's own folder.
       const page = panel.html({ asWebviewUri: (uri) => uri, cspSource: "vscode-webview:" }, vscode.Uri.joinPath(ext.extensionUri, "media"));
@@ -164,8 +164,8 @@ async function main() {
         answer = () => undefined;
         await vscode.commands.executeCommand("solder.choosePet");
         const picked = shown[1]?.list || [];
-        check("Choose a pet lists the three, and shows the one picked as showing, with Hide the pet",
-          ["Bit", "Flux", "Wisp"].every((n) => picked.some((i) => i.label === n)) && /showing/.test(picked.find((i) => i.label === "Flux")?.description || "")
+        check("Choose a pet lists all six, and shows the one picked as showing, with Hide the pet",
+          ["Bit", "Flux", "Wisp", "Bloop", "Spark", "Pip"].every((n) => picked.some((i) => i.label === n)) && /showing/.test(picked.find((i) => i.label === "Flux")?.description || "")
             && picked.some((i) => i.label === "Hide the pet"), picked.map((i) => `${i.label} ${i.description || ""}`));
         await vscode.commands.executeCommand("solder.togglePet");
         await vscode.commands.executeCommand("solder.choosePet");

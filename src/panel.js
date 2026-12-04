@@ -1947,7 +1947,14 @@ class SolderPanel {
   /** The Command Palette's Choose a pet: each pet, its corner on or off, and hiding it. */
   async choosePet() {
     const now = this.pet();
-    const about = /** @type {Record<string, string>} */ ({ bit: "a robot at a workbench", flux: "a cat on a shelf", wisp: "a ghost in a night sky" });
+    const about = /** @type {Record<string, string>} */ ({
+      bit: "a robot at a workbench",
+      flux: "a cat on a shelf",
+      wisp: "a ghost in a night sky",
+      bloop: "an axolotl in a little reef",
+      spark: "a tiny dragon by a hearth",
+      pip: "a rubber ducky on a desk",
+    });
     /** @type {(vscode.QuickPickItem & {word?: string})[]} */
     const items = PET_NAMES.map((name) => ({ label: PET_TITLES[name] || name, description: (about[name] || "") + (now.on && now.pet === name ? " · showing" : ""), word: name }));
     items.push({ label: "", kind: vscode.QuickPickItemKind.Separator },

@@ -48,6 +48,9 @@
   const PLANT = ["..g.g..", ".gGgGg.", "gGgGgGg", ".gGGGg.", "..gGg..", "...g...", ".ppppp.", ".pPPPp.", "..ppp.."];
   const MOON = ["..mmm.", ".mm...", "mm....", "mm....", ".mm...", "..mmm."];
   const CLOUD = ["...cccc....ccccc....", ".cccccccccccccccccc.", "cccccccccccccccccccc", ".cccccccccccccccccc."];
+  const MUG = [".kkkkkk..", "kcccccck.", "kMMMMMMkk", "kMttttMkK", "kMMMMMMkk", ".kkkkkk.."];
+  const NOTE = ["nnnnnn", "nllnnn", "nnnnnn", "nlllnn", "nnnnff", "nnnnf."];
+  const COALS = ["..oYo..", ".roYor.", "krrrrrk", "kKKKKKk"];
   const STARS = [[12, 4], [20, 2], [28, 6], [33, 12], [9, 13], [16, 9], [41, 14], [24, 3], [5, 6], [42, 22]];
   const SPARKLES = [[19, 9], [41, 12], [18, 22], [42, 24], [30, 5]];
   const LIGHTS = ["#ffd166", "#ef6f8f", "#6ee7ff", "#9be36b"];
@@ -127,6 +130,75 @@
         sprite(CLOUD, 20, 29, { c: "#c9c6ee" }, 0.5);
       },
     },
+    bloop: {
+      name: "Bloop", cx: 7, floats: true, eyes: [[5, 5], [10, 5]], eye: "#2a1628", hand: "#ffadd0", tint: "#103b4a", tintLight: "#bee6ec",
+      pal: { k: "#7d3556", P: "#ffadd0", p: "#f283b6", g: "#e54c82", W: "#ffe3f0", b: "#ff729f", m: "#5c2540" },
+      body: ["................", "................", ".g...kkkkkk...g.", "..gkkPPPPPPkkg..", "g.gkPPPPPPPPkg.g", ".ggkPPPPPPPPkgg.",
+        "g.gkPPPPPPPPkg.g", "..gkPbPmmPbPkg..", "....kPPPPPPk....", "....kPPWWPPk....", "...kPPWWWWPPk.p.", "..kPkPWWWWPkPkp.",
+        "...kPPWWWWPPkpp.", "....kPPPPPPkpp..", "....kPPkkPPkp...", "....kkk..kkk...."],
+      tail: { 2: "..g..kkkkkk..g..", 4: ".ggkPPPPPPPPkgg.", 6: ".ggkPPPPPPPPkgg.", 10: "...kPPWWWWPPk..p", 11: "..kPkPWWWWPkPk.p", 12: "...kPPWWWWPPk.pp" },
+      // A little reef: sandy floor with coral pebbles, swaying kelp, and rising bubbles.
+      scene({ px, line }, t, dark) {
+        line(9, 43, 29, "#d2b47c"); line(9, 43, 30, "#b5965e"); line(9, 43, 31, "#8f7344");
+        px(16, 29, "#e86c7a"); px(17, 29, "#e86c7a"); px(35, 30, "#f0a35e"); px(29, 29, "#6fd4b8");
+        for (let y = 17; y <= 28; y++) {
+          const sway = Math.round(Math.sin(t / 5 + y / 3) * 0.7);
+          px(12 + sway, y, y % 2 ? "#2fa376" : "#59cf96");
+          if (y >= 20) px(40 - sway, y, y % 2 ? "#2b946b" : "#4ec48b");
+        }
+        const bubble = dark ? "#d9f7ff" : "#3a8fa6";
+        for (let i = 0; i < 4; i++) {
+          const up = (t + i * 7) % 24;
+          const bx = [14, 20, 38, 41][i] + [0, 1, 0, -1][(up >> 2) % 4];
+          const by = 27 - up;
+          if (by >= 3) {
+            const a = Math.max(0.18, 0.9 - up * 0.028);
+            px(bx, by, bubble, a);
+            if (i % 2 === 0 && by >= 4) px(bx + 1, by, bubble, a * 0.5);
+          }
+        }
+      },
+    },
+    spark: {
+      name: "Spark", cx: 6, eyes: [[4, 5], [9, 5]], eye: "#fff2c0", hand: "#e64e45", tint: "#26212b", tintLight: "#ebe0d8",
+      pal: { k: "#38141a", R: "#e64e45", r: "#a82930", G: "#ffd466", g: "#d49635", F: "#ff8c32", Y: "#fff2a6" },
+      body: ["..k........k....", ".kGk......kGk...", ".kGGk.kk.kGGk...", "..kGRRRRRRGk....", "..kRRRRRRRRk....", ".kRRRRRRRRRRk...",
+        ".kRRRRRRRRRRk...", ".kRRRRRRRRRRk...", "..kRRrRRrRRk....", ".k.kRRGGRRk.k.F.", "krkRRGGGGRRkrFYF", "krkRRgGGgRRkr.Fk",
+        ".kkRRGGGGRRkkRk.", "..kRRgGGgRRkRk..", "..kRRkkkkRRkk...", "..kGGk..kGGk...."],
+      tail: { 8: "..kRRrRRrRRk..F.", 9: ".k.kRRGGRRk.kFY.", 10: "krkRRGGGGRRkr.Fk", 11: "krkRRgGGgRRkr.Rk" },
+      // A stone hearth ledge: glowing coals and rising ember sparks.
+      scene({ px, sprite, line }, t, dark) {
+        line(9, 43, 28, "#90868e"); line(9, 43, 29, "#615960"); line(9, 43, 30, "#453f45");
+        px(18, 28, "#615960"); px(31, 28, "#615960"); px(25, 29, "#453f45");
+        const pulse = Math.floor(t / 4) % 2;
+        sprite(COALS, 10, 24, { k: "#2f2a33", K: "#524a54", r: "#c4352b", o: pulse ? "#ff7b29" : "#e05224", Y: pulse ? "#fff2a6" : "#ffb84d" });
+        for (let i = 0; i < 4; i++) {
+          const up = (t + i * 5) % 18;
+          if (up < 14) {
+            const ex = 13 + [0, 1, 1, 0, -1, -1][(up + i) % 6] + (i === 3 ? 25 : 0);
+            px(ex, 23 - up, up < 6 ? "#ffd166" : (dark ? "#ff7a3d" : "#d94e1f"), Math.max(0.15, 0.85 - up * 0.05));
+          }
+        }
+      },
+    },
+    pip: {
+      name: "Pip", cx: 7, eyes: [[5, 4], [9, 4]], eye: "#2b1c0e", hand: "#ffd94a", tint: "#1b3644", tintLight: "#d6e8e8",
+      pal: { k: "#6b4714", Y: "#ffd94a", y: "#f0b92b", H: "#fff199", O: "#ff7e29", o: "#d95b16", b: "#ff9e7d" },
+      body: [".......k........", "......kYk.......", "....kkHYYkk.....", "...kHHYYYYYk....", "..kHYYYYYYYYk...", "..kYYYYYYYYYk...",
+        "..kYbYYYYYbYk...", "...kYYOOOYYk....", "....kYoooYk.....", "..kkYYYYYYYkk...", ".kykYYYYYYYkyk..", ".kykYYYYYYYkyk..",
+        "..kkYYYYYYYkk...", "...kYyyyyyYk....", "....kOk.kOk.....", "...kOOk.kOOk...."],
+      tail: { 9: ".kykYYYYYYYkyk..", 10: "kyykYYYYYYYkyyk.", 11: ".kkYYYYYYYYYkk..", 12: "..kYYYYYYYYYk..." },
+      // A coding desk: warm wood, a steaming coffee mug, and a sticky note on the wall.
+      scene({ px, sprite, line }, t, dark) {
+        line(9, 43, 28, "#a6794b"); line(9, 43, 29, "#785330"); line(9, 43, 30, "#543920");
+        sprite(MUG, 10, 22, { k: "#3d332c", c: "#5c3824", M: "#f0f4f7", K: "#c2ccd4", t: "#4ca6b8" });
+        for (let i = 0; i < 3; i++) {
+          const up = (t + i * 5) % 14;
+          if (up < 10) px(13 + [0, 1, 0, -1][(up + i) % 4], 21 - up, dark ? "#e6eef5" : "#6c7a89", Math.max(0.15, 0.65 - up * 0.05));
+        }
+        sprite(NOTE, 37, 3, { n: "#ffe885", l: "#c9a84c", f: "#e0be5a" });
+      },
+    },
   };
   const NAMES = Object.keys(PETS);
 
@@ -161,6 +233,7 @@
     const tail = P.tail;
     sprite(tail && Math.floor(t / 5) % 2 ? P.body.map((row, i) => tail[i] || row) : P.body, x, y, P.pal);
     if (o.pet === "bit" && state === "thinking" && Math.floor(t / 2) % 2) px(x + 7, y, "#fff2c0"); // its antenna, working
+    if (o.pet === "spark" && state === "thinking" && Math.floor(t / 2) % 2) px(x + 14, y + 8, "#fff6c4"); // its tail flame, bright while thinking
 
     // Its eyes: they blink, glance about, follow the page or the glass, and say how it went.
     let look = t % 34 < 2 ? "blink" : "open", dx = 0, dy = 0;
@@ -359,5 +432,5 @@
     };
   }
 
-  return { W, H, NAMES, PETS, STATES, DOING, DONE_MS, ERROR_MS, HOLD_MS, STEP_ERROR_MS, MAX_QUEUE, SLEEP_AFTER_MS, PROPS: { LAPTOP, BOOK, GLASS, BUBBLE, ASK, ALARM, Z, IRON, PLANT, MOON, CLOUD }, render, activityOf, isStepFailure, attach };
+  return { W, H, NAMES, PETS, STATES, DOING, DONE_MS, ERROR_MS, HOLD_MS, STEP_ERROR_MS, MAX_QUEUE, SLEEP_AFTER_MS, PROPS: { LAPTOP, BOOK, GLASS, BUBBLE, ASK, ALARM, Z, IRON, PLANT, MOON, CLOUD, MUG, NOTE, COALS }, render, activityOf, isStepFailure, attach };
 });

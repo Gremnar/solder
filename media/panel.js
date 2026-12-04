@@ -2377,7 +2377,7 @@
     { name: "review", about: "Review what's changed since the last commit" },
     { name: "skill", hint: "what it's for", about: "Save how this was done as a skill, for next time" },
     { name: "settings", about: "Open Solder's settings" },
-    { name: "pet", about: "Show or hide a small companion (/pet flux, /pet wisp, /pet bit, /pet corner)" },
+    { name: "pet", about: "Show or hide a small companion (/pet bit, flux, wisp, bloop, spark, pip, corner)" },
     { name: "help", about: "Open Solder's guide" },
   ];
   const slash = $("slash");
