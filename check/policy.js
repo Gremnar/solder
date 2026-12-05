@@ -174,6 +174,36 @@ async function main() {
     check("sendStepOutput delivers truncated 6k output on demand",
       !!stepMsg && stepMsg.chatId === perfChat.id && stepMsg.output.length === 6002 && stepMsg.output.endsWith("\n…"),
       { len: stepMsg?.output?.length });
+
+    // Scratch path links (`scratch/file.js`, `scratch/<id>/file.js`, bare `file.js`) resolve to the chat's scratch folder without allowing traversal, and Save copy to… copies live buffer/file.
+    const scratchDir = panel.tools.scratchPath(perfChat.id);
+    fs.mkdirSync(scratchDir, { recursive: true });
+    const scratchFile = path.join(scratchDir, "probe.js");
+    fs.writeFileSync(scratchFile, "console.log('from scratch');\n");
+    const resolvedShort = panel.shownChatPath("scratch/probe.js");
+    const resolvedWithId = panel.shownChatPath(`scratch/${perfChat.id}/probe.js`);
+    const resolvedBare = panel.shownChatPath("probe.js");
+    const resolvedEscape = panel.shownChatPath("scratch/../escape.txt");
+    check("shownChatPath resolves scratch/file, scratch/<id>/file, and bare scratch filename while blocking traversal",
+      path.resolve(resolvedShort.full).toLowerCase() === path.resolve(scratchFile).toLowerCase()
+        && path.resolve(resolvedWithId.full).toLowerCase() === path.resolve(scratchFile).toLowerCase()
+        && path.resolve(resolvedBare.full).toLowerCase() === path.resolve(scratchFile).toLowerCase()
+        && !resolvedEscape.scratch,
+      { short: resolvedShort.full, withId: resolvedWithId.full, bare: resolvedBare.full, esc: resolvedEscape });
+
+    const savedDest = path.join(gs, "saved-probe.js");
+    const own = require("node:module").createRequire(path.join(REPO, "src", "panel.js"))("vscode");
+    const origSaveDlg = own.window.showSaveDialog;
+    own.window.showSaveDialog = async () => vscode.Uri.file(savedDest);
+    try {
+      await panel.pathAction("saveAs", "scratch/probe.js", "scratch/probe.js");
+      check("pathAction saveAs copies a scratch file to the chosen destination",
+        fs.existsSync(savedDest) && fs.readFileSync(savedDest, "utf8").includes("from scratch"),
+        savedDest);
+    } finally {
+      own.window.showSaveDialog = origSaveDlg;
+    }
+
     panel.view = oldView;
     panel.settingsScreen.close();
   } finally {

@@ -1859,7 +1859,7 @@
     pathFor = link;
     const entry = (/** @type {string} */ action, /** @type {string} */ label) => `<button role="menuitem" tabindex="-1" data-path-action="${action}">${label}</button>`;
     pathActions.innerHTML = [entry("copy", "Copy"), entry("copyPath", "Copy as path"), `<div class="sep" role="separator"></div>`,
-      entry("open", "Open in VS Code"), entry("reveal", "Show in Explorer")].join("");
+      entry("open", "Open in VS Code"), entry("reveal", "Show in Explorer"), entry("saveAs", "Save copy to…")].join("");
     pathActions.classList.remove("hidden");
     const width = pathActions.offsetWidth;
     const height = pathActions.offsetHeight;

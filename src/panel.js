@@ -20,7 +20,7 @@ const { systemPrompt, toolDefinitions, STARTERS, WORKFLOWS, SELECTION, TERMINAL,
 const { ChatStore, adoptChats } = require("./store.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
-const { WorkspaceTools, plainNames, ownFile, validGitRef } = require("./tools.js");
+const { WorkspaceTools, plainNames, ownFile, validGitRef, realPath, within } = require("./tools.js");
 const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
@@ -2996,31 +2996,78 @@ class SolderPanel {
   }
 
   /**
-   * The right-click menu on a file's name in an answer: copy the name as shown, copy its full path, open it, or show
-   * it in the file explorer. @param {string} action @param {string} given the path the link holds (a line may follow: a.js:12) @param {string} shown
+   * The right-click menu on a file's name in an answer: copy the name as shown, copy its full path, open it, show
+   * it in the file explorer, or save a copy elsewhere (handy for promoting a scratch draft into the workspace).
+   * @param {string} action @param {string} given the path the link holds (a line may follow: a.js:12) @param {string} shown
    */
   async pathAction(action, given, shown) {
     const [file, line] = given.split(/:(\d+)$/);
     if (action === "copy") { await vscode.env.clipboard.writeText(shown || given); return; }
     if (action === "open") return this.openFile(file, line ? Number(line) : undefined);
-    if (action !== "copyPath" && action !== "reveal") return;
+    if (action !== "copyPath" && action !== "reveal" && action !== "saveAs") return;
     let target;
     try { target = this.shownChatPath(file); } catch { vscode.window.showWarningMessage(`Solder: ${file} isn't a path that can be used here.`); return; }
     if (action === "copyPath") { await vscode.env.clipboard.writeText(target.full); return; }
     if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
-    await vscode.commands.executeCommand("revealFileInOS", target.uri);
+    if (action === "reveal") { await vscode.commands.executeCommand("revealFileInOS", target.uri); return; }
+    try { if (!fs.statSync(target.full).isFile()) { vscode.window.showWarningMessage(`Solder: ${file} isn't a file.`); return; } }
+    catch { vscode.window.showWarningMessage(`Solder: couldn't read ${file}.`); return; }
+    const base = this.chatFolderPath(this.chat) || this.tools.base() || path.dirname(target.full);
+    const dest = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(path.join(base, path.basename(target.full))),
+      saveLabel: "Save copy",
+    });
+    if (!dest) return;
+    try {
+      // Prefer any live open VS Code buffer (so unsaved edits in a scratch file go along), else copy raw file bytes.
+      const openDoc = (vscode.workspace.textDocuments || []).find((d) => d.uri.scheme === "file"
+        && path.resolve(d.uri.fsPath).toLowerCase() === path.resolve(target.full).toLowerCase());
+      const bytes = openDoc ? Buffer.from(openDoc.getText(), "utf8") : await fs.promises.readFile(target.full);
+      await vscode.workspace.fs.writeFile(dest, bytes);
+      vscode.window.setStatusBarMessage(`Solder: saved ${path.basename(dest.fsPath)}`, 3000);
+    } catch (error) {
+      vscode.window.showWarningMessage(`Solder couldn't save ${path.basename(dest.fsPath)}: ${error instanceof Error ? error.message : error}`);
+    }
   }
 
   /**
    * A path in the chat that's shown, as its own folder resolves it: while a task runs in another chat, the tools keep
    * that task's folder, so the shown chat's is used for this one path and the task's put straight back (nothing runs
-   * in between: resolving doesn't wait). @param {string} file
+   * in between: resolving doesn't wait). When the path isn't in the workspace, also checks the shown chat's scratch
+   * folder so clickable references like `scratch/probe.js` or `probe.js` open directly. @param {string} file
    */
   shownChatPath(file) {
-    if (!this.awayBusy()) { this.useChat(this.chat); return this.tools.resolve(file); }
-    const running = this.tools.folder;
-    this.tools.useFolder(this.folderOf(this.chat));
-    try { return this.tools.resolve(file); } finally { this.tools.useFolder(running); }
+    const resolveInWorkspace = () => {
+      if (!this.awayBusy()) { this.useChat(this.chat); return this.tools.resolve(file); }
+      const running = this.tools.folder;
+      this.tools.useFolder(this.folderOf(this.chat));
+      try { return this.tools.resolve(file); } finally { this.tools.useFolder(running); }
+    };
+    const target = resolveInWorkspace();
+    if (fs.existsSync(target.full)) return target;
+    const scratch = this.chat?.id ? this.tools.scratchPath(this.chat.id) : "";
+    if (!scratch || !fs.existsSync(scratch)) return target;
+    const raw = String(file ?? "").trim().replace(/^["']|["']$/g, "");
+    if (!raw || path.isAbsolute(raw)) return target;
+    const norm = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+    /** @type {string[]} */
+    const candidates = [];
+    const prefixed = /^scratch\/(.+)$/i.exec(norm);
+    if (prefixed) {
+      const rest = prefixed[1];
+      const idPrefix = `${this.chat.id}/`;
+      if (rest.toLowerCase().startsWith(idPrefix.toLowerCase())) candidates.push(rest.slice(idPrefix.length));
+      candidates.push(rest);
+    } else {
+      candidates.push(norm);
+    }
+    const realScratch = realPath(scratch);
+    for (const rel of candidates) {
+      const full = path.resolve(scratch, rel);
+      if (!within(full, scratch) || !within(realPath(full), realScratch)) continue;
+      if (fs.existsSync(full)) return { uri: vscode.Uri.file(full), full, inside: false, scratch: true, shown: `scratch/${rel}` };
+    }
+    return target;
   }
 
   // ------------------------------------------------------------------- posting --
