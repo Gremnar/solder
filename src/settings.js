@@ -5,11 +5,11 @@
  * API key (secret storage) and the docs index's state, so the everyday ones are a click away.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway, isConfigured } = require("./config.js");
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
-const { effortOf } = require("./engine.js");
+const { effortOf, promptCachingOf, effectiveCacheDiscount, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS } = require("./engine.js");
 const { validScratchRoot } = require("./tools.js");
 const path = require("node:path");
 
@@ -22,7 +22,8 @@ class SettingsScreen {
    *          skills: () => import("./skills.js").Skill[], skillsHome: () => string, newSkill: () => Promise<string>, interviewSkill: () => Promise<void>,
    *          createSkill: (name: string, when: string) => Promise<{file: string} | {problem: string}>,
    *          deleteSkill: (name: string) => Promise<boolean>, orgSkillsFolders: () => string[], policyChanged?: () => void,
-   *          testEmbedding: (model: string) => Promise<{dims: number, tokens: number}>}} hooks
+   *          testEmbedding: (model: string) => Promise<{dims: number, tokens: number}>, visible?: () => boolean,
+   *          cacheDiscount?: () => {value: "on" | "off", asOf: string, how: string} | null}} hooks
    * @param {() => void} changed called whenever what the panel shows changes
    */
   constructor(context, key, hooks, changed) {
@@ -83,6 +84,12 @@ class SettingsScreen {
     const config = solderSettings();
     // The user's own folders (the organisation's are shown apart, and can't be changed here).
     const raw = config.own("docsFolders", []);
+    const promptCaching = promptCachingOf(config.get("promptCaching", "auto"));
+    const cacheDetected = this.hooks.cacheDiscount?.() ?? null;
+    const cacheActive = effectiveCacheDiscount(promptCaching, cacheDetected?.value ?? null) === "on";
+    const compactAtDefault = cacheActive ? CACHED_COMPACT_AT_TOKENS : DEFAULT_COMPACT_AT_TOKENS;
+    const compactAtConfigured = isConfigured("compactAtTokens");
+    const compactAt = compactAtConfigured ? Number(config.get("compactAtTokens", compactAtDefault)) : compactAtDefault;
     return {
       endpoint: String(config.get("endpoint", "")),
       // A key for this gateway: one saved for another gateway isn't sent here, and this one needs its own.
@@ -103,7 +110,12 @@ class SettingsScreen {
       embedBudget: Number(config.get("embedDailyBudget", 250_000)),
       embedRate: Number(config.get("embedTokensPerMinute", 250_000)),
       embeddingsCache: String(config.get("embeddingsCache", "") || ""),
-      compactAt: Number(config.get("compactAtTokens", 100_000)),
+      promptCaching,
+      cacheDetected: cacheDetected ? { value: cacheDetected.value, how: cacheDetected.how } : null,
+      cacheActive,
+      compactAt,
+      compactAtDefault,
+      compactAtCustom: compactAtConfigured && !policy.locked("compactAtTokens"),
       maxRounds: Number(config.get("maxRounds", 30)),
       assistMaxRounds: Number(config.get("assistMaxRounds", 60)),
       assistCarryTokens: Number(config.get("assistCarryTokens", 200_000)),
@@ -119,7 +131,7 @@ class SettingsScreen {
       notifyWhenAway: notifyWhenAway() ? "on" : "off",
       // What the organisation enforces: those fields are shown locked.
       locked: Object.fromEntries([["endpoint", "endpoint"], ["model", "model"], ["effort", "effort"], ["rules", "rules"], ["instructionFiles", "instructionFiles"],
-        ["compactAt", "compactAtTokens"], ["maxRounds", "maxRounds"], ["assistMaxRounds", "assistMaxRounds"], ["assistCarryTokens", "assistCarryTokens"], ["docsSearch", "docsSearch"], ["embeddingModel", "embeddingModel"], ["embedBudget", "embedDailyBudget"], ["embedRate", "embedTokensPerMinute"], ["embeddingsCache", "embeddingsCache"], ["modelFilter", "modelFilter"],
+        ["promptCaching", "promptCaching"], ["compactAt", "compactAtTokens"], ["maxRounds", "maxRounds"], ["assistMaxRounds", "assistMaxRounds"], ["assistCarryTokens", "assistCarryTokens"], ["docsSearch", "docsSearch"], ["embeddingModel", "embeddingModel"], ["embedBudget", "embedDailyBudget"], ["embedRate", "embedTokensPerMinute"], ["embeddingsCache", "embeddingsCache"], ["modelFilter", "modelFilter"],
         ["toolModels", "toolModels"], ["assistSessionBlock", "assistSessionBlock"], ["kinds", "assistModels"], ["storageLimit", "storageLimitGB"], ["scratchFolder", "scratchFolder"],
         ["access", "readOnly"], ["notifyWhenAway", "notifyWhenAway"]]
         .map(([field, name]) => [field, policy.locked(name)])),
@@ -196,7 +208,13 @@ class SettingsScreen {
         else if (field === "rules") await save("rules", String(value ?? "").trim(), field);
         else if (field === "instructionFiles") {
           await save("instructionFiles", String(value || "").split(/[,\n]/).map((s) => s.trim()).filter(Boolean), field);
+        } else if (field === "promptCaching" && ["auto", "on", "off"].includes(value)) {
+          await save("promptCaching", value, field);
         } else if (field === "compactAt") {
+          if (String(value ?? "").trim() === "") {
+            await save("compactAtTokens", undefined, field);
+            return;
+          }
           const n = Math.round(Number(value));
           if (!Number.isFinite(n) || n < 30_000) { note("Compact at needs to be 30,000 tokens or more.", "bad"); return; }
           await save("compactAtTokens", n, field);
@@ -431,6 +449,10 @@ class SettingsScreen {
         this.hooks.raiseEmbedBudget();
         Object.assign(view, { docsStatus: this.hooks.docs() });
         note("Raised for today (until midnight UTC). Embedding carries on in the background.", "ok");
+        return;
+      case "resetCompactAt":
+        if (view.locked?.compactAt) { note("Your organization sets this.", "bad"); return; }
+        await save("compactAtTokens", undefined, "compactAt");
         return;
       case "testEmbedding": {
         const model = String(solderSettings().get("embeddingModel", "")).trim();

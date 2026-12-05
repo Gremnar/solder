@@ -385,6 +385,7 @@
     if (!settingsShape && s.tab && SETTINGS_TABS.some(([id]) => id === s.tab)) settingsTab = s.tab;
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
     const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch,
+      promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
       locked: s.locked, orgDocs: s.orgDocs, docsLocked: s.docsLocked, orgRules: s.orgRules, policyError: s.policyError,
       skillsFolders: s.skillsFolders, orgSkills: s.orgSkills, skillsLocked: s.skillsLocked, skills: s.skills, skillForm: s.skillForm, kinds: s.kinds, instructionsHere: s.instructionsHere,
       model: s.models.some((/** @type {any} */ m) => m.id === s.model) ? "" : s.model });
@@ -494,9 +495,21 @@
         instructionsHtml(s) +
         `<div class="hint">Rules and instruction files go into every chat. For instructions that only fit one kind of task, make <button class="link" data-stab="skills">a skill</button>: the model reads it only when a task needs it.</div>`),
       advanced: section("Cost",
+        `<div class="field-label" id="sf-promptCaching-label"><span>Prompt caching</span>${orgMark("promptCaching")}${saved("promptCaching")}</div>` +
+        `<div class="segs" role="group" aria-labelledby="sf-promptCaching-label">` +
+        [["auto", "Auto"], ["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${(s.promptCaching || "auto") === value ? " on" : ""}" data-sfield="promptCaching" data-value="${value}" aria-pressed="${(s.promptCaching || "auto") === value}">${text}</button>`).join("") + `</div>` +
+        `<div class="hint">${s.promptCaching === "on"
+          ? "On: keeps earlier turns untouched (no mid-chat trimming, signature stripping, or image downgrades) so your gateway's prompt cache stays hot until compaction."
+          : s.promptCaching === "off"
+            ? "Off: trims older tool results and strips earlier signatures and image detail to keep uncached prompts small."
+            : "Auto: watches your gateway's rate-limit headers for cache discounts (" + (s.cacheDetected
+              ? (s.cacheDetected.value === "on" ? "detected: on — preserving prompt cache" : "detected: off — trimming for uncached prompts")
+              : "not measured yet — trimming until detected") + ")."}</div>` +
         `<div class="pair"><div>${label("Compact at tokens", "compactAt", saved("compactAt"))}<input class="field" id="sf-compactAt" data-field="compactAt" type="number" min="30000" step="10000" value="${s.compactAt}"></div>` +
         `<div>${label("Max rounds", "maxRounds", saved("maxRounds"))}<input class="field" id="sf-maxRounds" data-field="maxRounds" type="number" min="1" max="100" value="${s.maxRounds}"></div></div>` +
-        `<div class="hint">Every step sends the whole chat again: compacting sooner costs less. Max rounds is the most steps with tool calls for one message.</div>` +
+        `<div class="hint">${s.compactAtCustom && !s.locked?.compactAt
+          ? `Custom limit. <button class="link" data-sact="resetCompactAt">Reset to auto (${Number(s.compactAtDefault || 100000).toLocaleString("en-US")})</button>. `
+          : `Auto: 225,000 with prompt caching on, 100,000 when off (enter a number to override, e.g. 175,000 for 200k-context models). `}Max rounds is the most steps with tool calls for one message.</div>` +
         // The Assist lane's own limits, where there are Assist models: their tokens aren't billed, so they're looser.
         ((s.kinds || []).some((/** @type {any} */ k) => k.assist)
           ? `<div class="pair"><div>${label("Assist max rounds", "assistMaxRounds", saved("assistMaxRounds"))}<input class="field" id="sf-assistMaxRounds" data-field="assistMaxRounds" type="number" min="1" max="200" value="${s.assistMaxRounds}"></div>` +

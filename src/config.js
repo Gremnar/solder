@@ -49,4 +49,11 @@ function modelAllowed() {
   try { const pattern = new RegExp(filter, "i"); return (id) => pattern.test(id); } catch { return () => false; }
 }
 
-module.exports = { config, policy, readOnly, notifyWhenAway, allowChanges, modelAllowed, MODEL_FILTER_BROKEN };
+/** Whether a setting has an explicit value from policy or the user (vs falling back to package.json's default). @param {string} name */
+function isConfigured(name) {
+  if (policy.locked(name)) return true;
+  const inspected = config().inspect(name);
+  return !!(inspected && (inspected.globalValue !== undefined || inspected.workspaceValue !== undefined || inspected.workspaceFolderValue !== undefined));
+}
+
+module.exports = { config, policy, readOnly, notifyWhenAway, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN };

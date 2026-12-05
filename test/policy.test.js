@@ -183,3 +183,17 @@ test("ScratchFolder policy enforces a path and locks the setting", async () => {
   const none = await policyWith({});
   assert.equal(none.locked("scratchFolder"), false);
 });
+
+test("PromptCaching policy enforces auto/on/off, locks the setting, rejects invalid values, and forwards inspect()", async () => {
+  for (const choice of ["auto", "on", "off"]) {
+    const enforced = await policyWith({ PromptCaching: choice });
+    assert.equal(enforced.locked("promptCaching"), true, choice);
+    assert.equal(enforced.wrap(userConfig({ promptCaching: "auto" })).get("promptCaching", "auto"), choice);
+    assert.deepEqual(enforced.problems, []);
+  }
+  const invalid = await policyWith({ PromptCaching: "always" });
+  assert.equal(invalid.locked("promptCaching"), false);
+  assert.deepEqual(invalid.problems, ["PromptCaching: not a usable choice"]);
+  const wrapped = invalid.wrap({ get: (_k, d) => d, inspect: (k) => ({ key: k, globalValue: 180_000 }) });
+  assert.deepEqual(wrapped.inspect("compactAtTokens"), { key: "compactAtTokens", globalValue: 180_000 });
+});

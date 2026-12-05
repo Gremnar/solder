@@ -28,9 +28,9 @@ const CHARS_PER_TOKEN = 4;
 const KEEP_RESULTS_TOKENS = 12_000;
 /** …and may run this far past it before the older ones are cut (small slack: cached prefixes aren't discounted). */
 const TRIM_SLACK_TOKENS = 2_000;
-/** Wider earlier-turn budget & slack used automatically when live cache-discount detection measures discounted cached prompt tokens. */
-const CACHED_KEEP_RESULTS_TOKENS = 30_000;
-const CACHED_TRIM_SLACK_TOKENS = 10_000;
+/** Default auto-compaction thresholds: 225k when prompt caching is active (append-only prefix), 100k when uncached. */
+const DEFAULT_COMPACT_AT_TOKENS = 100_000;
+const CACHED_COMPACT_AT_TOKENS = 225_000;
 /** Live cache-discount detector thresholds: single complete reply vs multi-request stretch. */
 const CHECK_CACHED = 2_000;
 const STRETCH_CACHED = 20_000;
@@ -341,7 +341,8 @@ class Engine {
     if (fromLane === "assist" && toLane === "tool") {
       if (chat.messages.length - since < 2) return null;
       const cur = taskStart(chat);
-      const tokens = Math.round(chat.messages.slice(since).reduce((sum, m, idx) => sum + sizeOf(m, since + idx < cur), 0) * (chat.tokenRatio || 1));
+      const preservePrefix = settings.cacheDiscount === "on";
+      const tokens = Math.round(chat.messages.slice(since).reduce((sum, m, idx) => sum + sizeOf(m, since + idx < cur && !preservePrefix), 0) * (chat.tokenRatio || 1));
       if (tokens >= ASSIST_TO_TOOL_TOKENS) return { kind: "assist-to-tool", tokens };
     }
     return null;
@@ -458,12 +459,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Before every step, not just a new message, so a long task can't run far past the limit. Only
         // earlier turns are summarised: this one's calls carry thought signatures some models check.
         const system = await this.host.systemPrompt(chat);
+        const cacheOpts = { cacheDiscount: settings.cacheDiscount };
         await this._compactIfDue(chat, signal, taskStart(chat), { system });
-        trim(chat, settings.compactAt, { cacheDiscount: settings.cacheDiscount });
+        trim(chat, settings.compactAt, cacheOpts);
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
-        const messages = outbound(chat, system, (image) => this.host.imageUrl ? this.host.imageUrl(image) : null);
-        const made = breakdown(chat, system, tools); // what this request is made of, as it goes out
+        const messages = outbound(chat, system, (image) => this.host.imageUrl ? this.host.imageUrl(image) : null, cacheOpts);
+        const made = breakdown(chat, system, tools, cacheOpts); // what this request is made of, as it goes out
         this.emit({ type: "thinking", chat: chat.id });
         reply = await this._patient(chat, { model, messages, tools,
           effort: effortOf(settings.effortLocked ? settings.effort : chat.effort || settings.effort), signal });
@@ -760,8 +762,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       await this._save(chat);
       this.emit({ type: "message", chat: chat.id });
     }
-    // A file read/outlined/checked again, overwritten whole, or edited after a miss: cut stale earlier copies.
-    if (added.some((m) => SUPERSEDE_TOOLS.has(m.meta?.name) && !m.meta.failed) && supersedeReads(chat)) await this._save(chat);
+    // A file read/outlined/checked again, overwritten whole, or edited after a miss: cut stale earlier copies on
+    // uncached gateways. When prompt caching is active, leave earlier messages untouched so the KV prefix cache stays hot.
+    const preservePrefix = this.settings().cacheDiscount === "on";
+    if (!preservePrefix && added.some((m) => SUPERSEDE_TOOLS.has(m.meta?.name) && !m.meta.failed) && supersedeReads(chat)) await this._save(chat);
     // Notes ride on the last result: the step limit near, and anything you typed meanwhile.
     const last = added[added.length - 1];
     if (last && unread) {
@@ -941,10 +945,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const assistLane = laneOf(modelOf(chat, settings), settings) === "assist";
     if (assistLane && !force) return "skipped";
     const ratio = chat.tokenRatio || 1;
+    const cacheOpts = { cacheDiscount: settings.cacheDiscount };
+    const preservePrefix = settings.cacheDiscount === "on";
     if (!force) {
-      trim(chat, settings.compactAt, { cacheDiscount: settings.cacheDiscount });
+      trim(chat, settings.compactAt, cacheOpts);
       const system = options.system ?? await this.host.systemPrompt(chat);
-      const size = estimateMessages(outbound(chat, system)) + estimate(JSON.stringify(toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false)));
+      const size = estimateMessages(outbound(chat, system, undefined, cacheOpts)) + estimate(JSON.stringify(toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false)));
       if (size * ratio < settings.compactAt) return "skipped";
     }
     const start = chat.compaction ? chat.compaction.through : 0;
@@ -953,13 +959,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let kept = 0;
     for (let index = limit - 1; index > start; index--) {
       const message = chat.messages[index];
-      kept += sizeOf(message, true);
+      kept += sizeOf(message, !preservePrefix);
       if (kept > keep) break;
       if (message.role === "user" && !message.meta?.resume) cut = index;
     }
     if (cut <= start) return force ? "nothing" : "skipped";
     // Summarising a sliver (a warm-up turn before a huge one) costs a request and saves nothing.
-    const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, true), 0) * ratio;
+    const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, !preservePrefix), 0) * ratio;
     if (!force && summarisable < settings.compactAt * MIN_COMPACT_SHARE) return "skipped";
     // A summary that failed isn't asked for again before every step of the same task: once per task and model.
     const attempt = `${start}:${cut}:${limit}:${modelOf(chat, settings)}`;
@@ -1126,8 +1132,10 @@ function isClosedCallTurn(sliced, offset) {
  * detail once its task is over: it's sent again with every step, and costs a quarter as much that way). One that's
  * gone is a line in the text instead. `imageUrl` gives each image's data; the default stands in for them (a size estimate).
  * @param {Chat} chat @param {string} system @param {(image: any) => string | null} [imageUrl]
+ * @param {{cacheDiscount?: string | null}} [options]
  */
-function outbound(chat, system, imageUrl = () => "") {
+function outbound(chat, system, imageUrl = () => "", options = {}) {
+  const preservePrefix = options?.cacheDiscount === "on";
   /** @type {any[]} */
   const out = [{ role: "system", content: system }];
   let start = 0;
@@ -1158,7 +1166,8 @@ function outbound(chat, system, imageUrl = () => "") {
   };
   for (const [offset, message] of sliced.entries()) {
     const earlier = start + offset < current;
-    if (message.role === "user") pushUser(withImages(message, earlier, imageUrl));
+    const shrinkEarlier = earlier && !preservePrefix;
+    if (message.role === "user") pushUser(withImages(message, shrinkEarlier, imageUrl));
     else if (message.role === "assistant") {
       if (!message.content && !message.tool_calls?.length) continue;
       // Earlier write_file/edit_file calls stay whole (stripping arguments made models copy empty calls).
@@ -1175,8 +1184,9 @@ function outbound(chat, system, imageUrl = () => "") {
         continue;
       }
       let calls = kept;
-      // Completed earlier turns don't need thought_signatures re-billed on every later step; unclosed turns keep them intact.
-      if (earlier && closed && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
+      // On uncached gateways, completed earlier turns strip thought_signatures to avoid re-billing them every step.
+      // When prompt caching is active, preserve them so turn transitions never mutate earlier messages in the KV prefix.
+      if (shrinkEarlier && closed && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
         calls = calls.map((/** @type {any} */ c) => {
           if (c.extra_content === undefined) return c;
           const { extra_content: _sig, ...rest } = c;
@@ -1185,7 +1195,7 @@ function outbound(chat, system, imageUrl = () => "") {
       }
       out.push({ role: "assistant", content: message.content, ...(calls?.length ? { tool_calls: calls } : {}) });
     } else if (message.role === "tool") {
-      const text = resultText(message, earlier);
+      const text = resultText(message, shrinkEarlier);
       if (foldedAssist.has(message.tool_call_id)) {
         pushUser(`Result of ${foldedAssist.get(message.tool_call_id)}:\n${text}`);
       } else {
@@ -1238,9 +1248,11 @@ const KINDS = /** @type {const} */ ({
 
 /**
  * The request as outbound() builds it, by kind, in characters.
- * @param {Chat} chat @param {string} system @param {any[]} tools @returns {Record<keyof typeof KINDS, number>}
+ * @param {Chat} chat @param {string} system @param {any[]} tools @param {{cacheDiscount?: string | null}} [options]
+ * @returns {Record<keyof typeof KINDS, number>}
  */
-function breakdown(chat, system, tools) {
+function breakdown(chat, system, tools, options = {}) {
+  const preservePrefix = options?.cacheDiscount === "on";
   const parts = /** @type {Record<keyof typeof KINDS, number>} */ (Object.fromEntries(Object.keys(KINDS).map((kind) => [kind, 0])));
   parts.system = system.length;
   parts.tools = JSON.stringify(tools).length;
@@ -1253,17 +1265,17 @@ function breakdown(chat, system, tools) {
   const sliced = chat.messages.slice(start);
   const offered = new Set();
   for (const [offset, message] of sliced.entries()) {
+    const shrinkEarlier = start + offset < current && !preservePrefix;
     if (message.role === "user") {
       parts.user += message.content.length;
       // In characters as the rest is (what an image costs in tokens, as that many characters would).
-      parts.images += imagesOf(message).length * (start + offset < current ? IMAGE_TOKENS_LOW : IMAGE_TOKENS) * CHARS_PER_TOKEN;
+      parts.images += imagesOf(message).length * (shrinkEarlier ? IMAGE_TOKENS_LOW : IMAGE_TOKENS) * CHARS_PER_TOKEN;
     } else if (message.role === "assistant") {
-      const earlier = start + offset < current;
       const closed = message.tool_calls?.length ? isClosedCallTurn(sliced, offset) : true;
       parts.text += message.content.length;
       for (const call of message.tool_calls || []) {
         let sent = call;
-        if (earlier && closed && sent.extra_content !== undefined) {
+        if (shrinkEarlier && closed && sent.extra_content !== undefined) {
           const { extra_content: _sig, ...rest } = sent;
           sent = rest;
         }
@@ -1273,7 +1285,7 @@ function breakdown(chat, system, tools) {
         parts.calls += JSON.stringify(sent).length - signature;
       }
     } else if (message.role === "tool" && offered.has(message.tool_call_id)) {
-      const sent = resultText(message, start + offset < current).length;
+      const sent = resultText(message, shrinkEarlier).length;
       const keep = Math.min(sent, String(message.meta?.keep ?? "").length);
       parts[message.meta?.stub ? "standIns" : "results"] += sent - keep;
       parts.kept += keep;
@@ -1335,9 +1347,9 @@ function repeatReads(chat) {
 /**
  * Where a chat's tokens went, as lines for Copy diagnostics: the billed totals, the prompt tokens by what they
  * carried (recorded request by request, so re-sending shows), the next request as it stands, and repeat reads.
- * @param {Chat} chat @param {string} system @param {any[]} tools @returns {string[]}
+ * @param {Chat} chat @param {string} system @param {any[]} tools @param {{cacheDiscount?: string | null}} [options] @returns {string[]}
  */
-function tokenReport(chat, system, tools) {
+function tokenReport(chat, system, tools, options = {}) {
   const n = (/** @type {number} */ x) => Math.round(x || 0).toLocaleString("en-US");
   const u = /** @type {any} */ (chat.usage);
   const table = (/** @type {Record<string, number>} */ amounts) => {
@@ -1356,7 +1368,7 @@ function tokenReport(chat, system, tools) {
   } else if (chat.usage.tokens) lines.push(`Where this chat's tokens went: not recorded (its ${n(chat.usage.tokens)} tokens were used before Solder kept count by kind).`);
   if (u.assistTokens) lines.push(`Assist models (not billed): ${n(u.assistTokens)} tokens, not broken down.`);
   const ratio = chat.tokenRatio || 1;
-  const next = Object.fromEntries(Object.entries(breakdown(chat, system, tools)).map(([kind, chars]) => [kind, chars / CHARS_PER_TOKEN * ratio]));
+  const next = Object.fromEntries(Object.entries(breakdown(chat, system, tools, options)).map(([kind, chars]) => [kind, chars / CHARS_PER_TOKEN * ratio]));
   lines.push(`The next request as it stands, about ${n(Object.values(next).reduce((sum, x) => sum + x, 0))} tokens:`, ...table(next));
   const results = chat.messages.slice(chat.compaction ? chat.compaction.through : 0).filter((m) => m.role === "tool");
   const cut = results.filter((m) => m.meta?.stub).length;
@@ -1635,14 +1647,14 @@ function supersedeReads(chat) {
 
 /**
  * Cut older large results to one-line stand-ins once the chat's results pass the budget (sticky).
- * Earlier tasks' results are cut past KEEP_RESULTS_TOKENS (or CACHED_KEEP_RESULTS_TOKENS when live detection
- * measures discounted cached prompt tokens). This task's stay whole: cutting them mid-task made models that re-read
- * what was cut go round in circles (an A/B run: 0 of 5 finished, against 5 of 5 left whole, for about the same tokens).
- * Only a runaway task, past IN_TASK_CEILING × the compaction limit, has its oldest results cut; the newest two steps'
- * results are never cut, as the model reads across a step or two.
+ * When prompt caching is active (`cacheDiscount === "on"`), trimming is skipped completely so the prompt prefix stays
+ * byte-for-byte append-only until compaction (mid-prefix stubs bust the KV cache and cost far more than leaving old
+ * results cached). On uncached gateways, earlier tasks' results are cut past KEEP_RESULTS_TOKENS + TRIM_SLACK_TOKENS;
+ * this task's stay whole up to IN_TASK_CEILING × compactAt (cutting mid-task caused re-read loops).
  * @param {Chat} chat @param {number} [compactAt] @param {{cacheDiscount?: string | null}} [options]
  */
 function trim(chat, compactAt = 100_000, options = {}) {
+  if (options?.cacheDiscount === "on") return false;
   const start = chat.compaction ? chat.compaction.through : 0;
   let latest = chat.messages.length - 1;
   while (latest >= start && chat.messages[latest].role === "tool") latest--;
@@ -1655,18 +1667,15 @@ function trim(chat, compactAt = 100_000, options = {}) {
   // What this task read stays whole up to the in-task ceiling (cutting it mid-task makes models read it again).
   const thisTask = new Set(chat.messages.slice(Math.max(start, taskStart(chat))));
   const ceiling = compactAt * IN_TASK_CEILING;
-  const cachedOn = options?.cacheDiscount === "on";
-  const keepBudget = cachedOn ? CACHED_KEEP_RESULTS_TOKENS : KEEP_RESULTS_TOKENS;
-  const slack = cachedOn ? CACHED_TRIM_SLACK_TOKENS : TRIM_SLACK_TOKENS;
   const results = chat.messages.slice(start).filter((m) => m.role === "tool" && !m.meta?.stub);
   const whole = results.reduce((sum, m) => sum + estimate(m.content), 0) * ratio;
-  if (whole <= keepBudget + slack) return false;
+  if (whole <= KEEP_RESULTS_TOKENS + TRIM_SLACK_TOKENS) return false;
   let kept = 0;
   let cut = false;
   for (let index = results.length - 1; index >= 0; index--) {
     const message = results[index];
     kept += estimate(message.content) * ratio;
-    const budget = thisTask.has(message) ? ceiling : keepBudget;
+    const budget = thisTask.has(message) ? ceiling : KEEP_RESULTS_TOKENS;
     const keepLen = message.meta?.keep && String(message.content).endsWith(String(message.meta.keep)) ? String(message.meta.keep).length + 2 : 0;
     if (!fresh.has(message) && kept > budget && message.content.length - keepLen > STUB_MIN_CHARS) {
       message.meta.stub = true;
@@ -1674,6 +1683,19 @@ function trim(chat, compactAt = 100_000, options = {}) {
     }
   }
   return cut;
+}
+
+/** Prompt caching mode setting: "auto" (live detector), "on" (append-only prefix), or "off" (uncached trimming). @param {unknown} value @returns {"auto" | "on" | "off"} */
+function promptCachingOf(value) {
+  const mode = String(value ?? "").trim().toLowerCase();
+  return mode === "on" || mode === "off" ? mode : "auto";
+}
+
+/** Effective cache-discount state combining configured mode and live detected verdict. @param {unknown} mode @param {string | null | undefined} detected @returns {"on" | "off" | null} */
+function effectiveCacheDiscount(mode, detected) {
+  const chosen = promptCachingOf(mode);
+  if (chosen === "on" || chosen === "off") return chosen;
+  return detected === "on" || detected === "off" ? detected : null;
 }
 
 /**
@@ -1981,4 +2003,4 @@ function sleep(ms, signal) {
 }
 
 module.exports = { Engine, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
-  estimateMessages, effortOf, CacheDiscount, discountShare, discountVerdict, KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, CACHED_KEEP_RESULTS_TOKENS, CACHED_TRIM_SLACK_TOKENS, ASSIST_TO_TOOL_TOKENS, COLD_SESSION_TOKENS };
+  estimateMessages, effortOf, promptCachingOf, effectiveCacheDiscount, CacheDiscount, discountShare, discountVerdict, KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, ASSIST_TO_TOOL_TOKENS, COLD_SESSION_TOKENS };

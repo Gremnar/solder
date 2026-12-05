@@ -33,6 +33,7 @@ const SETTINGS = {
   assistSessionBlock: { value: "AssistSessionBlock", kind: "text" },
   modelNames: { value: "ModelNames", kind: "names" },
   effort: { value: "Effort", kind: "choice", choices: ["low", "medium", "high"] },
+  promptCaching: { value: "PromptCaching", kind: "choice", choices: ["auto", "on", "off"] },
   compactAtTokens: { value: "CompactAtTokens", kind: "number" },
   maxRounds: { value: "MaxRounds", kind: "number" },
   assistMaxRounds: { value: "AssistMaxRounds", kind: "number" },
@@ -268,6 +269,8 @@ class Policy {
       },
       /** The user's own value, policy aside (their docs folders, beside the organisation's). @param {string} name @param {any} [fallback] */
       own(name, fallback) { return config.get(name, fallback); },
+      /** Inspect the underlying VS Code setting (to tell whether the user explicitly set a value). @param {string} name */
+      inspect(name) { return typeof /** @type {any} */ (config).inspect === "function" ? /** @type {any} */ (config).inspect(name) : undefined; },
       /** @param {string} name @param {any} value @param {any} [target] */
       update(name, value, target) {
         return policy.locked(name) ? Promise.resolve() : config.update(name, value, target);

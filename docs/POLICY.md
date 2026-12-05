@@ -45,7 +45,8 @@ Solder reads two registry keys, both writable only by administrators:
 | `Rules` | REG_MULTI_SZ | Rules that replace the user's own, one per line. |
 | `OrgRules` | REG_MULTI_SZ | Rules added after the user's own, so they read as the more recent instruction. Users see them in settings but can't change them. |
 | `InstructionFiles` | REG_MULTI_SZ | Workspace files the model follows, one per line, such as `AGENTS.md`. |
-| `CompactAtTokens` | REG_DWORD | When the older part of a chat is summarized (30,000 or more). |
+| `PromptCaching` | REG_SZ | `auto`, `on`, or `off`. `auto` (default): detects discounted prompt caching from gateway rate-limit headers. `on`: keeps Tool-lane prompt prefixes strictly append-only until compaction (no mid-chat trimming, repeat-read stubbing, earlier signature stripping, or earlier image downgrades) and defaults auto-compact to 225,000 tokens unless `CompactAtTokens` is set. `off`: trims aggressively for uncached gateways and defaults auto-compact to 100,000 tokens. |
+| `CompactAtTokens` | REG_DWORD | When the older part of a chat is summarized (30,000 or more). Absent: 225,000 while prompt caching is active, 100,000 otherwise. |
 | `MaxRounds` | REG_DWORD | The most steps with tool calls for one message (1–100). |
 | `AssistMaxRounds` | REG_DWORD | The same limit for chats on an Assist model (1–200). Absent: 60. It's higher by default because an Assist model's tokens aren't billed. |
 | `AssistCarryTokens` | REG_DWORD | How much of a conversation is carried over to an Assist model in one request, in tokens at about four characters each (20,000–900,000). Absent: 200,000. Keep it well inside what your Assist models can hold, and inside the largest request your gateway accepts. |

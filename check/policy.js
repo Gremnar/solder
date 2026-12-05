@@ -25,7 +25,8 @@ async function main() {
   await ext.activate();
   check("activates (with the policy read first)", ext.isActive, `${Date.now() - began} ms`);
   const { policy } = require(path.join(REPO, "src", "policy.js"));
-  const { config } = require(path.join(REPO, "src", "config.js"));
+  const { config, isConfigured } = require(path.join(REPO, "src", "config.js"));
+  const { SolderPanel } = require(path.join(REPO, "src", "panel.js"));
   check("no policy on this PC, and no error", policy.error === "" && policy.names.length === 0, JSON.stringify({ error: policy.error, names: policy.names }));
   const user = vscode.workspace.getConfiguration("solder");
   await user.update("maxRounds", 40, vscode.ConfigurationTarget.Global);
@@ -37,7 +38,60 @@ async function main() {
   check("the user's own value is still there underneath", config().own("maxRounds", 30) === 40);
   await config().update("effort", "high", vscode.ConfigurationTarget.Global);
   check("an unlocked one is", vscode.workspace.getConfiguration("solder").get("effort") === "high");
-  await user.update("maxRounds", undefined, vscode.ConfigurationTarget.Global);
-  await user.update("effort", undefined, vscode.ConfigurationTarget.Global);
-  policy.apply(new Map(), "");
+
+  // PromptCaching policy + dynamic compactAt default (225k active vs 100k off, overridden by explicit CompactAtTokens / user value).
+  const gs = path.join(T, "gs-policy");
+  fs.rmSync(gs, { recursive: true, force: true });
+  const panel = new SolderPanel({ secrets: { get: async () => "", store: async () => {}, delete: async () => {} }, subscriptions: [], extension: ext,
+    globalStorageUri: vscode.Uri.file(gs), storageUri: undefined, extensionUri: ext.extensionUri }, { appendLine() {}, show() {} });
+  const origRefresh = policy.refresh;
+  policy.refresh = async () => false;
+  try {
+    await user.update("promptCaching", undefined, vscode.ConfigurationTarget.Global);
+    await user.update("compactAtTokens", undefined, vscode.ConfigurationTarget.Global);
+    policy.apply(new Map([["promptcaching", "on"]]), "");
+    const onSettings = panel.settings();
+    check("PromptCaching=on locks promptCaching and defaults compactAt to 225,000 when unset",
+      policy.locked("promptCaching") && onSettings.promptCaching === "on" && onSettings.cacheDiscount === "on" && onSettings.compactAt === 225_000 && !isConfigured("compactAtTokens"),
+      JSON.stringify({ locked: policy.locked("promptCaching"), promptCaching: onSettings.promptCaching, cacheDiscount: onSettings.cacheDiscount, compactAt: onSettings.compactAt }));
+    await panel.settingsScreen.open();
+    await panel.settingsScreen.handle({ action: "set", field: "promptCaching", value: "off" });
+    check("locked PromptCaching refuses Settings changes", config().get("promptCaching", "auto") === "on");
+
+    policy.apply(new Map([["promptcaching", "on"], ["compactattokens", 175_000]]), "");
+    const forcedCompact = panel.settings();
+    check("explicit CompactAtTokens policy overrides the 225,000 automatic default",
+      isConfigured("compactAtTokens") && forcedCompact.compactAt === 175_000, String(forcedCompact.compactAt));
+
+    panel.cacheDiscount.state = { value: "on", asOf: "2026-12-04T00:00:00.000Z", how: "test" };
+    policy.apply(new Map([["promptcaching", "off"]]), "");
+    const offSettings = panel.settings();
+    check("PromptCaching=off overrides live detected cache discount and defaults compactAt to 100,000",
+      offSettings.cacheDiscount === "off" && offSettings.compactAt === 100_000, JSON.stringify({ cacheDiscount: offSettings.cacheDiscount, compactAt: offSettings.compactAt }));
+
+    policy.apply(new Map(), "");
+    await panel.settingsScreen.open();
+    await panel.settingsScreen.handle({ action: "set", field: "promptCaching", value: "on" });
+    await panel.settingsScreen.handle({ action: "set", field: "compactAt", value: "160000" });
+    const custom = panel.settings();
+    const valsBefore = await panel.settingsScreen.values();
+    check("user custom compactAt overrides 225k and Settings exposes Reset to auto",
+      custom.compactAt === 160_000 && valsBefore.compactAtCustom === true && valsBefore.compactAtDefault === 225_000 && valsBefore.cacheActive === true,
+      JSON.stringify({ compactAt: custom.compactAt, custom: valsBefore.compactAtCustom, def: valsBefore.compactAtDefault, active: valsBefore.cacheActive }));
+    await panel.settingsScreen.handle({ action: "resetCompactAt" });
+    const resetSettings = panel.settings();
+    const valsAfter = await panel.settingsScreen.values();
+    check("resetCompactAt clears custom override back to automatic 225,000",
+      !isConfigured("compactAtTokens") && resetSettings.compactAt === 225_000 && valsAfter.compactAtCustom === false,
+      JSON.stringify({ compactAt: resetSettings.compactAt, custom: valsAfter.compactAtCustom }));
+    panel.settingsScreen.close();
+  } finally {
+    policy.refresh = origRefresh;
+    await user.update("promptCaching", undefined, vscode.ConfigurationTarget.Global);
+    await user.update("compactAtTokens", undefined, vscode.ConfigurationTarget.Global);
+    await user.update("maxRounds", undefined, vscode.ConfigurationTarget.Global);
+    await user.update("effort", undefined, vscode.ConfigurationTarget.Global);
+    policy.apply(new Map(), "");
+    fs.rmSync(gs, { recursive: true, force: true });
+  }
 }

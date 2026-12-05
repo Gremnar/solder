@@ -5,7 +5,7 @@
  * no truth: it renders the state posted here (rebuilt from the saved chat) plus streamed text.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway, allowChanges, modelAllowed, MODEL_FILTER_BROKEN } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN } = require("./config.js");
 const { laneOf, assistTwin, toolTwin, bestModel } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW, MAX_IMAGE_BYTES, fromDataUrl, keepImage, imageUrl, pruneImages, imageLabel } = require("./images.js");
 const fs = require("node:fs");
@@ -14,7 +14,7 @@ const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { bracesBalance } = require("./paste.js");
 const { createCapture, boundedAppend, boundedText, truncateOutput, formatTerminalText, terminalLabel } = require("./terminal.js");
-const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf } = require("./engine.js");
+const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf, promptCachingOf, effectiveCacheDiscount, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
@@ -233,6 +233,7 @@ class SolderPanel {
       raiseEmbedBudget: () => this.tools.raiseEmbedBudget(),
       clearEmbedRaise: () => this.tools.embedBudget().raiseToday(null),
       instructions: () => this.instructionsStatus(), openInstructions: () => this.openInstructions(), refreshModels: () => this.refreshModels(),
+      cacheDiscount: () => this.cacheDiscount?.state ?? null,
       visible: () => this.view?.visible !== false }, () => this.post());
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     this.statusBar.command = "solder.focus";
@@ -266,7 +267,7 @@ class SolderPanel {
         const modelsChanged = connChanged || ["modelFilter", "modelNames"].some((k) => event.affectsConfiguration(`solder.${k}`));
         if (connChanged) { this._client = null; this.cacheDiscount = this._loadCacheDiscount(); }
         if (modelsChanged) this.refreshModels();
-        else if (["readOnly", "model", "effort", "toolModels", "assistModels"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
+        else if (["readOnly", "model", "effort", "toolModels", "assistModels", "promptCaching", "compactAtTokens"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
           this.settingsScreen.syncModels();
           this.post();
         }
@@ -1440,10 +1441,14 @@ class SolderPanel {
   settings() {
     const config = solderSettings();
     const lanes = { toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String) };
+    const promptCaching = promptCachingOf(config.get("promptCaching", "auto"));
+    const cacheDiscount = effectiveCacheDiscount(promptCaching, this.cacheDiscount?.state?.value ?? null);
+    const compactAtDefault = cacheDiscount === "on" ? CACHED_COMPACT_AT_TOKENS : DEFAULT_COMPACT_AT_TOKENS;
+    const compactAtRaw = isConfigured("compactAtTokens") ? config.get("compactAtTokens", compactAtDefault) : compactAtDefault;
     return { model: config.get("model", ""), effort: effortOf(config.get("effort", "low")), modelLocked: policy.locked("model"), effortLocked: policy.locked("effort"),
       // Held to their ranges here too, not only in the Settings form: a value from anywhere else can't make one task
       // run without end, or stop a chat ever being summarised.
-      compactAt: clamp(config.get("compactAtTokens", 100_000), 30_000, 2_000_000, 100_000), maxRounds: Math.round(clamp(config.get("maxRounds", 30), 1, 100, 30)),
+      compactAt: clamp(compactAtRaw, 30_000, 2_000_000, compactAtDefault), maxRounds: Math.round(clamp(config.get("maxRounds", 30), 1, 100, 30)),
       // The Assist lane's own: more steps a message (its tokens aren't billed), and how much a carry-over holds.
       assistMaxRounds: Math.round(clamp(config.get("assistMaxRounds", 60), 1, 200, 60)), assistCarryTokens: Math.round(clamp(config.get("assistCarryTokens", 200_000), 20_000, 900_000, 200_000)),
       toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String), assistSessionBlock: String(config.get("assistSessionBlock", "") || ""),
@@ -1452,7 +1457,7 @@ class SolderPanel {
       hasDocs: this.tools.docsFolders().length > 0, hasGit: this.tools.hasGit(),
       // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
       assistTwinOf: (/** @type {string} */ model) => laneOf(model, lanes) === "tool" ? this.laneTarget(model, "assist", lanes) : "",
-      cacheDiscount: this.cacheDiscount?.state?.value ?? null };
+      promptCaching, cacheDiscount };
   }
 
   /** Load persisted cache-discount verdict for the currently configured gateway (resetting if gateway changed). */
@@ -2544,25 +2549,27 @@ class SolderPanel {
   /** What support needs to know, with nothing private: versions, the shape of the settings, the recent log. */
   diagnostics() {
     const config = solderSettings();
+    const settings = this.settings();
     const docs = this.tools.docsState();
     const skills = this.tools.skills();
     let backups = 0;
     try { backups = this.tools.pruneBackups(Infinity).bytes; } catch { /* none */ }
+    const detected = this.cacheDiscount?.state ? `${this.cacheDiscount.state.value} (${this.cacheDiscount.state.how})` : "not measured yet";
     return [
       `Solder ${this.context.extension?.packageJSON?.version ?? ""} · VS Code ${vscode.version} · ${process.platform} ${process.arch} · node ${process.versions.node}`,
       `Organization policy: ${policy.error ? "couldn't be read" : policy.names.length ? policy.names.join(", ") : "none"}` +
         (policy.problems.length ? ` · not used: ${policy.problems.join("; ")}` : ""),
       `Endpoint set: ${config.get("endpoint", "") ? "yes" : "no"} · key saved: ${this._key ? "yes" : "no"} · models listed: ${this.models.length}` +
         (this.modelsProblem ? ` · models problem: ${this.modelsProblem === "setup" ? "not set up" : this.modelsProblem}` : ""),
-      `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${effortOf(this.chat.effort || config.get("effort", "low"))} · compact at: ${config.get("compactAtTokens", 100000)} · max rounds: ${config.get("maxRounds", 30)}`,
-      `Cache discount: ${this.cacheDiscount?.state ? `${this.cacheDiscount.state.value} (${this.cacheDiscount.state.how})` : "not measured yet"}`,
+      `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${effortOf(this.chat.effort || config.get("effort", "low"))} · compact at: ${settings.compactAt} · max rounds: ${settings.maxRounds}`,
+      `Prompt caching: ${settings.promptCaching} (active: ${settings.cacheDiscount ?? "off"} · detected: ${detected})`,
       `Docs: ${docs.folders} folder(s), ${docs.indexed} files indexed${docs.active ? ", indexing" : ""}${docs.available ? "" : ", no SQLite"} · backups: ${(backups / 1024 ** 2).toFixed(1)} MB`,
       `Skills: ${this.tools.skillsFolders().length} folder(s), ${skills.length} found, ${this.skillsOffered(this.projectOf(this.chat)?.path || "").length} offered, ${offNames(config.get("skillsOff", [])).length} switched off` +
         (skills.some((skill) => skill.problem) ? `, ${skills.filter((skill) => skill.problem).length} with a problem` : ""),
       `This chat: ${this.chat.messages.length} messages, ${this.chat.usage.tokens} tokens, token ratio ${(this.chat.tokenRatio || 1).toFixed(2)}${this.chat.compaction ? ", compacted" : ""}`,
       "",
       // Numbers only, by kind: what the chat's tokens carried, so the biggest cost is plain.
-      ...tokenReport(this.chat, systemPrompt(this.promptContext()), toolDefinitions(readOnly(), this.tools.docsFolders().length > 0, this.tools.hasGit())),
+      ...tokenReport(this.chat, systemPrompt(this.promptContext()), toolDefinitions(readOnly(), this.tools.docsFolders().length > 0, this.tools.hasGit()), { cacheDiscount: settings.cacheDiscount }),
       "",
       "Recent log:",
       ...this.log.recent(200),

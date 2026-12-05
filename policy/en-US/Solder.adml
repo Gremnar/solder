@@ -85,8 +85,17 @@ Enabled: these folders' skills are offered to every user. Users see them in Sett
       <string id="InstructionFiles">Instruction files</string>
       <string id="InstructionFiles_Help">File names in the workspace the model follows, one per line, for example AGENTS.md. Plain names only.</string>
 
+      <string id="PromptCaching">Prompt caching</string>
+      <string id="PromptCaching_Help">Controls whether Tool-lane chats preserve an immutable append-only prompt prefix for discounted prompt caching or trim earlier tool results for uncached gateways.
+
+Auto: detects cache discounts from your gateway's rate-limit headers (default).
+On: skips mid-chat trimming, repeat-read stubbing, earlier signature stripping, and earlier image downgrades so prompt prefixes stay cached until compaction, and defaults auto-compact to 225,000 tokens (unless Compact at tokens is set).
+Off: trims earlier tool results aggressively and defaults auto-compact to 100,000 tokens.</string>
+      <string id="PromptCaching_Auto">Auto (detect from gateway)</string>
+      <string id="PromptCaching_On">On (preserve prompt cache, 225k auto-compact)</string>
+      <string id="PromptCaching_Off">Off (trim uncached prompts, 100k auto-compact)</string>
       <string id="CompactAtTokens">Compact at tokens</string>
-      <string id="CompactAtTokens_Help">When the older part of a chat is summarized to save tokens (30,000 or more).</string>
+      <string id="CompactAtTokens_Help">When the older part of a chat is summarized (30,000 or more). When not configured, Solder automatically uses 225,000 tokens while prompt caching is active and 100,000 tokens otherwise.</string>
       <string id="MaxRounds">Max rounds</string>
       <string id="MaxRounds_Help">The most steps with tool calls for one message (1 to 100).</string>
       <string id="AssistMaxRounds">Assist max rounds</string>
@@ -131,6 +140,7 @@ Not configured: notifications are on by default and each user can turn them off 
       <presentation id="Rules"><multiTextBox refId="Rules">Rules, one per line:</multiTextBox></presentation>
       <presentation id="OrgRules"><multiTextBox refId="OrgRules">Rules, one per line:</multiTextBox></presentation>
       <presentation id="InstructionFiles"><multiTextBox refId="InstructionFiles">File names, one per line:</multiTextBox></presentation>
+      <presentation id="PromptCaching"><dropdownList refId="PromptCaching" noSort="true" defaultItem="0">Prompt caching:</dropdownList></presentation>
       <presentation id="CompactAtTokens"><decimalTextBox refId="CompactAtTokens" defaultValue="100000">Tokens:</decimalTextBox></presentation>
       <presentation id="EmbedTokensPerMinute"><decimalTextBox refId="EmbedTokensPerMinute" defaultValue="250000">Tokens a minute:</decimalTextBox></presentation>
       <presentation id="EmbedDailyBudget"><decimalTextBox refId="EmbedDailyBudget" defaultValue="250000">Tokens a day:</decimalTextBox></presentation>

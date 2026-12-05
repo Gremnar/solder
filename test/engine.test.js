@@ -1467,8 +1467,21 @@ test("audit fixes: unclosed turns keep Tool signatures / fold Assist calls, mult
   assert.equal(undoneChat.messages.find((m) => m.tool_call_id === "e1")?.meta.stub, undefined);
 });
 
-test("CacheDiscount live detection (single complete reply, streamed stretch, concurrent-client guard) and adaptive trim()", () => {
-  const { CacheDiscount, discountShare, discountVerdict, KEEP_RESULTS_TOKENS, CACHED_KEEP_RESULTS_TOKENS } = require("../src/engine.js");
+test("CacheDiscount live detection (single complete reply, streamed stretch, concurrent-client guard) and promptCaching mode", () => {
+  const { CacheDiscount, discountShare, discountVerdict, promptCachingOf, effectiveCacheDiscount,
+    KEEP_RESULTS_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS } = require("../src/engine.js");
+  assert.equal(DEFAULT_COMPACT_AT_TOKENS, 100_000);
+  assert.equal(CACHED_COMPACT_AT_TOKENS, 225_000);
+  assert.equal(promptCachingOf("on"), "on");
+  assert.equal(promptCachingOf("OFF"), "off");
+  assert.equal(promptCachingOf("auto"), "auto");
+  assert.equal(promptCachingOf("bogus"), "auto");
+  assert.equal(effectiveCacheDiscount("on", "off"), "on");
+  assert.equal(effectiveCacheDiscount("off", "on"), "off");
+  assert.equal(effectiveCacheDiscount("auto", "on"), "on");
+  assert.equal(effectiveCacheDiscount("auto", "off"), "off");
+  assert.equal(effectiveCacheDiscount("auto", null), null);
+
   assert.ok(discountShare(10_000, 1_900, 9_000) > 0.8);
   assert.equal(discountVerdict(0.9), "on");
   assert.equal(discountVerdict(0.05), "off");
@@ -1503,23 +1516,98 @@ test("CacheDiscount live detection (single complete reply, streamed stretch, con
   assert.equal(shared.record(5_000, 0, { bucket: "tokens-day", remaining: 690_000 }), null);
   assert.equal(shared.state?.value, "on");
 
-  // 4. Adaptive trim(): ~20k tokens of earlier results (> 12k+2k uncached, < 30k+10k cached) trims only when discount !== "on".
+  // 4. trim() skips completely when cacheDiscount === "on" (even > 60k tokens of earlier results), while trimming when off/unknown.
   const makeChat = () => {
     const c = Engine.newChat();
-    const chunk = "A".repeat(40_000); // ~10,000 tokens
+    const chunk = "A".repeat(80_000); // ~20,000 tokens each -> 60k tokens across 3 results
     c.messages.push(
       { role: "user", content: "turn 1" },
-      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.js"}' } }, { id: "c2", type: "function", function: { name: "read_file", arguments: '{"path":"b.js"}' } }] },
+      { role: "assistant", content: "", tool_calls: [
+        { id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.js"}' } },
+        { id: "c2", type: "function", function: { name: "read_file", arguments: '{"path":"b.js"}' } },
+        { id: "c3", type: "function", function: { name: "read_file", arguments: '{"path":"c.js"}' } },
+      ] },
       { role: "tool", tool_call_id: "c1", content: chunk, meta: { name: "read_file", summary: "Read a.js" } },
       { role: "tool", tool_call_id: "c2", content: chunk, meta: { name: "read_file", summary: "Read b.js" } },
+      { role: "tool", tool_call_id: "c3", content: chunk, meta: { name: "read_file", summary: "Read c.js" } },
       { role: "assistant", content: "Done 1." },
       { role: "user", content: "turn 2" },
     );
     return c;
   };
-  assert.ok(KEEP_RESULTS_TOKENS < 20_000 && CACHED_KEEP_RESULTS_TOKENS > 20_000);
+  assert.ok(KEEP_RESULTS_TOKENS < 20_000);
   const uncachedChat = makeChat();
-  assert.equal(trim(uncachedChat, 100_000, { cacheDiscount: "off" }), true, "uncached gateway trims 20k earlier results");
+  assert.equal(trim(uncachedChat, 100_000, { cacheDiscount: "off" }), true, "uncached gateway trims 60k earlier results");
+  const unknownChat = makeChat();
+  assert.equal(trim(unknownChat, 100_000, { cacheDiscount: null }), true, "unknown gateway trims 60k earlier results");
   const cachedChat = makeChat();
-  assert.equal(trim(cachedChat, 100_000, { cacheDiscount: "on" }), false, "discounted-cache gateway keeps 20k earlier results for prefix reuse");
+  assert.equal(trim(cachedChat, 225_000, { cacheDiscount: "on" }), false, "active prompt caching never trims earlier results mid-prefix");
+  assert.ok(cachedChat.messages.filter((m) => m.role === "tool").every((m) => !m.meta?.stub));
+});
+
+test("append-only prompt caching keeps earlier prefix byte-for-byte identical across turns and skips supersedeReads", async () => {
+  const { breakdown } = require("../src/engine.js");
+  // 1. outbound() + breakdown(): preserve thought_signatures, full-detail images, and writtenOver text when cacheDiscount === "on".
+  const chat = Engine.newChat();
+  const sig = { google: { thought_signature: "sig-turn-1-abcdef" } };
+  const img = { file: "pic.png", name: "pic.png" };
+  const imgUrl = () => "data:image/png;base64,AAAA";
+  chat.messages.push(
+    { role: "user", content: "Turn 1 with screenshot", meta: { images: [img] } },
+    { role: "assistant", content: "", tool_calls: [{ id: "t1", type: "function", function: { name: "read_file", arguments: '{"path":"a.js"}' }, extra_content: sig }] },
+    { role: "tool", tool_call_id: "t1", content: "old file text", meta: { name: "read_file", summary: "Read a.js", stub: true, writtenOver: true } },
+    { role: "assistant", content: "Turn 1 answer." },
+  );
+  const turn1Cached = outbound(chat, "SYS", imgUrl, { cacheDiscount: "on" });
+  chat.messages.push({ role: "user", content: "Turn 2 follow-up" });
+  const turn2Cached = outbound(chat, "SYS", imgUrl, { cacheDiscount: "on" });
+  const turn2Uncached = outbound(chat, "SYS", imgUrl, { cacheDiscount: "off" });
+
+  // Every message sent before Turn 2 is byte-for-byte identical under prompt caching.
+  assert.equal(JSON.stringify(turn2Cached.slice(0, turn1Cached.length)), JSON.stringify(turn1Cached),
+    "prompt caching preserves exact prefix JSON across turn boundary");
+  assert.deepEqual(turn2Cached[2].tool_calls[0].extra_content, sig, "thought_signature preserved under prompt caching");
+  assert.equal(turn2Cached[1].content[1].image_url.detail, undefined, "image stays full detail under prompt caching");
+  assert.equal(turn2Cached[3].content, turn1Cached[3].content, "writtenOver wording stays identical across turn boundary");
+
+  // Uncached mode still shrinks all three to save prompt tokens.
+  assert.equal(turn2Uncached[2].tool_calls[0].extra_content, undefined, "uncached mode strips earlier thought_signature");
+  assert.equal(turn2Uncached[1].content[1].image_url.detail, "low", "uncached mode downgrades earlier image to low detail");
+  assert.notEqual(turn2Uncached[3].content, turn1Cached[3].content, "uncached mode falls back writtenOver to plain stub on new turn");
+
+  // breakdown() reflects preserved signatures and full-detail images when cacheDiscount === "on".
+  const bdCached = breakdown(chat, "SYS", [], { cacheDiscount: "on" });
+  const bdUncached = breakdown(chat, "SYS", [], { cacheDiscount: "off" });
+  assert.ok(bdCached.signatures > 0 && bdUncached.signatures === 0, "breakdown counts preserved signatures only when cached");
+  assert.ok(bdCached.images > bdUncached.images, "breakdown counts full-detail images when cached vs low-detail when uncached");
+
+  // 2. Engine._batch() skips supersedeReads() when cacheDiscount === "on", but still supersedes when "off".
+  const big = "X".repeat(2000);
+  const runRepeatRead = async (/** @type {"on" | "off"} */ cacheDiscount) => {
+    const client = fakeClient([
+      { calls: [call("r1", "read_file", { path: "a.js" })], usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 } },
+      { calls: [call("r2", "read_file", { path: "a.js" })], usage: { prompt_tokens: 700, completion_tokens: 20, total_tokens: 720 } },
+      { content: "All done.", usage: { prompt_tokens: 800, completion_tokens: 20, total_tokens: 820 } },
+    ]);
+    const host = fakeHost({ tools: { read_file: () => ({ output: big, summary: "Read a.js · 100 lines" }) } });
+    const c = Engine.newChat();
+    c.titleSource = "user";
+    const events = [];
+    await engine(client, host, events, { compactAt: 225_000, maxRounds: 10, cacheDiscount }).ask(c, "read a.js twice");
+    assert.ok(events.some((e) => e.type === "done"), "run completed cleanly");
+    return { chat: c, sent: client.sent };
+  };
+  const cachedRun = await runRepeatRead("on");
+  const uncachedRun = await runRepeatRead("off");
+  const firstReadCached = cachedRun.chat.messages.find((m) => m.tool_call_id === "r1");
+  const firstReadUncached = uncachedRun.chat.messages.find((m) => m.tool_call_id === "r1");
+  assert.ok(firstReadCached && firstReadUncached, "both runs recorded r1 tool result");
+  assert.equal(firstReadCached.meta?.stub, undefined, "active prompt caching skips supersedeReads()");
+  assert.equal(firstReadUncached.meta?.stub, true, "uncached mode supersedes duplicate read");
+  // Every request's prefix in the cached run is strictly append-only over the previous request.
+  assert.equal(cachedRun.sent.length, 3);
+  assert.equal(JSON.stringify(cachedRun.sent[2].slice(0, cachedRun.sent[1].length)), JSON.stringify(cachedRun.sent[1]),
+    "multi-step cached run sends strictly append-only messages");
+  assert.notEqual(JSON.stringify(uncachedRun.sent[2].slice(0, uncachedRun.sent[1].length)), JSON.stringify(uncachedRun.sent[1]),
+    "uncached run mutated earlier tool message to a stand-in");
 });

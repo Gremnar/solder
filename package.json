@@ -117,8 +117,15 @@
         "solder.effort": { "scope": "application", "type": "string", "enum": ["low", "medium", "high"], "default": "low", "order": 5,
           "enumDescriptions": ["Quick answers (the default).", "More thought.", "Much more thought: slower, and uses significantly more tokens."],
           "description": "How hard new chats think (reasoning_effort)." },
+        "solder.promptCaching": { "scope": "application", "type": "string", "enum": ["auto", "on", "off"], "default": "auto", "order": 5.5,
+          "enumDescriptions": [
+            "Detect from your gateway's rate-limit headers whether cached prompt tokens are discounted (the default).",
+            "Optimize for discounted prompt caching: keep the prompt prefix strictly append-only until compaction (no mid-chat trimming, signature stripping, or image downgrades) and default auto-compact to 225,000 tokens.",
+            "Optimize for uncached gateways: aggressively trim earlier tool results, supersede repeat reads, strip earlier thought signatures, downgrade earlier images, and default auto-compact to 100,000 tokens."
+          ],
+          "markdownDescription": "Controls whether Tool-lane chats preserve an immutable append-only prompt prefix for discounted prompt caching (`on`), trim aggressively for uncached gateways (`off`), or detect cache discounts automatically from gateway rate-limit headers (`auto`)." },
         "solder.compactAtTokens": { "scope": "application", "type": "number", "default": 100000, "minimum": 30000, "order": 6,
-          "description": "Summarise the older part of a chat once it passes this many tokens. Every step resends the whole chat, so lower costs less." },
+          "markdownDescription": "Summarise the older part of a chat once it passes this many tokens. When left unset, Solder automatically compacts at **225,000** tokens while prompt caching is active and **100,000** tokens otherwise. Set a custom value (30,000 or more) to override." },
         "solder.maxRounds": { "scope": "application", "type": "number", "default": 30, "minimum": 1, "maximum": 100, "order": 7,
           "description": "The most replies with tool calls for one message." },
         "solder.assistMaxRounds": { "scope": "application", "type": "number", "default": 60, "minimum": 1, "maximum": 200, "order": 7.1,

@@ -164,7 +164,8 @@ Embedding the same docs on every PC spends the same tokens each time, against a 
 | `solder.modelFilter` | "" | a regex: only models matching it are offered (for example, only tool-capable ones) |
 | `solder.modelNames` | {} | `{ "<id>": "<short name>" }` for the picker. Deployments set this privately or by policy |
 | `solder.effort` | "low" | per chat in the picker (`low`, `medium`, `high`); legacy `"default"` maps to `"low"` |
-| `solder.compactAtTokens` | 100,000 | 30,000 at least; see Decisions |
+| `solder.promptCaching` | "auto" | `auto` (detect from gateway rate-limit headers), `on` (append-only prefix until compaction; default compact at 225,000), or `off` (aggressive uncached trimming; default compact at 100,000) |
+| `solder.compactAtTokens` | 100,000 (225,000 when caching is active) | 30,000 at least; when left unset, follows `solder.promptCaching` automatically; see Decisions |
 | `solder.rules` | "" | plain lines added to the system prompt |
 | `solder.instructionFiles` | ["AGENTS.md"] | |
 | `solder.docsFolders` | [] | per user (scope `machine`): paths, or `{path, about}`. The setting's description lists the file types that are searched. Also set with **Use as Solder docs** on a folder in the Explorer |
