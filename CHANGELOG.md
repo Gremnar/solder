@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 (2026-12-05)
+
+*Milestone release marking true prompt-cache usage across the Tool lane (append-only prefixes, per-epoch pinning, warm compaction, warm `/fork` / `/plan` / `/review`, cache hit telemetry, and automatic `225k` compaction / `50` round defaults), alongside Terminal Bridge, the composer header bar, and multi-million-token chat performance landed across `0.3.25`–`0.4.0`.*
+
+- **Semantic `symbols` references polish (`SIM-026`).**
+  - **Live buffer previews everywhere:** `symbols` (`references` and `definitions`) now resolves preview lines from live VS Code documents — including unsaved edits — across the workspace, per-chat scratch folders, configured docs/skills folders, and attached files (fixing blank dangling colons on scratch-file hits). When a hit lies outside readable roots or cannot be read, Solder reports `(outside the workspace …)` or `(preview unavailable)` explicitly instead of an empty trailing colon.
+  - **Declaration vs. reference labels:** `references` now queries VS Code's definition provider in parallel with the reference provider, tagging matched sites as `[declaration]` and other hits as `[reference]` under a neutral `name — N locations in M files` summary so the model can tell where a symbol is declared and how it is used in one turn without follow-up reads.
+- **Clickable scratch file links & right-click `Save copy to…`.**
+  - **Open scratch links directly from chat:** Clicking or right-clicking `scratch/<file>`, `scratch/<chatId>/<file>`, or a bare scratch filename in chat messages now resolves against the shown chat's scratch folder (after checking the workspace first, with symlink-safe containment blocking `../` traversal).
+  - **`Save copy to…` in the file link menu:** Right-clicking any workspace or scratch file link in chat now includes **Save copy to…**, defaulting the native Save dialog to the chat's working folder and saving the live editor buffer (including unsaved edits) when open, or copying the file bytes directly from disk.
+
 ## 0.3.27 (2026-12-05)
 
 - **Long-chat UI & save performance (multi-compaction / multi-million-token chats).**
