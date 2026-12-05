@@ -38,7 +38,7 @@ class WorkspaceEdit {
 function openDoc(full) {
   const doc = {
     uri: uriOf(full), languageId: LANGUAGES[path.extname(full).toLowerCase()] ?? "plaintext", isDirty: false, eol: 1, text: fs.readFileSync(full, "utf8"),
-    lineCount: 0,
+    get lineCount() { return this.text.split("\n").length; },
     getText() { return this.text; },
     lineAt(/** @type {number} */ i) { return { text: this.text.split("\n")[i] }; },
     positionAt(/** @type {number} */ offset) { return offset; },
@@ -547,6 +547,61 @@ test("Phase 6: references dedup beyond 100 & doc filter, problems file-only erro
   } finally {
     vscodeStub.languages.getDiagnostics = origGetDiag;
     vscodeStub.workspace.findFiles = origFindFiles;
+    done();
+  }
+});
+
+test("SIM-026: symbols references previews scratch/attached/live buffers, labels [declaration] vs [reference], and avoids dangling colons", async () => {
+  const { ws, tools, done } = workspace("sim026-refs");
+  const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-scratch-"));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-outside-"));
+  try {
+    /** @type {any} */ (tools)._rg = null;
+    tools.scratchDir = scratchDir;
+    const signal = AbortSignal.timeout(15_000);
+
+    // 1. Scratch file: mayRead allows scratch, previews load live, and [declaration]/[reference] labels apply when defLocs identifies the declaration.
+    const probePath = path.join(scratchDir, "solder-probe.js");
+    fs.writeFileSync(probePath, "function twice(n) {\n  return n * 2;\n}\n\nconst sample = twice(3);\n");
+    assert.equal(tools.mayRead(probePath), true, "mayRead allows chat scratch folder");
+    const probeUri = uriOf(probePath);
+    const hits = [
+      { uri: probeUri, range: { start: { line: 0, character: 9 } } },
+      { uri: probeUri, range: { start: { line: 4, character: 15 } } },
+    ];
+    const defs = [{ uri: probeUri, range: { start: { line: 0, character: 9 } } }];
+    const labelled = await tools.references("twice", hits, signal, defs);
+    assert.match(labelled.output, /twice — 2 locations in 1 file \(1 declaration, 1 reference\):/);
+    assert.match(labelled.output, /:1 \[declaration\]: function twice\(n\) \{/);
+    assert.match(labelled.output, /:5 \[reference\]: const sample = twice\(3\);/);
+
+    // 2. Neutral format (no guessed labels) when definition provider returns no matching declaration.
+    const neutral = await tools.references("twice", hits, signal, []);
+    assert.match(neutral.output, /twice — 2 locations in 1 file:/);
+    assert.doesNotMatch(neutral.output, /\[declaration\]|\[reference\]/, "never guesses labels without semantic definitions");
+    assert.match(neutral.output, /:1: function twice\(n\) \{/);
+    assert.match(neutral.output, /:5: const sample = twice\(3\);/);
+
+    // 3. Unapproved outside file shows outsideNotShown (no dangling colon, no content leak); attached outside file shows preview; missing line shows previewUnavailable.
+    const secretPath = path.join(outsideDir, "secret.js");
+    fs.writeFileSync(secretPath, "const secret = twice(7);\n");
+    assert.equal(tools.mayRead(secretPath), false, "unapproved outside file stays blocked");
+    const mixed = await tools.references("twice", [
+      { uri: uriOf(secretPath), range: { start: { line: 0, character: 15 } } },
+      { uri: probeUri, range: { start: { line: 99, character: 0 } } },
+    ], signal, []);
+    assert.match(mixed.output, /secret\.js:1: \(outside the workspace/);
+    assert.ok(!mixed.output.includes("twice(7)"), "never leaks unapproved outside file line");
+    assert.match(mixed.output, /solder-probe\.js:100: \(preview unavailable\)/, "out-of-range line reports preview unavailable rather than dangling colon");
+
+    // Attached outside file is readable via mayRead.
+    tools.attached.add(path.resolve(secretPath).toLowerCase());
+    assert.equal(tools.mayRead(secretPath), true, "mayRead allows explicitly attached file");
+    const withAttached = await tools.references("twice", [{ uri: uriOf(secretPath), range: { start: { line: 0, character: 15 } } }], signal, []);
+    assert.match(withAttached.output, /secret\.js:1: const secret = twice\(7\);/);
+  } finally {
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
     done();
   }
 });

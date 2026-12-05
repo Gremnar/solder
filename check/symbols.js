@@ -92,4 +92,41 @@ async function main() {
   const stDef = await tools.symbols({ name: "FB_Motor", path: "sym/motor.scl" }, signal);
   log("text definition:", stDef.summary, Date.now() - started, "ms\n" + stDef.output);
   check("its definition by text, not waited for again", /By Solder's outline of the text/.test(stDef.output) && /7\tEND_FUNCTION_BLOCK/.test(stDef.output) && Date.now() - started < 2000);
+
+  // SIM-026 acceptance test: create a function + one caller, edit the caller's argument WITHOUT saving, then ask for
+  // references — verify ONE response shows [declaration] and the live unsaved [reference] argument in BOTH workspace and scratch.
+  const runLiveRefCheck = async (label, symName, filePath, queryPath, updatedArg) => {
+    fs.writeFileSync(filePath, `function ${symName}(n) {\n  return n * 2;\n}\n\nconst sample = ${symName}(3);\n`);
+    const doc = await vscode.workspace.openTextDocument(filePath);
+    const editor = await vscode.window.showTextDocument(doc);
+    await editor.edit((eb) => {
+      const line = doc.lineAt(4).text;
+      const needle = `${symName}(3)`;
+      const idx = line.indexOf(needle);
+      eb.replace(new vscode.Range(4, idx, 4, idx + needle.length), `${symName}(${updatedArg})`);
+    });
+    // Wait briefly for TypeScript/JS language service to index the unsaved buffer.
+    let res = null;
+    for (let i = 0; i < 15; i++) {
+      res = await tools.symbols({ path: queryPath, name: symName, find: "references" }, signal);
+      if (res && /\[declaration\]/.test(res.output) && res.output.includes(`${symName}(${updatedArg})`)) break;
+      await sleep(500);
+    }
+    log(`live refs (${label}):`, res?.summary, "\n" + (res?.output || ""));
+    check(`SIM-026 (${label}): unsaved reference preview shows [declaration] and live unsaved caller argument`,
+      !!doc.isDirty
+        && !!res
+        && new RegExp(`${symName} — 2 locations in 1 file \\(1 declaration, 1 reference\\)`).test(res.output)
+        && new RegExp(`:1 \\[declaration\\]: function ${symName}\\(n\\) \\{`).test(res.output)
+        && new RegExp(`:5 \\[reference\\]: const sample = ${symName}\\(${updatedArg}\\);`).test(res.output),
+      res?.output || "no result");
+    await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+  };
+
+  await runLiveRefCheck("workspace", "twice", path.join(ws, "sym", "live-probe.js"), "sym/live-probe.js", 42);
+  const scratchDir = path.join(T, "scratch-sym");
+  fs.mkdirSync(scratchDir, { recursive: true });
+  tools.scratchDir = scratchDir;
+  const scratchProbe = path.join(scratchDir, "solder-probe.js");
+  await runLiveRefCheck("scratch", "triple", scratchProbe, scratchProbe, 99);
 }

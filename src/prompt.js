@@ -313,10 +313,15 @@ change was undone in the editor too. Read it again before trying anything else.`
     `${name} doesn't appear in ${file} as a whole word, so the whole workspace was looked in instead:`,
   definitions: (/** @type {string} */ name, /** @type {number} */ count) =>
     `${name} is defined in ${count === 1 ? "one place" : `${count} places`}:`,
-  references: (/** @type {string} */ name, /** @type {number} */ count, /** @type {number} */ files) =>
-    `${name} is used in ${count.toLocaleString("en-US")} place${count === 1 ? "" : "s"} in ${files} file${files === 1 ? "" : "s"}:`,
+  references: (/** @type {string} */ name, /** @type {number} */ count, /** @type {number} */ files, /** @type {number} */ declarations = 0) => {
+    const base = `${name} — ${count.toLocaleString("en-US")} location${count === 1 ? "" : "s"} in ${files} file${files === 1 ? "" : "s"}`;
+    if (declarations <= 0) return `${base}:`;
+    const refs = Math.max(0, count - declarations);
+    return `${base} (${declarations.toLocaleString("en-US")} declaration${declarations === 1 ? "" : "s"}, ${refs.toLocaleString("en-US")} reference${refs === 1 ? "" : "s"}):`;
+  },
   referencesCapped: (/** @type {number} */ more) =>
     `(${more.toLocaleString("en-US")} more left out; narrow it down with search and a glob if you need them)`,
+  previewUnavailable: "(preview unavailable)",
   definitionCut: "(the rest of it is left out; read a range for more)",
   noLanguageHits: (/** @type {string} */ name) => `VS Code's language support found nothing for ${name} (it may not cover \
 this kind of file, or may still be starting). Whole-word text matches instead, which can include comments, strings \

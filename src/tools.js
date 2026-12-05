@@ -694,19 +694,26 @@ class WorkspaceTools {
       const elsewhere = await this.symbols({ name, find }, signal);
       return { ...elsewhere, output: RESULTS.notInFile(name, file.shown) + "\n\n" + elsewhere.output };
     }
-    const command = find === "definition" ? "vscode.executeDefinitionProvider" : "vscode.executeReferenceProvider";
-    const found = locations(await deadline(vscode.commands.executeCommand(command, document.uri, position), LOOKUP_MS));
+    if (find === "definition") {
+      const found = locations(await deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS));
+      if (!found.length) return this.textFallback(name, find, signal);
+      return this.definitions(name, found, document);
+    }
+    const [rawRefs, rawDefs] = await Promise.all([
+      deadline(vscode.commands.executeCommand("vscode.executeReferenceProvider", document.uri, position), LOOKUP_MS),
+      deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS).catch(() => []),
+    ]);
+    const found = locations(rawRefs);
     if (!found.length) return this.textFallback(name, find, signal);
-    if (find === "definition") return this.definitions(name, found);
-    const uses = await this.references(name, found, signal);
+    const uses = await this.references(name, found, signal, locations(rawDefs, true), document);
     return others.length ? { ...uses, output: uses.output + "\n\n" + RESULTS.alsoDefined(name, others) } : uses;
   }
 
-  /** A file the model may see without asking: in the workspace, a docs folder or a skills folder (as read_file's approval). @param {string} full */
+  /** A file the model may see without asking: in the workspace, this chat's scratch folder, a docs/skills folder, or an attached file (as read_file's approval). @param {string} full */
   mayRead(full) {
     let file;
     try { file = this.resolve(full); } catch { return false; }
-    return file.inside || this.inReferenceFolder(file.full);
+    return file.inside || this.inScratch(file.full) || this.inReferenceFolder(file.full) || this.attached.has(file.full.toLowerCase());
   }
 
   /** The docs and skills folders: places set up by you or your organisation, which the model reads without asking. */
@@ -721,14 +728,17 @@ class WorkspaceTools {
   }
 
   /** Definitions with their code (the whole symbol when VS Code knows its extent, capped). */
-  async definitions(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found) {
+  async definitions(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found, /** @type {vscode.TextDocument | null} */ originDoc = null) {
     const blocks = [];
     for (const place of found.slice(0, MAX_DEFINITIONS)) {
       const shown = this.shown(place.uri.fsPath);
       if (place.uri.scheme !== "file") { blocks.push(`${shown} ${place.range.start.line + 1}`); continue; }
-      if (!this.mayRead(place.uri.fsPath)) { blocks.push(`${shown} ${place.range.start.line + 1} ` + RESULTS.outsideNotShown); continue; }
-      let document;
-      try { document = await vscode.workspace.openTextDocument(place.uri); } catch { blocks.push(`${shown} ${place.range.start.line + 1}`); continue; }
+      const sameOrigin = sameFileUri(place.uri, originDoc?.uri);
+      if (!sameOrigin && !this.mayRead(place.uri.fsPath)) { blocks.push(`${shown} ${place.range.start.line + 1} ` + RESULTS.outsideNotShown); continue; }
+      let document = sameOrigin ? originDoc : null;
+      if (!document) {
+        try { document = await vscode.workspace.openTextDocument(place.uri); } catch { blocks.push(`${shown} ${place.range.start.line + 1} ` + RESULTS.previewUnavailable); continue; }
+      }
       const extent = enclosing(await this.symbolsOf(document), place.range.start.line) ?? place.range;
       const first = Math.min(extent.start.line, place.range.start.line);
       const last = Math.min(Math.max(extent.end.line, place.range.end.line), document.lineCount - 1);
@@ -748,8 +758,12 @@ class WorkspaceTools {
       summary: `Definition of ${short(name)} · ${found.length === 1 ? this.shown(found[0].uri.fsPath) : found.length + " places"}` };
   }
 
-  /** Every use, one line each, grouped by file. */
-  async references(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found, /** @type {AbortSignal} */ signal) {
+  /**
+   * Every location, one live-buffer preview line each, grouped by file.
+   * When `defLocs` (from VS Code's definition provider) identifies declaration hit(s) among `found`, labels hits
+   * `[declaration]` / `[reference]`; otherwise keeps a neutral location list without guessing from line text.
+   */
+  async references(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found, /** @type {AbortSignal} */ signal, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ defLocs = [], /** @type {vscode.TextDocument | null} */ originDoc = null) {
     /** @type {Map<string, {uri: vscode.Uri, lines: number[]}>} */
     const files = new Map();
     for (const place of found) {
@@ -758,20 +772,33 @@ class WorkspaceTools {
       if (!entry.lines.includes(place.range.start.line)) entry.lines.push(place.range.start.line);
       files.set(key, entry);
     }
+    const defKeys = new Set(defLocs.map((place) => locationLineKey(place.uri, place.range.start.line)));
+    let declCount = 0;
+    for (const { uri, lines } of files.values()) {
+      for (const line of lines) if (defKeys.has(locationLineKey(uri, line))) declCount++;
+    }
+    const labelHits = declCount > 0;
     const out = [];
     /** Every LSP reference (not just the first MAX_REFERENCES), normalized as resolvedPath:line for deduplication. */
     const counted = new Set();
     let count = 0;
     for (const { uri, lines } of files.values()) {
-      let document = null;
-      const norm = uri.fsPath ? path.resolve(uri.fsPath).toLowerCase() : "";
-      try { if (uri.scheme === "file" && this.mayRead(uri.fsPath)) document = await vscode.workspace.openTextDocument(uri); } catch { /* listed without text */ }
+      const norm = uri.scheme === "file" && uri.fsPath ? path.resolve(uri.fsPath).toLowerCase() : "";
+      const sameOrigin = sameFileUri(uri, originDoc?.uri);
+      const allowed = uri.scheme === "file" && (sameOrigin || this.mayRead(uri.fsPath));
+      const outside = uri.scheme === "file" && !allowed;
+      let document = sameOrigin ? originDoc : null;
+      if (!document && allowed) {
+        try { document = await vscode.workspace.openTextDocument(uri); } catch { /* preview unavailable */ }
+      }
       for (const line of lines.sort((a, b) => a - b)) {
         count++;
         if (norm) counted.add(`${norm}:${line + 1}`);
         if (out.length >= MAX_REFERENCES) continue;
-        const text = document && line < document.lineCount ? document.lineAt(line).text.trim().slice(0, 200) : "";
-        out.push(`${this.shown(uri.fsPath)}:${line + 1}: ${text}`);
+        const tag = labelHits ? (defKeys.has(locationLineKey(uri, line)) ? " [declaration]" : " [reference]") : "";
+        const text = outside ? RESULTS.outsideNotShown
+          : (document && line < document.lineCount ? document.lineAt(line).text.trim().slice(0, 200) || RESULTS.previewUnavailable : RESULTS.previewUnavailable);
+        out.push(`${this.shown(uri.fsPath)}:${line + 1}${tag}: ${text}`);
       }
     }
     // Language servers miss uses (plain JavaScript through require, dynamic access): whole-word text matches it
@@ -789,10 +816,10 @@ class WorkspaceTools {
     }
     const extra = allExtra.slice(0, MAX_EXTRA_MATCHES);
     const extraTail = allExtra.length > MAX_EXTRA_MATCHES ? "\n" + RESULTS.moreProblems(allExtra.length - MAX_EXTRA_MATCHES) : "";
-    return { output: RESULTS.references(name, count, files.size) + "\n" + out.join("\n")
+    return { output: RESULTS.references(name, count, files.size, declCount) + "\n" + out.join("\n")
       + (count > out.length ? "\n" + RESULTS.referencesCapped(count - out.length) : "")
       + (extra.length ? "\n\n" + RESULTS.alsoText(name) + "\n" + extra.join("\n") + extraTail : ""),
-      summary: `Uses of ${short(name)} · ${count} in ${files.size} file${files.size === 1 ? "" : "s"}` };
+      summary: `References to ${short(name)} · ${count} in ${files.size} file${files.size === 1 ? "" : "s"}` };
   }
 
   /** Whole-word text matches for a name across the search roots, as path:line:text. */
@@ -2596,8 +2623,20 @@ function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Location and LocationLink results as {uri, range}, without repeats. @param {any} result */
-function locations(result) {
+/** Normalized file-path + 1-based line key for matching definition and reference hits. @param {vscode.Uri} uri @param {number} line */
+function locationLineKey(uri, line) {
+  const base = uri?.scheme === "file" && uri.fsPath ? path.resolve(uri.fsPath).toLowerCase() : String(uri?.toString?.() || "");
+  return `${base}:${line + 1}`;
+}
+
+/** Whether two URIs point to the same local file (case-insensitive on Windows). @param {vscode.Uri | undefined} a @param {vscode.Uri | undefined} b */
+function sameFileUri(a, b) {
+  return !!a && !!b && a.scheme === "file" && b.scheme === "file" && !!a.fsPath && !!b.fsPath
+    && path.resolve(a.fsPath).toLowerCase() === path.resolve(b.fsPath).toLowerCase();
+}
+
+/** Location and LocationLink results as {uri, range}, without repeats. When `selection` is true, keeps `targetSelectionRange` (the identifier's own line). @param {any} result @param {boolean} [selection] */
+function locations(result, selection = false) {
   const list = Array.isArray(result) ? result : result ? [result] : [];
   const seen = new Set();
   const out = [];
@@ -2608,7 +2647,7 @@ function locations(result) {
     const key = `${uri.toString()}#${range.start.line}:${range.start.character}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ uri, range: item?.targetRange && item?.targetSelectionRange ? item.targetRange : range });
+    out.push({ uri, range: !selection && item?.targetRange && item?.targetSelectionRange ? item.targetRange : range });
   }
   return out;
 }
