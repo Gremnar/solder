@@ -222,22 +222,35 @@ test("footerHtml shows 'in context' only on the active lane after switching betw
   assert.doesNotMatch(assistWithCache, /87% cached/);
 });
 
-test("attachmentChipHtml renders one-click Fix and Explain buttons on failed terminal chips (respecting readOnly and busy)", () => {
-  const errChip = { id: "t1", label: "Terminal · exit 1 · 12 lines", terminal: true, failed: true, peek: "TypeError: boom", tokens: 300, byPath: false };
-  const writable = panel.attachmentChipHtml(errChip, { assist: false, busy: false, readOnly: false });
-  assert.match(writable, /data-term-act="fix"[^>]*>Fix</);
-  assert.match(writable, /data-term-act="explain"[^>]*>Explain</);
+test("composerBarHtml places working folder on the left and Fix/Explain actions on the right (keeping attachmentChipHtml focused on attachments)", () => {
+  const errChip = { id: "t1", label: "Terminal · get-datee · exit 1 · 6 lines", terminal: true, failed: true, peek: "Command: get-datee", tokens: 90, byPath: false };
+  // Attachment chip itself no longer duplicates Fix/Explain inline.
+  const chipHtml = panel.attachmentChipHtml(errChip, { assist: false, busy: false, readOnly: false });
+  assert.match(chipHtml, /class="chip on attached terminal terminal-err"/);
+  assert.doesNotMatch(chipHtml, /data-term-act=/, "Fix/Explain live in the composer bar above, not inline in #chips");
 
-  const readOnlyHtml = panel.attachmentChipHtml(errChip, { assist: false, busy: false, readOnly: true });
-  assert.doesNotMatch(readOnlyHtml, /data-term-act="fix"/, "Fix button hidden in read-only mode");
-  assert.match(readOnlyHtml, /data-term-act="explain"[^>]*>Explain</);
+  // Composer bar renders folder on the left and Fix + Explain on the right.
+  const writable = panel.composerBarHtml({ workspace: true, workspaceName: "Solder", folder: "", attachments: [errChip], busy: false, readOnly: false });
+  assert.match(writable, /class="cbar-folder"[^>]*>[\s\S]*>Solder</);
+  assert.doesNotMatch(writable, /data-action="clearFolder"/);
+  assert.match(writable, /data-term-act="fix" data-term-id="t1"[^>]*>Fix</);
+  assert.match(writable, /data-term-act="explain" data-term-id="t1"[^>]*>Explain</);
 
-  const busyHtml = panel.attachmentChipHtml(errChip, { assist: false, busy: true, readOnly: false });
-  assert.doesNotMatch(busyHtml, /data-term-act=/, "action chips hidden while busy");
+  // Subfolder override shows clear button; read-only hides Fix while keeping Explain.
+  const readOnlySub = panel.composerBarHtml({ workspace: true, workspaceName: "Solder", folder: "src/tools", attachments: [errChip], busy: false, readOnly: true });
+  assert.match(readOnlySub, /data-action="clearFolder"/);
+  assert.doesNotMatch(readOnlySub, /data-term-act="fix"/, "Fix button hidden in read-only mode");
+  assert.match(readOnlySub, /data-term-act="explain"[^>]*>Explain</);
 
-  const okChip = { ...errChip, id: "t2", label: "Terminal · ok · 4 lines", failed: false };
-  const okHtml = panel.attachmentChipHtml(okChip, { assist: false, busy: false, readOnly: false });
-  assert.doesNotMatch(okHtml, /data-term-act=/, "passing terminal chip omits Fix/Explain buttons");
+  // Busy hides terminal action buttons while keeping the working folder bar.
+  const busyBar = panel.composerBarHtml({ workspace: true, workspaceName: "Solder", folder: "", attachments: [errChip], busy: true, readOnly: false });
+  assert.match(busyBar, /class="cbar-folder"/);
+  assert.doesNotMatch(busyBar, /data-term-act=/, "action buttons hidden while busy");
+
+  // Passing terminal chip omits Fix/Explain; empty workspace + no failed chip returns empty string.
+  const okChip = { ...errChip, id: "t2", label: "Terminal · npm test · ok · 4 lines", failed: false };
+  assert.doesNotMatch(panel.composerBarHtml({ workspace: true, workspaceName: "Solder", folder: "", attachments: [okChip], busy: false, readOnly: false }), /data-term-act=/);
+  assert.equal(panel.composerBarHtml({ workspace: false, folder: "", attachments: [], busy: false, readOnly: false }), "");
 });
 
 test("itemHtml renders an expandable compaction divider with escaped Markdown summary, and a plain note otherwise", () => {
@@ -336,11 +349,17 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.equal(revealTimers.size, 0, "fade-in timer flushed on error");
   assert.equal(elements.get("model-tag").textContent, "Assist");
 
-  // Terminal attachment chip renders with terminal icon and error styling on non-zero exit.
-  onMessage({ data: baseState({ busy: false, attachments: [{ id: "t1", label: "Terminal · exit 1 · 12 lines", terminal: true, failed: true, peek: "Command: npm test", tokens: 90, byPath: false }] }) });
+  // Terminal attachment chip renders in #chips while working folder and Fix/Explain render in #composer-bar above it.
+  onMessage({ data: baseState({ workspace: true, workspaceName: "Solder", busy: false, readOnly: false, attachments: [{ id: "t1", label: "Terminal · npm test · exit 1 · 12 lines", terminal: true, failed: true, peek: "Command: npm test", tokens: 90, byPath: false }] }) });
   const chipsHtml = elements.get("chips").innerHTML;
+  const barHtml = elements.get("composer-bar").innerHTML;
   assert.match(chipsHtml, /class="chip on attached terminal terminal-err"/);
-  assert.match(chipsHtml, /Terminal · exit 1 · 12 lines/);
+  assert.match(chipsHtml, /Terminal · npm test · exit 1 · 12 lines/);
+  assert.doesNotMatch(chipsHtml, /data-action="folder"/, "folder moved out of #chips into #composer-bar");
+  assert.match(barHtml, /data-action="folder"/);
+  assert.match(barHtml, /data-term-act="fix"/);
+  assert.match(barHtml, /data-term-act="explain"/);
+  assert.equal(elements.get("composer-shell").classList.contains("has-bar"), true);
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {
@@ -522,4 +541,138 @@ test("project new-chat UX: chat menu offers + and empty-state New chat, welcome 
   assert.equal(elements.get("projects-notice").textContent, "Saved.");
   assert.equal(elements.get("projects-notice").className, "settings-notice ok");
   assert.equal(elements.get("pf-name").value, "Renamed");
+});
+
+test("long-chat performance: visibleWindow slices to active epoch, composer updates skip transcript redraw, and step outputs load lazily", () => {
+  // 1. visibleWindow behavior across short, long, compacted, and expanded chats.
+  const makeItems = (/** @type {number} */ n, compactAt = -1) => Array.from({ length: n }, (_, i) =>
+    i === compactAt
+      ? { kind: "note", key: `n${i}`, text: "Older messages were summarised here to save tokens.", summary: "Recap." }
+      : { kind: i % 2 === 0 ? "user" : "answer", key: `k${i}`, text: `msg ${i}`, chips: [] });
+
+  const shortWin = panel.visibleWindow(makeItems(20), 0);
+  assert.equal(shortWin.hidden, 0);
+  assert.equal(shortWin.slice.length, 20);
+
+  // Uncompacted 100-item chat defaults to last 40 items (60 hidden).
+  const longItems = makeItems(100);
+  const longWin = panel.visibleWindow(longItems, 0);
+  assert.equal(longWin.hidden, 60);
+  assert.equal(longWin.slice.length, 40);
+  assert.equal(longWin.slice[0].key, "k60");
+
+  // Compacted 120-item chat with compaction at index 105 starts at the compaction divider (105 hidden, 15 shown).
+  const compactItems = makeItems(120, 105);
+  const compactWin = panel.visibleWindow(compactItems, 0);
+  assert.equal(compactWin.hidden, 105);
+  assert.equal(compactWin.slice[0].kind, "note");
+  assert.equal(compactWin.slice.length, 15);
+  // Stepping back by 40 reveals 40 earlier items; Infinity reveals all.
+  const moreWin = panel.visibleWindow(compactItems, 40);
+  assert.equal(moreWin.hidden, 65);
+  assert.equal(moreWin.slice.length, 55);
+  assert.equal(panel.visibleWindow(compactItems, Infinity).hidden, 0);
+  // Never hides just 1-2 items behind a button.
+  assert.equal(panel.visibleWindow(makeItems(42), 0).hidden, 0);
+
+  // 2. Live panel runtime: omitted `items` skips transcript DOM writes, and lazy stepOutput updates expanded steps.
+  const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
+  /** @type {Map<string, any>} */
+  const elements = new Map();
+  let transcriptWrites = 0;
+  /** @type {any[]} */
+  const posted = [];
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    let html = "";
+    const bag = {
+      id, textContent: "", value: "", disabled: false, title: "", children: [], style: { setProperty() {} }, dataset: {},
+      scrollHeight: 200, scrollTop: 0, clientHeight: 200,
+      get innerHTML() { return html; },
+      set innerHTML(v) {
+        html = String(v);
+        bag.children = html ? [{ html }] : [];
+        if (id === "transcript") transcriptWrites++;
+      },
+      appendChild(/** @type {any} */ node) { bag.children.push(node); if (id === "transcript") { html += node?.html || ""; transcriptWrites++; } },
+      replaceChild(/** @type {any} */ fresh, /** @type {any} */ old) {
+        const i = bag.children.indexOf(old);
+        if (i >= 0) bag.children[i] = fresh;
+        if (id === "transcript") { html = bag.children.map((/** @type {any} */ c) => c?.html || "").join(""); transcriptWrites++; }
+      },
+      classList: {
+        toggle(/** @type {string} */ c, /** @type {boolean} */ force) { if (force === undefined ? !classes.has(c) : force) classes.add(c); else classes.delete(c); },
+        add(/** @type {string} */ c) { classes.add(c); },
+        remove(/** @type {string} */ c) { classes.delete(c); },
+        contains(/** @type {string} */ c) { return classes.has(c); },
+      },
+      setAttribute() {}, removeAttribute() {}, focus() {}, addEventListener() {},
+      querySelectorAll: () => [], querySelector: () => null, closest: () => null, contains: () => false,
+    };
+    return new Proxy(bag, {
+      get(target, key) {
+        if (key in target) return target[/** @type {string} */ (key)];
+        if (key === Symbol.iterator) return function* () {};
+        return (/** @type {any} */ target)[/** @type {string} */ (key)] = () => makeEl();
+      },
+    });
+  };
+  const doc = makeEl("doc");
+  /** @type {((e: any) => void) | null} */
+  let onClick = null;
+  doc.addEventListener = (/** @type {string} */ name, /** @type {(e: any) => void} */ fn) => { if (name === "click") onClick = fn; };
+  doc.getElementById = (/** @type {string} */ id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  doc.body = makeEl("body");
+  doc.createElement = (/** @type {string} */ tag) => {
+    const el = makeEl(tag);
+    el.content = { get firstElementChild() { return { html: el.innerHTML }; } };
+    return el;
+  };
+  doc.createTreeWalker = () => ({ nextNode: () => false });
+  /** @type {((e: any) => void) | null} */
+  let onMessage = null;
+  const sandbox = /** @type {any} */ ({
+    document: doc,
+    acquireVsCodeApi: () => ({ postMessage: (/** @type {any} */ m) => posted.push(m), getState: () => null, setState() {} }),
+    NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+    setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
+    console, performance: { now: () => 0 },
+  });
+  sandbox.window = sandbox;
+  sandbox.window.addEventListener = (/** @type {string} */ name, /** @type {(e: any) => void} */ fn) => { if (name === "message") onMessage = fn; };
+  sandbox.window.matchMedia = () => ({ matches: false });
+  sandbox.window.innerHeight = 800;
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+  assert.ok(onMessage && onClick);
+
+  const stepItem = { kind: "step", id: "s1", name: "read_file", label: "read_file app.js", summary: "Read app.js · 20 lines", pending: false, hasOutput: true };
+  const initialState = {
+    type: "state",
+    chat: { id: "c9", title: "Big chat", items: [stepItem], itemsKey: "k1", tokens: 0, freeTokens: 0, context: 0, assistContext: 0, compactAt: 100_000 },
+    chats: [], project: null, projectList: [], projects: null, starters: [], attachments: [], steers: [],
+    models: [{ id: "model-a", name: "Model A", assist: false }],
+    model: "model-a", defaultModel: "model-a", assist: false, effort: "low", locks: {},
+    busy: false, workspace: true, status: "", live: "", approvals: [], error: null,
+  };
+  transcriptWrites = 0;
+  onMessage({ data: initialState });
+  assert.ok(transcriptWrites >= 1);
+  assert.match(elements.get("transcript").innerHTML, /data-step="s1"/, "step with hasOutput renders expandable toggle");
+  assert.doesNotMatch(elements.get("transcript").innerHTML, /class="out"/, "collapsed step has no output DOM");
+
+  // Composer-only update (effort changed, `items` omitted over IPC): transcript is NOT redrawn at all!
+  const writesBefore = transcriptWrites;
+  onMessage({ data: { ...initialState, effort: "medium", chat: { ...initialState.chat, items: undefined } } });
+  assert.equal(transcriptWrites, writesBefore, "composer-only update with omitted items skips transcript redraw");
+
+  // Clicking the step requests lazy stepOutput, shows Loading…, and renders full output once delivered.
+  const fakeBtn = { dataset: { step: "s1" }, matches: () => false, closest: () => null };
+  onClick({ target: { closest: (/** @type {string} */ sel) => sel.includes("data-step") ? fakeBtn : null } });
+  assert.ok(posted.some((m) => m.type === "stepOutput" && m.id === "s1"), "expanding step requests stepOutput");
+  assert.match(elements.get("transcript").innerHTML, /Loading…/);
+  onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s1", output: "1\tconst x = 42;" } });
+  assert.match(elements.get("transcript").innerHTML, /const x = 42;/, "delivered stepOutput renders inside expanded step");
 });

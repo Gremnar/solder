@@ -24,7 +24,7 @@ const CACHED_TAIL_LINES = 200;
 const CACHED_MIDDLE_LINES = 60;
 
 /** High-signal test/compiler/runtime/PowerShell failure patterns for middle-of-log extraction (linear-time, no nested quantifiers). */
-const ERROR_LINE = /^\s*(?:FAIL\b|FAILED\b|✖|✗|×\s|not ok\s+\d+|AssertionError\b|Expected:|Received:|E\s+assert\b|---\s+FAIL:|Error:|ERR!|fatal:|At (?:[A-Za-z]:)?[^:\n]+:\d+ char:\d+|CategoryInfo\s*:|FullyQualifiedErrorId\s*:)|\b(?:error\s+[A-Z]{1,4}\d{3,5}|SyntaxError|TypeError|ReferenceError|RangeError|ModuleNotFoundError|ImportError|Build FAILED|Traceback \(most recent call last\)|Unhandled\b|Exception:|FATAL\b|panic:)/;
+const ERROR_LINE = /^\s*(?:FAIL\b|FAILED\b|✖|✗|×\s|not ok\s+\d+|AssertionError\b|Expected:|Received:|E\s+assert\b|---\s+FAIL:|Error:|ERR!|fatal:|At (?:[A-Za-z]:)?[^:\n]+:\d+ char:\d+|\+?\s*CategoryInfo\s*:|\+?\s*FullyQualifiedErrorId\s*:)|\b(?:error\s+[A-Z]{1,4}\d{3,5}|The term '[^']+' is not recognized|SyntaxError|TypeError|ReferenceError|RangeError|ModuleNotFoundError|ImportError|Build FAILED|Traceback \(most recent call last\)|Unhandled\b|Exception:|FATAL\b|panic:)/;
 const ZERO_ERRORS = /\b(?:0\s+(?:errors?|failures?|failed)|fail\s+0)\b/i;
 
 /** Whether a cleaned terminal line looks like a test failure, compiler error, or exception header. @param {string} line */
@@ -242,6 +242,174 @@ function truncateOutput(raw, { maxChars = DEFAULT_MAX_CHARS, headLines = DEFAULT
 }
 
 /**
+ * Strip a leading shell prompt prefix (PowerShell, cmd.exe, or POSIX) when VS Code's heuristic command extraction
+ * or xterm buffer capture includes the prompt alongside the command.
+ * @param {string} line @param {string} [cwd]
+ */
+function stripShellPrompt(line, cwd = "") {
+  const text = String(line || "").trimStart();
+  if (!text) return "";
+  if (cwd) {
+    const lower = text.toLowerCase();
+    const cwdLow = String(cwd).toLowerCase();
+    for (const prefix of [`ps ${cwdLow}>`, `${cwdLow}>`]) {
+      if (lower.startsWith(prefix)) {
+        const after = text.slice(prefix.length);
+        if (!after || /^\s/.test(after)) return after.trimStart();
+      }
+    }
+  }
+  // PowerShell prompt: "PS C:\Work\proj> cmd" or "PS > cmd" or "PS Microsoft.PowerShell.Core\FileSystem::...> cmd"
+  const ps = /^PS(?:\s+[^>\r\n]*)?>\s+/.exec(text);
+  if (ps) return text.slice(ps[0].length);
+  // Windows cmd.exe prompt: "C:\Work\proj> cmd" (require whitespace after > and exclude executable paths like C:\bin\foo.exe > out)
+  const cmdPrompt = /^([A-Za-z]:\\[^>\r\n]*)>\s+/.exec(text);
+  if (cmdPrompt && !/\.(?:exe|bat|cmd|ps1|com)\s*$/i.test(cmdPrompt[1])) return text.slice(cmdPrompt[0].length);
+  // POSIX / Git Bash / zsh / WSL prompt: "user@host:~/proj$ cmd", "(venv) ~/proj$ cmd"
+  const posix = /^(?:[\w.-]+@[\w.-]+:[^\r\n$#%]*|(?:\([^)]+\)\s+)?(?:~|\/[^\s$#%]*))\s*[$#%]\s+/.exec(text);
+  if (posix) return text.slice(posix[0].length);
+  return text;
+}
+
+/**
+ * Clean a command line reported by VS Code Shell Integration.
+ * High-confidence (`confidence >= 2`, from OSC 633;E) is kept verbatim. Lower-confidence heuristic values from
+ * xterm's buffer have any leading prompt stripped, and if Windows PowerShell glued a command's error output onto the
+ * command line (missing OSC 633;E/C), the command and error lines are cleanly separated.
+ * @param {string} raw @param {{confidence?: number, cwd?: string}} [options]
+ */
+function cleanCommandLine(raw, { confidence = 2, cwd = "" } = {}) {
+  const cleaned = stripAnsi(raw).trim();
+  if (!cleaned) return { command: "", salvagedOutput: "" };
+  if (confidence >= 2) return { command: cleaned, salvagedOutput: "" };
+  const text = stripShellPrompt(cleaned, cwd).trim();
+  if (!text) return { command: "", salvagedOutput: "" };
+  // Detect PowerShell error output glued onto a single heuristic line (no newlines, missing 633;C).
+  if (!text.includes("\n") && /(?:At (?:line|[A-Za-z]:[^:\n]+|[^:\n]+):\d+ char:\d+|\+\s*CategoryInfo\s*:|\+\s*FullyQualifiedErrorId\s*:)/.test(text)) {
+    let command = "";
+    let rest = text;
+    const colon = text.indexOf(" : ");
+    if (colon > 1) {
+      const before = text.slice(0, colon);
+      const half = before.length / 2;
+      if (Number.isInteger(half) && before.slice(0, half) === before.slice(half)) {
+        command = before.slice(0, half).trim();
+        rest = text.slice(half);
+      } else {
+        const firstToken = /^(\S+)/.exec(before)?.[1] || "";
+        if (firstToken && before.length > firstToken.length && before.endsWith(firstToken)) {
+          command = before.slice(0, before.length - firstToken.length).trim();
+          rest = text.slice(before.length - firstToken.length);
+        }
+      }
+    }
+    let formatted = rest
+      .replace(/(?<!\n)(At (?:line|[A-Za-z]:[^:\n]+|[^:\n]+):\d+ char:\d+)/g, "\n$1")
+      .replace(/(?<!\n)(\+\s*~+)/g, "\n$1")
+      .replace(/\s*(\+\s*(?:CategoryInfo|FullyQualifiedErrorId)\s*:)/g, "\n    $1")
+      .replace(/(At (?:line|[A-Za-z]:[^:\n]+|[^:\n]+):\d+ char:\d+)(\+\s+)/g, "$1\n$2");
+    formatted = formatted.split("\n").map((l) => l.replace(/\s+$/, "")).filter((l) => l.trim()).join("\n");
+    return { command, salvagedOutput: formatted };
+  }
+  return { command: text, salvagedOutput: "" };
+}
+
+/**
+ * Parse text returned by VS Code's `copyLastCommandAndLastCommandOutput` (or `copyLastCommandOutput`) into a clean
+ * `{ command, output }` pair, stripping duplicated echoed prompt/command header lines.
+ * @param {string} raw @param {{command?: string, cwd?: string}} [options]
+ */
+function parseBufferCapture(raw, { command = "", cwd = "" } = {}) {
+  const cleaned = stripAnsi(raw);
+  const lines = cleaned.split("\n");
+  let start = 0;
+  let end = lines.length;
+  while (start < end && !lines[start].trim()) start++;
+  while (end > start && !lines[end - 1].trim()) end--;
+  const kept = lines.slice(start, end);
+  if (!kept.length) return { command: String(command || "").trim(), output: "" };
+
+  let cmd = String(command || "").trim();
+  let idx = 0;
+
+  // Single-line buffer capture (e.g. non-rich PowerShell where output got glued into the command line).
+  if (kept.length === 1) {
+    const one = cleanCommandLine(kept[0], { confidence: 0, cwd });
+    if (one.salvagedOutput) return { command: cmd || one.command, output: one.salvagedOutput };
+    const stripped = stripShellPrompt(kept[0], cwd).trim();
+    if (stripped !== kept[0].trim()) return { command: cmd || stripped, output: "" };
+    if (cmd && kept[0].trim() === cmd) return { command: cmd, output: "" };
+    return { command: cmd, output: kept[0] };
+  }
+
+  // Line 0 from `copyLastCommandAndLastCommandOutput` is often `n.command` (sometimes with prompt glued on),
+  // followed by line 1 echoing the prompt + command (or a wrapped tail of the command).
+  const firstTrim = kept[0].trim();
+  const firstNoPrompt = stripShellPrompt(firstTrim, cwd).trim();
+  const firstHadPrompt = firstNoPrompt !== firstTrim;
+  const secondTrim = kept[1].trim();
+  const secondNoPrompt = stripShellPrompt(secondTrim, cwd).trim();
+  const secondHadPrompt = secondNoPrompt !== secondTrim;
+
+  const wrappedPromptEcho = (/** @type {string} */ line, /** @type {string} */ candidate) =>
+    !!candidate && (line.endsWith(`> ${candidate}`) || line.endsWith(`$ ${candidate}`) || line.endsWith(`# ${candidate}`));
+
+  if (cmd && (firstTrim === cmd || firstNoPrompt === cmd)) {
+    idx = 1;
+  } else if (firstHadPrompt) {
+    if (!cmd) cmd = firstNoPrompt;
+    idx = 1;
+  } else if (secondHadPrompt && (secondNoPrompt === firstTrim || (firstTrim.length >= 2 && secondNoPrompt.startsWith(firstTrim)))) {
+    if (!cmd) cmd = secondNoPrompt;
+    idx = 1;
+  } else if (wrappedPromptEcho(secondTrim, firstTrim)) {
+    if (!cmd) cmd = firstTrim;
+    idx = 2;
+  } else if (firstTrim.length > secondTrim.length && secondTrim.length >= 6 && firstTrim.endsWith(secondTrim)) {
+    if (!cmd) cmd = firstTrim;
+    idx = 2;
+  }
+
+  // Drop echoed prompt+command line (and wrapped echo fragment) immediately after line 0.
+  while (idx < kept.length && idx <= 2) {
+    const curTrim = kept[idx].trim();
+    const curNoPrompt = stripShellPrompt(curTrim, cwd).trim();
+    const curHadPrompt = curNoPrompt !== curTrim;
+    if (curHadPrompt && (!cmd || curNoPrompt === cmd || (cmd && cmd.startsWith(curNoPrompt)))) {
+      if (!cmd) cmd = curNoPrompt;
+      idx++;
+      continue;
+    }
+    if (wrappedPromptEcho(curTrim, cmd)) {
+      idx++;
+      continue;
+    }
+    // Wrapped echo fragment (e.g. PowerShell 80-col terminal wrapping the tail of the prompt+command onto line 1).
+    if (cmd && idx === 1 && curTrim.length >= 3 && curTrim.length <= cmd.length && cmd.endsWith(curTrim)) {
+      idx++;
+      continue;
+    }
+    break;
+  }
+
+  // Also check if a glued single-line error sat on line 0 and nothing remained after it.
+  const bodyLines = kept.slice(idx);
+  if (!bodyLines.length) {
+    const salvaged = cleanCommandLine(kept[0], { confidence: 0, cwd });
+    if (salvaged.salvagedOutput) return { command: cmd || salvaged.command, output: salvaged.salvagedOutput };
+  }
+  return { command: cmd, output: bodyLines.join("\n").trim() };
+}
+
+/** Compact single-line command snippet for composer chips and tooltips ("" when empty). @param {string} command @param {number} [maxChars] */
+function shortCommand(command, maxChars = 28) {
+  const first = String(command || "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
+  const clean = first.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > maxChars ? clean.slice(0, maxChars - 1) + "…" : clean;
+}
+
+/**
  * Format a captured terminal command (or selection) into clean text for chip preview & model context.
  * @param {{command?: string, exitCode?: number, output: string, cwd?: string, selection?: boolean}} info
  */
@@ -252,26 +420,29 @@ function formatTerminalText({ command = "", exitCode, output, cwd = "", selectio
   if (cwd) header.push(`Folder: ${cwd}`);
   if (typeof exitCode === "number") header.push(`Exit code: ${exitCode}`);
   const body = String(output || "").trim();
-  if (!header.length) return body || "(no output)";
-  if (selection) return `${header.join("\n")}\n\n${body || "(no output)"}`;
-  return `${header.join("\n")}\n\n${body || "(no output)"}`;
+  const emptyNote = cmd || selection ? "(no output)" : "(command and output were not captured by VS Code shell integration)";
+  if (!header.length) return body || emptyNote;
+  return `${header.join("\n")}\n\n${body || emptyNote}`;
 }
 
 /**
- * Concise composer chip label for terminal output or selection.
- * @param {{exitCode?: number, lines: number, selection?: boolean}} info
+ * Concise composer chip label for terminal output or selection, including the command that ran when known.
+ * @param {{command?: string, exitCode?: number, lines: number, selection?: boolean}} info
  */
-function terminalLabel({ exitCode, lines, selection = false }) {
+function terminalLabel({ command = "", exitCode, lines, selection = false }) {
   const count = `${lines.toLocaleString("en-US")} line${lines === 1 ? "" : "s"}`;
   if (selection) return `Terminal selection · ${count}`;
-  if (typeof exitCode === "number" && exitCode !== 0) return `Terminal · exit ${exitCode} · ${count}`;
-  if (exitCode === 0) return `Terminal · ok · ${count}`;
-  return `Terminal · ${count}`;
+  const cmd = shortCommand(command);
+  const head = cmd ? `Terminal · ${cmd}` : "Terminal";
+  if (typeof exitCode === "number" && exitCode !== 0) return `${head} · exit ${exitCode} · ${count}`;
+  if (exitCode === 0) return `${head} · ok · ${count}`;
+  return `${head} · ${count}`;
 }
 
 module.exports = {
   MAX_CAPTURE_CHARS, DEFAULT_MAX_CHARS, DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, DEFAULT_MIDDLE_LINES,
   CACHED_MAX_CHARS, CACHED_HEAD_LINES, CACHED_TAIL_LINES, CACHED_MIDDLE_LINES,
   stripAnsi, createCapture, boundedAppend, boundedText, isErrorLine, extractErrorSummary, extractFailureSnippets,
-  terminalLimits, truncateOutput, formatTerminalText, terminalLabel,
+  terminalLimits, truncateOutput, stripShellPrompt, cleanCommandLine, parseBufferCapture, shortCommand,
+  formatTerminalText, terminalLabel,
 };

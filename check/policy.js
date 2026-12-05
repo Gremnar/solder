@@ -145,6 +145,36 @@ async function main() {
     const forkedA = Engine.fork(chatA);
     const scratchFork = panel.scratchNoteFor(forkedA);
     check("scratchNoteFor announces forked chat's own scratch path on first new turn", !!scratchFork && scratchFork.endsWith(forkedA.id) && scratchFork !== scratchA, scratchFork);
+
+    // Long-chat perf: items() sends hasOutput (no inline 6k output blobs), post() omits unchanged items, and sendStepOutput delivers on demand.
+    const postedStates = [];
+    const oldView = panel.view;
+    panel.view = { visible: true, webview: { postMessage: (m) => postedStates.push(m) } };
+    panel._postedItems = null;
+    const perfChat = Engine.newChat();
+    perfChat.messages.push(
+      { role: "user", content: "read big file", meta: { typed: "read big file" } },
+      { role: "assistant", content: "", tool_calls: [{ id: "big1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "big.txt" }) } }] },
+      { role: "tool", tool_call_id: "big1", content: "Z".repeat(9000), meta: { name: "read_file", summary: "Read big.txt" } },
+      { role: "assistant", content: "Done." },
+    );
+    panel.chat = perfChat;
+    panel.post();
+    panel.post(); // second post with no transcript change should omit `items`
+    const firstPost = postedStates[0];
+    const secondPost = postedStates[1];
+    const foldStep = firstPost?.chat?.items?.find((i) => i.kind === "fold")?.items?.[0];
+    check("items() sends lazy hasOutput boolean without inline 6k output blob",
+      foldStep?.hasOutput === true && foldStep?.output === undefined, foldStep);
+    check("post() omits unchanged chat.items on subsequent composer/effort updates",
+      Array.isArray(firstPost?.chat?.items) && secondPost?.chat?.items === undefined && firstPost?.chat?.itemsKey === secondPost?.chat?.itemsKey,
+      { firstHas: Array.isArray(firstPost?.chat?.items), secondHas: Array.isArray(secondPost?.chat?.items) });
+    panel.sendStepOutput("big1");
+    const stepMsg = postedStates.find((m) => m.type === "stepOutput" && m.id === "big1");
+    check("sendStepOutput delivers truncated 6k output on demand",
+      !!stepMsg && stepMsg.chatId === perfChat.id && stepMsg.output.length === 6002 && stepMsg.output.endsWith("\n…"),
+      { len: stepMsg?.output?.length });
+    panel.view = oldView;
     panel.settingsScreen.close();
   } finally {
     policy.refresh = origRefresh;

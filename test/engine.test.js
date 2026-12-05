@@ -1979,3 +1979,32 @@ test("turn-scoped read-only (/plan, /review) and one-turn effort boost keep prom
   await eng.ask(chat, "PLAN LOCKED", { readOnlyTurn: true, effort: "medium" });
   assert.equal(sent[sent.length - 1].effort, "low", "effortLocked overrides workflow boost");
 });
+
+test("pruneCompacted caps unreachable pre-compaction tool tails and strips old extra_content without touching active turns", async () => {
+  const { pruneCompacted, COMPACTED_TOOL_KEEP_CHARS } = require("../src/engine.js");
+  const bigBefore = "B".repeat(25_000);
+  const bigAfter = "A".repeat(25_000);
+  const sig = { google: { thought_signature: "SIG".repeat(100) } };
+  const chat = Engine.newChat();
+  chat.messages.push(
+    { role: "user", content: "turn 1" },
+    { role: "assistant", content: "", tool_calls: [{ id: "t1", type: "function", function: { name: "read_file", arguments: "{}" }, extra_content: sig }] },
+    { role: "tool", tool_call_id: "t1", content: bigBefore },
+    { role: "assistant", content: "done 1" },
+    { role: "user", content: "turn 2" },
+    { role: "assistant", content: "", tool_calls: [{ id: "t2", type: "function", function: { name: "read_file", arguments: "{}" }, extra_content: sig }] },
+    { role: "tool", tool_call_id: "t2", content: bigAfter },
+    { role: "assistant", content: "done 2" },
+  );
+  chat.compaction = { through: 4, summary: "Recap of turn 1." };
+  pruneCompacted(chat);
+
+  // Pre-compaction messages (0..3) are pruned cleanly.
+  assert.equal(chat.messages[2].content.length, COMPACTED_TOOL_KEEP_CHARS + 2, "pre-compaction tool result capped at 6k + ellipsis");
+  assert.ok(chat.messages[2].content.endsWith("\n…"));
+  assert.equal(chat.messages[1].tool_calls[0].extra_content, undefined, "pre-compaction thought signature stripped");
+
+  // Active-epoch messages (4..7) stay byte-for-byte untouched for prompt caching.
+  assert.equal(chat.messages[6].content, bigAfter, "active-epoch tool result untouched");
+  assert.deepEqual(chat.messages[5].tool_calls[0].extra_content, sig, "active-epoch thought signature preserved");
+});

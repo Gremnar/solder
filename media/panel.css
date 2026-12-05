@@ -48,8 +48,8 @@ h2[tabindex="-1"]:focus { outline: none; } /* a title that takes focus as a scre
 .user:not(.queued)::before { content: "You:"; }
 .answer::before { content: "Solder:"; }
 /* small buttons get a 24×24 target (WCAG 2.5.8) from an invisible layer, so they look the same */
-.step .acts button, button.chip, .user .queued-note button, .setup .doc-path button, .settings .seg, .model-button, .banner button { position: relative; }
-:is(.step .acts button, button.chip, .user .queued-note button, .setup .doc-path button, pre .copy, .settings .seg, .effort button, .model-button, .banner button)::before {
+.step .acts button, button.chip, .cbar-folder, .cbar-clear, .cbar-act, .load-earlier button, .user .queued-note button, .setup .doc-path button, .settings .seg, .model-button, .banner button { position: relative; }
+:is(.step .acts button, button.chip, .cbar-folder, .cbar-clear, .cbar-act, .load-earlier button, .user .queued-note button, .setup .doc-path button, pre .copy, .settings .seg, .effort button, .model-button, .banner button)::before {
   content: ""; position: absolute; inset: min(0px, calc(50% - 12px)); }
 svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 svg circle { fill: currentColor; stroke: none; }
@@ -174,6 +174,13 @@ svg circle { fill: currentColor; stroke: none; }
   mask-image: linear-gradient(to bottom, transparent 0, black 10px, black calc(100% - 14px), transparent 100%);
 }
 #transcript.swap { animation: appear var(--t) ease; }
+/* Offscreen transcript blocks skip layout & paint until scrolled near the viewport. */
+#transcript > :is(.answer, .turn-fold, .steps, .note-fold) { content-visibility: auto; contain-intrinsic-size: auto 80px; }
+.load-earlier { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 2px 0 12px; font-size: 0.86em; color: var(--muted); }
+.load-earlier button { padding: 3px 10px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted);
+  transition: background var(--t-fast) ease, border-color var(--t-fast) ease, color var(--t-fast) ease; }
+.load-earlier button:hover { background: var(--hover); border-color: var(--focus); color: var(--fg); }
+.step .out.loading { color: var(--muted); font-style: italic; }
 
 /* ---- the pet (/pet): a small pixel companion over the chat's top right corner. It takes no room (messages pass under
    it) and no clicks. 44×34 of its own pixels, shown three times the size; clear of the scrollbar. ---- */
@@ -522,7 +529,51 @@ body.in-setup #btn-new, body.in-setup #chat-title .chev { visibility: hidden; }
 
 /* ---- composer ---- */
 #composer { position: relative; padding: 2px 10px 9px; }
-.box { position: relative; }
+.composer-shell { position: relative; }
+.composer-shell.has-bar {
+  border: 1px solid var(--hairline); border-radius: calc(var(--r-lg) + 2px); background: var(--raised);
+}
+.composer-bar {
+  display: flex; align-items: center; gap: 6px; min-height: 27px; padding: 3px 8px 3px 10px;
+  font-size: 0.88em; color: var(--muted);
+}
+.composer-bar:empty { display: none; }
+.cbar-cwd { display: inline-flex; align-items: center; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.cbar-folder {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%;
+  padding: 2px 6px; margin-left: -6px; border-radius: var(--r-sm); color: var(--muted);
+  transition: background var(--t-fast) ease, color var(--t-fast) ease;
+}
+.cbar-folder:hover { background: var(--hover); color: var(--fg); }
+.cbar-folder svg { flex: none; width: 13px; height: 13px; color: var(--muted); transition: color var(--t-fast) ease; }
+.cbar-folder:hover svg { color: var(--link); }
+.cbar-folder .cbar-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbar-folder .chev { width: 11px; height: 11px; opacity: 0.7; }
+.cbar-clear {
+  flex: none; width: 18px; height: 18px; display: inline-grid; place-items: center; border-radius: 50%;
+  font-size: 0.85em; color: var(--muted);
+  transition: background var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) ease;
+}
+.cbar-clear:hover { background: var(--hover); color: var(--fg); transform: rotate(90deg); }
+.cbar-acts { display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: auto; }
+.cbar-act {
+  display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; min-height: 20px; border-radius: 10px;
+  font-size: 0.94em; font-weight: 500; color: var(--fg); border: 1px solid var(--line);
+  transition: background var(--t-fast) ease, border-color var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) ease;
+}
+.cbar-act:hover { background: var(--hover); border-color: var(--focus); }
+.cbar-act:active { transform: scale(0.95); }
+.cbar-act.fix {
+  border-color: color-mix(in srgb, var(--bad) 50%, transparent);
+  background: color-mix(in srgb, var(--bad) 10%, transparent);
+  color: var(--bad);
+}
+.cbar-act.fix:hover {
+  background: color-mix(in srgb, var(--bad) 18%, transparent);
+  border-color: var(--bad); color: var(--bad);
+}
+.box { position: relative; z-index: 1; }
+.composer-shell.has-bar .box { margin: 0 -1px -1px; }
 
 /* slash commands: the list that opens above the box */
 .slash { position: absolute; z-index: 20; left: 0; right: 0; bottom: calc(100% + 6px); max-height: 45vh; overflow-y: auto; padding: 4px;
@@ -668,7 +719,7 @@ button.chip:active { transform: scale(0.95); }
 
 /* ---- high contrast: outlines instead of tints, no shadows ---- */
 body.vscode-high-contrast :is(.menu, .box, .box:focus-within, .approval, .send, .send:hover, .link-button, .logo, .effort button[data-tip]:hover::after) { box-shadow: none; }
-body.vscode-high-contrast :is(.icon, .title, .step-head, .model-button, button.chip, .link-button, .effort button, .send, .setup .option, .step .acts button,
+body.vscode-high-contrast :is(.icon, .title, .step-head, .model-button, button.chip, .cbar-folder, .cbar-clear, .cbar-act, .load-earlier button, .link-button, .effort button, .send, .setup .option, .step .acts button,
   .user .queued-note button, pre .copy, .banner button, .approval .buttons button, .setup .doc-path button):hover {
   outline: 1px dashed var(--vscode-contrastActiveBorder, var(--focus)); outline-offset: -1px; }
 body.vscode-high-contrast .menu button:is(:hover, :focus-visible) { outline: 1px solid var(--vscode-menu-selectionBorder, var(--vscode-contrastActiveBorder, var(--focus))); outline-offset: -1px; }
@@ -864,12 +915,9 @@ body.vscode-high-contrast .switch { outline: 1px solid var(--vscode-contrastBord
 .settings .hint:empty { display: none; }
 
 .chip.attached .cost { opacity: 0.7; font-variant-numeric: tabular-nums; }
-.chip.attached.terminal-err { background: color-mix(in srgb, var(--err) 22%, var(--bg)); color: var(--fg); border-color: color-mix(in srgb, var(--err) 55%, transparent); }
-.chip.attached.terminal-err svg { color: var(--err); }
-.chip.term-act { margin-left: -2px; padding: 1px 7px; font-weight: 500; color: var(--fg); }
-.chip.term-act.fix { border-color: color-mix(in srgb, var(--err) 55%, transparent); color: var(--err); }
-.chip.term-act.fix:hover { background: color-mix(in srgb, var(--err) 14%, var(--bg)); color: var(--err); }
-.row .icon.attach.has-term-err { color: var(--err); }
+.chip.attached.terminal-err { background: color-mix(in srgb, var(--bad) 20%, var(--bg)); color: var(--fg); border-color: color-mix(in srgb, var(--bad) 55%, transparent); }
+.chip.attached.terminal-err svg { color: var(--bad); }
+.row .icon.attach.has-term-err { color: var(--bad); }
 /* the project a chat is in, before its title: Work › Fix the build */
 .crumb { flex: 0 1 auto; min-width: 0; max-width: 40%; display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: var(--r-sm); font-weight: 600; }
 .crumb:hover { background: var(--hover); }

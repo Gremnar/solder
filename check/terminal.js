@@ -86,9 +86,68 @@ async function main() {
     const execFail = { commandLine: { value: "node --test" }, read: async function* () { yield "\x1b[31mFAIL\x1b[0m app.test.js\r\n"; } };
     panel.captureTerminalStart({ terminal: term, execution: execFail });
     await panel.captureTerminalEnd({ terminal: term, execution: execFail, exitCode: 1 });
-    check("Terminal Bridge: failed command replaces prior auto-chip with a failed exit-1 chip", panel.attachments.length === 1
-      && panel.attachments[0].failed === true && /Terminal · exit 1/.test(panel.attachments[0].label)
+    check("Terminal Bridge: failed command replaces prior auto-chip with a failed chip showing what ran", panel.attachments.length === 1
+      && panel.attachments[0].failed === true && /Terminal · node --test · exit 1/.test(panel.attachments[0].label)
+      && /Command: node --test/.test(panel.attachments[0].text)
       && /FAIL app\.test\.js/.test(panel.attachments[0].text), panel.attachments[0]);
+
+    // Single latest terminal chip invariant: manual attaches and subsequent captures never stack duplicate chips.
+    panel.attachTerminal({ command: "pytest", exitCode: 1, output: "AssertionError: boom", lines: 1 }, { auto: false });
+    panel.attachTerminal({ command: "cargo test", exitCode: 1, output: "test failed", lines: 1 }, { auto: false });
+    check("Terminal Bridge: manual terminal attaches keep at most one chip (latest wins)",
+      panel.attachments.filter((a) => a.kind === "terminal").length === 1
+      && /Terminal · cargo test · exit 1/.test(panel.attachments[0].label), panel.attachments);
+
+    // Hollow capture (neither command nor output, no active shell-integration buffer) does not auto-attach a useless empty chip.
+    panel.attachments = [];
+    const hollowExec = { commandLine: { value: "" }, read: async function* () {} };
+    panel.captureTerminalStart({ terminal: term, execution: hollowExec });
+    await panel.captureTerminalEnd({ terminal: term, execution: hollowExec, exitCode: 1 });
+    check("Terminal Bridge: empty capture with no command or output does not auto-attach a hollow chip",
+      panel.attachments.length === 0 && panel.lastTerminal?.exitCode === 1, { attachments: panel.attachments, last: panel.lastTerminal });
+
+    // Real VS Code Shell Integration on default Windows PowerShell: captures both command name and error output,
+    // AND recovers them from the xterm buffer if execution.read()/commandLine came back empty (while restoring clipboard).
+    const siTerm = vscode.window.createTerminal({ name: "SolderSI" });
+    try {
+      siTerm.show(false);
+      const hasSI = await until(() => !!siTerm.shellIntegration, 12000);
+      if (hasSI) {
+        await sleep(1500);
+        panel.attachments = [];
+        panel.lastTerminal = null;
+        siTerm.sendText("get-datee", true);
+        const got = await until(() => panel.lastTerminal && panel.lastTerminal.exitCode === 1 && /get-datee/i.test(panel.lastTerminal.output || ""), 10000);
+        check("Terminal Bridge (real PowerShell SI): captures command name and error output for get-datee",
+          !!got && panel.lastTerminal.command === "get-datee"
+          && /not recognized/i.test(panel.lastTerminal.output)
+          && panel.attachments.length === 1
+          && /Terminal · get-datee · exit 1/.test(panel.attachments[0].label)
+          && /Command: get-datee/.test(panel.attachments[0].text),
+          { last: panel.lastTerminal, chip: panel.attachments[0]?.label });
+
+        // Simulate empty execution.read() + empty commandLine on the same active terminal: buffer fallback recovers both & restores clipboard.
+        const keepClip = "solder-keep-clipboard-test";
+        await vscode.env.clipboard.writeText(keepClip);
+        panel.attachments = [];
+        const emptyExec = { commandLine: { value: "", confidence: 0 }, cwd: siTerm.shellIntegration.cwd, read: async function* () {} };
+        panel.captureTerminalStart({ terminal: siTerm, execution: emptyExec });
+        await panel.captureTerminalEnd({ terminal: siTerm, execution: emptyExec, exitCode: 1 });
+        await sleep(150);
+        const clipAfter = await vscode.env.clipboard.readText();
+        check("Terminal Bridge (real PowerShell buffer fallback): recovers command & output when stream is empty and preserves clipboard",
+          panel.lastTerminal?.command === "get-datee"
+          && /not recognized/i.test(panel.lastTerminal?.output || "")
+          && panel.attachments.length === 1
+          && /Terminal · get-datee · exit 1/.test(panel.attachments[0].label)
+          && clipAfter === keepClip,
+          { cmd: panel.lastTerminal?.command, outLen: panel.lastTerminal?.output?.length, chip: panel.attachments[0]?.label, clipAfter });
+      } else {
+        log("NOTE VS Code shell integration did not activate in SolderSI terminal: skipping live SI check");
+      }
+    } finally {
+      siTerm.dispose();
+    }
   } finally {
     own.window.showWarningMessage = old;
     term.dispose();

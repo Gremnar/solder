@@ -25,6 +25,27 @@ const sha = (/** @type {string} */ text) => crypto.createHash("sha1").update(tex
 const bodyOf = (chat) => sha(JSON.stringify([chat.messages, chat.compaction ?? null]));
 const same = (/** @type {any} */ a, /** @type {any} */ b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
+/**
+ * Serialize a chat once, returning both its JSON text and its exact `bodyOf(chat)` hash without double-stringifying
+ * `chat.messages` (which can be megabytes on long multi-compaction chats). @param {any} chat
+ */
+function serializeChat(chat) {
+  const messagesJson = JSON.stringify(chat.messages);
+  const hasCompaction = chat.compaction !== undefined;
+  const compactionJson = JSON.stringify(chat.compaction ?? null);
+  const body = sha(`[${messagesJson},${compactionJson}]`);
+  /** @type {Record<string, any>} */
+  const outer = {};
+  for (const [k, v] of Object.entries(chat)) {
+    if (k === "messages" || k === "compaction") continue;
+    outer[k] = v;
+  }
+  const base = JSON.stringify(outer);
+  const tail = [`"messages":${messagesJson}`, ...(hasCompaction ? [`"compaction":${compactionJson}`] : [])].join(",");
+  const text = base === "{}" ? `{${tail}}` : `${base.slice(0, -1)},${tail}}`;
+  return { text, body };
+}
+
 /** A file's stamp: "" when it isn't there, null when that can't be told (a drive that didn't answer). @param {string} file */
 function stampOf(file) {
   try { const stat = fs.statSync(file); return `${stat.mtimeMs}:${stat.size}`; }
@@ -302,8 +323,7 @@ class ChatStore {
     const target = this.file(chat.id);
     // A temporary file of this window's own: two windows saving the same chat don't write into each other's.
     const temporary = `${target}.${process.pid}.tmp`;
-    const text = JSON.stringify(chat);
-    const body = bodyOf(chat);
+    const { text, body } = serializeChat(chat);
     const set = settable(chat);
     try {
       await fs.promises.writeFile(temporary, text, "utf8");
@@ -466,4 +486,4 @@ function adoptChats(old, store, home) {
   return copied;
 }
 
-module.exports = { ChatStore, adoptChats, homeKey };
+module.exports = { ChatStore, adoptChats, homeKey, serializeChat, bodyOf };

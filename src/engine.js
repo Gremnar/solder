@@ -1160,6 +1160,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (!spent) this._spend(chat, reply.usage, reply.credits, freeSide, true); // free when an Assist model wrote it
     if (!reply.content.trim()) { if (!force) failed.set(chat.id, attempt); return force ? "failed" : "skipped"; }
     chat.compaction = { through: cut, summary: reply.content.trim() };
+    pruneCompacted(chat);
     // New compaction epoch: release pinned prefix so the next Tool request snapshots fresh workspace instructions/rules.
     delete /** @type {any} */ (chat).cachePrefix;
     // Refresh displayed context estimate so the footer immediately reflects the condensed history.
@@ -2246,7 +2247,34 @@ function sleep(ms, signal) {
   });
 }
 
+/** Max characters kept on pre-compaction tool messages (matches the UI's SHOWN_OUTPUT_CHARS ceiling). */
+const COMPACTED_TOOL_KEEP_CHARS = 6_000;
+
+/**
+ * Cap unreachable tails of pre-compaction tool results and strip pre-compaction thought signatures so
+ * multi-compaction chats stay lean on disk. Messages at or after `chat.compaction.through` are never touched.
+ * @param {any} chat
+ */
+function pruneCompacted(chat) {
+  const cut = chat?.compaction?.through ?? 0;
+  if (cut <= 0 || !Array.isArray(chat.messages)) return;
+  const limit = Math.min(cut, chat.messages.length);
+  for (let i = 0; i < limit; i++) {
+    const m = chat.messages[i];
+    if (!m) continue;
+    if (m.role === "tool" && typeof m.content === "string" && m.content.length > COMPACTED_TOOL_KEEP_CHARS) {
+      m.content = m.content.slice(0, COMPACTED_TOOL_KEEP_CHARS) + "\n…";
+    } else if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
+      m.tool_calls = m.tool_calls.map((/** @type {any} */ c) => {
+        if (c.extra_content === undefined) return c;
+        const { extra_content: _sig, ...rest } = c;
+        return rest;
+      });
+    }
+  }
+}
+
 module.exports = { Engine, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
-  estimateMessages, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf,
+  estimateMessages, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
   KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS, ASSIST_TO_TOOL_TOKENS, CACHED_ASSIST_TO_TOOL_TOKENS,
-  MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS };
+  MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS, COMPACTED_TOOL_KEEP_CHARS };

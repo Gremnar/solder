@@ -253,3 +253,18 @@ test("ChatStore.search matches titles, user/assistant text, and step summaries, 
     assert.equal(store.search("flexbox", ["c1", "c2"])[0]?.id, "c2");
   } finally { fs.rmSync(folder, { recursive: true, force: true }); }
 });
+
+test("serializeChat produces identical JSON and bodyOf hash in a single pass across compaction states", () => {
+  const { serializeChat, bodyOf } = require("../src/store.js");
+  const samples = [
+    { id: "c1", title: "No compaction", messages: [{ role: "user", content: "hi" }] },
+    { id: "c2", title: "Null compaction", compaction: null, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "hey" }] },
+    { id: "c3", title: "With compaction", effort: "high", compaction: { through: 2, summary: "Recap." }, messages: [{ role: "user", content: "a" }, { role: "tool", tool_call_id: "1", content: "x".repeat(5000) }] },
+    { messages: [{ role: "user", content: "only messages" }] },
+  ];
+  for (const chat of samples) {
+    const { text, body } = serializeChat(chat);
+    assert.deepEqual(JSON.parse(text), JSON.parse(JSON.stringify(chat)));
+    assert.equal(body, bodyOf(chat));
+  }
+});

@@ -4,7 +4,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   stripAnsi, createCapture, boundedAppend, boundedText, isErrorLine, extractErrorSummary, terminalLimits,
-  truncateOutput, formatTerminalText, terminalLabel, DEFAULT_MAX_CHARS, CACHED_MAX_CHARS,
+  truncateOutput, stripShellPrompt, cleanCommandLine, parseBufferCapture, shortCommand,
+  formatTerminalText, terminalLabel, DEFAULT_MAX_CHARS, CACHED_MAX_CHARS,
 } = require("../src/terminal.js");
 
 test("stripAnsi removes colors, VS Code 633 OSC markers, progress-bar CRs, and backspaces", () => {
@@ -55,13 +56,84 @@ test("truncateOutput leaves short logs whole and head+tail truncates fat logs", 
   assert.match(cutChar.text, /characters of terminal output omitted/);
 });
 
-test("formatTerminalText and terminalLabel format exit codes, selections, and empty output", () => {
+test("formatTerminalText and terminalLabel include the command, exit codes, selections, and clear empty notes", () => {
   assert.equal(terminalLabel({ exitCode: 1, lines: 42 }), "Terminal · exit 1 · 42 lines");
+  assert.equal(terminalLabel({ command: "get-datee", exitCode: 1, lines: 6 }), "Terminal · get-datee · exit 1 · 6 lines");
+  assert.equal(terminalLabel({ command: "npm test", exitCode: 0, lines: 1 }), "Terminal · npm test · ok · 1 line");
   assert.equal(terminalLabel({ exitCode: 0, lines: 1 }), "Terminal · ok · 1 line");
   assert.equal(terminalLabel({ lines: 15, selection: true }), "Terminal selection · 15 lines");
+  assert.equal(shortCommand("python -m pytest tests/test_authentication_flow.py -v", 28), "python -m pytest tests/test…");
+  assert.equal(shortCommand("\n  $n = 1\n  if ($n -eq 2) {}\n"), "$n = 1");
   const formatted = formatTerminalText({ command: "npm test", exitCode: 1, output: "FAIL foo.test.js", cwd: "C:\\work" });
   assert.equal(formatted, "Command: npm test\nFolder: C:\\work\nExit code: 1\n\nFAIL foo.test.js");
   assert.equal(formatTerminalText({ command: "dir", exitCode: 0, output: "" }), "Command: dir\nExit code: 0\n\n(no output)");
+  assert.match(formatTerminalText({ command: "", exitCode: 1, output: "", cwd: "C:\\work" }), /not captured by VS Code shell integration/);
+});
+
+test("stripShellPrompt, cleanCommandLine, and parseBufferCapture recover command and output across PowerShell quirks", () => {
+  assert.equal(stripShellPrompt("PS C:\\Work\\proj> get-datee", "C:\\Work\\proj"), "get-datee");
+  assert.equal(stripShellPrompt("PS > Get-ChildItem"), "Get-ChildItem");
+  assert.equal(stripShellPrompt("C:\\Work\\proj> dir", "C:\\Work\\proj"), "dir");
+  assert.equal(stripShellPrompt("C:\\tools\\app.exe > out.txt"), "C:\\tools\\app.exe > out.txt", "does not strip executable redirection");
+  assert.equal(stripShellPrompt("alice@box:~/repo$ npm test"), "npm test");
+  assert.equal(stripShellPrompt("$env:FOO = 'bar'"), "$env:FOO = 'bar'", "does not strip PowerShell variables");
+
+  // High-confidence commandLine (OSC 633;E) stays verbatim.
+  assert.deepEqual(cleanCommandLine("get-datee", { confidence: 2 }), { command: "get-datee", salvagedOutput: "" });
+
+  // Low-confidence prompt-prefixed commandLine has the prompt stripped.
+  assert.deepEqual(cleanCommandLine("PS C:\\Work\\proj> get-datee", { confidence: 0, cwd: "C:\\Work\\proj" }), { command: "get-datee", salvagedOutput: "" });
+
+  // Low-confidence Windows PowerShell 5.1 glued-output bug (missing OSC 633;E/C): splits command & error lines.
+  const glued = "PS C:\\Work\\proj> get-dateeget-datee : The term 'get-datee' is not recognized as the name of a cmdlet.At line:1 char:1+ get-datee+ ~~~~~~~~~    + CategoryInfo          : ObjectNotFound: (get-datee:String) [], CommandNotFoundException    + FullyQualifiedErrorId : CommandNotFoundException ";
+  const salvaged = cleanCommandLine(glued, { confidence: 0, cwd: "C:\\Work\\proj" });
+  assert.equal(salvaged.command, "get-datee");
+  assert.match(salvaged.salvagedOutput, /^get-datee : The term 'get-datee' is not recognized/);
+  assert.match(salvaged.salvagedOutput, /\nAt line:1 char:1\n\+ get-datee\n\+ ~~~~~~~~~/);
+  assert.match(salvaged.salvagedOutput, /\n    \+ CategoryInfo/);
+  assert.equal(isErrorLine("get-datee : The term 'get-datee' is not recognized as the name of a cmdlet."), true);
+  assert.equal(isErrorLine("    + CategoryInfo          : ObjectNotFound"), true);
+  assert.equal(extractErrorSummary(salvaged.salvagedOutput), "get-datee : The term 'get-datee' is not recognized as the name of a cmdlet.");
+
+  // parseBufferCapture on VS Code copyLastCommandAndLastCommandOutput (normal + prompt echo + wrapped prompt).
+  const bothNormal = "get-datee\nPS C:\\Work\\proj> get-datee\nget-datee : The term 'get-datee' is not recognized.\nAt line:1 char:1\n";
+  assert.deepEqual(parseBufferCapture(bothNormal, { cwd: "C:\\Work\\proj" }), {
+    command: "get-datee",
+    output: "get-datee : The term 'get-datee' is not recognized.\nAt line:1 char:1",
+  });
+
+  // parseBufferCapture when line 0 has prompt glued on and line 1 echoes the same prompt+command.
+  const bothDupPrompt = "PS C:\\Work\\proj> get-datee\nPS C:\\Work\\proj> get-datee\nget-datee : The term 'get-datee' is not recognized.\n";
+  assert.deepEqual(parseBufferCapture(bothDupPrompt, { cwd: "C:\\Work\\proj" }), {
+    command: "get-datee",
+    output: "get-datee : The term 'get-datee' is not recognized.",
+  });
+
+  // parseBufferCapture when 80-col prompt wrapped onto line 1 ("t\\ws> get-datee").
+  const bothWrappedPrompt = "get-datee\nt\\ws> get-datee\nget-datee : The term 'get-datee' is not recognized.\n";
+  assert.deepEqual(parseBufferCapture(bothWrappedPrompt), {
+    command: "get-datee",
+    output: "get-datee : The term 'get-datee' is not recognized.",
+  });
+
+  // parseBufferCapture when 80-col command wrapped onto line 1 without prompt.
+  const bothWrappedCmd = "Write-Output 'BEFORE_SLEEP'; Write-Error 'AFTER_SLEEP'\n 'BEFORE_SLEEP'; Write-Error 'AFTER_SLEEP'\nBEFORE_SLEEP\nWrite-Error : AFTER_SLEEP\n";
+  assert.deepEqual(parseBufferCapture(bothWrappedCmd), {
+    command: "Write-Output 'BEFORE_SLEEP'; Write-Error 'AFTER_SLEEP'",
+    output: "BEFORE_SLEEP\nWrite-Error : AFTER_SLEEP",
+  });
+
+  // parseBufferCapture when copyLastCommandAndLastCommandOutput had no command header, only prompt+output.
+  const promptOnly = "PS C:\\Work\\proj> get-datee\nget-datee : The term 'get-datee' is not recognized.\n";
+  assert.deepEqual(parseBufferCapture(promptOnly, { cwd: "C:\\Work\\proj" }), {
+    command: "get-datee",
+    output: "get-datee : The term 'get-datee' is not recognized.",
+  });
+
+  // parseBufferCapture on single-line glued PowerShell error.
+  const gluedBuf = parseBufferCapture(glued + "\n \n", { cwd: "C:\\Work\\proj" });
+  assert.equal(gluedBuf.command, "get-datee");
+  assert.match(gluedBuf.output, /^get-datee : The term 'get-datee'/);
 });
 
 test("isErrorLine, extractErrorSummary, terminalLimits, and middle-of-log failure extraction", () => {

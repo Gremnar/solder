@@ -257,6 +257,7 @@
   function announceChanges(was, now) {
     if (!was || now.setup || was.chat.id !== now.chat.id) return;
     if (now.busy && !was.busy) announce("Working…");
+    if (was.chat.items === now.chat.items) return;
     /** @type {Map<string, any>} */
     const before = new Map();
     const answers = new Set();
@@ -349,13 +350,13 @@
     document.body.classList.toggle("busy", !!state.busy && !state.setup);
     renderReadOnly();
     // The setup and settings screens draw into the transcript's place: the chat is redrawn whole afterwards.
-    if (state.setup) { shownParts = []; awayFromChat = true; renderSetup(); updateToBottom(); return; }
-    if (state.settings) { shownParts = []; awayFromChat = true; shownProjects = ""; shownProjectsShape = ""; renderSettings(); updateToBottom(); return; }
-    if (projects) { shownParts = []; awayFromChat = true; settingsShape = ""; settingsTabShown = ""; renderProjects(); updateToBottom(); return; }
+    if (state.setup) { shownParts = []; transcriptCache = ""; awayFromChat = true; renderSetup(); updateToBottom(); return; }
+    if (state.settings) { shownParts = []; transcriptCache = ""; awayFromChat = true; shownProjects = ""; shownProjectsShape = ""; renderSettings(); updateToBottom(); return; }
+    if (projects) { shownParts = []; transcriptCache = ""; awayFromChat = true; settingsShape = ""; settingsTabShown = ""; renderProjects(); updateToBottom(); return; }
     shownProjects = "";
     shownProjectsShape = "";
     // Back from settings or setup: the chat was redrawn from nothing, so it opens at its end, not its start.
-    if (awayFromChat) { awayFromChat = false; stickToBottom = true; }
+    if (awayFromChat) { awayFromChat = false; stickToBottom = true; transcriptCache = ""; }
     settingsShape = "";
     settingsTabShown = "";
     setupDraft = null;
@@ -987,20 +988,68 @@
     }
   });
 
+  const TRANSCRIPT_WINDOW = 40;
+  const TRANSCRIPT_STEP = 40;
+  /**
+   * Slice top-level transcript items for DOM rendering: keeps the active epoch (from the latest compaction divider)
+   * capped to `TRANSCRIPT_WINDOW + extraShown` recent items, hiding older turns behind a load-earlier button.
+   * @param {any[]} items @param {number} [extraShown]
+   */
+  function visibleWindow(items, extraShown = 0) {
+    const total = Array.isArray(items) ? items.length : 0;
+    if (!total) return { start: 0, hidden: 0, slice: [] };
+    if (extraShown === Infinity) return { start: 0, hidden: 0, slice: items };
+    let lastCompact = -1;
+    for (let i = total - 1; i >= 0; i--) {
+      if (items[i]?.kind === "note" && items[i].summary) { lastCompact = i; break; }
+    }
+    const baseStart = lastCompact >= 0
+      ? Math.max(lastCompact, total - TRANSCRIPT_WINDOW)
+      : Math.max(0, total - TRANSCRIPT_WINDOW);
+    let start = Math.max(0, baseStart - Math.max(0, extraShown));
+    if (start <= 2) start = 0; // never hide just 1-2 items behind a button
+    return { start, hidden: start, slice: start ? items.slice(start) : items };
+  }
+
   let shownChat = ""; // the chat the transcript last showed: a different one arrives without a parade
+  let transcriptExtra = 0; // extra earlier top-level items loaded via "Show earlier" (Infinity = all)
+  let transcriptVer = 0; // local UI toggle counter (folds, expanded steps, step outputs, load-earlier)
+  let transcriptCache = "";
+  /** @type {any[] | null} */
+  let lastTranscriptItems = null;
+  /** Lazy-loaded tool step outputs for the open chat (cleared on chat switch). @type {Map<string, string>} */
+  const stepOutputs = new Map();
 
   function renderTranscript() {
     const items = state.chat.items;
+    const busy = !!state.busy;
+    const steersKey = busy && state.steers?.length ? state.steers.join("\0") : "";
+    const welcomeKey = !items.length && !busy
+      ? `${state.modelsProblem || ""}|${state.locks?.endpoint ? 1 : 0}|${state.project?.path || ""}|${state.starters?.length || 0}`
+      : "";
+    const sig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${busy ? 1 : 0}|${busy ? state.status || "" : ""}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${welcomeKey}|${transcriptExtra}`;
+    if (items === lastTranscriptItems && sig === transcriptCache) return;
+    lastTranscriptItems = items;
+    transcriptCache = sig;
+
     const quiet = shownChat !== state.chat.id;
     if (quiet && shownChat) replay(transcript, "swap");
     shownChat = state.chat.id;
     /** @type {string[]} one top-level element each, so only the ones that changed are redrawn */
     const parts = [];
-    if (!items.length && !state.busy) parts.push(welcome());
+    if (!items.length && !busy) parts.push(welcome());
+    const win = visibleWindow(items, transcriptExtra);
+    if (win.hidden > 0) {
+      const more = Math.min(TRANSCRIPT_STEP, win.hidden);
+      parts.push(`<div class="load-earlier">` +
+        `<button data-load-earlier="more">Show earlier (${more} of ${win.hidden} hidden)</button>` +
+        (win.hidden > TRANSCRIPT_STEP ? `<button data-load-earlier="all">Show all</button>` : "") +
+        `</div>`);
+    }
     /** @type {string[]} consecutive steps share one timeline */
     let timeline = [];
     const endSteps = () => { if (timeline.length) parts.push(`<div class="steps">${timeline.join("")}</div>`); timeline = []; };
-    items.forEach((/** @type {any} */ item) => {
+    win.slice.forEach((/** @type {any} */ item) => {
       if (item.kind === "step") {
         timeline.push(step(item));
         return;
@@ -1012,8 +1061,8 @@
       }
       parts.push(itemHtml(item));
     });
-    if (state.busy) {
-      const stepRunning = items.some((/** @type {any} */ i) => i.kind === "step" && i.running);
+    if (busy) {
+      const stepRunning = win.slice.some((/** @type {any} */ i) => i.kind === "step" && i.running);
       if (failFlash.active) {
         if (reveal.shown) {
           endSteps();
@@ -1032,7 +1081,7 @@
     }
     endSteps();
     // 2. What you typed meanwhile, waiting to go with the next step (✕ takes it back into the box).
-    for (const [index, text] of (state.busy ? state.steers || [] : []).entries()) {
+    for (const [index, text] of (busy ? state.steers || [] : []).entries()) {
       parts.push(`<div class="user queued" data-enter="q:${escape(text)}">${escape(text)}<div class="queued-note">${ICONS.clock}<span>Goes with the next step</span>` +
         `<button data-unsteer="${index}" title="Take it back (into the box)" aria-label="Take it back">✕</button></div></div>`);
     }
@@ -1040,10 +1089,13 @@
     if (quiet) { transcript.innerHTML = ""; shownParts = []; }
     // An empty part draws nothing, so it would throw the patch's count out and redraw everything each time.
     const drawn = parts.filter(Boolean);
-    keepFocus(transcript, () => patch(transcript, drawn));
-    // The starter cards come in one after another (set here: the CSP drops a style attribute set through innerHTML).
-    transcript.querySelectorAll(".starter").forEach((el, i) => /** @type {HTMLElement} */ (el).style.setProperty("--i", String(i)));
-    entrances(transcript, bornInTranscript, quiet);
+    let changed = false;
+    keepFocus(transcript, () => { changed = patch(transcript, drawn); });
+    if (!items.length && !busy) {
+      // The starter cards come in one after another (set here: the CSP drops a style attribute set through innerHTML).
+      transcript.querySelectorAll(".starter").forEach((el, i) => /** @type {HTMLElement} */ (el).style.setProperty("--i", String(i)));
+    }
+    if (changed) entrances(transcript, bornInTranscript, quiet);
     if (atBottom || stickToBottom) transcript.scrollTop = transcript.scrollHeight;
     stickToBottom = false;
     updateToBottom();
@@ -1140,9 +1192,11 @@
    */
   function patch(container, parts) {
     const nodes = container.children;
-    if (nodes.length !== shownParts.length) { container.innerHTML = parts.join(""); shownParts = parts.slice(); return; }
+    if (nodes.length !== shownParts.length) { container.innerHTML = parts.join(""); shownParts = parts.slice(); return true; }
+    let changed = false;
     for (let index = 0; index < parts.length; index++) {
       if (shownParts[index] === parts[index] && nodes[index]) continue;
+      changed = true;
       const holder = document.createElement("template");
       holder.innerHTML = parts[index];
       const fresh = holder.content.firstElementChild;
@@ -1150,8 +1204,9 @@
       if (nodes[index]) container.replaceChild(fresh, nodes[index]);
       else container.appendChild(fresh);
     }
-    while (container.children.length > parts.length) /** @type {Element} */ (container.lastElementChild).remove();
+    while (container.children.length > parts.length) { changed = true; /** @type {Element} */ (container.lastElementChild).remove(); }
     shownParts = parts.slice();
+    return changed;
   }
 
   /** @type {Map<string, string>} an answer's text → its HTML (Markdown is rendered once per answer, not per update) */
@@ -1187,8 +1242,10 @@
       ? `<span class="acts">${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
         `${item.undone ? "" : `<button data-undo="${escape(item.id)}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
     const label = item.pending ? item.label : (item.summary || item.label) + (item.undone ? " · undone" : "");
-    const shown = open.has(item.id) && !!item.output;
-    const body = shown ? `<pre class="out" data-enter="o:${escape(item.id)}"><code>${escape(item.output)}</code></pre>` : "";
+    const hasOut = !!(item.hasOutput || item.output);
+    const outText = item.output ?? stepOutputs.get(item.id);
+    const shown = open.has(item.id) && hasOut;
+    const body = shown ? `<pre class="out${outText === undefined ? " loading" : ""}" data-enter="o:${escape(item.id)}"><code>${outText === undefined ? "Loading…" : escape(outText)}</code></pre>` : "";
     const time = item.running && item.since ? `<span class="time" data-since="${item.since}">${elapsed(Date.now() - item.since)}</span>`
       : !item.pending && item.ms >= 1000 ? `<span class="time" title="How long this step took">${duration(item.ms)}</span>` : "";
     const steered = item.steer ? `<div class="steered" data-enter="t:${escape(item.id)}"><span class="who">You, with this step</span>${escape(item.steer)}</div>` : "";
@@ -1197,8 +1254,8 @@
     // only the label part toggles the output (a button, when there's output); Review and Undo sit beside it
     const said = item.pending ? (item.running ? "Running: " : "Waiting: ") : item.failed ? "Failed: " : "";
     const inner = `<span class="mark">${mark}</span>${said ? `<span class="sr-only">${said}</span>` : ""}<span class="label" title="${escape(label)}">${stepLabel(item, label)}</span>` +
-      `${item.output ? ICONS.more : ""}${time}`;
-    const toggle = item.output ? `<button class="step-toggle" data-step="${escape(item.id)}" aria-expanded="${shown}">${inner}</button>` : `<span class="step-toggle">${inner}</span>`;
+      `${hasOut ? ICONS.more : ""}${time}`;
+    const toggle = hasOut ? `<button class="step-toggle" data-step="${escape(item.id)}" aria-expanded="${shown}">${inner}</button>` : `<span class="step-toggle">${inner}</span>`;
     return `<div class="step ${cls}${item.undone ? " undone" : ""}${shown ? " open" : ""}" data-enter="i:${escape(item.id)}"><div class="step-head"${settled}>` +
       `${toggle}${acts}</div>${body}${steered}</div>`;
   }
@@ -1239,6 +1296,7 @@
   let shownApprovals = "";
   let shownModels = "";
   let shownBanner = "";
+  let shownComposerBar = "";
   let shownChips = "";
 
   function renderComposer() {
@@ -1291,17 +1349,18 @@
     }
     input.placeholder = state.busy ? "Add to this: it goes with the next step…"
       : away && !away.done ? "Solder is working in another chat…" : state.readOnly ? "Ask Solder about your code…" : "Ask Solder to read or change your code…";
-    // chips
-    // (A chat's project is named once, before its title at the top of the panel: no chip for it here.)
-    const chips = [];
-    if (state.workspace) {
-      chips.push(`<button class="chip folder" data-action="folder" title="The folder you're working in: relative paths and searches start here. Click to change.">` +
-        `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.5 1.5H14v6.5H2z"/></svg>${escape(folderLabel(state.folder) || state.workspaceName || "Workspace")}</button>` +
-        (state.folder ? `<button class="chip clear" data-action="clearFolder" title="Back to the whole workspace" aria-label="Use the whole workspace">✕</button>` : ""));
+    // composer header bar: working folder on the left, contextual actions (e.g. terminal Fix / Explain) on the right
+    const barHtml = composerBarHtml(state);
+    if (barHtml !== shownComposerBar) {
+      shownComposerBar = barHtml;
+      keepFocus($("composer-bar"), () => { $("composer-bar").innerHTML = shownComposerBar; }, input);
+      $("composer-shell")?.classList.toggle("has-bar", !!shownComposerBar);
     }
+    // chips: reserved cleanly for editor context and attachments (folder & action buttons live in the bar above)
+    const chips = [];
     if (editor.selection) chips.push(`<button class="chip${chipsOn.selection ? " on" : ""}" data-chip="selection" aria-pressed="${chipsOn.selection}" title="Send the selected lines with your message"><span aria-hidden="true">✂</span> ${escape(base(editor.file))}:${editor.selection}</button>`);
     else if (editor.file) chips.push(`<button class="chip${chipsOn.file ? " on" : ""}" data-chip="file" aria-pressed="${chipsOn.file}" title="Tell Solder which file is open">${escape(base(editor.file))}</button>`);
-    // What goes with your next message: text files you attached, and long text you pasted (kept out of the box).
+    // What goes with your next message: text files you attached, terminal captures, and long text you pasted.
     for (const a of state.attachments || []) {
       chips.push(attachmentChipHtml(a, state));
     }
@@ -1363,20 +1422,40 @@
       `<div class="group" role="presentation">Assist models · free (depends on gateway)</div>` + assist.map(row).join("");
   }
 
-  /** Render one attachment chip above the composer (with one-click Fix / Explain buttons on failed terminal chips). @param {any} a @param {any} s */
+  /**
+   * Composer header strip directly above the input box: current working folder on the left, contextual quick actions
+   * (such as Fix / Explain for an attached failed terminal chip) on the right. Returns "" when neither applies.
+   * @param {any} s
+   */
+  function composerBarHtml(s) {
+    const parts = [];
+    if (s.workspace) {
+      parts.push(`<div class="cbar-cwd"><button class="cbar-folder" data-action="folder" title="The folder you're working in: relative paths and searches start here. Click to change.">` +
+        `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.5 1.5H14v6.5H2z"/></svg>` +
+        `<span class="cbar-name">${escape(folderLabel(s.folder) || s.workspaceName || "Workspace")}</span>` +
+        `<svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></button>` +
+        (s.folder ? `<button class="cbar-clear" data-action="clearFolder" title="Back to the whole workspace" aria-label="Use the whole workspace">✕</button>` : "") +
+        `</div>`);
+    }
+    const failedTerm = !s.busy ? (s.attachments || []).find((/** @type {any} */ a) => a.terminal && a.failed) : null;
+    if (failedTerm) {
+      parts.push(`<div class="cbar-acts">` +
+        (!s.readOnly ? `<button class="cbar-act fix" data-term-act="fix" data-term-id="${escape(failedTerm.id)}" title="Ask Solder to fix this terminal error">Fix</button>` : "") +
+        `<button class="cbar-act" data-term-act="explain" data-term-id="${escape(failedTerm.id)}" title="Ask Solder to explain this terminal output">Explain</button>` +
+        `</div>`);
+    }
+    return parts.join("");
+  }
+
+  /** Render one attachment chip inside the composer (Fix / Explain actions live in the composer bar above). @param {any} a @param {any} s */
   function attachmentChipHtml(a, s) {
     const cost = a.image && s.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
     const why = a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
       : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
       : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
       : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
-    const actions = a.terminal && a.failed && !s.busy
-      ? (!s.readOnly ? `<button class="chip term-act fix" data-term-act="fix" data-term-id="${escape(a.id)}" title="Ask Solder to fix this terminal error">Fix</button>` : "")
-        + `<button class="chip term-act" data-term-act="explain" data-term-id="${escape(a.id)}" title="Ask Solder to explain this terminal output">Explain</button>`
-      : "";
     return `<button class="chip on attached${a.terminal ? " terminal" : ""}${a.failed ? " terminal-err" : ""}" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
       `${a.image ? ICONS.image : a.terminal ? ICONS.terminal : a.paste ? ICONS.clipboard : ICONS.clip}${escape(a.label)}${cost ? `<span class="cost"> · ${escape(cost)}</span>` : ""}</button>` +
-      actions +
       `<button class="chip clear" data-remove-attachment="${escape(a.id)}" title="Don't send it" aria-label="Remove ${escape(a.label)}">✕</button>`;
   }
 
@@ -2208,7 +2287,7 @@
       failFlash.active = "";
       failFlash.queue = [];
     }
-    if (state) renderTranscript();
+    if (state) { transcriptVer++; renderTranscript(); }
   }
   /** @param {any} message */
   function trackStepFailures(message) {
@@ -2222,6 +2301,7 @@
       return;
     }
     if (!message.busy) { clearFailFlash(); return; }
+    if (items === state?.chat?.items) return;
     for (const item of items) {
       if (!isRealStepFailure(item) || !item.id || failFlash.seen.has(String(item.id))) continue;
       failFlash.seen.add(String(item.id));
@@ -2249,9 +2329,13 @@
   /** @param {any} message */
   function applyState(message) {
     const was = state;
+    // When `post()` omitted unchanged `items` over IPC, keep the cached array reference for this chat.
+    if (message.chat && !Array.isArray(message.chat.items)) {
+      message.chat.items = (was && was.chat?.id === message.chat.id && Array.isArray(was.chat.items)) ? was.chat.items : [];
+    }
     const drafting = (/** @type {string} */ s) => String(s || "").endsWith(" so far");
     if (!was || !message.busy || (was.status !== message.status && !(drafting(was.status) && drafting(message.status)))) thinkingSince = Date.now();
-    if (!was || was.chat.id !== message.chat.id) { open.clear(); stickToBottom = true; resetReveal(); }
+    if (!was || was.chat.id !== message.chat.id) { open.clear(); stepOutputs.clear(); transcriptExtra = 0; stickToBottom = true; resetReveal(); }
     if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
     announceChanges(was, message);
     trackStepFailures(message);
@@ -2347,6 +2431,10 @@
   window.addEventListener("message", (event) => {
     const message = event.data;
     if (message.type === "state") {
+      // Carry forward cached `items` if a newer deferred state omitted unchanged `items` after an earlier deferred state included them.
+      if (message.chat && !Array.isArray(message.chat.items) && reveal.pending?.chat?.id === message.chat.id && Array.isArray(reveal.pending.chat.items)) {
+        message.chat.items = reveal.pending.chat.items;
+      }
       // While words are still appearing, the next state (the finished answer, the next step) waits — except when
       // another screen opens/closes, or an approval card / error needs attention right away.
       const screen = (/** @type {any} */ s) => !!(s.setup || s.settings || s.projects);
@@ -2360,6 +2448,11 @@
         if (message.live) { reveal.received = message.live; reveal.shown = message.live; reveal.buffer = ""; }
       }
       applyState(message);
+    } else if (message.type === "stepOutput") {
+      if (state && message.chatId === state.chat.id && message.id) {
+        stepOutputs.set(String(message.id), String(message.output || ""));
+        if (open.has(String(message.id))) { transcriptVer++; renderTranscript(); }
+      }
     } else if (message.type === "chatSearch") {
       if (String(message.query || "").trim() === chatQuery.trim()) {
         chatMatches = new Map((message.matches || []).map((/** @type {any} */ m) => [m.id, String(m.snippet || "")]));
@@ -2691,13 +2784,23 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-open-attachment],[data-remove-attachment],[data-term-act],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .save,.table-copy,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
+    if (d.loadEarlier) {
+      const prevHeight = transcript.scrollHeight;
+      const prevTop = transcript.scrollTop;
+      transcriptExtra = d.loadEarlier === "all" ? Infinity : transcriptExtra + TRANSCRIPT_STEP;
+      transcriptVer++;
+      renderTranscript();
+      transcript.scrollTop = prevTop + (transcript.scrollHeight - prevHeight);
+      return;
+    }
     if (d.turn) {
       const key = state.chat.id + ":" + d.turn;
       if (openTurns.has(key)) openTurns.delete(key); else openTurns.add(key);
+      transcriptVer++;
       renderTranscript();
       return;
     }
@@ -2759,7 +2862,13 @@
       const note = /** @type {HTMLInputElement} */ (card.querySelector("input")).value;
       vscode.postMessage({ type: "decide", id: card.dataset.id, decision: d.decide, note });
     } else if (d.step) {
-      open.has(d.step) ? open.delete(d.step) : open.add(d.step);
+      if (open.has(d.step)) {
+        open.delete(d.step);
+      } else {
+        open.add(d.step);
+        if (!stepOutputs.has(d.step)) vscode.postMessage({ type: "stepOutput", id: d.step });
+      }
+      transcriptVer++;
       renderTranscript();
     } else if (d.path !== undefined) {
       event.preventDefault();
@@ -2797,7 +2906,7 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml, attachmentChipHtml,
+  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml, composerBarHtml, attachmentChipHtml, visibleWindow,
     tableToTsv, failedStepLabel, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

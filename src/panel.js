@@ -13,7 +13,7 @@ const crypto = require("node:crypto");
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { bracesBalance } = require("./paste.js");
-const { createCapture, boundedAppend, boundedText, truncateOutput, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
+const { createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, STARTERS, WORKFLOWS, SELECTION, TERMINAL, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
@@ -63,10 +63,10 @@ function attachmentId() {
 /** Image files the paperclip takes (pasted images can be anything the panel can draw: it makes them PNG or JPEG). */
 const IMAGE_FILE = /\.(png|jpe?g)$/i;
 
-/** An attachment's chip: "app.log · 320 lines", "Pasted · 132 lines", "Terminal · exit 1 · 42 lines", "Pasted image · 1920×1080". @param {any} a */
+/** An attachment's chip: "app.log · 320 lines", "Pasted · 132 lines", "Terminal · npm test · exit 1 · 42 lines", "Pasted image · 1920×1080". @param {any} a */
 function attachmentLabel(a) {
   if (a.kind === "image") return imageLabel(a);
-  if (a.kind === "terminal") return a.label || terminalLabel({ exitCode: a.exitCode, lines: a.lines, selection: !!a.selection });
+  if (a.kind === "terminal") return a.label || terminalLabel({ command: a.command, exitCode: a.exitCode, lines: a.lines, selection: !!a.selection });
   return `${a.name} · ${a.lines.toLocaleString("en-US")} line${a.lines === 1 ? "" : "s"}`;
 }
 
@@ -122,6 +122,8 @@ const ON_THE_CHAT = new Set(["send", "starter", "command", "chatAction", "moveCh
 const BY_PLACE = new Set(["editMessage", "deleteMessage", "undo", "undoTask", "review", "reviewTask"]);
 const MAX_SELECTION_CHARS = 12_000;
 const SHOWN_OUTPUT_CHARS = 6_000;
+/** Cached display label/path per immutable tool-call object so rebuilding `items()` skips repeated JSON.parse calls. @type {WeakMap<any, {label: string, path: string}>} */
+const callMetaCache = new WeakMap();
 
 /** How often the organisation's policy is read again. */
 const POLICY_MS = 30 * 60_000;
@@ -163,11 +165,17 @@ class SolderPanel {
     this.awayDone = "";    // a task that finished while another chat was open
     /** @type {Map<string, "done" | "error">} away chats that finished or failed since you last opened them */
     this.unreadChats = new Map();
+    /** Monotonic counter bumped on in-place transcript changes (undo, sync, edits, engine events) for `items()` caching. */
+    this._itemsGen = 0;
+    /** Last built `items()` payload keyed by transcript fingerprint. @type {{key: string, items: any[]}} */
+    this._itemsCache = { key: "", items: [] };
+    /** Last transcript fingerprint delivered to the current webview (omits `items` over IPC when unchanged). @type {{view: any, key: string} | null} */
+    this._postedItems = null;
     /** Last terminal Solder pasted into, so the next command finished there auto-feeds its output back as a chip. @type {{terminal: vscode.Terminal, at: number, code: string} | null} */
     this._pastedTerminal = null;
     /** Most recent command completed in VS Code's integrated terminal (via Terminal Shell Integration). @type {any} */
     this.lastTerminal = null;
-    /** Active terminal executions streaming chunks via `execution.read()`. @type {WeakMap<any, {buf: any, done: Promise<void>, fromPaste: boolean, command: string, cwd: string, terminal: any}>} */
+    /** Active terminal executions streaming chunks via `execution.read()`. @type {WeakMap<any, {buf: any, done: Promise<void>, fromPaste: boolean, command: string, confidence: number, cwd: string, terminal: any}>} */
     this._terminalRuns = new WeakMap();
     /** @type {any} */
     this.credits = null;
@@ -292,6 +300,7 @@ class SolderPanel {
   /** @param {vscode.WebviewView} view */
   resolveWebviewView(view) {
     this.view = view;
+    this._postedItems = null;
     const media = vscode.Uri.joinPath(this.context.extensionUri, "media");
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
     view.webview.html = this.html(view.webview, media);
@@ -454,20 +463,24 @@ class SolderPanel {
     const buf = createCapture();
     const pasted = this._pastedTerminal;
     const fromPaste = !!pasted && pasted.terminal === event.terminal && (Date.now() - pasted.at) < 5 * 60_000;
-    const command = String(execution.commandLine?.value || (fromPaste ? pasted.code : "") || "").trim();
     const cwd = execution.cwd?.fsPath ? String(execution.cwd.fsPath) : "";
+    const confidence = typeof execution.commandLine?.confidence === "number" ? execution.commandLine.confidence : 2;
+    const rawCmd = String(execution.commandLine?.value || "").trim();
+    const command = (rawCmd ? cleanCommandLine(rawCmd, { confidence, cwd }).command : "") || (fromPaste ? String(pasted.code || "").trim() : "");
     const done = (async () => {
       if (typeof execution.read !== "function") return;
       try {
         for await (const chunk of execution.read()) boundedAppend(buf, chunk);
       } catch { /* stream closed or unsupported shell */ }
     })();
-    this._terminalRuns.set(execution, { buf, done, fromPaste, command, cwd, terminal: event.terminal });
+    this._terminalRuns.set(execution, { buf, done, fromPaste, command, confidence, cwd, terminal: event.terminal });
   }
 
   /**
    * VS Code Terminal Shell Integration: a command finished. Keep its cleaned, truncated output as `lastTerminal`,
-   * and auto-attach a removable chip when the command came from Paste in terminal OR exited non-zero.
+   * and auto-attach a single removable chip when the command came from Paste in terminal OR exited non-zero.
+   * When `execution.read()` or `execution.commandLine` comes back empty (e.g. Windows PowerShell 5.1 without rich
+   * 633;E/633;C hooks, or fast ConPTY bursts), recovers command & output from VS Code's active terminal buffer.
    * @param {any} event
    */
   async captureTerminalEnd(event) {
@@ -482,33 +495,50 @@ class SolderPanel {
     const pasted = this._pastedTerminal;
     const fromPaste = run ? run.fromPaste : (!!pasted && pasted.terminal === event.terminal && (Date.now() - pasted.at) < 5 * 60_000);
     if (fromPaste && this._pastedTerminal?.terminal === event.terminal) this._pastedTerminal = null;
-    const raw = run ? boundedText(run.buf) : "";
-    const command = String(execution.commandLine?.value || run?.command || (fromPaste && pasted ? pasted.code : "") || "").trim();
     const cwd = execution.cwd?.fsPath ? String(execution.cwd.fsPath) : (run?.cwd || "");
+    const confidence = typeof execution.commandLine?.confidence === "number"
+      ? execution.commandLine.confidence
+      : (run ? run.confidence : 2);
+    const endCmd = cleanCommandLine(String(execution.commandLine?.value || ""), { confidence, cwd });
+    let command = endCmd.command || run?.command || (fromPaste && pasted ? String(pasted.code || "").trim() : "");
+    let raw = run ? boundedText(run.buf) : "";
+    if (!raw.trim() && endCmd.salvagedOutput) raw = endCmd.salvagedOutput;
     const exitCode = typeof event.exitCode === "number" ? event.exitCode : undefined;
-    const cut = truncateOutput(raw, terminalLimits(this.settings().cacheDiscount));
+    const failed = typeof exitCode === "number" && exitCode !== 0;
+    const limits = terminalLimits(this.settings().cacheDiscount);
+    let cut = truncateOutput(raw, limits);
+    // Fallback to VS Code's xterm buffer when streaming missed output or command on a failed/pasted command.
+    if ((fromPaste || failed) && (!cut.text || !command)
+      && event.terminal && event.terminal === vscode.window.activeTerminal
+      && (fromPaste || this.view?.visible !== false)) {
+      const recovered = await this.readLastTerminalBuffer({ wantCommand: !command, wantOutput: !cut.text, cwd, command });
+      if (recovered) {
+        if (!command && recovered.command) command = recovered.command;
+        if (!cut.text && recovered.output) cut = truncateOutput(recovered.output, limits);
+      }
+    }
     const errorSummary = extractErrorSummary(cut.text);
     const info = { command, exitCode, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, extractedLines: cut.extractedLines || 0, errorSummary, cwd, at: Date.now(), fromPaste };
     this.lastTerminal = info;
-    const failed = typeof exitCode === "number" && exitCode !== 0;
-    if (fromPaste || failed) this.attachTerminal(info, { auto: true });
+    // Never auto-attach a hollow chip when neither command nor output could be captured (user can still click >_).
+    if (fromPaste || (failed && !!(command || cut.text))) this.attachTerminal(info, { auto: true });
     else this.post();
   }
 
   /**
    * Attach terminal output (or selection) as a removable chip above the composer.
-   * When `auto: true`, replaces any previous auto-captured terminal chip so they never stack up.
+   * Always keeps at most one terminal chip — whichever is latest — so terminal chips never stack up.
    * @param {{command?: string, exitCode?: number, output: string, lines?: number, cwd?: string, selection?: boolean, errorSummary?: string}} info
    * @param {{auto?: boolean}} [options]
    */
   attachTerminal(info, { auto = false } = {}) {
     const text = formatTerminalText(info);
     const lines = info.lines || Math.max(1, text.split("\n").length);
-    const label = terminalLabel({ exitCode: info.exitCode, lines, selection: !!info.selection });
+    const label = terminalLabel({ command: info.command, exitCode: info.exitCode, lines, selection: !!info.selection });
     const failed = typeof info.exitCode === "number" && info.exitCode !== 0;
     const errorSummary = info.errorSummary || (failed ? extractErrorSummary(info.output) : "");
-    const next = { id: attachmentId(), kind: "terminal", name: "Terminal", label, lines, text, exitCode: info.exitCode, failed, selection: !!info.selection, errorSummary, autoTerminal: auto };
-    const list = auto ? this.attachments.filter((a) => !a.autoTerminal) : this.attachments;
+    const next = { id: attachmentId(), kind: "terminal", name: "Terminal", command: info.command || "", label, lines, text, exitCode: info.exitCode, failed, selection: !!info.selection, errorSummary, autoTerminal: auto };
+    const list = this.attachments.filter((a) => a.kind !== "terminal");
     if (list.length >= MAX_ATTACHMENTS) {
       if (!auto) vscode.window.showInformationMessage(`Up to ${MAX_ATTACHMENTS} things can go with one message.`);
       return null;
@@ -549,8 +579,88 @@ class SolderPanel {
   }
 
   /**
+   * Read the last command and/or its output from the active terminal's xterm buffer via VS Code's shell-integration
+   * copy commands without stealing focus or clobbering the clipboard.
+   * @param {{wantCommand?: boolean, wantOutput?: boolean, cwd?: string, command?: string}} [options]
+   */
+  async readLastTerminalBuffer({ wantCommand = true, wantOutput = true, cwd = "", command = "" } = {}) {
+    if (!wantCommand && !wantOutput) return null;
+    if (!vscode.window.activeTerminal) return null;
+    const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
+    const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
+    let gotCmd = "";
+    let gotOut = "";
+    let lastWritten = sentinel;
+    try {
+      if (wantCommand) {
+        await vscode.env.clipboard.writeText(sentinel);
+        lastWritten = sentinel;
+        await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommand");
+        const got = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
+        if (got !== sentinel && got.trim()) { gotCmd = got; lastWritten = got; }
+      }
+      if (wantOutput) {
+        await vscode.env.clipboard.writeText(sentinel);
+        lastWritten = sentinel;
+        await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommandOutput");
+        const got = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
+        if (got !== sentinel && got.trim()) { gotOut = got; lastWritten = got; }
+      }
+    } catch { /* unavailable or no completed command in active terminal */ } finally {
+      const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
+      if (now === sentinel || now === lastWritten) Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
+    }
+    if (!gotCmd && !gotOut) return null;
+    const cleanedCmd = gotCmd ? cleanCommandLine(gotCmd, { confidence: 0, cwd }) : { command: "", salvagedOutput: "" };
+    const knownCmd = cleanedCmd.command || command;
+    if (gotOut) {
+      const parsed = parseBufferCapture(gotOut, { command: knownCmd, cwd });
+      return { command: knownCmd || parsed.command, output: parsed.output || cleanedCmd.salvagedOutput };
+    }
+    return { command: knownCmd, output: cleanedCmd.salvagedOutput };
+  }
+
+  /**
+   * Resolve the best available last-command record for manual attach actions (`>_`, right-click, Command Palette):
+   * enriches `lastTerminal` from the active terminal buffer if command or output was missed, or reads directly from
+   * the active terminal if a command finished before Solder opened.
+   */
+  async resolveLastTerminal() {
+    const active = /** @type {any} */ (vscode.window.activeTerminal);
+    const activeCwd = active?.shellIntegration?.cwd?.fsPath ? String(active.shellIntegration.cwd.fsPath) : "";
+    const limits = terminalLimits(this.settings().cacheDiscount);
+    if (this.lastTerminal) {
+      let info = this.lastTerminal;
+      if ((!info.output || !info.command) && active?.shellIntegration) {
+        const recovered = await this.readLastTerminalBuffer({
+          wantCommand: !info.command, wantOutput: !info.output, cwd: info.cwd || activeCwd, command: info.command || "",
+        });
+        if (recovered && (recovered.command || recovered.output)) {
+          const cut = recovered.output && !info.output ? truncateOutput(recovered.output, limits) : null;
+          info = {
+            ...info,
+            command: info.command || recovered.command || "",
+            ...(cut ? { output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, extractedLines: cut.extractedLines || 0, errorSummary: extractErrorSummary(cut.text) } : {}),
+          };
+          this.lastTerminal = info;
+        }
+      }
+      if (info.command || info.output) return info;
+      return null;
+    }
+    if (!active?.shellIntegration) return null;
+    const recovered = await this.readLastTerminalBuffer({ wantCommand: true, wantOutput: true, cwd: activeCwd });
+    if (!recovered || (!recovered.command && !recovered.output)) return null;
+    const cut = truncateOutput(recovered.output, limits);
+    const info = { command: recovered.command, exitCode: undefined, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, extractedLines: cut.extractedLines || 0, errorSummary: extractErrorSummary(cut.text), cwd: activeCwd, at: Date.now(), fromPaste: false };
+    this.lastTerminal = info;
+    return info;
+  }
+
+  /**
    * Composer's Terminal button (beside the paperclip): grabs the active terminal selection first (works even without
-   * shell integration), else attaches the last captured terminal command, else explains clearly why nothing was captured.
+   * shell integration), else attaches the last captured terminal command (replaces any existing terminal chip),
+   * else explains clearly why nothing was captured.
    */
   async attachFromTerminalButton() {
     const picked = await this.readTerminalSelection();
@@ -559,10 +669,9 @@ class SolderPanel {
       this.view?.webview.postMessage({ type: "focusInput" });
       return;
     }
-    if (this.lastTerminal) {
-      // Replace any auto-captured chip with this explicit attach so clicking the button doesn't create a duplicate.
-      this.attachments = this.attachments.filter((a) => !a.autoTerminal);
-      this.attachTerminal(this.lastTerminal, { auto: false });
+    const info = await this.resolveLastTerminal();
+    if (info) {
+      this.attachTerminal(info, { auto: false });
       this.view?.webview.postMessage({ type: "focusInput" });
       return;
     }
@@ -571,6 +680,13 @@ class SolderPanel {
       vscode.window.showInformationMessage(
         "VS Code Terminal Shell Integration isn't active in your open terminal (common in cmd.exe or locked-down PowerShell). " +
         "Highlight lines in the terminal and click this button again (or right-click → Solder), or enable terminal.integrated.shellIntegration.enabled."
+      );
+      return;
+    }
+    if (this.lastTerminal) {
+      vscode.window.showInformationMessage(
+        "VS Code didn't capture the command or output from your last terminal run (common when PowerShell's PSReadLine hook wasn't active). " +
+        "Highlight the lines in the terminal and click this button again (or right-click → Solder)."
       );
       return;
     }
@@ -591,16 +707,18 @@ class SolderPanel {
 
   /** Attach the last captured terminal command output on demand (even when exit code was 0). */
   async attachLastTerminal() {
-    if (!this.lastTerminal) {
+    const info = await this.resolveLastTerminal();
+    if (!info) {
       const status = this.terminalShellStatus();
       vscode.window.showInformationMessage(status.open > 0 && status.withIntegration === 0
         ? "VS Code Terminal Shell Integration isn't active in your open terminal. Highlight text in the terminal and right-click → Solder, or enable terminal.integrated.shellIntegration.enabled."
-        : "Solder hasn't captured a terminal command yet. Run a command in VS Code's integrated terminal (with shell integration enabled) first.");
+        : this.lastTerminal
+          ? "VS Code didn't capture the command or output from your last terminal run. Highlight text in the terminal and right-click → Solder."
+          : "Solder hasn't captured a terminal command yet. Run a command in VS Code's integrated terminal (with shell integration enabled) first.");
       return;
     }
     await vscode.commands.executeCommand("solder.chat.focus");
-    this.attachments = this.attachments.filter((a) => !a.autoTerminal);
-    this.attachTerminal(this.lastTerminal, { auto: false });
+    this.attachTerminal(info, { auto: false });
     this.view?.webview.postMessage({ type: "focusInput" });
   }
 
@@ -610,7 +728,7 @@ class SolderPanel {
    * @param {"explain" | "fix" | "add"} kind
    */
   async fromTerminal(kind) {
-    const info = (await this.readTerminalSelection()) || this.lastTerminal;
+    const info = (await this.readTerminalSelection()) || (await this.resolveLastTerminal());
     if (!info) {
       vscode.window.showInformationMessage("Select text in the terminal first, or run a command in VS Code's integrated terminal.");
       return;
@@ -646,6 +764,7 @@ class SolderPanel {
     }
     const typed = removeTurn(chat, index, edit);
     if (typed === null) return;
+    this._itemsGen++;
     if (!chat.messages.length && chat.usage) { chat.usage.context = 0; chat.usage.assistContext = 0; }
     if (this.errorChat === chat.id || !this.errorChat) this.error = null;
     await this.store.save(chat);
@@ -1677,8 +1796,8 @@ class SolderPanel {
       }
       case "compacting": this.status = "Summarising the older part of this chat to save tokens…"; break;
       case "compaction-failed": this.status = "Couldn't summarise the older part of this chat; sending it as it is."; this.compactProblem = event.message || ""; break;
-      case "message": this.live = ""; this.running = ""; this.status = ""; break;
-      case "running": this.running = event.id; this.runningSince = Date.now(); this.status = ""; break;
+      case "message": this.live = ""; this.running = ""; this.status = ""; this._itemsGen++; break;
+      case "running": this.running = event.id; this.runningSince = Date.now(); this.status = ""; this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
         this.approvals.push(event);
@@ -1709,6 +1828,7 @@ class SolderPanel {
         break;
       }
       case "busy":
+        this._itemsGen++;
         if (event.busy) { this.error = null; this.answerTokens = 0; this.unreadChats.delete(event.chat ?? this.runId); } else {
           this.status = ""; this.live = ""; this.running = ""; this.approvals = [];
           if (this.chat.id !== this.runId) {
@@ -1726,6 +1846,7 @@ class SolderPanel {
       case "stopped": this.error = { message: "Stopped.", resumable: true, stopped: true }; this.errorChat = event.chat; break;
       // The step limit is a pause Solder chose, not a failure: Continue or Stop here.
       case "done":
+        this._itemsGen++;
         if (event.limit) { this.error = { message: `Paused after ${event.limit} steps, the limit for one message. The work so far is saved.`, resumable: true, paused: true }; this.errorChat = event.chat; }
         this.notifyAway("done", event.chat, this.runChat?.title || this.chat.title, event.limit ? `paused after ${event.limit} steps` : "");
         break;
@@ -1751,6 +1872,7 @@ class SolderPanel {
     let how;
     try { how = this.store.refresh(this.chat); } catch { return "same"; }
     if (how === "same") return how;
+    this._itemsGen++;
     if (how === "gone") {
       const gone = this.chat;
       const next = this.store.list().find((c) => !c.archived);
@@ -1825,7 +1947,8 @@ class SolderPanel {
       if (synced === "changed" && BY_PLACE.has(message.type)) { this.post(); return; }
     }
     switch (message.type) {
-      case "ready": this.post(); this.postEditor(); return;
+      case "ready": this._postedItems = null; this.post(); this.postEditor(); return;
+      case "stepOutput": return this.sendStepOutput(String(message.id || ""));
       case "send": return this.send(message);
       case "starter": return this.start(String(message.id || ""));
       case "command": return this.command(String(message.name || ""), String(message.arg || "").trim(), message);
@@ -1875,8 +1998,8 @@ class SolderPanel {
         if (!title?.trim()) return;
         chat.title = title.trim().slice(0, 120);
         chat.titleSource = "user"; // never renamed automatically again
-        await this.store.save(chat);
         this.post();
+        await this.store.save(chat);
         return;
       }
       case "projects": return this.openProjects(String(message.path || ""));
@@ -1978,8 +2101,8 @@ class SolderPanel {
         if (this.engine.busy && this.runId === chat.id) { this.post(); return; }
         chat.model = id;
         if (this.error && this.errorChat === chat.id && this.error.switchTo?.model === id) this.error = { ...this.error, switchTo: null };
-        await this.store.save(chat);
         this.post();
+        await this.store.save(chat);
         return;
       }
       case "defaultModel": {
@@ -1995,7 +2118,7 @@ class SolderPanel {
       }
       case "effort":
         if (policy.locked("effort")) { vscode.window.showInformationMessage("Your organization sets the effort Solder uses."); return; }
-        this.chat.effort = effortOf(message.level); await this.store.save(this.chat); this.post(); return;
+        this.chat.effort = effortOf(message.level); this.post(); await this.store.save(this.chat); return;
       case "undo": return this.undo(message.id);
       case "undoTask": return this.undoTask(Number(message.at));
       case "reviewTask": return this.reviewTask(Number(message.at));
@@ -2691,8 +2814,8 @@ class SolderPanel {
     // A task running in this chat finishes where it started (its paths, and any change waiting for your answer,
     // stay where they were): the new folder applies from the next message, as the end of the task sets it.
     if (this.chat === chat && !(this.engine.busy && this.runId === chat.id)) this.useChat(chat);
-    await this.store.save(chat);
     this.post();
+    await this.store.save(chat);
   }
 
   /** What support needs to know, with nothing private: versions, the shape of the settings, the recent log. */
@@ -2762,10 +2885,11 @@ class SolderPanel {
     }
     await this.tools.undo(change, { force });
     message.meta.undone = true;
+    this._itemsGen++;
     // The model is told with your next message, so it doesn't build on a change that's gone.
     this.chat.notes = [...(this.chat.notes || []), CONTEXT.undid(change.shown, message.meta.summary)];
-    await this.store.save(this.chat);
     this.post();
+    await this.store.save(this.chat);
   }
 
   /** A task's messages: from the message that began it (at `start`) up to the next one you typed. @param {number} start */
@@ -2830,8 +2954,9 @@ class SolderPanel {
       this.chat.notes = [...(this.chat.notes || []), CONTEXT.undid(message.meta.change.shown, message.meta.summary)];
       done++;
     }
-    await this.store.save(this.chat);
+    if (done) this._itemsGen++;
     this.post();
+    await this.store.save(this.chat);
     if (problem) vscode.window.showWarningMessage(`Solder undid ${done} of ${queue.length} changes, then stopped: ${problem}`);
   }
 
@@ -2972,6 +3097,32 @@ class SolderPanel {
     return this.unreadChats.get(id) || "";
   }
 
+  /** Deliver one tool step's truncated output on demand when expanded in the webview (keeps `post()` payloads lean). @param {string} id */
+  sendStepOutput(id) {
+    if (!id || !this.view) return;
+    const messages = this.chat.messages;
+    let output = "";
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role === "tool" && m.tool_call_id === id) {
+        const text = String(m.content || "");
+        output = text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
+        break;
+      }
+    }
+    this.view.webview.postMessage({ type: "stepOutput", chatId: this.chat.id, id, output });
+  }
+
+  /** Lightweight fingerprint for `this.items()` so unchanged composer/menu updates skip rebuilding and IPC-sending the transcript. */
+  itemsKey(chat = this.chat) {
+    const msgs = chat.messages;
+    const last = msgs.length ? msgs[msgs.length - 1] : null;
+    const busyHere = this.engine.busy && !this.awayBusy();
+    const lastLen = typeof last?.content === "string" ? last.content.length : 0;
+    const lastCalls = Array.isArray(last?.tool_calls) ? last.tool_calls.length : 0;
+    return `${chat.id}|${this._itemsGen}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${busyHere ? 1 : 0}|${busyHere ? this.running : ""}|${busyHere ? this.runningSince : 0}|${chat.forkedFrom?.title || ""}`;
+  }
+
   post() {
     this.updateStatusBar(); // the chat shown may have changed (opened, new, deleted): the bar is that chat's
     if (!this.view) return;
@@ -2983,9 +3134,15 @@ class SolderPanel {
     const discountShare = settings.cacheDiscount === "on" && this.cacheDiscount?.state?.value === "on" && Number.isFinite(this.cacheDiscount.state.share)
       ? this.cacheDiscount.state.share : 0;
     const cacheSaved = discountShare && u.cached > 0 ? Math.round(u.cached * discountShare) : 0;
+    const key = this.itemsKey(chat);
+    const sendItems = !this._postedItems || this._postedItems.view !== this.view || this._postedItems.key !== key;
+    if (sendItems) {
+      if (this._itemsCache.key !== key) this._itemsCache = { key, items: this.items().items };
+      this._postedItems = { view: this.view, key };
+    }
     this.view.webview.postMessage({
       type: "state",
-      chat: { id: chat.id, title: chat.title, ...this.items(), tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
+      chat: { id: chat.id, title: chat.title, ...(sendItems ? { items: this._itemsCache.items } : {}), itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
         context: u.context || 0, compactAt: settings.compactAt, cachedPct, cachedTokens: u.cached || 0, cacheSaved },
       // The title's dropdown: your projects' chats (whichever window they were started in), each marked with its
       // project, and this window's chats that are in none. The panel groups them.
@@ -3032,7 +3189,7 @@ class SolderPanel {
             : (a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400)),
           tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments()),
       lastTerminal: this.lastTerminal ? {
-        label: terminalLabel({ exitCode: this.lastTerminal.exitCode, lines: this.lastTerminal.lines }),
+        label: terminalLabel({ command: this.lastTerminal.command, exitCode: this.lastTerminal.exitCode, lines: this.lastTerminal.lines }),
         failed: typeof this.lastTerminal.exitCode === "number" && this.lastTerminal.exitCode !== 0,
       } : null,
       starters: STARTERS.map((s) => ({ id: s.id, title: s.title, blurb: s.blurb })),
@@ -3078,9 +3235,14 @@ class SolderPanel {
         if (message.content?.trim()) flat.push({ kind: "answer", text: message.content, incomplete: !!message.meta?.incomplete, turn });
         for (const call of message.tool_calls || []) {
           if (call.function.name === "plan") continue; // from before plans were taken out: not shown
-          const args = parseArguments(call.function.name, call.function.arguments, false).args;
-          const step = { kind: "step", id: call.id, name: call.function.name, label: labelOf(call.function.name, args),
-            pending: true, path: args.path || "", turn };
+          let meta = callMetaCache.get(call);
+          if (!meta) {
+            const args = parseArguments(call.function.name, call.function.arguments, false).args;
+            meta = { label: labelOf(call.function.name, args), path: args.path || "" };
+            callMetaCache.set(call, meta);
+          }
+          const step = { kind: "step", id: call.id, name: call.function.name, label: meta.label,
+            pending: true, path: meta.path, turn };
           steps.set(call.id, step);
           flat.push(step);
         }
@@ -3089,7 +3251,7 @@ class SolderPanel {
         if (!step) continue;
         const meta = message.meta || {};
         Object.assign(step, { pending: false, summary: meta.summary, failed: !!meta.failed,
-          output: message.content.length > SHOWN_OUTPUT_CHARS ? message.content.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : message.content,
+          hasOutput: !!message.content,
           change: !!meta.change, created: !!meta.change?.created, removed: !!meta.change?.removed, noDiff: !!(meta.change?.removed || meta.change?.moved || meta.change?.copied), undone: !!meta.undone, steer: meta.steer || "",
           ms: typeof meta.ms === "number" ? meta.ms : null });
       }

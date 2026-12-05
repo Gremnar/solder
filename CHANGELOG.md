@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.27 (2026-12-05)
+
+- **Long-chat UI & save performance (multi-compaction / multi-million-token chats).**
+  - **Lazy step outputs & cached transcript IPC:** `items()` now sends a lightweight `hasOutput` boolean per tool step instead of shipping up to 6,000 characters of every historical tool output on every `post()`, fetching step output on demand only when expanded. Tool-call metadata is cached per call object, and composer/menu updates (changing effort, attaching chips, switching models, changing folder) omit unchanged `items` over IPC and skip transcript redraws completely.
+  - **Windowed transcript + `content-visibility: auto`:** Long chats now mount the active compaction epoch (or latest 40 items) by default with **Show earlier** / **Show all** controls at the top (preserving scroll position), and apply `content-visibility: auto` to transcript blocks so offscreen turns skip layout & paint.
+  - **Non-blocking metadata saves & pre-compaction pruning:** Effort, model, folder, and rename updates post to the UI immediately before flushing to disk; `ChatStore.write()` now serializes `messages` in a single pass instead of twice; and compaction caps unreachable pre-compaction tool tails at 6,000 chars and strips pre-compaction thought signatures so multi-compaction chat files stay lean on disk.
+- **Composer header bar & Terminal Bridge polish.**
+  - **Working folder & actions above the composer:** Moved the working-folder selector (with subfolder reset `✕`) and contextual terminal **Fix** / **Explain** buttons into a slim collar bar above the input box — folder on the left, actions on the right — reserving the input box's chip row cleanly for attachments and editor context. Also fixed the error-accent variable on failed terminal chips and the `>_` error indicator (`--bad`).
+  - **At most one terminal chip (latest wins):** Attaching terminal output (auto-captured, `>_` button, right-click menu, or terminal selection) now always replaces any existing terminal chip instead of stacking duplicates above the composer.
+  - **Show what ran on the chip & preview:** Terminal chips and `>_` tooltips now include a compact snippet of the command that ran (e.g. `Terminal · get-datee · exit 1 · 6 lines`), alongside `Command:` in the attachment body and expanded PowerShell error matching (`The term '...' is not recognized`, `+ CategoryInfo`, `+ FullyQualifiedErrorId`) for hover summaries.
+  - **Windows PowerShell xterm buffer fallback:** When VS Code's `execution.read()` stream or `execution.commandLine` comes back empty (e.g. Windows PowerShell 5.1 without rich `OSC 633;E/C` hooks, fast ConPTY bursts, or commands run before Solder opened), Solder strips prompt prefixes / separates glued PowerShell errors and recovers the command and output from VS Code's active terminal buffer without stealing focus or clobbering the clipboard. Hollow captures with neither command nor output no longer auto-attach an empty chip.
+
 ## 0.3.26 (2026-12-05)
 
 - **Prompt cache protection, warm compaction & cache telemetry.**

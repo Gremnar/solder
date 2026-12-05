@@ -46,27 +46,30 @@
   <button id="to-bottom" class="to-bottom hidden" title="Scroll to bottom" aria-label="Scroll to bottom"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v8.5M4.5 8.5 8 12l3.5-3.5"/></svg></button>
   <div id="approvals"></div>
   <div id="banner" class="banner hidden" role="alert"></div>
-  <div class="box">
+  <div id="composer-shell" class="composer-shell">
     <div id="slash" class="slash hidden" role="listbox" aria-label="Commands"></div>
-    <div id="chips" class="chips"></div>
-    <textarea id="input" rows="1" placeholder="Ask Solder to read or change your code…" aria-label="Message" aria-autocomplete="list" aria-controls="slash"></textarea>
-    <div class="row">
-      <div id="model" class="model">
-        <button id="model-button" class="model-button" title="Model" aria-haspopup="menu" aria-expanded="false" aria-labelledby="model-label model-name model-tag"><span id="model-name">Model</span><span id="model-tag" class="tag hidden"></span><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></button>
-        <span id="model-label" hidden>Model:</span>
-        <div id="model-menu" class="menu up hidden" role="menu" aria-label="Model"></div>
+    <div id="composer-bar" class="composer-bar"></div>
+    <div class="box">
+      <div id="chips" class="chips"></div>
+      <textarea id="input" rows="1" placeholder="Ask Solder to read or change your code…" aria-label="Message" aria-autocomplete="list" aria-controls="slash"></textarea>
+      <div class="row">
+        <div id="model" class="model">
+          <button id="model-button" class="model-button" title="Model" aria-haspopup="menu" aria-expanded="false" aria-labelledby="model-label model-name model-tag"><span id="model-name">Model</span><span id="model-tag" class="tag hidden"></span><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></button>
+          <span id="model-label" hidden>Model:</span>
+          <div id="model-menu" class="menu up hidden" role="menu" aria-label="Model"></div>
+        </div>
+        <div id="effort" class="effort" title="How hard the model thinks" role="group" aria-label="Effort">
+          <button data-level="low" class="active" aria-pressed="true" aria-describedby="tip-low" data-tip="Quick answers. The default.">Low</button>
+          <button data-level="medium" aria-pressed="false" aria-describedby="tip-medium" data-tip="More thought, a little slower.">Medium</button>
+          <button data-level="high" aria-pressed="false" aria-describedby="tip-high" data-tip="Consumes significantly more usage and will take longer to answer.">High</button>
+        </div>
+        <span id="tip-low" hidden>Quick answers. The default.</span><span id="tip-medium" hidden>More thought, a little slower.</span><span id="tip-high" hidden>Consumes significantly more usage and will take longer to answer.</span>
+        <span class="grow"></span>
+        <button id="attach-terminal" class="icon attach" data-action="attachTerminal" title="Attach terminal output (highlight lines in the terminal, or run a command with shell integration)" aria-label="Attach terminal output"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5 6.5 8 3 11.5M8 11.5h5"/></svg></button>
+        <button id="attach" class="icon attach" data-action="attach" title="Attach files: text files, or PNG and JPEG images (or paste a screenshot into the box)" aria-label="Attach files"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.9 4.6 6.2 9.3a1.3 1.3 0 0 0 1.9 1.9l4.6-4.7a2.6 2.6 0 0 0-3.7-3.7L4.3 7.5a3.9 3.9 0 0 0 5.5 5.5l3.6-3.6"/></svg></button>
+        <button id="send" class="send" title="Send (Enter)" aria-label="Send"><svg viewBox="0 0 16 16"><path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5"/></svg></button>
+        <button id="stop" class="send stop hidden" title="Stop (Esc)" aria-label="Stop"><svg viewBox="0 0 16 16"><rect x="4.5" y="4.5" width="7" height="7" rx="1"/></svg></button>
       </div>
-      <div id="effort" class="effort" title="How hard the model thinks" role="group" aria-label="Effort">
-        <button data-level="low" class="active" aria-pressed="true" aria-describedby="tip-low" data-tip="Quick answers. The default.">Low</button>
-        <button data-level="medium" aria-pressed="false" aria-describedby="tip-medium" data-tip="More thought, a little slower.">Medium</button>
-        <button data-level="high" aria-pressed="false" aria-describedby="tip-high" data-tip="Consumes significantly more usage and will take longer to answer.">High</button>
-      </div>
-      <span id="tip-low" hidden>Quick answers. The default.</span><span id="tip-medium" hidden>More thought, a little slower.</span><span id="tip-high" hidden>Consumes significantly more usage and will take longer to answer.</span>
-      <span class="grow"></span>
-      <button id="attach-terminal" class="icon attach" data-action="attachTerminal" title="Attach terminal output (highlight lines in the terminal, or run a command with shell integration)" aria-label="Attach terminal output"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5 6.5 8 3 11.5M8 11.5h5"/></svg></button>
-      <button id="attach" class="icon attach" data-action="attach" title="Attach files: text files, or PNG and JPEG images (or paste a screenshot into the box)" aria-label="Attach files"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.9 4.6 6.2 9.3a1.3 1.3 0 0 0 1.9 1.9l4.6-4.7a2.6 2.6 0 0 0-3.7-3.7L4.3 7.5a3.9 3.9 0 0 0 5.5 5.5l3.6-3.6"/></svg></button>
-      <button id="send" class="send" title="Send (Enter)" aria-label="Send"><svg viewBox="0 0 16 16"><path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5"/></svg></button>
-      <button id="stop" class="send stop hidden" title="Stop (Esc)" aria-label="Stop"><svg viewBox="0 0 16 16"><rect x="4.5" y="4.5" width="7" height="7" rx="1"/></svg></button>
     </div>
   </div>
   <div id="footer" class="footer"></div>
