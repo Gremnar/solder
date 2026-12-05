@@ -386,6 +386,7 @@
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
     const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch,
       promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
+      maxRoundsCustom: !!s.maxRoundsCustom, maxRoundsDefault: s.maxRoundsDefault,
       locked: s.locked, orgDocs: s.orgDocs, docsLocked: s.docsLocked, orgRules: s.orgRules, policyError: s.policyError,
       skillsFolders: s.skillsFolders, orgSkills: s.orgSkills, skillsLocked: s.skillsLocked, skills: s.skills, skillForm: s.skillForm, kinds: s.kinds, instructionsHere: s.instructionsHere,
       model: s.models.some((/** @type {any} */ m) => m.id === s.model) ? "" : s.model });
@@ -508,8 +509,10 @@
         `<div class="pair"><div>${label("Compact at tokens", "compactAt", saved("compactAt"))}<input class="field" id="sf-compactAt" data-field="compactAt" type="number" min="30000" step="10000" value="${s.compactAt}"></div>` +
         `<div>${label("Max rounds", "maxRounds", saved("maxRounds"))}<input class="field" id="sf-maxRounds" data-field="maxRounds" type="number" min="1" max="100" value="${s.maxRounds}"></div></div>` +
         `<div class="hint">${s.compactAtCustom && !s.locked?.compactAt
-          ? `Custom limit. <button class="link" data-sact="resetCompactAt">Reset to auto (${Number(s.compactAtDefault || 100000).toLocaleString("en-US")})</button>. `
-          : `Auto: 225,000 with prompt caching on, 100,000 when off (enter a number to override, e.g. 175,000 for 200k-context models). `}Max rounds is the most steps with tool calls for one message.</div>` +
+          ? `Compact at: custom. <button class="link" data-sact="resetCompactAt">Reset to auto (${Number(s.compactAtDefault || 100000).toLocaleString("en-US")})</button>. `
+          : `Compact at auto: 225,000 with prompt caching on, 100,000 when off. `}${s.maxRoundsCustom && !s.locked?.maxRounds
+          ? `Max rounds: custom. <button class="link" data-sact="resetMaxRounds">Reset to auto (${Number(s.maxRoundsDefault || 30)})</button>.`
+          : `Max rounds auto: 50 with prompt caching on, 30 when off.`}</div>` +
         // The Assist lane's own limits, where there are Assist models: their tokens aren't billed, so they're looser.
         ((s.kinds || []).some((/** @type {any} */ k) => k.assist)
           ? `<div class="pair"><div>${label("Assist max rounds", "assistMaxRounds", saved("assistMaxRounds"))}<input class="field" id="sf-assistMaxRounds" data-field="assistMaxRounds" type="number" min="1" max="200" value="${s.assistMaxRounds}"></div>` +
@@ -1300,20 +1303,20 @@
     else if (editor.file) chips.push(`<button class="chip${chipsOn.file ? " on" : ""}" data-chip="file" aria-pressed="${chipsOn.file}" title="Tell Solder which file is open">${escape(base(editor.file))}</button>`);
     // What goes with your next message: text files you attached, and long text you pasted (kept out of the box).
     for (const a of state.attachments || []) {
-      // What it will cost: sent whole, about that many tokens with this message and again with every step of the
-      // task; by its path, only the lines the model reads.
-      const cost = a.image && state.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
-      const why = a.image && state.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
-        : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
-        : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
-        : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
-      chips.push(`<button class="chip on attached${a.terminal ? " terminal" : ""}${a.failed ? " terminal-err" : ""}" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
-        `${a.image ? ICONS.image : a.terminal ? ICONS.terminal : a.paste ? ICONS.clipboard : ICONS.clip}${escape(a.label)}${cost ? `<span class="cost"> · ${escape(cost)}</span>` : ""}</button>` +
-        `<button class="chip clear" data-remove-attachment="${escape(a.id)}" title="Don't send it" aria-label="Remove ${escape(a.label)}">✕</button>`);
+      chips.push(attachmentChipHtml(a, state));
     }
     if (chips.join("") !== shownChips) {
       shownChips = chips.join("");
       keepFocus($("chips"), () => { $("chips").innerHTML = shownChips; }, input);
+    }
+    const termBtn = $("attach-terminal");
+    if (termBtn) {
+      const lt = state.lastTerminal;
+      termBtn.title = lt
+        ? `Attach terminal output: ${lt.label} (or current terminal selection)`
+        : "Attach terminal output (highlight lines in the terminal, or run a command with shell integration)";
+      const hasAttachedErr = (state.attachments || []).some((/** @type {any} */ a) => a.terminal && a.failed);
+      termBtn.classList.toggle("has-term-err", !!(lt && lt.failed && !hasAttachedErr));
     }
     // model
     const model = state.models.find((/** @type {any} */ m) => m.id === state.model);
@@ -1360,6 +1363,23 @@
       `<div class="group" role="presentation">Assist models · free (depends on gateway)</div>` + assist.map(row).join("");
   }
 
+  /** Render one attachment chip above the composer (with one-click Fix / Explain buttons on failed terminal chips). @param {any} a @param {any} s */
+  function attachmentChipHtml(a, s) {
+    const cost = a.image && s.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
+    const why = a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
+      : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
+      : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
+      : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
+    const actions = a.terminal && a.failed && !s.busy
+      ? (!s.readOnly ? `<button class="chip term-act fix" data-term-act="fix" data-term-id="${escape(a.id)}" title="Ask Solder to fix this terminal error">Fix</button>` : "")
+        + `<button class="chip term-act" data-term-act="explain" data-term-id="${escape(a.id)}" title="Ask Solder to explain this terminal output">Explain</button>`
+      : "";
+    return `<button class="chip on attached${a.terminal ? " terminal" : ""}${a.failed ? " terminal-err" : ""}" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
+      `${a.image ? ICONS.image : a.terminal ? ICONS.terminal : a.paste ? ICONS.clipboard : ICONS.clip}${escape(a.label)}${cost ? `<span class="cost"> · ${escape(cost)}</span>` : ""}</button>` +
+      actions +
+      `<button class="chip clear" data-remove-attachment="${escape(a.id)}" title="Don't send it" aria-label="Remove ${escape(a.label)}">✕</button>`;
+  }
+
   /**
    * The footer under the composer: token spend, active lane's live context size, and remaining allowance meter.
    * Only the active lane displays "in context", avoiding duplicate labels after switching lanes mid-chat.
@@ -1368,9 +1388,13 @@
   function footerHtml(s) {
     const footer = [];
     const showToolContext = !s.assist && s.chat.context;
+    const cachedPct = !s.assist && s.chat.cachedPct > 0 ? Math.round(s.chat.cachedPct) : 0;
     if (s.chat.tokens || showToolContext) {
-      footer.push(`<span title="Spent: tokens over all this chat's requests.${showToolContext ? ` In context: what each step sends now; older turns are summarised past ${Number(s.chat.compactAt).toLocaleString()}.` : ""}">` +
-        [s.chat.tokens ? `${compact(s.chat.tokens)} spent` : "", showToolContext ? `${compact(s.chat.context)} in context` : ""].filter(Boolean).join(" · ") + `</span>`);
+      const cacheTip = cachedPct
+        ? ` Cached: ${Number(s.chat.cachedTokens || 0).toLocaleString()} prompt tokens (${cachedPct}%)${s.chat.cacheSaved ? `, ~${Number(s.chat.cacheSaved).toLocaleString()} saved` : ""}.`
+        : "";
+      footer.push(`<span title="Spent: tokens over all this chat's requests.${cacheTip}${showToolContext ? ` In context: what each step sends now; older turns are summarised past ${Number(s.chat.compactAt).toLocaleString()}.` : ""}">` +
+        [s.chat.tokens ? `${compact(s.chat.tokens)} spent` : "", cachedPct ? `${cachedPct}% cached` : "", showToolContext ? `${compact(s.chat.context)} in context` : ""].filter(Boolean).join(" · ") + `</span>`);
     }
     const showAssistContext = !!(s.assist && s.chat.assistContext);
     if (s.chat.freeTokens || showAssistContext) {
@@ -2387,7 +2411,8 @@
     { name: "tool", about: "Switch this chat to a Tool model" },
     { name: "model", hint: "name", about: "Switch this chat's model" },
     { name: "effort", hint: "low, medium or high", about: "How hard this chat thinks" },
-    { name: "review", about: "Review what's changed since the last commit" },
+    { name: "plan", hint: "task", about: "Plan read-only before editing (keeps prompt cache warm)" },
+    { name: "review", hint: "[fork] [base]", about: "Review uncommitted changes, a base ref, or in a warm fork" },
     { name: "skill", hint: "what it's for", about: "Save how this was done as a skill, for next time" },
     { name: "settings", about: "Open Solder's settings" },
     { name: "pet", about: "Show or hide a small companion (/pet bit, flux, wisp, bloop, spark, pip, corner)" },
@@ -2444,8 +2469,8 @@
   function runCommand(name, arg) {
     if (name === "help") { vscode.postMessage({ type: "guide" }); return; }
     if (name === "model" && !arg) { if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (name === "new" || name === "fork" || name === "review" || name === "skill") stickToBottom = true;
-    vscode.postMessage({ type: "command", name, arg });
+    if (name === "new" || name === "fork" || name === "plan" || name === "review" || name === "skill") stickToBottom = true;
+    vscode.postMessage({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
   }
   function clearBox() {
     input.value = "";
@@ -2666,7 +2691,7 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-open-attachment],[data-remove-attachment],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .save,.table-copy,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-open-attachment],[data-remove-attachment],[data-term-act],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
@@ -2682,6 +2707,7 @@
     if (d.stab) { showSettingsTab(d.stab); return; }
     if (d.openAttachment) { vscode.postMessage({ type: "openAttachment", id: d.openAttachment }); return; }
     if (d.removeAttachment) { vscode.postMessage({ type: "removeAttachment", id: d.removeAttachment }); input.focus(); return; }
+    if (d.termAct && d.termId) { stickToBottom = true; vscode.postMessage({ type: "terminalAction", id: d.termId, action: d.termAct }); return; }
     if (d.editMsg !== undefined) { vscode.postMessage({ type: "editMessage", index: Number(d.editMsg) }); return; }
     if (d.deleteMsg !== undefined) { vscode.postMessage({ type: "deleteMessage", index: Number(d.deleteMsg) }); return; }
     if (d.action) { closeMenus(); vscode.postMessage({ type: d.action }); }
@@ -2771,7 +2797,7 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml,
+  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml, attachmentChipHtml,
     tableToTsv, failedStepLabel, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

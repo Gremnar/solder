@@ -3,7 +3,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
-  stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, formatTerminalText, terminalLabel,
+  stripAnsi, createCapture, boundedAppend, boundedText, isErrorLine, extractErrorSummary, terminalLimits,
+  truncateOutput, formatTerminalText, terminalLabel, DEFAULT_MAX_CHARS, CACHED_MAX_CHARS,
 } = require("../src/terminal.js");
 
 test("stripAnsi removes colors, VS Code 633 OSC markers, progress-bar CRs, and backspaces", () => {
@@ -61,4 +62,31 @@ test("formatTerminalText and terminalLabel format exit codes, selections, and em
   const formatted = formatTerminalText({ command: "npm test", exitCode: 1, output: "FAIL foo.test.js", cwd: "C:\\work" });
   assert.equal(formatted, "Command: npm test\nFolder: C:\\work\nExit code: 1\n\nFAIL foo.test.js");
   assert.equal(formatTerminalText({ command: "dir", exitCode: 0, output: "" }), "Command: dir\nExit code: 0\n\n(no output)");
+});
+
+test("isErrorLine, extractErrorSummary, terminalLimits, and middle-of-log failure extraction", () => {
+  assert.equal(isErrorLine("FAIL src/auth.test.js"), true);
+  assert.equal(isErrorLine("src/app.ts(12,5): error TS2304: Cannot find name 'foo'."), true);
+  assert.equal(isErrorLine("At C:\\work\\deploy.ps1:42 char:5"), true);
+  assert.equal(isErrorLine("ℹ fail 0"), false, "zero failures is not an error line");
+  assert.equal(isErrorLine("Build succeeded. 0 errors, 2 warnings"), false);
+  assert.equal(extractErrorSummary("ok 1\nTypeError: cannot read property 'id' of undefined\nstack"), "TypeError: cannot read property 'id' of undefined");
+
+  assert.equal(terminalLimits("off").maxChars, DEFAULT_MAX_CHARS);
+  assert.equal(terminalLimits("on").maxChars, CACHED_MAX_CHARS);
+  assert.ok(terminalLimits("on").tailLines > terminalLimits("off").tailLines);
+
+  // Build a 400-line log with two distinct errors buried in the omitted middle (lines 160 and 240).
+  const lines = Array.from({ length: 400 }, (_, i) => `verbose info line ${i + 1}`);
+  lines[159] = "FAIL test/auth.test.js";
+  lines[160] = "AssertionError: expected 200 to equal 401";
+  lines[239] = "src/api.ts(88,3): error TS2322: Type 'string' is not assignable to type 'number'.";
+  const cut = truncateOutput(lines.join("\n"), { maxChars: 12_000, headLines: 20, tailLines: 50, middleLines: 36 });
+  assert.equal(cut.truncated, true);
+  assert.ok(cut.extractedLines >= 6, `expected extracted failure context lines, got ${cut.extractedLines}`);
+  assert.ok(cut.text.includes("FAIL test/auth.test.js"), "preserves first middle failure");
+  assert.ok(cut.text.includes("AssertionError: expected 200 to equal 401"), "preserves assertion detail");
+  assert.ok(cut.text.includes("error TS2322"), "preserves second middle compiler error");
+  assert.ok(cut.text.includes("verbose info line 1") && cut.text.includes("verbose info line 400"), "keeps head and tail");
+  assert.match(cut.text, /showing \d+ failure lines? from the middle/);
 });

@@ -214,6 +214,30 @@ test("footerHtml shows 'in context' only on the active lane after switching betw
   assert.match(onAssist, /41k spent</);
   assert.match(onAssist, /18k assist · 14k in context/);
   assert.equal((onAssist.match(/in context/g) || []).length, 1);
+
+  const withCache = panel.footerHtml({ assist: false, chat: { ...baseChat, cachedPct: 87, cachedTokens: 32_000, cacheSaved: 24_000 }, credits: null }).html;
+  assert.match(withCache, /41k spent · 87% cached · 13k in context/);
+  assert.match(withCache, /~24,000 saved/);
+  const assistWithCache = panel.footerHtml({ assist: true, chat: { ...baseChat, cachedPct: 87, cachedTokens: 32_000, cacheSaved: 24_000 }, credits: null }).html;
+  assert.doesNotMatch(assistWithCache, /87% cached/);
+});
+
+test("attachmentChipHtml renders one-click Fix and Explain buttons on failed terminal chips (respecting readOnly and busy)", () => {
+  const errChip = { id: "t1", label: "Terminal · exit 1 · 12 lines", terminal: true, failed: true, peek: "TypeError: boom", tokens: 300, byPath: false };
+  const writable = panel.attachmentChipHtml(errChip, { assist: false, busy: false, readOnly: false });
+  assert.match(writable, /data-term-act="fix"[^>]*>Fix</);
+  assert.match(writable, /data-term-act="explain"[^>]*>Explain</);
+
+  const readOnlyHtml = panel.attachmentChipHtml(errChip, { assist: false, busy: false, readOnly: true });
+  assert.doesNotMatch(readOnlyHtml, /data-term-act="fix"/, "Fix button hidden in read-only mode");
+  assert.match(readOnlyHtml, /data-term-act="explain"[^>]*>Explain</);
+
+  const busyHtml = panel.attachmentChipHtml(errChip, { assist: false, busy: true, readOnly: false });
+  assert.doesNotMatch(busyHtml, /data-term-act=/, "action chips hidden while busy");
+
+  const okChip = { ...errChip, id: "t2", label: "Terminal · ok · 4 lines", failed: false };
+  const okHtml = panel.attachmentChipHtml(okChip, { assist: false, busy: false, readOnly: false });
+  assert.doesNotMatch(okHtml, /data-term-act=/, "passing terminal chip omits Fix/Explain buttons");
 });
 
 test("itemHtml renders an expandable compaction divider with escaped Markdown summary, and a plain note otherwise", () => {

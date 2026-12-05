@@ -9,7 +9,7 @@ const { config: solderSettings, policy, readOnly, notifyWhenAway, isConfigured }
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
-const { effortOf, promptCachingOf, effectiveCacheDiscount, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS } = require("./engine.js");
+const { effortOf, promptCachingOf, effectiveCacheDiscount, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { validScratchRoot } = require("./tools.js");
 const path = require("node:path");
 
@@ -90,6 +90,9 @@ class SettingsScreen {
     const compactAtDefault = cacheActive ? CACHED_COMPACT_AT_TOKENS : DEFAULT_COMPACT_AT_TOKENS;
     const compactAtConfigured = isConfigured("compactAtTokens");
     const compactAt = compactAtConfigured ? Number(config.get("compactAtTokens", compactAtDefault)) : compactAtDefault;
+    const maxRoundsDefault = cacheActive ? CACHED_MAX_ROUNDS : DEFAULT_MAX_ROUNDS;
+    const maxRoundsConfigured = isConfigured("maxRounds");
+    const maxRounds = maxRoundsConfigured ? Number(config.get("maxRounds", maxRoundsDefault)) : maxRoundsDefault;
     return {
       endpoint: String(config.get("endpoint", "")),
       // A key for this gateway: one saved for another gateway isn't sent here, and this one needs its own.
@@ -116,7 +119,9 @@ class SettingsScreen {
       compactAt,
       compactAtDefault,
       compactAtCustom: compactAtConfigured && !policy.locked("compactAtTokens"),
-      maxRounds: Number(config.get("maxRounds", 30)),
+      maxRounds,
+      maxRoundsDefault,
+      maxRoundsCustom: maxRoundsConfigured && !policy.locked("maxRounds"),
       assistMaxRounds: Number(config.get("assistMaxRounds", 60)),
       assistCarryTokens: Number(config.get("assistCarryTokens", 200_000)),
       modelFilter: String(config.get("modelFilter", "")),
@@ -219,6 +224,10 @@ class SettingsScreen {
           if (!Number.isFinite(n) || n < 30_000) { note("Compact at needs to be 30,000 tokens or more.", "bad"); return; }
           await save("compactAtTokens", n, field);
         } else if (field === "maxRounds") {
+          if (String(value ?? "").trim() === "") {
+            await save("maxRounds", undefined, field);
+            return;
+          }
           const n = Math.round(Number(value));
           if (!Number.isFinite(n) || n < 1 || n > 100) { note("Max rounds needs to be between 1 and 100.", "bad"); return; }
           await save("maxRounds", n, field);
@@ -453,6 +462,10 @@ class SettingsScreen {
       case "resetCompactAt":
         if (view.locked?.compactAt) { note("Your organization sets this.", "bad"); return; }
         await save("compactAtTokens", undefined, "compactAt");
+        return;
+      case "resetMaxRounds":
+        if (view.locked?.maxRounds) { note("Your organization sets this.", "bad"); return; }
+        await save("maxRounds", undefined, "maxRounds");
         return;
       case "testEmbedding": {
         const model = String(solderSettings().get("embeddingModel", "")).trim();

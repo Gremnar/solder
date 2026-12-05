@@ -45,15 +45,15 @@ function skillLines(skills) {
 }
 
 /**
- * The system message.
+ * The system message. Kept free of per-chat IDs (such as the per-chat scratch path, which goes with the first user
+ * message via CONTEXT.scratch) so chats in the same workspace share a byte-identical prefix and /fork inherits a warm cache.
  * @param {{workspace: string, folders?: string[], os?: string, instructions?: {path: string, text: string}[], rules?: string,
  *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string, readOnly?: boolean, scratchFolder?: string}} context
  *   skills: the skills to offer; skillsFolder: where a new one is saved ("" when the user can't add skills);
- *   readOnly: Solder's read-only mode (the tools that change files are left out);
- *   scratchFolder: per-chat scratch folder for throwaway drafts outside git ("" when read-only)
+ *   readOnly: Solder's read-only mode (the tools that change files are left out)
  */
-function systemPrompt({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false, scratchFolder = "" }) {
-  if (readOnly) { skillsFolder = ""; scratchFolder = ""; }
+function systemPrompt({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false }) {
+  if (readOnly) skillsFolder = "";
   const several = folders.length > 1;
   const facts = [several
     ? `- Workspace folders: ${folders[0]} (the main one), ${folders.slice(1).join(", ")}. A path in a tool call is relative \
@@ -84,9 +84,6 @@ the instructions, short and specific, for someone who never saw this chat. Do it
 they're likely to repeat you may offer once, but save one only if they agree.`;
   }
   if (rules.trim()) text += "\n\n# The user's rules\n" + rules.trim();
-  if (scratchFolder) {
-    text += `\n\n# Scratch folder\nFor throwaway scripts, SQL queries, analysis notes or drafts that shouldn't dirty the workspace's git status, write to ${scratchFolder} (created on first write, no approval needed, deleted when this chat is deleted).`;
-  }
   return text;
 }
 
@@ -209,6 +206,8 @@ again whatever was stopped or not run, then go on.",
   repeat: "Not run again: it's the same call as an earlier one in this reply (see that result).",
   readOnly: "Not run: Solder is in read-only mode, so nothing can be changed. Show the change instead (the file, where, \
 and the new code); the user can turn on changes with Enable tools at the top of Solder's panel.",
+  /** A change tool called during a turn-scoped /plan or /review turn (without mutating systemPrompt/tools or busting the cache). */
+  readOnlyTurn: "Not run: this turn is read-only (planning or review), so no files can be changed yet. Finish your plan or review as text and wait for approval before making changes.",
   declined: "The user declined this.",
   userNote: (/** @type {string} */ note) => `The user's note: ${note}`,
   unknownTool: (/** @type {string} */ name, /** @type {string[]} */ offered) =>
@@ -251,6 +250,10 @@ file names, numbers or exact values that may matter later. Note which files were
 complete, use short headings and bullet points, and reply with only the summary.",
   compactionTranscript: "Here's our conversation so far, as a transcript:",
   compactionFocus: (/** @type {string} */ focus) => `In the summary, take particular care to keep this: ${focus}`,
+  /** Appended when summarising in-prefix on a warm cached Tool prompt so the model replies with text only. */
+  compactionNoTools: "Do not call any tools; reply with only the summary.",
+  /** Delivered once on a new user turn when rules, instructions, docs or skills changed while the system prompt stayed pinned for caching. */
+  systemUpdated: (/** @type {string} */ changes) => `(Workspace instructions or settings were updated since this chat started. Follow these updates from now on:\n\n${changes})`,
   titleRequest: (/** @type {string} */ excerpt) => "Give a short title, two to four words, for a chat that begins like \
 this. Reply with only the title, without quotes.\n\n" + excerpt,
   compactionSystem: "You write concise, complete summaries of coding conversations.",
@@ -506,7 +509,28 @@ const CONTEXT = {
   /** Output captured from VS Code's integrated terminal (or selected in it). */
   terminal: (/** @type {string} */ label, /** @type {string} */ text, /** @type {string} */ fence) =>
     `(${label}:)\n${fence}\n${text}\n${fence}`,
+  /** Per-chat scratch folder, sent once per epoch on a user turn instead of systemPrompt so chats and /fork share a cached prefix. */
+  scratch: (/** @type {string} */ folder) =>
+    `(Scratch folder for throwaway scripts, SQL queries, analysis notes or drafts that shouldn't dirty git: ${folder} — created on first write, no approval needed, deleted when this chat is deleted.)`,
   undid: (/** @type {string} */ file, /** @type {string} */ step) => `(I undid your change to ${file}: ${step}.)`,
+};
+
+/** What /plan and /review slash commands send on warm-cache read-only turns. */
+const WORKFLOWS = {
+  planTask: (/** @type {string} */ task) =>
+    `Before changing any files, explore the relevant code and propose a concise, concrete implementation plan for this task:\n\n${task}\n\n` +
+    "Cover the files to touch, key design decisions or edge cases, and how to verify the result. Do not edit, write, move or delete any files on this turn—wait for approval first.",
+  planChat:
+    "Before changing any files, explore any remaining relevant code and propose a concise, concrete implementation plan for the task we've been discussing. " +
+    "Cover the files to touch, key design decisions or edge cases, and how to verify the result. Do not edit, write, move or delete any files on this turn—wait for approval first.",
+  reviewBase: (/** @type {string} */ base) =>
+    `Review the changes against ${base}. Use changes with base: "${base}" to inspect the branch diff and commits, read surrounding code where needed, ` +
+    "and report anything wrong, risky, or missing (bugs, edge cases, regressions, missing tests), most important first, with file and line. Do not change any files.",
+  reviewFork: (/** @type {string} */ base) => base
+    ? `Take a fresh, adversarial review pass over the changes against ${base} (use changes with base: "${base}") and read surrounding code where needed. ` +
+      "Look specifically for subtle bugs, missed edge cases, broken invariants, or missing tests, most important first, with file and line. Do not change any files."
+    : "Take a fresh, adversarial review pass over the uncommitted changes (use changes) and read surrounding code where needed. " +
+      "Look specifically for subtle bugs, missed edge cases, broken invariants, or missing tests, most important first, with file and line. Do not change any files.",
 };
 
 /** What the editor's right-click menu sends with the selected code (the selection itself goes along as context). */
@@ -719,4 +743,4 @@ const PROBE = {
   canary: "WREN-12",
 };
 
-module.exports = { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };
+module.exports = { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };

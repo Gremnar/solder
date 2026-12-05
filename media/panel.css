@@ -866,6 +866,10 @@ body.vscode-high-contrast .switch { outline: 1px solid var(--vscode-contrastBord
 .chip.attached .cost { opacity: 0.7; font-variant-numeric: tabular-nums; }
 .chip.attached.terminal-err { background: color-mix(in srgb, var(--err) 22%, var(--bg)); color: var(--fg); border-color: color-mix(in srgb, var(--err) 55%, transparent); }
 .chip.attached.terminal-err svg { color: var(--err); }
+.chip.term-act { margin-left: -2px; padding: 1px 7px; font-weight: 500; color: var(--fg); }
+.chip.term-act.fix { border-color: color-mix(in srgb, var(--err) 55%, transparent); color: var(--err); }
+.chip.term-act.fix:hover { background: color-mix(in srgb, var(--err) 14%, var(--bg)); color: var(--err); }
+.row .icon.attach.has-term-err { color: var(--err); }
 /* the project a chat is in, before its title: Work › Fix the build */
 .crumb { flex: 0 1 auto; min-width: 0; max-width: 40%; display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: var(--r-sm); font-weight: 600; }
 .crumb:hover { background: var(--hover); }

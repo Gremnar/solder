@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.26 (2026-12-05)
+
+- **Prompt cache protection, warm compaction & cache telemetry.**
+  - **Chat-ID-free `systemPrompt` & warm-cache `/fork`:** Moved the Tool-lane per-chat scratch path out of `systemPrompt` into a once-per-epoch context note on the user turn so chats in the same workspace share a byte-identical system prompt and `/fork` inherits the parent chat's warm KV cache on step 1 while getting its own isolated scratch folder.
+  - **Per-epoch prefix pinning:** While prompt caching is active, Tool-lane chats pin message `[0]` and tool definitions per compaction epoch so mid-chat edits to `AGENTS.md`, skills, docs, or rules never bust the prompt cache. External updates are delivered once as a compact section delta on the next user turn; security-sensitive `readOnly` toggles, newly added docs folders, and compaction refresh the snapshot immediately.
+  - **Warm-prefix Tool compaction fallback:** Free Assist twins are still tried first when compacting; when a Tool model compacts itself while caching is active, it appends a no-tools summary prompt onto the existing warm cached prefix (preserving full verbatim history instead of a truncated transcript), falling back cleanly to the cold transcript summarizer if needed.
+  - **Cache hit % & drop diagnostics:** Displays `X% cached` in the Tool chat footer, estimates cache savings from the gateway's measured discount in the status bar tooltip and **Copy diagnostics**, and logs sharp consecutive-step `Cache drop:` events with elapsed idle time.
+  - **Wider cached limits & automatic `50` / `30` max rounds:** While prompt caching is active, `solder.maxRounds` automatically defaults to **50** (vs **30** uncached, with **Reset to auto** in Settings → Advanced when customized), single/batch tool caps widen to **60k / 180k** chars, inline attachments widen to **80k** chars, and the Assist → Tool switch prompt threshold widens to **60k** tokens.
+- **Warm-cache `/plan` & upgraded `/review [fork] [base]`.**
+  - Added `/plan [task]` (standalone or inside an existing chat) enforcing turn-scoped read-only execution without mutating `systemPrompt` or `tools`, so transitioning from `/plan` to implementation keeps the entire prompt cache hot.
+  - Upgraded `/review` to enforce read-only execution, accept any git base ref (`/review main`, `/review HEAD~3`), and support `/review fork [base]` to fork the active chat (inheriting its warm KV cache) for a fresh adversarial review pass. Cached Tool `/plan` and `/review` turns also receive a one-turn `medium` effort floor (respecting org locks and never downgrading `high`).
+- **Terminal Bridge Phase 2.**
+  - **Error-aware middle truncation & cached budget:** Large terminal logs now extract high-signal failure context blocks (test assertions, compiler errors, stack traces, and Windows PowerShell errors) from omitted middle lines instead of blindly dropping the middle, with a wider **24k** char budget while prompt caching is active.
+  - **Composer `>_` Terminal button & shell-integration fallback:** Added a terminal attach button beside the paperclip that grabs any active terminal selection first (working even when VS Code Shell Integration is blocked or unavailable) or attaches the last captured command, and reports shell-integration availability in **Copy diagnostics**.
+  - **One-click `Fix` & `Explain` chips:** Failed terminal chips above the composer now show inline **Fix** (hidden in read-only mode) and **Explain** buttons for single-click red → green debugging loops.
+
 ## 0.3.25 (2026-12-04)
 
 - **Append-only prompt caching mode (`solder.promptCaching`) & Group Policy `PromptCaching`.**

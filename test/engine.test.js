@@ -1611,3 +1611,371 @@ test("append-only prompt caching keeps earlier prefix byte-for-byte identical ac
   assert.notEqual(JSON.stringify(uncachedRun.sent[2].slice(0, uncachedRun.sent[1].length)), JSON.stringify(uncachedRun.sent[1]),
     "uncached run mutated earlier tool message to a stand-in");
 });
+
+test("prefix pinning keeps message [0] and tools immutable across mid-chat drift, delivers deltas once, refreshes on readOnly/compact, and preserves /fork cache", async () => {
+  const { systemDelta, pinnedPrefixOf } = require("../src/engine.js");
+  const { systemPrompt } = require("../src/prompt.js");
+
+  // 1. systemDelta extracts only changed/added/removed sections and never splits on headings inside AGENTS.md.
+  const baseSys = systemPrompt({
+    workspace: "C:\\work",
+    instructions: [{ path: "AGENTS.md", text: "# Project\n\n## Rules\nUse spaces." }],
+    rules: "Be brief.",
+  });
+  const editedAgentsSys = systemPrompt({
+    workspace: "C:\\work",
+    instructions: [{ path: "AGENTS.md", text: "# Project\n\n## Rules\nUse tabs." }],
+    rules: "Be brief.",
+  });
+  assert.equal(systemDelta(baseSys, baseSys), "");
+  const agentsDelta = systemDelta(baseSys, editedAgentsSys);
+  assert.match(agentsDelta, /^# Project instructions \(AGENTS\.md\)\n# Project\n\n## Rules\nUse tabs\.$/);
+  assert.doesNotMatch(agentsDelta, /# The user's rules/, "unchanged rules section omitted from delta");
+
+  const removedRulesSys = systemPrompt({
+    workspace: "C:\\work",
+    instructions: [{ path: "AGENTS.md", text: "# Project\n\n## Rules\nUse tabs." }],
+    rules: "",
+  });
+  assert.equal(systemDelta(editedAgentsSys, removedRulesSys), "Removed: # The user's rules");
+
+  // 2. End-to-end pinning across mid-task edits, new user turn delta, readOnly toggle, /fork, and /compact.
+  let liveRules = "Rule v1.";
+  let readOnly = false;
+  let hasDocs = false;
+  const requests = [];
+  const client = {
+    async reply(request) {
+      requests.push({ messages: JSON.parse(JSON.stringify(request.messages)), tools: JSON.parse(JSON.stringify(request.tools || [])) });
+      const n = requests.length;
+      if (n === 1) return { content: "", calls: [call("c1", "read_file", { path: "AGENTS.md" })], finishReason: "tool_calls", usage: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020 }, credits: null };
+      if (n === 2) return { content: "Turn 1 done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 1200, completion_tokens: 20, total_tokens: 1220 }, credits: null };
+      if (n === 3) return { content: "Turn 2 done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 1400, completion_tokens: 20, total_tokens: 1420 }, credits: null };
+      if (n === 4) return { content: "Turn 3 done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 1500, completion_tokens: 20, total_tokens: 1520 }, credits: null };
+      if (n === 5) return { content: "Fork done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 1600, completion_tokens: 20, total_tokens: 1620 }, credits: null };
+      if (n === 6) return { content: "Read-only done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 1700, completion_tokens: 20, total_tokens: 1720 }, credits: null };
+      if (n === 7) return { content: "Summary of chat.", calls: [], finishReason: "stop", usage: { prompt_tokens: 1800, completion_tokens: 20, total_tokens: 1820 }, credits: null };
+      return { content: "After compact.", calls: [], finishReason: "stop", usage: { prompt_tokens: 900, completion_tokens: 20, total_tokens: 920 }, credits: null };
+    },
+  };
+  const host = fakeHost({
+    tools: {
+      read_file: () => {
+        // Mutate live rules mid-task (between step 1 and step 2 of Turn 1): message [0] must stay pinned!
+        liveRules = "Rule v2.";
+        return { output: "1\tAGENTS", summary: "Read AGENTS.md" };
+      },
+    },
+  });
+  host.systemPrompt = async () => systemPrompt({ workspace: "C:\\work", rules: liveRules, readOnly });
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  const eng = new Engine({
+    client, host, retryDelays: [0], now: () => new Date(2026, 10, 4, 14, 5),
+    settings: () => ({ model: "m", compactAt: 225_000, maxRounds: 10, cacheDiscount: "on", readOnly, hasDocs }),
+    onEvent: () => {},
+  });
+
+  // Turn 1: step 1 snapshots v1; tool mutates liveRules -> v2; step 2 keeps message [0] byte-identical!
+  await eng.ask(chat, "check agents");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].messages[0].content, requests[0].messages[0].content, "mid-task drift does not mutate message [0]");
+  assert.equal(JSON.stringify(requests[1].messages.slice(0, 2)), JSON.stringify(requests[0].messages), "mid-task prefix stays byte-identical");
+
+  // Turn 2: external change delivered once on Turn 2's user message while message [0] stays pinned to v1!
+  await eng.ask(chat, "second turn");
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].messages[0].content, requests[0].messages[0].content, "message [0] stays immutable across turns");
+  assert.match(requests[2].messages[requests[2].messages.length - 1].content, /Workspace instructions or settings were updated/);
+  assert.match(requests[2].messages[requests[2].messages.length - 1].content, /Rule v2\./);
+  assert.equal(pinnedPrefixOf(chat, await host.systemPrompt(), { cacheDiscount: "on", readOnly, hasDocs }).pinned, true);
+
+  // Turn 3 with no further change: no duplicate systemUpdate, exact prefix match over Turn 2!
+  await eng.ask(chat, "third turn");
+  assert.equal(requests.length, 4);
+  assert.doesNotMatch(requests[3].messages[requests[3].messages.length - 1].content, /Workspace instructions or settings were updated/);
+  assert.equal(JSON.stringify(requests[3].messages.slice(0, requests[2].messages.length)), JSON.stringify(requests[2].messages),
+    "Turn 3 extends Turn 2 strictly append-only (including earlier meta.systemUpdate)");
+
+  // /fork preserves cachePrefix verbatim so the fork inherits Turn 3's exact warm prefix on step 1!
+  const forked = Engine.fork(chat);
+  await eng.ask(forked, "forked direction");
+  assert.equal(requests.length, 5);
+  assert.equal(requests[4].messages[0].content, requests[0].messages[0].content, "/fork inherits parent pinned message [0]");
+  assert.equal(JSON.stringify(requests[4].messages.slice(0, requests[3].messages.length)), JSON.stringify(requests[3].messages),
+    "/fork shares exact warm KV prefix with parent chat");
+
+  // Security-sensitive readOnly toggle immediately refreshes systemPrompt and removes write tools.
+  readOnly = true;
+  await eng.ask(chat, "in read-only");
+  assert.equal(requests.length, 6);
+  assert.match(requests[5].messages[0].content, /# Read-only mode/);
+  assert.ok(!requests[5].tools.some((t) => t.function.name === "edit_file"), "readOnly toggle immediately removes write tools");
+
+  // Compaction releases pinned prefix so next turn snapshots fresh live system prompt (readOnly off + hasDocs on).
+  readOnly = false;
+  hasDocs = true;
+  liveRules = "Rule v3.";
+  await eng.compactNow(chat); // request 7 (warm compaction)
+  assert.equal(/** @type {any} */ (chat).cachePrefix, undefined, "compaction releases cachePrefix for new epoch");
+  await eng.ask(chat, "after compact"); // request 8
+  assert.match(requests[7].messages[0].content, /Rule v3\./, "post-compaction epoch snapshots fresh live rules");
+  assert.ok(JSON.stringify(requests[7].tools).includes('"docs"'), "post-compaction epoch picks up hasDocs");
+});
+
+test("warm-prefix Tool compaction reuses cached prefix and tools, falls back cleanly on tool call/error, and prefers free Assist twin", async () => {
+  const { TEXTS } = require("../src/prompt.js");
+
+  // 1. No Assist twin + cacheDiscount="on": warm compaction sends exact pinned system, tools, and prefix messages + compactionNoTools.
+  const sent = [];
+  const client = {
+    async reply(req) {
+      sent.push(JSON.parse(JSON.stringify({ messages: req.messages, tools: req.tools || [] })));
+      if (sent.length === 1) return { content: "Answer 1.", calls: [], finishReason: "stop", usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 }, credits: null };
+      if (sent.length === 2) return { content: "Warm summary.", calls: [], finishReason: "stop", usage: { prompt_tokens: 540, prompt_tokens_details: { cached_tokens: 480 }, completion_tokens: 30, total_tokens: 570 }, credits: null };
+      throw new Error("unexpected request");
+    },
+  };
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  const eng = new Engine({
+    client, host: fakeHost(), retryDelays: [0], now: () => new Date(2026, 10, 4, 14, 5),
+    settings: () => ({ model: "m", compactAt: 225_000, maxRounds: 10, cacheDiscount: "on" }),
+    onEvent: () => {},
+  });
+  await eng.ask(chat, "first question");
+  const res = await eng.compactNow(chat, "keep foo");
+  assert.equal(res, "done");
+  assert.equal(chat.compaction?.summary, "Warm summary.");
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].messages[0].content, sent[0].messages[0].content, "warm compaction reuses exact system prompt");
+  assert.deepEqual(sent[1].tools, sent[0].tools, "warm compaction preserves exact tools array for KV prefix match");
+  assert.equal(JSON.stringify(sent[1].messages.slice(0, sent[0].messages.length)), JSON.stringify(sent[0].messages),
+    "warm compaction preserves exact message prefix");
+  const askMsg = sent[1].messages[sent[1].messages.length - 1];
+  assert.equal(askMsg.role, "user");
+  assert.ok(askMsg.content.includes(TEXTS.compactionNoTools));
+  assert.ok(askMsg.content.includes("keep foo"));
+
+  // 2. If warm compaction unexpectedly emits a tool call, fall back cleanly to cold transcript compaction.
+  const fbSent = [];
+  const fbClient = {
+    async reply(req) {
+      fbSent.push({ system: req.messages[0]?.content, tools: req.tools?.length || 0 });
+      if (fbSent.length === 1) return { content: "Answer 1.", calls: [], finishReason: "stop", usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 }, credits: null };
+      if (fbSent.length === 2) return { content: "", calls: [call("x", "read_file", { path: "a.js" })], finishReason: "tool_calls", usage: { prompt_tokens: 540, completion_tokens: 20, total_tokens: 560 }, credits: null };
+      return { content: "Cold fallback summary.", calls: [], finishReason: "stop", usage: { prompt_tokens: 300, completion_tokens: 20, total_tokens: 320 }, credits: null };
+    },
+  };
+  const fbChat = Engine.newChat();
+  fbChat.titleSource = "user";
+  const fbEng = new Engine({
+    client: fbClient, host: fakeHost(), retryDelays: [0], now: () => new Date(2026, 10, 4, 14, 5),
+    settings: () => ({ model: "m", compactAt: 225_000, maxRounds: 10, cacheDiscount: "on" }),
+    onEvent: () => {},
+  });
+  await fbEng.ask(fbChat, "hello");
+  const fbRes = await fbEng.compactNow(fbChat);
+  assert.equal(fbRes, "done");
+  assert.equal(fbChat.compaction?.summary, "Cold fallback summary.");
+  assert.equal(fbSent.length, 3);
+  assert.equal(fbSent[1].system, "SYSTEM", "attempt 1 was warm in-prefix");
+  assert.equal(fbSent[2].system, TEXTS.compactionSystem, "attempt 2 fell back to cold compaction");
+  assert.equal(fbSent[2].tools, 0);
+  assert.equal(fbChat.usage.side, 560 + 320, "both warm attempt and cold fallback billed spend tracked cleanly");
+
+  // 3. When a free Assist twin exists, it is still preferred first (0x cost beats warm Tool).
+  const twinModels = [];
+  const twinClient = {
+    async reply(req) {
+      twinModels.push(req.model);
+      if (twinModels.length === 1) return { content: "Answer 1.", calls: [], finishReason: "stop", usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 }, credits: null };
+      return { content: "Free twin summary.", calls: [], finishReason: "stop", usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 220 }, credits: null };
+    },
+  };
+  const twinChat = Engine.newChat();
+  twinChat.titleSource = "user";
+  const twinEng = new Engine({
+    client: twinClient, host: fakeHost(), retryDelays: [0], now: () => new Date(2026, 10, 4, 14, 5),
+    settings: () => ({ model: "model-a-tools", toolModels: "-tools$", assistTwinOf: () => "model-a", compactAt: 225_000, maxRounds: 10, cacheDiscount: "on" }),
+    onEvent: () => {},
+  });
+  await twinEng.ask(twinChat, "hello");
+  const twinRes = await twinEng.compactNow(twinChat);
+  assert.equal(twinRes, "done");
+  assert.equal(twinChat.compaction?.summary, "Free twin summary.");
+  assert.deepEqual(twinModels, ["model-a-tools", "model-a"]);
+});
+
+test("CacheDiscount records discount share, Engine detects consecutive cache drops with idle time, and cached thresholds widen cleanly", async () => {
+  const { CacheDiscount, ASSIST_TO_TOOL_TOKENS, CACHED_ASSIST_TO_TOOL_TOKENS, CACHED_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS } = require("../src/engine.js");
+
+  // 1. CacheDiscount records measured discount share and preserves it across reset().
+  const cd = new CacheDiscount();
+  const verdict = cd.record(20_000, 15_000, { bucket: "tokens-day", remaining: 990_000, used: 8_750 }); // 11,250 off 15,000 = 0.75
+  assert.equal(verdict?.state.value, "on");
+  assert.equal(verdict?.state.share, 0.75);
+  const restored = new CacheDiscount(verdict?.state);
+  assert.equal(restored.state?.share, 0.75);
+
+  // 2. Cache drop detection tracks sharp drops within same epoch & model, reports idleMs, and shows in tokenReport.
+  let clock = new Date(2026, 10, 4, 14, 0, 0).getTime();
+  const events = [];
+  const client = fakeClient([
+    { content: "Turn 1.", usage: { prompt_tokens: 40_000, prompt_tokens_details: { cached_tokens: 35_000 }, completion_tokens: 50, total_tokens: 40_050 } },
+    { content: "Turn 2 warm.", usage: { prompt_tokens: 42_000, prompt_tokens_details: { cached_tokens: 38_000 }, completion_tokens: 50, total_tokens: 42_050 } },
+    { content: "Turn 3 dropped.", usage: { prompt_tokens: 44_000, prompt_tokens_details: { cached_tokens: 2_000 }, completion_tokens: 50, total_tokens: 44_050 } },
+  ]);
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  const eng = new Engine({
+    client, host: fakeHost(), retryDelays: [0], now: () => new Date(clock),
+    settings: () => ({ model: "m", compactAt: 225_000, maxRounds: 10, cacheDiscount: "on" }),
+    onEvent: (ev) => events.push(ev),
+  });
+  await eng.ask(chat, "one");
+  clock += 10_000; // 10s later, stays warm
+  await eng.ask(chat, "two");
+  assert.equal(events.filter((e) => e.type === "cache-drop").length, 0, "warm hit does not fire cache-drop");
+  clock += 7 * 60_000 + 12_000; // 7m 12s later, cache expired
+  await eng.ask(chat, "three");
+  const drops = events.filter((e) => e.type === "cache-drop");
+  assert.equal(drops.length, 1);
+  assert.equal(drops[0].idleMs, 7 * 60_000 + 12_000);
+  assert.equal(drops[0].prevCached, 38_000);
+  assert.equal(drops[0].cached, 2_000);
+  const report = tokenReport(chat, "SYSTEM", [], { cacheDiscount: "on", discountShare: 0.75 }).join("\n");
+  assert.match(report, /saved by cache \(~75% discount\)/);
+  assert.match(report, /1 cache drop/);
+
+  // 3. ASSIST_TO_TOOL_TOKENS widens from 15k (uncached) to 60k (cached).
+  assert.equal(ASSIST_TO_TOOL_TOKENS, 15_000);
+  assert.equal(CACHED_ASSIST_TO_TOOL_TOKENS, 60_000);
+  const switchChat = Engine.newChat();
+  switchChat.model = "model-a";
+  // ~25k tokens (~100k chars): triggers uncached (>15k), silent when cached (<60k).
+  switchChat.messages.push({ role: "user", content: "A".repeat(100_000) }, { role: "assistant", content: "ok" });
+  const uncachedEng = new Engine({
+    client: fakeClient([]), host: fakeHost(), retryDelays: [0],
+    settings: () => ({ model: "model-a", toolModels: "-tools$", compactAt: 100_000, maxRounds: 10, cacheDiscount: "off" }),
+    onEvent: () => {},
+  });
+  const cachedEng = new Engine({
+    client: fakeClient([]), host: fakeHost(), retryDelays: [0],
+    settings: () => ({ model: "model-a", toolModels: "-tools$", compactAt: 225_000, maxRounds: 10, cacheDiscount: "on" }),
+    onEvent: () => {},
+  });
+  const advOff = await uncachedEng.switchAdvice(switchChat, "model-a-tools");
+  const advOn = await cachedEng.switchAdvice(switchChat, "model-a-tools");
+  assert.equal(advOff?.kind, "assist-to-tool");
+  assert.equal(advOn, null, "25k Assist history switches to cached Tool model without nagging");
+  switchChat.messages.push({ role: "user", content: "B".repeat(160_000) }, { role: "assistant", content: "ok" }); // now ~65k tokens
+  const advOnBig = await cachedEng.switchAdvice(switchChat, "model-a-tools");
+  assert.equal(advOnBig?.kind, "assist-to-tool");
+  assert.equal(/** @type {any} */ (advOnBig)?.cached, true);
+
+  // 4. Cached Tool batch & single-result caps widen to 60k / 180k (vs 40k / 110k uncached).
+  assert.equal(CACHED_RESULT_CHARS, 60_000);
+  assert.equal(CACHED_BATCH_RESULT_CHARS, 180_000);
+  const big50k = "Z".repeat(50_000);
+  const runBatch = async (/** @type {"on" | "off"} */ cacheDiscount) => {
+    const c = Engine.newChat();
+    c.titleSource = "user";
+    const cl = fakeClient([
+      { calls: [call("r1", "read_file", { path: "a.js" }), call("r2", "read_file", { path: "b.js" }),
+        call("r3", "read_file", { path: "c.js" }), call("r4", "read_file", { path: "d.js" })] },
+      { content: "done" },
+    ]);
+    const h = fakeHost({ tools: { read_file: () => ({ output: big50k, summary: "Read file" }) } });
+    await engine(cl, h, [], { compactAt: 225_000, maxRounds: 10, cacheDiscount }).ask(c, "read four 50k files");
+    return c.messages.filter((m) => m.role === "tool");
+  };
+  const cachedRes = await runBatch("on");
+  const uncachedRes = await runBatch("off");
+  assert.equal(cachedRes[0].content.length, 50_000, "50k result fits uncut under 60k cached cap");
+  assert.equal(cachedRes[2].meta?.failed, false, "3x50k (150k) fits in one 180k cached batch");
+  assert.equal(cachedRes[3].meta?.failed, false, "4th starts before 180k limit is reached (150k < 180k)");
+  assert.ok(uncachedRes[0].content.length < 50_000, "50k result is capped at 40k uncached");
+  assert.equal(uncachedRes[3].meta?.failed, true, "4th call hits 110k uncached batch cap (3x40k > 110k)");
+});
+
+test("turn-scoped read-only (/plan, /review) and one-turn effort boost keep prompt cache warm across plan -> implement and Resume", async () => {
+  const { higherEffort, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("../src/engine.js");
+  assert.equal(DEFAULT_MAX_ROUNDS, 30);
+  assert.equal(CACHED_MAX_ROUNDS, 50);
+  assert.equal(higherEffort("low", "medium"), "medium");
+  assert.equal(higherEffort("high", "medium"), "high", "workflow boost never downgrades high effort");
+  assert.equal(higherEffort("low", "low"), "low");
+
+  const sent = [];
+  let effortLocked = false;
+  let chatEffort = "low";
+  const client = {
+    async reply(req) {
+      sent.push({ messages: JSON.parse(JSON.stringify(req.messages)), tools: JSON.parse(JSON.stringify(req.tools || [])), effort: req.effort });
+      const n = sent.length;
+      // Turn 1 (normal warm-up)
+      if (n === 1) return { content: "Ready.", calls: [], finishReason: "stop", usage: { prompt_tokens: 400, completion_tokens: 10, total_tokens: 410 }, credits: null };
+      // Turn 2 (/plan readOnlyTurn + effort: medium): reads 3 files AND tries an edit (blocked!)
+      if (n === 2) return {
+        content: "", calls: [
+          call("r1", "read_file", { path: "a.js" }),
+          call("r2", "read_file", { path: "b.js" }),
+          call("r3", "read_file", { path: "c.js" }),
+          call("e1", "edit_file", { path: "a.js", old_text: "x", new_text: "y" }),
+        ], finishReason: "tool_calls", usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 }, credits: null,
+      };
+      // Step 2 of Turn 2: fails transiently so we test Resume preserving readOnlyTurn + effort!
+      if (n === 3) throw new GatewayError("temporary hiccup", { transient: true, uncertain: false });
+      // Resume of Turn 2: tries another write (still blocked!) then answers
+      if (n === 4) return { content: "", calls: [call("w1", "write_file", { path: "new.js", content: "x" })], finishReason: "tool_calls", usage: { prompt_tokens: 600, completion_tokens: 15, total_tokens: 615 }, credits: null };
+      if (n === 5) return { content: "Here is the plan.", calls: [], finishReason: "stop", usage: { prompt_tokens: 650, completion_tokens: 20, total_tokens: 670 }, credits: null };
+      // Turn 3 ("Go ahead"): normal writable turn, effort returns to low, edit succeeds, prefix stays 100% warm!
+      if (n === 6) return { content: "", calls: [call("e2", "edit_file", { path: "a.js", old_text: "x", new_text: "y" })], finishReason: "tool_calls", usage: { prompt_tokens: 700, completion_tokens: 15, total_tokens: 715 }, credits: null };
+      if (n === 7) return { content: "Implemented.", calls: [], finishReason: "stop", usage: { prompt_tokens: 750, completion_tokens: 15, total_tokens: 765 }, credits: null };
+      // Turn 4: effortLocked ignores turn effort boost
+      return { content: "Locked effort reply.", calls: [], finishReason: "stop", usage: { prompt_tokens: 800, completion_tokens: 15, total_tokens: 815 }, credits: null };
+    },
+  };
+  const host = fakeHost();
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  const eng = new Engine({
+    client, host, retryDelays: [0], now: () => new Date(2026, 10, 4, 14, 5),
+    settings: () => ({ model: "m", effort: chatEffort, effortLocked, compactAt: 225_000, maxRounds: 50, cacheDiscount: "on" }),
+    onEvent: () => {},
+  });
+
+  await eng.ask(chat, "warm up");
+  // Turn 2: /plan with readOnlyTurn + effort: medium + short typed label
+  await eng.ask(chat, "FULL PLAN PROMPT", { typed: "/plan refactor a.js", chips: ["Plan · read-only"], readOnlyTurn: true, effort: "medium" });
+  const editBlocked = chat.messages.find((m) => m.tool_call_id === "e1");
+  assert.equal(editBlocked?.content, TEXTS.readOnlyTurn, "edit_file blocked during readOnlyTurn");
+  assert.equal(host.ran.filter(([name]) => name === "edit_file").length, 0, "no edits ran during /plan");
+  assert.equal(host.ran.filter(([name]) => name === "read_file").length, 3, "read_file still ran during /plan");
+  const planUser = chat.messages.find((m) => m.meta?.typed === "/plan refactor a.js");
+  assert.ok(planUser && planUser.content.includes("FULL PLAN PROMPT"), "meta.typed keeps short slash command while full prompt is sent");
+  // No groupChanges cue during read-only turn even after 3 reads
+  assert.ok(!chat.messages.some((m) => m.meta?.groupCue), "groupChanges cue suppressed during readOnlyTurn");
+
+  // Resume on Turn 2: still enforces readOnlyTurn AND still sends effort: medium!
+  await eng.resume(chat);
+  const writeBlocked = chat.messages.find((m) => m.tool_call_id === "w1");
+  assert.equal(writeBlocked?.content, TEXTS.readOnlyTurn, "Resume preserves turn-scoped readOnlyTurn");
+  assert.equal(sent[1].effort, "medium", "/plan turn bumped effort to medium");
+  assert.equal(sent[3].effort, "medium", "Resume on /plan kept effort at medium");
+
+  // Turn 3: normal implementation turn immediately allows edits, returns to low effort, and preserves message [0] + tools!
+  await eng.ask(chat, "looks good, go ahead");
+  assert.equal(host.ran.filter(([name]) => name === "edit_file").length, 1, "edit_file succeeds on next turn after /plan");
+  assert.equal(sent[5].effort, "low", "effort automatically returns to low on next turn");
+  assert.equal(sent[5].messages[0].content, sent[0].messages[0].content, "message [0] never mutated entering or leaving /plan");
+  assert.deepEqual(sent[5].tools, sent[0].tools, "tools array never mutated entering or leaving /plan");
+  assert.equal(JSON.stringify(sent[5].messages.slice(0, sent[0].messages.length)), JSON.stringify(sent[0].messages),
+    "entire prefix stays byte-for-byte cache-warm across normal -> /plan -> implement");
+
+  // Turn 4: org effortLocked prevents one-turn boost
+  effortLocked = true;
+  await eng.ask(chat, "PLAN LOCKED", { readOnlyTurn: true, effort: "medium" });
+  assert.equal(sent[sent.length - 1].effort, "low", "effortLocked overrides workflow boost");
+});

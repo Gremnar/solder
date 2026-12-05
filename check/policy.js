@@ -26,7 +26,7 @@ async function main() {
   check("activates (with the policy read first)", ext.isActive, `${Date.now() - began} ms`);
   const { policy } = require(path.join(REPO, "src", "policy.js"));
   const { config, isConfigured } = require(path.join(REPO, "src", "config.js"));
-  const { SolderPanel } = require(path.join(REPO, "src", "panel.js"));
+  const { SolderPanel, parseReviewArg } = require(path.join(REPO, "src", "panel.js"));
   check("no policy on this PC, and no error", policy.error === "" && policy.names.length === 0, JSON.stringify({ error: policy.error, names: policy.names }));
   const user = vscode.workspace.getConfiguration("solder");
   await user.update("maxRounds", 40, vscode.ConfigurationTarget.Global);
@@ -49,25 +49,30 @@ async function main() {
   try {
     await user.update("promptCaching", undefined, vscode.ConfigurationTarget.Global);
     await user.update("compactAtTokens", undefined, vscode.ConfigurationTarget.Global);
+    await user.update("maxRounds", undefined, vscode.ConfigurationTarget.Global);
     policy.apply(new Map([["promptcaching", "on"]]), "");
     const onSettings = panel.settings();
-    check("PromptCaching=on locks promptCaching and defaults compactAt to 225,000 when unset",
-      policy.locked("promptCaching") && onSettings.promptCaching === "on" && onSettings.cacheDiscount === "on" && onSettings.compactAt === 225_000 && !isConfigured("compactAtTokens"),
-      JSON.stringify({ locked: policy.locked("promptCaching"), promptCaching: onSettings.promptCaching, cacheDiscount: onSettings.cacheDiscount, compactAt: onSettings.compactAt }));
+    check("PromptCaching=on locks promptCaching and defaults compactAt to 225,000 and maxRounds to 50 when unset",
+      policy.locked("promptCaching") && onSettings.promptCaching === "on" && onSettings.cacheDiscount === "on"
+        && onSettings.compactAt === 225_000 && !isConfigured("compactAtTokens")
+        && onSettings.maxRounds === 50 && !isConfigured("maxRounds"),
+      JSON.stringify({ locked: policy.locked("promptCaching"), promptCaching: onSettings.promptCaching, cacheDiscount: onSettings.cacheDiscount, compactAt: onSettings.compactAt, maxRounds: onSettings.maxRounds }));
     await panel.settingsScreen.open();
     await panel.settingsScreen.handle({ action: "set", field: "promptCaching", value: "off" });
     check("locked PromptCaching refuses Settings changes", config().get("promptCaching", "auto") === "on");
 
-    policy.apply(new Map([["promptcaching", "on"], ["compactattokens", 175_000]]), "");
+    policy.apply(new Map([["promptcaching", "on"], ["compactattokens", 175_000], ["maxrounds", 18]]), "");
     const forcedCompact = panel.settings();
-    check("explicit CompactAtTokens policy overrides the 225,000 automatic default",
-      isConfigured("compactAtTokens") && forcedCompact.compactAt === 175_000, String(forcedCompact.compactAt));
+    check("explicit CompactAtTokens and MaxRounds policies override automatic cached defaults",
+      isConfigured("compactAtTokens") && forcedCompact.compactAt === 175_000 && isConfigured("maxRounds") && forcedCompact.maxRounds === 18,
+      JSON.stringify({ compactAt: forcedCompact.compactAt, maxRounds: forcedCompact.maxRounds }));
 
     panel.cacheDiscount.state = { value: "on", asOf: "2026-12-04T00:00:00.000Z", how: "test" };
     policy.apply(new Map([["promptcaching", "off"]]), "");
     const offSettings = panel.settings();
-    check("PromptCaching=off overrides live detected cache discount and defaults compactAt to 100,000",
-      offSettings.cacheDiscount === "off" && offSettings.compactAt === 100_000, JSON.stringify({ cacheDiscount: offSettings.cacheDiscount, compactAt: offSettings.compactAt }));
+    check("PromptCaching=off overrides live detected cache discount and defaults compactAt to 100,000 and maxRounds to 30",
+      offSettings.cacheDiscount === "off" && offSettings.compactAt === 100_000 && offSettings.maxRounds === 30,
+      JSON.stringify({ cacheDiscount: offSettings.cacheDiscount, compactAt: offSettings.compactAt, maxRounds: offSettings.maxRounds }));
 
     policy.apply(new Map(), "");
     await panel.settingsScreen.open();
@@ -84,11 +89,68 @@ async function main() {
     check("resetCompactAt clears custom override back to automatic 225,000",
       !isConfigured("compactAtTokens") && resetSettings.compactAt === 225_000 && valsAfter.compactAtCustom === false,
       JSON.stringify({ compactAt: resetSettings.compactAt, custom: valsAfter.compactAtCustom }));
+
+    // Phase 2 maxRounds custom override + resetMaxRounds back to automatic 50
+    await panel.settingsScreen.handle({ action: "set", field: "maxRounds", value: "25" });
+    const customRounds = panel.settings();
+    const roundsVals = await panel.settingsScreen.values();
+    check("user custom maxRounds overrides 50 and Settings exposes Reset to auto",
+      customRounds.maxRounds === 25 && roundsVals.maxRoundsCustom === true && roundsVals.maxRoundsDefault === 50,
+      JSON.stringify({ maxRounds: customRounds.maxRounds, custom: roundsVals.maxRoundsCustom, def: roundsVals.maxRoundsDefault }));
+    await panel.settingsScreen.handle({ action: "resetMaxRounds" });
+    const resetRounds = panel.settings();
+    const resetRoundsVals = await panel.settingsScreen.values();
+    check("resetMaxRounds clears custom override back to automatic 50",
+      !isConfigured("maxRounds") && resetRounds.maxRounds === 50 && resetRoundsVals.maxRoundsCustom === false,
+      JSON.stringify({ maxRounds: resetRounds.maxRounds, custom: resetRoundsVals.maxRoundsCustom }));
+
+    // Phase 2 parseReviewArg helper
+    check("parseReviewArg handles empty, base, fork, and fork + base cleanly",
+      JSON.stringify([parseReviewArg(""), parseReviewArg("main"), parseReviewArg("fork"), parseReviewArg("fork origin/main")]) ===
+      JSON.stringify([{ fork: false, base: "" }, { fork: false, base: "main" }, { fork: true, base: "" }, { fork: true, base: "origin/main" }]));
+
+    // Terminal Bridge Phase 2: diagnostics reports shell integration status, and captureTerminalEnd extracts middle errors + errorSummary
+    const fakeTerm = { name: "mock" };
+    const midErrLines = Array.from({ length: 350 }, (_, i) => `step ${i + 1}`);
+    midErrLines[140] = "TypeError: cannot read properties of undefined (reading 'id')";
+    const fakeExec = {
+      commandLine: { value: "node --test" },
+      read: async function* () { yield midErrLines.join("\n"); },
+    };
+    panel.captureTerminalStart({ terminal: fakeTerm, execution: fakeExec });
+    await panel.captureTerminalEnd({ terminal: fakeTerm, execution: fakeExec, exitCode: 1 });
+    check("Terminal Bridge Phase 2 captures middle errorSummary and auto-attaches failed chip",
+      panel.lastTerminal?.exitCode === 1
+        && /TypeError:/.test(panel.lastTerminal?.errorSummary || "")
+        && panel.attachments.some((a) => a.kind === "terminal" && a.failed && /TypeError:/.test(a.text)),
+      JSON.stringify({ summary: panel.lastTerminal?.errorSummary, attached: panel.attachments.length }));
+    check("diagnostics includes Terminal shell integration status and last capture",
+      /Terminal: \d+ open \(\d+ with shell integration\) · last capture: exit 1, \d+ lines/.test(panel.diagnostics()));
+
+    // Phase 1 cache helpers: wider inline budget, chat-ID-free systemPrompt, and once-per-epoch scratch note (re-announced on fork).
+    const { Engine } = require(path.join(REPO, "src", "engine.js"));
+    const { systemPrompt } = require(path.join(REPO, "src", "prompt.js"));
+    check("inlineLimit widens to 80,000 when prompt caching is active", panel.inlineLimit() === 80_000, String(panel.inlineLimit()));
+    const chatA = Engine.newChat();
+    const chatB = Engine.newChat();
+    const sysA = systemPrompt(panel.promptContext(chatA));
+    const sysB = systemPrompt(panel.promptContext(chatB));
+    check("systemPrompt is identical across distinct chats (no per-chat scratch ID)", sysA === sysB && !sysA.includes(chatA.id));
+    check("scratchNoteFor omits scratch path in read-only mode", panel.scratchNoteFor(chatA) === "");
+    await user.update("readOnly", false, vscode.ConfigurationTarget.Global);
+    const scratchA = panel.scratchNoteFor(chatA);
+    check("scratchNoteFor returns chat A's scratch path on first turn when writable", !!scratchA && scratchA.endsWith(chatA.id), scratchA);
+    chatA.messages.push({ role: "user", content: "hi", meta: { scratch: scratchA } });
+    check("scratchNoteFor skips re-announcing in same epoch", panel.scratchNoteFor(chatA) === "");
+    const forkedA = Engine.fork(chatA);
+    const scratchFork = panel.scratchNoteFor(forkedA);
+    check("scratchNoteFor announces forked chat's own scratch path on first new turn", !!scratchFork && scratchFork.endsWith(forkedA.id) && scratchFork !== scratchA, scratchFork);
     panel.settingsScreen.close();
   } finally {
     policy.refresh = origRefresh;
     await user.update("promptCaching", undefined, vscode.ConfigurationTarget.Global);
     await user.update("compactAtTokens", undefined, vscode.ConfigurationTarget.Global);
+    await user.update("readOnly", undefined, vscode.ConfigurationTarget.Global);
     await user.update("maxRounds", undefined, vscode.ConfigurationTarget.Global);
     await user.update("effort", undefined, vscode.ConfigurationTarget.Global);
     policy.apply(new Map(), "");

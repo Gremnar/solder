@@ -12,10 +12,76 @@
 
 /** In-memory capture ceiling while streaming `execution.read()` chunks (head + rolling tail). */
 const MAX_CAPTURE_CHARS = 256_000;
-/** Default budget for an attached terminal output chip so giant build logs never flood context. */
+/** Default budget for an attached terminal output chip so giant build logs never flood uncached context. */
 const DEFAULT_MAX_CHARS = 12_000;
 const DEFAULT_HEAD_LINES = 40;
 const DEFAULT_TAIL_LINES = 120;
+const DEFAULT_MIDDLE_LINES = 36;
+/** Wider budget when prompt caching is active (paid uncached once, cached across red -> green iterations). */
+const CACHED_MAX_CHARS = 24_000;
+const CACHED_HEAD_LINES = 80;
+const CACHED_TAIL_LINES = 200;
+const CACHED_MIDDLE_LINES = 60;
+
+/** High-signal test/compiler/runtime/PowerShell failure patterns for middle-of-log extraction (linear-time, no nested quantifiers). */
+const ERROR_LINE = /^\s*(?:FAIL\b|FAILED\b|✖|✗|×\s|not ok\s+\d+|AssertionError\b|Expected:|Received:|E\s+assert\b|---\s+FAIL:|Error:|ERR!|fatal:|At (?:[A-Za-z]:)?[^:\n]+:\d+ char:\d+|CategoryInfo\s*:|FullyQualifiedErrorId\s*:)|\b(?:error\s+[A-Z]{1,4}\d{3,5}|SyntaxError|TypeError|ReferenceError|RangeError|ModuleNotFoundError|ImportError|Build FAILED|Traceback \(most recent call last\)|Unhandled\b|Exception:|FATAL\b|panic:)/;
+const ZERO_ERRORS = /\b(?:0\s+(?:errors?|failures?|failed)|fail\s+0)\b/i;
+
+/** Whether a cleaned terminal line looks like a test failure, compiler error, or exception header. @param {string} line */
+function isErrorLine(line) {
+  const s = String(line || "");
+  if (!s.trim() || ZERO_ERRORS.test(s)) return false;
+  return ERROR_LINE.test(s);
+}
+
+/** First high-signal error line in cleaned terminal output, capped for chip tooltips ("" when none). @param {string} text */
+function extractErrorSummary(text) {
+  for (const line of String(text || "").split("\n")) {
+    if (!isErrorLine(line)) continue;
+    const clean = line.replace(/\s+/g, " ").trim();
+    if (clean) return clean.length > 140 ? clean.slice(0, 139) + "…" : clean;
+  }
+  return "";
+}
+
+/** Truncation limits scaled to prompt caching state. @param {string | null | undefined} cacheDiscount */
+function terminalLimits(cacheDiscount) {
+  return cacheDiscount === "on"
+    ? { maxChars: CACHED_MAX_CHARS, headLines: CACHED_HEAD_LINES, tailLines: CACHED_TAIL_LINES, middleLines: CACHED_MIDDLE_LINES }
+    : { maxChars: DEFAULT_MAX_CHARS, headLines: DEFAULT_HEAD_LINES, tailLines: DEFAULT_TAIL_LINES, middleLines: DEFAULT_MIDDLE_LINES };
+}
+
+/**
+ * Extract up to `maxLines` lines of high-signal failure snippets (each hit with -1..+2 context lines, merged, up to
+ * 4 blocks) from omitted middle lines so long test/build runs don't lose the real error in the middle.
+ * @param {string[]} middle @param {number} maxLines
+ */
+function extractFailureSnippets(middle, maxLines = DEFAULT_MIDDLE_LINES) {
+  if (!middle.length || maxLines <= 0) return { blocks: [], extractedLines: 0 };
+  /** @type {[number, number][]} */
+  const ranges = [];
+  for (let i = 0; i < middle.length; i++) {
+    if (!isErrorLine(middle[i])) continue;
+    const from = Math.max(0, i - 1);
+    const to = Math.min(middle.length - 1, i + 2);
+    const prev = ranges[ranges.length - 1];
+    if (prev && from <= prev[1] + 1) prev[1] = Math.max(prev[1], to);
+    else ranges.push([from, to]);
+  }
+  if (!ranges.length) return { blocks: [], extractedLines: 0 };
+  /** @type {{from: number, to: number, lines: string[]}[]} */
+  const blocks = [];
+  let used = 0;
+  for (const [from, to] of ranges) {
+    if (blocks.length >= 4 || used >= maxLines) break;
+    const room = maxLines - used;
+    const end = Math.min(to, from + room - 1);
+    const slice = middle.slice(from, end + 1);
+    blocks.push({ from, to: end, lines: slice });
+    used += slice.length;
+  }
+  return { blocks, extractedLines: used };
+}
 
 /**
  * Strip ANSI / VT100 / VS Code shell-integration escape sequences, resolve bare carriage-return
@@ -104,12 +170,12 @@ function boundedText(buf) {
 }
 
 /**
- * Clean ANSI escapes and truncate large terminal outputs, preserving head (headers/first errors)
- * and tail (final summary/stack trace).
+ * Clean ANSI escapes and truncate large terminal outputs, preserving head (headers/first errors),
+ * tail (final summary/stack trace), and any high-signal failure blocks found in the omitted middle.
  * @param {string} raw
- * @param {{maxChars?: number, headLines?: number, tailLines?: number}} [options]
+ * @param {{maxChars?: number, headLines?: number, tailLines?: number, middleLines?: number}} [options]
  */
-function truncateOutput(raw, { maxChars = DEFAULT_MAX_CHARS, headLines = DEFAULT_HEAD_LINES, tailLines = DEFAULT_TAIL_LINES } = {}) {
+function truncateOutput(raw, { maxChars = DEFAULT_MAX_CHARS, headLines = DEFAULT_HEAD_LINES, tailLines = DEFAULT_TAIL_LINES, middleLines = DEFAULT_MIDDLE_LINES } = {}) {
   const cleaned = stripAnsi(raw);
   // Drop leading/trailing empty lines while preserving internal formatting.
   const rawLines = cleaned.split("\n");
@@ -119,18 +185,42 @@ function truncateOutput(raw, { maxChars = DEFAULT_MAX_CHARS, headLines = DEFAULT
   while (end > start && !rawLines[end - 1].trim()) end--;
   const lines = rawLines.slice(start, end);
   const totalLines = lines.length;
-  if (!totalLines) return { text: "", lines: 0, totalLines: 0, truncated: false, omittedLines: 0, omittedChars: 0 };
+  if (!totalLines) return { text: "", lines: 0, totalLines: 0, truncated: false, omittedLines: 0, extractedLines: 0, omittedChars: 0 };
 
   let text = lines.join("\n");
   let truncated = false;
   let omittedLines = 0;
+  let extractedLines = 0;
   let omittedChars = 0;
 
   if (totalLines > headLines + tailLines) {
-    omittedLines = totalLines - headLines - tailLines;
     const head = lines.slice(0, headLines).join("\n");
+    const middle = lines.slice(headLines, totalLines - tailLines);
     const tail = lines.slice(-tailLines).join("\n");
-    text = `${head}\n… (${omittedLines.toLocaleString("en-US")} lines of terminal output omitted) …\n${tail}`;
+    const found = extractFailureSnippets(middle, middleLines);
+    extractedLines = found.extractedLines;
+    omittedLines = middle.length - extractedLines;
+    if (found.blocks.length) {
+      const chunks = [head];
+      let cursor = 0;
+      for (let idx = 0; idx < found.blocks.length; idx++) {
+        const block = found.blocks[idx];
+        const gap = block.from - cursor;
+        if (idx === 0) {
+          chunks.push(`… (${gap > 0 ? `${gap.toLocaleString("en-US")} lines omitted; ` : ""}showing ${extractedLines.toLocaleString("en-US")} failure line${extractedLines === 1 ? "" : "s"} from the middle) …`);
+        } else if (gap > 0) {
+          chunks.push(`… (${gap.toLocaleString("en-US")} lines omitted) …`);
+        }
+        chunks.push(block.lines.join("\n"));
+        cursor = block.to + 1;
+      }
+      const after = middle.length - cursor;
+      if (after > 0) chunks.push(`… (${after.toLocaleString("en-US")} lines of terminal output omitted) …`);
+      chunks.push(tail);
+      text = chunks.join("\n");
+    } else {
+      text = `${head}\n… (${omittedLines.toLocaleString("en-US")} lines of terminal output omitted) …\n${tail}`;
+    }
     truncated = true;
   }
 
@@ -148,7 +238,7 @@ function truncateOutput(raw, { maxChars = DEFAULT_MAX_CHARS, headLines = DEFAULT
     truncated = true;
   }
 
-  return { text, lines: text.split("\n").length, totalLines, truncated, omittedLines, omittedChars };
+  return { text, lines: text.split("\n").length, totalLines, truncated, omittedLines, extractedLines, omittedChars };
 }
 
 /**
@@ -180,6 +270,8 @@ function terminalLabel({ exitCode, lines, selection = false }) {
 }
 
 module.exports = {
-  MAX_CAPTURE_CHARS, DEFAULT_MAX_CHARS, DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES,
-  stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, formatTerminalText, terminalLabel,
+  MAX_CAPTURE_CHARS, DEFAULT_MAX_CHARS, DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, DEFAULT_MIDDLE_LINES,
+  CACHED_MAX_CHARS, CACHED_HEAD_LINES, CACHED_TAIL_LINES, CACHED_MIDDLE_LINES,
+  stripAnsi, createCapture, boundedAppend, boundedText, isErrorLine, extractErrorSummary, extractFailureSnippets,
+  terminalLimits, truncateOutput, formatTerminalText, terminalLabel,
 };

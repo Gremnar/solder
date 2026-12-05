@@ -13,14 +13,14 @@ const crypto = require("node:crypto");
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { bracesBalance } = require("./paste.js");
-const { createCapture, boundedAppend, boundedText, truncateOutput, formatTerminalText, terminalLabel } = require("./terminal.js");
-const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf, promptCachingOf, effectiveCacheDiscount, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS } = require("./engine.js");
+const { createCapture, boundedAppend, boundedText, truncateOutput, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
+const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
-const { systemPrompt, toolDefinitions, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
+const { systemPrompt, toolDefinitions, STARTERS, WORKFLOWS, SELECTION, TERMINAL, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
-const { WorkspaceTools, plainNames, ownFile } = require("./tools.js");
+const { WorkspaceTools, plainNames, ownFile, validGitRef } = require("./tools.js");
 const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
@@ -39,9 +39,8 @@ const READ_ONLY_LOCKED = "Your organization keeps Solder in read-only mode, so i
 /** An image with an Assist model: they read text only. */
 const IMAGES_NEED_TOOLS = "This chat's model is an Assist model, which reads text only: switch to a Tool model to send an image.";
 const IMAGES_NEED_TOOLS_SHORT = "images need a Tool model (Assist models read text only)";
-/** Attachments: the most with one message, the longest text sent whole (a longer file goes by its path), and the biggest read at all. */
+/** Attachments: the most with one message, and the biggest read at all (inline budget is MAX_INLINE_CHARS / CACHED_INLINE_CHARS). */
 const MAX_ATTACHMENTS = 10;
-const MAX_ATTACH_CHARS = 40_000;
 const MAX_ATTACH_BYTES = 20_000_000;
 /** The longest paste taken at all. */
 const MAX_PASTE_CHARS = 400_000;
@@ -51,6 +50,8 @@ const MAX_PASTE_CHARS = 400_000;
  * task, so 400,000 characters of log would cost about 100,000 tokens a step.
  */
 const MAX_INLINE_CHARS = 40_000;
+/** Wider inline attachment budget when prompt caching is active (paid uncached once, cached on later steps). */
+const CACHED_INLINE_CHARS = 80_000;
 /** Saved pastes are kept this long (a chat older than that has long been summarised). */
 const PASTES_KEPT_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -116,7 +117,7 @@ const PENDING_CHAT_TTL_MS = 120_000;
 const PASTE_UNASKED = "Paste, and don't ask again in this chat";
 /** Messages from the panel that act on the open chat: it's brought up to date first (see syncChat). */
 const ON_THE_CHAT = new Set(["send", "starter", "command", "chatAction", "moveChatProject", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
-  "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "folder", "clearFolder"]);
+  "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "attachTerminal", "terminalAction", "folder", "clearFolder"]);
 /** Of those, the ones that name a message or a step by its place in the chat. */
 const BY_PLACE = new Set(["editMessage", "deleteMessage", "undo", "undoTask", "review", "reviewTask"]);
 const MAX_SELECTION_CHARS = 12_000;
@@ -485,17 +486,19 @@ class SolderPanel {
     const command = String(execution.commandLine?.value || run?.command || (fromPaste && pasted ? pasted.code : "") || "").trim();
     const cwd = execution.cwd?.fsPath ? String(execution.cwd.fsPath) : (run?.cwd || "");
     const exitCode = typeof event.exitCode === "number" ? event.exitCode : undefined;
-    const cut = truncateOutput(raw);
-    const info = { command, exitCode, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, cwd, at: Date.now(), fromPaste };
+    const cut = truncateOutput(raw, terminalLimits(this.settings().cacheDiscount));
+    const errorSummary = extractErrorSummary(cut.text);
+    const info = { command, exitCode, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, extractedLines: cut.extractedLines || 0, errorSummary, cwd, at: Date.now(), fromPaste };
     this.lastTerminal = info;
     const failed = typeof exitCode === "number" && exitCode !== 0;
     if (fromPaste || failed) this.attachTerminal(info, { auto: true });
+    else this.post();
   }
 
   /**
    * Attach terminal output (or selection) as a removable chip above the composer.
    * When `auto: true`, replaces any previous auto-captured terminal chip so they never stack up.
-   * @param {{command?: string, exitCode?: number, output: string, lines?: number, cwd?: string, selection?: boolean}} info
+   * @param {{command?: string, exitCode?: number, output: string, lines?: number, cwd?: string, selection?: boolean, errorSummary?: string}} info
    * @param {{auto?: boolean}} [options]
    */
   attachTerminal(info, { auto = false } = {}) {
@@ -503,7 +506,8 @@ class SolderPanel {
     const lines = info.lines || Math.max(1, text.split("\n").length);
     const label = terminalLabel({ exitCode: info.exitCode, lines, selection: !!info.selection });
     const failed = typeof info.exitCode === "number" && info.exitCode !== 0;
-    const next = { id: attachmentId(), kind: "terminal", name: "Terminal", label, lines, text, exitCode: info.exitCode, failed, selection: !!info.selection, autoTerminal: auto };
+    const errorSummary = info.errorSummary || (failed ? extractErrorSummary(info.output) : "");
+    const next = { id: attachmentId(), kind: "terminal", name: "Terminal", label, lines, text, exitCode: info.exitCode, failed, selection: !!info.selection, errorSummary, autoTerminal: auto };
     const list = auto ? this.attachments.filter((a) => !a.autoTerminal) : this.attachments;
     if (list.length >= MAX_ATTACHMENTS) {
       if (!auto) vscode.window.showInformationMessage(`Up to ${MAX_ATTACHMENTS} things can go with one message.`);
@@ -515,23 +519,18 @@ class SolderPanel {
     return next;
   }
 
-  /** Attach the last captured terminal command output on demand (even when exit code was 0). */
-  async attachLastTerminal() {
-    if (!this.lastTerminal) {
-      vscode.window.showInformationMessage("Solder hasn't captured a terminal command yet. Run a command in VS Code's integrated terminal (with shell integration enabled) first.");
-      return;
-    }
-    await vscode.commands.executeCommand("solder.chat.focus");
-    this.attachTerminal(this.lastTerminal, { auto: false });
-    this.view?.webview.postMessage({ type: "focusInput" });
+  /** Inspect open VS Code terminals for shell-integration availability (numbers only, safe for diagnostics). */
+  terminalShellStatus() {
+    const terms = Array.isArray(vscode.window.terminals) ? vscode.window.terminals : [];
+    const withIntegration = terms.filter((t) => !!(/** @type {any} */ (t).shellIntegration)).length;
+    return { open: terms.length, withIntegration };
   }
 
   /**
-   * From the terminal's right-click menu: copy any selected text in the terminal (without clobbering the clipboard),
-   * or fall back to the last captured command output. "add" attaches it as a chip; "explain" and "fix" send it right away.
-   * @param {"explain" | "fix" | "add"} kind
+   * Copy any active terminal selection without clobbering the user's clipboard.
+   * Works even when VS Code Terminal Shell Integration is inactive or blocked (cmd.exe, locked-down PowerShell).
    */
-  async fromTerminal(kind) {
+  async readTerminalSelection() {
     let selected = "";
     const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
     const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
@@ -544,14 +543,74 @@ class SolderPanel {
       const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
       if (now === sentinel || now === selected) Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
     }
-    /** @type {any} */
-    let info = null;
-    if (selected) {
-      const cut = truncateOutput(selected);
-      if (cut.text) info = { output: cut.text, lines: Math.max(1, cut.lines), selection: true };
-    } else if (this.lastTerminal) {
-      info = this.lastTerminal;
+    if (!selected) return null;
+    const cut = truncateOutput(selected, terminalLimits(this.settings().cacheDiscount));
+    return cut.text ? { output: cut.text, lines: Math.max(1, cut.lines), selection: true, errorSummary: extractErrorSummary(cut.text) } : null;
+  }
+
+  /**
+   * Composer's Terminal button (beside the paperclip): grabs the active terminal selection first (works even without
+   * shell integration), else attaches the last captured terminal command, else explains clearly why nothing was captured.
+   */
+  async attachFromTerminalButton() {
+    const picked = await this.readTerminalSelection();
+    if (picked) {
+      this.attachTerminal(picked, { auto: false });
+      this.view?.webview.postMessage({ type: "focusInput" });
+      return;
     }
+    if (this.lastTerminal) {
+      // Replace any auto-captured chip with this explicit attach so clicking the button doesn't create a duplicate.
+      this.attachments = this.attachments.filter((a) => !a.autoTerminal);
+      this.attachTerminal(this.lastTerminal, { auto: false });
+      this.view?.webview.postMessage({ type: "focusInput" });
+      return;
+    }
+    const status = this.terminalShellStatus();
+    if (status.open > 0 && status.withIntegration === 0) {
+      vscode.window.showInformationMessage(
+        "VS Code Terminal Shell Integration isn't active in your open terminal (common in cmd.exe or locked-down PowerShell). " +
+        "Highlight lines in the terminal and click this button again (or right-click → Solder), or enable terminal.integrated.shellIntegration.enabled."
+      );
+      return;
+    }
+    vscode.window.showInformationMessage("Run a command in VS Code's integrated terminal (or highlight terminal lines) first, then click again to attach its output.");
+  }
+
+  /** One-click Fix / Explain action on an attached terminal chip above the composer. @param {string} id @param {"fix" | "explain"} action */
+  async terminalAction(id, action) {
+    if (this.engine.busy) return;
+    const found = this.attachments.find((a) => a.id === id && a.kind === "terminal");
+    if (!found) return;
+    if (action === "fix" && readOnly()) {
+      vscode.window.showInformationMessage("Solder is in read-only mode. Use Explain, or turn on Enable tools to fix code.");
+      return;
+    }
+    await this.send({ text: action === "fix" ? TERMINAL.fix : TERMINAL.explain });
+  }
+
+  /** Attach the last captured terminal command output on demand (even when exit code was 0). */
+  async attachLastTerminal() {
+    if (!this.lastTerminal) {
+      const status = this.terminalShellStatus();
+      vscode.window.showInformationMessage(status.open > 0 && status.withIntegration === 0
+        ? "VS Code Terminal Shell Integration isn't active in your open terminal. Highlight text in the terminal and right-click → Solder, or enable terminal.integrated.shellIntegration.enabled."
+        : "Solder hasn't captured a terminal command yet. Run a command in VS Code's integrated terminal (with shell integration enabled) first.");
+      return;
+    }
+    await vscode.commands.executeCommand("solder.chat.focus");
+    this.attachments = this.attachments.filter((a) => !a.autoTerminal);
+    this.attachTerminal(this.lastTerminal, { auto: false });
+    this.view?.webview.postMessage({ type: "focusInput" });
+  }
+
+  /**
+   * From the terminal's right-click menu: copy any selected text in the terminal (without clobbering the clipboard),
+   * or fall back to the last captured command output. "add" attaches it as a chip; "explain" and "fix" send it right away.
+   * @param {"explain" | "fix" | "add"} kind
+   */
+  async fromTerminal(kind) {
+    const info = (await this.readTerminalSelection()) || this.lastTerminal;
     if (!info) {
       vscode.window.showInformationMessage("Select text in the terminal first, or run a command in VS Code's integrated terminal.");
       return;
@@ -1212,7 +1271,7 @@ class SolderPanel {
       text = withoutSignatures(text.replace(/\r\n?/g, "\n")).replace(/\s+$/, "");
       const lines = text.split("\n").length;
       // One too long to send whole goes by its path. It's read without asking once it's sent, not before.
-      if (text.length <= MAX_ATTACH_CHARS) into.push({ id: attachmentId(), kind: "file", name, lines, text, full });
+      if (text.length <= this.inlineLimit()) into.push({ id: attachmentId(), kind: "file", name, lines, text, full });
       else into.push({ id: attachmentId(), kind: "path", name, lines, full });
     }
     if (refused.length) vscode.window.showInformationMessage(`Not attached: ${refused.join("; ")}.`);
@@ -1235,16 +1294,22 @@ class SolderPanel {
     await vscode.window.showTextDocument(document, { preview: true });
   }
 
+  /** Inline character budget for attachments/pastes: wider when prompt caching is active. */
+  inlineLimit() {
+    return this.settings().cacheDiscount === "on" ? CACHED_INLINE_CHARS : MAX_INLINE_CHARS;
+  }
+
   /**
    * Which of the attachments go whole with the message, in the order they were attached: as many as fit in
-   * MAX_INLINE_CHARS together. The rest go by path. @param {any[]} [list] @returns {Set<any>} those that go whole
+   * `inlineLimit()` together. The rest go by path. @param {any[]} [list] @returns {Set<any>} those that go whole
    */
   inlineAttachments(list = this.attachments) {
+    const limit = this.inlineLimit();
     const whole = new Set();
     let used = 0;
     for (const a of list) {
       if (a.kind === "path" || typeof a.text !== "string") continue;
-      if (used + a.text.length > MAX_INLINE_CHARS) continue;
+      if (used + a.text.length > limit) continue;
       used += a.text.length;
       whole.add(a);
     }
@@ -1445,10 +1510,12 @@ class SolderPanel {
     const cacheDiscount = effectiveCacheDiscount(promptCaching, this.cacheDiscount?.state?.value ?? null);
     const compactAtDefault = cacheDiscount === "on" ? CACHED_COMPACT_AT_TOKENS : DEFAULT_COMPACT_AT_TOKENS;
     const compactAtRaw = isConfigured("compactAtTokens") ? config.get("compactAtTokens", compactAtDefault) : compactAtDefault;
+    const maxRoundsDefault = cacheDiscount === "on" ? CACHED_MAX_ROUNDS : DEFAULT_MAX_ROUNDS;
+    const maxRoundsRaw = isConfigured("maxRounds") ? config.get("maxRounds", maxRoundsDefault) : maxRoundsDefault;
     return { model: config.get("model", ""), effort: effortOf(config.get("effort", "low")), modelLocked: policy.locked("model"), effortLocked: policy.locked("effort"),
       // Held to their ranges here too, not only in the Settings form: a value from anywhere else can't make one task
       // run without end, or stop a chat ever being summarised.
-      compactAt: clamp(compactAtRaw, 30_000, 2_000_000, compactAtDefault), maxRounds: Math.round(clamp(config.get("maxRounds", 30), 1, 100, 30)),
+      compactAt: clamp(compactAtRaw, 30_000, 2_000_000, compactAtDefault), maxRounds: Math.round(clamp(maxRoundsRaw, 1, 100, maxRoundsDefault)),
       // The Assist lane's own: more steps a message (its tokens aren't billed), and how much a carry-over holds.
       assistMaxRounds: Math.round(clamp(config.get("assistMaxRounds", 60), 1, 200, 60)), assistCarryTokens: Math.round(clamp(config.get("assistCarryTokens", 200_000), 20_000, 900_000, 200_000)),
       toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String), assistSessionBlock: String(config.get("assistSessionBlock", "") || ""),
@@ -1635,6 +1702,12 @@ class SolderPanel {
           }
         }
         break;
+      case "cache-drop": {
+        const pct = Math.round((event.cached / Math.max(1, event.prompt)) * 100);
+        const prevPct = Math.round((event.prevCached / Math.max(1, event.prevPrompt)) * 100);
+        this.log.write(`Cache drop: ${event.cached.toLocaleString("en-US")}/${event.prompt.toLocaleString("en-US")} cached (${pct}%, prev ${event.prevCached.toLocaleString("en-US")}/${event.prevPrompt.toLocaleString("en-US")} = ${prevPct}%, idle ${formatIdle(event.idleMs)})`);
+        break;
+      }
       case "busy":
         if (event.busy) { this.error = null; this.answerTokens = 0; this.unreadChats.delete(event.chat ?? this.runId); } else {
           this.status = ""; this.live = ""; this.running = ""; this.approvals = [];
@@ -1712,7 +1785,9 @@ class SolderPanel {
         (advice.first ? ", your first request in this chat among them" : "") + `. A summary keeps what matters from them: ` +
         `${laneOf(target, settings) === "assist" ? `${name} (Assist — free depending on your gateway)` : "the model this chat is on now"} writes it, then ${name} is sent the summary and the recent turns. (Assist carry-over tokens, in Settings → Advanced, sets how much is sent.)`;
     } else if (advice.kind === "assist-to-tool") {
-      headline = `This Assist chat is about ${compact(advice.tokens)} tokens. Switching to ${name} as-is will send that history against your allowance on every step.`;
+      headline = advice.cached
+        ? `This Assist chat is about ${compact(advice.tokens)} tokens. Switching to ${name} as-is sends that history once to warm the prompt cache.`
+        : `This Assist chat is about ${compact(advice.tokens)} tokens. Switching to ${name} as-is will send that history against your allowance on every step.`;
       detail = `Summarising first uses your current Assist model (free depending on your gateway) to condense the conversation into a short recap before ${name} takes over.`;
     } else {
       headline = `This chat is about ${compact(advice.tokens)} tokens. Starting a new ${name} session with the whole history can be slow.`;
@@ -1753,7 +1828,7 @@ class SolderPanel {
       case "ready": this.post(); this.postEditor(); return;
       case "send": return this.send(message);
       case "starter": return this.start(String(message.id || ""));
-      case "command": return this.command(String(message.name || ""), String(message.arg || "").trim());
+      case "command": return this.command(String(message.name || ""), String(message.arg || "").trim(), message);
       case "chatAction": return this.chatAction(String(message.action || ""), String(message.id || ""));
       case "moveChatProject": return this.moveChatToProject(String(message.id || ""), String(message.project ?? ""));
       case "stop": this.engine.stop(); return;
@@ -1825,6 +1900,8 @@ class SolderPanel {
       case "projectExport": await this.exportProject(String(message.path || "")); return;
       case "projectReveal": if (this.projects.has(String(message.path || ""))) await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(String(message.path))); return;
       case "attach": return this.attachFiles();
+      case "attachTerminal": return this.attachFromTerminalButton();
+      case "terminalAction": return this.terminalAction(String(message.id || ""), message.action === "fix" ? "fix" : "explain");
       case "attachPaste": return this.attachPaste(String(message.text ?? ""));
       case "attachImage": return this.attachImage(String(message.data ?? ""), String(message.name || "Pasted image"));
       case "removeAttachment": return this.removeAttachment(String(message.id || ""));
@@ -1981,10 +2058,11 @@ class SolderPanel {
   /** @param {{text: string, selection?: boolean, file?: boolean}} message */
   /**
    * A slash command typed in the box: /new, /fork, /compact [what to keep], /rename [name], /assist, /tool,
-   * /model [name], /effort [level], /review, /settings. (/help opens the guide from the panel; /model with no name, the model menu.)
-   * @param {string} name @param {string} arg
+   * /model [name], /effort [level], /plan [task], /review [fork] [base], /skill, /settings.
+   * (/help opens the guide from the panel; /model with no name, the model menu.)
+   * @param {string} name @param {string} arg @param {any} [message]
    */
-  async command(name, arg) {
+  async command(name, arg, message = {}) {
     const info = (/** @type {string} */ text) => { vscode.window.showInformationMessage(text); };
     const busy = () => info(`Solder is working on a reply. /${name} can wait until it's done, or press Stop first.`);
     switch (name) {
@@ -2083,11 +2161,57 @@ class SolderPanel {
         if (!level) return arg ? info(`Effort is one of: ${levels.join(", ")}.`) : undefined;
         return this.onMessage({ type: "effort", level });
       }
+      case "plan": {
+        if (this.engine.busy) return busy();
+        if (!arg && !this.chat.messages.length && !this.attachments.length) {
+          return info("Describe what you want to plan: /plan <task> (or run /plan inside an existing chat).");
+        }
+        if (!this.chat.messages.length && this.chat.title === "New chat") {
+          this.chat.title = (arg ? `Plan: ${arg}` : "Plan").replace(/\s+/g, " ").trim().slice(0, 60);
+        }
+        const turnEffort = this.settings().cacheDiscount === "on" && !this.onAssistModel() ? "medium" : "";
+        await this.send({
+          text: arg ? WORKFLOWS.planTask(arg) : WORKFLOWS.planChat,
+          typed: arg ? `/plan ${arg}` : "/plan",
+          selection: !!message.selection,
+          file: !!message.file,
+          readOnlyTurn: true,
+          turnEffort,
+          extraChips: ["Plan · read-only"],
+        });
+        return;
+      }
       case "review": {
         if (this.engine.busy) return busy();
-        if (!this.chat.messages.length) return this.start("review");
+        const { fork, base } = parseReviewArg(arg);
+        if (base && !validGitRef(base)) {
+          return info(`"${base}" isn't a valid git branch, tag or commit (examples: /review main, /review fork main).`);
+        }
+        if (fork) {
+          if (!this.chat.messages.length) return info("There's nothing to fork yet: run /review directly in an empty chat.");
+          await this.store.save(this.chat);
+          const parentTitle = String(this.chat.title || "New chat").replace(/ \((?:fork|review)\)$/, "");
+          this.chat = Engine.fork(this.chat);
+          this.chat.title = `${parentTitle} (review)`;
+          await this.store.save(this.chat);
+          this.useChat(this.chat);
+          this.error = null;
+        } else if (!this.chat.messages.length && this.chat.title === "New chat") {
+          this.chat.title = base ? `Review vs ${base}` : "Review my changes";
+        }
         const starter = STARTERS.find((s) => s.id === "review");
-        if (starter) await this.send({ text: starter.prompt });
+        const prompt = fork ? WORKFLOWS.reviewFork(base) : base ? WORKFLOWS.reviewBase(base) : (starter?.prompt || "");
+        if (!prompt) return;
+        const turnEffort = this.settings().cacheDiscount === "on" && !this.onAssistModel() ? "medium" : "";
+        await this.send({
+          text: prompt,
+          typed: arg ? `/review ${arg}` : "/review",
+          selection: !!message.selection,
+          file: !!message.file,
+          readOnlyTurn: true,
+          turnEffort,
+          extraChips: [base ? `Review vs ${base} · read-only` : "Review · read-only"],
+        });
         return;
       }
       case "skill": {
@@ -2386,11 +2510,30 @@ class SolderPanel {
     );
   }
 
+  /**
+   * Per-chat scratch folder to announce once per uncompacted epoch on a Tool-lane user message (kept out of
+   * systemPrompt so chats in the same workspace share a byte-identical prefix and /fork inherits a warm cache).
+   * Returns "" when read-only, on Assist (which puts scratchFolder in assistSetup), or already announced in this epoch.
+   * @param {any} chat
+   */
+  scratchNoteFor(chat) {
+    if (readOnly() || !chat?.id || this.onAssistModel(chat)) return "";
+    const dir = this.tools.scratchPath(chat.id);
+    if (!dir) return "";
+    const start = chat.compaction ? chat.compaction.through : 0;
+    const already = (chat.messages || []).slice(start).some((/** @type {any} */ m) =>
+      m.role === "user" && typeof m.meta?.scratch === "string" && m.meta.scratch.toLowerCase() === dir.toLowerCase());
+    return already ? "" : dir;
+  }
+
   /** A queued message that never went with a step: now as a message of its own. @param {any} queued */
   async sendQueued(queued) {
     if (this.engine.busy) { this.engine.steer(queued.text, { context: queued.context, chips: queued.chips }); this.post(); return; }
     this.error = null;
-    this.engine.ask(this.runChat ?? this.chat, queued.text, { context: queued.context, chips: queued.chips }).catch(() => {});
+    const target = this.runChat ?? this.chat;
+    const scratch = this.scratchNoteFor(target);
+    const context = [scratch ? CONTEXT.scratch(scratch) : "", queued.context || ""].filter(Boolean).join("\n\n");
+    this.engine.ask(target, queued.text, { context, chips: queued.chips, ...(scratch ? { scratch } : {}) }).catch(() => {});
   }
 
   async send(message) {
@@ -2455,12 +2598,14 @@ class SolderPanel {
       this.chat.model = bestModel(tools.length ? tools : ids);
     }
     const parts = [];
-    const chips = [];
+    const chips = Array.isArray(message.extraChips) ? [...message.extraChips] : [];
     for (const note of this.chat.notes || []) parts.push(note);
     if (this.chat.folder) {
       // Where you are, not something to read: the model reads only what the request is about.
       parts.push(CONTEXT.workingIn(path.isAbsolute(this.folderOf(this.chat)) ? this.folderOf(this.chat) : this.chat.folder));
     }
+    const scratch = this.scratchNoteFor(this.chat);
+    if (scratch) parts.push(CONTEXT.scratch(scratch));
     this.chat.notes = [];
     const editor = message.editor ?? vscode.window.activeTextEditor;
     if (editor && editor.document.uri.scheme === "file") {
@@ -2479,6 +2624,10 @@ class SolderPanel {
     this.attachments = [];
     this.error = null;
     this.engine.ask(this.chat, text, { context: parts.join("\n\n"), chips, attachments: kept,
+      ...(scratch ? { scratch } : {}),
+      ...(message.typed ? { typed: String(message.typed) } : {}),
+      ...(message.readOnlyTurn ? { readOnlyTurn: true } : {}),
+      ...(message.turnEffort ? { effort: String(message.turnEffort) } : {}),
       images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) }).catch(() => {});
   }
 
@@ -2555,6 +2704,14 @@ class SolderPanel {
     let backups = 0;
     try { backups = this.tools.pruneBackups(Infinity).bytes; } catch { /* none */ }
     const detected = this.cacheDiscount?.state ? `${this.cacheDiscount.state.value} (${this.cacheDiscount.state.how})` : "not measured yet";
+    const discountShare = this.cacheDiscount?.state?.value === "on" && Number.isFinite(this.cacheDiscount.state.share)
+      ? this.cacheDiscount.state.share : null;
+    const liveSystem = systemPrompt(this.promptContext());
+    const effective = pinnedPrefixOf(this.chat, liveSystem, settings);
+    const term = this.terminalShellStatus();
+    const lastTerm = this.lastTerminal
+      ? `${typeof this.lastTerminal.exitCode === "number" ? `exit ${this.lastTerminal.exitCode}` : "done"}, ${this.lastTerminal.lines} lines`
+      : "none yet";
     return [
       `Solder ${this.context.extension?.packageJSON?.version ?? ""} · VS Code ${vscode.version} · ${process.platform} ${process.arch} · node ${process.versions.node}`,
       `Organization policy: ${policy.error ? "couldn't be read" : policy.names.length ? policy.names.join(", ") : "none"}` +
@@ -2562,14 +2719,15 @@ class SolderPanel {
       `Endpoint set: ${config.get("endpoint", "") ? "yes" : "no"} · key saved: ${this._key ? "yes" : "no"} · models listed: ${this.models.length}` +
         (this.modelsProblem ? ` · models problem: ${this.modelsProblem === "setup" ? "not set up" : this.modelsProblem}` : ""),
       `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${effortOf(this.chat.effort || config.get("effort", "low"))} · compact at: ${settings.compactAt} · max rounds: ${settings.maxRounds}`,
-      `Prompt caching: ${settings.promptCaching} (active: ${settings.cacheDiscount ?? "off"} · detected: ${detected})`,
+      `Prompt caching: ${settings.promptCaching} (active: ${settings.cacheDiscount ?? "off"}${effective.pinned ? " · prefix pinned" : ""}${discountShare ? ` · ~${Math.round(discountShare * 100)}% off` : ""} · detected: ${detected})`,
+      `Terminal: ${term.open} open (${term.withIntegration} with shell integration) · last capture: ${lastTerm}`,
       `Docs: ${docs.folders} folder(s), ${docs.indexed} files indexed${docs.active ? ", indexing" : ""}${docs.available ? "" : ", no SQLite"} · backups: ${(backups / 1024 ** 2).toFixed(1)} MB`,
       `Skills: ${this.tools.skillsFolders().length} folder(s), ${skills.length} found, ${this.skillsOffered(this.projectOf(this.chat)?.path || "").length} offered, ${offNames(config.get("skillsOff", [])).length} switched off` +
         (skills.some((skill) => skill.problem) ? `, ${skills.filter((skill) => skill.problem).length} with a problem` : ""),
       `This chat: ${this.chat.messages.length} messages, ${this.chat.usage.tokens} tokens, token ratio ${(this.chat.tokenRatio || 1).toFixed(2)}${this.chat.compaction ? ", compacted" : ""}`,
       "",
       // Numbers only, by kind: what the chat's tokens carried, so the biggest cost is plain.
-      ...tokenReport(this.chat, systemPrompt(this.promptContext()), toolDefinitions(readOnly(), this.tools.docsFolders().length > 0, this.tools.hasGit()), { cacheDiscount: settings.cacheDiscount }),
+      ...tokenReport(this.chat, effective.system, effective.tools, { cacheDiscount: settings.cacheDiscount, discountShare }),
       "",
       "Recent log:",
       ...this.log.recent(200),
@@ -2820,10 +2978,15 @@ class SolderPanel {
     const chat = this.chat;
     const settings = this.settings();
     const current = (settings.modelLocked ? settings.model : chat.model || settings.model) || "";
+    const u = /** @type {any} */ (chat.usage);
+    const cachedPct = u.prompt > 0 && u.cached > 0 ? Math.round(u.cached / u.prompt * 100) : 0;
+    const discountShare = settings.cacheDiscount === "on" && this.cacheDiscount?.state?.value === "on" && Number.isFinite(this.cacheDiscount.state.share)
+      ? this.cacheDiscount.state.share : 0;
+    const cacheSaved = discountShare && u.cached > 0 ? Math.round(u.cached * discountShare) : 0;
     this.view.webview.postMessage({
       type: "state",
-      chat: { id: chat.id, title: chat.title, ...this.items(), tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: /** @type {any} */ (chat.usage).assistContext || 0,
-        context: /** @type {any} */ (chat.usage).context || 0, compactAt: settings.compactAt },
+      chat: { id: chat.id, title: chat.title, ...this.items(), tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
+        context: u.context || 0, compactAt: settings.compactAt, cachedPct, cachedTokens: u.cached || 0, cacheSaved },
       // The title's dropdown: your projects' chats (whichever window they were started in), each marked with its
       // project, and this window's chats that are in none. The panel groups them.
       chats: this.scopedChats().map((item) => ({ ...item, dot: this.chatDot(item.id) })),
@@ -2864,8 +3027,14 @@ class SolderPanel {
       attachments: ((whole) => this.attachments.map((a) => a.kind === "image"
         ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, later: IMAGE_TOKENS_LOW, byPath: false }
         : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", failed: !!a.failed,
-          peek: a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400),
+          peek: a.kind === "terminal" && a.errorSummary
+            ? `${a.errorSummary}\n${String(a.text || "").split("\n").slice(0, 4).join("\n")}`.slice(0, 400)
+            : (a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400)),
           tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments()),
+      lastTerminal: this.lastTerminal ? {
+        label: terminalLabel({ exitCode: this.lastTerminal.exitCode, lines: this.lastTerminal.lines }),
+        failed: typeof this.lastTerminal.exitCode === "number" && this.lastTerminal.exitCode !== 0,
+      } : null,
       starters: STARTERS.map((s) => ({ id: s.id, title: s.title, blurb: s.blurb })),
       setup: this.setup.view,
       settings: this.setup.view ? null : this.settingsScreen.view,
@@ -2977,9 +3146,15 @@ class SolderPanel {
     // An Assist model's tokens aren't counted against the allowance: shown apart, so a chat on one doesn't read as 0.
     const unbilled = Number(this.chat.usage.assistTokens) || 0;
     const u = /** @type {any} */ (this.chat.usage);
+    const settings = this.settings();
+    const discountShare = settings.cacheDiscount === "on" && this.cacheDiscount?.state?.value === "on" && Number.isFinite(this.cacheDiscount.state.share)
+      ? this.cacheDiscount.state.share : 0;
+    const cacheSaved = discountShare && u.cached > 0 ? Math.round(u.cached * discountShare) : 0;
     const split = u.prompt || u.output ? `\nPrompt: ${(u.prompt || 0).toLocaleString()}` +
       (u.cached ? ` (${u.cached.toLocaleString()} cached, ${Math.round(u.cached / Math.max(1, u.prompt) * 100)}%)` : "") +
-      ` · Output: ${(u.output || 0).toLocaleString()}` + (u.thinking ? ` (${u.thinking.toLocaleString()} thinking)` : "") : "";
+      ` · Output: ${(u.output || 0).toLocaleString()}` + (u.thinking ? ` (${u.thinking.toLocaleString()} thinking)` : "") +
+      (cacheSaved ? `\nCache savings: ~${cacheSaved.toLocaleString()} tokens (~${Math.round(discountShare * 100)}% discount)` : "") +
+      (u.cacheDrops ? `${cacheSaved ? " · " : "\n"}${u.cacheDrops} cache drop${u.cacheDrops === 1 ? "" : "s"}` : "") : "";
     this.statusBar.text = `$(symbol-misc) ${!tokens && unbilled ? `${compact(unbilled)} assist` : compact(tokens)}${left}`;
     this.statusBar.tooltip = `Solder: this chat has used ${tokens.toLocaleString()} tokens` +
       (unbilled ? ` on Tool models, and ${unbilled.toLocaleString()} on Assist models (free — depends on your gateway)` : "") +
@@ -3027,6 +3202,14 @@ async function terminalShell(terminal, wait) {
   const end = Date.now() + (wait ? 5000 : 0);
   while (!now() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100));
   return now();
+}
+
+/** Idle duration between consecutive replies, for cache-drop log lines: "12s", "6m 12s", "1h 12m". @param {number} ms */
+function formatIdle(ms) {
+  const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
 /** A number setting held to its range (the fallback when it isn't a number at all). @param {unknown} value @param {number} low @param {number} high @param {number} fallback */
@@ -3077,4 +3260,13 @@ function cleanCommitMessage(raw) {
   return text;
 }
 
-module.exports = { SolderPanel, KEY, withoutControls, cleanCommitMessage };
+/** Parse `/review [fork] [base]` arguments into `{ fork, base }`. @param {string} raw */
+function parseReviewArg(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { fork: false, base: "" };
+  const forkMatch = /^fork(?:\s+([\s\S]+))?$/i.exec(trimmed);
+  if (forkMatch) return { fork: true, base: (forkMatch[1] || "").trim() };
+  return { fork: false, base: trimmed };
+}
+
+module.exports = { SolderPanel, KEY, withoutControls, cleanCommitMessage, parseReviewArg };

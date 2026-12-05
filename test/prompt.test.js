@@ -7,16 +7,16 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "29d5a3c5554f944d";
+const PINNED = "c37ad7c4eae6efbe";
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
   imageGone: [["Pasted image"]], notRunBatch: [[8]], resumeLimit: [[30]], userNote: [["NOTE"]], unknownTool: [["nope", ["a", "b"]]],
   missing: [["edit_file", ["path"]], ["edit_file", ["old_text", "new_text"], ["old_string", "new_string"]]], ignored: [["read_file", ["offset"]], ["read_file", ["offset", "limit", "mode"]]],
   wrongType: [["read_file", "start_line", "integer"], ["search", "regex", "boolean"], ["search", "query", "string"]],
-  wrapUp: [[0], [1], [3]], steer: [["STEER"]], titleRequest: [["EXCERPT"]], commitMessageRequest: [["DIFF", true], ["DIFF", false]], compactionFocus: [["FOCUS"]], stub: [["SUMMARY"]], superseded: [["SUMMARY"]], writtenOver: [["SUMMARY"]], resultCut: [[12345]],
+  wrapUp: [[0], [1], [3]], steer: [["STEER"]], titleRequest: [["EXCERPT"]], commitMessageRequest: [["DIFF", true], ["DIFF", false]], compactionFocus: [["FOCUS"]], systemUpdated: [["CHANGES"]], stub: [["SUMMARY"]], superseded: [["SUMMARY"]], writtenOver: [["SUMMARY"]], resultCut: [[12345]],
 };
 const RESULT_SAMPLES = {
   signatureLeftOut: [[412, 520]], signatureInDiff: [[150]], error: [["E"]], noTool: [["nope"]], missing: [["a.js"]], isFolder: [["src"]], readFolder: [["src"]], tooLarge: [["a.bin", 21]],
@@ -66,9 +66,11 @@ function everything() {
     tools: toolDefinitions(),
     readOnlyTools: toolDefinitions(true),
     starters: STARTERS,
+    workflows: [WORKFLOWS.planTask("TASK"), WORKFLOWS.planChat, WORKFLOWS.reviewBase("main"), WORKFLOWS.reviewFork(""), WORKFLOWS.reviewFork("main")],
     context: [CONTEXT.workingIn("src"), CONTEXT.openFile("a.js"), CONTEXT.selected("a.js", 1, 2, "js", "X", "```"), CONTEXT.cutShort, CONTEXT.undid("a.js", "Edited a.js"),
       CONTEXT.pasted(132, "LOG", "```"), CONTEXT.pasted(1, "LOG", "```"), CONTEXT.attached("app.log", 320, "LOG", "````"), CONTEXT.attachedPath("logs/big.log", 5000), CONTEXT.pastedPath("C:\\store\\pastes\\abc.txt", 5000), CONTEXT.attachedOnly,
       CONTEXT.terminal("Terminal · exit 1 · 12 lines", "FAIL", "```"),
+      CONTEXT.scratch("C:\\Scratch\\c1"),
       CONTEXT.image("Pasted image", 1920, 1080), CONTEXT.image("chart.png", 0, 0)],
     selection: { explain: SELECTION.explain, fix: SELECTION.fix, problems: SELECTION.problems(["- line 3: X"]) },
     terminal: { explain: TERMINAL.explain, fix: TERMINAL.fix },
@@ -125,6 +127,7 @@ test("the rules say there's no shell, and stay small; the tools' own definitions
 test("the system prompt is stable: no time, instructions and rules only when given", () => {
   const plain = systemPrompt({ workspace: "C:\\work" });
   assert.equal(systemPrompt({ workspace: "C:\\work" }), plain);
+  assert.equal(systemPrompt({ workspace: "C:\\work", scratchFolder: "C:\\Scratch\\c1" }), plain, "per-chat scratch path never enters systemPrompt");
   assert.ok(plain.startsWith(RULES));
   assert.doesNotMatch(plain, /\d{1,2}:\d{2}|20\d\d/, "no time or date in it");
   assert.doesNotMatch(plain, /Project instructions|The user's rules/);
