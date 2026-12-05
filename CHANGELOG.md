@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.25 (2026-12-04)
+
+- **Append-only prompt caching mode (`solder.promptCaching`) & Group Policy `PromptCaching`.**
+  - Added a **Prompt caching** setting (`Auto` | `On` | `Off`, default `Auto`) under **Settings → Advanced → Cost** (and matching Windows Group Policy / Intune `PromptCaching` `REG_SZ` policy in `policy/Solder.admx` and `policy/en-US/Solder.adml`), showing the live detected gateway cache-discount verdict.
+  - When prompt caching is active (`On`, or `Auto` with a discounted gateway detected), Tool-lane chats keep the prompt prefix strictly byte-for-byte append-only until compaction: skips mid-chat result trimming (`trim`), skips superseding earlier reads (`supersedeReads`), keeps earlier `thought_signature` (`extra_content`) fields, keeps earlier attached images at full detail, and keeps `writtenOver` wording stable across turn boundaries. When off or unverified, all existing uncached token-saving behaviors remain active.
+  - **Automatic `225,000` / `100,000` compaction default.** Whenever `solder.compactAtTokens` isn't explicitly set by you or your organization (`CompactAtTokens`), auto-compaction automatically defaults to **225,000** tokens while prompt caching is active and **100,000** tokens when off. Includes a one-click **Reset to auto** button in **Settings → Advanced → Cost** when a custom threshold is set, and reports prompt caching status in **Copy diagnostics**.
+- **Three new pixel pets (`/pet`): Bloop, Spark, and Pip.** Join Bit, Mote, and Pippin with three new animated desk companions — a bouncy slime (`Bloop`), a hovering electric wisp (`Spark`), and a tiny chick (`Pip`) — selectable via `/pet` or the pet switcher.
+
 ## 0.3.24 (2026-12-03)
 
 - **Move chats into and out of projects.** Drag and drop chats directly between project groups and **Other chats** in both the chats dropdown and the **Projects** screen, or right-click any chat and pick **Move to project…** / **Remove from project**. Moving a chat aligns its working folder with the target project (preserving subfolders already inside it) and refreshes the active project's rules and skills right away.
