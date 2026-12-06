@@ -10,8 +10,8 @@ const zlib = require("node:zlib");
 
 const root = path.resolve(__dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-// What ships: nothing else (no tests, docs or private notes).
-const INCLUDE = ["package.json", "README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "src", "media"];
+// What ships: nothing else (no tests, private notes, or repo-only docs — only docs/REFERENCE.md for solder:help).
+const INCLUDE = ["package.json", "README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "docs/REFERENCE.md", "src", "media"];
 
 /** The repository on GitHub, from package.json: the Marketplace's links point there. */
 const repository = String(manifest.repository?.url || "").replace(/\.git$/, "");

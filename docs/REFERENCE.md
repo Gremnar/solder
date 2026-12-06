@@ -1,0 +1,106 @@
+# Solder Reference
+
+Concise reference for Solder's features, tools, preview rules, workflows, and configuration. Available read-only at `solder:help`.
+
+## Core Principles
+
+- **No general shell:** Solder reads and edits files through VS Code APIs and narrow direct programs (`git`, bundled `rg`). It never starts PowerShell, cmd, or bash. Tell the user what build/test command to run; shell code blocks offer **Paste in terminal** (which types without pressing Enter).
+- **Offline & private by default:** Solder contacts only the configured OpenAI-compatible gateway. No telemetry, no CDNs, and no external web fetches.
+- **Undoable edits:** Every `edit_file`, `write_file`, `move_item`, and `remove_item` keeps a backup behind **Review** (VS Code diff) and **Undo** (per step or per turn).
+
+## Live Preview & Integrated Browser
+
+Solder ships a built-in Live Preview tab that opens in the user's **active editor group** (reusing one tab without splitting the editor layout).
+
+- **Supported file types:** `.html`, `.htm`, `.svg`, `.md`, and `.markdown` (workspace files, per-chat scratch files, or fenced `html`/`svg`/`md`/`markdown` code blocks in chat).
+- **Offline local-only CSP (important when writing HTML/SVG):**
+  - HTML/SVG previews block all outbound network requests (`connect-src 'none'`) and external CDN scripts/styles/images.
+  - When generating standalone HTML prototypes, charts, or UI demos meant to be previewed, **inline CSS and JavaScript** (or reference sibling local files) instead of loading CDN URLs.
+  - Relative local assets (`./styles.css`, `./app.js`, `./diagram.png`) resolve against the file's folder and cache-bust automatically on reload.
+- **Markdown rendering:** `.md` and `.markdown` files render with strict zero-JS CSP (`script-src 'none'`), GFM headings with anchors, aligned tables, nested/task lists, GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`), YAML front matter bar, fenced code blocks, and local images.
+- **Auto-open behavior (`solder.autoPreview`, default on, policy `AutoPreview`):**
+  - Automatically opens and live-reloads when Solder writes or edits renderable HTML, SVG, or Markdown files.
+  - Automatically skips server-side templates (Jinja, Handlebars, ERB, Razor, Thymeleaf), unbuilt SPA bundler shells (`src/main.tsx`, `.ts`, `.jsx`, `.vue`, `.svelte`), and internal Markdown files (`AGENTS.md`, `CLAUDE.md`, `CHANGELOG.md`, `SKILL.md`, and files under `.solder/`, `.github/`, `.claude/`, `.cursor/`, `.vscode/`). Users can still open any supported file manually via **Preview in Solder**.
+- **Runtime error capture:** HTML/SVG previews capture uncaught runtime errors, unhandled promise rejections, `console.error`, failed local assets, and CSP blocks into a removable **Preview** composer chip with one-click **Fix** / **Explain** actions. Fixing the file clears the chip automatically on clean reload.
+- **Localhost dev servers:** When a dev server prints `http://localhost:<port>` or `http://127.0.0.1:<port>` (`0.0.0.0:<port>` normalized to `localhost`), Solder surfaces an **Open localhost** button above the composer and routes localhost chat links to VS Code's Integrated Browser.
+
+## Terminal Bridge
+
+- **Paste in terminal:** Fenced shell code blocks (`powershell`, `ps1`, `bash`, `sh`, `cmd`, etc.) show **Paste in terminal**, typing the command into VS Code's terminal without pressing Enter. Multi-line PowerShell blocks (except scripts starting with `using`) are wrapped in `. { … }` when braces balance so PowerShell waits for Enter.
+- **Output capture:** VS Code's Terminal Shell Integration (with an xterm buffer fallback on Windows PowerShell) captures pasted commands and non-zero exits, strips ANSI escapes, preserves high-signal failure blocks on large logs, and attaches at most one removable **Terminal** chip above the composer with **Fix** and **Explain** buttons.
+- **Manual capture:** The `>_` button beside the paperclip attaches the current terminal selection or last command; terminal right-click offers **Fix terminal error**, **Explain terminal output**, and **Add terminal output to chat**.
+
+## Workspace Tools & Safety
+
+| Tool | What it does |
+|---|---|
+| `read_file` | Reads text files (including unsaved editor buffers) up to 2,000 lines / 30k chars; decodes Windows-1252 losslessly; folds `.ps1xml` Authenticode signature blocks; reads Office `.docx`/`.xlsx`/`.pptx` text; inspects SQLite databases read-only (schemas, views without executing them, capped counts/samples). |
+| `symbols` | Outline (`path` only), `definition`, or `references` (tagged `[declaration]` vs `[reference]`) via VS Code language servers, with text-outline fallback for PowerShell, Structured Text/SCL, TwinCAT/XML, Python, SQL, and batch files. |
+| `search` | Ripgrep (with off-host JS worker fallback) across workspace, single file/folder, or Office files; supports `regex`, `glob`, `files_only`, `context_lines` (1–5), and `docs: true` for configured docs folders. |
+| `find_files` | Lists workspace files matching a glob (respects `.gitignore` and `files.exclude`, up to 300). |
+| `changes` | Hardened direct `git`: status/diff since `HEAD`, merge-base diff against `base`, recent `log` (1–50), or `blame` (up to 200 lines). |
+| `edit_file` | Exact-match `WorkspaceEdit` (single unique match or `replace_all: true`), preserves line endings and encoding, saves immediately, and reports new diagnostics. |
+| `write_file` | Creates or overwrites a file via `WorkspaceEdit`, saves immediately, and reports diagnostics. |
+| `move_item` | Renames/moves or copies (`copy: true`) without overwriting; lists up to 20 remaining references to the old name. |
+| `remove_item` | Deletes a file or folder (always asks for approval first; keeps a backup for Undo). |
+| `problems` | Reads VS Code diagnostics (errors and warnings) for the workspace or one path. |
+
+- **Approval prompts:** Required for `remove_item`, writes/edits/moves outside the workspace (except the chat's scratch folder), changes to instruction files (`AGENTS.md`, etc.), project `.solder/` files, `.git/` or `.vscode/` config files, files with unsaved editor changes, and reads/searches outside the workspace, docs folders, skills folders, attached paths, or `solder:help`.
+- **Network shares (`\\server\share`):** Only opened inside the workspace or configured docs/skills folders (compared as written) so fabricated paths cannot leak Windows credentials.
+
+## Per-Chat Scratch Folder
+
+- Each chat gets a private, lazily created scratch folder (`globalStorageUri/scratch/<chatId>/`, or under `solder.scratchFolder` / Group Policy `ScratchFolder` for AppLocker PCs).
+- Ideal for throwaway scripts, SQL drafts, charts, HTML prototypes, or analysis notes without dirtying `git status` or triggering outside-workspace approval prompts.
+- Deleted automatically when the chat is deleted. Links to `scratch/<file>` in chat are clickable and offer **Open**, **Preview in Solder**, **Show in Explorer**, and **Save copy to…**.
+
+## Projects
+
+- A **Project** is any folder containing `.solder/project.json` (project name and per-project skill switches), optional `.solder/skills/*.md`, and root instruction files (`AGENTS.md`, etc.).
+- Opening a folder that contains someone else's `.solder` setup asks before trusting it and offers **Read it first** (read-only inspection).
+- Project chats automatically work in the project's folder and receive its rules and skills; chats can be dragged between project groups and **Other chats**, or exported as a `.solder.zip` (project files only or whole folder, excluding git history and `node_modules`).
+
+## Skills
+
+- Each skill is a single `.md` file directly inside a configured skills folder (`solder.skillsFolders`, default `~/.solder/skills`) or a project's `.solder/skills/`.
+- Format: first line `When to use: <one sentence describing matching tasks>` (YAML front-matter `description:` is also recognized), followed by short, specific instructions.
+- Reading a skill with `read_file` returns it whole (up to 20,000 chars) and marks it kept so earlier-turn trimming preserves it.
+- Use `/skill` to create a new skill or turn the current chat's workflow into a reusable skill.
+
+## Docs Search & Embeddings
+
+- `solder.docsFolders` indexes local or network documentation folders (plain text, UTF-8/UTF-16, `.docx`, `.xlsx`, `.pptx`) in a local SQLite FTS5 index (`search` with `docs: true`).
+- Optional **hybrid search** (`solder.docsSearch: "hybrid"` + `solder.embeddingModel`) adds semantic vector ranking alongside BM25 keywords, with daily (`embedDailyBudget`) and per-minute (`embedTokensPerMinute`) limits and an optional shared `embeddingsCache` folder across PCs.
+- Unreadable files or temporarily unreachable shares retain their previously indexed passages and embeddings.
+
+## Lanes, Prompt Caching & Compaction
+
+- **Tool lane:** Native tool calling, system prompt, image attachments (PNG/JPEG), and effort levels (`low`, `medium`, `high`).
+- **Assist lane:** Text-only models without native tool calling, driven via Solder's fenced tool protocol and optional gateway sessions; often free/unbilled depending on gateway, and used automatically as an Assist twin to summarize or name Tool chats when available.
+- **Prompt caching (`solder.promptCaching`: `auto` | `on` | `off`):** When active, Tool-lane chats keep the prompt prefix strictly byte-for-byte append-only until compaction (pinning system prompt and tool definitions per compaction epoch), automatically defaulting auto-compaction to **225,000 tokens** (vs **100,000** uncached) and max rounds to **50** (vs **30** uncached).
+
+## Slash Commands
+
+| Command | Action |
+|---|---|
+| `/new` | Start a new chat |
+| `/fork` | Fork the current chat into a copy (inherits warm Tool prompt cache) |
+| `/compact [focus]` | Summarize earlier turns now (optional instruction on what to keep) |
+| `/rename [title]` | Rename the current chat |
+| `/assist` / `/tool` | Switch between Assist and Tool lanes |
+| `/model [name]` | Open the model picker or switch directly by name/id |
+| `/effort [low\|medium\|high]` | Set thinking effort for the current chat |
+| `/plan [task]` | Turn-scoped read-only planning pass (keeps Tool prompt cache warm) |
+| `/review [fork] [base]` | Read-only change review (optional `fork` and git `base` ref such as `main`) |
+| `/skill [topic]` | Save a reusable skill from the chat or open the new-skill form |
+| `/settings [tab]` | Open Settings (`connection`, `docs`, `skills`, `rules`, `advanced`) |
+| `/projects` | Open the Projects view |
+| `/tokens` | Show detailed token breakdown for the current chat |
+| `/pet [name\|corner\|on\|off]` | Toggle or pick the desk pet (`bit`, `mote`, `pippin`, `bloop`, `spark`, `pip`) |
+| `/help` | Open Solder's Guide (`README.md`) |
+
+## Group Policy & Intune (Windows)
+
+- Administrators enforce settings under `HKLM\SOFTWARE\Policies\Gremnar\Solder` (computer policy wins) or `HKCU\SOFTWARE\Policies\Gremnar\Solder` using the ADMX/ADML templates shipped with releases.
+- Enforced values appear locked in Settings ("Set by your organization"). If policy cannot be read, Solder fails closed and refuses to connect.
+- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.

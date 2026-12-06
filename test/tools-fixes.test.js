@@ -26,6 +26,8 @@ function openDoc(full, text) {
   const doc = {
     uri: { fsPath: full, scheme: "file" }, languageId: "plaintext", isDirty: false, eol: 1, text: text ?? fs.readFileSync(full, "utf8"),
     getText() { return this.text; },
+    get lineCount() { return this.text.split(/\r\n|\r|\n/).length; },
+    lineAt(/** @type {number} */ index) { return { text: this.text.split(/\r\n|\r|\n/)[index] ?? "" }; },
     positionAt(/** @type {number} */ offset) { return offset; },
     async save() { fs.writeFileSync(full, this.text); this.isDirty = false; return true; },
   };
@@ -457,6 +459,48 @@ test("per-chat scratch folder: lazy creation, no approval inside scratch, guards
     await assert.rejects(tools.removeItem({ path: scratch2 }, { id: "chat-2" }), ToolError);
   } finally {
     fs.rmSync(store, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    done();
+  }
+});
+
+test("solder:help virtual reference: resolves read-only without approval, searchable with context, and blocks mutations", async () => {
+  const { tools, done } = workspace("solder-help");
+  try {
+    for (const alias of ["solder:help", "solder:docs", "solder:reference", "SOLDER:HELP"]) {
+      const resolved = tools.resolve(alias);
+      assert.equal(resolved.builtin, true, alias);
+      assert.equal(resolved.shown, "solder:help", alias);
+      assert.equal(path.basename(resolved.full), "REFERENCE.md");
+      assert.equal(fs.existsSync(resolved.full), true);
+    }
+
+    // Zero approval required for read-only tools even from an unrelated workspace.
+    assert.equal(tools.needsApproval("read_file", { path: "solder:help" }), null);
+    assert.equal(tools.needsApproval("search", { path: "solder:help", query: "CSP" }), null);
+    assert.equal(tools.needsApproval("symbols", { path: "solder:help" }), null);
+
+    // Readable with line ranges.
+    const read = await tools.readFile({ path: "solder:help", start_line: 1, end_line: 30 }, { id: "c1" });
+    assert.match(read.output, /# Solder Reference/);
+    assert.match(read.output, /Live Preview/);
+    assert.match(read.summary, /solder:help/);
+
+    // Searchable with context lines (JS worker path) and clean virtual label.
+    tools.ripgrep = () => "";
+    const hit = await tools.search({ path: "solder:help", query: "connect-src", context_lines: 1 }, AbortSignal.timeout(10_000));
+    assert.match(hit.output, /solder:help/);
+    assert.match(hit.output, /connect-src 'none'/);
+
+    // Mutations are refused cleanly as read-only.
+    await assert.rejects(tools.writeFile({ path: "solder:help", content: "x" }, { id: "c1" }), /read-only reference/);
+    await assert.rejects(tools.editFile({ path: "solder:help", old_text: "Solder", new_text: "X" }, { id: "c1" }), /read-only reference/);
+    await assert.rejects(tools.moveItem({ from: "solder:help", to: "copy.md" }, { id: "c1" }), /read-only reference/);
+    await assert.rejects(tools.removeItem({ path: "solder:help" }, { id: "c1" }), /read-only reference/);
+
+    // build/vsix.js includes docs/REFERENCE.md in the shipped archive.
+    const vsixScript = fs.readFileSync(path.resolve(__dirname, "..", "build", "vsix.js"), "utf8");
+    assert.match(vsixScript, /"docs\/REFERENCE\.md"/);
+  } finally {
     done();
   }
 });

@@ -243,6 +243,21 @@ class WorkspaceTools {
     }
   }
 
+  /** Bundled read-only Solder feature/tooling reference (`solder:help`). */
+  solderReferencePath() {
+    const extRoot = this.context?.extensionUri?.fsPath;
+    if (extRoot) {
+      const bundled = path.join(extRoot, "docs", "REFERENCE.md");
+      if (fs.existsSync(bundled)) return bundled;
+    }
+    return path.resolve(__dirname, "..", "docs", "REFERENCE.md");
+  }
+
+  /** Refuse mutating Solder's bundled read-only reference (`solder:help`). @param {{builtin?: boolean}} file */
+  assertNotBuiltin(file) {
+    if (file?.builtin) throw new ToolError("solder:help is Solder's built-in read-only reference.");
+  }
+
   /**
    * A path as the model sees it: relative to the working folder when it's in the same workspace folder, else its
    * full path (another workspace folder, or outside). @param {string} full
@@ -250,7 +265,11 @@ class WorkspaceTools {
   shown(full) {
     const base = this.base();
     const home = base ? this.rootOf(base) || base : "";
-    if (!home || !within(full, home)) return full;
+    if (!home || !within(full, home)) {
+      const ref = this.solderReferencePath();
+      if (ref && path.resolve(full).toLowerCase() === path.resolve(ref).toLowerCase()) return "solder:help";
+      return full;
+    }
     return path.relative(base, full).split(path.sep).join("/") || ".";
   }
 
@@ -259,6 +278,10 @@ class WorkspaceTools {
     const root = this.root();
     const raw = String(given ?? "").trim().replace(/^["']|["']$/g, "");
     if (!raw) throw new ToolError(RESULTS.noPath);
+    if (/^solder:(?:help|docs|reference)$/i.test(raw)) {
+      const full = this.solderReferencePath();
+      return { uri: vscode.Uri.file(full), full, inside: false, shown: "solder:help", builtin: true };
+    }
     const full = path.resolve(this.base() || process.cwd(), raw);
     // Inside means inside one of the workspace's folders once links are followed: a link in it can point anywhere.
     const inside = !!root && this.roots().some((folder) => within(full, folder) && within(realPath(full), realPath(folder)));
@@ -267,7 +290,7 @@ class WorkspaceTools {
     if (!inside && isNetwork(full) && !this.referenceFolders().some((folder) => isNetwork(folder) && within(full, folder))) {
       throw new ToolError(RESULTS.networkPath);
     }
-    return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full) };
+    return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full), builtin: false };
   }
 
   /**
@@ -280,6 +303,7 @@ class WorkspaceTools {
       // Anything that leaves the workspace (and isn't in this chat's scratch folder), or lands outside both, is asked about.
       let from, to;
       try { from = this.resolve(args.from); to = this.resolve(args.to); } catch { return null; }
+      if (from.builtin || to.builtin) return null; // moveItem refuses builtin read-only reference directly
       const risky = programRisk(from.full) || programRisk(to.full);
       if (risky) return RUNS_PROGRAMS(risky);
       const fromOk = from.inside || this.inScratch(from.full);
@@ -291,7 +315,7 @@ class WorkspaceTools {
       if (!args.path || (name === "search" && args.docs)) return null;
       let file;
       try { file = this.resolve(args.path); } catch { return null; }
-      if (file.inside || this.inScratch(file.full) || this.inReferenceFolder(file.full)) return null;
+      if (file.builtin || file.inside || this.inScratch(file.full) || this.inReferenceFolder(file.full)) return null;
       // A file you attached to a message yourself (too long to send whole): reading or searching it is what you asked for.
       if ((name === "read_file" || name === "search") && this.attached.has(file.full.toLowerCase())) return null;
       return name === "search" ? "It searches outside the workspace folder, your docs folders and your skills folders."
@@ -304,6 +328,7 @@ class WorkspaceTools {
     }
     let target;
     try { target = this.resolve(args.path); } catch { return null; }
+    if (target.builtin) return null; // write/edit/remove refuse builtin read-only reference directly
     if (name === "remove_item") {
       let what = "It deletes this file";
       try {
@@ -372,7 +397,7 @@ class WorkspaceTools {
     let file = this.resolve(args.path);
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
     const hits = { done: false, found: /** @type {string[]} */ ([]) };
-    const instead = await this.onlyOfName(file, hits);
+    const instead = file.builtin ? null : await this.onlyOfName(file, hits);
     if (instead) file = instead;
     await this.mustBeFile(file, hits.done ? hits.found : undefined);
     const head = instead ? RESULTS.readInstead(path.basename(String(args.path).trim().replace(/^["']|["']$/g, "")), file.shown) + "\n" : "";
@@ -1231,8 +1256,10 @@ class WorkspaceTools {
      */
     let places;
     let where = "";
+    /** @type {ReturnType<WorkspaceTools["resolve"]> | null} */
+    let scope = null;
     if (args.path) {
-      const scope = this.resolve(args.path);
+      scope = this.resolve(args.path);
       let stat;
       try { stat = fs.statSync(scope.full); } catch { throw new ToolError(RESULTS.missing(scope.shown), await this.nearby(scope)); }
       if (!stat.isDirectory() && isOffice(scope.full)) return this.searchOffice(scope, query, !!args.regex, filesOnly, signal);
@@ -1262,19 +1289,21 @@ class WorkspaceTools {
     let incomplete = false;
     let capped = false;
     for (const { root, target } of places) {
-      const options = { target, count: filesOnly, signal };
+      const options = { target, count: filesOnly, signal, shownAs: scope?.builtin ? scope.shown : "" };
       const found = rg ? await this.searchWithRipgrep(rg, root, query, !!args.regex, glob, signal, false, options)
         : await this.searchInJs(root, query, !!args.regex, glob, false, options);
       if (/** @type {any} */ (found).incomplete) incomplete = true;
       if (/** @type {any} */ (found).capped) capped = true;
-      const remap = !(root === base || !rg || /** @type {any} */ (found).shownPaths);
+      const remap = (!!scope?.builtin && !!rg) || !(root === base || !rg || /** @type {any} */ (found).shownPaths);
       for (const file of /** @type {string[]} */ (/** @type {any} */ (found).busyFiles || [])) {
-        busyFiles.push(remap ? this.shown(path.join(root, file)) : file);
+        busyFiles.push(scope?.builtin ? scope.shown : remap ? this.shown(path.join(root, file)) : file);
       }
       // ripgrep's paths are relative to where it ran: as the model sees paths, for the other folders.
       lines.push(...(!remap ? found : found.map((line) => {
         const cut = line.indexOf(":");
-        return cut > 0 ? this.shown(path.join(root, line.slice(0, cut))) + line.slice(cut) : line;
+        if (cut <= 0) return line;
+        const label = scope?.builtin ? scope.shown : this.shown(path.join(root, line.slice(0, cut)));
+        return label + line.slice(cut);
       })));
       if (lines.length > limit) break;
     }
@@ -1795,8 +1824,8 @@ class WorkspaceTools {
     const files = one ? [{ fsPath: one }] : await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000);
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const items = files.map((uri) => (options.text
-      ? { shown: this.shown(uri.fsPath), text: options.text.text }
-      : { shown: this.shown(uri.fsPath), file: uri.fsPath }));
+      ? { shown: options.shownAs || this.shown(uri.fsPath), text: options.text.text }
+      : { shown: options.shownAs || this.shown(uri.fsPath), file: uri.fsPath }));
     /** @type {{badRegex?: boolean, lines: string[], busyFiles: string[], timedOut: boolean}} */
     let res;
     try {
@@ -1928,6 +1957,7 @@ class WorkspaceTools {
    */
   async plannedEdit(args) {
     const file = this.resolve(args.path);
+    this.assertNotBuiltin(file);
     await this.mustBeFile(file);
     const document = await vscode.workspace.openTextDocument(file.uri);
     await freshen(document, file);
@@ -1949,6 +1979,7 @@ class WorkspaceTools {
   /** @param {any} args @param {any} chat @param {{group: string, more: boolean}} [hint] as editFile's */
   async writeFile(args, chat, hint) {
     const file = this.resolve(args.path);
+    this.assertNotBuiltin(file);
     const content = String(args.content);
     let exists = false;
     try {
@@ -2210,6 +2241,7 @@ class WorkspaceTools {
   /** Move, rename or copy a file or folder; never overwrites. Undo moves it back, or removes the copy. */
   async moveItem(/** @type {any} */ args, /** @type {any} */ chat) {
     const source = this.resolve(args.from);
+    this.assertNotBuiltin(source);
     const root = this.root();
     let stat;
     try { stat = fs.statSync(source.full); } catch { throw new ToolError(RESULTS.missing(source.shown), await this.nearby(source)); }
@@ -2220,6 +2252,7 @@ class WorkspaceTools {
     }
     const given = String(args.to ?? "").trim();
     let target = this.resolve(given);
+    this.assertNotBuiltin(target);
     let into = /[\\/]$/.test(given);
     try { if (fs.statSync(target.full).isDirectory()) into = true; } catch { /* a new path */ }
     if (into) target = this.resolve(path.join(target.full, path.basename(source.full)));
@@ -2269,6 +2302,7 @@ class WorkspaceTools {
 
   async removeItem(/** @type {any} */ args, /** @type {any} */ chat) {
     const target = this.resolve(args.path);
+    this.assertNotBuiltin(target);
     const root = this.root();
     let stat;
     try { stat = fs.statSync(target.full); } catch { throw new ToolError(RESULTS.missing(target.shown), await this.nearby(target)); }
