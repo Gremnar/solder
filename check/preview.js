@@ -1,0 +1,170 @@
+// @ts-nocheck
+"use strict";
+// Real VS Code integration check for Solder Live Preview & Integrated Browser localhost handoff.
+// Run with: `node check/run.js preview` (see check/README.md).
+const vscode = require("vscode");
+const fs = require("node:fs");
+const path = require("node:path");
+let REPO = path.resolve(__dirname, "..");
+const T = process.env.SOLDER_CHECK_DIR || path.join(require("node:os").tmpdir(), "solder-check");
+const LOG = path.join(T, "preview.log");
+const log = (...a) => fs.appendFileSync(LOG, a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ") + "\n");
+const check = (name, ok, detail = "") => log(ok ? "PASS" : "FAIL", name, typeof detail === "string" ? detail : JSON.stringify(detail));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, ms) { const end = Date.now() + ms; while (Date.now() < end) { const v = fn(); if (v) return v; await sleep(150); } return fn(); }
+
+exports.run = async function () {
+  fs.writeFileSync(LOG, `=== preview ${new Date().toISOString()}\n`);
+  try { await Promise.race([main(), sleep(90000).then(() => log("!!! timed out"))]); } catch (e) { log("!!! harness", String(e && e.stack || e)); }
+  log("=== end");
+};
+
+async function main() {
+  const ext = vscode.extensions.getExtension("gremnar.solder");
+  await ext.activate();
+  check("activates", ext.isActive);
+
+  const cmds = new Set(await vscode.commands.getCommands(true));
+  for (const id of ["solder.previewFile", "solder.preview.reload", "solder.preview.openSource", "solder.preview.openInBrowser", "solder.preview.sendErrors"]) {
+    check(`command registered: ${id}`, cmds.has(id));
+  }
+
+  const loaded = Object.keys(require.cache).filter((key) => /[\\/]src[\\/]policy\.js$/i.test(key));
+  if (loaded.length) REPO = path.dirname(path.dirname(loaded[0]));
+  const { SolderPanel } = require(path.join(REPO, "src", "panel.js"));
+
+  const cfg = vscode.workspace.getConfiguration("solder");
+  const prevReadOnly = cfg.inspect("readOnly")?.globalValue;
+  const prevAutoPreview = cfg.inspect("autoPreview")?.globalValue;
+  await cfg.update("readOnly", false, vscode.ConfigurationTarget.Global);
+  await cfg.update("autoPreview", true, vscode.ConfigurationTarget.Global);
+
+  const panel = new SolderPanel({
+    secrets: { get: async () => "", store: async () => {}, delete: async () => {} },
+    globalState: { get: () => undefined, update: async () => {} },
+    subscriptions: [],
+    extension: ext,
+    globalStorageUri: vscode.Uri.file(path.join(T, "gs-preview")),
+    storageUri: undefined,
+    extensionUri: ext.extensionUri,
+  }, { appendLine() {}, show() {} });
+  panel.refreshModels = async () => {};
+
+  const ws = vscode.workspace.workspaceFolders[0].uri.fsPath;
+  const host = panel.host();
+  let callN = 0;
+  const ctx = () => ({ chat: panel.chat, call: { id: "pcall-" + (++callN) } });
+
+  try {
+    // 1. Writing a broken HTML file proactively auto-opens Live Preview and captures the runtime JS error into a chip.
+    const brokenHtml = "<!doctype html><html><head><title>Demo</title></head><body><h1>Demo</h1><script>throw new Error('boom-preview-42');</script></body></html>";
+    const w1 = await host.runTool("write_file", { path: "demo.html", content: brokenHtml }, ctx());
+    check("write_file demo.html succeeded", !w1.failed && !!w1.change?.path, w1);
+
+    const gotErr = await until(() => panel.attachments.find((a) => a.kind === "preview" && /boom-preview-42/.test(a.text)), 10000);
+    check("proactive Live Preview auto-opened and captured runtime JS error into composer chip (no vscode-webview noise)",
+      !!gotErr && gotErr.failed === true && /Preview · demo\.html · 1 error/.test(gotErr.label)
+        && !/vscode-webview:\/\//i.test(gotErr.text) && panel.preview.currentFile().toLowerCase().endsWith("demo.html"),
+      { chip: gotErr, currentFile: panel.preview.currentFile() });
+
+    // 2. Editing demo.html to fix the error reloads the SAME preview panel in place and auto-clears the error chip.
+    const e1 = await host.runTool("edit_file", { path: "demo.html", old_text: "throw new Error('boom-preview-42');", new_text: "document.body.dataset.ok = 'yes';" }, ctx());
+    check("edit_file demo.html succeeded", !e1.failed, e1);
+
+    const cleared = await until(() => !panel.attachments.some((a) => a.kind === "preview"), 8000);
+    const previewTabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => /Preview: demo\.html/.test(t.label));
+    check("in-place live reload auto-cleared the preview error chip with a single reused tab",
+      cleared && previewTabs.length === 1 && !panel.preview.currentErrors(),
+      { cleared, tabCount: previewTabs.length, errs: panel.preview.currentErrors() });
+
+    // 3. Writing an unbuilt Vite/React template shell does NOT hijack the preview tab.
+    const viteShell = "<!doctype html><html><body><div id='root'></div><script type='module' src='/src/main.tsx'></script></body></html>";
+    await host.runTool("write_file", { path: "vite-index.html", content: viteShell }, ctx());
+    await sleep(600);
+    check("unbuilt Vite/TSX template shell does not auto-open or hijack Live Preview",
+      panel.preview.currentFile().toLowerCase().endsWith("demo.html"),
+      panel.preview.currentFile());
+
+    // 4. Closing the preview tab mutes auto-open for demo.html on subsequent edits; manual previewFile re-opens it.
+    panel.preview.close();
+    await sleep(300);
+    await host.runTool("edit_file", { path: "demo.html", old_text: "<h1>Demo</h1>", new_text: "<h1>Demo 2</h1>" }, ctx());
+    await sleep(600);
+    check("dismissed file does not auto-reopen on later edits", !panel.preview.currentFile(), panel.preview.currentFile());
+
+    await panel.onMessage({ type: "previewFile", path: "demo.html" });
+    await sleep(400);
+    check("manual previewFile re-opens previously dismissed file",
+      panel.preview.currentFile().toLowerCase().endsWith("demo.html"),
+      panel.preview.currentFile());
+
+    // 5. Scratch SVG preview via previewFile + fenced code snippet preview via previewCode.
+    const scratchDir = panel.tools.scratchPath(panel.chat.id);
+    fs.mkdirSync(scratchDir, { recursive: true });
+    fs.writeFileSync(path.join(scratchDir, "chart.svg"), "<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='8'/></svg>");
+    await panel.onMessage({ type: "previewFile", path: "scratch/chart.svg" });
+    await sleep(400);
+    check("scratch SVG opens in Live Preview via relative scratch/ path",
+      panel.preview.currentFile().toLowerCase().endsWith("chart.svg"),
+      panel.preview.currentFile());
+
+    await panel.onMessage({ type: "previewCode", lang: "html", text: "<!doctype html><html><body><h2>Snippet</h2></body></html>" });
+    await sleep(400);
+    check("fenced HTML code snippet opens in Live Preview",
+      panel.preview._current?.snippet && /Snippet/.test(panel.preview._current.snippet),
+      panel.preview._current?.shown);
+
+    // 5b. Switching from an errored HTML file to a clean different HTML file clears the stale auto-attached Preview error chip.
+    fs.writeFileSync(path.join(ws, "broken.html"), "<!doctype html><html><body><script>throw new Error('SWITCH_ERR');</script></body></html>");
+    fs.writeFileSync(path.join(ws, "clean.html"), "<!doctype html><html><body><h1>Clean</h1></body></html>");
+    await panel.preview.openFile(path.join(ws, "broken.html"), { preserveFocus: true });
+    const hadBrokenChip = await until(() => panel.attachments.some((a) => a.kind === "preview" && a.failed && /SWITCH_ERR/.test(a.text)), 5000);
+    check("broken.html attaches Preview error chip before file switch", !!hadBrokenChip, panel.attachments.map((a) => a.label));
+    await panel.preview.openFile(path.join(ws, "clean.html"), { preserveFocus: true });
+    const clearedOnSwitch = await until(() => !panel.attachments.some((a) => a.kind === "preview" && a.failed), 3000);
+    check("switching Live Preview to clean.html clears prior broken.html error chip", !!clearedOnSwitch, panel.attachments.map((a) => a.label));
+
+    // 6. Live localhost dev-server detection from Terminal Bridge streaming chunks + strict URL validation.
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const fakeTerm = { name: "dev" };
+    const fakeExec = {
+      commandLine: { value: "npm run dev" },
+      read: async function* () {
+        yield "\x1b[32m  VITE v5.4\x1b[0m\r\n  ➜  Local:   http://localhost:5173/\r\n";
+        await gate;
+      },
+    };
+    panel.captureTerminalStart({ terminal: fakeTerm, execution: fakeExec });
+    const detected = await until(() => panel.activeServer && panel.activeServer.url === "http://localhost:5173/", 4000);
+    check("live streaming terminal detects running localhost dev server before command exits",
+      !!detected && panel.activeServer.label === "localhost:5173",
+      panel.activeServer);
+
+    const rejected = await panel.preview.openLocalhostUrl("https://example.com");
+    check("openLocalhostUrl rejects non-localhost URLs", rejected === false, rejected);
+
+    release();
+    await panel.captureTerminalEnd({ terminal: fakeTerm, execution: fakeExec, exitCode: 0 });
+    check("stopping dev server clears activeServer", panel.activeServer === null, panel.activeServer);
+
+    // 7. Settings screen toggles solder.autoPreview off and stops proactive auto-open on a fresh HTML file.
+    panel.preview.close();
+    await panel.settingsScreen.open("advanced");
+    await panel.settingsScreen.handle({ type: "settingsScreen", action: "set", field: "autoPreview", value: "off" });
+    check("Settings screen turns autoPreview off", panel.settingsScreen.view?.autoPreview === "off", panel.settingsScreen.view?.autoPreview);
+    await host.runTool("write_file", { path: "quiet.html", content: "<!doctype html><html><body><p>Quiet</p></body></html>" }, ctx());
+    await sleep(500);
+    check("autoPreview=off prevents proactive auto-open on new HTML file", !panel.preview.currentFile(), panel.preview.currentFile());
+    // Restore default
+    await panel.settingsScreen.handle({ type: "settingsScreen", action: "set", field: "autoPreview", value: "on" });
+    panel.settingsScreen.close();
+  } finally {
+    panel.preview.dispose();
+    await cfg.update("readOnly", prevReadOnly, vscode.ConfigurationTarget.Global).catch(() => {});
+    await cfg.update("autoPreview", prevAutoPreview, vscode.ConfigurationTarget.Global).catch(() => {});
+    for (const f of ["demo.html", "vite-index.html", "quiet.html", "broken.html", "clean.html"]) {
+      try { fs.rmSync(path.join(ws, f), { force: true }); } catch {}
+    }
+  }
+}

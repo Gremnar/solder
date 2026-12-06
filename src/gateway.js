@@ -645,13 +645,18 @@ class ChatStream {
         if (!Number.isInteger(piece.index) && id && this.calls.get(index)?.id && this.calls.get(index)?.id !== id) {
           index = Math.max(...this.calls.keys()) + 1; // a new call, not more of the one at this position
         }
-        const entry = this.calls.get(index) ?? { id: "", name: "", arguments: "" };
+        const entry = this.calls.get(index) ?? { id: "", name: "", arguments: "", head: "" };
         entry.id ||= callId(piece);
         entry.extra ??= callExtra(piece);
         const fn = piece.function ?? {};
         if (typeof fn.name === "string") entry.name += fn.name;
-        if (typeof fn.arguments === "string") entry.arguments += fn.arguments;
-        else if (fn.arguments && typeof fn.arguments === "object") entry.arguments = JSON.stringify(fn.arguments);
+        if (typeof fn.arguments === "string") {
+          entry.arguments += fn.arguments;
+          if (entry.head.length < PATH_LOOK_CHARS) entry.head += fn.arguments.slice(0, PATH_LOOK_CHARS - entry.head.length);
+        } else if (fn.arguments && typeof fn.arguments === "object") {
+          entry.arguments = JSON.stringify(fn.arguments);
+          entry.head = entry.arguments.slice(0, PATH_LOOK_CHARS);
+        }
         this.calls.set(index, entry);
       }
       if (pieces.length) {
@@ -683,12 +688,14 @@ class ChatStream {
    * and kept once found. @param {number} index @param {any} call
    */
   _pathOf(index, call) {
-    const known = this.paths.get(index);
-    if (known) return known;
-    const head = call.arguments.slice(0, PATH_LOOK_CHARS);
+    if (this.paths.has(index)) return /** @type {string} */ (this.paths.get(index));
+    const head = typeof call.head === "string" ? call.head : call.arguments.slice(0, PATH_LOOK_CHARS);
     const found = /"(?:path|to)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
     const content = head.indexOf('"content"');
-    if (!found || (content !== -1 && content < found.index)) return "";
+    if (!found || (content !== -1 && content < found.index)) {
+      if (head.length >= PATH_LOOK_CHARS || (content !== -1 && (!found || content < found.index))) this.paths.set(index, "");
+      return "";
+    }
     const path = found[1].replace(/\\\\/g, "\\");
     this.paths.set(index, path);
     return path;
@@ -696,7 +703,7 @@ class ChatStream {
 
   finish() {
     const calls = [...this.calls.keys()].sort((a, b) => a - b).map((index, n) => {
-      const call = /** @type {any} */ (this.calls.get(index));
+      const { head: _head, ...call } = /** @type {any} */ (this.calls.get(index));
       // A call with no id still needs one: every tool result must answer its call by id.
       return { ...call, id: call.id || `call_${Date.now().toString(36)}_${n}`, name: call.name.trim() };
     });
@@ -858,4 +865,4 @@ function sleep(ms, signal) {
   });
 }
 
-module.exports = { sessionOf, sessionId, GatewayClient, GatewayError, Cancelled, credits, allowanceOf, SseParser, NATIVE_MAX_TOKENS, TOOL_QUIET_MS };
+module.exports = { sessionOf, sessionId, GatewayClient, GatewayError, Cancelled, credits, allowanceOf, SseParser, ChatStream, NATIVE_MAX_TOKENS, TOOL_QUIET_MS };

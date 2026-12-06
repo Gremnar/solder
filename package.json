@@ -61,14 +61,28 @@
       { "command": "solder.addTerminal", "title": "Add terminal output to chat", "category": "Solder" },
       { "command": "solder.attachLastTerminal", "title": "Attach last terminal command output", "category": "Solder" },
       { "command": "solder.addFileToChat", "title": "Add to Solder chat", "category": "Solder" },
-      { "command": "solder.generateCommitMessage", "title": "Generate commit message", "category": "Solder", "icon": "$(sparkle)" }
+      { "command": "solder.generateCommitMessage", "title": "Generate commit message", "category": "Solder", "icon": "$(sparkle)" },
+      { "command": "solder.previewFile", "title": "Preview in Solder", "category": "Solder", "icon": "$(open-preview)" },
+      { "command": "solder.preview.reload", "title": "Reload preview", "category": "Solder", "icon": "$(refresh)" },
+      { "command": "solder.preview.openSource", "title": "Open source file", "category": "Solder", "icon": "$(go-to-file)" },
+      { "command": "solder.preview.openInBrowser", "title": "Open in Integrated Browser", "category": "Solder", "icon": "$(globe)" },
+      { "command": "solder.preview.sendErrors", "title": "Attach preview errors to Solder", "category": "Solder", "icon": "$(warning)" }
     ],
     "submenus": [
       { "id": "solder.editor", "label": "Solder" },
       { "id": "solder.terminal", "label": "Solder" }
     ],
     "menus": {
-      "editor/context": [{ "submenu": "solder.editor", "when": "editorHasSelection", "group": "1_solder@1" }],
+      "editor/context": [
+        { "submenu": "solder.editor", "when": "editorHasSelection", "group": "1_solder@1" },
+        { "command": "solder.previewFile", "when": "resourceExtname == .html || resourceExtname == .htm || resourceExtname == .svg", "group": "1_solder@2" }
+      ],
+      "editor/title": [
+        { "command": "solder.preview.sendErrors", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasErrors", "group": "navigation@1" },
+        { "command": "solder.preview.reload", "when": "activeWebviewPanelId == 'solder.preview'", "group": "navigation@2" },
+        { "command": "solder.preview.openSource", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasFile", "group": "navigation@3" },
+        { "command": "solder.preview.openInBrowser", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasFile && solder.hasIntegratedBrowser", "group": "navigation@4" }
+      ],
       "solder.editor": [
         { "command": "solder.explainSelection", "group": "1@1" },
         { "command": "solder.fixSelection", "group": "1@2" },
@@ -82,6 +96,7 @@
       ],
       "explorer/context": [
         { "command": "solder.addFileToChat", "when": "!explorerResourceIsFolder", "group": "solder@1" },
+        { "command": "solder.previewFile", "when": "!explorerResourceIsFolder && (resourceExtname == .html || resourceExtname == .htm || resourceExtname == .svg)", "group": "solder@2" },
         { "command": "solder.useFolder", "when": "explorerResourceIsFolder", "group": "solder@1" },
         { "command": "solder.useAsDocs", "when": "explorerResourceIsFolder", "group": "solder@2" },
         { "command": "solder.useAsSkills", "when": "explorerResourceIsFolder", "group": "solder@3" }
@@ -114,6 +129,8 @@
           "markdownDescription": "Read-only mode: Solder reads, searches and explains your code, but can't create, edit, move or delete files. Solder starts in it; turn it off with **Enable tools** at the top of Solder's panel, in the guided setup, or in Solder's Settings. Nothing turns it on again but you." },
         "solder.notifyWhenAway": { "type": "boolean", "default": true, "scope": "application", "order": 4.7,
           "markdownDescription": "Show a VS Code notification when a reply finishes, fails, or pauses for your approval while VS Code isn't focused or Solder's side bar is hidden." },
+        "solder.autoPreview": { "type": "boolean", "default": true, "scope": "application", "order": 4.8,
+          "markdownDescription": "Automatically open Solder's offline Live Preview tab beside the editor when Solder writes or edits a renderable HTML or SVG file (skips server templates and unbuilt bundler shells)." },
         "solder.effort": { "scope": "application", "type": "string", "enum": ["low", "medium", "high"], "default": "low", "order": 5,
           "enumDescriptions": ["Quick answers (the default).", "More thought.", "Much more thought: slower, and uses significantly more tokens."],
           "description": "How hard new chats think (reasoning_effort)." },

@@ -31,6 +31,11 @@
 
   /** Code block languages that are a shell's: their blocks get Paste in terminal. */
   const SHELL_LANGS = new Set(["powershell", "ps", "ps1", "pwsh", "posh", "bash", "sh", "shell", "zsh", "console", "terminal", "cmd", "bat", "batch"]);
+  /** Code block languages rendered in Solder Live Preview. */
+  const PREVIEW_LANGS = new Set(["html", "htm", "svg"]);
+  const PREVIEW_EXT_RE = /\.(?:html?|svg)(?::\d+)?$/i;
+  const LOCALHOST_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\s"'<>`)\]}]*)?$/i;
+  const LOCALHOST_BARE_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\s"'<>`)\]}]*)?/gi;
 
   /** Inline Markdown on one escaped line. @param {string} raw */
   function inline(raw) {
@@ -54,15 +59,28 @@
     });
     text = escape(text).replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (_m, label, href) => {
       const address = codeIn(href, "text");
-      links.push(/^https?:/i.test(address)
-        ? `<a href="${address}" title="${address}">${codeIn(emphasis(label), "tag")}</a>` : `<a href="#" class="path-link" data-path="${address}"><code class="path">${codeIn(label, "bare")}</code></a>`);
+      links.push(LOCALHOST_URL_RE.test(address)
+        ? `<a href="#" class="local-link" data-local-url="${address}" title="Open ${address} in VS Code's Integrated Browser">${codeIn(emphasis(label), "tag")}</a>`
+        : /^https?:/i.test(address)
+          ? `<a href="${address}" title="${address}">${codeIn(emphasis(label), "tag")}</a>`
+          : `<a href="#" class="path-link" data-path="${address}"><code class="path">${codeIn(label, "bare")}</code></a>`);
       return `\u0001${links.length - 1}\u0001`;
+    });
+    // Bare localhost dev-server URLs in prose open directly in VS Code's Integrated Browser.
+    text = text.replace(LOCALHOST_BARE_RE, (match) => {
+      const cleaned = match.replace(/[.,;:!?'")\]}>]+$/g, "");
+      const trail = match.slice(cleaned.length);
+      if (!LOCALHOST_URL_RE.test(cleaned)) return match;
+      links.push(`<a href="#" class="local-link" data-local-url="${cleaned}" title="Open ${cleaned} in VS Code's Integrated Browser">${cleaned}</a>`);
+      return `\u0001${links.length - 1}\u0001${trail}`;
     });
     text = emphasis(text).replace(/\u0001(\d+)\u0001/g, (m, n) => links[Number(n)] ?? m);
     return text.replace(/\u0000(\d+)\u0000/g, (m, n) => {
       const code = codes[Number(n)];
       if (code === undefined) return m; // NULs in the text itself (a model can send them), not a placeholder
-      return PATHLIKE.test(code.trim()) ? `<a href="#" class="path-link" data-path="${escape(code.trim())}"><code class="path">${escape(code)}</code></a>` : `<code>${escape(code)}</code>`;
+      const trimmed = code.trim();
+      if (LOCALHOST_URL_RE.test(trimmed)) return `<a href="#" class="local-link" data-local-url="${escape(trimmed)}" title="Open ${escape(trimmed)} in VS Code's Integrated Browser"><code>${escape(code)}</code></a>`;
+      return PATHLIKE.test(trimmed) ? `<a href="#" class="path-link" data-path="${escape(trimmed)}"><code class="path">${escape(code)}</code></a>` : `<code>${escape(code)}</code>`;
     });
   }
 
@@ -88,8 +106,12 @@
         while (i < lines.length && !closes.test(lines[i])) body.push(lines[i++]);
         i++;
         // A shell's code gets Paste in terminal too: into VS Code's terminal, for you to run (it never presses Enter).
-        const shell = SHELL_LANGS.has(fence[2].toLowerCase());
-        out.push(`<pre${shell ? ' class="shell"' : ""}>${shell ? `<button class="paste" title="Paste into the terminal, to run it yourself (Enter runs it)">Paste in terminal</button>` : ""}` +
+        // HTML and SVG blocks get Preview: rendered in Solder's offline Live Preview tab.
+        const lang = fence[2].toLowerCase();
+        const shell = SHELL_LANGS.has(lang);
+        const previewable = !shell && PREVIEW_LANGS.has(lang);
+        out.push(`<pre${shell ? ' class="shell"' : previewable ? ' class="previewable"' : ""}>` +
+          `${shell ? `<button class="paste" title="Paste into the terminal, to run it yourself (Enter runs it)">Paste in terminal</button>` : previewable ? `<button class="preview-code" data-lang="${escape(lang)}" title="Render this snippet in Solder Live Preview">Preview</button>` : ""}` +
           `<button class="copy">Copy</button><button class="save" data-lang="${escape(fence[2])}" title="Save code block to a file">Save</button><code>${escape(body.join("\n"))}</code></pre>`);
         continue;
       }
@@ -210,7 +232,7 @@
 
   /** What identifies an element across a redraw, most specific first. */
   const FOCUS_KEYS = ["data-step", "data-chip", "data-stab", "data-field", "data-docs-about", "data-about", "data-pick-model", "data-sact", "data-setup",
-    "data-action", "data-switch", "data-review", "data-undo", "data-undo-task", "data-review-task", "data-preview", "data-turn", "data-unsteer", "data-model", "data-open", "id"];
+    "data-action", "data-switch", "data-preview-file", "data-review", "data-undo", "data-undo-task", "data-review-task", "data-preview", "data-turn", "data-unsteer", "data-model", "data-open", "id"];
 
   /**
    * Runs a redraw of root; if it replaced the focused element, focus goes to its new copy (or to fallback).
@@ -242,7 +264,7 @@
   function plain(text) {
     const div = document.createElement("div");
     div.innerHTML = renderedOnce(text);
-    for (const btn of div.querySelectorAll(".copy, .paste, .save, .table-copy")) btn.remove();
+    for (const btn of div.querySelectorAll(".copy, .paste, .preview-code, .save, .table-copy")) btn.remove();
     for (const block of div.querySelectorAll("p, li, h1, h2, h3, h4, pre, tr, th, td, blockquote")) block.append(" ");
     for (const br of div.querySelectorAll("br")) br.replaceWith(" ");
     return (div.textContent || "").replace(/\s+/g, " ").trim();
@@ -284,6 +306,7 @@
     clip: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.9 4.6 6.2 9.3a1.3 1.3 0 0 0 1.9 1.9l4.6-4.7a2.6 2.6 0 0 0-3.7-3.7L4.3 7.5a3.9 3.9 0 0 0 5.5 5.5l3.6-3.6"/></svg>`,
     clipboard: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5h-2v10h9v-10h-2M5.5 2.5h5v2h-5zM5.5 7.5h5M5.5 10h3.5"/></svg>`,
     terminal: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5 6.5 8 3 11.5M8 11.5h5"/></svg>`,
+    preview: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 6h12"/></svg>`,
     bin: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 5h9M6.5 5V3.5h3V5M5 5l.6 7.5h4.8L11 5"/></svg>`,
     check: `<svg viewBox="0 0 16 16" aria-hidden="true"><path pathLength="1" d="M4.2 8.4 6.9 11l4.9-5.8"/></svg>`,
     cross: `<svg viewBox="0 0 16 16" aria-hidden="true"><path pathLength="1" d="M5 5l6 6M11 5l-6 6"/></svg>`,
@@ -536,6 +559,11 @@
         `<div class="segs" role="group" aria-labelledby="sf-notifyWhenAway-label">` +
         [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.notifyWhenAway === value ? " on" : ""}" data-sfield="notifyWhenAway" data-value="${value}" aria-pressed="${s.notifyWhenAway === value}">${text}</button>`).join("") + `</div>` +
         `<div class="hint">Show a VS Code notification when a reply finishes, fails, or needs approval while VS Code isn't focused or Solder's side bar is hidden.</div>`) +
+      section("Live preview",
+        `<div class="field-label" id="sf-autoPreview-label"><span>Auto-open Live Preview</span>${orgMark("autoPreview")}${saved("autoPreview")}</div>` +
+        `<div class="segs" role="group" aria-labelledby="sf-autoPreview-label">` +
+        [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.autoPreview === value ? " on" : ""}" data-sfield="autoPreview" data-value="${value}" aria-pressed="${s.autoPreview === value}">${text}</button>`).join("") + `</div>` +
+        `<div class="hint">Automatically open Solder's offline Live Preview tab beside the editor when Solder writes or edits a renderable HTML or SVG file (skips server templates and unbuilt bundler shells).</div>`) +
       section("Storage",
         label("Undo's storage limit (GB)", "storageLimit", saved("storageLimit")) + `<input class="field" id="sf-storageLimit" data-field="storageLimit" type="number" min="0.1" step="0.5" value="${s.storageLimit}">` +
         `<div class="hint">The most disk space the backups behind Review and Undo may use. Past it, the oldest go first.</div>` +
@@ -990,9 +1018,11 @@
 
   const TRANSCRIPT_WINDOW = 40;
   const TRANSCRIPT_STEP = 40;
+  const WINDOW_STRIDE = 20;
   /**
    * Slice top-level transcript items for DOM rendering: keeps the active epoch (from the latest compaction divider)
-   * capped to `TRANSCRIPT_WINDOW + extraShown` recent items, hiding older turns behind a load-earlier button.
+   * capped to `TRANSCRIPT_WINDOW + extraShown` recent items, stepping in chunks of `WINDOW_STRIDE` so appending
+   * new steps doesn't shift the slice and force positional DOM rebuilds on every step.
    * @param {any[]} items @param {number} [extraShown]
    */
   function visibleWindow(items, extraShown = 0) {
@@ -1003,9 +1033,11 @@
     for (let i = total - 1; i >= 0; i--) {
       if (items[i]?.kind === "note" && items[i].summary) { lastCompact = i; break; }
     }
+    const rawStart = Math.max(0, total - TRANSCRIPT_WINDOW);
+    const stepped = Math.floor(rawStart / WINDOW_STRIDE) * WINDOW_STRIDE;
     const baseStart = lastCompact >= 0
-      ? Math.max(lastCompact, total - TRANSCRIPT_WINDOW)
-      : Math.max(0, total - TRANSCRIPT_WINDOW);
+      ? Math.max(lastCompact, stepped)
+      : stepped;
     let start = Math.max(0, baseStart - Math.max(0, extraShown));
     if (start <= 2) start = 0; // never hide just 1-2 items behind a button
     return { start, hidden: start, slice: start ? items.slice(start) : items };
@@ -1015,6 +1047,9 @@
   let transcriptExtra = 0; // extra earlier top-level items loaded via "Show earlier" (Infinity = all)
   let transcriptVer = 0; // local UI toggle counter (folds, expanded steps, step outputs, load-earlier)
   let transcriptCache = "";
+  let transcriptCoreCache = "";
+  /** @type {{prevHeight: number, prevTop: number} | null} */
+  let pendingScrollAnchor = null;
   /** @type {any[] | null} */
   let lastTranscriptItems = null;
   /** Lazy-loaded tool step outputs for the open chat (cleared on chat switch). @type {Map<string, string>} */
@@ -1027,9 +1062,23 @@
     const welcomeKey = !items.length && !busy
       ? `${state.modelsProblem || ""}|${state.locks?.endpoint ? 1 : 0}|${state.project?.path || ""}|${state.starters?.length || 0}`
       : "";
-    const sig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${busy ? 1 : 0}|${busy ? state.status || "" : ""}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${welcomeKey}|${transcriptExtra}`;
+    const serverHidden = Number(state.chat.itemsHidden) || 0;
+    const coreSig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${serverHidden}|${busy ? 1 : 0}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${welcomeKey}|${transcriptExtra}`;
+    const statusText = busy ? state.status || "" : "";
+    const sig = `${coreSig}|${statusText}`;
     if (items === lastTranscriptItems && sig === transcriptCache) return;
+    // Fast path: when only the working status text changed (e.g. 400 ms drafting ticks), update `#status .what` in place
+    // instead of rebuilding or patching the transcript.
+    if (items === lastTranscriptItems && coreSig === transcriptCoreCache && busy && !failFlash.active) {
+      const target = document.querySelector(reveal.shown ? "#after-live .what" : "#status .what");
+      if (target) {
+        target.textContent = statusText || (reveal.shown ? quietLabel() : "Working…");
+        transcriptCache = sig;
+        return;
+      }
+    }
     lastTranscriptItems = items;
+    transcriptCoreCache = coreSig;
     transcriptCache = sig;
 
     const quiet = shownChat !== state.chat.id;
@@ -1038,7 +1087,7 @@
     /** @type {string[]} one top-level element each, so only the ones that changed are redrawn */
     const parts = [];
     if (!items.length && !busy) parts.push(welcome());
-    const win = visibleWindow(items, transcriptExtra);
+    const win = serverHidden > 0 ? { start: 0, hidden: serverHidden, slice: items } : visibleWindow(items, transcriptExtra);
     if (win.hidden > 0) {
       const more = Math.min(TRANSCRIPT_STEP, win.hidden);
       parts.push(`<div class="load-earlier">` +
@@ -1061,25 +1110,23 @@
       }
       parts.push(itemHtml(item));
     });
+    endSteps();
     if (busy) {
       const stepRunning = win.slice.some((/** @type {any} */ i) => i.kind === "step" && i.running);
       if (failFlash.active) {
         if (reveal.shown) {
-          endSteps();
-          parts.push(`<div class="answer" id="live" aria-busy="true">${markdown(closeOpenMarks(reveal.shown))}</div>`);
+          parts.push(`<div class="answer" id="live" aria-busy="true">${liveHtml()}</div>`);
         }
-        timeline.push(`<div class="status fail" id="status" data-enter="s:fail"><span class="fail-dot"></span><span class="what">${escape(failFlash.active)}</span></div>`);
+        parts.push(`<div class="status fail" id="status" data-enter="s:fail"><span class="fail-dot"></span><span class="what">${escape(failFlash.active)}</span></div>`);
       } else if (reveal.shown) {
-        endSteps();
-        parts.push(`<div class="answer" id="live" aria-busy="true">${markdown(closeOpenMarks(reveal.shown))}</div>`);
+        parts.push(`<div class="answer" id="live" aria-busy="true">${liveHtml()}</div>`);
         parts.push(`<div class="status after-live${state.status ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(state.status || quietLabel())}</span><span class="clock"></span></div>`);
       }
       else if (!stepRunning || state.status) {
-        // after steps, the status is the timeline's next node
-        timeline.push(`<div class="status" id="status" data-enter="s:status"><span class="spinner"></span><span class="what">${escape(state.status || "Working…")}</span><span class="clock"></span></div>`);
+        // own top-level node so 400 ms drafting ticks never rebuild the trailing steps list
+        parts.push(`<div class="status" id="status" data-enter="s:status"><span class="spinner"></span><span class="what">${escape(state.status || "Working…")}</span><span class="clock"></span></div>`);
       }
     }
-    endSteps();
     // 2. What you typed meanwhile, waiting to go with the next step (✕ takes it back into the box).
     for (const [index, text] of (busy ? state.steers || [] : []).entries()) {
       parts.push(`<div class="user queued" data-enter="q:${escape(text)}">${escape(text)}<div class="queued-note">${ICONS.clock}<span>Goes with the next step</span>` +
@@ -1096,7 +1143,13 @@
       transcript.querySelectorAll(".starter").forEach((el, i) => /** @type {HTMLElement} */ (el).style.setProperty("--i", String(i)));
     }
     if (changed) entrances(transcript, bornInTranscript, quiet);
-    if (atBottom || stickToBottom) transcript.scrollTop = transcript.scrollHeight;
+    if (pendingScrollAnchor) {
+      const anchor = pendingScrollAnchor;
+      pendingScrollAnchor = null;
+      transcript.scrollTop = anchor.prevTop + (transcript.scrollHeight - anchor.prevHeight);
+    } else if (atBottom || stickToBottom) {
+      transcript.scrollTop = transcript.scrollHeight;
+    }
     stickToBottom = false;
     updateToBottom();
   }
@@ -1194,6 +1247,32 @@
     const nodes = container.children;
     if (nodes.length !== shownParts.length) { container.innerHTML = parts.join(""); shownParts = parts.slice(); return true; }
     let changed = false;
+    // Preserve existing DOM nodes (and scroll anchors / text selection) when the window shifts forward or prepends earlier items.
+    if (typeof container.insertBefore === "function" && parts.length > 1 && shownParts.length > 1) {
+      const oldBase = shownParts[0].startsWith('<div class="load-earlier">') ? 1 : 0;
+      const newBase = parts[0].startsWith('<div class="load-earlier">') ? 1 : 0;
+      if (oldBase === newBase && shownParts.length > oldBase && parts.length > newBase && shownParts[oldBase] !== parts[newBase]) {
+        const dropAt = shownParts.indexOf(parts[newBase], oldBase + 1);
+        const addAt = dropAt < 0 ? parts.indexOf(shownParts[oldBase], newBase + 1) : -1;
+        if (dropAt > oldBase) {
+          const drop = dropAt - oldBase;
+          for (let k = 0; k < drop && nodes[oldBase]; k++) nodes[oldBase].remove();
+          shownParts.splice(oldBase, drop);
+          changed = true;
+        } else if (addAt > newBase) {
+          const add = addAt - newBase;
+          const ref = nodes[oldBase] || null;
+          for (let k = 0; k < add; k++) {
+            const holder = document.createElement("template");
+            holder.innerHTML = parts[newBase + k];
+            const fresh = holder.content.firstElementChild;
+            if (fresh) container.insertBefore(fresh, ref);
+          }
+          shownParts.splice(oldBase, 0, ...parts.slice(newBase, newBase + add));
+          changed = true;
+        }
+      }
+    }
     for (let index = 0; index < parts.length; index++) {
       if (shownParts[index] === parts[index] && nodes[index]) continue;
       changed = true;
@@ -1209,16 +1288,19 @@
     return changed;
   }
 
-  /** @type {Map<string, string>} an answer's text → its HTML (Markdown is rendered once per answer, not per update) */
+  /** @type {Map<string, string>} an answer's text → its HTML (LRU cache so Show all never thrashes) */
   const renderedAnswers = new Map();
   /** @param {string} text */
   function renderedOnce(text) {
     let html = renderedAnswers.get(text);
-    if (html === undefined) {
-      html = markdown(text);
+    if (html !== undefined) {
+      renderedAnswers.delete(text);
       renderedAnswers.set(text, html);
-      if (renderedAnswers.size > 500) renderedAnswers.delete(/** @type {string} */ (renderedAnswers.keys().next().value));
+      return html;
     }
+    html = markdown(text);
+    renderedAnswers.set(text, html);
+    if (renderedAnswers.size > 500) renderedAnswers.delete(/** @type {string} */ (renderedAnswers.keys().next().value));
     return html;
   }
 
@@ -1239,7 +1321,8 @@
     const cls = item.pending ? (item.running ? "running" : "waiting") : item.failed ? "failed" : "ok";
     const mark = item.pending ? "" : item.undone ? ICONS.undo : item.failed ? ICONS.cross : ICONS.check;
     const acts = item.change && !item.pending
-      ? `<span class="acts">${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
+      ? `<span class="acts">${item.previewable ? `<button data-preview-file="${escape(item.path)}" title="Open in Solder Live Preview" aria-label="Preview: ${escape(item.path)}">Preview</button>` : ""}` +
+        `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
         `${item.undone ? "" : `<button data-undo="${escape(item.id)}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
     const label = item.pending ? item.label : (item.summary || item.label) + (item.undone ? " · undone" : "");
     const hasOut = !!(item.hasOutput || item.output);
@@ -1298,6 +1381,8 @@
   let shownBanner = "";
   let shownComposerBar = "";
   let shownChips = "";
+  let shownFooter = "";
+  let shownChatMenu = "";
 
   function renderComposer() {
     // approvals (announced through the status region, not as alerts)
@@ -1402,8 +1487,12 @@
     $("send").title = state.busy ? "Send with the next step (Enter)" : "Send (Enter)";
     // footer
     const { html: footHtml, share } = footerHtml(state);
-    $("footer").innerHTML = footHtml;
-    /** @type {HTMLElement | null} */ (document.querySelector("#footer .meter"))?.style.setProperty("--fill", share.toFixed(3));
+    const footKey = `${footHtml}|${share.toFixed(3)}`;
+    if (footKey !== shownFooter) {
+      shownFooter = footKey;
+      $("footer").innerHTML = footHtml;
+      /** @type {HTMLElement | null} */ (document.querySelector("#footer .meter"))?.style.setProperty("--fill", share.toFixed(3));
+    }
   }
 
   /**
@@ -1437,12 +1526,24 @@
         (s.folder ? `<button class="cbar-clear" data-action="clearFolder" title="Back to the whole workspace" aria-label="Use the whole workspace">✕</button>` : "") +
         `</div>`);
     }
-    const failedTerm = !s.busy ? (s.attachments || []).find((/** @type {any} */ a) => a.terminal && a.failed) : null;
-    if (failedTerm) {
-      parts.push(`<div class="cbar-acts">` +
-        (!s.readOnly ? `<button class="cbar-act fix" data-term-act="fix" data-term-id="${escape(failedTerm.id)}" title="Ask Solder to fix this terminal error">Fix</button>` : "") +
-        `<button class="cbar-act" data-term-act="explain" data-term-id="${escape(failedTerm.id)}" title="Ask Solder to explain this terminal output">Explain</button>` +
-        `</div>`);
+    const failedChips = !s.busy ? (s.attachments || []).filter((/** @type {any} */ a) => (a.terminal || a.preview) && a.failed) : [];
+    const failedChip = failedChips.length ? failedChips[failedChips.length - 1] : null;
+    const local = s.localhostUrl && s.localhostUrl.url ? s.localhostUrl : null;
+    if (failedChip || local) {
+      const actBtns = [];
+      if (local) {
+        actBtns.push(`<button class="cbar-act open" data-local-url="${escape(local.url)}" title="Open ${escape(local.url)} in VS Code's Integrated Browser">Open ${escape(local.label || "localhost")}</button>`);
+      }
+      if (failedChip) {
+        const isPreview = !!failedChip.preview;
+        const actAttr = isPreview ? "data-preview-act" : "data-term-act";
+        const idAttr = isPreview ? "data-preview-id" : "data-term-id";
+        const noun = isPreview ? "Live Preview error" : "terminal error";
+        const explainNoun = isPreview ? "Live Preview errors" : "terminal output";
+        if (!s.readOnly) actBtns.push(`<button class="cbar-act fix" ${actAttr}="fix" ${idAttr}="${escape(failedChip.id)}" title="Ask Solder to fix this ${noun}">Fix</button>`);
+        actBtns.push(`<button class="cbar-act" ${actAttr}="explain" ${idAttr}="${escape(failedChip.id)}" title="Ask Solder to explain this ${explainNoun}">Explain</button>`);
+      }
+      parts.push(`<div class="cbar-acts">${actBtns.join("")}</div>`);
     }
     return parts.join("");
   }
@@ -1454,8 +1555,8 @@
       : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
       : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
       : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
-    return `<button class="chip on attached${a.terminal ? " terminal" : ""}${a.failed ? " terminal-err" : ""}" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
-      `${a.image ? ICONS.image : a.terminal ? ICONS.terminal : a.paste ? ICONS.clipboard : ICONS.clip}${escape(a.label)}${cost ? `<span class="cost"> · ${escape(cost)}</span>` : ""}</button>` +
+    return `<button class="chip on attached${a.terminal ? " terminal" : ""}${a.preview ? " preview" : ""}${a.failed ? " terminal-err" : ""}" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
+      `${a.image ? ICONS.image : a.terminal ? ICONS.terminal : a.preview ? ICONS.preview : a.paste ? ICONS.clipboard : ICONS.clip}${escape(a.label)}${cost ? `<span class="cost"> · ${escape(cost)}</span>` : ""}</button>` +
       `<button class="chip clear" data-remove-attachment="${escape(a.id)}" title="Don't send it" aria-label="Remove ${escape(a.label)}">✕</button>`;
   }
 
@@ -1697,7 +1798,11 @@
       }
       if (!html) html = `<div class="empty" role="menuitem" aria-disabled="true" tabindex="-1">No saved chats yet.</div>`;
     }
-    listEl.innerHTML = html + `<div class="sep" role="separator"></div><button class="all-projects" role="menuitem" tabindex="-1" data-action="projects">Projects…</button>`;
+    const fullMenuHtml = html + `<div class="sep" role="separator"></div><button class="all-projects" role="menuitem" tabindex="-1" data-action="projects">Projects…</button>`;
+    if (fullMenuHtml !== shownChatMenu) {
+      shownChatMenu = fullMenuHtml;
+      listEl.innerHTML = fullMenuHtml;
+    }
   }
 
   /** The New chat menu (the arrow beside +): a chat in no project, or one in a project of yours. */
@@ -1858,8 +1963,9 @@
     closeMenus();
     pathFor = link;
     const entry = (/** @type {string} */ action, /** @type {string} */ label) => `<button role="menuitem" tabindex="-1" data-path-action="${action}">${label}</button>`;
+    const canPreview = PREVIEW_EXT_RE.test(String(link.dataset.path || ""));
     pathActions.innerHTML = [entry("copy", "Copy"), entry("copyPath", "Copy as path"), `<div class="sep" role="separator"></div>`,
-      entry("open", "Open in VS Code"), entry("reveal", "Show in Explorer"), entry("saveAs", "Save copy to…")].join("");
+      entry("open", "Open in VS Code"), ...(canPreview ? [entry("preview", "Preview in Solder")] : []), entry("reveal", "Show in Explorer"), entry("saveAs", "Save copy to…")].join("");
     pathActions.classList.remove("hidden");
     const width = pathActions.offsetWidth;
     const height = pathActions.offsetHeight;
@@ -1986,7 +2092,7 @@
     const notice = `<div id="projects-notice" class="settings-notice ${escape(p.noticeKind)}" role="status">${escape(p.notice)}</div>`;
     const rules = page.rules.length
       ? page.rules.map((/** @type {any} */ rule) => `<div class="pfile"><div class="pfile-head"><span class="pfile-name">${escape(rule.name)}</span><span class="grow"></span>` +
-          `<button class="link" data-prules="${at}" data-prule-name="${escape(rule.name)}">Edit</button></div><div class="answer pfile-text">${markdown(rule.text)}</div>` +
+          `<button class="link" data-prules="${at}" data-prule-name="${escape(rule.name)}">Edit</button></div><div class="answer pfile-text">${renderedOnce(rule.text)}</div>` +
           (rule.cut ? `<div class="hint warn">Only its first 40,000 characters are used.</div>` : "") + `</div>`).join("")
       : `<div class="hint">This project has no ${escape(page.ruleName)} yet. It's a plain text file in the project's folder saying what the model should always know here ` +
         `(what the project is, the languages and versions, what not to touch).</div><div class="actions-row"><button class="link-button" data-prules="${at}">Create ${escape(page.ruleName)}</button></div>`;
@@ -1995,7 +2101,7 @@
       return `<details class="pskill${skill.on ? "" : " off"}" data-pskill="${escape(skill.name)}"${skillsOpen.has(key) ? " open" : ""}><summary><span class="pskill-name">${escape(skill.name)}</span>` +
         `<span class="pskill-when${skill.problem ? " warn" : ""}">${escape(skill.problem || skill.when)}</span>` +
         (page.skillsLocked ? "" : switchHtml(`id="psw-${i}" data-pskill-switch="${escape(skill.name)}" data-on="${!skill.on}"`, skill.on, switchLabel(skill))) + `${P_CHEV}</summary>` +
-        `<div class="answer pfile-text">${skill.text ? markdown(skill.text) : `<p class="grey">No instructions yet.</p>`}</div>` +
+        `<div class="answer pfile-text">${skill.text ? renderedOnce(skill.text) : `<p class="grey">No instructions yet.</p>`}</div>` +
         (skill.cut ? `<div class="hint warn">Only its first 20,000 characters are used.</div>` : "") +
         `<div class="actions-row"><button class="link" data-pskill-open="${escape(skill.name)}">Edit</button> <button class="link" data-pskill-delete="${escape(skill.name)}">Delete</button></div></details>`;
     }).join("");
@@ -2198,8 +2304,12 @@
     return seconds >= 20 ? STILL_WORKING : "Thinking…";
   }
 
+  /** Whether Solder's side bar view is currently visible (pauses idle/pet timers when collapsed). */
+  let panelVisible = true;
+
   // the "Thinking…" clock: after 8 s of quiet, show how long it's been
   setInterval(() => {
+    if (!panelVisible || !state?.busy) return;
     const after = document.getElementById("after-live");
     if (after) {
       const quiet = (Date.now() - liveMovedAt) / 1000;
@@ -2228,8 +2338,48 @@
 
   const FADE_MS = 900; // keep in step with .fade in panel.css
   const TICK_MS = 30;
-  const reveal = { received: "", shown: "", buffer: "", /** @type {{text: string, born: number}[]} */ spans: [],
+  const reveal = { received: "", shown: "", buffer: "", headLen: 0, headHtml: "", /** @type {{text: string, born: number}[]} */ spans: [],
     /** @type {any} */ timer: null, /** @type {any} */ pending: null };
+
+  /**
+   * Find the end of the last completed Markdown block (blank line outside an open code fence) so streaming
+   * answers render settled blocks once and re-parse only the active trailing block on each 30 ms tick.
+   * @param {string} text
+   */
+  function splitCompletedBlocks(text) {
+    const s = String(text || "");
+    let pos = 0;
+    let fenceChar = "";
+    let fenceLen = 0;
+    let lastBoundary = 0;
+    while (pos < s.length) {
+      const nl = s.indexOf("\n", pos);
+      const end = nl < 0 ? s.length : nl;
+      const line = s.slice(pos, end).replace(/\r$/, "");
+      if (fenceChar) {
+        const closeRe = new RegExp(`^\\s*${fenceChar === "`" ? "`" : "~"}{${fenceLen},}\\s*$`);
+        if (closeRe.test(line)) { fenceChar = ""; fenceLen = 0; }
+      } else {
+        const open = /^\s*(`{3,}|~{3,})/.exec(line);
+        if (open) { fenceChar = open[1][0]; fenceLen = open[1].length; }
+        else if (!line.trim() && nl >= 0) lastBoundary = nl + 1;
+      }
+      if (nl < 0) break;
+      pos = nl + 1;
+    }
+    return lastBoundary;
+  }
+
+  /** Advance cached completed-block prefix for `#live` and return full inner HTML. */
+  function liveHtml() {
+    const split = splitCompletedBlocks(reveal.shown);
+    if (split > reveal.headLen) {
+      reveal.headHtml += markdown(reveal.shown.slice(reveal.headLen, split));
+      reveal.headLen = split;
+    }
+    const tail = reveal.shown.slice(reveal.headLen);
+    return `<div class="live-head">${reveal.headHtml}</div><div class="live-tail">${tail ? markdown(closeOpenMarks(tail)) : ""}</div>`;
+  }
 
   /**
    * How many characters appear this tick. A word at a time while they arrive at a reading pace; a backlog is drawn
@@ -2248,7 +2398,7 @@
 
   function resetReveal() {
     if (reveal.timer) clearTimeout(reveal.timer);
-    Object.assign(reveal, { received: "", shown: "", buffer: "", spans: [], timer: null, pending: null });
+    Object.assign(reveal, { received: "", shown: "", buffer: "", headLen: 0, headHtml: "", spans: [], timer: null, pending: null });
   }
 
   /** Plain-English wording for a failed mid-turn step flash. @param {any} item */
@@ -2377,8 +2527,24 @@
     let live = document.getElementById("live");
     if (!live) { renderTranscript(); live = document.getElementById("live"); if (!live) return; }
     const atBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 40;
-    live.innerHTML = markdown(closeOpenMarks(reveal.shown));
-    fadeNewest(live, reveal.spans, now);
+    const split = splitCompletedBlocks(reveal.shown);
+    let headEl = /** @type {HTMLElement | null} */ (live.querySelector(".live-head"));
+    let tailEl = /** @type {HTMLElement | null} */ (live.querySelector(".live-tail"));
+    if (!headEl || !tailEl) {
+      live.innerHTML = liveHtml();
+      tailEl = /** @type {HTMLElement | null} */ (live.querySelector(".live-tail"));
+    } else {
+      if (split > reveal.headLen) {
+        const addedHtml = markdown(reveal.shown.slice(reveal.headLen, split));
+        reveal.headHtml += addedHtml;
+        reveal.headLen = split;
+        if (typeof headEl.insertAdjacentHTML === "function") headEl.insertAdjacentHTML("beforeend", addedHtml);
+        else headEl.innerHTML = reveal.headHtml;
+      }
+      const tail = reveal.shown.slice(reveal.headLen);
+      tailEl.innerHTML = tail ? markdown(closeOpenMarks(tail)) : "";
+    }
+    if (tailEl && reveal.spans.length) fadeNewest(tailEl, reveal.spans, now);
     if (atBottom) transcript.scrollTop = transcript.scrollHeight;
   }
 
@@ -2445,9 +2611,15 @@
         reveal.timer = null;
         reveal.pending = null;
         reveal.spans = [];
-        if (message.live) { reveal.received = message.live; reveal.shown = message.live; reveal.buffer = ""; }
+        if (message.live) { reveal.received = message.live; reveal.shown = message.live; reveal.buffer = ""; reveal.headLen = 0; reveal.headHtml = ""; }
+      } else {
+        // A newer state is applied directly (e.g. opening Settings/Projects/setup or switching chats): drop any stale deferred state.
+        reveal.pending = null;
       }
       applyState(message);
+    } else if (message.type === "visible") {
+      panelVisible = message.visible !== false;
+      if (pet && typeof pet.setVisible === "function") pet.setVisible(panelVisible);
     } else if (message.type === "stepOutput") {
       if (state && message.chatId === state.chat.id && message.id) {
         stepOutputs.set(String(message.id), String(message.output || ""));
@@ -2459,16 +2631,23 @@
         if (!$("chat-menu").classList.contains("hidden")) renderChatMenuList();
       }
     } else if (message.type === "live" && state) {
-      if (!message.text.startsWith(reveal.received)) {
-        // A new stream: a state still waiting for the last one's words to fade (the step between them) is shown first,
-        // not dropped with the old stream.
-        const waiting = reveal.pending;
-        resetReveal();
-        if (waiting) applyState(waiting);
+      if (typeof message.append === "string" && message.at === reveal.received.length) {
+        reveal.buffer += message.append;
+        reveal.received += message.append;
+        if (!reveal.timer) stepReveal();
+      } else {
+        const nextText = typeof message.text === "string" ? message.text : "";
+        if (!nextText.startsWith(reveal.received)) {
+          // A new stream: a state still waiting for the last one's words to fade (the step between them) is shown first,
+          // not dropped with the old stream.
+          const waiting = reveal.pending;
+          resetReveal();
+          if (waiting) applyState(waiting);
+        }
+        reveal.buffer += nextText.slice(reveal.received.length);
+        reveal.received = nextText;
+        if (!reveal.timer) stepReveal();
       }
-      reveal.buffer += message.text.slice(reveal.received.length);
-      reveal.received = message.text;
-      if (!reveal.timer) stepReveal();
     } else if (message.type === "editor") {
       if (message.selection !== editor.selection) chipsOn.selection = true;
       editor.file = message.file;
@@ -2784,13 +2963,18 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .save,.table-copy,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
     if (d.loadEarlier) {
       const prevHeight = transcript.scrollHeight;
       const prevTop = transcript.scrollTop;
+      if ((Number(state?.chat?.itemsHidden) || 0) > 0) {
+        pendingScrollAnchor = { prevHeight, prevTop };
+        vscode.postMessage({ type: "loadEarlier", all: d.loadEarlier === "all" });
+        return;
+      }
       transcriptExtra = d.loadEarlier === "all" ? Infinity : transcriptExtra + TRANSCRIPT_STEP;
       transcriptVer++;
       renderTranscript();
@@ -2811,6 +2995,9 @@
     if (d.openAttachment) { vscode.postMessage({ type: "openAttachment", id: d.openAttachment }); return; }
     if (d.removeAttachment) { vscode.postMessage({ type: "removeAttachment", id: d.removeAttachment }); input.focus(); return; }
     if (d.termAct && d.termId) { stickToBottom = true; vscode.postMessage({ type: "terminalAction", id: d.termId, action: d.termAct }); return; }
+    if (d.previewAct && d.previewId) { stickToBottom = true; vscode.postMessage({ type: "previewAction", id: d.previewId, action: d.previewAct }); return; }
+    if (d.previewFile) { vscode.postMessage({ type: "previewFile", path: d.previewFile }); return; }
+    if (d.localUrl) { event.preventDefault(); vscode.postMessage({ type: "openUrl", url: d.localUrl }); return; }
     if (d.editMsg !== undefined) { vscode.postMessage({ type: "editMessage", index: Number(d.editMsg) }); return; }
     if (d.deleteMsg !== undefined) { vscode.postMessage({ type: "deleteMessage", index: Number(d.deleteMsg) }); return; }
     if (d.action) { closeMenus(); vscode.postMessage({ type: d.action }); }
@@ -2878,6 +3065,9 @@
       const code = el.parentElement?.querySelector("code")?.textContent || "";
       vscode.postMessage({ type: "pasteInTerminal", text: code });
       announce("Pasted in the terminal");
+    } else if (el.matches("pre .preview-code")) {
+      const code = el.parentElement?.querySelector("code")?.textContent || "";
+      vscode.postMessage({ type: "previewCode", text: code, lang: el.dataset.lang || "html" });
     } else if (el.matches("pre .save")) {
       const code = el.parentElement?.querySelector("code")?.textContent || "";
       vscode.postMessage({ type: "saveCode", text: code, lang: el.dataset.lang || "" });
@@ -2906,7 +3096,7 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml, composerBarHtml, attachmentChipHtml, visibleWindow,
+  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
     tableToTsv, failedStepLabel, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

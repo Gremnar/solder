@@ -34,6 +34,11 @@
       <enabledValue><decimal value="1" /></enabledValue>
       <disabledValue><decimal value="0" /></disabledValue>
     </policy>
+    <policy name="AutoPreview" class="Both" displayName="$(string.AutoPreview)" explainText="$(string.AutoPreview_Help)" key="Software\Policies\Gremnar\Solder" valueName="AutoPreview">
+      <parentCategory ref="Solder" /><supportedOn ref="SUPPORTED_Solder" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
     <policy name="Endpoint" class="Both" displayName="$(string.Endpoint)" explainText="$(string.Endpoint_Help)" key="Software\Policies\Gremnar\Solder" presentation="$(presentation.Endpoint)">
       <parentCategory ref="Connection" /><supportedOn ref="SUPPORTED_Solder" />
       <elements><text id="Endpoint" valueName="Endpoint" maxLength="2048" required="true" /></elements>

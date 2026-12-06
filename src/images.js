@@ -24,6 +24,39 @@ const IMAGE_TOKENS_LOW = 300;
 const IMAGES_KEPT_MS = 90 * 24 * 60 * 60 * 1000;
 /** A kept image's name: 24 hex characters of its SHA-256, and its kind. Nothing else is read from the folder. */
 const NAME = /^[0-9a-f]{24}\.(png|jpg)$/;
+/** Content-addressed image data-URL LRU cache: prevents per-step disk reads, base64 encoding, and transient AV lock busts. */
+const URL_CACHE_MAX = 64;
+const URL_CACHE_MAX_CHARS = 48_000_000;
+/** @type {Map<string, string>} */
+const _urlCache = new Map();
+let _urlCacheChars = 0;
+
+/** @param {string} folder @param {string} file */
+function urlCacheKey(folder, file) {
+  return path.resolve(folder) + "\0" + file;
+}
+
+/** @param {string} key */
+function urlCacheDelete(key) {
+  const prev = _urlCache.get(key);
+  if (prev !== undefined) {
+    _urlCache.delete(key);
+    _urlCacheChars -= prev.length;
+  }
+}
+
+/** @param {string} key @param {string} url */
+function urlCacheSet(key, url) {
+  urlCacheDelete(key);
+  if (url.length > URL_CACHE_MAX_CHARS) return;
+  _urlCache.set(key, url);
+  _urlCacheChars += url.length;
+  while (_urlCache.size > URL_CACHE_MAX || _urlCacheChars > URL_CACHE_MAX_CHARS) {
+    const oldest = _urlCache.keys().next().value;
+    if (oldest === undefined) break;
+    urlCacheDelete(oldest);
+  }
+}
 
 /**
  * What an image file is, from its first bytes: PNG or JPEG, and its size in pixels. Null for anything else.
@@ -92,11 +125,21 @@ function keepImage(folder, data) {
  */
 function imageUrl(folder, file) {
   if (!NAME.test(String(file ?? ""))) return null;
+  const key = urlCacheKey(folder, file);
+  const cached = _urlCache.get(key);
+  if (cached !== undefined) {
+    // Refresh LRU recency.
+    _urlCache.delete(key);
+    _urlCache.set(key, cached);
+    return cached;
+  }
   let data;
   try { data = fs.readFileSync(path.join(folder, file)); } catch { return null; }
   const info = imageInfo(data);
   if (!info || data.length > MAX_IMAGE_BYTES || !file.endsWith("." + info.ext)) return null;
-  return `data:${info.mime};base64,${data.toString("base64")}`;
+  const url = `data:${info.mime};base64,${data.toString("base64")}`;
+  urlCacheSet(key, url);
+  return url;
 }
 
 /** Kept images no chat can still need (not attached for IMAGES_KEPT_MS) are removed. @param {string} folder @param {number} [now] */
@@ -107,7 +150,10 @@ function pruneImages(folder, now = Date.now()) {
     const full = path.join(folder, name);
     try {
       const stale = name.endsWith(".part") ? now - fs.statSync(full).mtimeMs > 24 * 60 * 60 * 1000 : NAME.test(name) && now - fs.statSync(full).mtimeMs > IMAGES_KEPT_MS;
-      if (stale) fs.rmSync(full, { force: true });
+      if (stale) {
+        fs.rmSync(full, { force: true });
+        if (NAME.test(name)) urlCacheDelete(urlCacheKey(folder, name));
+      }
     } catch { /* gone meanwhile */ }
   }
 }

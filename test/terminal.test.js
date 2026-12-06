@@ -162,3 +162,24 @@ test("isErrorLine, extractErrorSummary, terminalLimits, and middle-of-log failur
   assert.ok(cut.text.includes("verbose info line 1") && cut.text.includes("verbose info line 400"), "keeps head and tail");
   assert.match(cut.text, /showing \d+ failure lines? from the middle/);
 });
+
+test("Phase 2 terminal hardening: linear-time isErrorLine & unterminated ANSI, plus outputOnly buffer parsing", () => {
+  // 1. Long indented non-matching line must not backtrack quadratically in isErrorLine.
+  const t0 = Date.now();
+  assert.equal(isErrorLine(" ".repeat(50_000) + "CategoryInfo without plus"), false);
+  assert.ok(Date.now() - t0 < 200, "isErrorLine stayed linear on 50k indented non-match");
+
+  // 2. Repeated unterminated OSC / DCS escape openers must strip linearly without quadratic rescan.
+  const t1 = Date.now();
+  const nastyAnsi = "\x1b]0;unterminated ".repeat(5_000) + "\x1bPfoo ".repeat(5_000) + "\x1b]0;terminated\x07tail";
+  const cleaned = stripAnsi(nastyAnsi);
+  assert.ok(Date.now() - t1 < 200, "stripAnsi stayed linear on 10,000 unterminated escape openers");
+  assert.ok(cleaned.endsWith("tail") && !cleaned.includes("terminated\x07") && !cleaned.includes("\x1b"), "strips terminated OSC and all ESC controls");
+
+  // 3. parseBufferCapture with outputOnly:true keeps legitimate prompt-shaped output lines.
+  const output = "PS C:\\Work\\proj> status: ok\nsecond line\n";
+  assert.deepEqual(parseBufferCapture(output, { cwd: "C:\\Work\\proj", outputOnly: true }), {
+    command: "",
+    output: "PS C:\\Work\\proj> status: ok\nsecond line",
+  });
+});

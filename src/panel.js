@@ -5,7 +5,7 @@
  * no truth: it renders the state posted here (rebuilt from the saved chat) plus streamed text.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN } = require("./config.js");
 const { laneOf, assistTwin, toolTwin, bestModel } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW, MAX_IMAGE_BYTES, fromDataUrl, keepImage, imageUrl, pruneImages, imageLabel } = require("./images.js");
 const fs = require("node:fs");
@@ -13,10 +13,12 @@ const crypto = require("node:crypto");
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { bracesBalance } = require("./paste.js");
-const { createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
+const { stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
+const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel, previewChipLabel, formatPreviewErrors } = require("./preview.js");
+const { PreviewHost } = require("./preview-host.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
-const { systemPrompt, toolDefinitions, STARTERS, WORKFLOWS, SELECTION, TERMINAL, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
+const { systemPrompt, toolDefinitions, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
@@ -67,6 +69,7 @@ const IMAGE_FILE = /\.(png|jpe?g)$/i;
 function attachmentLabel(a) {
   if (a.kind === "image") return imageLabel(a);
   if (a.kind === "terminal") return a.label || terminalLabel({ command: a.command, exitCode: a.exitCode, lines: a.lines, selection: !!a.selection });
+  if (a.kind === "preview") return a.label || previewChipLabel(a.name || "preview", []);
   return `${a.name} · ${a.lines.toLocaleString("en-US")} line${a.lines === 1 ? "" : "s"}`;
 }
 
@@ -117,13 +120,37 @@ const PENDING_CHAT_TTL_MS = 120_000;
 const PASTE_UNASKED = "Paste, and don't ask again in this chat";
 /** Messages from the panel that act on the open chat: it's brought up to date first (see syncChat). */
 const ON_THE_CHAT = new Set(["send", "starter", "command", "chatAction", "moveChatProject", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
-  "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "attachTerminal", "terminalAction", "folder", "clearFolder"]);
+  "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "attachTerminal", "terminalAction", "previewAction", "folder", "clearFolder"]);
 /** Of those, the ones that name a message or a step by its place in the chat. */
 const BY_PLACE = new Set(["editMessage", "deleteMessage", "undo", "undoTask", "review", "reviewTask"]);
 const MAX_SELECTION_CHARS = 12_000;
 const SHOWN_OUTPUT_CHARS = 6_000;
 /** Cached display label/path per immutable tool-call object so rebuilding `items()` skips repeated JSON.parse calls. @type {WeakMap<any, {label: string, path: string}>} */
 const callMetaCache = new WeakMap();
+const TRANSCRIPT_WINDOW = 40;
+const TRANSCRIPT_STEP = 40;
+const WINDOW_STRIDE = 20;
+
+/**
+ * Compute the stepped visible tail slice of top-level transcript items so pre-compaction turns aren't cloned
+ * over IPC on every step and new steps append without shifting earlier elements.
+ * @param {any[]} allItems @param {number} [extraShown]
+ */
+function visibleItemsSlice(allItems, extraShown = 0) {
+  const total = Array.isArray(allItems) ? allItems.length : 0;
+  if (!total) return { start: 0, hidden: 0, slice: [] };
+  if (extraShown === Infinity) return { start: 0, hidden: 0, slice: allItems };
+  let lastCompact = -1;
+  for (let i = total - 1; i >= 0; i--) {
+    if (allItems[i]?.kind === "note" && allItems[i].summary) { lastCompact = i; break; }
+  }
+  const rawStart = Math.max(0, total - TRANSCRIPT_WINDOW);
+  const stepped = Math.floor(rawStart / WINDOW_STRIDE) * WINDOW_STRIDE;
+  const baseStart = lastCompact >= 0 ? Math.max(lastCompact, stepped) : stepped;
+  let start = Math.max(0, baseStart - Math.max(0, extraShown));
+  if (start <= 2) start = 0;
+  return { start, hidden: start, slice: start ? allItems.slice(start) : allItems };
+}
 
 /** How often the organisation's policy is read again. */
 const POLICY_MS = 30 * 60_000;
@@ -171,12 +198,40 @@ class SolderPanel {
     this._itemsCache = { key: "", items: [] };
     /** Last transcript fingerprint delivered to the current webview (omits `items` over IPC when unchanged). @type {{view: any, key: string} | null} */
     this._postedItems = null;
+    /** Extra earlier top-level items requested by "Show earlier" for the currently open chat. */
+    this._itemsExtra = 0;
+    /** Whether a state/live update was deferred while the webview view was hidden. */
+    this._dirtyPost = false;
+    this._dirtyLive = false;
+    /** Length of `this.live` already delivered to the active webview, plus coalescing timer for delta streaming. */
+    this._livePostedLen = 0;
+    /** @type {any} */
+    this._liveTimer = null;
+    /** Last `{file, selection}` payload posted by `postEditor()` to skip identical cursor-move redraws. */
+    this._lastEditorKey = "";
+    /** Short-TTL cache for `readProject()` while viewing a project page so 400 ms posts don't re-read disk. @type {{key: string, at: number, project: any} | null} */
+    this._projectPageCache = null;
     /** Last terminal Solder pasted into, so the next command finished there auto-feeds its output back as a chip. @type {{terminal: vscode.Terminal, at: number, code: string} | null} */
     this._pastedTerminal = null;
     /** Most recent command completed in VS Code's integrated terminal (via Terminal Shell Integration). @type {any} */
     this.lastTerminal = null;
     /** Active terminal executions streaming chunks via `execution.read()`. @type {WeakMap<any, {buf: any, done: Promise<void>, fromPaste: boolean, command: string, confidence: number, cwd: string, terminal: any}>} */
     this._terminalRuns = new WeakMap();
+    /** Live loopback dev servers detected from running terminal executions (`execution → { url, label, terminal }`). @type {Map<any, {url: string, label: string, terminal: any}>} */
+    this._liveServers = new Map();
+    /** Most recent live loopback dev server (synced from `_liveServers`). @type {{url: string, label: string, execution: any, terminal: any} | null} */
+    this.activeServer = null;
+    /** Serialized clipboard borrow queue so paste / terminal selection / buffer fallback never clobber each other. @type {Promise<void>} */
+    this._clipboardQueue = Promise.resolve();
+    /** Monotonic SCM commit-message generation counter per repo root. @type {Map<string, number>} */
+    this._scmGen = new Map();
+    /** Managed Live Preview webview + Integrated Browser handoff. */
+    this.preview = new PreviewHost({
+      extensionUri: context.extensionUri,
+      onErrors: (info) => this.attachPreviewErrors(info, { auto: true }),
+      onClean: (info) => this.clearAutoPreviewErrors(info.full),
+      log: (line) => this.log.write(line),
+    });
     /** @type {any} */
     this.credits = null;
     this.cacheDiscount = this._loadCacheDiscount();
@@ -269,6 +324,19 @@ class SolderPanel {
         ? [vscode.window.onDidStartTerminalShellExecution((event) => this.captureTerminalStart(event))] : []),
       ...(typeof vscode.window.onDidEndTerminalShellExecution === "function"
         ? [vscode.window.onDidEndTerminalShellExecution((event) => { this.captureTerminalEnd(event).catch(() => {}); })] : []),
+      ...(typeof vscode.window.onDidCloseTerminal === "function"
+        ? [vscode.window.onDidCloseTerminal((term) => {
+            let removed = false;
+            for (const [exec, info] of this._liveServers.entries()) {
+              if (info.terminal === term) { this._liveServers.delete(exec); removed = true; }
+            }
+            if (removed) { this._syncActiveServer(); this.post(); }
+          })] : []),
+      ...(typeof vscode.workspace.onDidSaveTextDocument === "function"
+        ? [vscode.workspace.onDidSaveTextDocument((doc) => {
+            if (doc?.uri?.scheme === "file") this.preview.onFileChanged(doc.uri.fsPath, { bySolder: false }).catch(() => {});
+          })] : []),
+      this.preview,
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration("solder")) return;
         const connChanged = ["endpoint", "modelsEndpoint", "embeddingsEndpoint", "maxOutputTokens", "quietMs"]
@@ -276,7 +344,7 @@ class SolderPanel {
         const modelsChanged = connChanged || ["modelFilter", "modelNames"].some((k) => event.affectsConfiguration(`solder.${k}`));
         if (connChanged) { this._client = null; this.cacheDiscount = this._loadCacheDiscount(); }
         if (modelsChanged) this.refreshModels();
-        else if (["readOnly", "model", "effort", "toolModels", "assistModels", "promptCaching", "compactAtTokens"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
+        else if (["readOnly", "model", "effort", "toolModels", "assistModels", "promptCaching", "compactAtTokens", "autoPreview"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
           this.settingsScreen.syncModels();
           this.post();
         }
@@ -293,7 +361,16 @@ class SolderPanel {
     context.subscriptions.push({ dispose: () => clearTimeout(prune) });
     // The docs index catches up in the background, a little after start (it's only read when searched).
     const timer = setTimeout(() => { this.tools.refreshDocs(); this.prunePastes(); pruneImages(this.imagesFolder()); }, 15_000);
-    context.subscriptions.push({ dispose: () => clearTimeout(timer) });
+    context.subscriptions.push({
+      dispose: () => {
+        clearTimeout(timer);
+        clearTimeout(this._liveTimer);
+        this._liveTimer = null;
+        if (this._clipboard?.timer) { clearTimeout(this._clipboard.timer); this._clipboard = null; }
+        this.settingsScreen.close();
+        this.setup.dispose();
+      },
+    });
     this.updateStatusBar();
   }
 
@@ -301,12 +378,38 @@ class SolderPanel {
   resolveWebviewView(view) {
     this.view = view;
     this._postedItems = null;
+    this._lastEditorKey = "";
+    this._livePostedLen = 0;
+    clearTimeout(this._liveTimer);
+    this._liveTimer = null;
     const media = vscode.Uri.joinPath(this.context.extensionUri, "media");
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
     view.webview.html = this.html(view.webview, media);
     view.webview.onDidReceiveMessage((message) => this.onMessage(message).catch((error) =>
       vscode.window.showErrorMessage(`Solder: ${error instanceof Error ? error.message : error}`)));
-    view.onDidChangeVisibility(() => { if (view.visible) { this.syncChat(); this.post(); } });
+    view.onDidChangeVisibility(() => {
+      if (this.view !== view) return;
+      view.webview.postMessage({ type: "visible", visible: view.visible });
+      if (view.visible) {
+        this.syncChat();
+        this._lastEditorKey = "";
+        this.postEditor();
+        this.post();
+        if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive(true);
+      }
+    });
+    if (typeof view.onDidDispose === "function") {
+      view.onDidDispose(() => {
+        if (this.view === view) {
+          this.view = null;
+          this._postedItems = null;
+          this._lastEditorKey = "";
+          this._livePostedLen = 0;
+          clearTimeout(this._liveTimer);
+          this._liveTimer = null;
+        }
+      });
+    }
     // Not set up yet (no gateway, or no key for one, as when your organization sets the gateway): the guided setup
     // starts by itself, once a window, rather than a connection error. It skips what your organization sets.
     this.refreshModels().then(async () => {
@@ -323,7 +426,18 @@ class SolderPanel {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       // The same facts, for an Assist model's introduction (which says them in its own words).
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
-      runTool: (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => this.tools.run(name, args, ctx),
+      runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
+        const res = await this.tools.run(name, args, ctx);
+        if ((name === "write_file" || name === "edit_file") && res && !res.failed && res.change?.path) {
+          this.preview.onFileChanged(res.change.path, {
+            bySolder: true,
+            shown: res.change.shown || path.basename(res.change.path),
+            roots: this.previewRootsFor(res.change.path),
+            autoOpen: autoPreview(),
+          }).catch(() => {});
+        }
+        return res;
+      },
       settleEdits: (/** @type {string} */ group) => this.tools.settleEdits(group),
       needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => this.tools.needsApproval(name, args),
       save: (/** @type {any} */ chat) => this.store.save(chat),
@@ -424,32 +538,46 @@ class SolderPanel {
         if (chat.messages.length) await this.store.save(chat);
       }
     }
-    // What you had copied goes back afterwards. A paste made before that happens finds the last paste on the
-    // clipboard, not your text: it puts back what the first one found.
-    const pending = this._clipboard;
-    if (pending) clearTimeout(pending.timer);
-    const before = pending ? pending.before : await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
-    this._clipboard = { before, timer: undefined };
-    await vscode.env.clipboard.writeText(code);
-    const pasted = code;
-    try {
-      await vscode.commands.executeCommand("workbench.action.terminal.paste");
-      notePasted();
-    } finally {
-      const mine = this._clipboard;
-      if (mine && mine.before === before && !mine.timer) {
-        mine.timer = setTimeout(async () => {
-          if (this._clipboard === mine) this._clipboard = null;
-          if (!before) return;
-          // Only while the clipboard still holds what was pasted: something you copied since stays.
-          const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
-          if (now === pasted) Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
-        }, 800);
+    // Serialize clipboard borrows so overlapping pastes / selection reads / buffer fallbacks never clobber the user's clipboard.
+    await this._withClipboard(async () => {
+      // Re-focus the intended terminal after any modal prompt before dispatching workbench.action.terminal.paste.
+      terminal.show(false);
+      if (vscode.window.activeTerminal && vscode.window.activeTerminal !== terminal) return;
+      const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
+      await vscode.env.clipboard.writeText(code);
+      try {
+        await vscode.commands.executeCommand("workbench.action.terminal.paste");
+        notePasted();
+        // Give VS Code's terminal paste handler a moment to consume the clipboard before restoring.
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 250);
+          this._clipboard = { before, timer };
+        });
+      } finally {
+        this._clipboard = null;
+        const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
+        if (now === code) await Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
       }
-    }
+    });
   }
 
-  /** Your clipboard's text, while a terminal paste has borrowed it. @type {{before: string, timer: any} | null} */
+  /** Serialize all Solder clipboard borrows (paste, terminal selection, buffer fallback) so restores never race. @template T @param {() => Promise<T>} fn @returns {Promise<T>} */
+  _withClipboard(fn) {
+    const run = this._clipboardQueue.catch(() => {}).then(fn);
+    this._clipboardQueue = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /** Keep `this.activeServer` synced to the newest live server entry in `_liveServers`. */
+  _syncActiveServer() {
+    let latest = null;
+    for (const [execution, info] of this._liveServers.entries()) {
+      latest = { url: info.url, label: info.label, execution, terminal: info.terminal };
+    }
+    this.activeServer = latest;
+  }
+
+  /** Active clipboard borrow timer handle, cleared on dispose. @type {{before: string, timer: any} | null} */
   _clipboard = null;
 
   /**
@@ -469,8 +597,24 @@ class SolderPanel {
     const command = (rawCmd ? cleanCommandLine(rawCmd, { confidence, cwd }).command : "") || (fromPaste ? String(pasted.code || "").trim() : "");
     const done = (async () => {
       if (typeof execution.read !== "function") return;
+      let urlTail = "";
+      let foundUrl = false;
       try {
-        for await (const chunk of execution.read()) boundedAppend(buf, chunk);
+        for await (const chunk of execution.read()) {
+          boundedAppend(buf, chunk);
+          if (!foundUrl) {
+            const cleaned = stripAnsi(chunk);
+            const scan = urlTail + cleaned;
+            urlTail = scan.length > 256 ? scan.slice(-256) : scan;
+            const picked = extractLocalhostUrls(scan, { completeOnly: true })[0];
+            if (picked) {
+              foundUrl = true;
+              this._liveServers.set(execution, { url: picked, label: shortHostLabel(picked), terminal: event.terminal });
+              this._syncActiveServer();
+              this.post();
+            }
+          }
+        }
       } catch { /* stream closed or unsupported shell */ }
     })();
     this._terminalRuns.set(execution, { buf, done, fromPaste, command, confidence, cwd, terminal: event.terminal });
@@ -487,6 +631,7 @@ class SolderPanel {
     const execution = event?.execution;
     if (!execution) return;
     const run = this._terminalRuns.get(execution);
+    if (this._liveServers.delete(execution)) this._syncActiveServer();
     if (run) {
       this._terminalRuns.delete(execution);
       // Give the async stream a brief moment to finish draining after the end event fires.
@@ -511,14 +656,14 @@ class SolderPanel {
     if ((fromPaste || failed) && (!cut.text || !command)
       && event.terminal && event.terminal === vscode.window.activeTerminal
       && (fromPaste || this.view?.visible !== false)) {
-      const recovered = await this.readLastTerminalBuffer({ wantCommand: !command, wantOutput: !cut.text, cwd, command });
+      const recovered = await this.readLastTerminalBuffer({ wantCommand: !command, wantOutput: !cut.text, cwd, command, terminal: event.terminal });
       if (recovered) {
         if (!command && recovered.command) command = recovered.command;
         if (!cut.text && recovered.output) cut = truncateOutput(recovered.output, limits);
       }
     }
     const errorSummary = extractErrorSummary(cut.text);
-    const info = { command, exitCode, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, extractedLines: cut.extractedLines || 0, errorSummary, cwd, at: Date.now(), fromPaste };
+    const info = { command, exitCode, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, extractedLines: cut.extractedLines || 0, errorSummary, cwd, terminal: event.terminal || run?.terminal || null, at: Date.now(), fromPaste };
     this.lastTerminal = info;
     // Never auto-attach a hollow chip when neither command nor output could be captured (user can still click >_).
     if (fromPaste || (failed && !!(command || cut.text))) this.attachTerminal(info, { auto: true });
@@ -561,18 +706,21 @@ class SolderPanel {
    * Works even when VS Code Terminal Shell Integration is inactive or blocked (cmd.exe, locked-down PowerShell).
    */
   async readTerminalSelection() {
-    let selected = "";
-    const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
-    const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
-    try {
-      await vscode.env.clipboard.writeText(sentinel);
-      await vscode.commands.executeCommand("workbench.action.terminal.copySelection");
-      const copied = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
-      if (copied !== sentinel && copied.trim()) selected = copied;
-    } catch { /* no selection or terminal inactive */ } finally {
-      const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
-      if (now === sentinel || now === selected) Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
-    }
+    const selected = await this._withClipboard(async () => {
+      let picked = "";
+      const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
+      const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
+      try {
+        await vscode.env.clipboard.writeText(sentinel);
+        await vscode.commands.executeCommand("workbench.action.terminal.copySelection");
+        const copied = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
+        if (copied !== sentinel && copied.trim()) picked = copied;
+      } catch { /* no selection or terminal inactive */ } finally {
+        const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
+        if (now === sentinel || (picked && now === picked)) await Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
+      }
+      return picked;
+    });
     if (!selected) return null;
     const cut = truncateOutput(selected, terminalLimits(this.settings().cacheDiscount));
     return cut.text ? { output: cut.text, lines: Math.max(1, cut.lines), selection: true, errorSummary: extractErrorSummary(cut.text) } : null;
@@ -581,40 +729,45 @@ class SolderPanel {
   /**
    * Read the last command and/or its output from the active terminal's xterm buffer via VS Code's shell-integration
    * copy commands without stealing focus or clobbering the clipboard.
-   * @param {{wantCommand?: boolean, wantOutput?: boolean, cwd?: string, command?: string}} [options]
+   * @param {{wantCommand?: boolean, wantOutput?: boolean, cwd?: string, command?: string, terminal?: any}} [options]
    */
-  async readLastTerminalBuffer({ wantCommand = true, wantOutput = true, cwd = "", command = "" } = {}) {
+  async readLastTerminalBuffer({ wantCommand = true, wantOutput = true, cwd = "", command = "", terminal = null } = {}) {
     if (!wantCommand && !wantOutput) return null;
     if (!vscode.window.activeTerminal) return null;
-    const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
-    const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
-    let gotCmd = "";
-    let gotOut = "";
-    let lastWritten = sentinel;
-    try {
-      if (wantCommand) {
-        await vscode.env.clipboard.writeText(sentinel);
-        lastWritten = sentinel;
-        await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommand");
-        const got = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
-        if (got !== sentinel && got.trim()) { gotCmd = got; lastWritten = got; }
+    if (terminal && vscode.window.activeTerminal !== terminal) return null;
+    const { gotCmd, gotOut } = await this._withClipboard(async () => {
+      if (!vscode.window.activeTerminal || (terminal && vscode.window.activeTerminal !== terminal)) return { gotCmd: "", gotOut: "" };
+      const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
+      const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
+      let c = "";
+      let o = "";
+      let lastWritten = sentinel;
+      try {
+        if (wantCommand) {
+          await vscode.env.clipboard.writeText(sentinel);
+          lastWritten = sentinel;
+          await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommand");
+          const got = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
+          if (got !== sentinel && got.trim()) { c = got; lastWritten = got; }
+        }
+        if (wantOutput) {
+          await vscode.env.clipboard.writeText(sentinel);
+          lastWritten = sentinel;
+          await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommandOutput");
+          const got = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
+          if (got !== sentinel && got.trim()) { o = got; lastWritten = got; }
+        }
+      } catch { /* unavailable or no completed command in active terminal */ } finally {
+        const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
+        if (now === sentinel || now === lastWritten) await Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
       }
-      if (wantOutput) {
-        await vscode.env.clipboard.writeText(sentinel);
-        lastWritten = sentinel;
-        await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommandOutput");
-        const got = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
-        if (got !== sentinel && got.trim()) { gotOut = got; lastWritten = got; }
-      }
-    } catch { /* unavailable or no completed command in active terminal */ } finally {
-      const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
-      if (now === sentinel || now === lastWritten) Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
-    }
+      return { gotCmd: c, gotOut: o };
+    });
     if (!gotCmd && !gotOut) return null;
     const cleanedCmd = gotCmd ? cleanCommandLine(gotCmd, { confidence: 0, cwd }) : { command: "", salvagedOutput: "" };
     const knownCmd = cleanedCmd.command || command;
     if (gotOut) {
-      const parsed = parseBufferCapture(gotOut, { command: knownCmd, cwd });
+      const parsed = parseBufferCapture(gotOut, { command: knownCmd, cwd, outputOnly: true });
       return { command: knownCmd || parsed.command, output: parsed.output || cleanedCmd.salvagedOutput };
     }
     return { command: knownCmd, output: cleanedCmd.salvagedOutput };
@@ -622,8 +775,8 @@ class SolderPanel {
 
   /**
    * Resolve the best available last-command record for manual attach actions (`>_`, right-click, Command Palette):
-   * enriches `lastTerminal` from the active terminal buffer if command or output was missed, or reads directly from
-   * the active terminal if a command finished before Solder opened.
+   * enriches `lastTerminal` from the active terminal buffer only when it belongs to the same terminal, or reads
+   * directly from the active terminal if a command finished before Solder opened.
    */
   async resolveLastTerminal() {
     const active = /** @type {any} */ (vscode.window.activeTerminal);
@@ -631,9 +784,10 @@ class SolderPanel {
     const limits = terminalLimits(this.settings().cacheDiscount);
     if (this.lastTerminal) {
       let info = this.lastTerminal;
-      if ((!info.output || !info.command) && active?.shellIntegration) {
+      const sameTerminal = !info.terminal || info.terminal === active;
+      if ((!info.output || !info.command) && active?.shellIntegration && sameTerminal) {
         const recovered = await this.readLastTerminalBuffer({
-          wantCommand: !info.command, wantOutput: !info.output, cwd: info.cwd || activeCwd, command: info.command || "",
+          wantCommand: !info.command, wantOutput: !info.output, cwd: info.cwd || activeCwd, command: info.command || "", terminal: active,
         });
         if (recovered && (recovered.command || recovered.output)) {
           const cut = recovered.output && !info.output ? truncateOutput(recovered.output, limits) : null;
@@ -649,10 +803,10 @@ class SolderPanel {
       return null;
     }
     if (!active?.shellIntegration) return null;
-    const recovered = await this.readLastTerminalBuffer({ wantCommand: true, wantOutput: true, cwd: activeCwd });
+    const recovered = await this.readLastTerminalBuffer({ wantCommand: true, wantOutput: true, cwd: activeCwd, terminal: active });
     if (!recovered || (!recovered.command && !recovered.output)) return null;
     const cut = truncateOutput(recovered.output, limits);
-    const info = { command: recovered.command, exitCode: undefined, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, extractedLines: cut.extractedLines || 0, errorSummary: extractErrorSummary(cut.text), cwd: activeCwd, at: Date.now(), fromPaste: false };
+    const info = { command: recovered.command, exitCode: undefined, output: cut.text, lines: Math.max(1, cut.lines), totalLines: cut.totalLines, truncated: cut.truncated, extractedLines: cut.extractedLines || 0, errorSummary: extractErrorSummary(cut.text), cwd: activeCwd, terminal: active, at: Date.now(), fromPaste: false };
     this.lastTerminal = info;
     return info;
   }
@@ -703,6 +857,92 @@ class SolderPanel {
       return;
     }
     await this.send({ text: action === "fix" ? TERMINAL.fix : TERMINAL.explain });
+  }
+
+  /** Resource root folders allowed for a Live Preview of `fullPath` (workspace root and chat scratch folder). @param {string} fullPath */
+  previewRootsFor(fullPath) {
+    const chatId = this.engine.busy ? this.runId : this.chat?.id;
+    const scratch = chatId ? this.tools.scratchPath(chatId) : "";
+    return [this.tools.rootOf(fullPath), this.tools.root(), scratch].filter(Boolean);
+  }
+
+  /** Open a local HTML or SVG file in Solder's Managed Live Preview. @param {string} fullPath @param {{focus?: boolean}} [options] */
+  openPreviewFile(fullPath, { focus = true } = {}) {
+    return this.preview.openFile(fullPath, {
+      shown: this.tools.shown(fullPath),
+      focus,
+      auto: false,
+      roots: this.previewRootsFor(fullPath),
+    });
+  }
+
+  /**
+   * Attach captured Live Preview JS/console errors as a removable chip above the composer (at most one preview chip).
+   * @param {{full: string, shown: string, errors: any[]}} info @param {{auto?: boolean}} [options]
+   */
+  attachPreviewErrors(info, { auto = true } = {}) {
+    if (!info || !Array.isArray(info.errors) || !info.errors.length) return null;
+    const text = formatPreviewErrors(info.shown, info.errors);
+    const lines = Math.max(1, text.split("\n").length);
+    const label = previewChipLabel(info.shown, info.errors);
+    const errorSummary = String(info.errors[0]?.message || "").slice(0, 140);
+    const next = {
+      id: attachmentId(),
+      kind: "preview",
+      name: info.shown || "preview",
+      full: info.full || "",
+      label,
+      lines,
+      text,
+      failed: true,
+      errorSummary,
+      autoPreview: auto,
+    };
+    const list = this.attachments.filter((a) => a.kind !== "preview");
+    if (list.length >= MAX_ATTACHMENTS) {
+      if (!auto) vscode.window.showInformationMessage(`Up to ${MAX_ATTACHMENTS} things can go with one message.`);
+      return null;
+    }
+    list.push(next);
+    this.attachments = list;
+    this.post();
+    return next;
+  }
+
+  /** Clear any auto-attached Live Preview error chip once a reload runs cleanly with 0 errors. @param {string} full */
+  clearAutoPreviewErrors(full) {
+    const key = full ? path.resolve(full).toLowerCase() : "";
+    const before = this.attachments.length;
+    this.attachments = this.attachments.filter((a) => {
+      if (a.kind !== "preview" || !a.autoPreview) return true;
+      const aKey = a.full ? path.resolve(a.full).toLowerCase() : "";
+      return key && aKey ? aKey !== key : false;
+    });
+    if (this.attachments.length !== before) this.post();
+  }
+
+  /** Editor-title warning button on Live Preview: focus Solder and attach current preview errors. */
+  async attachCurrentPreviewErrors() {
+    const info = this.preview.currentErrors();
+    if (!info) {
+      vscode.window.showInformationMessage("Solder: no runtime or console errors recorded in the current Live Preview.");
+      return;
+    }
+    await vscode.commands.executeCommand("solder.chat.focus");
+    this.attachPreviewErrors(info, { auto: false });
+    this.view?.webview.postMessage({ type: "focusInput" });
+  }
+
+  /** One-click Fix / Explain action on an attached Live Preview error chip above the composer. @param {string} id @param {"fix" | "explain"} action */
+  async previewAction(id, action) {
+    if (this.engine.busy) return;
+    const found = this.attachments.find((a) => a.id === id && a.kind === "preview");
+    if (!found) return;
+    if (action === "fix" && readOnly()) {
+      vscode.window.showInformationMessage("Solder is in read-only mode. Use Explain, or turn on Enable tools to fix code.");
+      return;
+    }
+    await this.send({ text: action === "fix" ? PREVIEW.fix : PREVIEW.explain });
   }
 
   /** Attach the last captured terminal command output on demand (even when exit code was 0). */
@@ -963,10 +1203,30 @@ class SolderPanel {
       .slice(0, 200).map(({ id, title, updated, pinned, archived }) => ({ id, title, updated, pinned: !!pinned, archived: !!archived, project: "" }));
     // Projects in this window that aren't yours yet (a folder someone shared, opened here): offered, never just used.
     const found = this.foundProjects().filter((item) => !this.projects.has(item.path));
+    const cachedReadProject = (/** @type {string} */ dir) => {
+      const full = path.resolve(dir);
+      const statOf = (/** @type {string} */ p) => {
+        try { const st = fs.statSync(p); return `${Math.round(st.mtimeMs)}:${st.size}`; } catch { return "-"; }
+      };
+      const parts = [full.toLowerCase(), statOf(path.join(full, ".solder", "project.json"))];
+      for (const n of names) parts.push(`${n}=${statOf(path.join(full, n))}`);
+      const skillsDir = path.join(full, ".solder", "skills");
+      try {
+        const entries = fs.readdirSync(skillsDir).sort();
+        for (const e of entries) parts.push(`s:${e}=${statOf(path.join(skillsDir, e))}`);
+      } catch { parts.push("s:-"); }
+      const stamp = parts.join("|");
+      if (this._projectPageCache && this._projectPageCache.key === stamp) {
+        return this._projectPageCache.project;
+      }
+      const project = readProject(dir, names);
+      this._projectPageCache = { key: stamp, at: Date.now(), project };
+      return project;
+    };
     let page = null;
     if (view.page && /** @type {any} */ (view).preview) {
       // Not yours yet: what it holds, to read. Nothing of it is used, and nothing can be changed from here.
-      const project = this.projects.has(view.page) ? null : readProject(view.page, names);
+      const project = this.projects.has(view.page) ? null : cachedReadProject(view.page);
       if (project) {
         page = { path: project.path, name: project.name, preview: true, here: !!this.tools.rootOf(project.path), ruleName: names[0] || "AGENTS.md",
           rules: project.rules, skillsLocked: policy.locked("skillsFolders"), yours: [], chats: [],
@@ -974,7 +1234,7 @@ class SolderPanel {
           switched: Object.keys(projectSwitches(project.path)).length };
       } else { view.page = ""; /** @type {any} */ (view).preview = false; }
     } else if (view.page) {
-      const project = readProject(view.page, names);
+      const project = cachedReadProject(view.page);
       const yours = project ? this.skillSwitches(project.path, this.tools.skills(false)) : [];
       if (project) {
         page = { path: project.path, name: project.name, here: !!this.tools.rootOf(project.path), ruleName: names[0] || "AGENTS.md",
@@ -1482,7 +1742,7 @@ class SolderPanel {
       if (a.kind !== "path" && !whole.has(a)) this.sendByPath(a);
       if (a.kind === "path") return { block: a.pasted ? CONTEXT.pastedPath(a.full, a.lines) : CONTEXT.attachedPath(this.tools.shown(a.full), a.lines), chip };
       const fence = fenceFor(a.text);
-      if (a.kind === "terminal") return { block: CONTEXT.terminal(chip, a.text, fence), chip };
+      if (a.kind === "terminal" || a.kind === "preview") return { block: CONTEXT.terminal(chip, a.text, fence), chip };
       return { block: a.kind === "paste" ? CONTEXT.pasted(a.lines, a.text, fence) : CONTEXT.attached(a.name, a.lines, a.text, fence), chip };
     });
   }
@@ -1786,7 +2046,7 @@ class SolderPanel {
       case "reply": case "ran": return;
       case "drafting": this.status = draftingLabel(event.calls); break;
       case "retrying": {
-        this.live = "";
+        this._resetLiveStream();
         const wait = event.waitMs >= 1000 ? ` (${Math.ceil(event.waitMs / 1000)}s)` : "";
         this.status = event.why === "empty" ? "The reply came back empty; asking again…"
           : event.carriedOn ? "The reply was cut off partway; carrying on…"
@@ -1796,7 +2056,7 @@ class SolderPanel {
       }
       case "compacting": this.status = "Summarising the older part of this chat to save tokens…"; break;
       case "compaction-failed": this.status = "Couldn't summarise the older part of this chat; sending it as it is."; this.compactProblem = event.message || ""; break;
-      case "message": this.live = ""; this.running = ""; this.status = ""; this._itemsGen++; break;
+      case "message": this._resetLiveStream(); this.running = ""; this.status = ""; this._itemsGen++; break;
       case "running": this.running = event.id; this.runningSince = Date.now(); this.status = ""; this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
@@ -1830,7 +2090,7 @@ class SolderPanel {
       case "busy":
         this._itemsGen++;
         if (event.busy) { this.error = null; this.answerTokens = 0; this.unreadChats.delete(event.chat ?? this.runId); } else {
-          this.status = ""; this.live = ""; this.running = ""; this.approvals = [];
+          this.status = ""; this._resetLiveStream(); this.running = ""; this.approvals = [];
           if (this.chat.id !== this.runId) {
             this.awayDone = this.runId; // finished while you were reading another chat
             const failed = !!(this.error && this.errorChat === this.runId && !this.error.stopped && !this.error.paused);
@@ -1947,7 +2207,20 @@ class SolderPanel {
       if (synced === "changed" && BY_PLACE.has(message.type)) { this.post(); return; }
     }
     switch (message.type) {
-      case "ready": this._postedItems = null; this.post(); this.postEditor(); return;
+      case "ready":
+        this._postedItems = null;
+        this._lastEditorKey = "";
+        this._livePostedLen = 0;
+        clearTimeout(this._liveTimer);
+        this._liveTimer = null;
+        this.view?.webview.postMessage({ type: "visible", visible: this.view.visible !== false });
+        this.post();
+        this.postEditor();
+        return;
+      case "loadEarlier":
+        this._itemsExtra = message.all ? Infinity : (this._itemsExtra === Infinity ? Infinity : this._itemsExtra + TRANSCRIPT_STEP);
+        this.post();
+        return;
       case "stepOutput": return this.sendStepOutput(String(message.id || ""));
       case "send": return this.send(message);
       case "starter": return this.start(String(message.id || ""));
@@ -2011,20 +2284,42 @@ class SolderPanel {
         if (given && !isProject(given)) return;
         return this.addProject(given || undefined);
       }
-      case "projectRename": return this.renameProjectTo(String(message.path || ""), String(message.name ?? ""));
-      case "projectRemove": return this.removeProject(String(message.path || ""));
+      case "projectRename": this._projectPageCache = null; return this.renameProjectTo(String(message.path || ""), String(message.name ?? ""));
+      case "projectRemove": this._projectPageCache = null; return this.removeProject(String(message.path || ""));
       case "projectChat": return this.newProjectChat(String(message.path || ""));
-      case "projectRules": return this.openProjectRules(String(message.path || ""), String(message.name || ""));
+      case "projectRules": this._projectPageCache = null; return this.openProjectRules(String(message.path || ""), String(message.name || ""));
       case "projectSkillForm": if (this.projectsView) { Object.assign(this.projectsView, { skillForm: !!message.open, notice: "", noticeKind: "" }); this.post(); } return;
-      case "projectSkillNew": return this.createProjectSkill(String(message.path || ""), String(message.name ?? ""), String(message.when ?? ""));
-      case "projectSkillSwitch": return this.switchProjectSkill(String(message.path || ""), String(message.name || ""), !!message.on);
-      case "projectSkillOpen": return this.projectSkill(String(message.path || ""), String(message.name || ""), "open");
-      case "projectSkillDelete": return this.projectSkill(String(message.path || ""), String(message.name || ""), "delete");
+      case "projectSkillNew": this._projectPageCache = null; return this.createProjectSkill(String(message.path || ""), String(message.name ?? ""), String(message.when ?? ""));
+      case "projectSkillSwitch": this._projectPageCache = null; return this.switchProjectSkill(String(message.path || ""), String(message.name || ""), !!message.on);
+      case "projectSkillOpen": this._projectPageCache = null; return this.projectSkill(String(message.path || ""), String(message.name || ""), "open");
+      case "projectSkillDelete": this._projectPageCache = null; return this.projectSkill(String(message.path || ""), String(message.name || ""), "delete");
       case "projectExport": await this.exportProject(String(message.path || "")); return;
       case "projectReveal": if (this.projects.has(String(message.path || ""))) await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(String(message.path))); return;
       case "attach": return this.attachFiles();
       case "attachTerminal": return this.attachFromTerminalButton();
       case "terminalAction": return this.terminalAction(String(message.id || ""), message.action === "fix" ? "fix" : "explain");
+      case "previewAction": return this.previewAction(String(message.id || ""), message.action === "fix" ? "fix" : "explain");
+      case "previewFile": {
+        const raw = String(message.path || "").slice(0, 2000);
+        const [file] = raw.split(/:(\d+)$/);
+        let target;
+        try { target = this.shownChatPath(file); } catch { vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`); return; }
+        if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
+        const ok = await this.openPreviewFile(target.full, { focus: true });
+        if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`);
+        return;
+      }
+      case "previewCode": {
+        const ok = await this.preview.openSnippet(String(message.text ?? ""), String(message.lang ?? ""));
+        if (!ok) vscode.window.showWarningMessage("Solder: couldn't preview that code block.");
+        return;
+      }
+      case "openUrl": {
+        const url = String(message.url || "").trim();
+        if (!isLocalhostUrl(url)) return;
+        await this.preview.openLocalhostUrl(url);
+        return;
+      }
       case "attachPaste": return this.attachPaste(String(message.text ?? ""));
       case "attachImage": return this.attachImage(String(message.data ?? ""), String(message.name || "Pasted image"));
       case "removeAttachment": return this.removeAttachment(String(message.id || ""));
@@ -2047,6 +2342,7 @@ class SolderPanel {
           const folder = this.chat.project && this.projects.has(this.chat.project) ? "" : this.chat.folder || "";
           this.chat = Engine.newChat();
           if (folder) this.chat.folder = folder;
+          this._itemsExtra = 0;
           this.useChat(this.chat);
           this.projectsView = null;
           this.error = null;
@@ -2057,7 +2353,9 @@ class SolderPanel {
         // While a task runs, any chat can be read; the task's own state shows again when you go back to it.
         const chat = message.id === this.runId && this.runChat ? this.runChat : this.store.load(message.id);
         if (!chat) return;
+        const switched = this.chat?.id !== chat.id;
         this.chat = chat;
+        if (switched) this._itemsExtra = 0;
         if (this.syncChat() === "gone") { this.post(); return; } // deleted in another window meanwhile
         this.useChat(this.chat); // the tools follow the chat shown (not while a task runs: it keeps its own)
         this.projectsView = null;
@@ -2068,7 +2366,7 @@ class SolderPanel {
           await this.setFolder(this.chat.project, { kind: "open", id: this.chat.id, folder: path.resolve(this.chat.project) });
         }
         this.post();
-        if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive();
+        if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive(true);
         return;
       }
       case "delete": {
@@ -2588,6 +2886,10 @@ class SolderPanel {
       vscode.window.showInformationMessage("Solder: choose a model first before generating a commit message.");
       return;
     }
+    const repoKey = path.resolve(repo.rootUri.fsPath).toLowerCase();
+    const gen = (this._scmGen.get(repoKey) || 0) + 1;
+    this._scmGen.set(repoKey, gen);
+    const initialInput = String(repo.inputBox?.value ?? "");
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.SourceControl, title: "Solder: generating commit message…", cancellable: true },
       async (_progress, token) => {
@@ -2616,11 +2918,14 @@ class SolderPanel {
           if (!cleanCommitMessage(raw) && primary && primary !== freeModel) {
             raw = (await ask(primary, laneOf(primary, settings) === "assist"))?.content || "";
           }
+          if (controller.signal.aborted || this._scmGen.get(repoKey) !== gen) return;
           const message = cleanCommitMessage(raw);
           if (!message) {
             vscode.window.showWarningMessage("Solder couldn't generate a commit message (empty reply).");
             return;
           }
+          // Never clobber text the user started typing into the Source Control input box while generating.
+          if (String(repo.inputBox?.value ?? "") !== initialInput) return;
           repo.inputBox.value = message;
         } catch (error) {
           if (!controller.signal.aborted) {
@@ -2884,6 +3189,7 @@ class SolderPanel {
       force = true;
     }
     await this.tools.undo(change, { force });
+    if (change.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
     message.meta.undone = true;
     this._itemsGen++;
     // The model is told with your next message, so it doesn't build on a change that's gone.
@@ -2949,6 +3255,7 @@ class SolderPanel {
     let problem = "";
     for (const message of queue) {
       try { await this.tools.undo(message.meta.change, { force }); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
+      if (message.meta.change?.path) this.preview.onFileChanged(message.meta.change.path, { bySolder: false }).catch(() => {});
       message.meta.undone = true;
       // The model is told with your next message, so it doesn't build on changes that are gone.
       this.chat.notes = [...(this.chat.notes || []), CONTEXT.undid(message.meta.change.shown, message.meta.summary)];
@@ -3004,11 +3311,16 @@ class SolderPanel {
     const [file, line] = given.split(/:(\d+)$/);
     if (action === "copy") { await vscode.env.clipboard.writeText(shown || given); return; }
     if (action === "open") return this.openFile(file, line ? Number(line) : undefined);
-    if (action !== "copyPath" && action !== "reveal" && action !== "saveAs") return;
+    if (action !== "copyPath" && action !== "reveal" && action !== "saveAs" && action !== "preview") return;
     let target;
     try { target = this.shownChatPath(file); } catch { vscode.window.showWarningMessage(`Solder: ${file} isn't a path that can be used here.`); return; }
     if (action === "copyPath") { await vscode.env.clipboard.writeText(target.full); return; }
     if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
+    if (action === "preview") {
+      const ok = await this.openPreviewFile(target.full, { focus: true });
+      if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`);
+      return;
+    }
     if (action === "reveal") { await vscode.commands.executeCommand("revealFileInOS", target.uri); return; }
     try { if (!fs.statSync(target.full).isFile()) { vscode.window.showWarningMessage(`Solder: ${file} isn't a file.`); return; } }
     catch { vscode.window.showWarningMessage(`Solder: couldn't read ${file}.`); return; }
@@ -3167,12 +3479,23 @@ class SolderPanel {
     const busyHere = this.engine.busy && !this.awayBusy();
     const lastLen = typeof last?.content === "string" ? last.content.length : 0;
     const lastCalls = Array.isArray(last?.tool_calls) ? last.tool_calls.length : 0;
-    return `${chat.id}|${this._itemsGen}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${busyHere ? 1 : 0}|${busyHere ? this.running : ""}|${busyHere ? this.runningSince : 0}|${chat.forkedFrom?.title || ""}`;
+    return `${chat.id}|${this._itemsGen}|${this._itemsExtra}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${busyHere ? 1 : 0}|${busyHere ? this.running : ""}|${busyHere ? this.runningSince : 0}|${chat.forkedFrom?.title || ""}`;
+  }
+
+  /** Clear buffered streaming text and any queued delta-coalescing timer. */
+  _resetLiveStream() {
+    this.live = "";
+    this._livePostedLen = 0;
+    this._dirtyLive = false;
+    clearTimeout(this._liveTimer);
+    this._liveTimer = null;
   }
 
   post() {
     this.updateStatusBar(); // the chat shown may have changed (opened, new, deleted): the bar is that chat's
     if (!this.view) return;
+    if (this.view.visible === false) { this._dirtyPost = true; return; }
+    this._dirtyPost = false;
     const chat = this.chat;
     const settings = this.settings();
     const current = (settings.modelLocked ? settings.model : chat.model || settings.model) || "";
@@ -3183,13 +3506,18 @@ class SolderPanel {
     const cacheSaved = discountShare && u.cached > 0 ? Math.round(u.cached * discountShare) : 0;
     const key = this.itemsKey(chat);
     const sendItems = !this._postedItems || this._postedItems.view !== this.view || this._postedItems.key !== key;
+    let itemsPayload = null;
     if (sendItems) {
       if (this._itemsCache.key !== key) this._itemsCache = { key, items: this.items().items };
+      itemsPayload = visibleItemsSlice(this._itemsCache.items, this._itemsExtra);
       this._postedItems = { view: this.view, key };
     }
+    const liveNow = this.awayBusy() ? "" : this.live;
+    if (this._liveTimer) { clearTimeout(this._liveTimer); this._liveTimer = null; }
+    this._livePostedLen = liveNow.length;
     this.view.webview.postMessage({
       type: "state",
-      chat: { id: chat.id, title: chat.title, ...(sendItems ? { items: this._itemsCache.items } : {}), itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
+      chat: { id: chat.id, title: chat.title, ...(itemsPayload ? { items: itemsPayload.slice, itemsHidden: itemsPayload.hidden } : {}), itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
         context: u.context || 0, compactAt: settings.compactAt, cachedPct, cachedTokens: u.cached || 0, cacheSaved },
       // The title's dropdown: your projects' chats (whichever window they were started in), each marked with its
       // project, and this window's chats that are in none. The panel groups them.
@@ -3230,11 +3558,12 @@ class SolderPanel {
       // the task), or that it goes by its path, for the model to read the lines it needs.
       attachments: ((whole) => this.attachments.map((a) => a.kind === "image"
         ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, later: IMAGE_TOKENS_LOW, byPath: false }
-        : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", failed: !!a.failed,
-          peek: a.kind === "terminal" && a.errorSummary
+        : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", preview: a.kind === "preview", failed: !!a.failed,
+          peek: (a.kind === "terminal" || a.kind === "preview") && a.errorSummary
             ? `${a.errorSummary}\n${String(a.text || "").split("\n").slice(0, 4).join("\n")}`.slice(0, 400)
             : (a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400)),
           tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments()),
+      localhostUrl: this.activeServer?.url ? { url: this.activeServer.url, label: this.activeServer.label } : null,
       lastTerminal: this.lastTerminal ? {
         label: terminalLabel({ command: this.lastTerminal.command, exitCode: this.lastTerminal.exitCode, lines: this.lastTerminal.lines }),
         failed: typeof this.lastTerminal.exitCode === "number" && this.lastTerminal.exitCode !== 0,
@@ -3245,16 +3574,40 @@ class SolderPanel {
     });
   }
 
-  postLive() {
-    this.view?.webview.postMessage({ type: "live", text: this.live });
+  /** Stream live answer text to the webview: coalesced delta appends during streaming, full text on reset/reveal. @param {boolean} [reset] */
+  postLive(reset = false) {
+    if (!this.view) return;
+    if (this.view.visible === false) { this._dirtyLive = true; return; }
+    this._dirtyLive = false;
+    if (reset || this._livePostedLen > this.live.length) {
+      clearTimeout(this._liveTimer);
+      this._liveTimer = null;
+      this._livePostedLen = this.live.length;
+      this.view.webview.postMessage({ type: "live", text: this.live });
+      return;
+    }
+    if (this._liveTimer) return;
+    this._liveTimer = setTimeout(() => {
+      this._liveTimer = null;
+      if (!this.view || this.view.visible === false || this.chat.id !== this.runId) return;
+      if (this._livePostedLen >= this.live.length) return;
+      const at = this._livePostedLen;
+      const append = this.live.slice(at);
+      this._livePostedLen = this.live.length;
+      this.view.webview.postMessage({ type: "live", append, at });
+    }, 30);
   }
 
   postEditor() {
+    if (!this.view || this.view.visible === false) return;
     const editor = vscode.window.activeTextEditor;
     const file = editor && editor.document.uri.scheme === "file" ? vscode.workspace.asRelativePath(editor.document.uri, false) : "";
     const selection = editor && !editor.selection.isEmpty
       ? `${editor.selection.start.line + 1}–${editor.selection.end.line + (editor.selection.end.character === 0 ? 0 : 1)}` : "";
-    this.view?.webview.postMessage({ type: "editor", file, selection });
+    const ekey = `${file}\0${selection}`;
+    if (ekey === this._lastEditorKey) return;
+    this._lastEditorKey = ekey;
+    this.view.webview.postMessage({ type: "editor", file, selection });
   }
 
   /**
@@ -3299,7 +3652,9 @@ class SolderPanel {
         const meta = message.meta || {};
         Object.assign(step, { pending: false, summary: meta.summary, failed: !!meta.failed,
           hasOutput: !!message.content,
-          change: !!meta.change, created: !!meta.change?.created, removed: !!meta.change?.removed, noDiff: !!(meta.change?.removed || meta.change?.moved || meta.change?.copied), undone: !!meta.undone, steer: meta.steer || "",
+          change: !!meta.change, created: !!meta.change?.created, removed: !!meta.change?.removed, noDiff: !!(meta.change?.removed || meta.change?.moved || meta.change?.copied), undone: !!meta.undone,
+          previewable: !meta.failed && !meta.undone && !meta.change?.removed && (step.name === "write_file" || step.name === "edit_file") && isPreviewablePath(meta.change?.shown || step.path),
+          steer: meta.steer || "",
           ms: typeof meta.ms === "number" ? meta.ms : null });
       }
     }

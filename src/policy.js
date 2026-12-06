@@ -51,6 +51,7 @@ const SETTINGS = {
   skillsFolders: { value: "SkillsFolders", kind: "folders" },
   readOnly: { value: "ReadOnly", kind: "number" },
   notifyWhenAway: { value: "NotifyWhenAway", kind: "number" },
+  autoPreview: { value: "AutoPreview", kind: "number" },
 };
 /** Policies that aren't a setting: user folders beside enforced ones, and rules added after the user's. */
 const ALLOW_USER_DOCS = "AllowUserDocsFolders";

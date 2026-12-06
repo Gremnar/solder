@@ -36,7 +36,8 @@ const CACHED_COMPACT_AT_TOKENS = 225_000;
 const DEFAULT_MAX_ROUNDS = 30;
 const CACHED_MAX_ROUNDS = 50;
 /** Live cache-discount detector thresholds: single complete reply vs multi-request stretch. */
-const CHECK_CACHED = 2_000;
+const CHECK_CACHED = 10_000;
+const CHECK_CACHED_SHARE = 0.2;
 const STRETCH_CACHED = 20_000;
 const STRETCH_TOKENS = 40_000;
 /** One reply's results together: past this (in characters, scaled by the chat's token ratio), its other reads wait. */
@@ -479,16 +480,33 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       } else {
         // Before every step, not just a new message, so a long task can't run far past the limit. Only
         // earlier turns are summarised: this one's calls carry thought signatures some models check.
-        const liveSystem = await this.host.systemPrompt(chat);
-        const cacheOpts = { cacheDiscount: settings.cacheDiscount };
-        await this._compactIfDue(chat, signal, taskStart(chat), { system: liveSystem });
-        trim(chat, settings.compactAt, cacheOpts);
-        const prefix = this._resolvePrefix(chat, liveSystem, settings);
+        // Skip fetching liveSystem mid-turn when a valid cachePrefix is already pinned and no new user message awaits a delta.
+        const imgFn = (/** @type {any} */ image) => (this.host.imageUrl ? this.host.imageUrl(image) : null);
+        const lastMsg = chat.messages[chat.messages.length - 1];
+        const needsLive = !pinnedPrefixOf(chat, "", settings).pinned
+          || (lastMsg?.role === "user" && !lastMsg?.meta?.systemUpdate);
+        /** @type {string | null} */
+        let liveSystem = needsLive ? await this.host.systemPrompt(chat) : null;
+        /** @type {{messages?: any[], system?: string, cacheDiscount?: string | null}} */
+        const reuse = {};
+        const compactStatus = await this._compactIfDue(chat, signal, taskStart(chat), {
+          ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse,
+        });
+        const ec = epochCacheSettings(chat, settings);
+        const cacheOpts = { cacheDiscount: ec.cacheDiscount, lockFold: true };
+        if (compactStatus !== "skipped") trim(chat, ec.compactAt, cacheOpts);
+        if (liveSystem === null && !pinnedPrefixOf(chat, "", settings).pinned) {
+          liveSystem = await this.host.systemPrompt(chat);
+        }
+        const prefix = this._resolvePrefix(chat, liveSystem ?? "", settings);
         if (prefix.changed) await this._save(chat);
         const { system, tools } = prefix;
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
-        const messages = outbound(chat, system, (image) => this.host.imageUrl ? this.host.imageUrl(image) : null, cacheOpts);
+        const messages = compactStatus === "skipped" && !prefix.changed && reuse.messages
+          && reuse.system === system && reuse.cacheDiscount === cacheOpts.cacheDiscount
+          ? reuse.messages
+          : outbound(chat, system, imgFn, cacheOpts);
         const made = breakdown(chat, system, tools, cacheOpts); // what this request is made of, as it goes out
         this.emit({ type: "thinking", chat: chat.id });
         reply = await this._patient(chat, { model, messages, tools,
@@ -571,7 +589,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // An idle (>12h) or small (<15k tok) Assist session that answers 502 is carried over immediately without a 6-12s retry.
     const fastFail = (/** @type {any} */ p) => p.kind === "stateful"
       && (Date.now() - (chat.assist?.usedAt || 0) >= 12 * 3600_000 || estimateMessages(chat.messages) < 15_000);
-    const send = (/** @type {any} */ p) => this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p), signal });
+    const send = (/** @type {any} */ p) => this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p), noUncertainRetry: p.kind === "stateful", signal });
     this.emit({ type: "thinking", chat: chat.id, assistKind: plan.kind });
     /** @type {any} */
     let reply;
@@ -585,9 +603,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     try {
       reply = await send(plan);
     } catch (error) {
-      if (!(plan.kind === "stateful" && /** @type {any} */ (error)?.status === 502)) { cut(error); throw error; }
-      this.emit({ type: "assist", chat: chat.id, kind: "ended", chars: 0, note: "the session ended (HTTP 502): carrying the conversation over" });
-      chat.assist = { lost: true, why: "ended", since: Date.now() };
+      const err = /** @type {any} */ (error);
+      const uncertainSession = plan.kind === "stateful" && err?.transient && err?.uncertain
+        && !err?.exhausted && !signal.aborted && chat.messages.length === before;
+      if (!(plan.kind === "stateful" && (err?.status === 502 || uncertainSession))) { cut(error); throw error; }
+      const why = err?.status === 502 ? "ended" : "uncertain";
+      this.emit({ type: "assist", chat: chat.id, kind: "ended", chars: 0,
+        note: err?.status === 502 ? "the session ended (HTTP 502): carrying the conversation over" : "the session connection reset before reply: carrying the conversation over" });
+      chat.assist = { lost: true, why, since: Date.now() };
       plan = sessionPlan(chat, model, settings, context, resultText);
       try { reply = await send(plan); } catch (again) { cut(again); throw again; }
     }
@@ -653,10 +676,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const failedFiles = new Set();
     /** @type {Stored[]} */
     const added = [];
+    let batchDirty = false;
     let batchChars = 0;
     const settings = this.settings();
     const assistLane = laneOf(modelOf(chat, settings), settings) === "assist";
-    const preservePrefix = settings.cacheDiscount === "on";
+    const preservePrefix = epochCacheSettings(chat, settings).cacheDiscount === "on";
     const batchLimit = (assistLane ? ASSIST_BATCH_RESULT_CHARS : preservePrefix ? CACHED_BATCH_RESULT_CHARS : MAX_BATCH_RESULT_CHARS) / Math.max(1, chat.tokenRatio || 1);
     const resultCap = !assistLane && preservePrefix ? CACHED_RESULT_CHARS : MAX_RESULT_CHARS;
     // Several edits and writes in a reply: their files' problems are checked once, together, after the last of them.
@@ -770,7 +794,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           ...(result.change ? { change: result.change } : {}) } };
       chat.messages.push(message);
       added.push(message);
-      await this._save(chat);
+      // Save immediately after file mutations (so Undo survives a crash) or abort; coalesce read-only batch saves.
+      if (result.change || signal.aborted) { await this._save(chat); batchDirty = false; }
+      else batchDirty = true;
       this.emit({ type: "message", chat: chat.id });
     }
     // A file's problems still waiting (its later change failed or didn't run) go with its last edit or write that ran.
@@ -789,20 +815,20 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       settled = true;
     }
     if (settled) {
-      await this._save(chat);
+      batchDirty = true;
       this.emit({ type: "message", chat: chat.id });
     }
     // A file read/outlined/checked again, overwritten whole, or edited after a miss: cut stale earlier copies on
     // uncached gateways. When prompt caching is active, leave earlier messages untouched so the KV prefix cache stays hot.
-    const preserveNow = this.settings().cacheDiscount === "on";
-    if (!preserveNow && added.some((m) => SUPERSEDE_TOOLS.has(m.meta?.name) && !m.meta.failed) && supersedeReads(chat)) await this._save(chat);
+    const preserveNow = epochCacheSettings(chat, this.settings()).cacheDiscount === "on";
+    if (!preserveNow && added.some((m) => SUPERSEDE_TOOLS.has(m.meta?.name) && !m.meta.failed) && supersedeReads(chat)) batchDirty = true;
     // Notes ride on the last result: the step limit near, and anything you typed meanwhile.
     const last = added[added.length - 1];
     if (last && unread) {
       // Kept beside the result, not in it: the Assist rendering says it after the results (assistOutbound).
       last.meta.unread = unread;
       last.meta.summary += " · a later request couldn't be used, and wasn't run";
-      await this._save(chat);
+      batchDirty = true;
     }
     if (last) {
       const notes = [];
@@ -821,9 +847,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
       if (notes.length) {
         last.content += "\n\n" + notes.join("\n\n");
-        await this._save(chat);
+        batchDirty = true;
       }
     }
+    if (batchDirty) await this._save(chat);
   }
 
   /**
@@ -923,20 +950,50 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let uncertainTried = false;
     let emptyTried = false;
     for (;;) {
-      let shown = "";
+      /** @type {string[]} */
+      const shownChunks = [];
+      let shownLen = 0;
+      const getShown = () => (shownChunks.length <= 1 ? (shownChunks[0] || "") : (shownChunks.splice(0, shownChunks.length, shownChunks.join("")), shownChunks[0]));
       let told = 0;
-      let visible = "";
+      let visibleLen = 0;
+      let heldBack = "";
+      let recentTail = "";
+      let cutFound = false;
       try {
         return await this.client.reply({ ...request, onText: (/** @type {string} */ text) => {
-          shown += text;
+          shownChunks.push(text);
+          shownLen += text.length;
           if (side) return;
           if (!request.assist) { this.emit({ type: "delta", chat: chat.id, text }); return; }
           // An Assist reply streams its tool requests as text: only the words before them are shown.
-          const now = visibleText(shown, true);
-          if (now.length > visible.length && now.startsWith(visible)) { this.emit({ type: "delta", chat: chat.id, text: now.slice(visible.length) }); visible = now; }
+          // Fast-path O(1) streaming: scan only a rolling tail unless a fence (``) or bare JSON opener appears,
+          // and stop scanning once a tool request cut is found.
+          if (!cutFound) {
+            const scan = recentTail + text;
+            recentTail = scan.length > 160 ? scan.slice(-160) : scan;
+            const maybeTrigger = scan.includes("``") || /(?:^|\n)[ \t]*\{/.test(scan);
+            if (!maybeTrigger) {
+              const combined = heldBack + text;
+              const trail = /`{1,3}$/.exec(combined);
+              const out = trail ? combined.slice(0, trail.index) : combined;
+              heldBack = trail ? trail[0] : "";
+              if (out) { visibleLen += out.length; this.emit({ type: "delta", chat: chat.id, text: out }); }
+            } else {
+              const full = getShown();
+              const now = visibleText(full, true);
+              if (now.length > visibleLen) {
+                const diff = now.slice(visibleLen);
+                visibleLen = now.length;
+                this.emit({ type: "delta", chat: chat.id, text: diff });
+              }
+              heldBack = full.slice(visibleLen).match(/^`{1,3}$/)?.[0] || "";
+              // Real tool cut found (not merely 1–3 held-back trailing backticks): stop scanning visibleText.
+              if (visibleText(full, false).length < full.trimEnd().length) cutFound = true;
+            }
+          }
           // The requests themselves aren't shown: the panel says which one is being written, and how far it's got.
-          if (shown.length > visible.length && Date.now() - told >= DRAFTING_EVERY_MS) {
-            const calls = draftingRequests(shown);
+          if (shownLen > visibleLen && Date.now() - told >= DRAFTING_EVERY_MS) {
+            const calls = draftingRequests(getShown());
             if (calls.length) { told = Date.now(); this.emit({ type: "drafting", chat: chat.id, calls }); }
           }
         }, onCalls: (/** @type {{name: string, chars: number, path: string}[]} */ calls) => {
@@ -952,7 +1009,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const e = /** @type {any} */ (error);
         if (e.usage) this._spend(chat, e.usage, e.credits, !!request.assist, !!side); // an empty reply was still billed (an Assist one is free, as ever)
         const stopped = error instanceof Cancelled || request.signal.aborted;
-        const partial = e.partial || shown;
+        const partial = e.partial || getShown();
         if (partial && !side) {
           chat.messages.push(request.assist ? { role: "assistant", content: visibleText(partial), meta: { incomplete: true, lane: "assist", raw: partial } }
             : { role: "assistant", content: partial, meta: { incomplete: true } });
@@ -988,7 +1045,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    */
   _resolvePrefix(chat, liveSystem, settings) {
     const c = /** @type {any} */ (chat);
-    const preservePrefix = settings.cacheDiscount === "on";
+    const ec = epochCacheSettings(chat, settings);
+    const preservePrefix = ec.cacheDiscount === "on";
     const liveReadOnly = !!settings.readOnly;
     const liveHasDocs = settings.hasDocs !== false;
     const liveHasGit = settings.hasGit !== false;
@@ -1005,14 +1063,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       && !(liveHasDocs && !p.hasDocs)
       && chat.messages.length > epoch;
     if (!valid) {
-      c.cachePrefix = { epoch, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, system: liveSystem, liveHash: hashText(liveSystem) };
+      c.cachePrefix = { epoch, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, system: liveSystem, liveHash: hashText(liveSystem), compactAt: settings.compactAt };
       return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit), changed: true };
     }
     let changed = false;
-    const liveHash = hashText(liveSystem);
-    if (liveHash !== p.liveHash) {
-      const last = chat.messages[chat.messages.length - 1];
-      if (last && last.role === "user" && !last.meta?.systemUpdate) {
+    const last = chat.messages[chat.messages.length - 1];
+    if (last && last.role === "user" && !last.meta?.systemUpdate) {
+      const liveHash = hashText(liveSystem);
+      if (liveHash !== p.liveHash) {
         const delta = systemDelta(p.liveText ?? p.system, liveSystem);
         p.liveHash = liveHash;
         if (liveSystem === p.system) delete p.liveText;
@@ -1053,7 +1111,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * If the summary request fails, the chat goes on as it is: compaction only saves tokens.
    * With `force` (/compact) it runs whatever the size, keeps nothing word for word, and can be told what to keep.
    * @param {Chat} chat @param {AbortSignal} signal @param {number} limit
-   * @param {{force?: boolean, focus?: string, summariser?: string, system?: string}} [options]
+   * @param {{force?: boolean, focus?: string, summariser?: string, system?: string, imageUrl?: (image: any) => string | null, reuse?: {messages?: any[], system?: string, cacheDiscount?: string | null}}} [options]
    * @returns {Promise<"done" | "skipped" | "nothing" | "failed">}
    */
   async _compactIfDue(chat, signal, limit, options = {}) {
@@ -1062,18 +1120,31 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const assistLane = laneOf(modelOf(chat, settings), settings) === "assist";
     if (assistLane && !force) return "skipped";
     const ratio = chat.tokenRatio || 1;
-    const cacheOpts = { cacheDiscount: settings.cacheDiscount };
-    const preservePrefix = settings.cacheDiscount === "on";
-    const liveSystem = options.system ?? (!assistLane ? await this.host.systemPrompt(chat) : "");
-    const effective = !assistLane ? pinnedPrefixOf(chat, liveSystem, settings) : null;
+    const ec = epochCacheSettings(chat, settings);
+    const compactAt = ec.compactAt;
+    const cacheOpts = { cacheDiscount: ec.cacheDiscount };
+    const preservePrefix = ec.cacheDiscount === "on";
+    const effectivePre = !assistLane ? pinnedPrefixOf(chat, "", settings) : null;
+    const liveSystem = options.system !== undefined ? options.system
+      : (!assistLane && !effectivePre?.pinned ? await this.host.systemPrompt(chat) : "");
+    const effective = !assistLane ? (effectivePre?.pinned ? effectivePre : pinnedPrefixOf(chat, liveSystem, settings)) : null;
     if (!force) {
-      trim(chat, settings.compactAt, cacheOpts);
-      const size = estimateMessages(outbound(chat, effective ? effective.system : liveSystem, undefined, cacheOpts))
+      trim(chat, compactAt, cacheOpts);
+      const sys = effective ? effective.system : liveSystem;
+      const built = outbound(chat, sys, options.imageUrl, options.reuse ? { ...cacheOpts, lockFold: true } : cacheOpts);
+      const size = estimateMessages(built)
         + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false)));
-      if (size * ratio < settings.compactAt) return "skipped";
+      if (size * ratio < compactAt) {
+        if (options.reuse) {
+          options.reuse.messages = built;
+          options.reuse.system = sys;
+          options.reuse.cacheDiscount = cacheOpts.cacheDiscount;
+        }
+        return "skipped";
+      }
     }
     const start = chat.compaction ? chat.compaction.through : 0;
-    const keep = force ? 0 : settings.compactAt / 5 / ratio; // in estimated tokens
+    const keep = force ? 0 : compactAt / 5 / ratio; // in estimated tokens
     let cut = limit;
     let kept = 0;
     for (let index = limit - 1; index > start; index--) {
@@ -1085,7 +1156,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (cut <= start) return force ? "nothing" : "skipped";
     // Summarising a sliver (a warm-up turn before a huge one) costs a request and saves nothing.
     const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, !preservePrefix), 0) * ratio;
-    if (!force && summarisable < settings.compactAt * MIN_COMPACT_SHARE) return "skipped";
+    if (!force && summarisable < compactAt * MIN_COMPACT_SHARE) return "skipped";
     // A summary that failed isn't asked for again before every step of the same task: once per task and model.
     const attempt = `${start}:${cut}:${limit}:${modelOf(chat, settings)}`;
     const failed = (this._compactFailed ??= new Map());
@@ -1096,7 +1167,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let freeSide = assistLane; // what wrote it was an Assist model (free)
     let spent = false;
     try {
-      const rawBudget = Math.floor(settings.compactAt * CHARS_PER_TOKEN * 0.8);
+      const rawBudget = Math.floor(compactAt * CHARS_PER_TOKEN * 0.8);
       const toolBudget = Math.min(rawBudget, 320_000);
       const assistBudget = Math.min(rawBudget, 160_000);
       const askFor = (/** @type {number} */ budget) => {
@@ -1280,7 +1351,7 @@ function isClosedCallTurn(sliced, offset) {
  * detail once its task is over: it's sent again with every step, and costs a quarter as much that way). One that's
  * gone is a line in the text instead. `imageUrl` gives each image's data; the default stands in for them (a size estimate).
  * @param {Chat} chat @param {string} system @param {(image: any) => string | null} [imageUrl]
- * @param {{cacheDiscount?: string | null}} [options]
+ * @param {{cacheDiscount?: string | null, lockFold?: boolean}} [options]
  */
 function outbound(chat, system, imageUrl = () => "", options = {}) {
   const preservePrefix = options?.cacheDiscount === "on";
@@ -1324,8 +1395,11 @@ function outbound(chat, system, imageUrl = () => "", options = {}) {
       if (!message.content && !kept?.length) continue;
       const closed = kept?.length ? isClosedCallTurn(sliced, offset) : true;
       // Unclosed Assist calls (mid-turn or interrupted earlier turn) have no thought_signature; folding them to text
-      // avoids HTTP 400 on strict Tool endpoints without emitting provider-specific sentinel fields.
-      if (!closed && message.meta?.lane === "assist" && kept?.length && !kept.some((/** @type {any} */ c) => c.extra_content)) {
+      // avoids HTTP 400 on strict Tool endpoints without emitting provider-specific sentinel fields. Once sent folded
+      // on the Tool lane (`meta.folded`), keep them folded so a later Tool closing reply never retroactively unfolds them.
+      if (message.meta?.lane === "assist" && kept?.length && !kept.some((/** @type {any} */ c) => c.extra_content)
+        && (message.meta?.folded || !closed)) {
+        if (options?.lockFold && !message.meta?.folded) message.meta = { ...message.meta, folded: true };
         for (const call of kept) foldedAssist.set(call.id, labelOf(call.function.name, argumentsOf(call)));
         const text = message.meta?.raw || [message.content, ...kept.map(requestBlock)].filter(Boolean).join("\n\n");
         out.push({ role: "assistant", content: text });
@@ -1588,10 +1662,16 @@ function removeTurn(chat, index, rest = false) {
       if (chat.messages[at].role === "user" && !chat.messages[at].meta?.resume) { end = at; break; }
     }
   }
-  chat.messages.splice(index, end - index);
+  const removed = chat.messages.splice(index, end - index);
   if (end >= chat.messages.length + (end - index)) delete chat.limitHit; // the last turn went: its pause with it
   const epoch = chat.compaction ? chat.compaction.through : 0;
-  if (chat.messages.length <= epoch) delete /** @type {any} */ (chat).cachePrefix;
+  const c = /** @type {any} */ (chat);
+  if (chat.messages.length <= epoch) delete c.cachePrefix;
+  else if (c.cachePrefix && removed.some((m) => m.meta?.systemUpdate)) {
+    // A removed turn carried a pinned-prefix delta; reset liveHash to the pinned baseline so active changes are re-delivered on the next turn.
+    c.cachePrefix.liveHash = hashText(c.cachePrefix.system);
+    delete c.cachePrefix.liveText;
+  }
   chat.updated = Date.now();
   return String(message.meta?.typed ?? message.content);
 }
@@ -1815,14 +1895,14 @@ function supersedeReads(chat) {
 
 /**
  * Cut older large results to one-line stand-ins once the chat's results pass the budget (sticky).
- * When prompt caching is active (`cacheDiscount === "on"`), trimming is skipped completely so the prompt prefix stays
- * byte-for-byte append-only until compaction (mid-prefix stubs bust the KV cache and cost far more than leaving old
- * results cached). On uncached gateways, earlier tasks' results are cut past KEEP_RESULTS_TOKENS + TRIM_SLACK_TOKENS;
- * this task's stay whole up to IN_TASK_CEILING × compactAt (cutting mid-task caused re-read loops).
+ * When prompt caching is active (`cacheDiscount === "on"`), normal trimming is skipped so the prompt prefix stays
+ * byte-for-byte append-only until compaction — EXCEPT past the last-resort IN_TASK_CEILING × compactAt safety cut
+ * (prevents unrecoverable HTTP 400 context-length loops on runaway single tasks). On uncached gateways, earlier tasks'
+ * results are cut past KEEP_RESULTS_TOKENS + TRIM_SLACK_TOKENS; this task's stay whole up to IN_TASK_CEILING × compactAt.
  * @param {Chat} chat @param {number} [compactAt] @param {{cacheDiscount?: string | null}} [options]
  */
 function trim(chat, compactAt = 100_000, options = {}) {
-  if (options?.cacheDiscount === "on") return false;
+  const cached = options?.cacheDiscount === "on";
   const start = chat.compaction ? chat.compaction.through : 0;
   let latest = chat.messages.length - 1;
   while (latest >= start && chat.messages[latest].role === "tool") latest--;
@@ -1837,13 +1917,13 @@ function trim(chat, compactAt = 100_000, options = {}) {
   const ceiling = compactAt * IN_TASK_CEILING;
   const results = chat.messages.slice(start).filter((m) => m.role === "tool" && !m.meta?.stub);
   const whole = results.reduce((sum, m) => sum + estimate(m.content), 0) * ratio;
-  if (whole <= KEEP_RESULTS_TOKENS + TRIM_SLACK_TOKENS) return false;
+  if (whole <= (cached ? ceiling : KEEP_RESULTS_TOKENS + TRIM_SLACK_TOKENS)) return false;
   let kept = 0;
   let cut = false;
   for (let index = results.length - 1; index >= 0; index--) {
     const message = results[index];
     kept += estimate(message.content) * ratio;
-    const budget = thisTask.has(message) ? ceiling : KEEP_RESULTS_TOKENS;
+    const budget = (cached || thisTask.has(message)) ? ceiling : KEEP_RESULTS_TOKENS;
     const keepLen = message.meta?.keep && String(message.content).endsWith(String(message.meta.keep)) ? String(message.meta.keep).length + 2 : 0;
     if (!fresh.has(message) && kept > budget && message.content.length - keepLen > STUB_MIN_CHARS) {
       message.meta.stub = true;
@@ -1892,6 +1972,8 @@ class CacheDiscount {
     /** @type {{tokens: number, cached: number, remaining: number, bucket: string} | null} */
     this.anchor = null;
     this.counted = { tokens: 0, cached: 0 };
+    /** @type {"on" | "off" | null} hysteresis: 2 consecutive opposing verdicts required to flip an established state */
+    this._pending = null;
     this.reset(saved);
   }
 
@@ -1904,6 +1986,7 @@ class CacheDiscount {
       : null;
     this.anchor = null;
     this.counted = { tokens: 0, cached: 0 };
+    this._pending = null;
   }
 
   /**
@@ -1918,7 +2001,8 @@ class CacheDiscount {
     const used = Number.isFinite(credits.used) && /** @type {number} */ (credits.used) > 0 ? /** @type {number} */ (credits.used) : 0;
     /** @type {{value: "on" | "off", how: string, share: number} | null} */
     let found = null;
-    if (used && cached >= CHECK_CACHED) {
+    const minCached = Math.max(CHECK_CACHED, Math.round(total * CHECK_CACHED_SHARE));
+    if (used && cached >= minCached) {
       const share = discountShare(total, used, cached);
       const value = discountVerdict(share);
       if (value) {
@@ -1950,6 +2034,14 @@ class CacheDiscount {
     }
     if (!found) return null;
     const prev = this.state?.value ?? null;
+    // Hysteresis: require 2 consecutive opposing verdicts before flipping an already-established state.
+    if (prev !== null && found.value !== prev) {
+      if (this._pending !== found.value) {
+        this._pending = found.value;
+        return null;
+      }
+    }
+    this._pending = null;
     this.state = { value: found.value, asOf: new Date().toISOString(), how: found.how, share: found.share };
     return { changed: found.value !== prev, state: this.state };
   }
@@ -2009,6 +2101,27 @@ function systemDelta(previous, live) {
 }
 
 /**
+ * Effective prompt-caching mode and compaction threshold for `chat`'s current compaction epoch.
+ * While `promptCaching` is `"auto"` (or omitted) and an epoch already pinned a warm `cachePrefix`,
+ * keep `"on"` and the epoch's `compactAt` steady until compaction/new-chat so a mid-epoch `"auto"`
+ * verdict flip never unpins message [0], busts the KV cache, or abruptly halves `compactAt`.
+ * An explicit user `"off"` setting still takes effect immediately.
+ * @param {Chat} chat @param {any} settings
+ */
+function epochCacheSettings(chat, settings) {
+  const explicitOff = settings?.promptCaching !== undefined && promptCachingOf(settings.promptCaching) === "off";
+  const epoch = chat.compaction ? chat.compaction.through : 0;
+  const p = /** @type {any} */ (chat).cachePrefix;
+  if (!explicitOff && p && typeof p.system === "string" && p.epoch === epoch && chat.messages.length > epoch) {
+    return {
+      cacheDiscount: "on",
+      compactAt: Number.isFinite(p.compactAt) && p.compactAt > 0 ? p.compactAt : settings?.compactAt,
+    };
+  }
+  return { cacheDiscount: settings?.cacheDiscount ?? null, compactAt: settings?.compactAt };
+}
+
+/**
  * Read-only view of the active pinned prefix (system + tools) for diagnostics, breakdown and compaction checks
  * without mutating `chat`. @param {Chat} chat @param {string} liveSystem @param {any} settings
  */
@@ -2018,7 +2131,7 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
   const liveHasGit = settings?.hasGit !== false;
   const epoch = chat.compaction ? chat.compaction.through : 0;
   const p = /** @type {any} */ (chat).cachePrefix;
-  if (settings?.cacheDiscount === "on" && p && typeof p.system === "string"
+  if (epochCacheSettings(chat, settings).cacheDiscount === "on" && p && typeof p.system === "string"
     && p.epoch === epoch && p.readOnly === liveReadOnly && !(liveHasDocs && !p.hasDocs)
     && chat.messages.length > epoch) {
     return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit), pinned: true };
@@ -2249,10 +2362,13 @@ function sleep(ms, signal) {
 
 /** Max characters kept on pre-compaction tool messages (matches the UI's SHOWN_OUTPUT_CHARS ceiling). */
 const COMPACTED_TOOL_KEEP_CHARS = 6_000;
+/** Max characters kept on pre-compaction tool_call arguments (keeps path/query/label metadata without megabyte write bodies). */
+const COMPACTED_ARG_KEEP_CHARS = 2_048;
 
 /**
- * Cap unreachable tails of pre-compaction tool results and strip pre-compaction thought signatures so
- * multi-compaction chats stay lean on disk. Messages at or after `chat.compaction.through` are never touched.
+ * Cap unreachable tails of pre-compaction tool results, strip pre-compaction thought signatures, drop unreachable
+ * Assist `meta.raw`/`meta.sent`, and slim oversized pre-compaction `tool_calls` arguments so multi-compaction chats
+ * stay lean on disk. Messages at or after `chat.compaction.through` are never touched.
  * @param {any} chat
  */
 function pruneCompacted(chat) {
@@ -2262,19 +2378,38 @@ function pruneCompacted(chat) {
   for (let i = 0; i < limit; i++) {
     const m = chat.messages[i];
     if (!m) continue;
+    if (m.meta && (m.meta.raw !== undefined || m.meta.sent !== undefined)) {
+      delete m.meta.raw;
+      delete m.meta.sent;
+    }
     if (m.role === "tool" && typeof m.content === "string" && m.content.length > COMPACTED_TOOL_KEEP_CHARS) {
       m.content = m.content.slice(0, COMPACTED_TOOL_KEEP_CHARS) + "\n…";
-    } else if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
-      m.tool_calls = m.tool_calls.map((/** @type {any} */ c) => {
-        if (c.extra_content === undefined) return c;
-        const { extra_content: _sig, ...rest } = c;
-        return rest;
-      });
+    } else if (m.role === "assistant") {
+      if (Array.isArray(m.tool_calls) && m.tool_calls.some((/** @type {any} */ c) => c.extra_content !== undefined
+        || (typeof c?.function?.arguments === "string" && c.function.arguments.length > COMPACTED_ARG_KEEP_CHARS))) {
+        m.tool_calls = m.tool_calls.map((/** @type {any} */ c) => {
+          let next = c;
+          if (next.extra_content !== undefined) {
+            const { extra_content: _sig, ...rest } = next;
+            next = rest;
+          }
+          if (typeof next?.function?.arguments === "string" && next.function.arguments.length > COMPACTED_ARG_KEEP_CHARS) {
+            const parsed = parseArguments(next.function.name, next.function.arguments, false).args || {};
+            /** @type {Record<string, any>} */
+            const slim = {};
+            for (const key of ["path", "from", "to", "query", "glob", "name", "find", "base", "copy", "docs"]) {
+              if (parsed[key] !== undefined) slim[key] = parsed[key];
+            }
+            next = { ...next, function: { ...next.function, arguments: JSON.stringify(slim) } };
+          }
+          return next;
+        });
+      }
     }
   }
 }
 
 module.exports = { Engine, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
-  estimateMessages, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
+  estimateMessages, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, epochCacheSettings, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
   KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS, ASSIST_TO_TOOL_TOKENS, CACHED_ASSIST_TO_TOOL_TOKENS,
-  MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS, COMPACTED_TOOL_KEEP_CHARS };
+  MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS, COMPACTED_TOOL_KEEP_CHARS, IN_TASK_CEILING };

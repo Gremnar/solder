@@ -676,3 +676,75 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s1", output: "1\tconst x = 42;" } });
   assert.match(elements.get("transcript").innerHTML, /const x = 42;/, "delivered stepOutput renders inside expanded step");
 });
+
+test("live preview UX: HTML/SVG code blocks get Preview, localhost links route to Integrated Browser, composerBarHtml shows Preview errors & Open localhost", () => {
+  // HTML and SVG fenced blocks get Preview button; JS blocks do not
+  const htmlBlock = panel.markdown("```html\n<h1>Hi</h1>\n```");
+  assert.match(htmlBlock, /<pre class="previewable"><button class="preview-code" data-lang="html"/);
+  const svgBlock = panel.markdown("```svg\n<svg></svg>\n```");
+  assert.match(svgBlock, /<pre class="previewable"><button class="preview-code" data-lang="svg"/);
+  const jsBlock = panel.markdown("```js\nconsole.log(1)\n```");
+  assert.doesNotMatch(jsBlock, /preview-code/);
+
+  // Localhost links (markdown link, bare URL, backticked URL) become data-local-url links; external links stay plain href
+  const md = panel.markdown("Open [app](http://localhost:5173/demo) or http://127.0.0.1:8000/test. Also `http://localhost:3000` and [docs](https://example.com).");
+  assert.match(md, /class="local-link" data-local-url="http:\/\/localhost:5173\/demo"/);
+  assert.match(md, /class="local-link" data-local-url="http:\/\/127\.0\.0\.1:8000\/test"/);
+  assert.match(md, /class="local-link" data-local-url="http:\/\/localhost:3000"[^>]*><code>http:\/\/localhost:3000<\/code>/);
+  assert.match(md, /<a href="https:\/\/example\.com"/);
+
+  // Composer bar shows Open localhost button + Preview error Fix/Explain buttons
+  const errChip = { id: "p1", label: "Preview · index.html · 1 error", preview: true, failed: true, peek: "TypeError: x is null", tokens: 40, byPath: false };
+  const chipHtml = panel.attachmentChipHtml(errChip, { assist: false });
+  assert.match(chipHtml, /class="chip on attached preview terminal-err"/);
+
+  const bar = panel.composerBarHtml({
+    workspace: true, workspaceName: "Solder", folder: "",
+    attachments: [errChip],
+    localhostUrl: { url: "http://localhost:5173/", label: "localhost:5173" },
+    busy: false, readOnly: false,
+  });
+  assert.match(bar, /class="cbar-act open" data-local-url="http:\/\/localhost:5173\/"[^>]*>Open localhost:5173</);
+  assert.match(bar, /data-preview-act="fix" data-preview-id="p1"[^>]*>Fix</);
+  assert.match(bar, /data-preview-act="explain" data-preview-id="p1"[^>]*>Explain</);
+
+  // Read-only hides Fix on Preview error chip while keeping Explain and Open localhost
+  const barRo = panel.composerBarHtml({
+    workspace: true, workspaceName: "Solder", folder: "",
+    attachments: [errChip],
+    localhostUrl: { url: "http://localhost:5173/", label: "localhost:5173" },
+    busy: false, readOnly: true,
+  });
+  assert.doesNotMatch(barRo, /data-preview-act="fix"/);
+  assert.match(barRo, /data-preview-act="explain"/);
+  assert.match(barRo, /data-local-url="http:\/\/localhost:5173\/"/);
+});
+
+test("Phase 1 webview perf: stepped visibleWindow prevents per-step DOM churn and splitCompletedBlocks isolates streaming tail", () => {
+  const makeItems = (/** @type {number} */ n) => Array.from({ length: n }, (_, i) => ({
+    kind: i % 2 === 0 ? "user" : "answer", key: `k${i}`, text: `msg ${i}`, chips: [],
+  }));
+  // Window start aligns to WINDOW_STRIDE (20): adding 1..19 items preserves the exact same first key!
+  const w100 = panel.visibleWindow(makeItems(100), 0);
+  const w101 = panel.visibleWindow(makeItems(101), 0);
+  const w119 = panel.visibleWindow(makeItems(119), 0);
+  const w120 = panel.visibleWindow(makeItems(120), 0);
+  assert.equal(w100.slice[0].key, "k60");
+  assert.equal(w101.slice[0].key, "k60", "appending 1 item keeps exact window start");
+  assert.equal(w119.slice[0].key, "k60", "appending 19 items still keeps exact window start");
+  assert.equal(w120.slice[0].key, "k80", "20th item steps window cleanly by 20");
+
+  // splitCompletedBlocks commits finished paragraphs and keeps open fenced code block in tail.
+  const s1 = "First paragraph.\n\nSecond paragraph.\n\nDrafting line";
+  const idx1 = panel.splitCompletedBlocks(s1);
+  assert.equal(s1.slice(0, idx1), "First paragraph.\n\nSecond paragraph.\n\n");
+  assert.equal(s1.slice(idx1), "Drafting line");
+  const sFence = "Intro.\n\n```js\nconst x = 1;\n\nconst y = 2;";
+  const idxFence = panel.splitCompletedBlocks(sFence);
+  assert.equal(sFence.slice(0, idxFence), "Intro.\n\n");
+  assert.match(sFence.slice(idxFence), /^```js/);
+  const sClosed = "Intro.\n\n```js\nconst x = 1;\n```\n\nAfter";
+  const idxClosed = panel.splitCompletedBlocks(sClosed);
+  assert.equal(sClosed.slice(0, idxClosed), "Intro.\n\n```js\nconst x = 1;\n```\n\n");
+  assert.equal(sClosed.slice(idxClosed), "After");
+});

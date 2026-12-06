@@ -5,7 +5,7 @@
  * API key (secret storage) and the docs index's state, so the everyday ones are a click away.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway, isConfigured } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, isConfigured } = require("./config.js");
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
@@ -134,11 +134,12 @@ class SettingsScreen {
       scratchFolder: String(config.get("scratchFolder", "") || ""),
       scratchDefault: path.join(this.context.globalStorageUri.fsPath, "scratch"),
       notifyWhenAway: notifyWhenAway() ? "on" : "off",
+      autoPreview: autoPreview() ? "on" : "off",
       // What the organisation enforces: those fields are shown locked.
       locked: Object.fromEntries([["endpoint", "endpoint"], ["model", "model"], ["effort", "effort"], ["rules", "rules"], ["instructionFiles", "instructionFiles"],
         ["promptCaching", "promptCaching"], ["compactAt", "compactAtTokens"], ["maxRounds", "maxRounds"], ["assistMaxRounds", "assistMaxRounds"], ["assistCarryTokens", "assistCarryTokens"], ["docsSearch", "docsSearch"], ["embeddingModel", "embeddingModel"], ["embedBudget", "embedDailyBudget"], ["embedRate", "embedTokensPerMinute"], ["embeddingsCache", "embeddingsCache"], ["modelFilter", "modelFilter"],
         ["toolModels", "toolModels"], ["assistSessionBlock", "assistSessionBlock"], ["kinds", "assistModels"], ["storageLimit", "storageLimitGB"], ["scratchFolder", "scratchFolder"],
-        ["access", "readOnly"], ["notifyWhenAway", "notifyWhenAway"]]
+        ["access", "readOnly"], ["notifyWhenAway", "notifyWhenAway"], ["autoPreview", "autoPreview"]]
         .map(([field, name]) => [field, policy.locked(name)])),
       orgDocs: policy.orgDocs(), docsLocked: policy.locked("docsFolders"), orgRules: policy.orgRules, policyError: policy.error,
       version: String(this.context.extension?.packageJSON?.version ?? ""),
@@ -282,6 +283,8 @@ class SettingsScreen {
           await save("scratchFolder", raw, field);
         } else if (field === "notifyWhenAway" && ["on", "off"].includes(value)) {
           await save("notifyWhenAway", value === "on", field);
+        } else if (field === "autoPreview" && ["on", "off"].includes(value)) {
+          await save("autoPreview", value === "on", field);
         }
         return;
       }

@@ -974,11 +974,69 @@ const sha = (text) => crypto.createHash("sha256").update(text).digest("hex");
 /** A fingerprint for the log: never the session id or token itself. @param {string} text */
 const fp = (text) => sha(String(text || "")).slice(0, 8);
 
-/** The first `count` stored messages, as one hash: any rewrite of them (compaction, a fork, a Tool-lane reply) shows. @param {any[]} messages @param {number} count */
+/** @type {WeakMap<any[], {count: number, hashObj: any, digest: string, snaps: {m: any, role: any, body: any, tid: any, calls: any[] | null}[]}>} */
+const _prefixHashCache = new WeakMap();
+
+/** Snapshot the exact references canonicalOf(m) depends on for O(1) identity validation. @param {any} m */
+function messageSnap(m) {
+  const body = m.role === "user" ? (m.meta?.sent ?? m.content) : m.role === "assistant" ? (m.meta?.raw ?? m.content) : m.content;
+  const tc = m.tool_calls;
+  const calls = Array.isArray(tc) && tc.length ? tc.map((/** @type {any} */ c) => [c.id, c.function?.name, c.function?.arguments]) : null;
+  return { m, role: m.role, body, tid: m.tool_call_id || "", calls };
+}
+
+/** @param {{m: any, role: any, body: any, tid: any, calls: any[] | null}} snap @param {any} m */
+function snapMatches(snap, m) {
+  if (snap.m !== m || snap.role !== m.role || snap.tid !== (m.tool_call_id || "")) return false;
+  const body = m.role === "user" ? (m.meta?.sent ?? m.content) : m.role === "assistant" ? (m.meta?.raw ?? m.content) : m.content;
+  if (snap.body !== body) return false;
+  const tc = m.tool_calls;
+  if (!snap.calls) return !(Array.isArray(tc) && tc.length);
+  if (!Array.isArray(tc) || tc.length !== snap.calls.length) return false;
+  for (let k = 0; k < tc.length; k++) {
+    const sc = snap.calls[k];
+    const c = tc[k];
+    if (sc[0] !== c.id || sc[1] !== c.function?.name || sc[2] !== c.function?.arguments) return false;
+  }
+  return true;
+}
+
+/**
+ * The first `count` stored messages, as one hash: any rewrite of them (compaction, a fork, a Tool-lane reply) shows.
+ * Incrementally extends a cached SHA-256 state when earlier messages are untouched (bit-for-bit identical digest).
+ * @param {any[]} messages @param {number} count
+ */
 function prefixHash(messages, count) {
+  const cached = Array.isArray(messages) ? _prefixHashCache.get(messages) : null;
+  if (cached && cached.count <= count) {
+    let ok = true;
+    for (let i = 0; i < cached.count; i++) {
+      if (!snapMatches(cached.snaps[i], messages[i])) { ok = false; break; }
+    }
+    if (ok) {
+      if (count === cached.count) return cached.digest;
+      const hash = cached.hashObj.copy();
+      const snaps = cached.snaps.slice();
+      for (let i = cached.count; i < count; i++) {
+        hash.update(canonicalOf(messages[i]) + "\n");
+        snaps.push(messageSnap(messages[i]));
+      }
+      const nextState = hash.copy();
+      const digest = hash.digest("hex");
+      _prefixHashCache.set(messages, { count, hashObj: nextState, digest, snaps });
+      return digest;
+    }
+  }
   const hash = crypto.createHash("sha256");
-  for (let i = 0; i < count; i++) hash.update(canonicalOf(messages[i]) + "\n");
-  return hash.digest("hex");
+  const snaps = [];
+  for (let i = 0; i < count; i++) {
+    hash.update(canonicalOf(messages[i]) + "\n");
+    snaps.push(messageSnap(messages[i]));
+  }
+  const nextState = hash.copy();
+  const digest = hash.digest("hex");
+  if (Array.isArray(messages)) _prefixHashCache.set(messages, { count, hashObj: nextState, digest, snaps });
+  return digest;
 }
 
 /**

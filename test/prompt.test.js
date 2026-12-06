@@ -7,9 +7,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "978026d7af0b5f41";
+const PINNED = "d423a2e2eb07dc8a";
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
@@ -74,6 +74,7 @@ function everything() {
       CONTEXT.image("Pasted image", 1920, 1080), CONTEXT.image("chart.png", 0, 0)],
     selection: { explain: SELECTION.explain, fix: SELECTION.fix, problems: SELECTION.problems(["- line 3: X"]) },
     terminal: { explain: TERMINAL.explain, fix: TERMINAL.fix },
+    preview: { explain: PREVIEW.explain, fix: PREVIEW.fix },
     skill: [SKILL.fromChat, SKILL.about("WHAT"), SKILL.interview],
     texts: filled(TEXTS, SAMPLES, "TEXTS"),
     results: filled(RESULTS, RESULT_SAMPLES, "RESULTS"),

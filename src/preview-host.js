@@ -1,0 +1,423 @@
+// @ts-check
+"use strict";
+/**
+ * VS Code host for Solder's Managed Live Preview webview and Integrated Browser handoff.
+ *
+ * Local renderable files (.html, .htm, .svg) open in one reusable full-bleed VS Code WebviewPanel
+ * with strict local-only CSP, live reload on edits/saves, and JS/console error capture straight
+ * back to Solder's composer. Native editor-title toolbar buttons offer Reload, Open Source,
+ * Send Errors to Solder, and a one-click "Open in Browser" pop-out into VS Code's Integrated Browser.
+ * Running `http://localhost:...` dev-server URLs open directly in VS Code's Integrated Browser.
+ */
+const vscode = require("vscode");
+const fs = require("node:fs");
+const path = require("node:path");
+const { within } = require("./tools.js");
+const {
+  MAX_PREVIEW_ERRORS,
+  isPreviewablePath,
+  isPreviewAssetPath,
+  previewKind,
+  isRenderableSource,
+  isLocalhostUrl,
+  preparePreviewHtml,
+  sanitizePreviewError,
+} = require("./preview.js");
+
+const MAX_PREVIEW_BYTES = 5 * 1024 * 1024;
+const RELOAD_DEBOUNCE_MS = 150;
+const CLEAN_SETTLE_MS = 350;
+
+class PreviewHost {
+  /**
+   * @param {{extensionUri?: vscode.Uri, onErrors?: (info: {full: string, shown: string, errors: any[]}) => void,
+   *          onClean?: (info: {full: string, shown: string}) => void, log?: (line: string) => void}} options
+   */
+  constructor({ extensionUri, onErrors, onClean, log } = {}) {
+    this.extensionUri = extensionUri;
+    this.onErrors = onErrors || (() => {});
+    this.onClean = onClean || (() => {});
+    this.log = log || (() => {});
+    /** @type {vscode.WebviewPanel | null} */
+    this._panel = null;
+    /** @type {{full: string, shown: string, dir: string, kind: "html" | "svg", roots: string[], snippet?: string, errors: any[], token: string, cleanTimer: any} | null} */
+    this._current = null;
+    /** Lowercased full paths whose preview tab the user explicitly closed (muted for auto-open this session). @type {Set<string>} */
+    this._dismissed = new Set();
+    /** @type {any} */
+    this._reloadTimer = null;
+    this._reloadSeq = 0;
+    /** Monotonic open/dispose guard so slow async opens cannot clobber a newer target or revive after dispose. */
+    this._openSeq = 0;
+    this._disposed = false;
+    /** @type {Promise<{openFile: boolean, open: boolean}> | null} */
+    this._browserCaps = null;
+  }
+
+  /** Detect once whether this VS Code build ships Integrated Browser commands. */
+  browserCapabilities() {
+    if (!this._browserCaps) {
+      this._browserCaps = Promise.resolve(vscode.commands.getCommands(true)).then((list) => {
+        const set = new Set(Array.isArray(list) ? list : []);
+        const caps = {
+          openFile: set.has("workbench.action.browser.openFile"),
+          open: set.has("workbench.action.browser.open"),
+        };
+        Promise.resolve(vscode.commands.executeCommand("setContext", "solder.hasIntegratedBrowser", caps.openFile || caps.open)).catch(() => {});
+        return caps;
+      }, () => ({ openFile: false, open: false }));
+    }
+    return this._browserCaps;
+  }
+
+  /** Current previewed file and captured errors, or null when clean/closed. */
+  currentErrors() {
+    if (!this._current || !this._current.errors.length) return null;
+    return { full: this._current.full, shown: this._current.shown, errors: this._current.errors.slice() };
+  }
+
+  /** Current previewed file path ("" when closed or snippet-only). */
+  currentFile() {
+    return this._current?.full || "";
+  }
+
+  /** Read a file asynchronously preferring any live unsaved VS Code text document buffer, enforcing MAX_PREVIEW_BYTES. @param {string} full */
+  async _readSourceAsync(full) {
+    const key = path.resolve(full).toLowerCase();
+    const openDoc = (vscode.workspace.textDocuments || []).find((d) => d.uri.scheme === "file"
+      && path.resolve(d.uri.fsPath).toLowerCase() === key);
+    if (openDoc) {
+      const text = openDoc.getText();
+      return Buffer.byteLength(text, "utf8") <= MAX_PREVIEW_BYTES ? text : null;
+    }
+    const stat = await fs.promises.stat(full);
+    if (!stat.isFile() || stat.size > MAX_PREVIEW_BYTES) return null;
+    return fs.promises.readFile(full, "utf8");
+  }
+
+  /**
+   * Open (or reuse and refresh) Live Preview for a local `.html`, `.htm`, or `.svg` file.
+   * @param {string} fullPath
+   * @param {{shown?: string, focus?: boolean, auto?: boolean, roots?: string[]}} [options]
+   * @returns {Promise<boolean>} true when preview opened or refreshed
+   */
+  async openFile(fullPath, { shown = "", focus = false, auto = false, roots = [] } = {}) {
+    if (this._disposed) return false;
+    const kind = previewKind(fullPath);
+    if (!kind) return false;
+    const full = path.resolve(fullPath);
+    const key = full.toLowerCase();
+    if (auto && this._dismissed.has(key)) return false;
+    if (!auto) this._dismissed.delete(key);
+
+    const seq = ++this._openSeq;
+    let source;
+    try { source = await this._readSourceAsync(full); } catch { return false; }
+    if (this._disposed || seq !== this._openSeq) return false;
+    if (source === null) return false;
+    if (auto && !isRenderableSource(full, source)) return false;
+
+    const dir = path.dirname(full);
+    const validRoots = [];
+    const seen = new Set();
+    for (const candidate of [dir, ...(roots || [])]) {
+      if (!candidate) continue;
+      const resolved = path.resolve(candidate);
+      const rkey = resolved.toLowerCase();
+      if (seen.has(rkey)) continue;
+      try { if (!(await fs.promises.stat(resolved)).isDirectory()) continue; } catch { continue; }
+      seen.add(rkey);
+      validRoots.push(resolved);
+    }
+    if (this._disposed || seq !== this._openSeq) return false;
+
+    await this.browserCapabilities();
+    if (this._disposed || seq !== this._openSeq) return false;
+
+    const prev = this._current;
+    clearTimeout(this._reloadTimer);
+    this._reloadTimer = null;
+    this._clearCleanTimer();
+    if (prev && prev.full && prev.full.toLowerCase() !== key) {
+      this.onClean({ full: prev.full, shown: prev.shown });
+    }
+    const panel = this._ensurePanel(validRoots, focus);
+    const token = String(++this._reloadSeq);
+    this._current = {
+      full,
+      shown: shown || path.basename(full),
+      dir,
+      kind,
+      roots: validRoots,
+      errors: [],
+      token,
+      cleanTimer: null,
+    };
+    this._setContext("solder.previewHasFile", true);
+    this._setContext("solder.previewHasErrors", false);
+    this._render(panel, source);
+    return true;
+  }
+
+  /**
+   * Open Live Preview for a fenced HTML or SVG code snippet directly from chat (no file needed).
+   * @param {string} code @param {string} lang @param {{label?: string}} [options]
+   */
+  async openSnippet(code, lang, { label = "" } = {}) {
+    if (this._disposed) return false;
+    const kind = String(lang || "").trim().toLowerCase() === "svg" ? "svg" : "html";
+    const text = String(code ?? "");
+    if (!text.trim() || Buffer.byteLength(text, "utf8") > MAX_PREVIEW_BYTES) return false;
+    const seq = ++this._openSeq;
+    await this.browserCapabilities();
+    if (this._disposed || seq !== this._openSeq) return false;
+    const prev = this._current;
+    clearTimeout(this._reloadTimer);
+    this._reloadTimer = null;
+    this._clearCleanTimer();
+    if (prev) this.onClean({ full: prev.full, shown: prev.shown });
+    const panel = this._ensurePanel([], true);
+    const token = String(++this._reloadSeq);
+    const shown = label || (kind === "svg" ? "SVG snippet" : "HTML snippet");
+    this._current = { full: "", shown, dir: "", kind, roots: [], snippet: text, errors: [], token, cleanTimer: null };
+    this._setContext("solder.previewHasFile", false);
+    this._setContext("solder.previewHasErrors", false);
+    this._render(panel, text);
+    return true;
+  }
+
+  /**
+   * Called whenever Solder writes/edits a file or the user saves a file in VS Code.
+   * Refreshes an open Live Preview in place when the previewed file or a sibling asset changes,
+   * or proactively opens a newly written renderable HTML/SVG file when `bySolder && autoOpen`.
+   * @param {string} fullPath
+   * @param {{bySolder?: boolean, shown?: string, roots?: string[], autoOpen?: boolean}} [options]
+   */
+  async onFileChanged(fullPath, { bySolder = false, shown = "", roots = [], autoOpen = false } = {}) {
+    if (this._disposed || !fullPath) return false;
+    const full = path.resolve(fullPath);
+    const key = full.toLowerCase();
+
+    if (this._panel && this._current && this._current.full) {
+      const curKey = this._current.full.toLowerCase();
+      if (key === curKey) {
+        this._scheduleReload();
+        return true;
+      }
+      // If Solder wrote/edited a different renderable HTML/SVG file while auto-open is enabled, switch preview to it.
+      if (bySolder && autoOpen && isPreviewablePath(full)) {
+        return this.openFile(full, { shown, focus: false, auto: true, roots });
+      }
+      // Sibling asset change inside the previewed file's folder tree: live-reload in place (narrowed to dir to avoid
+      // reloading on unrelated JS/JSON saves elsewhere in a large workspace).
+      if (isPreviewAssetPath(full) && within(full, this._current.dir)) {
+        this._scheduleReload();
+        return true;
+      }
+      return false;
+    }
+
+    if (bySolder && autoOpen && isPreviewablePath(full)) {
+      return this.openFile(full, { shown, focus: false, auto: true, roots });
+    }
+    return false;
+  }
+
+  /** Reload the active Live Preview tab in place (re-reading from live editor buffer or disk asynchronously). */
+  async reload() {
+    if (this._disposed || !this._panel || !this._current) return false;
+    const target = this._current;
+    const seq = ++this._openSeq;
+    let source = target.snippet ?? null;
+    if (target.full) {
+      try { source = await this._readSourceAsync(target.full); } catch { source = null; }
+      if (this._disposed || seq !== this._openSeq || this._current !== target || !this._panel) return false;
+      if (source === null) return false;
+    }
+    if (source === null) return false;
+    this._clearCleanTimer();
+    target.errors = [];
+    target.token = String(++this._reloadSeq);
+    this._setContext("solder.previewHasErrors", false);
+    this._render(this._panel, source);
+    return true;
+  }
+
+  /** Open the currently previewed file in VS Code's text editor. */
+  async openSource() {
+    if (!this._current?.full) return;
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(this._current.full));
+      await vscode.window.showTextDocument(doc, { preview: false });
+    } catch {
+      vscode.window.showWarningMessage(`Solder: couldn't open ${this._current.shown}.`);
+    }
+  }
+
+  /** Pop the currently previewed file into VS Code's Integrated Browser (or OS browser fallback). */
+  async openCurrentInBrowser() {
+    if (!this._current?.full) return false;
+    return this.openFileInBrowser(this._current.full);
+  }
+
+  /** Open a local HTML/SVG file in VS Code's Integrated Browser (falling back cleanly on older builds). @param {string} fullPath */
+  async openFileInBrowser(fullPath) {
+    const full = path.resolve(fullPath);
+    const uri = vscode.Uri.file(full);
+    const caps = await this.browserCapabilities();
+    try {
+      if (caps.openFile) {
+        await vscode.commands.executeCommand("workbench.action.browser.openFile", uri);
+        return true;
+      }
+      if (caps.open) {
+        await vscode.commands.executeCommand("workbench.action.browser.open", { url: uri.toString(true), openToSide: false });
+        return true;
+      }
+    } catch (error) {
+      this.log(`Integrated Browser openFile fell back: ${error instanceof Error ? error.message : error}`);
+    }
+    return vscode.env.openExternal(uri);
+  }
+
+  /** Open a validated loopback dev-server URL (`http://localhost:...`) in VS Code's Integrated Browser. @param {string} rawUrl */
+  async openLocalhostUrl(rawUrl) {
+    const url = String(rawUrl ?? "").trim();
+    if (!isLocalhostUrl(url)) return false;
+    const caps = await this.browserCapabilities();
+    try {
+      if (caps.open) {
+        await vscode.commands.executeCommand("workbench.action.browser.open", { url, openToSide: true });
+        return true;
+      }
+    } catch (error) {
+      this.log(`Integrated Browser open fell back: ${error instanceof Error ? error.message : error}`);
+    }
+    return vscode.env.openExternal(vscode.Uri.parse(url, true));
+  }
+
+  /** @param {string[]} rootDirs @param {boolean} focus */
+  _ensurePanel(rootDirs, focus) {
+    const uris = rootDirs.map((d) => vscode.Uri.file(d));
+    if (this._panel) {
+      this._panel.webview.options = { enableScripts: true, localResourceRoots: uris };
+      if (focus) this._panel.reveal(undefined, false);
+      return this._panel;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      "solder.preview",
+      "Preview",
+      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: !focus },
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: uris },
+    );
+    if (this.extensionUri) {
+      panel.iconPath = vscode.Uri.joinPath(this.extensionUri, "media", "solder.svg");
+    }
+    panel.webview.onDidReceiveMessage((msg) => this._onMessage(msg));
+    panel.onDidDispose(() => {
+      const was = this._current;
+      this._clearCleanTimer();
+      clearTimeout(this._reloadTimer);
+      this._reloadTimer = null;
+      this._panel = null;
+      this._current = null;
+      this._setContext("solder.previewHasFile", false);
+      this._setContext("solder.previewHasErrors", false);
+      if (was?.full) this._dismissed.add(was.full.toLowerCase());
+    });
+    this._panel = panel;
+    return panel;
+  }
+
+  /** @param {vscode.WebviewPanel} panel @param {string} source */
+  _render(panel, source) {
+    if (!this._current) return;
+    let baseHref = "";
+    if (this._current.dir) {
+      const rawBase = panel.webview.asWebviewUri(vscode.Uri.file(this._current.dir)).toString(true);
+      baseHref = rawBase.endsWith("/") ? rawBase : rawBase + "/";
+    }
+    panel.title = this._title();
+    panel.webview.html = preparePreviewHtml(source, {
+      kind: this._current.kind,
+      baseHref,
+      cspSource: panel.webview.cspSource,
+      reloadToken: this._current.token,
+    });
+  }
+
+  /** @param {any} msg */
+  _onMessage(msg) {
+    if (!this._current || !msg || typeof msg !== "object") return;
+    if (String(msg.token || "") !== this._current.token) return;
+    if (msg.type === "previewReady") {
+      this._clearCleanTimer();
+      const loadToken = this._current.token;
+      this._current.cleanTimer = setTimeout(() => {
+        if (!this._current || this._current.token !== loadToken) return;
+        this._current.cleanTimer = null;
+        if (this._current.errors.length === 0) {
+          this._setContext("solder.previewHasErrors", false);
+          this.onClean({ full: this._current.full, shown: this._current.shown });
+        }
+      }, CLEAN_SETTLE_MS);
+      return;
+    }
+    if (msg.type !== "previewError") return;
+    if (this._current.errors.length >= MAX_PREVIEW_ERRORS) return;
+    const err = sanitizePreviewError(msg);
+    if (!err) return;
+    const dup = this._current.errors.some((e) => e.kind === err.kind && e.message === err.message && e.file === err.file && e.line === err.line);
+    if (dup) return;
+    this._clearCleanTimer();
+    this._current.errors.push(err);
+    this._setContext("solder.previewHasErrors", true);
+    if (this._panel) this._panel.title = this._title();
+    this.onErrors({ full: this._current.full, shown: this._current.shown, errors: this._current.errors.slice() });
+  }
+
+  _title() {
+    if (!this._current) return "Preview";
+    const name = this._current.full ? path.basename(this._current.full) : this._current.shown;
+    const n = this._current.errors.length;
+    return n ? `Preview: ${name} (${n} error${n === 1 ? "" : "s"})` : `Preview: ${name}`;
+  }
+
+  _scheduleReload() {
+    clearTimeout(this._reloadTimer);
+    this._reloadTimer = setTimeout(() => {
+      this._reloadTimer = null;
+      this.reload().catch(() => {});
+    }, RELOAD_DEBOUNCE_MS);
+  }
+
+  _clearCleanTimer() {
+    if (this._current?.cleanTimer) {
+      clearTimeout(this._current.cleanTimer);
+      this._current.cleanTimer = null;
+    }
+  }
+
+  /** @param {string} key @param {boolean} value */
+  _setContext(key, value) {
+    Promise.resolve(vscode.commands.executeCommand("setContext", key, value)).catch(() => {});
+  }
+
+  /** Close the preview tab (used by tests and user reset) without permanently disposing the host. */
+  close() {
+    this._openSeq++;
+    this._clearCleanTimer();
+    clearTimeout(this._reloadTimer);
+    this._reloadTimer = null;
+    this._panel?.dispose();
+    this._panel = null;
+    this._current = null;
+  }
+
+  dispose() {
+    this._disposed = true;
+    this.close();
+  }
+}
+
+module.exports = { PreviewHost };

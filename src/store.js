@@ -312,10 +312,35 @@ class ChatStore {
       if (!(await this.settle(chat))) return;
       await this.write(chat);
     });
-    this.listed = null;
+    this._upsertListed(chat);
     this.saving.set(chat.id, mine);
     mine.finally(() => { if (this.saving.get(chat.id) === mine) this.saving.delete(chat.id); }).catch(() => {});
     return mine;
+  }
+
+  /**
+   * Update an already-cached `this.listed` summary in place on save so subsequent `post()` calls don't rescan the
+   * entire chats directory synchronously on every tool step. Only updates when `this.listed` is already populated.
+   * @param {any} chat @param {string} [stamp]
+   */
+  _upsertListed(chat, stamp) {
+    const summary = {
+      id: chat.id,
+      title: chat.title,
+      updated: chat.updated,
+      pinned: !!chat.pinned,
+      archived: !!chat.archived,
+      home: chat.home ?? "",
+      project: typeof chat.project === "string" ? chat.project : "",
+    };
+    if (stamp) this.summaries.set(chat.id + ".json", { stamp, summary });
+    if (!this.listed) return;
+    const items = this.listed.items;
+    const at = items.findIndex((item) => item.id === chat.id);
+    if (at >= 0) items[at] = summary;
+    else items.push(summary);
+    items.sort((a, b) => b.updated - a.updated);
+    this.lastListed = items;
   }
 
   /** The chat written to its file, once settled. @param {any} chat */
@@ -333,9 +358,9 @@ class ChatStore {
       await fs.promises.rm(temporary, { force: true }).catch(() => {});
       throw error;
     }
-    this.summaries.delete(chat.id + ".json");
-    this.known.set(chat.id, { stamp: stampOf(target) ?? "", hash: sha(text), body, set });
-    this.listed = null;
+    const stamp = stampOf(target) ?? "";
+    this.known.set(chat.id, { stamp, hash: sha(text), body, set });
+    this._upsertListed(chat, stamp);
   }
 
   /**

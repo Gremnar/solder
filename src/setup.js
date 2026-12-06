@@ -30,6 +30,21 @@ class SetupWizard {
     this.view = null;
     /** The tool-calling test (lanes.js), here so a check can stand in for the gateway. */
     this.probe = probeTools;
+    /** Active HTTP check AbortController, aborted immediately when leaving a step or closing setup. @type {AbortController | null} */
+    this._controller = null;
+  }
+
+  /** Abort any in-flight connection/model check. */
+  _abortCheck() {
+    if (this._controller) {
+      this._controller.abort();
+      this._controller = null;
+    }
+  }
+
+  dispose() {
+    this._abortCheck();
+    this.view = null;
   }
 
   /** Whether Solder still needs setting up: no endpoint, or a remote one with no key. */
@@ -42,6 +57,7 @@ class SetupWizard {
 
   /** Start (or restart) at the first step, with what's already set filled in. */
   async start() {
+    this._abortCheck();
     await this.hooks.skillsHome?.(); // your skills folder, ready before the summary counts your skills
     const config = solderSettings();
     const key = await this.key.get();
@@ -57,6 +73,7 @@ class SetupWizard {
 
   /** @param {string} step */
   go(step) {
+    this._abortCheck();
     this.view.step = step;
     this.view.error = "";
     this.view.busy = false;
@@ -68,7 +85,7 @@ class SetupWizard {
     const view = this.view;
     if (!view) return;
     const action = String(message.action || "");
-    if (action === "cancel" || action === "finish") { this.view = null; this.changed(); return; }
+    if (action === "cancel" || action === "finish") { this._abortCheck(); this.view = null; this.changed(); return; }
     if (action === "back") { this.go(view.steps[Math.max(0, view.steps.indexOf(view.step) - 1)]); return; }
     // The step this message came from. A wait below (a save, a check) can end after setup was closed, restarted or
     // taken Back: what comes back then stays with the step that asked, and doesn't move setup on.
@@ -101,12 +118,14 @@ class SetupWizard {
         view.error = "";
         changed();
         try {
+          this._abortCheck();
           const controller = new AbortController();
+          this._controller = controller;
           const timer = setTimeout(() => controller.abort(), CHECK_MS);
           let ids;
           policy.gate();
           try { ids = await new GatewayClient({ endpoint: gateway, apiKey: key }).models(controller.signal); }
-          finally { clearTimeout(timer); }
+          finally { clearTimeout(timer); if (this._controller === controller) this._controller = null; }
           const filter = String(config.get("modelFilter", ""));
           if (filter) {
             try { const pattern = new RegExp(filter, "i"); ids = ids.filter((id) => pattern.test(id)); }
@@ -164,14 +183,16 @@ class SetupWizard {
           changed();
           let calls = true;
           try {
+            this._abortCheck();
             const controller = new AbortController();
+            this._controller = controller;
             const timer = setTimeout(() => controller.abort(), CHECK_MS);
             try {
               policy.gate();
               const endpoint = String(config.get("endpoint", "") || view.endpoint);
               const client = new GatewayClient({ endpoint, apiKey: await this.key.get(endpoint) });
               calls = (await this.probe(client, model, controller.signal)).calls;
-            } finally { clearTimeout(timer); }
+            } finally { clearTimeout(timer); if (this._controller === controller) this._controller = null; }
           } catch { calls = true; } // couldn't tell: as it was
           view.busy = false;
           if (!current()) return; // setup closed, restarted or taken Back meanwhile

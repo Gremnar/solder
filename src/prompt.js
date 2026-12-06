@@ -551,6 +551,12 @@ const TERMINAL = {
   fix: "Fix the error shown in this terminal output with the smallest change that does it, then tell me in a sentence or two what was wrong.",
 };
 
+/** What Live Preview's Fix / Explain buttons send with captured browser console or runtime errors. */
+const PREVIEW = {
+  explain: "Explain these Live Preview browser errors: what happened, why, and what to check or do next. Keep it short.",
+  fix: "Fix the errors shown in Live Preview with the smallest change that does it, then tell me in a sentence or two what was wrong.",
+};
+
 /**
  * /skill: what's sent, as the user's message, to have the model save a skill. Where it goes and how it's written
  * is in the prompt's Skills section (there once the user has a skills folder, which /skill makes sure of first).
@@ -748,4 +754,4 @@ const PROBE = {
   canary: "WREN-12",
 };
 
-module.exports = { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };
+module.exports = { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };

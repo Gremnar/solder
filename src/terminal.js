@@ -23,14 +23,14 @@ const CACHED_HEAD_LINES = 80;
 const CACHED_TAIL_LINES = 200;
 const CACHED_MIDDLE_LINES = 60;
 
-/** High-signal test/compiler/runtime/PowerShell failure patterns for middle-of-log extraction (linear-time, no nested quantifiers). */
-const ERROR_LINE = /^\s*(?:FAIL\b|FAILED\b|✖|✗|×\s|not ok\s+\d+|AssertionError\b|Expected:|Received:|E\s+assert\b|---\s+FAIL:|Error:|ERR!|fatal:|At (?:[A-Za-z]:)?[^:\n]+:\d+ char:\d+|\+?\s*CategoryInfo\s*:|\+?\s*FullyQualifiedErrorId\s*:)|\b(?:error\s+[A-Z]{1,4}\d{3,5}|The term '[^']+' is not recognized|SyntaxError|TypeError|ReferenceError|RangeError|ModuleNotFoundError|ImportError|Build FAILED|Traceback \(most recent call last\)|Unhandled\b|Exception:|FATAL\b|panic:)/;
+/** High-signal test/compiler/runtime/PowerShell failure patterns (tested on trimmed lines; no overlapping whitespace quantifiers). */
+const ERROR_LINE = /^(?:FAIL\b|FAILED\b|✖|✗|×\s|not ok\s+\d+|AssertionError\b|Expected:|Received:|E\s+assert\b|---\s+FAIL:|Error:|ERR!|fatal:|At (?:[A-Za-z]:)?[^:\n]+:\d+ char:\d+|\+\s*(?:CategoryInfo|FullyQualifiedErrorId)\s*:|(?:CategoryInfo|FullyQualifiedErrorId)\s*:)|\b(?:error\s+[A-Z]{1,4}\d{3,5}|The term '[^']+' is not recognized|SyntaxError|TypeError|ReferenceError|RangeError|ModuleNotFoundError|ImportError|Build FAILED|Traceback \(most recent call last\)|Unhandled\b|Exception:|FATAL\b|panic:)/;
 const ZERO_ERRORS = /\b(?:0\s+(?:errors?|failures?|failed)|fail\s+0)\b/i;
 
 /** Whether a cleaned terminal line looks like a test failure, compiler error, or exception header. @param {string} line */
 function isErrorLine(line) {
-  const s = String(line || "");
-  if (!s.trim() || ZERO_ERRORS.test(s)) return false;
+  const s = String(line || "").trim();
+  if (!s || ZERO_ERRORS.test(s)) return false;
   return ERROR_LINE.test(s);
 }
 
@@ -84,16 +84,60 @@ function extractFailureSnippets(middle, maxLines = DEFAULT_MIDDLE_LINES) {
 }
 
 /**
+ * Forward-only linear scanner that removes OSC (`ESC ] ... (BEL | ESC \)`) and DCS/SOS/PM/APC (`ESC [PX^_] ... ESC \`)
+ * escape strings without quadratic backtracking when unterminated escape openers appear in noisy terminal output.
+ * @param {string} s
+ */
+function stripEscapeStrings(s) {
+  if (!s.includes("\x1b")) return s;
+  let out = "";
+  let i = 0;
+  let noMoreST = false;
+  const n = s.length;
+  while (i < n) {
+    const esc = s.indexOf("\x1b", i);
+    if (esc < 0) { out += s.slice(i); break; }
+    out += s.slice(i, esc);
+    const next = esc + 1 < n ? s[esc + 1] : "";
+    if (next === "]") {
+      // OSC: scan forward to BEL (\x07) or ST (ESC \)
+      let j = esc + 2;
+      let closed = -1;
+      while (j < n) {
+        const c = s[j];
+        if (c === "\x07") { closed = j + 1; break; }
+        if (c === "\x1b" && j + 1 < n && s[j + 1] === "\\") { closed = j + 2; break; }
+        if (c === "\x1b") break; // malformed/unterminated OSC before another escape
+        j++;
+      }
+      if (closed >= 0) { i = closed; continue; }
+      out += "\x1b";
+      i = esc + 1;
+      continue;
+    }
+    if (next === "P" || next === "X" || next === "^" || next === "_") {
+      if (!noMoreST) {
+        const st = s.indexOf("\x1b\\", esc + 2);
+        if (st >= 0) { i = st + 2; continue; }
+        noMoreST = true;
+      }
+      out += "\x1b";
+      i = esc + 1;
+      continue;
+    }
+    out += "\x1b";
+    i = esc + 1;
+  }
+  return out;
+}
+
+/**
  * Strip ANSI / VT100 / VS Code shell-integration escape sequences, resolve bare carriage-return
  * overwrites (progress bars), and drop remaining control characters except newline and tab.
  * @param {string} raw
  */
 function stripAnsi(raw) {
-  let text = String(raw ?? "");
-  // OSC sequences: ESC ] ... (BEL | ESC \) — covers VS Code's 633;* shell integration markers.
-  text = text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
-  // DCS / SOS / PM / APC strings: ESC [PX^_] ... ESC \
-  text = text.replace(/\x1b[PX^_][\s\S]*?\x1b\\/g, "");
+  let text = stripEscapeStrings(String(raw ?? ""));
   // CSI sequences: ESC [ params intermediates final
   text = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
   // 2-byte ESC sequences (charset, keypad, etc.)
@@ -317,9 +361,10 @@ function cleanCommandLine(raw, { confidence = 2, cwd = "" } = {}) {
 /**
  * Parse text returned by VS Code's `copyLastCommandAndLastCommandOutput` (or `copyLastCommandOutput`) into a clean
  * `{ command, output }` pair, stripping duplicated echoed prompt/command header lines.
- * @param {string} raw @param {{command?: string, cwd?: string}} [options]
+ * When `outputOnly` is true (from `copyLastCommandOutput`), preserves prompt-shaped output lines unless they echo `command`.
+ * @param {string} raw @param {{command?: string, cwd?: string, outputOnly?: boolean}} [options]
  */
-function parseBufferCapture(raw, { command = "", cwd = "" } = {}) {
+function parseBufferCapture(raw, { command = "", cwd = "", outputOnly = false } = {}) {
   const cleaned = stripAnsi(raw);
   const lines = cleaned.split("\n");
   let start = 0;
@@ -330,6 +375,15 @@ function parseBufferCapture(raw, { command = "", cwd = "" } = {}) {
   if (!kept.length) return { command: String(command || "").trim(), output: "" };
 
   let cmd = String(command || "").trim();
+  if (outputOnly) {
+    let idx = 0;
+    if (cmd) {
+      const firstTrim = kept[0].trim();
+      const firstNoPrompt = stripShellPrompt(firstTrim, cwd).trim();
+      if (firstTrim === cmd || firstNoPrompt === cmd) idx = 1;
+    }
+    return { command: cmd, output: kept.slice(idx).join("\n").trim() };
+  }
   let idx = 0;
 
   // Single-line buffer capture (e.g. non-rich PowerShell where output got glued into the command line).

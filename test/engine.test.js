@@ -1487,14 +1487,18 @@ test("CacheDiscount live detection (single complete reply, streamed stretch, con
   assert.equal(discountVerdict(0.05), "off");
   assert.equal(discountVerdict(0.35), null);
 
-  // 1. Single complete reply with per-request `used` header detects "on" and "off" immediately.
+  // 1. Single complete reply with per-request `used` header detects initial state, requires >=10k & >=20% cached, and needs 2 opposing samples to flip.
   const single = new CacheDiscount();
   assert.equal(single.record(10_000, 1_500, { bucket: "tokens-day", remaining: 990_000, used: 10_000 }), null, "below CHECK_CACHED is inconclusive");
-  const off = single.record(20_000, 15_000, { bucket: "tokens-day", remaining: 970_000, used: 20_000 });
+  assert.equal(single.record(80_000, 10_000, { bucket: "tokens-day", remaining: 910_000, used: 80_000 }), null, "below 20% cached share is inconclusive");
+  const off = single.record(20_000, 15_000, { bucket: "tokens-day", remaining: 890_000, used: 20_000 });
   assert.equal(off?.changed, true);
   assert.equal(off?.state.value, "off");
-  const on = single.record(20_000, 15_000, { bucket: "tokens-day", remaining: 963_500, used: 6_500 });
-  assert.equal(on?.changed, true);
+  const blip = single.record(20_000, 15_000, { bucket: "tokens-day", remaining: 883_500, used: 6_500 });
+  assert.equal(blip, null, "single opposing sample does not flip established state (hysteresis)");
+  assert.equal(single.state?.value, "off");
+  const on = single.record(20_000, 15_000, { bucket: "tokens-day", remaining: 877_000, used: 6_500 });
+  assert.equal(on?.changed, true, "second consecutive opposing sample confirms flip");
   assert.equal(on?.state.value, "on");
 
   // 2. Streamed stretch (no `used` header: headers show allowance BEFORE each reply).
@@ -2007,4 +2011,133 @@ test("pruneCompacted caps unreachable pre-compaction tool tails and strips old e
   // Active-epoch messages (4..7) stay byte-for-byte untouched for prompt caching.
   assert.equal(chat.messages[6].content, bigAfter, "active-epoch tool result untouched");
   assert.deepEqual(chat.messages[5].tool_calls[0].extra_content, sig, "active-epoch thought signature preserved");
+});
+
+test("Phase 1 & 3 hardening: cached IN_TASK_CEILING trim, per-epoch cache pinning, pruneCompacted args/raw, removeTurn liveHash reset, locked Assist fold, mid-turn systemPrompt skip, and incremental prefixHash", async () => {
+  const { pruneCompacted, epochCacheSettings, pinnedPrefixOf, removeTurn, IN_TASK_CEILING } = require("../src/engine.js");
+  const { prefixHash } = require("../src/assist.js");
+  const { GatewayError } = require("../src/gateway.js");
+  const { systemPrompt } = require("../src/prompt.js");
+
+  // 1. Cached trim() skips normal 60k history, but still triggers last-resort stubbing past IN_TASK_CEILING * compactAt.
+  const runaway = Engine.newChat();
+  const giant = "X".repeat(200_000); // ~50k tokens each -> 250k across 5 results (> 2 * 100k ceiling)
+  runaway.messages.push(
+    { role: "user", content: "huge task" },
+    { role: "assistant", content: "", tool_calls: [1, 2, 3].map((n) => ({ id: `g${n}`, type: "function", function: { name: "read_file", arguments: `{"path":"f${n}.js"}` } })) },
+    ...[1, 2, 3].map((n) => ({ role: "tool", tool_call_id: `g${n}`, content: giant, meta: { name: "read_file", summary: `Read f${n}.js` } })),
+    { role: "assistant", content: "", tool_calls: [{ id: "g4", type: "function", function: { name: "read_file", arguments: '{"path":"f4.js"}' } }] },
+    { role: "tool", tool_call_id: "g4", content: giant, meta: { name: "read_file", summary: "Read f4.js" } },
+    { role: "assistant", content: "", tool_calls: [{ id: "g5", type: "function", function: { name: "read_file", arguments: '{"path":"f5.js"}' } }] },
+    { role: "tool", tool_call_id: "g5", content: giant, meta: { name: "read_file", summary: "Read f5.js" } },
+  );
+  assert.equal(IN_TASK_CEILING, 2);
+  assert.equal(trim(runaway, 225_000, { cacheDiscount: "on" }), false, "250k stays under 450k cached ceiling");
+  assert.equal(trim(runaway, 100_000, { cacheDiscount: "on" }), true, "250k exceeds 200k ceiling -> last-resort trim engages");
+  assert.equal(runaway.messages.find((m) => m.tool_call_id === "g1").meta.stub, true, "oldest non-fresh result stubbed");
+  assert.equal(runaway.messages.find((m) => m.tool_call_id === "g5").meta.stub, undefined, "freshest result kept");
+
+  // 2. Per-epoch pinning: mid-epoch "auto" flip to "off" keeps pinned epoch on + compactAt, while explicit "off" unpins.
+  const epChat = Engine.newChat();
+  epChat.messages.push({ role: "user", content: "hi" });
+  /** @type {any} */ (epChat).cachePrefix = { epoch: 0, readOnly: false, hasDocs: true, hasGit: true, system: "SYS", liveHash: "h", compactAt: 225_000 };
+  assert.deepEqual(epochCacheSettings(epChat, { promptCaching: "auto", cacheDiscount: "off", compactAt: 100_000 }),
+    { cacheDiscount: "on", compactAt: 225_000 }, "auto flip mid-epoch preserves pinned mode & compactAt");
+  assert.deepEqual(epochCacheSettings(epChat, { promptCaching: "off", cacheDiscount: "off", compactAt: 100_000 }),
+    { cacheDiscount: "off", compactAt: 100_000 }, "explicit user off takes effect immediately");
+
+  // 3. pruneCompacted slims oversized pre-compaction write_file args (>2KB) to { path } and drops meta.raw/meta.sent.
+  const pChat = Engine.newChat();
+  pChat.messages.push(
+    { role: "user", content: "write big", meta: { sent: "huge sent blob" } },
+    { role: "assistant", content: "ok", meta: { raw: "huge raw blob" }, tool_calls: [
+      { id: "w1", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "src/app.js", content: "A".repeat(10_000) }) } },
+    ] },
+    { role: "tool", tool_call_id: "w1", content: "Wrote src/app.js." },
+    { role: "assistant", content: "done" },
+    { role: "user", content: "active" },
+  );
+  pChat.compaction = { through: 4, summary: "Recap" };
+  pruneCompacted(pChat);
+  assert.equal(pChat.messages[0].meta.sent, undefined);
+  assert.equal(pChat.messages[1].meta.raw, undefined);
+  assert.deepEqual(JSON.parse(pChat.messages[1].tool_calls[0].function.arguments), { path: "src/app.js" });
+
+  // 4. removeTurn resets cachePrefix.liveHash when removing a turn that carried meta.systemUpdate, AND mid-turn steps skip systemPrompt().
+  let sysCalls = 0;
+  let liveRule = "Rule A";
+  const host = fakeHost({ tools: { read_file: () => ({ output: "1\tok", summary: "Read a.js" }) } });
+  host.systemPrompt = async () => { sysCalls++; return systemPrompt({ workspace: "C:\\w", rules: liveRule }); };
+  const sentReqs = [];
+  const client = {
+    async reply(req) {
+      sentReqs.push(JSON.parse(JSON.stringify(req.messages)));
+      if (sentReqs.length === 1) return { content: "", calls: [call("r1", "read_file", { path: "a.js" })], finishReason: "tool_calls", usage: { prompt_tokens: 500, completion_tokens: 10, total_tokens: 510 }, credits: null };
+      return { content: "Answer.", calls: [], finishReason: "stop", usage: { prompt_tokens: 600, completion_tokens: 10, total_tokens: 610 }, credits: null };
+    },
+  };
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  const eng = new Engine({ client, host, retryDelays: [0], now: () => new Date(2026, 10, 4, 14, 5),
+    settings: () => ({ model: "m", compactAt: 225_000, maxRounds: 10, cacheDiscount: "on" }), onEvent: () => {} });
+  await eng.ask(chat, "turn 1"); // 2 steps: step 1 calls systemPrompt(), step 2 skips it!
+  assert.equal(sysCalls, 1, "mid-turn cached step skipped redundant host.systemPrompt() call");
+  liveRule = "Rule B";
+  await eng.ask(chat, "turn 2"); // delivers Rule B via meta.systemUpdate
+  const turn2Idx = chat.messages.findIndex((m) => m.role === "user" && m.meta?.typed === "turn 2");
+  assert.ok(chat.messages[turn2Idx].meta?.systemUpdate, "turn 2 received systemUpdate");
+  removeTurn(chat, turn2Idx, true);
+  assert.ok(pinnedPrefixOf(chat, "", { cacheDiscount: "on" }).pinned, "cachePrefix survives removing turn 2");
+  await eng.ask(chat, "turn 2 retry"); // must re-deliver Rule B since the earlier turn carrying it was removed!
+  assert.match(sentReqs.at(-1).at(-1).content, /Rule B/, "removeTurn reset liveHash so active rules update is re-delivered");
+
+  // 5. Locked Assist fold: once Tool lane sends an unclosed Assist call folded, closing on Tool lane keeps it folded forever.
+  const foldChat = Engine.newChat();
+  foldChat.messages.push(
+    { role: "user", content: "start" },
+    { role: "assistant", content: "Checking.", meta: { lane: "assist", raw: 'Checking.\n```tool\n{"tool":"read_file","path":"a.js"}\n```' },
+      tool_calls: [{ id: "a1", type: "function", function: { name: "read_file", arguments: '{"path":"a.js"}' } }] },
+    { role: "tool", tool_call_id: "a1", content: "1\thello", meta: { name: "read_file", summary: "Read a.js" } },
+  );
+  const firstSent = outbound(foldChat, "SYS", () => "", { cacheDiscount: "on", lockFold: true });
+  assert.equal(foldChat.messages[1].meta.folded, true, "lockFold records fold decision on first Tool send");
+  foldChat.messages.push({ role: "assistant", content: "Finished on Tool lane." }, { role: "user", content: "next turn" });
+  const secondSent = outbound(foldChat, "SYS", () => "", { cacheDiscount: "on", lockFold: true });
+  assert.equal(JSON.stringify(secondSent.slice(0, firstSent.length)), JSON.stringify(firstSent), "Assist call stays folded across Tool completion (prefix byte-identical)");
+
+  // 6. Stateful Assist uncertain reset (0 partial text) skips in-session retry and carries over cleanly.
+  let assistReqCount = 0;
+  const assistSent = [];
+  const assistClient = {
+    async reply(req) {
+      assistReqCount++;
+      assistSent.push({ session: req.session, noUncertainRetry: req.noUncertainRetry });
+      if (assistReqCount === 1) throw new GatewayError("socket reset", { transient: true, uncertain: true });
+      return { content: "Recovered cleanly.", calls: [], finishReason: "stop", usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 }, credits: null, session: { fields: { id: "s2" } } };
+    },
+  };
+  const aChat = Engine.newChat();
+  aChat.titleSource = "user";
+  aChat.messages.push({ role: "user", content: "first" }, { role: "assistant", content: "hi", meta: { lane: "assist", raw: "hi" } });
+  aChat.assist = { fields: { id: "s1" }, model: "a-model", held: 2, heldHash: prefixHash(aChat.messages, 2), told: "", startedAt: Date.now(), usedAt: Date.now() };
+  const aEng = new Engine({ client: assistClient, host: { ...fakeHost(), assistContext: async () => ({ workspace: "C:\\w" }) }, retryDelays: [0],
+    settings: () => ({ model: "a-model", assistModels: ["a-model"], assistSessionBlock: "sess", compactAt: 100_000, maxRounds: 10 }), onEvent: () => {} });
+  await aEng.ask(aChat, "second");
+  assert.equal(assistSent.length, 2, "failed once stateful, then carried over once (never retried inside same session)");
+  assert.equal(assistSent[0].noUncertainRetry, true);
+  assert.ok(assistSent[0].session && !assistSent[1].session, "carry-over started a clean session");
+
+  // 7. Incremental prefixHash matches fresh hash bit-for-bit across appends AND detects deep in-place arg mutation.
+  const msgs = [
+    { role: "user", content: "hello" },
+    { role: "assistant", content: "", tool_calls: [{ id: "1", function: { name: "read_file", arguments: '{"path":"a.js"}' } }] },
+  ];
+  const h1 = prefixHash(msgs, 2);
+  msgs.push({ role: "tool", tool_call_id: "1", content: "ok" });
+  const h2Inc = prefixHash(msgs, 3);
+  const h2Fresh = prefixHash(msgs.map((m) => JSON.parse(JSON.stringify(m))), 3);
+  assert.equal(h2Inc, h2Fresh, "incremental prefixHash is bit-for-bit identical to fresh hash");
+  msgs[1].tool_calls[0].function.arguments = '{"path":"b.js"}';
+  const h2Mut = prefixHash(msgs, 3);
+  assert.notEqual(h2Mut, h2Inc, "incremental prefixHash detects deep in-place argument mutation");
 });

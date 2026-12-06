@@ -445,3 +445,20 @@ test("allowanceOf captures per-request used headers generically without deployme
   });
   assert.equal(c?.used, undefined);
 });
+
+test("ChatStream._pathOf stays O(N) on large content-first tool arguments and strips internal head on finish", () => {
+  const { ChatStream } = require("../src/gateway.js");
+  const stream = new ChatStream(() => {}, () => {});
+  stream.event(JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "c1", function: { name: "write_file", arguments: '{"content":"' } }] } }] }));
+  const start = Date.now();
+  const piece = "abcdefghij".repeat(5); // 50 chars * 10,000 = 500 KB
+  const chunkEvent = JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: piece } }] } }] });
+  for (let i = 0; i < 10_000; i++) stream.event(chunkEvent);
+  stream.event(JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '","path":"out.txt"}' } }] }, finish_reason: "tool_calls" }] }));
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 1000, `expected linear-time tool-call streaming (<1000ms), took ${elapsed}ms`);
+  const done = stream.finish();
+  assert.equal(done.calls.length, 1);
+  assert.equal("head" in done.calls[0], false, "internal head buffer stripped on finish");
+  assert.equal(done.calls[0].arguments.length, '{"content":"'.length + 500_000 + '","path":"out.txt"}'.length);
+});

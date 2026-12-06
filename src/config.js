@@ -27,6 +27,12 @@ function notifyWhenAway() {
   return typeof value === "number" ? value !== 0 : value !== false;
 }
 
+/** Whether Solder proactively opens its Live Preview tab when writing or editing a renderable HTML or SVG file. */
+function autoPreview() {
+  const value = config().get("autoPreview", true);
+  return typeof value === "number" ? value !== 0 : value !== false;
+}
+
 /** Turns changes on (read-only mode off), unless the organization sets it. @returns {Promise<boolean>} whether it could */
 async function allowChanges() {
   if (policy.locked("readOnly")) return false;
@@ -56,4 +62,4 @@ function isConfigured(name) {
   return !!(inspected && (inspected.globalValue !== undefined || inspected.workspaceValue !== undefined || inspected.workspaceFolderValue !== undefined));
 }
 
-module.exports = { config, policy, readOnly, notifyWhenAway, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN };
+module.exports = { config, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN };

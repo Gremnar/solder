@@ -125,6 +125,17 @@ async function activate(context) {
       panel.focusInput();
     }),
     vscode.commands.registerCommand("solder.generateCommitMessage", (/** @type {any} */ scmArg) => panel.generateCommitMessage(scmArg)),
+    vscode.commands.registerCommand("solder.previewFile", async (/** @type {vscode.Uri | undefined} */ uri) => {
+      const target = uri?.scheme === "file" ? uri : vscode.window.activeTextEditor?.document?.uri?.scheme === "file"
+        ? vscode.window.activeTextEditor.document.uri : null;
+      if (!target) { vscode.window.showInformationMessage("Open an HTML or SVG file first to preview it in Solder."); return; }
+      const ok = await panel.openPreviewFile(target.fsPath, { focus: true });
+      if (!ok) vscode.window.showInformationMessage("Solder Live Preview supports .html, .htm, and .svg files.");
+    }),
+    vscode.commands.registerCommand("solder.preview.reload", () => { panel.preview.reload(); }),
+    vscode.commands.registerCommand("solder.preview.openSource", () => panel.preview.openSource()),
+    vscode.commands.registerCommand("solder.preview.openInBrowser", () => panel.preview.openCurrentInBrowser()),
+    vscode.commands.registerCommand("solder.preview.sendErrors", () => panel.attachCurrentPreviewErrors()),
     vscode.commands.registerCommand("solder.explainTerminal", () => panel.fromTerminal("explain")),
     vscode.commands.registerCommand("solder.fixTerminal", () => panel.fromTerminal("fix")),
     vscode.commands.registerCommand("solder.addTerminal", () => panel.fromTerminal("add")),

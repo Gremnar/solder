@@ -134,3 +134,22 @@ test("your message keeps its images, and the request has them; a host with no im
   const looked = sent.flat().find((/** @type {any} */ m) => m.role === "user" && String(m.content).includes("Look"));
   assert.match(looked.content, /chart\.png, but it isn't available any more/);
 });
+
+test("imageUrl memoizes content-addressed data URLs in memory and evicts them when pruned", () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "solder-img-cache-"));
+  try {
+    const data = png(4, 4, () => [10, 20, 30]);
+    const kept = images.keepImage(folder, data);
+    const url1 = images.imageUrl(folder, kept.file);
+    assert.ok(url1 && url1.startsWith("data:image/png;base64,"));
+    // Even if the file is temporarily unreadable/removed, cached content-addressed URL stays warm across steps.
+    const long = new Date(Date.now() - images.IMAGES_KEPT_MS - 60_000);
+    fs.utimesSync(path.join(folder, kept.file), long, long);
+    assert.equal(images.imageUrl(folder, kept.file), url1);
+    // Pruning removes both disk file and in-memory cache entry.
+    images.pruneImages(folder);
+    assert.equal(images.imageUrl(folder, kept.file), null);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});

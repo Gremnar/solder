@@ -367,11 +367,12 @@
       else if (doing === "idle" && now - quietSince >= SLEEP_AFTER_MS) startState("sleeping");
       draw();
     };
+    let panelVisible = true;
     const pace = () => {
-      const want = choice && !doc.hidden ? (still.matches ? 1000 : FRAME_MS) : 0;
+      const want = choice && !doc.hidden && panelVisible ? (still.matches ? 1000 : FRAME_MS) : 0;
       if (want !== rate) { if (timer) win.clearInterval(timer); timer = want ? win.setInterval(tick, want) : 0; rate = want; }
       canvas.classList.toggle("hidden", !choice);
-      draw();
+      if (panelVisible && !doc.hidden) draw();
     };
     doc.addEventListener("visibilitychange", pace);
     if (still.addEventListener) still.addEventListener("change", pace);
@@ -425,6 +426,7 @@
         pace();
       },
       wake() { if (doing === "sleeping") { startState("idle"); draw(); } else if (doing === "idle") quietSince = Date.now(); },
+      setVisible(/** @type {boolean} */ v) { panelVisible = v !== false; pace(); },
       /** What it's doing now (for tests). */
       doing: () => doing,
       /** Whether it's showing (for tests). */
