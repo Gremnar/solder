@@ -32,8 +32,8 @@
   /** Code block languages that are a shell's: their blocks get Paste in terminal. */
   const SHELL_LANGS = new Set(["powershell", "ps", "ps1", "pwsh", "posh", "bash", "sh", "shell", "zsh", "console", "terminal", "cmd", "bat", "batch"]);
   /** Code block languages rendered in Solder Live Preview. */
-  const PREVIEW_LANGS = new Set(["html", "htm", "svg"]);
-  const PREVIEW_EXT_RE = /\.(?:html?|svg)(?::\d+)?$/i;
+  const PREVIEW_LANGS = new Set(["html", "htm", "svg", "md", "markdown"]);
+  const PREVIEW_EXT_RE = /\.(?:html?|svg|md|markdown)(?::\d+)?$/i;
   const LOCALHOST_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\s"'<>`)\]}]*)?$/i;
   const LOCALHOST_BARE_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\s"'<>`)\]}]*)?/gi;
 
@@ -563,7 +563,7 @@
         `<div class="field-label" id="sf-autoPreview-label"><span>Auto-open Live Preview</span>${orgMark("autoPreview")}${saved("autoPreview")}</div>` +
         `<div class="segs" role="group" aria-labelledby="sf-autoPreview-label">` +
         [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.autoPreview === value ? " on" : ""}" data-sfield="autoPreview" data-value="${value}" aria-pressed="${s.autoPreview === value}">${text}</button>`).join("") + `</div>` +
-        `<div class="hint">Automatically open Solder's offline Live Preview tab beside the editor when Solder writes or edits a renderable HTML or SVG file (skips server templates and unbuilt bundler shells).</div>`) +
+        `<div class="hint">Automatically open Solder's offline Live Preview tab in the active editor group when Solder writes or edits a renderable HTML, SVG, or Markdown file (skips server templates, unbuilt bundler shells, and internal rule/skill/changelog files).</div>`) +
       section("Storage",
         label("Undo's storage limit (GB)", "storageLimit", saved("storageLimit")) + `<input class="field" id="sf-storageLimit" data-field="storageLimit" type="number" min="0.1" step="0.5" value="${s.storageLimit}">` +
         `<div class="hint">The most disk space the backups behind Review and Undo may use. Past it, the oldest go first.</div>` +

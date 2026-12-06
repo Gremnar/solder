@@ -3,10 +3,11 @@
 /**
  * VS Code host for Solder's Managed Live Preview webview and Integrated Browser handoff.
  *
- * Local renderable files (.html, .htm, .svg) open in one reusable full-bleed VS Code WebviewPanel
- * with strict local-only CSP, live reload on edits/saves, and JS/console error capture straight
- * back to Solder's composer. Native editor-title toolbar buttons offer Reload, Open Source,
- * Send Errors to Solder, and a one-click "Open in Browser" pop-out into VS Code's Integrated Browser.
+ * Local renderable files (.html, .htm, .svg, .md, .markdown) open in one reusable VS Code WebviewPanel
+ * inside the active editor group (never splitting your layout) with strict local-only CSP (zero-JS for
+ * Markdown), live reload on edits/saves, and JS/console error capture straight back to Solder's composer.
+ * Native editor-title toolbar buttons offer Reload, Open Source, Send Errors to Solder, and (for HTML/SVG)
+ * a one-click "Open in Browser" pop-out into VS Code's Integrated Browser.
  * Running `http://localhost:...` dev-server URLs open directly in VS Code's Integrated Browser.
  */
 const vscode = require("vscode");
@@ -40,7 +41,7 @@ class PreviewHost {
     this.log = log || (() => {});
     /** @type {vscode.WebviewPanel | null} */
     this._panel = null;
-    /** @type {{full: string, shown: string, dir: string, kind: "html" | "svg", roots: string[], snippet?: string, errors: any[], token: string, cleanTimer: any} | null} */
+    /** @type {{full: string, shown: string, dir: string, kind: "html" | "svg" | "md", roots: string[], snippet?: string, errors: any[], token: string, cleanTimer: any} | null} */
     this._current = null;
     /** Lowercased full paths whose preview tab the user explicitly closed (muted for auto-open this session). @type {Set<string>} */
     this._dismissed = new Set();
@@ -96,7 +97,7 @@ class PreviewHost {
   }
 
   /**
-   * Open (or reuse and refresh) Live Preview for a local `.html`, `.htm`, or `.svg` file.
+   * Open (or reuse and refresh) Live Preview for a local `.html`, `.htm`, `.svg`, `.md`, or `.markdown` file.
    * @param {string} fullPath
    * @param {{shown?: string, focus?: boolean, auto?: boolean, roots?: string[]}} [options]
    * @returns {Promise<boolean>} true when preview opened or refreshed
@@ -141,7 +142,7 @@ class PreviewHost {
     if (prev && prev.full && prev.full.toLowerCase() !== key) {
       this.onClean({ full: prev.full, shown: prev.shown });
     }
-    const panel = this._ensurePanel(validRoots, focus);
+    const panel = this._ensurePanel(validRoots, focus, kind !== "md");
     const token = String(++this._reloadSeq);
     this._current = {
       full,
@@ -154,18 +155,21 @@ class PreviewHost {
       cleanTimer: null,
     };
     this._setContext("solder.previewHasFile", true);
+    this._setContext("solder.previewCanOpenBrowser", kind !== "md");
     this._setContext("solder.previewHasErrors", false);
     this._render(panel, source);
     return true;
   }
 
   /**
-   * Open Live Preview for a fenced HTML or SVG code snippet directly from chat (no file needed).
+   * Open Live Preview for a fenced HTML, SVG, or Markdown code snippet directly from chat (no file needed).
    * @param {string} code @param {string} lang @param {{label?: string}} [options]
    */
   async openSnippet(code, lang, { label = "" } = {}) {
     if (this._disposed) return false;
-    const kind = String(lang || "").trim().toLowerCase() === "svg" ? "svg" : "html";
+    const norm = String(lang || "").trim().toLowerCase();
+    /** @type {"html" | "svg" | "md"} */
+    const kind = norm === "svg" ? "svg" : (norm === "md" || norm === "markdown") ? "md" : "html";
     const text = String(code ?? "");
     if (!text.trim() || Buffer.byteLength(text, "utf8") > MAX_PREVIEW_BYTES) return false;
     const seq = ++this._openSeq;
@@ -176,11 +180,12 @@ class PreviewHost {
     this._reloadTimer = null;
     this._clearCleanTimer();
     if (prev) this.onClean({ full: prev.full, shown: prev.shown });
-    const panel = this._ensurePanel([], true);
+    const panel = this._ensurePanel([], true, kind !== "md");
     const token = String(++this._reloadSeq);
-    const shown = label || (kind === "svg" ? "SVG snippet" : "HTML snippet");
+    const shown = label || (kind === "svg" ? "SVG snippet" : kind === "md" ? "Markdown snippet" : "HTML snippet");
     this._current = { full: "", shown, dir: "", kind, roots: [], snippet: text, errors: [], token, cleanTimer: null };
     this._setContext("solder.previewHasFile", false);
+    this._setContext("solder.previewCanOpenBrowser", false);
     this._setContext("solder.previewHasErrors", false);
     this._render(panel, text);
     return true;
@@ -209,8 +214,11 @@ class PreviewHost {
         return this.openFile(full, { shown, focus: false, auto: true, roots });
       }
       // Sibling asset change inside the previewed file's folder tree: live-reload in place (narrowed to dir to avoid
-      // reloading on unrelated JS/JSON saves elsewhere in a large workspace).
-      if (isPreviewAssetPath(full) && within(full, this._current.dir)) {
+      // reloading on unrelated JS/JSON saves elsewhere in a large workspace; for Markdown, only image assets reload).
+      const assetMatch = this._current.kind === "md"
+        ? /\.(?:svg|png|jpe?g|gif|webp|ico)$/i.test(full)
+        : isPreviewAssetPath(full);
+      if (assetMatch && within(full, this._current.dir)) {
         this._scheduleReload();
         return true;
       }
@@ -287,7 +295,7 @@ class PreviewHost {
     const caps = await this.browserCapabilities();
     try {
       if (caps.open) {
-        await vscode.commands.executeCommand("workbench.action.browser.open", { url, openToSide: true });
+        await vscode.commands.executeCommand("workbench.action.browser.open", { url, openToSide: false });
         return true;
       }
     } catch (error) {
@@ -296,19 +304,19 @@ class PreviewHost {
     return vscode.env.openExternal(vscode.Uri.parse(url, true));
   }
 
-  /** @param {string[]} rootDirs @param {boolean} focus */
-  _ensurePanel(rootDirs, focus) {
+  /** @param {string[]} rootDirs @param {boolean} focus @param {boolean} [enableScripts] */
+  _ensurePanel(rootDirs, focus, enableScripts = true) {
     const uris = rootDirs.map((d) => vscode.Uri.file(d));
     if (this._panel) {
-      this._panel.webview.options = { enableScripts: true, localResourceRoots: uris };
-      if (focus) this._panel.reveal(undefined, false);
+      this._panel.webview.options = { enableScripts, localResourceRoots: uris };
+      this._panel.reveal(undefined, !focus);
       return this._panel;
     }
     const panel = vscode.window.createWebviewPanel(
       "solder.preview",
       "Preview",
-      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: !focus },
-      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: uris },
+      { viewColumn: vscode.ViewColumn.Active, preserveFocus: !focus },
+      { enableScripts, retainContextWhenHidden: true, localResourceRoots: uris },
     );
     if (this.extensionUri) {
       panel.iconPath = vscode.Uri.joinPath(this.extensionUri, "media", "solder.svg");
@@ -322,6 +330,7 @@ class PreviewHost {
       this._panel = null;
       this._current = null;
       this._setContext("solder.previewHasFile", false);
+      this._setContext("solder.previewCanOpenBrowser", false);
       this._setContext("solder.previewHasErrors", false);
       if (was?.full) this._dismissed.add(was.full.toLowerCase());
     });

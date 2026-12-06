@@ -56,6 +56,13 @@ async function main() {
   const ctx = () => ({ chat: panel.chat, call: { id: "pcall-" + (++callN) } });
 
   try {
+    // 0. Open an existing text file in Group 1 so we can verify Live Preview opens in the SAME group without splitting.
+    const existingPath = path.join(ws, "existing.txt");
+    fs.writeFileSync(existingPath, "hello\n");
+    const existingDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(existingPath));
+    await vscode.window.showTextDocument(existingDoc, { viewColumn: vscode.ViewColumn.One, preview: false });
+    const groupsBefore = vscode.window.tabGroups.all.length;
+
     // 1. Writing a broken HTML file proactively auto-opens Live Preview and captures the runtime JS error into a chip.
     const brokenHtml = "<!doctype html><html><head><title>Demo</title></head><body><h1>Demo</h1><script>throw new Error('boom-preview-42');</script></body></html>";
     const w1 = await host.runTool("write_file", { path: "demo.html", content: brokenHtml }, ctx());
@@ -66,6 +73,10 @@ async function main() {
       !!gotErr && gotErr.failed === true && /Preview · demo\.html · 1 error/.test(gotErr.label)
         && !/vscode-webview:\/\//i.test(gotErr.text) && panel.preview.currentFile().toLowerCase().endsWith("demo.html"),
       { chip: gotErr, currentFile: panel.preview.currentFile() });
+    check("Live Preview opened in existing editor group without splitting",
+      vscode.window.tabGroups.all.length === groupsBefore
+        && vscode.window.tabGroups.all[0].tabs.some((t) => /Preview: demo\.html/.test(t.label)),
+      { groupsBefore, groupsNow: vscode.window.tabGroups.all.length, tabs: vscode.window.tabGroups.all.map((g) => g.tabs.map((t) => t.label)) });
 
     // 2. Editing demo.html to fix the error reloads the SAME preview panel in place and auto-clears the error chip.
     const e1 = await host.runTool("edit_file", { path: "demo.html", old_text: "throw new Error('boom-preview-42');", new_text: "document.body.dataset.ok = 'yes';" }, ctx());
@@ -112,6 +123,34 @@ async function main() {
     await sleep(400);
     check("fenced HTML code snippet opens in Live Preview",
       panel.preview._current?.snippet && /Snippet/.test(panel.preview._current.snippet),
+      panel.preview._current?.shown);
+
+    // 5a. Markdown auto-open, internal file exclusions (AGENTS.md / .solder/skills/*.md), manual preview override, and md snippet.
+    const wMd = await host.runTool("write_file", { path: "report.md", content: "# Summary\n\n- [x] Done\n" }, ctx());
+    check("write_file report.md succeeded", !wMd.failed, wMd);
+    await sleep(400);
+    check("Markdown file auto-opens rendered in Live Preview in existing group without splitting",
+      panel.preview.currentFile().toLowerCase().endsWith("report.md")
+        && panel.preview._current?.kind === "md"
+        && vscode.window.tabGroups.all.length === groupsBefore,
+      { file: panel.preview.currentFile(), kind: panel.preview._current?.kind, groups: vscode.window.tabGroups.all.length });
+
+    await host.runTool("write_file", { path: "AGENTS.md", content: "# Project rules\n" }, ctx());
+    await sleep(400);
+    check("internal AGENTS.md does not auto-open or hijack Live Preview",
+      panel.preview.currentFile().toLowerCase().endsWith("report.md"),
+      panel.preview.currentFile());
+
+    await panel.onMessage({ type: "previewFile", path: "AGENTS.md" });
+    await sleep(400);
+    check("manual previewFile can still preview excluded internal Markdown files",
+      panel.preview.currentFile().toLowerCase().endsWith("agents.md") && panel.preview._current?.kind === "md",
+      panel.preview.currentFile());
+
+    await panel.onMessage({ type: "previewCode", lang: "markdown", text: "## Markdown Snippet\n\nRendered cleanly." });
+    await sleep(400);
+    check("fenced Markdown code snippet opens in Live Preview",
+      panel.preview._current?.kind === "md" && /Markdown Snippet/.test(panel.preview._current?.snippet || ""),
       panel.preview._current?.shown);
 
     // 5b. Switching from an errored HTML file to a clean different HTML file clears the stale auto-attached Preview error chip.
@@ -163,7 +202,7 @@ async function main() {
     panel.preview.dispose();
     await cfg.update("readOnly", prevReadOnly, vscode.ConfigurationTarget.Global).catch(() => {});
     await cfg.update("autoPreview", prevAutoPreview, vscode.ConfigurationTarget.Global).catch(() => {});
-    for (const f of ["demo.html", "vite-index.html", "quiet.html", "broken.html", "clean.html"]) {
+    for (const f of ["existing.txt", "demo.html", "vite-index.html", "quiet.html", "broken.html", "clean.html", "report.md", "AGENTS.md"]) {
       try { fs.rmSync(path.join(ws, f), { force: true }); } catch {}
     }
   }

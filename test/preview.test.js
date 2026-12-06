@@ -6,27 +6,34 @@ const {
   isPreviewablePath,
   isPreviewAssetPath,
   previewKind,
+  isAutoSkippedMarkdownPath,
   isRenderableSource,
   isLocalhostUrl,
   extractLocalhostUrls,
   shortHostLabel,
   bustLocalAssetUrls,
   buildPreviewCsp,
+  buildMarkdownPreviewCsp,
+  renderMarkdownHtml,
   preparePreviewHtml,
   sanitizePreviewError,
   previewChipLabel,
   formatPreviewErrors,
 } = require("../src/preview.js");
 
-test("isPreviewablePath and previewKind recognize html, htm, svg (including :line links)", () => {
+test("isPreviewablePath and previewKind recognize html, htm, svg, md, markdown (including :line links)", () => {
   assert.equal(isPreviewablePath("index.html"), true);
   assert.equal(isPreviewablePath("scratch/dashboard.HTM:42"), true);
   assert.equal(isPreviewablePath("assets/logo.svg"), true);
+  assert.equal(isPreviewablePath("docs/notes.md"), true);
+  assert.equal(isPreviewablePath("scratch/plan.MARKDOWN:12"), true);
   assert.equal(isPreviewablePath("src/app.js"), false);
   assert.equal(isPreviewablePath("styles.css"), false);
   assert.equal(isPreviewablePath(""), false);
   assert.equal(previewKind("a.svg"), "svg");
   assert.equal(previewKind("a.html"), "html");
+  assert.equal(previewKind("a.md"), "md");
+  assert.equal(previewKind("a.markdown"), "md");
   assert.equal(previewKind("a.ts"), "");
   assert.equal(isPreviewAssetPath("styles.css"), true);
   assert.equal(isPreviewAssetPath("app.mjs"), true);
@@ -182,4 +189,90 @@ test("Phase 2 preview hardening: comment/script-safe HTML injection, relative <b
   assert.deepEqual(extractLocalhostUrls("See http://localhost.evil.com:3000/app"), [], "rejects localhost.evil.com");
   assert.deepEqual(extractLocalhostUrls("http://localhost:51", { completeOnly: true }), [], "incomplete port at chunk end held back");
   assert.deepEqual(extractLocalhostUrls("http://localhost:5173/\n", { completeOnly: true }), ["http://localhost:5173/"], "delimited URL accepted");
+});
+
+test("Markdown preview: auto-open exclusions, GFM rendering, strict XSS escaping, and zero-JS CSP", () => {
+  // Auto-open allows regular docs/plans/notes and skips internal rule/skill/changelog files.
+  assert.equal(isRenderableSource("docs/report.md", "# Report\n\nAll good."), true);
+  assert.equal(isRenderableSource("scratch/plan.md", "## Plan"), true);
+  assert.equal(isRenderableSource("README.md", "# Project"), true);
+  assert.equal(isRenderableSource("empty.md", "   \n "), false);
+  for (const skipped of [
+    "AGENTS.md",
+    "sub/AGENTS.md",
+    "CLAUDE.md",
+    "CHANGELOG.md",
+    "SKILL.md",
+    ".solder/skills/deploy.md",
+    "proj\\.solder\\skills\\my_skill.md",
+    ".github/copilot-instructions.md",
+  ]) {
+    assert.equal(isAutoSkippedMarkdownPath(skipped), true, `expected auto-skip for ${skipped}`);
+    assert.equal(isRenderableSource(skipped, "# Internal"), false, `isRenderableSource should skip ${skipped}`);
+  }
+
+  // Zero-script CSP for Markdown preview.
+  const mdCsp = buildMarkdownPreviewCsp("https://file+.vscode-resource.vscode-cdn.net");
+  assert.match(mdCsp, /script-src 'none'/);
+  assert.match(mdCsp, /connect-src 'none'/);
+  assert.match(mdCsp, /img-src https:\/\/file\+\.vscode-resource\.vscode-cdn\.net data: blob:/);
+
+  // Full GFM feature rendering + XSS stripping.
+  const sample = [
+    "---",
+    "title: Release Notes",
+    "status: Draft",
+    "---",
+    "# Main Title",
+    "",
+    "See [**`code_link`**](https://example.com/docs) and 2 * 3 * 4 plus *italic* and ~~old~~.",
+    "",
+    "![Diagram](./img/arch.png \"Architecture\")",
+    "",
+    "- [x] Shipped",
+    "- [ ] Pending",
+    "  - Nested bullet",
+    "",
+    "| Col A | Col B |",
+    "| :--- | ---: |",
+    "| val\\|1 | 42 |",
+    "",
+    "> [!TIP]",
+    "> Remember to reload.",
+    "",
+    "```js",
+    "const x = '<script>alert(1)</script>';",
+    "```",
+    "",
+    "<script>alert('xss')</script> <img src=x onerror=alert(1)> [bad](javascript:alert(1))",
+  ].join("\n");
+
+  const body = renderMarkdownHtml(sample, "11");
+  assert.match(body, /class="md-frontmatter"[\s\S]*Release Notes/);
+  assert.match(body, /<h1 id="main-title">Main Title<\/h1>/);
+  assert.match(body, /<a href="https:\/\/example\.com\/docs"[^>]*><strong><code>code_link<\/code><\/strong><\/a>/);
+  assert.match(body, /2 \* 3 \* 4 plus <em>italic<\/em> and <del>old<\/del>/);
+  assert.match(body, /<img src="\.\/img\/arch\.png\?solder_r=11" alt="Diagram" title="Architecture"/);
+  assert.match(body, /class="md-task"><input type="checkbox" disabled checked><span>Shipped<\/span>/);
+  assert.match(body, /class="md-task"><input type="checkbox" disabled><span>Pending<\/span>/);
+  assert.match(body, /<ul><li>Nested bullet<\/li><\/ul>/);
+  assert.match(body, /<th style="text-align:right">Col B<\/th>[\s\S]*<td style="text-align:left">val\|1<\/td><td style="text-align:right">42<\/td>/);
+  assert.match(body, /class="md-alert md-alert-tip"[\s\S]*Remember to reload/);
+  assert.match(body, /class="md-code-lang">js<\/div>/);
+  // Strict XSS guarantees: no raw script tag, no unescaped onerror, no javascript: href, clean balanced-paren strip.
+  assert.doesNotMatch(body, /<script\b/i);
+  assert.doesNotMatch(body, /<img[^>]*onerror=/i);
+  assert.doesNotMatch(body, /href="javascript:/i);
+  assert.match(body, /&lt;script&gt;alert\(&#39;xss&#39;\)&lt;\/script&gt; &lt;img src=x onerror=alert\(1\)&gt; bad<\/p>/);
+
+  const page = preparePreviewHtml("# Hello", {
+    kind: "md",
+    baseHref: "https://file+.vscode-resource.vscode-cdn.net/c%3A/work/",
+    cspSource: "https://file+.vscode-resource.vscode-cdn.net",
+    reloadToken: "12",
+  });
+  assert.match(page, /script-src &#39;none&#39;|script-src 'none'/);
+  assert.doesNotMatch(page, /<script\b/i);
+  assert.match(page, /<base href="https:\/\/file\+\.vscode-resource\.vscode-cdn\.net\/c%3A\/work\/">/);
+  assert.match(page, /<main class="md-doc"><h1 id="hello">Hello<\/h1><\/main>/);
 });

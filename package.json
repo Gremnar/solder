@@ -75,13 +75,13 @@
     "menus": {
       "editor/context": [
         { "submenu": "solder.editor", "when": "editorHasSelection", "group": "1_solder@1" },
-        { "command": "solder.previewFile", "when": "resourceExtname == .html || resourceExtname == .htm || resourceExtname == .svg", "group": "1_solder@2" }
+        { "command": "solder.previewFile", "when": "resourceExtname == .html || resourceExtname == .htm || resourceExtname == .svg || resourceExtname == .md || resourceExtname == .markdown", "group": "1_solder@2" }
       ],
       "editor/title": [
         { "command": "solder.preview.sendErrors", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasErrors", "group": "navigation@1" },
         { "command": "solder.preview.reload", "when": "activeWebviewPanelId == 'solder.preview'", "group": "navigation@2" },
         { "command": "solder.preview.openSource", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasFile", "group": "navigation@3" },
-        { "command": "solder.preview.openInBrowser", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasFile && solder.hasIntegratedBrowser", "group": "navigation@4" }
+        { "command": "solder.preview.openInBrowser", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.hasIntegratedBrowser", "group": "navigation@4" }
       ],
       "solder.editor": [
         { "command": "solder.explainSelection", "group": "1@1" },
@@ -96,7 +96,7 @@
       ],
       "explorer/context": [
         { "command": "solder.addFileToChat", "when": "!explorerResourceIsFolder", "group": "solder@1" },
-        { "command": "solder.previewFile", "when": "!explorerResourceIsFolder && (resourceExtname == .html || resourceExtname == .htm || resourceExtname == .svg)", "group": "solder@2" },
+        { "command": "solder.previewFile", "when": "!explorerResourceIsFolder && (resourceExtname == .html || resourceExtname == .htm || resourceExtname == .svg || resourceExtname == .md || resourceExtname == .markdown)", "group": "solder@2" },
         { "command": "solder.useFolder", "when": "explorerResourceIsFolder", "group": "solder@1" },
         { "command": "solder.useAsDocs", "when": "explorerResourceIsFolder", "group": "solder@2" },
         { "command": "solder.useAsSkills", "when": "explorerResourceIsFolder", "group": "solder@3" }
@@ -130,7 +130,7 @@
         "solder.notifyWhenAway": { "type": "boolean", "default": true, "scope": "application", "order": 4.7,
           "markdownDescription": "Show a VS Code notification when a reply finishes, fails, or pauses for your approval while VS Code isn't focused or Solder's side bar is hidden." },
         "solder.autoPreview": { "type": "boolean", "default": true, "scope": "application", "order": 4.8,
-          "markdownDescription": "Automatically open Solder's offline Live Preview tab beside the editor when Solder writes or edits a renderable HTML or SVG file (skips server templates and unbuilt bundler shells)." },
+          "markdownDescription": "Automatically open Solder's offline Live Preview tab in the active editor group when Solder writes or edits a renderable HTML, SVG, or Markdown file (skips server templates, unbuilt bundler shells, and internal rule/skill/changelog files)." },
         "solder.effort": { "scope": "application", "type": "string", "enum": ["low", "medium", "high"], "default": "low", "order": 5,
           "enumDescriptions": ["Quick answers (the default).", "More thought.", "Much more thought: slower, and uses significantly more tokens."],
           "description": "How hard new chats think (reasoning_effort)." },

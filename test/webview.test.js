@@ -678,11 +678,13 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
 });
 
 test("live preview UX: HTML/SVG code blocks get Preview, localhost links route to Integrated Browser, composerBarHtml shows Preview errors & Open localhost", () => {
-  // HTML and SVG fenced blocks get Preview button; JS blocks do not
+  // HTML, SVG, and Markdown fenced blocks get Preview button; JS blocks do not
   const htmlBlock = panel.markdown("```html\n<h1>Hi</h1>\n```");
   assert.match(htmlBlock, /<pre class="previewable"><button class="preview-code" data-lang="html"/);
   const svgBlock = panel.markdown("```svg\n<svg></svg>\n```");
   assert.match(svgBlock, /<pre class="previewable"><button class="preview-code" data-lang="svg"/);
+  const mdBlock = panel.markdown("```markdown\n# Title\n```");
+  assert.match(mdBlock, /<pre class="previewable"><button class="preview-code" data-lang="markdown"/);
   const jsBlock = panel.markdown("```js\nconsole.log(1)\n```");
   assert.doesNotMatch(jsBlock, /preview-code/);
 

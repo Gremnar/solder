@@ -123,7 +123,7 @@ Disabled: notifications are always off and users can't turn them on.
 Not configured: notifications are on by default and each user can turn them off in Settings.</string>
 
       <string id="AutoPreview">Auto-open Live Preview</string>
-      <string id="AutoPreview_Help">Automatically open Solder's offline Live Preview tab beside the editor when Solder writes or edits a renderable HTML or SVG file.
+      <string id="AutoPreview_Help">Automatically open Solder's offline Live Preview tab in the active editor group when Solder writes or edits a renderable HTML, SVG, or Markdown file.
 
 Enabled: auto-open Live Preview is always on and users can't turn it off.
 Disabled: auto-open Live Preview is always off (users can still open previews manually).
