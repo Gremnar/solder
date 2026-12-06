@@ -268,3 +268,37 @@ test("serializeChat produces identical JSON and bodyOf hash in a single pass acr
     assert.equal(body, bodyOf(chat));
   }
 });
+
+test("Phase 4 store: searchAsync cancels obsolete queries, remove evicts searchIndex, and cache respects pinnedIds", async () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "solder-store-p4-"));
+  try {
+    const store = new ChatStore(folder, { homes: () => ["/work"], homeOf: () => "/work" });
+    for (let i = 0; i < 30; i++) {
+      await store.save({
+        id: `chat${i}`,
+        title: `Topic ${i}`,
+        updated: 1000 + i,
+        home: "/work",
+        messages: [{ role: "user", content: i === 2 ? "needle-old-chat" : `msg ${i}`, meta: { typed: i === 2 ? "needle-old-chat" : `msg ${i}` } }],
+      });
+    }
+    const ids = Array.from({ length: 30 }, (_, i) => `chat${i}`);
+    const hits = await store.searchAsync("needle-old-chat", ids);
+    assert.deepEqual(hits.map((h) => h.id), ["chat2"]);
+
+    // Cancellation stops async search immediately.
+    let checks = 0;
+    const cancelled = await store.searchAsync("topic", ids, { isCancelled: () => ++checks > 2 });
+    assert.deepEqual(cancelled, []);
+
+    // Removing a chat also evicts its searchIndex entry.
+    store.remove("chat2");
+    assert.equal(store.searchIndex.has("chat2"), false);
+
+    // Cache stays bounded (<=24) while never evicting pinnedIds.
+    store.pinnedIds = () => ["chat0"];
+    for (let i = 0; i < 30; i++) if (i !== 2) store.load(`chat${i}`);
+    assert.ok(store.cache.size <= 25, `expected bounded cache, got ${store.cache.size}`);
+    assert.equal(store.cache.has("chat0"), true, "pinned active chat stays cached");
+  } finally { fs.rmSync(folder, { recursive: true, force: true }); }
+});

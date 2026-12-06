@@ -421,6 +421,22 @@ async function main() {
       }
     }
 
+    // ---- built-in node:worker_threads isolation inside the live VS Code Extension Host
+    {
+      const { runWorkerTask, WorkerTimeoutError } = require(path.join(ext.extensionPath, "src", "worker.js"));
+      const pong = await runWorkerTask("ping", {}, { timeoutMs: 5_000 });
+      check("built-in node:worker_threads runs inside VS Code Extension Host", pong?.ok === true && pong?.worker === true, pong);
+      let killed = false;
+      try {
+        await runWorkerTask("regexSearch", {
+          pattern: "(a+)+$", flags: "", items: [{ shown: "t.txt", text: "a".repeat(35) + "!" }],
+          one: true, countOnly: false, maxPerFile: 20, maxLines: 50, maxFound: 50, maxFileBytes: 1e6, deadlineMs: 5_000,
+        }, { timeoutMs: 250 });
+      } catch (e) { killed = e instanceof WorkerTimeoutError; }
+      const recovered = await runWorkerTask("ping", {}, { timeoutMs: 5_000 });
+      check("worker thread terminates catastrophic regex and recovers cleanly inside VS Code", killed && recovered?.ok === true, { killed, recovered });
+    }
+
     // ---- settings held to their ranges where they're used
     const ranges = panel.settings();
     check("the step limit and Compact at are within their ranges, whatever the setting says", ranges.maxRounds >= 1 && ranges.maxRounds <= 100 && ranges.compactAt >= 30_000 && ranges.compactAt <= 2_000_000, [ranges.maxRounds, ranges.compactAt]);

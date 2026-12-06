@@ -115,19 +115,43 @@ function available() {
 
 // ------------------------------------------------------------------ reading files --
 
+/** Errors that permanently mark an Office file unsupported (not transient half-saved zip corruption). */
+const PERMANENT_OFFICE_ERROR = /an encrypted file|zip64 isn't supported|too large unpacked/i;
+
+/**
+ * Extract text from raw Office zip bytes (also called inside `src/worker.js`).
+ * Returns `null` only for permanently unsupported Office files; throws on truncated/damaged zips
+ * so `DocsIndex._refresh()` preserves existing passages and paid vectors while Word/Excel finishes saving.
+ * @param {Buffer | Uint8Array} data @param {string} ext @returns {string | null}
+ */
+function extractOfficeBytes(data, ext) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  try {
+    return officeText(buf, ext);
+  } catch (error) {
+    if (PERMANENT_OFFICE_ERROR.test(String(/** @type {any} */ (error)?.message || error))) return null;
+    throw error;
+  }
+}
+
 /**
  * A file's text as Solder reads it: plain text decoded, an Office file converted (headings, sheets and
  * slides as Markdown headings). null when it isn't text Solder can read. A file that can't be read at all (in use,
- * a share that dropped) throws: that says nothing about what's in it.
- * @param {string} full @returns {Promise<string | null>}
+ * a share that dropped, or a half-saved truncated Office zip) throws: that says nothing about what's in it.
+ * When `options.offload` is true, Office zip/XML extraction runs off the Extension Host via `node:worker_threads`.
+ * @param {string} full @param {{offload?: boolean, signal?: AbortSignal}} [options] @returns {Promise<string | null>}
  */
-async function documentText(full) {
+async function documentText(full, options = {}) {
   const ext = path.extname(full).toLowerCase();
   const stat = await fs.promises.stat(full);
   if (OFFICE.has(ext)) {
     if (stat.size > MAX_OFFICE_BYTES) return null;
     const data = await fs.promises.readFile(full);
-    try { return officeText(data, ext); } catch { return null; }
+    if (options.offload) {
+      const { runWorkerTask } = require("./worker.js");
+      return runWorkerTask("extractOffice", { ext, data }, { timeoutMs: 20_000, signal: options.signal });
+    }
+    return extractOfficeBytes(data, ext);
   }
   if (BINARY.has(ext) || stat.size > MAX_TEXT_BYTES) return null;
   return withoutSignatures(decodeText(await fs.promises.readFile(full)));
@@ -202,10 +226,15 @@ function formatSqliteCell(value) {
   return text.length <= SQLITE_MAX_CELL_CHARS ? text : text.slice(0, SQLITE_MAX_CELL_CHARS) + "…";
 }
 
+const SQLITE_COUNT_CAP = 10_000;
+const SQLITE_CELL_MAX = 120;
+
 /**
- * Read-only overview of a SQLite 3 database: each table and view's schema, row count, and first few rows.
- * Uses Node's built-in `node:sqlite` opened read-only (falling back to `?mode=ro&immutable=1` for WAL files
- * on read-only shares). Returns null when `node:sqlite` is unavailable or the file cannot be opened.
+ * Read-only overview of a SQLite 3 database: tables, views, schemas, bounded row counts, and sample rows.
+ * Views show their CREATE VIEW definition without executing them (an expensive or recursive view can't stall
+ * inspection). Table counts cap at SQLITE_COUNT_CAP+ and text/blob cells are truncated in SQL before materializing.
+ * Uses Node's built-in `node:sqlite` opened read-only (`query_only = ON`, falling back to `?mode=ro&immutable=1`
+ * for WAL files on read-only shares). Returns null when `node:sqlite` is unavailable or the file cannot be opened.
  * @param {string} full @returns {string | null}
  */
 function sqliteOverview(full) {
@@ -217,7 +246,7 @@ function sqliteOverview(full) {
   for (const target of [full, uri]) {
     try {
       db = new DatabaseSync(target, { readOnly: true });
-      db.exec("PRAGMA query_only = ON;");
+      db.exec("PRAGMA busy_timeout = 250; PRAGMA query_only = ON;");
       db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
       break;
     } catch {
@@ -234,23 +263,44 @@ function sqliteOverview(full) {
     const shown = objects.slice(0, SQLITE_MAX_TABLES);
     const parts = [`The database has ${objects.length} table${objects.length === 1 ? "" : "s"}/view${objects.length === 1 ? "" : "s"} (read-only):`];
     for (const obj of shown) {
+      if (obj.type === "view") {
+        // Never execute arbitrary views (recursive CTEs or cross joins can stall indefinitely).
+        parts.push(`\n## view ${obj.name} · view`);
+        if (obj.sql) parts.push(String(obj.sql).trim());
+        continue;
+      }
       const ident = quoteSqliteIdent(obj.name);
       let size = "";
       /** @type {string[]} */
       let sample = [];
       try {
-        const row = /** @type {any} */ (db.prepare(`SELECT count(*) AS n FROM ${ident}`).get());
-        const count = Number(row?.n) || 0;
-        size = `${count.toLocaleString("en-US")} row${count === 1 ? "" : "s"}`;
-        if (count > 0) {
-          const stmt = db.prepare(`SELECT * FROM ${ident} LIMIT ${SQLITE_SAMPLE_ROWS}`);
+        const row = /** @type {any} */ (db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM ${ident} LIMIT ${SQLITE_COUNT_CAP + 1})`).get());
+        const rawCount = Number(row?.n) || 0;
+        const cappedCount = rawCount > SQLITE_COUNT_CAP;
+        size = cappedCount
+          ? `${SQLITE_COUNT_CAP.toLocaleString("en-US")}+ rows`
+          : `${rawCount.toLocaleString("en-US")} row${rawCount === 1 ? "" : "s"}`;
+        if (rawCount > 0) {
+          let infoCols = /** @type {{name: string}[]} */ ([]);
+          try { infoCols = /** @type {any[]} */ (db.prepare(`PRAGMA table_info(${ident})`).all()); } catch { /* virtual table */ }
+          const selectExpr = infoCols.length
+            ? infoCols.map((col) => {
+                const c = quoteSqliteIdent(String(col.name));
+                return `CASE WHEN typeof(${c}) = 'blob' THEN '<' || length(${c}) || ' bytes>' `
+                  + `WHEN typeof(${c}) = 'text' AND length(${c}) > ${SQLITE_CELL_MAX} THEN substr(${c}, 1, ${SQLITE_CELL_MAX}) || '…' `
+                  + `ELSE ${c} END AS ${c}`;
+              }).join(", ")
+            : "*";
+          const stmt = db.prepare(`SELECT ${selectExpr} FROM ${ident} LIMIT ${SQLITE_SAMPLE_ROWS}`);
           const rows = /** @type {Record<string, unknown>[]} */ (stmt.all());
-          const cols = typeof stmt.columns === "function"
-            ? stmt.columns().map((/** @type {any} */ c) => String(c.name))
-            : (rows[0] ? Object.keys(rows[0]) : []);
+          const cols = infoCols.length
+            ? infoCols.map((c) => String(c.name))
+            : (typeof stmt.columns === "function"
+              ? stmt.columns().map((/** @type {any} */ c) => String(c.name))
+              : (rows[0] ? Object.keys(rows[0]) : []));
           if (cols.length) {
             sample = [
-              `First ${Math.min(count, rows.length)}:`,
+              `First ${Math.min(rawCount, rows.length)}:`,
               cols.join(" | "),
               ...rows.map((r) => cols.map((c) => formatSqliteCell(r[c])).join(" | ")),
             ];
@@ -698,25 +748,43 @@ class DocsIndex {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const create = () => {
       const db = new DatabaseSync(this.file);
-      db.exec(`PRAGMA busy_timeout = 5000;
-        PRAGMA journal_mode = WAL;
-        CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY, root TEXT NOT NULL, stamp TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS files_root ON files(root);
-        CREATE VIRTUAL TABLE IF NOT EXISTS sections USING fts5(key UNINDEXED, path UNINDEXED, location UNINDEXED,
-          heading, body, tokenize = 'porter unicode61');
-        CREATE TABLE IF NOT EXISTS vectors(sid INTEGER PRIMARY KEY, key TEXT NOT NULL, model TEXT NOT NULL, vec BLOB NOT NULL);
-        CREATE INDEX IF NOT EXISTS vectors_key ON vectors(key);
-        CREATE TABLE IF NOT EXISTS roots(root TEXT PRIMARY KEY, seen INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS shared(key TEXT NOT NULL, model TEXT NOT NULL, folder TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(key, model, folder));
-        CREATE TABLE IF NOT EXISTS owners(sid INTEGER PRIMARY KEY, key TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS owners_key ON owners(key);`);
-      // Which file each passage is from, with an index: the passages table can't index its key (it's the full-text
-      // table), so finding one file's passages there read every passage. An index made before this has its list
-      // filled in once, in one pass, rather than being made again.
-      if (!db.prepare("SELECT 1 FROM owners LIMIT 1").get() && db.prepare("SELECT 1 FROM sections LIMIT 1").get()) {
-        db.exec("BEGIN; INSERT INTO owners (sid, key) SELECT rowid, key FROM sections; COMMIT;");
+      try {
+        // Short synchronous busy_timeout (250 ms) so multi-window writes never stall the extension host for 5 seconds;
+        // write transactions use async backoff/retry via `_writeTx`.
+        db.exec(`PRAGMA busy_timeout = 250;
+          PRAGMA journal_mode = WAL;
+          CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY, root TEXT NOT NULL, stamp TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS files_root ON files(root);
+          CREATE VIRTUAL TABLE IF NOT EXISTS sections USING fts5(key UNINDEXED, path UNINDEXED, location UNINDEXED,
+            heading, body, tokenize = 'porter unicode61');
+          CREATE TABLE IF NOT EXISTS vectors(sid INTEGER PRIMARY KEY, key TEXT NOT NULL, model TEXT NOT NULL, vec BLOB NOT NULL);
+          CREATE INDEX IF NOT EXISTS vectors_key ON vectors(key);
+          CREATE TABLE IF NOT EXISTS roots(root TEXT PRIMARY KEY, seen INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS shared(key TEXT NOT NULL, model TEXT NOT NULL, folder TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(key, model, folder));
+          CREATE TABLE IF NOT EXISTS owners(sid INTEGER PRIMARY KEY, key TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS owners_key ON owners(key);
+          CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+        // Serialize owners backfill and user_version migrations in one BEGIN IMMEDIATE transaction.
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          if (!db.prepare("SELECT 1 FROM owners LIMIT 1").get() && db.prepare("SELECT 1 FROM sections LIMIT 1").get()) {
+            db.exec("INSERT OR IGNORE INTO owners (sid, key) SELECT rowid, key FROM sections;");
+          }
+          if (Number(db.prepare("PRAGMA user_version").get().user_version) < INDEX_VERSION) {
+            db.exec(`DELETE FROM vectors; DELETE FROM sections; DELETE FROM owners; DELETE FROM files;
+              INSERT OR REPLACE INTO meta (key, value) VALUES ('vec_gen', CAST(coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'vec_gen'), 0) + 1 AS TEXT));
+              PRAGMA user_version = ${INDEX_VERSION};`);
+          }
+          db.exec("COMMIT");
+        } catch (txErr) {
+          try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+          throw txErr;
+        }
+        return db;
+      } catch (initErr) {
+        try { db.close(); } catch { /* prevent leaked DatabaseSync handle on startup failure */ }
+        throw initErr;
       }
-      return db;
     };
     const isCorrupt = (/** @type {any} */ err) => {
       const msg = String(err?.message || err || "");
@@ -725,18 +793,51 @@ class DocsIndex {
     };
     try {
       this.db = create();
-      if (Number(this.db.prepare("PRAGMA user_version").get().user_version) < INDEX_VERSION) {
-        this.db.exec(`DELETE FROM vectors; DELETE FROM sections; DELETE FROM owners; DELETE FROM files; PRAGMA user_version = ${INDEX_VERSION};`);
-      }
     } catch (error) {
       // Only wipe the cache when SQLite actually reports corruption: transient SQLITE_BUSY from another window must
       // never destroy paid embeddings.
       if (!isCorrupt(error)) throw error;
       for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(this.file + suffix, { force: true });
       this.db = create();
-      this.db.exec(`PRAGMA user_version = ${INDEX_VERSION};`);
     }
     return this.db;
+  }
+
+  /** Current vector-specific generation counter (never bumped by root bookkeeping). @param {any} db */
+  _vectorGen(db) {
+    try { return Number(db.prepare("SELECT value FROM meta WHERE key = 'vec_gen'").get()?.value) || 0; }
+    catch { return 0; }
+  }
+
+  /** Increment vector generation inside an active write transaction whenever vectors are written or removed. @param {any} db */
+  _bumpVectorGen(db) {
+    db.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('vec_gen', CAST(coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'vec_gen'), 0) + 1 AS TEXT));");
+    this.version++;
+  }
+
+  /**
+   * Execute a synchronous SQLite write transaction (`BEGIN IMMEDIATE ... COMMIT`) with async backoff on transient
+   * `SQLITE_BUSY` contention so multi-window writes never block the extension host for seconds.
+   * @template T @param {any} db @param {() => T} fn @param {AbortSignal} [signal] @returns {Promise<T>}
+   */
+  async _writeTx(db, fn, signal) {
+    const waits = [25, 50, 100, 150, 250, 400];
+    for (let attempt = 0; ; attempt++) {
+      let begun = false;
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        begun = true;
+        const out = fn();
+        db.exec("COMMIT");
+        return out;
+      } catch (error) {
+        if (begun) try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+        const msg = String(/** @type {any} */ (error)?.message || error || "");
+        const busy = /SQLITE_BUSY|database is locked/i.test(msg);
+        if (!busy || attempt >= waits.length || signal?.aborted) throw error;
+        await paused(waits[attempt], signal);
+      }
+    }
   }
 
   close() {
@@ -786,36 +887,70 @@ class DocsIndex {
    * Acquire a lightweight cross-window lease beside docs.sqlite so two VS Code windows never send duplicate
    * /embeddings batches for the same unembedded rows. Returns a release/touch handle, or null if another live window holds it.
    */
+  /**
+   * Acquire a cross-window lease beside docs.sqlite with unique owner token, PID liveness checks, background
+   * heartbeat (so 120 s requests and 5 m pacing sleeps are never stolen), owner-checked release, and fail-closed I/O.
+   */
   _acquireEmbedLease() {
     if (!this.file || this.file === ":memory:") return { touch() {}, release() {} };
     const lock = path.join(path.dirname(this.file), "embed.lock");
+    const owner = crypto.randomBytes(8).toString("hex");
     const tryCreate = () => {
       const fd = fs.openSync(lock, "wx");
-      try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), "utf8"); } finally { fs.closeSync(fd); }
+      try { fs.writeFileSync(fd, JSON.stringify({ owner, pid: process.pid, at: Date.now() }), "utf8"); } finally { fs.closeSync(fd); }
     };
     try {
       fs.mkdirSync(path.dirname(lock), { recursive: true });
       tryCreate();
     } catch (error) {
-      if (/** @type {any} */ (error)?.code !== "EEXIST") return { touch() {}, release() {} };
+      // Fail closed on non-EEXIST lock I/O errors so we never double-embed on permissions/disk glitches.
+      if (/** @type {any} */ (error)?.code !== "EEXIST") return null;
       let stale = false;
+      let prevOwner = "";
       try {
         const stat = fs.statSync(lock);
-        if (Date.now() - stat.mtimeMs > EMBED_LEASE_MS) stale = true;
-        else {
-          const info = JSON.parse(fs.readFileSync(lock, "utf8"));
-          const pid = Number(info?.pid);
-          if (pid && pid !== process.pid) {
-            try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
-          }
+        const info = JSON.parse(fs.readFileSync(lock, "utf8"));
+        prevOwner = typeof info?.owner === "string" ? info.owner : "";
+        const pid = Number(info?.pid);
+        let deadPid = false;
+        if (pid && pid !== process.pid) {
+          try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") deadPid = true; }
+        }
+        if (deadPid || Date.now() - stat.mtimeMs > EMBED_LEASE_MS) {
+          stale = true;
         }
       } catch { stale = true; }
       if (!stale) return null;
-      try { fs.rmSync(lock, { force: true }); tryCreate(); } catch { return null; }
+      try {
+        // Re-check owner before stealing so two contenders don't unlink each other's fresh lock.
+        if (prevOwner) {
+          const check = JSON.parse(fs.readFileSync(lock, "utf8"));
+          if (check?.owner && check.owner !== prevOwner) return null;
+        }
+        fs.rmSync(lock, { force: true });
+        tryCreate();
+      } catch { return null; }
     }
+    const touch = () => {
+      try {
+        const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
+        if (cur?.owner !== owner) return;
+        const now = new Date();
+        fs.utimesSync(lock, now, now);
+      } catch { /* best effort */ }
+    };
+    // Heartbeat every 25 s so 120 s gateway requests and 5 m TPM pacing sleeps never expire the 90 s lease.
+    const heartbeat = setInterval(touch, 25_000);
+    if (typeof heartbeat.unref === "function") heartbeat.unref();
     return {
-      touch() { const now = new Date(); try { fs.utimesSync(lock, now, now); } catch { /* best effort */ } },
-      release() { try { fs.rmSync(lock, { force: true }); } catch { /* gone */ } },
+      touch,
+      release() {
+        clearInterval(heartbeat);
+        try {
+          const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
+          if (cur?.owner === owner) fs.rmSync(lock, { force: true });
+        } catch { /* already gone */ }
+      },
     };
   }
 
@@ -898,31 +1033,27 @@ class DocsIndex {
         if (Date.now() > stop || signal?.aborted || cache.off) { finished = false; break; }
         const hash = file.hash.hex();
         if ((have.get(key) || 0) >= file.sids.length) {
-          // Every passage has its vector: the folder gets them, unless it has them (known from before, or there now).
+          // Every passage has its vector: validate existing shared blob before skipping upload so corrupt shared files get repaired.
           if (known.get(key) === hash) continue;
-          if (!await cache.has(model, hash)) {
+          const validExisting = await cache.valid(model, hash, file.sids.length, dims);
+          if (!validExisting) {
             const vectors = file.sids.map((sid) => vectorOf.get(sid, model)?.vec).filter(Boolean).map((vec) => Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength));
-            if (vectors.length !== file.sids.length || !await cache.write(model, hash, vectors)) { finished = finished && !cache.off; continue; }
+            if (vectors.length !== file.sids.length || !await cache.write(model, hash, vectors, true)) { finished = finished && !cache.off; continue; }
             this.embedding.given += file.sids.length;
           }
-          note.run(key, model, cache.folder, hash);
+          await this._writeTx(db, () => { note.run(key, model, cache.folder, hash); }, signal);
           continue;
         }
         // Some passages have none: asked for once in a while, not at every pass.
         if (Date.now() - (this.sharedMisses.get(hash) ?? 0) < SHARED_AGAIN_MS) continue;
         const vectors = await cache.read(model, hash, file.sids.length, dims);
         if (!vectors) { if (!cache.off) this.sharedMisses.set(hash, Date.now()); continue; }
-        db.exec("BEGIN");
-        try {
+        await this._writeTx(db, () => {
           file.sids.forEach((sid, index) => add.run(sid, key, model, vectors[index]));
           note.run(key, model, cache.folder, hash);
-          db.exec("COMMIT");
-        } catch (error) {
-          db.exec("ROLLBACK");
-          throw error;
-        }
+          this._bumpVectorGen(db);
+        }, signal);
         dims ||= vectors[0].byteLength / 4;
-        this.version++;
         this.embedding.reused += file.sids.length;
         await new Promise((resolve) => setImmediate(resolve));
       }
@@ -962,30 +1093,34 @@ class DocsIndex {
       if (!await embed.confirm(passages, tokens)) { this.embedding.waiting = { passages, tokens }; return; }
     }
     const pending = db.prepare(`SELECT o.sid AS sid, o.key AS key, s.path, s.heading, s.body FROM owners o JOIN sections s ON s.rowid = o.sid WHERE o.sid > ? AND ${where} ORDER BY o.sid LIMIT ?`);
+    const verifyRow = db.prepare("SELECT o.key AS key, s.path, s.heading, s.body FROM owners o JOIN sections s ON s.rowid = o.sid WHERE o.sid = ?");
     const add = db.prepare("INSERT OR REPLACE INTO vectors (sid, key, model, vec) VALUES (?, ?, ?, ?)");
     /** @type {Set<number>} passages that caused HTTP 400 on their own (skipped for this run so the rest keep going) */
     const skipped = new Set();
     let afterSid = 0;
-    /** Save one completed sub-batch to SQLite and update counters/budget. @param {any[]} chunk @param {string[]} texts @param {any} answer @param {number} began */
+    /** Save one completed sub-batch to SQLite, revalidating each sid's file+content identity before inserting. @param {any[]} chunk @param {string[]} texts @param {any} answer @param {number} began */
     const commitChunk = async (chunk, texts, answer, began) => {
-      db.exec("BEGIN");
-      try {
+      const inserted = await this._writeTx(db, () => {
+        let count = 0;
         chunk.forEach((row, index) => {
-          add.run(Number(row.sid), String(row.key), embed.model, packed(answer.vectors[index]));
-          embeddedKeys?.add(String(row.key));
+          const sid = Number(row.sid);
+          const key = String(row.key);
+          const cur = verifyRow.get(sid);
+          // Revalidate sid still belongs to the same file and exact passage text (guards against concurrent reindex).
+          if (!cur || String(cur.key) !== key || passageText(cur) !== texts[index]) return;
+          add.run(sid, key, embed.model, packed(answer.vectors[index]));
+          embeddedKeys?.add(key);
+          count++;
         });
-        db.exec("COMMIT");
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-      this.version++;
-      this.embedding.done += chunk.length;
+        if (count > 0) this._bumpVectorGen(db);
+        return count;
+      }, signal);
+      this.embedding.done += inserted;
       this.embedding.tokens += answer.tokens;
       this.embedding.runTokens += answer.tokens;
       const used = answer.tokens > 0 ? answer.tokens : Math.ceil(texts.reduce((sum, text) => sum + text.length, 0) / 4);
       embed.spend?.(used);
-      embed.onBatch?.(chunk.length, answer.tokens);
+      embed.onBatch?.(inserted, answer.tokens);
       const rate = embed.perMinute ? Number(embed.perMinute()) : 0;
       if (rate > 0) {
         const wait = Math.min(PACE_MAX_MS, used / rate * 60_000 - (Date.now() - began));
@@ -999,6 +1134,12 @@ class DocsIndex {
     /** Embed `chunk`; on HTTP 400 bisect to isolate any poison-pill passage instead of stalling forever. @param {any[]} chunk @returns {Promise<boolean>} false if a non-400 error stopped the run */
     const sendChunk = async (chunk) => {
       if (Date.now() > stop || signal?.aborted) return false;
+      while (embed.pause?.() && Date.now() <= stop && !signal?.aborted) {
+        lease?.touch();
+        await paused(1500, signal);
+      }
+      if (Date.now() > stop || signal?.aborted) return false;
+      if (embed.left && embed.left() <= 0) { this.embedding.paused = true; return false; }
       const began = Date.now();
       const texts = chunk.map(passageText);
       try {
@@ -1048,9 +1189,8 @@ class DocsIndex {
       lease?.touch();
       const ok = await sendChunk(rows);
       if (!ok) return;
-      // Only advance past skipped poison-pill rows so newly skipped sids aren't re-fetched in an infinite loop.
-      const lastSid = Number(rows[rows.length - 1].sid);
-      if (rows.some((r) => skipped.has(Number(r.sid)))) afterSid = lastSid;
+      // Advance cursor past every handled batch so subsequent fetches never re-scan the already-embedded prefix.
+      afterSid = Number(rows[rows.length - 1].sid);
       await new Promise((resolve) => setImmediate(resolve));
     }
   }
@@ -1071,13 +1211,14 @@ class DocsIndex {
    */
   nearest(query, model, limit, floor = 0) {
     this.lastNearest = { best: 0, floor, kept: 0 };
-    // Another window may have changed the shared file: its commits move this connection's data_version (ours don't;
-    // this.version covers those).
+    // Key cache on vector-specific generation (`meta.vec_gen`) rather than `PRAGMA data_version` so root
+    // timestamp bookkeeping by another window never invalidates a loaded vector slab.
     const db = this._open();
-    const shared = Number(db.prepare("PRAGMA data_version").get().data_version);
+    const shared = this._vectorGen(db);
     if (!this.loaded || this.loaded.model !== model || this.loaded.version !== this.version || this.loaded.shared !== shared) {
+      // Drop the previous slab BEFORE allocating the replacement so peak RAM doesn't double.
+      this.loaded = null;
       const listed = this._inListed("key");
-      // Stream rows with .iterate() instead of .all() to halve peak RAM on 3,072-dim embeddings.
       const total = Number(db.prepare(`SELECT count(*) AS n FROM vectors WHERE model = ? AND ${listed.sql}`).get(model, ...listed.values).n);
       let dims = 0;
       /** @type {Float32Array} */
@@ -1115,6 +1256,38 @@ class DocsIndex {
     return best.length < limit ? best.sort((a, b) => b[1] - a[1]) : best;
   }
 
+  /**
+   * Off-host exact dot-product ranking via `node:worker_threads` (with a 128 MiB slab cap + paged SQLite scoring
+   * fallback so the extension host never retains hundreds of MiB or stalls on 50k × 3072 vectors).
+   * Falls back seamlessly to `nearest()` for `:memory:` databases or if workers are unavailable.
+   * @param {number[]} query @param {string} model @param {number} limit @param {number} [floor] @param {AbortSignal} [signal]
+   * @returns {Promise<[number, number][]>}
+   */
+  async nearestAsync(query, model, limit, floor = 0, signal) {
+    if (!this.file || this.file === ":memory:") return this.nearest(query, model, limit, floor);
+    const db = this._open();
+    const generation = this._vectorGen(db);
+    const target = normalised(query);
+    this.lastNearest = { best: 0, floor, kept: 0 };
+    try {
+      const { runVectorWorker } = require("./worker.js");
+      const res = await runVectorWorker({
+        dbPath: this.file,
+        model,
+        generation,
+        query: Array.from(target),
+        roots: this.listed,
+        topK: limit,
+        floor,
+      }, { timeoutMs: 15_000, signal });
+      this.lastNearest = { best: res.best || 0, floor, kept: res.kept || 0 };
+      return (res.hits || []).map((/** @type {{id: number, score: number}} */ h) => [h.id, h.score]);
+    } catch {
+      if (signal?.aborted) return [];
+      return this.nearest(query, model, limit, floor);
+    }
+  }
+
   /** @param {string[]} roots @param {number} ms @param {AbortSignal | undefined} signal */
   async _refresh(roots, ms, signal) {
     {
@@ -1124,17 +1297,21 @@ class DocsIndex {
       const keys = roots.map((root) => keyOf(root));
       this.setRoots(roots);
       const now = Date.now();
-      const seen = db.prepare("INSERT OR REPLACE INTO roots (root, seen) VALUES (?, ?)");
-      for (const key of keys) seen.run(key, now);
+      await this._writeTx(db, () => {
+        const seenRoot = db.prepare("INSERT OR REPLACE INTO roots (root, seen) VALUES (?, ?)");
+        for (const key of keys) seenRoot.run(key, now);
+      }, signal);
       for (const { root } of db.prepare("SELECT DISTINCT root FROM files").all()) {
         const key = String(root);
         if (keys.includes(key)) continue;
         // Not listed (removed, or a settings file lost for a while): kept, out of searches, until it's been gone 14 days.
-        db.prepare("INSERT OR IGNORE INTO roots (root, seen) VALUES (?, ?)").run(key, now);
+        await this._writeTx(db, () => { db.prepare("INSERT OR IGNORE INTO roots (root, seen) VALUES (?, ?)").run(key, now); }, signal);
         const last = Number(db.prepare("SELECT seen FROM roots WHERE root = ?").get(key)?.seen ?? now);
         // Forgotten a batch at a time, with a pause between (a folder of 24,000 files held the window for an hour), and
         // what's done is kept: a reload, or a refresh out of time, carries on from there.
-        if (now - last > UNLISTED_KEPT_MS && await this._forget(db, "root = ?", key, late)) db.prepare("DELETE FROM roots WHERE root = ?").run(key);
+        if (now - last > UNLISTED_KEPT_MS && await this._forget(db, "root = ?", key, late, signal)) {
+          await this._writeTx(db, () => { db.prepare("DELETE FROM roots WHERE root = ?").run(key); }, signal);
+        }
         if (late()) break;
       }
       const result = { files: 0, changed: 0, unfinished: false, truncated: false, unread: 0 };
@@ -1143,57 +1320,68 @@ class DocsIndex {
         const known = new Map(db.prepare("SELECT key, stamp FROM files WHERE root = ?").all(rootKey)
           .map((row) => [String(row.key), String(row.stamp)]));
         const seen = new Set();
-        const walk = await listFiles(root, late);
+        // During short search catch-ups (<=10 s), cap directory walking to half the remaining budget so newly discovered
+        // files actually get indexed inside the same catch-up window instead of spending 100% of the budget walking.
+        const remaining = Math.max(0, stop - Date.now());
+        const walkStop = ms <= 10_000 ? Date.now() + Math.max(500, Math.floor(remaining * 0.5)) : stop;
+        const walkLate = () => Date.now() > walkStop || !!signal?.aborted;
+        const walk = await listFiles(root, walkLate);
         if (walk.truncated) result.truncated = true;
+        let rootUnfinished = !walk.complete && !walk.truncated;
         for (const file of walk.files) {
-          if (late()) { result.unfinished = true; break; }
+          if (late()) { result.unfinished = true; rootUnfinished = true; break; }
           const key = keyOf(file.full);
           seen.add(key);
           const stamp = `${Math.round(file.mtime)}:${file.size}`;
           if (known.get(key) === stamp) continue;
           let text = null;
-          // A file that can't be read just now (open in another program, a share that dropped) keeps what the index
-          // has of it, and its old stamp, so it's read again next time. Taken as empty, its passages and their
-          // vectors went, and stayed gone until the file next changed.
-          try { text = await documentText(file.full); } catch { result.unread++; continue; }
-          db.exec("BEGIN");
-          try {
-            // Passages whose text is unchanged keep their row (and so their vector): a file copied with a new date, or
-            // edited in one place, re-sends only what's new. The rest go, with their vectors.
-            const ext = path.extname(file.full).toLowerCase();
-            const pieces = text ? sections(text, MARKDOWN.has(ext) || OFFICE.has(ext)) : [];
-            /** @type {Map<string, {rowid: number, location: string}[]>} */
+          // A file that can't be read just now (open in another program, half-saved Office zip, or share drop) keeps
+          // what the index has of it, and its old stamp, so it's read again next time without wiping paid vectors.
+          try { text = await documentText(file.full, { offload: true, signal }); } catch { result.unread++; continue; }
+          const ext = path.extname(file.full).toLowerCase();
+          const pieces = text ? sections(text, MARKDOWN.has(ext) || OFFICE.has(ext)) : [];
+          await this._writeTx(db, () => {
+            // Passages whose text is unchanged keep their row (and so their vector): O(N) cursor matching for duplicates.
+            /** @type {Map<string, {rows: {rowid: number, location: string}[], cursor: number}>} */
             const old = new Map();
             for (const row of db.prepare("SELECT s.rowid AS rowid, s.location AS location, s.heading AS heading, s.body AS body FROM owners o JOIN sections s ON s.rowid = o.sid WHERE o.key = ?").all(key)) {
               const same = String(row.heading) + "\u0000" + String(row.body);
-              old.set(same, [...(old.get(same) ?? []), { rowid: Number(row.rowid), location: String(row.location) }]);
+              let bucket = old.get(same);
+              if (!bucket) { bucket = { rows: [], cursor: 0 }; old.set(same, bucket); }
+              bucket.rows.push({ rowid: Number(row.rowid), location: String(row.location) });
             }
             const add = db.prepare("INSERT INTO sections (key, path, location, heading, body) VALUES (?, ?, ?, ?, ?)");
             const own = db.prepare("INSERT OR REPLACE INTO owners (sid, key) VALUES (?, ?)");
             const move = db.prepare("UPDATE sections SET location = ?, path = ? WHERE rowid = ?");
             for (const piece of pieces) {
-              const kept = old.get(piece.heading + "\u0000" + piece.body)?.shift();
+              const bucket = old.get(piece.heading + "\u0000" + piece.body);
+              const kept = bucket && bucket.cursor < bucket.rows.length ? bucket.rows[bucket.cursor++] : undefined;
               if (kept) { if (kept.location !== piece.location) move.run(piece.location, file.full, kept.rowid); }
               else own.run(Number(add.run(key, file.full, piece.location, piece.heading, piece.body).lastInsertRowid), key);
             }
-            const gone = [...old.values()].flat().map((row) => row.rowid);
+            /** @type {number[]} */
+            const gone = [];
+            for (const bucket of old.values()) {
+              for (let k = bucket.cursor; k < bucket.rows.length; k++) gone.push(bucket.rows[k].rowid);
+            }
             if (gone.length) {
-              const marks = gone.map(() => "?").join(",");
-              if (db.prepare(`DELETE FROM vectors WHERE sid IN (${marks})`).run(...gone).changes) this.version++;
-              db.prepare(`DELETE FROM sections WHERE rowid IN (${marks})`).run(...gone);
-              db.prepare(`DELETE FROM owners WHERE sid IN (${marks})`).run(...gone);
+              let vecDeleted = false;
+              for (let i = 0; i < gone.length; i += 500) {
+                const some = gone.slice(i, i + 500);
+                const marks = some.map(() => "?").join(",");
+                if (db.prepare(`DELETE FROM vectors WHERE sid IN (${marks})`).run(...some).changes) vecDeleted = true;
+                db.prepare(`DELETE FROM sections WHERE rowid IN (${marks})`).run(...some);
+                db.prepare(`DELETE FROM owners WHERE sid IN (${marks})`).run(...some);
+              }
+              if (vecDeleted) this._bumpVectorGen(db);
             }
             db.prepare("INSERT OR REPLACE INTO files (key, root, stamp) VALUES (?, ?, ?)").run(key, rootKey, stamp);
-            db.exec("COMMIT");
-          } catch (error) {
-            db.exec("ROLLBACK");
-            throw error;
-          }
+          }, signal);
           result.changed++;
           this.progress.changed = result.changed;
           await new Promise((resolve) => setImmediate(resolve));
         }
-        if (walk.complete && !result.unfinished) {
+        if (walk.complete && !rootUnfinished) {
           // Only a full walk can tell what's gone, and only where it could look: a file in (or under) a folder
           // that couldn't be listed this time, or that couldn't be looked at itself, is kept.
           const unseen = walk.failed.map((full) => keyOf(full));
@@ -1201,13 +1389,15 @@ class DocsIndex {
           for (const key of known.keys()) {
             if (seen.has(key)) continue;
             if (hidden(key)) result.unread++;
-            else await this._forget(db, "key = ?", key);
+            else await this._forget(db, "key = ?", key, late, signal);
           }
         } else if (!walk.truncated) {
           result.unfinished = true;
+          rootUnfinished = true;
         }
-        // Looked at now, even if not all of it (a huge folder stops at the cap): not walked again for a while.
-        this.walked.set(rootKey, Date.now());
+        // Only mark a root freshly walked when its walk/index pass finished (or hit MAX_FOLDER_FILES cap), never when
+        // timed out partway through so the next query can keep catching up.
+        if (!rootUnfinished) this.walked.set(rootKey, Date.now());
         result.files += Number(db.prepare("SELECT count(*) AS n FROM files WHERE root = ?").get(rootKey).n);
         this.progress.indexed = result.files;
         if (late()) { result.unfinished = true; break; }
@@ -1222,7 +1412,7 @@ class DocsIndex {
    * @param {any} db @param {string} where @param {string} value @param {() => boolean} [late]
    * @returns {Promise<boolean>} whether every file was left out
    */
-  async _forget(db, where, value, late = () => false) {
+  async _forget(db, where, value, late = () => false, signal) {
     const gone = db.prepare(`SELECT key FROM files WHERE ${where}`).all(value).map((row) => String(row.key));
     const passages = db.prepare("SELECT sid FROM owners WHERE key = ?");
     const unowned = db.prepare("DELETE FROM owners WHERE key = ?");
@@ -1230,8 +1420,8 @@ class DocsIndex {
     const unshare = db.prepare("DELETE FROM shared WHERE key = ?");
     const unfile = db.prepare("DELETE FROM files WHERE key = ?");
     for (let at = 0; at < gone.length; at += FORGET_BATCH) {
-      db.exec("BEGIN");
-      try {
+      await this._writeTx(db, () => {
+        let vecDeleted = false;
         for (const key of gone.slice(at, at + FORGET_BATCH)) {
           const sids = passages.all(key).map((row) => Number(row.sid));
           for (let i = 0; i < sids.length; i += 500) {
@@ -1240,14 +1430,11 @@ class DocsIndex {
           }
           unowned.run(key);
           unshare.run(key);
-          if (unvector.run(key).changes) this.version++;
+          if (unvector.run(key).changes) vecDeleted = true;
           unfile.run(key);
         }
-        db.exec("COMMIT");
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
+        if (vecDeleted) this._bumpVectorGen(db);
+      }, signal);
       await new Promise((resolve) => setImmediate(resolve));
       if (late() && at + FORGET_BATCH < gone.length) return false;
     }
@@ -1283,7 +1470,7 @@ class DocsIndex {
         rows = words ? db.prepare(sql).all(words, ...listed.values, take) : [];
       }
       // Passages near enough in meaning to count; with none, it's the keyword ranking alone (cut to what was asked for).
-      if (meaning) rows = this._merge(db, rows, this.nearest(meaning.vector, meaning.model, CANDIDATES, meaning.floor ?? MEANING_FLOOR), limit);
+      if (meaning) rows = this._merge(db, rows, await this.nearestAsync(meaning.vector, meaning.model, CANDIDATES, meaning.floor ?? MEANING_FLOOR, meaning.signal), limit);
       /** @type {Map<number, number>} */
       const counts = new Map(rows.map((row) => [Number(row.rowid), 0]));
       const terms = queryTerms(query);
@@ -1524,11 +1711,16 @@ class EmbedCache {
     return data ? unpackShared(data, count, dims) : null;
   }
 
+  /** Validate an existing shared cache blob (header, counts, dims, checksum) before marking a file shared. @param {string} model @param {string} hash @param {number} count @param {number} [dims] */
+  async valid(model, hash, count, dims = 0) {
+    return (await this.read(model, hash, count, dims)) !== null;
+  }
+
   /**
-   * Put a file's vectors in the folder (once: one that's there is left). Never throws.
-   * @param {string} model @param {string} hash @param {Buffer[]} vectors as the index stores them @returns {Promise<boolean>} whether it's there now
+   * Put a file's vectors in the folder (once: one that's there is left unless `overwrite` repairs a damaged file). Never throws.
+   * @param {string} model @param {string} hash @param {Buffer[]} vectors as the index stores them @param {boolean} [overwrite] @returns {Promise<boolean>} whether it's there now
    */
-  async write(model, hash, vectors) {
+  async write(model, hash, vectors, overwrite = false) {
     if (this.off) return false;
     const data = packShared(vectors);
     if (!data) return false;
@@ -1545,8 +1737,8 @@ class EmbedCache {
       return true;
     } catch (error) {
       if (temp) fs.promises.unlink(temp).catch(() => {});
-      // Another PC put the same file there meanwhile (the rename found it open, say): it's there, which is all that's wanted.
-      if (temp && await within(fs.promises.access(this.fileOf(model, hash)), CACHE_OP_MS).then(() => true, () => false)) return true;
+      // Another PC put the same file there meanwhile (unless we were explicitly repairing a damaged blob).
+      if (!overwrite && temp && await within(fs.promises.access(this.fileOf(model, hash)), CACHE_OP_MS).then(() => true, () => false)) return true;
       this._failed(error);
       return false;
     }
@@ -1668,20 +1860,63 @@ class EmbedBudget {
   /** Today's raise, if there is one. */
   raisedToday() { return this._current().today; }
 
+  /** Serialize concurrent cross-window updates to embed-budget.json with a short recoverable lockfile. */
+  _withLock(/** @type {() => void} */ fn) {
+    const lock = `${this.file}.lock`;
+    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let locked = false;
+    try { fs.mkdirSync(path.dirname(this.file), { recursive: true }); } catch { /* ignore */ }
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        const fd = fs.openSync(lock, "wx");
+        try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, at: Date.now() }), "utf8"); } finally { fs.closeSync(fd); }
+        locked = true;
+        break;
+      } catch (error) {
+        if (/** @type {any} */ (error)?.code !== "EEXIST") break;
+        let stale = false;
+        try {
+          const st = fs.statSync(lock);
+          if (Date.now() - st.mtimeMs > 10_000) stale = true;
+          else {
+            const info = JSON.parse(fs.readFileSync(lock, "utf8"));
+            const pid = Number(info?.pid);
+            if (pid && pid !== process.pid) {
+              try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+            }
+          }
+        } catch { stale = true; }
+        if (stale) { try { fs.rmSync(lock, { force: true }); } catch { /* ignore */ } }
+      }
+    }
+    try { fn(); } finally {
+      if (locked) {
+        try {
+          const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
+          if (cur?.token === token) fs.rmSync(lock, { force: true });
+        } catch { /* gone */ }
+      }
+    }
+  }
+
   /** @param {number} tokens */
   spend(tokens) {
-    const state = this._sync();
-    state.used += Math.max(0, Math.floor(Number(tokens) || 0));
-    this._save();
+    this._withLock(() => {
+      const state = this._sync();
+      state.used += Math.max(0, Math.floor(Number(tokens) || 0));
+      this._save();
+    });
   }
 
   /** Today's budget is `tokens` until midnight UTC (null: back to the setting). @param {number | null} tokens */
   raiseToday(tokens) {
-    const state = this._sync();
-    if (tokens === null) delete state.today; else state.today = Math.max(0, Math.floor(tokens));
-    this._save();
+    this._withLock(() => {
+      const state = this._sync();
+      if (tokens === null) delete state.today; else state.today = Math.max(0, Math.floor(tokens));
+      this._save();
+    });
   }
 }
 
-module.exports = { DocsIndex, available, documentText, isOffice, isSqlite, sqliteOverview, decodeText, isWindows1252, encodeWindows1252, SIGNED, signatureBlocks, withoutSignatures, unzip, officeText, sections, queryTerms,
+module.exports = { DocsIndex, available, documentText, extractOfficeBytes, isOffice, isSqlite, sqliteOverview, decodeText, isWindows1252, encodeWindows1252, SIGNED, signatureBlocks, withoutSignatures, unzip, officeText, sections, queryTerms,
   matchQuery, loose, SECTION_CHARS, MAX_FOLDER_FILES, EmbedBudget, utcDay, EmbedCache, PassagesHash, packShared, unpackShared, meaningFloor, MEANING_FLOOR };

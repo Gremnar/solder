@@ -27,7 +27,7 @@ const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
 const { MAX_SKILLS, offered, offNames, switchedOn } = require("./skills.js");
-const { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
+const { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
 const { documentText, isOffice, decodeText, withoutSignatures } = require("./docs.js");
 const os = require("node:os");
 /** The pets' names (the panel's own script, media/pet.js, has the pets), and where your choice of one is kept. */
@@ -165,6 +165,7 @@ class SolderPanel {
     // Chats live in the global storage, each with its home folder: a window shows its folders' chats.
     this.store = new ChatStore(context.globalStorageUri.fsPath, { homes: () => this.tools.roots(),
       homeOf: (/** @type {any} */ chat) => (chat.folder && path.isAbsolute(chat.folder) && this.tools.rootOf(chat.folder)) || this.tools.root() });
+    this.store.pinnedIds = () => [this.chat?.id, this.runId].filter(Boolean);
     if (context.storageUri) {
       try { adoptChats(context.storageUri.fsPath, this.store, this.tools.root()); } catch { /* the old ones stay where they were */ }
     }
@@ -225,6 +226,10 @@ class SolderPanel {
     this._clipboardQueue = Promise.resolve();
     /** Monotonic SCM commit-message generation counter per repo root. @type {Map<string, number>} */
     this._scmGen = new Map();
+    /** Monotonic chat-search sequence counter so obsolete async search replies are suppressed. */
+    this._searchSeq = 0;
+    /** In-flight background project label refreshes (deduped by projectKey). @type {Set<string>} */
+    this._projectNameRefreshing = new Set();
     /** Managed Live Preview webview + Integrated Browser handoff. */
     this.preview = new PreviewHost({
       extensionUri: context.extensionUri,
@@ -369,6 +374,7 @@ class SolderPanel {
         if (this._clipboard?.timer) { clearTimeout(this._clipboard.timer); this._clipboard = null; }
         this.settingsScreen.close();
         this.setup.dispose();
+        this.tools.dispose();
       },
     });
     this.updateStatusBar();
@@ -1099,16 +1105,47 @@ class SolderPanel {
     return this.tools.rootOf(full) && fs.existsSync(full) ? full : "";
   }
 
-  /** A project's name for the panel, read at most every few seconds (it's shown on every redraw). @param {string} folder */
+  /**
+   * A project's name for the panel, returned synchronously from cache so `post()` never stalls on slow or unreachable
+   * network shares. Expired (>15 s) and UNC entries refresh asynchronously in the background.
+   * @param {string} folder
+   */
   projectName(folder) {
     const key = projectKey(folder);
     const known = this.projectNames.get(key);
-    if (known && Date.now() - known.at < 15_000) return known.name;
-    // The name alone, from the project's own small file: this is asked on every redraw.
+    const now = Date.now();
+    if (known) {
+      if (now - known.at >= 15_000) this._refreshProjectName(folder);
+      return known.name;
+    }
+    const isUnc = /^\\\\/.test(path.resolve(folder));
+    if (isUnc) {
+      const fallback = path.basename(folder) || folder;
+      this.projectNames.set(key, { name: fallback, missing: false, at: 0 });
+      this._refreshProjectName(folder);
+      return fallback;
+    }
+    // First local lookup: fast local read once, then subsequent refreshes stay async.
     const label = projectLabel(folder);
     const name = label ?? path.basename(folder);
-    this.projectNames.set(key, { name, missing: label === null, at: Date.now() });
+    this.projectNames.set(key, { name, missing: label === null, at: now });
     return name;
+  }
+
+  /** Asynchronously refresh one project's label and redraw only if it changed. @param {string} folder */
+  _refreshProjectName(folder) {
+    const key = projectKey(folder);
+    if (this._projectNameRefreshing.has(key)) return;
+    this._projectNameRefreshing.add(key);
+    projectLabelAsync(folder).then((label) => {
+      const prev = this.projectNames.get(key);
+      const name = label ?? path.basename(folder);
+      const missing = label === null;
+      this.projectNames.set(key, { name, missing, at: Date.now() });
+      if (!prev || prev.name !== name || prev.missing !== missing) this.post();
+    }).catch(() => {}).finally(() => {
+      this._projectNameRefreshing.delete(key);
+    });
   }
 
   /**
@@ -1354,30 +1391,54 @@ class SolderPanel {
    * host (opening a folder in an empty window, opening in a new window, or adding a second root to a single-folder
    * workspace). @param {{kind: "newProject" | "open", folder: string, id?: string}} entry
    */
-  async savePendingChat(entry) {
-    try { await this.context.globalState?.update(PENDING_CHAT_KEY, { ...entry, folder: path.resolve(entry.folder), at: Date.now() }); } catch { /* best effort */ }
+  /** Read all non-expired pending project-chat handoffs from globalState (supports legacy single-object format). */
+  _pendingChats() {
+    const raw = /** @type {any} */ (this.context.globalState?.get(PENDING_CHAT_KEY));
+    const list = Array.isArray(raw) ? raw : (raw && typeof raw === "object" && typeof raw.folder === "string" ? [raw] : []);
+    const now = Date.now();
+    return list.filter((e) => e && typeof e === "object" && typeof e.folder === "string" && Number.isFinite(e.at) && now - e.at <= PENDING_CHAT_TTL_MS);
   }
 
-  async clearPendingChat() {
-    try { await this.context.globalState?.update(PENDING_CHAT_KEY, undefined); } catch { /* best effort */ }
+  async savePendingChat(entry) {
+    try {
+      const folder = path.resolve(entry.folder);
+      const reqId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const key = projectKey(folder);
+      // Keep concurrent launches for other folders intact; replace only stale entry for the same folder.
+      const kept = this._pendingChats().filter((e) => projectKey(e.folder) !== key).slice(-15);
+      kept.push({ ...entry, folder, reqId, at: Date.now() });
+      await this.context.globalState?.update(PENDING_CHAT_KEY, kept);
+      return reqId;
+    } catch { return ""; /* best effort */ }
+  }
+
+  async clearPendingChat(/** @type {string} */ reqId = "") {
+    try {
+      if (!reqId) { await this.context.globalState?.update(PENDING_CHAT_KEY, undefined); return; }
+      const kept = this._pendingChats().filter((e) => e.reqId !== reqId);
+      await this.context.globalState?.update(PENDING_CHAT_KEY, kept.length ? kept : undefined);
+    } catch { /* best effort */ }
   }
 
   /**
    * Resume a pending project chat after a workspace reload or extension host restart, when this window now contains
-   * the project's folder. Returns true if a pending chat was picked up.
+   * the project's folder. Keyed per destination folder + request ID so concurrent launches never overwrite each other.
    */
   consumePendingChat() {
-    const pending = /** @type {any} */ (this.context.globalState?.get(PENDING_CHAT_KEY));
-    if (!pending || typeof pending !== "object" || typeof pending.folder !== "string") return false;
-    if (!Number.isFinite(pending.at) || Date.now() - pending.at > PENDING_CHAT_TTL_MS) {
-      this.clearPendingChat();
-      return false;
-    }
+    const raw = this.context.globalState?.get(PENDING_CHAT_KEY);
+    if (!raw) return false;
+    const all = this._pendingChats();
+    if (!all.length) { this.clearPendingChat(); return false; }
+    // Pick the newest pending entry targeting a project folder inside this window.
+    const idx = all.findLastIndex((e) => {
+      const full = path.resolve(e.folder);
+      return this.projects.has(full) && !!this.tools.rootOf(full);
+    });
+    if (idx < 0) return false;
+    const pending = all[idx];
     const full = path.resolve(pending.folder);
-    if (!this.projects.has(full)) { this.clearPendingChat(); return false; }
-    // Only the window that actually contains the project's folder consumes the handoff (e.g. Open in new window).
-    if (!this.tools.rootOf(full)) return false;
-    this.clearPendingChat();
+    const remaining = all.filter((_, i) => i !== idx);
+    this.context.globalState?.update(PENDING_CHAT_KEY, remaining.length ? remaining : undefined).catch(() => {});
     if (pending.kind === "open" && typeof pending.id === "string") {
       const loaded = this.store.load(pending.id);
       if (loaded) {
@@ -1430,13 +1491,13 @@ class SolderPanel {
         return;
       }
       if (pick !== ADD) return;
-      await this.savePendingChat({ kind: "newProject", folder: full });
+      const reqId = await this.savePendingChat({ kind: "newProject", folder: full });
       const count = vscode.workspace.workspaceFolders?.length ?? 0;
       // Watched for, not waited on as an event: in a single-folder window VS Code restarts the extension host here,
       // and consumePendingChat() picks up the new project chat once the panel restarts.
       const asked = vscode.workspace.updateWorkspaceFolders(count, 0, { uri: vscode.Uri.file(full) });
       for (let waited = 0; asked && !this.tools.rootOf(full) && waited < 10_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
-      await this.clearPendingChat();
+      if (reqId) await this.clearPendingChat(reqId);
       if (!asked || !this.tools.rootOf(full)) {
         vscode.window.showWarningMessage("Solder: VS Code didn't add that folder to the workspace. Try File → Add Folder to Workspace.");
         return;
@@ -2328,8 +2389,19 @@ class SolderPanel {
       case "saveCode": return this.saveCode(String(message.text ?? ""), String(message.lang ?? ""));
       case "searchChats": {
         const query = String(message.query ?? "").trim();
-        const ids = this.scopedChats().map((c) => c.id);
-        const matches = query ? this.store.search(query, ids) : [];
+        const seq = ++this._searchSeq;
+        if (!query) {
+          this.view?.webview.postMessage({ type: "chatSearch", query: "", matches: [] });
+          return;
+        }
+        const scoped = this.allScopedChats();
+        const byId = new Map(scoped.map((c) => [c.id, c]));
+        const hits = await this.store.searchAsync(query, scoped.map((c) => c.id), { isCancelled: () => seq !== this._searchSeq });
+        if (seq !== this._searchSeq) return;
+        const matches = hits.map(({ id, snippet }) => {
+          const row = byId.get(id);
+          return row ? { id, snippet, chat: { ...row, dot: this.chatDot(id) } } : { id, snippet };
+        });
         this.view?.webview.postMessage({ type: "chatSearch", query, matches });
         return;
       }
@@ -3100,12 +3172,12 @@ class SolderPanel {
           { modal: true, detail: "It's added as another folder of the workspace, as File → Add Folder to Workspace does. Save the workspace (File → Save Workspace As…) to open it this way again." },
           "Add to workspace");
         if (pick !== "Add to workspace") return;
-        if (pending) await this.savePendingChat(pending);
+        const reqId = pending ? await this.savePendingChat(pending) : "";
         const count = vscode.workspace.workspaceFolders?.length ?? 0;
         // Watched for, not waited on as an event: in a real VS Code the change event didn't always come.
         const asked = vscode.workspace.updateWorkspaceFolders(count, 0, { uri: vscode.Uri.file(full) });
         for (let waited = 0; asked && !this.tools.rootOf(full) && waited < 10_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
-        if (pending) await this.clearPendingChat();
+        if (reqId) await this.clearPendingChat(reqId);
         if (!asked || !this.tools.rootOf(full)) {
           vscode.window.showWarningMessage("Solder: VS Code didn't add that folder to the workspace. Try File → Add Folder to Workspace.");
           return;
@@ -3442,12 +3514,17 @@ class SolderPanel {
     }
   }
 
-  /** All chats visible in this window's chat menu (projects + this window's own), newest first. */
-  scopedChats() {
-    return chatList([
+  /** Every scoped chat in this window (projects + this window's own), newest first, uncapped (for search). */
+  allScopedChats() {
+    return [
       ...this.store.all().filter((item) => item.project && this.projects.has(item.project)).map((item) => ({ ...item, project: projectKey(item.project) })),
       ...this.store.list().filter((item) => !(item.project && this.projects.has(item.project))).map((item) => ({ ...item, project: "" })),
-    ].sort((a, b) => b.updated - a.updated));
+    ].sort((a, b) => b.updated - a.updated);
+  }
+
+  /** All chats visible in this window's chat menu (projects + this window's own), newest first, capped for the dropdown. */
+  scopedChats() {
+    return chatList(this.allScopedChats());
   }
 
   /** Status dot for a chat in the dropdown: working, waiting for approval, or finished/failed while away. @param {string} id */

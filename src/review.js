@@ -56,8 +56,17 @@ function netChanges(changes) {
       // What the turn changed inside a folder it then removed is gone with the folder.
       for (const at of [...now.keys()]) if (at !== key && under(at, key)) now.delete(at);
       if (had && had.kind === "added") { now.delete(key); continue; } // made and removed in the same turn: nothing happened
-      now.set(key, { path: change.path, shown: change.shown, kind: "removed", before: had ? had.before : change.backup || null, folder: !!change.folder,
-        ...(had?.from ? { from: had.from, fromShown: had.fromShown } : {}) });
+      // When a plain move is followed by removal, `had.before` is null — fall back to the removal backup and preserve the pre-move path.
+      const before = had?.before || change.backup || null;
+      const movedRemoved = had?.kind === "moved" && typeof had.from === "string";
+      now.set(key, {
+        path: movedRemoved ? /** @type {string} */ (had.from) : change.path,
+        shown: movedRemoved ? (had.fromShown || /** @type {string} */ (had.from)) : change.shown,
+        kind: "removed",
+        before,
+        folder: !!change.folder,
+        ...(had?.from ? { from: had.from, fromShown: had.fromShown } : {}),
+      });
       continue;
     }
     const had = now.get(key);

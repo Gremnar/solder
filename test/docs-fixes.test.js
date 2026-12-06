@@ -302,10 +302,85 @@ test(".ps1xml Authenticode signature folding, Windows-1252 decoding/round-trip, 
       assert.match(text, /id \| name \| note \| raw/);
       assert.match(text, /1 \| Alice \| hi \| <4 bytes>/);
       assert.match(text, /2 \| Bob \| NULL \| NULL/);
-      assert.match(text, /## view active_users · 1 row/);
+      assert.match(text, /## view active_users · view/);
+      assert.match(text, /CREATE VIEW active_users/);
       assert.equal(fs.statSync(dbPath).mtimeMs, beforeStat.mtimeMs, "read-only inspection did not modify DB");
     }
   } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("Phase 4 & 5 docs/worker hardening: view-safe SQLite, half-saved Office zip preserves vectors, off-host vector worker & ReDoS kill", async (t) => {
+  if (!docs.available()) { t.skip("no node:sqlite with FTS5 here"); return; }
+  const { DatabaseSync } = require("node:sqlite");
+  const { runWorkerTask, WorkerTimeoutError, disposeWorkers } = require("../src/worker.js");
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-p5-"));
+  const folder = path.join(base, "docs");
+  fs.mkdirSync(folder);
+  const dbPath = path.join(base, "index", "docs.sqlite");
+  const index = new docs.DocsIndex(dbPath);
+  try {
+    // 1. Recursive CTE view does NOT stall sqliteOverview (definition shown without evaluating).
+    const viewDb = path.join(base, "views.sqlite");
+    const vdb = new DatabaseSync(viewDb);
+    vdb.exec("CREATE VIEW infinite_view AS WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 100000000) SELECT x FROM cnt;");
+    vdb.close();
+    const t0 = Date.now();
+    const overview = await runWorkerTask("sqliteOverview", { full: viewDb }, { timeoutMs: 2_000 });
+    assert.ok(Date.now() - t0 < 1500, "recursive view overview did not evaluate view");
+    assert.match(String(overview), /## view infinite_view · view/);
+    assert.match(String(overview), /CREATE VIEW infinite_view/);
+
+    // 2. Half-saved/corrupt .docx preserves previously indexed passages AND paid vectors (does not wipe them).
+    const { writeZip } = require("../src/zip.js");
+    const docxFile = path.join(folder, "spec.docx");
+    await writeZip(docxFile, [{ name: "word/document.xml", data: Buffer.from("<w:document><w:body><w:p><w:r><w:t>Valuable hydraulics spec.</w:t></w:r></w:p></w:body></w:document>", "utf8") }]);
+    const goodDocx = fs.readFileSync(docxFile);
+    const embed = { model: "embed-a", fn: (/** @type {string[]} */ texts) => fakeEmbed(texts) };
+    await index.refresh([folder], { ms: 20_000, embed });
+    assert.equal(index.vectorCount("embed-a").embedded, 1);
+    // Simulate Word half-writing a truncated zip with a newer mtime.
+    fs.writeFileSync(docxFile, goodDocx.subarray(0, Math.floor(goodDocx.length / 2)));
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(docxFile, future, future);
+    const partial = await index.refresh([folder], { ms: 20_000, embed });
+    assert.equal(partial.unread, 1, "truncated .docx counted as unread");
+    assert.equal(index.vectorCount("embed-a").embedded, 1, "existing paid vector preserved across half-saved Office zip");
+
+    // 3. Off-host vector worker returns exact similarity hits and root-only commits do NOT bump vec_gen.
+    const [qVec] = (await fakeEmbed(["hydraulics spec"])).vectors;
+    const genBefore = index._vectorGen(index._open());
+    const workerHits = await index.nearestAsync(qVec, "embed-a", 5, 0);
+    assert.equal(workerHits.length, 1);
+    assert.ok(workerHits[0][1] > 0.9, "off-host worker ranked hydraulics spec");
+    // Unrelated roots bookkeeping write must not invalidate vector generation.
+    index._open().prepare("INSERT OR REPLACE INTO roots (root, seen) VALUES (?, ?)").run("other-root", Date.now());
+    assert.equal(index._vectorGen(index._open()), genBefore, "root bookkeeping leaves vec_gen untouched");
+
+    // 4. Terminable worker kills catastrophic ReDoS promptly and recovers cleanly.
+    const t1 = Date.now();
+    await assert.rejects(
+      runWorkerTask("regexSearch", {
+        pattern: "(a+)+$",
+        flags: "",
+        items: [{ shown: "bad.txt", text: "a".repeat(35) + "!" }],
+        one: true,
+        countOnly: false,
+        maxPerFile: 20,
+        maxLines: 50,
+        maxFound: 50,
+        maxFileBytes: 1e6,
+        deadlineMs: 5_000,
+      }, { timeoutMs: 250 }),
+      (err) => err instanceof WorkerTimeoutError,
+    );
+    assert.ok(Date.now() - t1 < 1500, "catastrophic regex killed promptly by worker timeout");
+    const ping = await runWorkerTask("ping", {});
+    assert.deepEqual(ping, { ok: true, worker: true });
+  } finally {
+    index.close();
+    disposeWorkers();
     fs.rmSync(base, { recursive: true, force: true });
   }
 });

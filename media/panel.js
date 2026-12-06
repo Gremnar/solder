@@ -625,6 +625,7 @@
   function showSettingsTab(id, focus = false) {
     if (!state?.settings || !SETTINGS_TABS.some(([tab]) => tab === id)) return;
     settingsTab = id;
+    vscode.postMessage({ type: "settingsScreen", action: "tab", tab: id });
     renderSettings();
     if (focus) /** @type {HTMLElement | null} */ (document.getElementById("stab-" + id))?.focus();
   }
@@ -1625,10 +1626,12 @@
   let archivedOpen = false;
   /** Groups of the dropdown opened or folded by hand, by project key ("" is Other chats): kept while the panel lives. @type {Map<string, boolean>} */
   const menuFolds = new Map();
-  /** Current chat-menu search query and extension-returned content matches (id -> snippet). */
+  /** Current chat-menu search query and extension-returned content matches (id -> snippet, plus rows older than top-100). */
   let chatQuery = "";
   /** @type {Map<string, string> | null} */
   let chatMatches = null;
+  /** @type {any[]} */
+  let chatMatchRows = [];
   /** @type {any} */
   let chatSearchTimer = null;
 
@@ -1728,6 +1731,7 @@
         box.addEventListener("input", () => {
           chatQuery = box.value;
           chatMatches = null;
+          chatMatchRows = [];
           renderChatMenuList();
           if (chatSearchTimer) clearTimeout(chatSearchTimer);
           const q = chatQuery.trim();
@@ -1753,8 +1757,22 @@
     let html = "";
     if (q) {
       const terms = q.split(/\s+/).filter(Boolean);
-      const found = state.chats.filter((/** @type {any} */ c) =>
-        (chatMatches && chatMatches.has(c.id)) || terms.every((t) => String(c.title || "").toLowerCase().includes(t)));
+      const seen = new Set();
+      /** @type {any[]} */
+      const found = [];
+      for (const c of state.chats) {
+        if ((chatMatches && chatMatches.has(c.id)) || terms.every((t) => String(c.title || "").toLowerCase().includes(t))) {
+          seen.add(c.id);
+          found.push(c);
+        }
+      }
+      // Include matches returned by uncapped backend search for chats older than the dropdown's newest 100.
+      for (const extra of chatMatchRows) {
+        if (extra && extra.id && !seen.has(extra.id)) {
+          seen.add(extra.id);
+          found.push(extra);
+        }
+      }
       html = found.length
         ? found.map((/** @type {any} */ c) => item(c, chatMatches?.get(c.id) || "")).join("")
         : `<div class="empty" role="menuitem" aria-disabled="true" tabindex="-1">No matching chats.</div>`;
@@ -2627,7 +2645,9 @@
       }
     } else if (message.type === "chatSearch") {
       if (String(message.query || "").trim() === chatQuery.trim()) {
-        chatMatches = new Map((message.matches || []).map((/** @type {any} */ m) => [m.id, String(m.snippet || "")]));
+        const list = Array.isArray(message.matches) ? message.matches : [];
+        chatMatches = new Map(list.map((/** @type {any} */ m) => [m.id, String(m.snippet || "")]));
+        chatMatchRows = list.map((/** @type {any} */ m) => m.chat).filter(Boolean);
         if (!$("chat-menu").classList.contains("hidden")) renderChatMenuList();
       }
     } else if (message.type === "live" && state) {
@@ -2894,6 +2914,7 @@
       if (menu.id === "chat-menu" && chatQuery) {
         chatQuery = "";
         chatMatches = null;
+        chatMatchRows = [];
         if (chatSearchTimer) { clearTimeout(chatSearchTimer); chatSearchTimer = null; }
         const box = /** @type {HTMLInputElement | null} */ (menu.querySelector("#chat-search-input"));
         if (box) box.value = "";

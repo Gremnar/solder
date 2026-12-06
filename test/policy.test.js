@@ -197,3 +197,13 @@ test("PromptCaching policy enforces auto/on/off, locks the setting, rejects inva
   const wrapped = invalid.wrap({ get: (_k, d) => d, inspect: (k) => ({ key: k, globalValue: 180_000 }) });
   assert.deepEqual(wrapped.inspect("compactAtTokens"), { key: "compactAtTokens", globalValue: 180_000 });
 });
+
+test("parseRegFileStrict rejects header-only .reg exports missing the requested key section", () => {
+  const { parseRegFileStrict } = require("../src/policy.js");
+  const headerOnly = "\uFEFFWindows Registry Editor Version 5.00\r\n\r\n";
+  assert.equal(parseRegFileStrict(headerOnly, KEY).found, false);
+  const wrongKey = "\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Other]\r\n\"Endpoint\"=\"x\"\r\n";
+  assert.equal(parseRegFileStrict(wrongKey, KEY).found, false);
+  const rightKey = `\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[${KEY}]\r\n`;
+  assert.equal(parseRegFileStrict(rightKey, KEY).found, true);
+});

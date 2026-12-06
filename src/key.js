@@ -17,11 +17,31 @@ function gatewayOf(endpoint) {
   } catch { return ""; }
 }
 
+/** Prefix for the atomic single-record `{ v: 1, origin, key }` format (NUL byte cannot appear in HTTP auth headers). */
+const RECORD_PREFIX = "\u0000solder-key-v1:";
+
+/** Pack key + gateway origin into one atomic SecretStorage string. @param {string} key @param {string} origin */
+function packRecord(key, origin) {
+  return RECORD_PREFIX + JSON.stringify({ v: 1, origin, key });
+}
+
+/** Unpack an atomic single-record value, or return null if the stored string is in the legacy raw-key format. @param {string} raw */
+function unpackRecord(raw) {
+  if (!raw || !raw.startsWith(RECORD_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(raw.slice(RECORD_PREFIX.length));
+    if (parsed && parsed.v === 1 && typeof parsed.key === "string" && typeof parsed.origin === "string") {
+      return { key: parsed.key, origin: parsed.origin };
+    }
+  } catch { /* corrupt record treated as empty */ }
+  return { key: "", origin: "" };
+}
+
 class SavedKey {
   /**
    * @param {{get(name: string): PromiseLike<string | undefined>, store(name: string, value: string): PromiseLike<void>, delete(name: string): PromiseLike<void>}} secrets
    *   VS Code's secret storage
-   * @param {string} name the secret's name; the gateway it's for is kept beside it
+   * @param {string} name the secret's name; stores `{ origin, key }` atomically under one entry (migrating legacy two-key entries)
    * @param {() => {endpoint: string, trusted?: boolean}} now the endpoint as it's set now, and whether your organization
    *   sets it (then the key follows the address: it's theirs to move)
    */
@@ -32,9 +52,25 @@ class SavedKey {
     this.now = now;
   }
 
+  /** Read either the atomic single-record entry or migrate-read a legacy two-key entry. */
+  async _read() {
+    const raw = (await this.secrets.get(this.name)) ?? "";
+    if (!raw) return { key: "", origin: "", legacy: false };
+    const packed = unpackRecord(raw);
+    if (packed) return { key: packed.key, origin: packed.origin, legacy: false };
+    const savedOrigin = (await this.secrets.get(this.forName)) ?? "";
+    return { key: raw, origin: savedOrigin, legacy: true };
+  }
+
+  /** Persist key + origin atomically in one SecretStorage record and remove any legacy companion key. */
+  async _storeAtomic(/** @type {string} */ key, /** @type {string} */ origin) {
+    await this.secrets.store(this.name, packRecord(key, origin));
+    try { await this.secrets.delete(this.forName); } catch { /* legacy key already gone */ }
+  }
+
   /** Whether any key is saved, whichever gateway it's for. */
   async any() {
-    return !!((await this.secrets.get(this.name)) ?? "");
+    return !!(await this._read()).key;
   }
 
   /**
@@ -45,15 +81,17 @@ class SavedKey {
   async get(endpoint) {
     const set = this.now();
     const gateway = gatewayOf(endpoint ?? set.endpoint);
-    const key = (await this.secrets.get(this.name)) ?? "";
-    if (!key || !gateway) return "";
-    const saved = (await this.secrets.get(this.forName)) ?? "";
-    if (saved === gateway) return key;
+    const rec = await this._read();
+    if (!rec.key || !gateway) return "";
+    if (rec.origin === gateway) {
+      if (rec.legacy) await this._storeAtomic(rec.key, gateway);
+      return rec.key;
+    }
     // Your organization's address (and only the one it sets) takes the key with it.
     const follows = !!set.trusted && gateway === gatewayOf(set.endpoint);
-    if (saved && !follows) return "";
-    await this.secrets.store(this.forName, gateway);
-    return key;
+    if (rec.origin && !follows) return "";
+    await this._storeAtomic(rec.key, gateway);
+    return rec.key;
   }
 
   /** Whether a key is saved, but for another gateway than this one (so this one has none yet). @param {string} [endpoint] */
@@ -65,13 +103,15 @@ class SavedKey {
   /** Save a key for a gateway (the one set now, unless given); "" removes the saved key. @param {string} key @param {string} [endpoint] */
   async save(key, endpoint) {
     const value = String(key ?? "").trim();
-    if (!value) { await this.secrets.delete(this.name); await this.secrets.delete(this.forName); return; }
+    if (!value) {
+      await this.secrets.delete(this.name);
+      try { await this.secrets.delete(this.forName); } catch { /* ignore */ }
+      return;
+    }
     const gateway = gatewayOf(endpoint ?? this.now().endpoint);
-    await this.secrets.store(this.name, value);
-    // No gateway set yet: the key is the first one's.
-    if (gateway) await this.secrets.store(this.forName, gateway);
-    else await this.secrets.delete(this.forName);
+    // Single atomic write binds key + gateway origin together so concurrent reads/writes can never mispair them.
+    await this._storeAtomic(value, gateway);
   }
 }
 
-module.exports = { SavedKey, gatewayOf };
+module.exports = { SavedKey, gatewayOf, packRecord, unpackRecord };

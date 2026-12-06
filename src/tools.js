@@ -14,7 +14,8 @@ const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { StringDecoder } = require("node:string_decoder");
 const { RESULTS, TEXTS } = require("./prompt.js");
-const { DocsIndex, EmbedBudget, EmbedCache, meaningFloor, available: docsAvailable, documentText, isOffice, isSqlite, sqliteOverview, loose, SIGNED, signatureBlocks, decodeText, isWindows1252, encodeWindows1252 } = require("./docs.js");
+const { DocsIndex, EmbedBudget, EmbedCache, meaningFloor, available: docsAvailable, documentText, isOffice, isSqlite, loose, SIGNED, signatureBlocks, decodeText, isWindows1252, encodeWindows1252 } = require("./docs.js");
+const { runWorkerTask, WorkerTimeoutError, WorkerAbortError } = require("./worker.js");
 const skills = require("./skills.js");
 const { describe } = require("./review.js");
 const { textKind, textOutline, outlineLines, definedIn } = require("./outline.js");
@@ -346,7 +347,7 @@ class WorkspaceTools {
   async run(name, args, ctx) {
     try {
       switch (name) {
-        case "read_file": return await this.readFile(args, ctx.chat);
+        case "read_file": return await this.readFile(args, ctx.chat, ctx.signal);
         // The folder rules of the files a search or symbols result names come with it (a few at most).
         case "symbols": return this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
         case "changes": return await this.changes(args, ctx.signal);
@@ -367,7 +368,7 @@ class WorkspaceTools {
 
   // ------------------------------------------------------------------ read_file --
 
-  async readFile(/** @type {any} */ args, /** @type {any} */ chat) {
+  async readFile(/** @type {any} */ args, /** @type {any} */ chat, /** @type {AbortSignal | undefined} */ signal = undefined) {
     let file = this.resolve(args.path);
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
     const hits = { done: false, found: /** @type {string[]} */ ([]) };
@@ -375,7 +376,7 @@ class WorkspaceTools {
     if (instead) file = instead;
     await this.mustBeFile(file, hits.done ? hits.found : undefined);
     const head = instead ? RESULTS.readInstead(path.basename(String(args.path).trim().replace(/^["']|["']$/g, "")), file.shown) + "\n" : "";
-    const read = await this.readResolved(file, args, chat);
+    const read = await this.readResolved(file, args, chat, signal);
     return head ? { ...read, output: head + read.output } : read;
   }
 
@@ -414,21 +415,29 @@ class WorkspaceTools {
     return other;
   }
 
-  /** read_file, once the file is known to be there. @param {any} file @param {any} args @param {any} chat */
-  async readResolved(file, args, chat) {
+  /** read_file, once the file is known to be there. @param {any} file @param {any} args @param {any} chat @param {AbortSignal} [signal] */
+  async readResolved(file, args, chat, signal) {
     const skill = this.readSkill(file.full, chat);
     if (skill) return skill;
     /** @type {{lineCount: number, lineAt: (index: number) => {text: string}, getText: () => string}} */
     let document;
     if (isOffice(file.full)) {
-      // Word, Excel and PowerPoint as the docs index reads them, so its line numbers fit.
-      const text = await documentText(file.full).catch(() => null);
+      // Word, Excel and PowerPoint as the docs index reads them, parsed off-host so large zips never stall VS Code.
+      const text = await documentText(file.full, { offload: true, signal }).catch(() => null);
       if (text === null) throw new ToolError(RESULTS.notText(file.shown));
       const all = text.split(/\r\n|\r|\n/);
       document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => text };
     } else if (isSqlite(file.full)) {
-      // SQLite databases opened read-only: schemas, row counts, and sample rows.
-      const text = sqliteOverview(file.full);
+      // SQLite databases inspected read-only off the extension host with a bounded deadline.
+      /** @type {string | null} */
+      let text;
+      try {
+        text = await runWorkerTask("sqliteOverview", { full: file.full }, { timeoutMs: 5_000, signal });
+      } catch (error) {
+        if (error instanceof WorkerAbortError || signal?.aborted) throw new ToolError(RESULTS.stopped);
+        if (error instanceof WorkerTimeoutError) throw new ToolError(`${file.shown} took too long to inspect read-only (>5 s).`);
+        text = null;
+      }
       if (text === null) throw new ToolError(RESULTS.notText(file.shown));
       const all = text.split(/\r\n|\r|\n/);
       document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => text };
@@ -654,7 +663,7 @@ class WorkspaceTools {
     }
     if (!args.name) {
       if (!args.path) throw new ToolError(RESULTS.symbolsNeedsPath);
-      return this.outline(args, sameName);
+      return this.outline(args, sameName, signal);
     }
     const find = args.find ?? "definition";
     if (find !== "definition" && find !== "references") throw new ToolError(RESULTS.badFind);
@@ -680,7 +689,7 @@ class WorkspaceTools {
     await this.mustBeFile(file, sameName);
     let document;
     try { document = await vscode.workspace.openTextDocument(file.uri); } catch { throw new ToolError(RESULTS.notText(file.shown)); }
-    const symbols = await this.symbolsOf(document); // also gives a cold language server its moment
+    const symbols = await this.symbolsOf(document, signal); // also gives a cold language server its moment
     // No language support: Solder's own outline of the text knows where a function or block starts and ends.
     if (!symbols.length && find === "definition") {
       const own = this.textDefinitions(name, [{ full: file.full, document }]);
@@ -695,13 +704,13 @@ class WorkspaceTools {
       return { ...elsewhere, output: RESULTS.notInFile(name, file.shown) + "\n\n" + elsewhere.output };
     }
     if (find === "definition") {
-      const found = locations(await deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS));
+      const found = locations(await deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS, signal));
       if (!found.length) return this.textFallback(name, find, signal);
-      return this.definitions(name, found, document);
+      return this.definitions(name, found, document, signal);
     }
     const [rawRefs, rawDefs] = await Promise.all([
-      deadline(vscode.commands.executeCommand("vscode.executeReferenceProvider", document.uri, position), LOOKUP_MS),
-      deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS).catch(() => []),
+      deadline(vscode.commands.executeCommand("vscode.executeReferenceProvider", document.uri, position), LOOKUP_MS, signal),
+      deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS, signal).catch(() => []),
     ]);
     const found = locations(rawRefs);
     if (!found.length) return this.textFallback(name, find, signal);
@@ -728,7 +737,7 @@ class WorkspaceTools {
   }
 
   /** Definitions with their code (the whole symbol when VS Code knows its extent, capped). */
-  async definitions(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found, /** @type {vscode.TextDocument | null} */ originDoc = null) {
+  async definitions(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found, /** @type {vscode.TextDocument | null} */ originDoc = null, /** @type {AbortSignal | undefined} */ signal = undefined) {
     const blocks = [];
     for (const place of found.slice(0, MAX_DEFINITIONS)) {
       const shown = this.shown(place.uri.fsPath);
@@ -739,7 +748,7 @@ class WorkspaceTools {
       if (!document) {
         try { document = await vscode.workspace.openTextDocument(place.uri); } catch { blocks.push(`${shown} ${place.range.start.line + 1} ` + RESULTS.previewUnavailable); continue; }
       }
-      const extent = enclosing(await this.symbolsOf(document), place.range.start.line) ?? place.range;
+      const extent = enclosing(await this.symbolsOf(document, signal), place.range.start.line) ?? place.range;
       const first = Math.min(extent.start.line, place.range.start.line);
       const last = Math.min(Math.max(extent.end.line, place.range.end.line), document.lineCount - 1);
       const end = Math.min(last, first + MAX_DEFINITION_LINES - 1);
@@ -764,26 +773,32 @@ class WorkspaceTools {
    * `[declaration]` / `[reference]`; otherwise keeps a neutral location list without guessing from line text.
    */
   async references(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found, /** @type {AbortSignal} */ signal, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ defLocs = [], /** @type {vscode.TextDocument | null} */ originDoc = null) {
-    /** @type {Map<string, {uri: vscode.Uri, lines: number[]}>} */
+    /** @type {Map<string, {uri: vscode.Uri, lineSet: Set<number>}>} */
     const files = new Map();
     for (const place of found) {
       const key = place.uri.toString();
-      const entry = files.get(key) ?? { uri: place.uri, lines: [] };
-      if (!entry.lines.includes(place.range.start.line)) entry.lines.push(place.range.start.line);
-      files.set(key, entry);
+      let entry = files.get(key);
+      if (!entry) { entry = { uri: place.uri, lineSet: new Set() }; files.set(key, entry); }
+      entry.lineSet.add(place.range.start.line);
     }
     const defKeys = new Set(defLocs.map((place) => locationLineKey(place.uri, place.range.start.line)));
     let declCount = 0;
-    for (const { uri, lines } of files.values()) {
-      for (const line of lines) if (defKeys.has(locationLineKey(uri, line))) declCount++;
-    }
-    const labelHits = declCount > 0;
-    const out = [];
     /** Every LSP reference (not just the first MAX_REFERENCES), normalized as resolvedPath:line for deduplication. */
     const counted = new Set();
     let count = 0;
-    for (const { uri, lines } of files.values()) {
+    for (const { uri, lineSet } of files.values()) {
       const norm = uri.scheme === "file" && uri.fsPath ? path.resolve(uri.fsPath).toLowerCase() : "";
+      for (const line of lineSet) {
+        count++;
+        if (norm) counted.add(`${norm}:${line + 1}`);
+        if (defKeys.has(locationLineKey(uri, line))) declCount++;
+      }
+    }
+    const labelHits = declCount > 0;
+    const out = [];
+    // Open only files that actually contribute to the first MAX_REFERENCES displayed preview lines.
+    for (const { uri, lineSet } of files.values()) {
+      if (out.length >= MAX_REFERENCES || signal?.aborted) break;
       const sameOrigin = sameFileUri(uri, originDoc?.uri);
       const allowed = uri.scheme === "file" && (sameOrigin || this.mayRead(uri.fsPath));
       const outside = uri.scheme === "file" && !allowed;
@@ -791,10 +806,8 @@ class WorkspaceTools {
       if (!document && allowed) {
         try { document = await vscode.workspace.openTextDocument(uri); } catch { /* preview unavailable */ }
       }
-      for (const line of lines.sort((a, b) => a - b)) {
-        count++;
-        if (norm) counted.add(`${norm}:${line + 1}`);
-        if (out.length >= MAX_REFERENCES) continue;
+      for (const line of [...lineSet].sort((a, b) => a - b)) {
+        if (out.length >= MAX_REFERENCES) break;
         const tag = labelHits ? (defKeys.has(locationLineKey(uri, line)) ? " [declaration]" : " [reference]") : "";
         const text = outside ? RESULTS.outsideNotShown
           : (document && line < document.lineCount ? document.lineAt(line).text.trim().slice(0, 200) || RESULTS.previewUnavailable : RESULTS.previewUnavailable);
@@ -1142,8 +1155,8 @@ class WorkspaceTools {
     return { staged: false, diff: combined };
   }
 
-  /** @param {any} args @param {string[]} [sameName] */
-  async outline(args, sameName) {
+  /** @param {any} args @param {string[]} [sameName] @param {AbortSignal} [signal] */
+  async outline(args, sameName, signal) {
     const file = this.resolve(args.path);
     await this.mustBeFile(file, sameName);
     let document;
@@ -1152,7 +1165,7 @@ class WorkspaceTools {
     } catch {
       throw new ToolError(RESULTS.notText(file.shown));
     }
-    const symbols = await this.symbolsOf(document);
+    const symbols = await this.symbolsOf(document, signal);
     const entries = outlineEntries(symbols, (kind) => vscode.SymbolKind[kind] ?? "Symbol");
     if (!entries.length) {
       // No language support for it: Solder's own outline of its text (PowerShell, Structured Text, batch, …), so a big
@@ -1177,14 +1190,15 @@ class WorkspaceTools {
    * gave nothing after the whole wait, for a file Solder outlines by its text or a long one, isn't waited for again in
    * this window (asked once each time still, so one that starts late is used when it does).
    */
-  async symbolsOf(/** @type {vscode.TextDocument} */ document) {
+  async symbolsOf(/** @type {vscode.TextDocument} */ document, /** @type {AbortSignal | undefined} */ signal = undefined) {
     const ready = this._outlined.has(document.languageId) || this._silent.has(document.languageId) || document.languageId === "plaintext";
+    const until = Date.now() + (ready ? 4_000 : 8_000);
     for (let attempt = 0; ; attempt++) {
-      /** @type {any} */
-      let result;
-      try {
-        result = await vscode.commands.executeCommand("vscode.executeDocumentSymbolProvider", document.uri);
-      } catch { result = undefined; }
+      if (signal?.aborted) return [];
+      const left = until - Date.now();
+      if (left <= 0) return [];
+      const result = await deadline(vscode.commands.executeCommand("vscode.executeDocumentSymbolProvider", document.uri), left, signal);
+      if (signal?.aborted) return [];
       if (Array.isArray(result) && result.length) {
         this._outlined.add(document.languageId);
         this._silent.delete(document.languageId);
@@ -1194,7 +1208,13 @@ class WorkspaceTools {
         this._silent.add(document.languageId);
       }
       if (ready || attempt >= OUTLINE_WAITS_MS.length) return [];
-      await new Promise((resolve) => setTimeout(resolve, OUTLINE_WAITS_MS[attempt]));
+      const wait = Math.min(OUTLINE_WAITS_MS[attempt], Math.max(0, until - Date.now()));
+      if (wait <= 0) return [];
+      await new Promise((resolve) => {
+        const done = () => { clearTimeout(t); signal?.removeEventListener("abort", done); resolve(undefined); };
+        const t = setTimeout(done, wait);
+        signal?.addEventListener("abort", done, { once: true });
+      });
     }
   }
 
@@ -1215,7 +1235,7 @@ class WorkspaceTools {
       const scope = this.resolve(args.path);
       let stat;
       try { stat = fs.statSync(scope.full); } catch { throw new ToolError(RESULTS.missing(scope.shown), await this.nearby(scope)); }
-      if (!stat.isDirectory() && isOffice(scope.full)) return this.searchOffice(scope, query, !!args.regex, filesOnly);
+      if (!stat.isDirectory() && isOffice(scope.full)) return this.searchOffice(scope, query, !!args.regex, filesOnly, signal);
       places = [stat.isDirectory() ? { root: scope.full, target: "." } : { root: path.dirname(scope.full), target: path.basename(scope.full) }];
       where = scope.shown;
     } else {
@@ -1305,8 +1325,8 @@ class WorkspaceTools {
 
   // ----------------------------------------------------------------------- docs --
 
-  /** The docs folders from the user's settings that exist: [{path, about}]. */
-  docsFolders() {
+  /** Configured docs folders from settings without synchronous disk/UNC probes: [{path, about}]. */
+  configuredDocsFolders() {
     const raw = solderSettings().get("docsFolders", []);
     /** @type {{path: string, about: string}[]} */
     const out = [];
@@ -1315,10 +1335,36 @@ class WorkspaceTools {
       const about = item && typeof item === "object" ? String(item.about ?? "").trim() : "";
       if (!given.trim()) continue;
       const full = path.resolve(given.trim().replace(/^~(?=$|[\\/])/, os.homedir()));
-      try { if (!fs.statSync(full).isDirectory()) continue; } catch { continue; }
       if (!out.some((folder) => folder.path.toLowerCase() === full.toLowerCase())) out.push({ path: full, about });
     }
     return out;
+  }
+
+  /** Asynchronously probe configured docs folders without stalling the extension host on slow UNC shares. */
+  _probeDocsFolders(/** @type {{path: string, about: string}[]} */ list) {
+    const cache = (this._docsReachable ??= new Map());
+    const inflight = (this._docsProbing ??= new Set());
+    const now = Date.now();
+    for (const folder of list) {
+      const key = folder.path.toLowerCase();
+      const prev = cache.get(key);
+      if (inflight.has(key) || (prev && now - prev.at < 30_000)) continue;
+      inflight.add(key);
+      fs.promises.stat(folder.path)
+        .then((st) => cache.set(key, { ok: st.isDirectory(), at: Date.now() }))
+        .catch(() => cache.set(key, { ok: false, at: Date.now() }))
+        .finally(() => inflight.delete(key));
+    }
+  }
+
+  /**
+   * Configured docs folders: never runs synchronous statSync on UNC/network shares and never drops indexed roots
+   * during transient network blips. Background async probes track reachability.
+   */
+  docsFolders() {
+    const list = this.configuredDocsFolders();
+    this._probeDocsFolders(list);
+    return list;
   }
 
   /** The docs index's state, for the settings screen. */
@@ -1342,6 +1388,13 @@ class WorkspaceTools {
       } catch { meaning = null; }
     }
     return { available: true, folders, indexed, active: !!index.active, meaning };
+  }
+
+  /** Release the docs index SQLite connection and background resources on extension deactivation. */
+  dispose() {
+    this.stopDocs();
+    try { this._docs?.close(); } catch { /* ignore */ }
+    this._docs = undefined;
   }
 
   /** The docs index (opened on first use), or null when this VS Code's runtime has no SQLite. */
@@ -1580,7 +1633,7 @@ class WorkspaceTools {
         }
       }
     }
-    const hits = await index.search(query, undefined, meaning);
+    const hits = await index.search(query, undefined, meaning ? { ...meaning, signal } : null);
     // What the best match scored, for tuning the floor by; nothing near enough means the keywords alone answered.
     const near = meaning ? index.lastNearest : null;
     if (near) this.onDocsLog?.(near.kept ? `docs search by meaning · best similarity ${near.best.toFixed(3)} · ${near.kept} at or above the floor (${near.floor})`
@@ -1621,12 +1674,12 @@ class WorkspaceTools {
 
   /**
    * A Word, Excel or PowerPoint file given as search's path: its text as read_file and the docs index read it, so the
-   * line numbers fit read_file's. @param {any} file @param {string} query @param {boolean} regex @param {boolean} filesOnly
+   * line numbers fit read_file's. @param {any} file @param {string} query @param {boolean} regex @param {boolean} filesOnly @param {AbortSignal} [signal]
    */
-  async searchOffice(file, query, regex, filesOnly) {
-    const text = await documentText(file.full).catch(() => null);
+  async searchOffice(file, query, regex, filesOnly, signal) {
+    const text = await documentText(file.full, { offload: true, signal }).catch(() => null);
     if (text === null) throw new ToolError(RESULTS.notText(file.shown));
-    const lines = await this.searchInJs(path.dirname(file.full), query, regex, undefined, false, { count: filesOnly, text: { file: file.full, text } });
+    const lines = await this.searchInJs(path.dirname(file.full), query, regex, undefined, false, { count: filesOnly, signal, text: { file: file.full, text } });
     if (!lines.length) return { output: RESULTS.noMatches(query, file.shown), summary: `Searched "${short(query)}" · no matches` };
     if (filesOnly) {
       const cut = lines[0].lastIndexOf(":");
@@ -1734,55 +1787,41 @@ class WorkspaceTools {
    */
   async searchInJs(/** @type {string} */ root, /** @type {string} */ query, /** @type {boolean} */ regex,
     /** @type {string | undefined} */ glob, caseSensitive = false, options = {}) {
-    let pattern;
     const flags = caseSensitive ? "" : options.ignoreCase ? "i" : /[A-Z]/.test(query) ? "" : "i";
-    try {
-      pattern = regex ? new RegExp(query, flags) : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags);
-    } catch (error) {
-      throw new ToolError(RESULTS.badRegex);
-    }
+    const pat = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    try { new RegExp(pat, flags); } catch { throw new ToolError(RESULTS.badRegex); }
+    if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const one = options.text ? options.text.file : options.target && options.target !== "." ? path.join(root, options.target) : "";
     const files = one ? [{ fsPath: one }] : await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000);
-    const lines = [];
-    /** @type {string[]} */
-    const busyFiles = [];
-    const deadlineAt = Date.now() + SEARCH_MS;
-    let timedOut = false;
-    for (const uri of files) {
-      if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
-      if (Date.now() > deadlineAt) { timedOut = true; break; }
-      /** @type {string | null} */
-      let text;
-      if (options.text) text = options.text.text;
-      else {
-        try {
-          // A file asked for by name is read whatever its size (up to read_file's limit), in its own encoding.
-          if (fs.statSync(uri.fsPath).size > (one ? 20 * 1024 * 1024 : 1_000_000)) continue;
-          text = one ? decodeText(fs.readFileSync(uri.fsPath)) : fs.readFileSync(uri.fsPath, "utf8");
-        } catch { continue; }
-        if (text === null || text.includes("\u0000")) continue;
-      }
-      const shown = this.shown(uri.fsPath);
-      if (options.count) {
-        const matching = text.split(/\r\n|\r|\n/).filter((line) => pattern.test(line)).length;
-        if (matching) lines.push(`${shown}:${matching}`);
-        if (lines.length > MAX_FOUND) break;
-        continue;
-      }
-      let inFile = 0;
-      const all = text.split(/\r\n|\r|\n/);
-      for (let index = 0; index < all.length; index++) {
-        if (!pattern.test(all[index])) continue;
-        inFile++;
-        if (!one && inFile > MAX_PER_FILE) { busyFiles.push(shown); break; }
-        if (lines.length <= MAX_SEARCH_LINES) lines.push(`${shown}:${index + 1}:${all[index].length > 300 ? around(all[index], pattern) : all[index]}`);
-        else break;
-      }
-      if (lines.length > MAX_SEARCH_LINES) break;
+    if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
+    const items = files.map((uri) => (options.text
+      ? { shown: this.shown(uri.fsPath), text: options.text.text }
+      : { shown: this.shown(uri.fsPath), file: uri.fsPath }));
+    /** @type {{badRegex?: boolean, lines: string[], busyFiles: string[], timedOut: boolean}} */
+    let res;
+    try {
+      res = await runWorkerTask("regexSearch", {
+        pattern: pat,
+        flags,
+        items,
+        one: !!one,
+        countOnly: !!options.count,
+        maxPerFile: MAX_PER_FILE,
+        maxLines: MAX_SEARCH_LINES,
+        maxFound: MAX_FOUND,
+        maxFileBytes: one ? 20 * 1024 * 1024 : 1_000_000,
+        deadlineMs: SEARCH_MS,
+      }, { timeoutMs: SEARCH_MS + 500, signal: options.signal });
+    } catch (error) {
+      if (error instanceof WorkerAbortError || options.signal?.aborted) throw new ToolError(RESULTS.stopped);
+      if (error instanceof WorkerTimeoutError) throw new ToolError(RESULTS.searchTimedOut(SEARCH_MS / 1000));
+      throw error;
     }
-    if (timedOut && !lines.length) throw new ToolError(RESULTS.searchTimedOut(SEARCH_MS / 1000));
-    if (timedOut) /** @type {any} */ (lines).incomplete = true;
-    if (busyFiles.length) /** @type {any} */ (lines).busyFiles = busyFiles;
+    if (res.badRegex) throw new ToolError(RESULTS.badRegex);
+    const lines = res.lines || [];
+    if (res.timedOut && !lines.length) throw new ToolError(RESULTS.searchTimedOut(SEARCH_MS / 1000));
+    if (res.timedOut) /** @type {any} */ (lines).incomplete = true;
+    if (res.busyFiles?.length) /** @type {any} */ (lines).busyFiles = res.busyFiles;
     return lines;
   }
 
@@ -2279,22 +2318,38 @@ class WorkspaceTools {
       const open = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === change.path.toLowerCase());
       /** @type {string | null} */
       let now = null;
+      let missing = false;
       if (open?.isDirty) {
         now = open.getText();
       } else {
-        try { now = decodeText(fs.readFileSync(change.path)); } catch { now = null; }
-        if (now === null && open) now = open.getText();
+        try {
+          now = decodeText(fs.readFileSync(change.path));
+        } catch (error) {
+          if (/** @type {any} */ (error)?.code === "ENOENT") missing = true;
+          now = null;
+        }
+        if (now === null && missing && open) now = open.getText();
       }
-      if (now === null) return change.created ? "" : "changed";
+      if (now === null) return change.created && missing ? "" : "changed";
       if (hash(now) === change.after) return "";
       if (SIGNED.test(now) && change.afterCode && hash(stripSignatureBlock(now)) === change.afterCode) return "signed";
       return "changed";
     }
     if (change.copied && change.folder) {
       if (vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === "file" && within(d.uri.fsPath, change.path))) return "changed";
-      return !!change.stamp && fs.existsSync(change.path) && treeStamp(change.path) !== change.stamp ? "changed" : "";
+      if (!change.stamp || !fs.existsSync(change.path)) return "";
+      if (String(change.stamp).startsWith("tree-truncated:")) return "changed";
+      const cur = treeStamp(change.path);
+      return cur.startsWith("tree-truncated:") || cur !== change.stamp ? "changed" : "";
     }
-    return !!change.stamp && fs.existsSync(change.path) && stampOf(change.path) !== change.stamp ? "changed" : "";
+    if (change.copied) {
+      if (vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === change.path.toLowerCase())) return "changed";
+    }
+    if (!change.stamp || !fs.existsSync(change.path)) return "";
+    // Files > 5 MiB only record size (`s:...`): require explicit confirmation rather than assuming unchanged content.
+    if (String(change.stamp).startsWith("s:")) return "changed";
+    const cur = stampOf(change.path);
+    return cur.startsWith("s:") || cur !== change.stamp ? "changed" : "";
   }
 
   /**
@@ -2669,11 +2724,19 @@ function enclosing(symbols, line) {
   return best;
 }
 
-/** A promise's value, or undefined once `ms` pass (a provider that hangs counts as finding nothing). @param {any} promise @param {number} ms */
-function deadline(promise, ms) {
+/** A promise's value, or undefined once `ms` pass or `signal` aborts (a provider that hangs counts as finding nothing). @param {any} promise @param {number} ms @param {AbortSignal} [signal] */
+function deadline(promise, ms, signal) {
+  if (signal?.aborted || !(ms > 0)) return Promise.resolve(undefined);
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(undefined), ms);
-    Promise.resolve(promise).then((value) => { clearTimeout(timer); resolve(value); }, () => { clearTimeout(timer); resolve(undefined); });
+    const done = (/** @type {any} */ value) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => done(undefined);
+    const timer = setTimeout(() => done(undefined), ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then((value) => done(value), () => done(undefined));
   });
 }
 
@@ -2690,8 +2753,14 @@ function deadline(promise, ms) {
  */
 async function quietFilters(git, top, signal) {
   let listed = "";
-  // Exit 1 means there are none.
-  try { listed = await runGit(git, top, ["config", "--local", "--includes", "-z", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"], signal); } catch { return []; }
+  try {
+    listed = await runGit(git, top, ["config", "--local", "--includes", "-z", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"], signal);
+  } catch (error) {
+    // Exit 1 is git's documented "no matching config keys"; any other failure (corrupt config, timeout, error) fails closed.
+    if (/** @type {any} */ (error)?.exit === 1) return [];
+    throw error;
+  }
+  if (listed.length >= 4_000_000) throw new Error("git config filter list exceeded safety cap");
   /** @type {string[]} */
   const off = [];
   const drivers = new Set();
@@ -2801,18 +2870,43 @@ const RELOAD_MS = 3000;
  * @param {vscode.TextDocument} document @param {any} file
  */
 async function freshen(document, file) {
-  if (diskTextIfNewer(document, file.full) === null) return;
+  /** Cache disk snapshot by (mtimeMs, size) and editor hash by document.version across poll ticks. */
+  /** @type {{stamp: string, raw: Buffer, text: string | null, digest: string}} */
+  let diskSnap = { stamp: "", raw: Buffer.alloc(0), text: null, digest: "" };
+  let docVer = -1;
+  let docDigest = "";
+  const isBehind = () => {
+    if (document.isDirty) return false;
+    let stat;
+    try { stat = fs.statSync(file.full); } catch { return false; }
+    const stamp = `${stat.mtimeMs}:${stat.size}`;
+    if (stamp !== diskSnap.stamp) {
+      let raw;
+      try { raw = fs.readFileSync(file.full); } catch { return false; }
+      const decoded = decodeText(raw);
+      diskSnap = { stamp, raw, text: decoded && !decoded.includes("\uFFFD") ? decoded : null, digest: decoded ? hash(decoded) : "" };
+    }
+    if (diskSnap.text === null) return false;
+    const ver = typeof document.version === "number" ? document.version : -1;
+    if (ver < 0 || ver !== docVer) {
+      docVer = ver;
+      docDigest = hash(document.getText());
+    }
+    return diskSnap.digest !== docDigest;
+  };
+  if (!isBehind()) return;
   for (let waited = 0; waited < CATCH_UP_MS; waited += 50) {
     await new Promise((resolve) => setTimeout(resolve, 50));
-    if (diskTextIfNewer(document, file.full) === null) return;
+    if (!isBehind()) return;
   }
   try {
     const reload = new vscode.WorkspaceEdit();
-    reload.createFile(file.uri, { overwrite: true, contents: fs.readFileSync(file.full) });
+    const contents = diskSnap.raw.length ? diskSnap.raw : fs.readFileSync(file.full);
+    reload.createFile(file.uri, { overwrite: true, contents });
     await vscode.workspace.applyEdit(reload);
   } catch { /* said below, if it's still behind */ }
   for (let waited = 0; waited <= RELOAD_MS; waited += 50) {
-    if (diskTextIfNewer(document, file.full) === null) return;
+    if (!isBehind()) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new ToolError(RESULTS.changedOnDisk(file.shown));
@@ -2933,18 +3027,23 @@ function shownInEditor(full) {
 /** A folder's whole tree as one stamp: every file's path, size and time, so any change in it shows. @param {string} full */
 function treeStamp(full) {
   const parts = [];
+  let truncated = false;
   const walk = (/** @type {string} */ dir, /** @type {string} */ rel) => {
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { truncated = true; return; }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (parts.length > 50_000) return;
+      if (parts.length > 50_000) { truncated = true; return; }
       const next = path.join(dir, entry.name);
       if (entry.isDirectory()) { parts.push(rel + entry.name + "/"); walk(next, rel + entry.name + "/"); }
-      else parts.push(rel + entry.name + ":" + stampOf(next));
+      else {
+        const st = stampOf(next);
+        if (st.startsWith("s:")) truncated = true;
+        parts.push(rel + entry.name + ":" + st);
+      }
     }
   };
   walk(full, "");
-  return "tree:" + hash(parts.join("\n"));
+  return (truncated ? "tree-truncated:" : "tree:") + hash(parts.join("\n"));
 }
 
 /**

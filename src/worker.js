@@ -1,0 +1,453 @@
+// @ts-check
+"use strict";
+/**
+ * Built-in `node:worker_threads` runner for CPU-heavy, ReDoS-prone, and SQLite/vector tasks.
+ * Zero npm packages. Keeps the VS Code Extension Host responsive and allows hard OS-level termination
+ * on timeout or AbortSignal. Automatically falls back to in-process execution if spawning workers is
+ * unavailable in a restricted runtime.
+ */
+const fs = require("node:fs");
+const { Worker, isMainThread, parentPort } = require("node:worker_threads");
+
+/** Idle timeout before a pooled one-shot worker terminates itself to keep idle memory at 0. */
+const TASK_WORKER_IDLE_MS = 60_000;
+/** Idle timeout for the persistent vector-scoring worker. */
+const VECTOR_WORKER_IDLE_MS = 5 * 60_000;
+/** Max Float32 vector slab kept in the vector worker (~128 MiB); larger corpora use paged SQLite scoring. */
+const VECTOR_SLAB_MAX_BYTES = 128 * 1024 * 1024;
+const VECTOR_PAGE_ROWS = 4_096;
+
+/** Line snippet around a match on a line > 300 chars (mirrors tools.js `around`). @param {string} line @param {RegExp} pattern */
+function aroundMatch(line, pattern) {
+  const hit = pattern.exec(line);
+  if (!hit) return line.slice(0, 300) + "…";
+  const from = Math.max(0, hit.index - 100);
+  const to = Math.min(line.length, hit.index + hit[0].length + 180);
+  return (from > 0 ? "…" : "") + line.slice(from, to) + (to < line.length ? "…" : "");
+}
+
+/**
+ * Pure regex/substring search task (runs inside worker thread or fallback).
+ * @param {{pattern: string, flags: string, items: {shown: string, file?: string, text?: string}[],
+ *          one: boolean, countOnly: boolean, maxPerFile: number, maxLines: number, maxFound: number,
+ *          maxFileBytes: number, deadlineMs: number}} p
+ */
+function runRegexSearch(p) {
+  let re;
+  try {
+    re = new RegExp(p.pattern, p.flags);
+  } catch {
+    return { badRegex: true, lines: [], busyFiles: [], timedOut: false };
+  }
+  /** @type {((raw: Buffer) => string | null) | null} */
+  let decodeFn = null;
+  const decode = (/** @type {Buffer} */ raw) => {
+    if (!decodeFn) decodeFn = require("./docs.js").decodeText;
+    return /** @type {(raw: Buffer) => string | null} */ (decodeFn)(raw);
+  };
+  const deadline = Date.now() + Math.max(50, Number(p.deadlineMs) || 15_000);
+  /** @type {string[]} */
+  const lines = [];
+  /** @type {string[]} */
+  const busyFiles = [];
+  let timedOut = false;
+
+  for (const item of p.items) {
+    if (Date.now() > deadline) { timedOut = true; break; }
+    /** @type {string | null} */
+    let text = null;
+    if (typeof item.text === "string") {
+      text = item.text;
+    } else if (item.file) {
+      try {
+        if (fs.statSync(item.file).size > p.maxFileBytes) continue;
+        text = p.one ? decode(fs.readFileSync(item.file)) : fs.readFileSync(item.file, "utf8");
+      } catch { continue; }
+      if (text === null || text.includes("\u0000")) continue;
+    } else {
+      continue;
+    }
+    const all = text.split(/\r\n|\r|\n/);
+    if (p.countOnly) {
+      let matching = 0;
+      for (let i = 0; i < all.length; i++) {
+        if ((i & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
+        if (re.test(all[i])) matching++;
+      }
+      if (matching) lines.push(`${item.shown}:${matching}`);
+      if (timedOut || lines.length > p.maxFound) break;
+      continue;
+    }
+    let inFile = 0;
+    for (let i = 0; i < all.length; i++) {
+      if ((i & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
+      if (!re.test(all[i])) continue;
+      inFile++;
+      if (!p.one && inFile > p.maxPerFile) { busyFiles.push(item.shown); break; }
+      if (lines.length <= p.maxLines) {
+        lines.push(`${item.shown}:${i + 1}:${all[i].length > 300 ? aroundMatch(all[i], re) : all[i]}`);
+      } else {
+        break;
+      }
+    }
+    if (timedOut || lines.length > p.maxLines) break;
+  }
+  return { badRegex: false, lines, busyFiles, timedOut };
+}
+
+/**
+ * Execute one task handler (used both in worker thread and main-thread fallback).
+ * @param {string} task @param {any} payload @param {any} [state]
+ */
+async function executeTask(task, payload, state = {}) {
+  switch (task) {
+    case "ping":
+      return { ok: true, worker: !isMainThread };
+    case "regexSearch":
+      return runRegexSearch(payload);
+    case "sqliteOverview":
+      return require("./docs.js").sqliteOverview(String(payload.full || ""));
+    case "extractOffice":
+      return require("./docs.js").extractOfficeBytes(payload.data, String(payload.ext || ""));
+    case "vectorSearch":
+      return runVectorSearch(payload, state);
+    default:
+      throw new Error(`Unknown worker task: ${task}`);
+  }
+}
+
+/**
+ * Exact dot-product ranking over stored passage vectors inside a dedicated worker thread.
+ * Caches one Float32Array slab keyed by `(dbPath, model, generation)` when <= VECTOR_SLAB_MAX_BYTES,
+ * and falls back to bounded paged SQLite iteration for larger corpora.
+ * @param {{dbPath: string, model: string, generation: number, query: number[] | Float32Array,
+ *          roots: string[], topK: number, floor: number}} p
+ * @param {any} state
+ */
+function runVectorSearch(p, state) {
+  const { DatabaseSync } = require("node:sqlite");
+  const query = p.query instanceof Float32Array ? p.query : Float32Array.from(p.query || []);
+  const dims = query.length;
+  if (!dims) return { hits: [], best: 0, kept: 0, paged: false };
+  const roots = Array.isArray(p.roots) ? p.roots : null;
+  if (roots && !roots.length) return { hits: [], best: 0, kept: 0, paged: false };
+  const topK = Math.max(1, Number(p.topK) || 30);
+  const floor = Number(p.floor) || 0;
+
+  const filterSql = roots ? `v.key IN (SELECT key FROM files WHERE root IN (${roots.map(() => "?").join(", ")}))` : "1";
+  const filterVals = roots || [];
+  const cacheKey = `${p.dbPath}\0${p.model}\0${p.generation}\0${roots ? roots.slice().sort().join("\0") : "*"}`;
+
+  /** @param {number} id @param {number} score @param {{id: number, score: number}[]} top */
+  const pushTop = (id, score, top) => {
+    if (top.length < topK) {
+      top.push({ id, score });
+      if (top.length === topK) top.sort((a, b) => b.score - a.score);
+      return;
+    }
+    if (score <= top[top.length - 1].score) return;
+    top[top.length - 1] = { id, score };
+    for (let j = top.length - 1; j > 0 && top[j].score > top[j - 1].score; j--) {
+      const tmp = top[j - 1];
+      top[j - 1] = top[j];
+      top[j] = tmp;
+    }
+  };
+
+  let slab = state.vectorSlab && state.vectorSlab.key === cacheKey ? state.vectorSlab : null;
+  if (!slab) {
+    // Release any previous slab before allocating the new one so peak memory never doubles.
+    state.vectorSlab = null;
+    const db = new DatabaseSync(p.dbPath, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 250; PRAGMA query_only = ON;");
+      const countRow = /** @type {any} */ (db.prepare(
+        `SELECT COUNT(*) AS n FROM vectors v WHERE v.model = ? AND ${filterSql}`
+      ).get(p.model, ...filterVals));
+      const total = Number(countRow?.n) || 0;
+      if (!total) return { hits: [], best: 0, kept: 0, paged: false };
+      const slabBytes = total * dims * 4;
+      if (slabBytes <= VECTOR_SLAB_MAX_BYTES) {
+        const ids = new Float64Array(total);
+        const vecs = new Float32Array(total * dims);
+        const stmt = db.prepare(`SELECT v.sid, v.vec FROM vectors v WHERE v.model = ? AND ${filterSql}`);
+        let written = 0;
+        for (const row of stmt.iterate(p.model, ...filterVals)) {
+          const buf = /** @type {any} */ (row).vec;
+          if (!buf || buf.byteLength !== dims * 4 || written >= total) continue;
+          const view = new Float32Array(buf.buffer, buf.byteOffset, dims);
+          ids[written] = Number(/** @type {any} */ (row).sid);
+          vecs.set(view, written * dims);
+          written++;
+        }
+        slab = { key: cacheKey, ids, vecs, dims, count: written };
+        state.vectorSlab = slab;
+      } else {
+        // Corpus exceeds slab memory cap: score in bounded pages directly from SQLite.
+        /** @type {{id: number, score: number}[]} */
+        const top = [];
+        let best = 0;
+        let kept = 0;
+        let afterSid = 0;
+        const pageStmt = db.prepare(
+          `SELECT v.sid, v.vec FROM vectors v WHERE v.model = ? AND v.sid > ? AND ${filterSql} ORDER BY v.sid ASC LIMIT ${VECTOR_PAGE_ROWS}`
+        );
+        for (;;) {
+          const rows = /** @type {any[]} */ (pageStmt.all(p.model, afterSid, ...filterVals));
+          if (!rows.length) break;
+          for (const row of rows) {
+            const sid = Number(row.sid);
+            if (sid > afterSid) afterSid = sid;
+            const buf = row.vec;
+            if (!buf || buf.byteLength !== dims * 4) continue;
+            const view = new Float32Array(buf.buffer, buf.byteOffset, dims);
+            let dot = 0;
+            for (let d = 0; d < dims; d++) dot += view[d] * query[d];
+            if (dot > best) best = dot;
+            if (dot >= floor) { kept++; pushTop(sid, dot, top); }
+          }
+          if (rows.length < VECTOR_PAGE_ROWS) break;
+        }
+        top.sort((a, b) => b.score - a.score);
+        return { hits: top, best, kept, paged: true };
+      }
+    } finally {
+      try { db.close(); } catch { /* ignore */ }
+    }
+  }
+
+  // Exact scoring over the cached off-host Float32Array slab.
+  const { ids, vecs, count } = slab;
+  /** @type {{id: number, score: number}[]} */
+  const top = [];
+  let best = 0;
+  let kept = 0;
+  for (let i = 0; i < count; i++) {
+    const base = i * dims;
+    let dot = 0;
+    for (let d = 0; d < dims; d++) dot += vecs[base + d] * query[d];
+    if (dot > best) best = dot;
+    if (dot >= floor) { kept++; pushTop(ids[i], dot, top); }
+  }
+  top.sort((a, b) => b.score - a.score);
+  return { hits: top, best, kept, paged: false };
+}
+
+// ================================================================ worker thread loop
+
+if (!isMainThread && parentPort) {
+  /** @type {Record<string, any>} */
+  const state = {};
+  parentPort.on("message", async (msg) => {
+    if (!msg || typeof msg.id !== "number") return;
+    try {
+      const value = await executeTask(msg.task, msg.payload, state);
+      parentPort?.postMessage({ id: msg.id, ok: true, value });
+    } catch (error) {
+      const err = /** @type {any} */ (error);
+      parentPort?.postMessage({
+        id: msg.id,
+        ok: false,
+        error: { message: err?.message || String(error), code: err?.code || "", name: err?.name || "Error" },
+      });
+    }
+  });
+}
+
+// ================================================================ main-thread controller
+
+class WorkerTimeoutError extends Error {
+  constructor(message = "Worker task timed out.") {
+    super(message);
+    this.name = "WorkerTimeoutError";
+    this.code = "ETIMEDOUT";
+  }
+}
+
+class WorkerAbortError extends Error {
+  constructor(message = "Worker task aborted.") {
+    super(message);
+    this.name = "WorkerAbortError";
+    this.code = "ABORT_ERR";
+  }
+}
+
+let _workersDisabled = false;
+
+/**
+ * Single sequential worker slot with automatic lazy start, idle teardown, instant termination on timeout/abort,
+ * and transparent in-process fallback if worker threads cannot be started.
+ */
+class WorkerSlot {
+  /** @param {number} [idleMs] */
+  constructor(idleMs = TASK_WORKER_IDLE_MS) {
+    this.idleMs = idleMs;
+    /** @type {Worker | null} */
+    this.worker = null;
+    /** @type {any} */
+    this.idleTimer = null;
+    this.nextId = 1;
+    /** @type {Promise<void>} */
+    this.queue = Promise.resolve();
+    /** @type {Record<string, any>} fallback in-process state */
+    this._fallbackState = {};
+  }
+
+  /**
+   * Run a task on this worker slot. If `timeoutMs` expires or `signal` aborts while running, the worker thread
+   * is terminated immediately so runaway regexes or queries cannot linger.
+   * @param {string} task @param {any} payload @param {{timeoutMs?: number, signal?: AbortSignal}} [options]
+   */
+  run(task, payload, options = {}) {
+    const work = this.queue.catch(() => {}).then(() => this._runOne(task, payload, options));
+    this.queue = work.then(() => {}, () => {});
+    return work;
+  }
+
+  /** @param {string} task @param {any} payload @param {{timeoutMs?: number, signal?: AbortSignal}} options */
+  async _runOne(task, payload, options) {
+    const signal = options.signal;
+    if (signal?.aborted) throw new WorkerAbortError();
+    if (_workersDisabled) {
+      return executeTask(task, payload, this._fallbackState);
+    }
+    this._clearIdle();
+    let worker = this.worker;
+    if (!worker) {
+      try {
+        worker = new Worker(__filename);
+        worker.unref();
+        this.worker = worker;
+      } catch {
+        _workersDisabled = true;
+        return executeTask(task, payload, this._fallbackState);
+      }
+    }
+    const id = this.nextId++;
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 0;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      /** @type {any} */
+      let timer = null;
+
+      const killWorker = () => {
+        const w = this.worker;
+        if (w === worker) this.worker = null;
+        try { w?.terminate(); } catch { /* ignore */ }
+      };
+
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        signal?.removeEventListener("abort", onAbort);
+        worker.off("message", onMessage);
+        worker.off("error", onError);
+        worker.off("exit", onExit);
+      };
+
+      const finish = (/** @type {boolean} */ ok, /** @type {any} */ val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (this.worker === worker) this._armIdle();
+        if (ok) resolve(val);
+        else reject(val);
+      };
+
+      const onAbort = () => {
+        killWorker();
+        finish(false, new WorkerAbortError());
+      };
+
+      const onMessage = (/** @type {any} */ msg) => {
+        if (!msg || msg.id !== id) return;
+        if (msg.ok) finish(true, msg.value);
+        else {
+          const err = new Error(msg.error?.message || "Worker task failed.");
+          if (msg.error?.code) /** @type {any} */ (err).code = msg.error.code;
+          if (msg.error?.name) err.name = msg.error.name;
+          finish(false, err);
+        }
+      };
+
+      const onError = (/** @type {any} */ error) => {
+        killWorker();
+        finish(false, error instanceof Error ? error : new Error(String(error)));
+      };
+
+      const onExit = (/** @type {number} */ code) => {
+        if (this.worker === worker) this.worker = null;
+        finish(false, new Error(`Worker exited unexpectedly (code ${code}).`));
+      };
+
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      if (timeoutMs) {
+        timer = setTimeout(() => {
+          killWorker();
+          finish(false, new WorkerTimeoutError(`Worker task '${task}' timed out after ${timeoutMs} ms.`));
+        }, timeoutMs);
+      }
+      worker.on("message", onMessage);
+      worker.on("error", onError);
+      worker.on("exit", onExit);
+      try {
+        worker.postMessage({ id, task, payload });
+      } catch (error) {
+        killWorker();
+        finish(false, error);
+      }
+    });
+  }
+
+  _clearIdle() {
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+  }
+
+  _armIdle() {
+    this._clearIdle();
+    if (!this.worker || !(this.idleMs > 0)) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      this.dispose();
+    }, this.idleMs);
+    if (typeof this.idleTimer.unref === "function") this.idleTimer.unref();
+  }
+
+  dispose() {
+    this._clearIdle();
+    const w = this.worker;
+    this.worker = null;
+    if (w) try { w.terminate(); } catch { /* ignore */ }
+  }
+}
+
+const _taskSlot = isMainThread ? new WorkerSlot(TASK_WORKER_IDLE_MS) : null;
+const _vectorSlot = isMainThread ? new WorkerSlot(VECTOR_WORKER_IDLE_MS) : null;
+
+/** Run a terminable CPU/IO task off the Extension Host thread (with automatic main-thread fallback). */
+function runWorkerTask(/** @type {string} */ task, /** @type {any} */ payload, /** @type {{timeoutMs?: number, signal?: AbortSignal}} */ options = {}) {
+  if (!_taskSlot) return executeTask(task, payload);
+  return _taskSlot.run(task, payload, options);
+}
+
+/** Run vector dot-product search on the persistent off-host vector worker (retaining slab off the host heap). */
+function runVectorWorker(/** @type {any} */ payload, /** @type {{timeoutMs?: number, signal?: AbortSignal}} */ options = {}) {
+  if (!_vectorSlot) return executeTask("vectorSearch", payload);
+  return _vectorSlot.run("vectorSearch", payload, options);
+}
+
+/** Terminate any live worker threads (called on extension deactivation or test cleanup). */
+function disposeWorkers() {
+  _taskSlot?.dispose();
+  _vectorSlot?.dispose();
+}
+
+module.exports = {
+  runWorkerTask,
+  runVectorWorker,
+  disposeWorkers,
+  WorkerSlot,
+  WorkerTimeoutError,
+  WorkerAbortError,
+  VECTOR_SLAB_MAX_BYTES,
+};

@@ -451,11 +451,30 @@ function twincat(text, lines) {
   if (!entries.length) return xml(text, lines);
   const elements = xmlElements(text);
   if (elements) {
-    for (const entry of entries) {
-      if (entry.end) continue;
-      const holders = elements.filter((e) => e.name && e.start <= entry.start && e.end >= entry.start && e.end > e.start);
-      const innermost = holders.sort((a, b) => (a.end - a.start) - (b.end - b.start))[0];
-      if (innermost) entry.end = innermost.end;
+    // Single-pass stack traversal: named multi-line elements sorted by start ascending, span descending.
+    const named = elements.filter((e) => e.name && e.end > e.start)
+      .sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+    const open = entries.filter((e) => !e.end).sort((a, b) => a.start - b.start);
+    /** @type {typeof named} */
+    const stack = [];
+    let ei = 0;
+    for (const entry of open) {
+      while (ei < named.length && named[ei].start <= entry.start) {
+        const el = named[ei++];
+        if (el.end >= entry.start) {
+          while (stack.length && stack[stack.length - 1].end < el.start) stack.pop();
+          stack.push(el);
+        }
+      }
+      while (stack.length && stack[stack.length - 1].end < entry.start) stack.pop();
+      if (stack.length) {
+        // Pick the smallest enclosing element currently on the stack.
+        let best = stack[stack.length - 1];
+        for (let k = stack.length - 2; k >= 0; k--) {
+          if (stack[k].end - stack[k].start < best.end - best.start) best = stack[k];
+        }
+        entry.end = best.end;
+      }
     }
   }
   return entries;

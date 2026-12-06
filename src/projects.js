@@ -71,6 +71,35 @@ function isProject(folder) {
   return readName(folder) !== null;
 }
 
+/** Async realpath helper matching realFolderPath without blocking the extension host. @param {string} target */
+async function realFolderPathAsync(target) {
+  try { return await fs.promises.realpath(target); } catch { return path.resolve(target); }
+}
+
+/** Async version of ownFile so project validation & background label refresh never block on UNC shares. */
+async function ownFileAsync(/** @type {string} */ file, /** @type {string} */ folder) {
+  try {
+    if (!(await fs.promises.stat(file)).isFile()) return false;
+    const [real, home] = await Promise.all([realFolderPathAsync(file), realFolderPathAsync(folder)]);
+    return real.toLowerCase().startsWith(home.toLowerCase().replace(/[\\/]+$/, "") + path.sep);
+  } catch { return false; }
+}
+
+/** Async version of readName: returns the project's name or null without blocking on slow network shares. @param {string} folder @returns {Promise<string | null>} */
+async function readNameAsync(folder) {
+  const file = path.join(folder, DIR, FILE);
+  try {
+    if (!(await ownFileAsync(file, folder))) return null;
+    const st = await fs.promises.stat(file);
+    if (st.size > MAX_PROJECT_FILE_BYTES) return null;
+    const raw = await fs.promises.readFile(file, "utf8");
+    const data = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    const name = typeof data.name === "string" ? data.name.replace(/[\u0000-\u001f]+/g, " ").trim().slice(0, MAX_NAME_CHARS) : "";
+    return name || path.basename(path.resolve(folder)) || "Project";
+  } catch { return null; }
+}
+
 /** A project's name from its file: null when the folder isn't a project. @param {string} folder @returns {string | null} */
 function readName(folder) {
   const file = path.join(folder, DIR, FILE);
@@ -220,11 +249,20 @@ async function findProjects(folders, options = {}) {
   }
   /** @type {{path: string, name: string}[]} */
   const found = [];
-  for (const folder of candidates) {
-    // Read properly (the file is the folder's own, and says it's a project), each once.
-    if (found.some((item) => projectKey(item.path) === projectKey(folder))) continue;
-    const name = readName(folder);
-    if (name !== null) found.push({ path: path.resolve(folder), name });
+  const seenKeys = new Set();
+  const uniqueCandidates = candidates.filter((folder) => {
+    const key = projectKey(folder);
+    if (seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    return true;
+  });
+  for (let i = 0; i < uniqueCandidates.length && !over(); i += 8) {
+    const batch = uniqueCandidates.slice(i, i + 8);
+    const names = await Promise.all(batch.map((folder) => readNameAsync(folder)));
+    if (over()) break;
+    batch.forEach((folder, n) => {
+      if (names[n] !== null) found.push({ path: path.resolve(folder), name: /** @type {string} */ (names[n]) });
+    });
   }
   return found;
 }
@@ -300,16 +338,62 @@ class ProjectList {
     } catch { /* not a list: as this window has it */ }
   }
 
-  _save() {
-    const text = JSON.stringify({ projects: this.items }, null, 2);
+  /** Acquire a lightweight recoverable lockfile around read-modify-write so two windows never clobber updates. */
+  _withLock(/** @type {() => any} */ fn) {
+    const lock = `${this.file}.lock`;
+    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let locked = false;
+    try { fs.mkdirSync(path.dirname(this.file), { recursive: true }); } catch { /* handled below */ }
+    for (let attempt = 0; attempt < 25; attempt++) {
+      try {
+        const fd = fs.openSync(lock, "wx");
+        try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, at: Date.now() }), "utf8"); } finally { fs.closeSync(fd); }
+        locked = true;
+        break;
+      } catch (error) {
+        if (/** @type {any} */ (error)?.code !== "EEXIST") break;
+        let stale = false;
+        try {
+          const st = fs.statSync(lock);
+          if (Date.now() - st.mtimeMs > 15_000) stale = true;
+          else {
+            const info = JSON.parse(fs.readFileSync(lock, "utf8"));
+            const pid = Number(info?.pid);
+            if (pid && pid !== process.pid) {
+              try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+            }
+          }
+        } catch { stale = true; }
+        if (stale) { try { fs.rmSync(lock, { force: true }); } catch { /* ignore */ } }
+      }
+    }
+    try { return fn(); } finally {
+      if (locked) {
+        try {
+          const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
+          if (cur?.token === token) fs.rmSync(lock, { force: true });
+        } catch { /* gone */ }
+      }
+    }
+  }
+
+  /** Persist `items` to disk atomically; returns true on disk replace, false on write error (still keeps in memory). */
+  _saveItems(/** @type {{path: string, added: number}[]} */ nextItems) {
+    const text = JSON.stringify({ projects: nextItems }, null, 2);
     // A temporary file of this window's own: two windows saving at once don't write into each other's.
     const temporary = `${this.file}.${process.pid}.tmp`;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       fs.writeFileSync(temporary, text, "utf8");
       fs.renameSync(temporary, this.file);
+      this.items = nextItems;
       this.text = text;
-    } catch { try { fs.rmSync(temporary, { force: true }); } catch { /* left */ } /* kept in memory */ }
+      return true;
+    } catch {
+      try { fs.rmSync(temporary, { force: true }); } catch { /* left */ }
+      this.items = nextItems;
+      return false;
+    }
   }
 
   /** @param {string} folder */
@@ -325,21 +409,24 @@ class ProjectList {
 
   /** @param {string} folder @returns {boolean} whether it was new */
   add(folder) {
-    this._sync(true);
-    const key = projectKey(folder);
-    if (!folder || this.items.some((item) => projectKey(item.path) === key)) return false;
-    this.items.push({ path: path.resolve(folder), added: Date.now() });
-    this._save();
-    return true;
+    return this._withLock(() => {
+      this._sync(true);
+      const key = projectKey(folder);
+      if (!folder || this.items.some((item) => projectKey(item.path) === key)) return false;
+      const next = [...this.items, { path: path.resolve(folder), added: Date.now() }];
+      this._saveItems(next);
+      return true;
+    });
   }
 
   /** Off the list (the folder and its files are left as they are). @param {string} folder */
   remove(folder) {
-    this._sync(true);
-    const key = projectKey(folder);
-    const before = this.items.length;
-    this.items = this.items.filter((item) => projectKey(item.path) !== key);
-    if (this.items.length !== before) this._save();
+    this._withLock(() => {
+      this._sync(true);
+      const key = projectKey(folder);
+      const next = this.items.filter((item) => projectKey(item.path) !== key);
+      if (next.length !== this.items.length) this._saveItems(next);
+    });
   }
 }
 
@@ -399,5 +486,5 @@ function switchesFrom(value) {
   return out;
 }
 
-module.exports = { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel: readName, readProject, createProject, renameProject, nearestProject, isProject, nameProblem, projectKey, skillsFolder,
+module.exports = { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel: readName, projectLabelAsync: readNameAsync, readProject, createProject, renameProject, nearestProject, isProject, nameProblem, projectKey, skillsFolder,
   ownSkillsFolder, DIR, MAX_NAME_CHARS };

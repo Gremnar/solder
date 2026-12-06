@@ -55,3 +55,12 @@ test("the same file under another spelling is the same file", () => {
   assert.equal(entries.length, 1);
   assert.equal(path.basename(String(entries[0].before)), "b1");
 });
+
+test("plain move followed by removal preserves the removal backup and original pre-move path", () => {
+  const entries = netChanges([moved("orig.js", "moved/orig.js"), removed("moved/orig.js", "rm-bak")]);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].kind, "removed");
+  assert.equal(entries[0].shown, "orig.js");
+  assert.equal(path.resolve(entries[0].path), at("orig.js"));
+  assert.equal(entries[0].before, "rm-bak");
+});

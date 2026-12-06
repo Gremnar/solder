@@ -177,16 +177,32 @@ async function main() {
     openedFolders.length = 0;
     infoAnswer = "Open in new window";
     await panel.newProjectChat(outside);
-    const pendingOutside = gstore.get("solder.pendingChat");
+    const pendingList = () => {
+      const v = gstore.get("solder.pendingChat");
+      return Array.isArray(v) ? v : (v ? [v] : []);
+    };
+    const pendingOutside = pendingList().find((e) => projectKey(e.folder) === projectKey(outside));
     check("newProjectChat outside workspace offers Open in new window, records pending handoff, and invokes vscode.openFolder",
       infoAsked.length === 1 && /Add to workspace/.test(infoAsked[0].buttons.join(",")) && /Open in new window/.test(infoAsked[0].buttons.join(","))
-      && pendingOutside?.kind === "newProject" && projectKey(pendingOutside.folder) === projectKey(outside)
-      && openedFolders.length === 1 && openedFolders[0][1]?.forceNewWindow === true, [infoAsked, pendingOutside, openedFolders]);
+      && pendingOutside?.kind === "newProject" && !!pendingOutside.reqId
+      && openedFolders.length === 1 && openedFolders[0][1]?.forceNewWindow === true, [infoAsked, gstore.get("solder.pendingChat"), openedFolders]);
     // A window that does NOT contain `outside` must leave the pending handoff untouched for the new window.
     const untouched = new SolderPanel(makeContext(), { appendLine() {}, show() {} });
     check("a window without the project folder leaves pendingChat for the target window",
-      gstore.get("solder.pendingChat")?.kind === "newProject" && projectKey(untouched.chat.project || "") !== projectKey(outside), [gstore.get("solder.pendingChat"), untouched.chat.project]);
-    // A restarted window that DOES contain the project folder consumes pendingChat and lands straight in a new project chat.
+      pendingList().some((e) => e.kind === "newProject" && projectKey(e.folder) === projectKey(outside)) && projectKey(untouched.chat.project || "") !== projectKey(outside), [gstore.get("solder.pendingChat"), untouched.chat.project]);
+    // Simultaneous pending handoffs for two folders coexist, and consuming one leaves the other intact.
+    await panel.savePendingChat({ kind: "newProject", folder: path.resolve(mine) });
+    check("concurrent pending launches for different folders coexist in pendingChat",
+      pendingList().length === 2
+      && pendingList().some((e) => projectKey(e.folder) === projectKey(outside))
+      && pendingList().some((e) => projectKey(e.folder) === projectKey(mine)), gstore.get("solder.pendingChat"));
+    const afterConcurrent = new SolderPanel(makeContext(), { appendLine() {}, show() {} });
+    check("consuming one concurrent handoff lands in that project and keeps the other folder's handoff",
+      afterConcurrent.chat.messages.length === 0 && projectKey(afterConcurrent.chat.project || "") === projectKey(mine)
+      && pendingList().length === 1 && projectKey(pendingList()[0].folder) === projectKey(outside),
+      [afterConcurrent.chat.project, gstore.get("solder.pendingChat")]);
+    gstore.delete("solder.pendingChat");
+    // A restarted window that DOES contain the project folder consumes legacy single-object pendingChat and lands straight in a new project chat.
     gstore.set("solder.pendingChat", { kind: "newProject", folder: path.resolve(mine), at: Date.now() });
     const afterRestart = new SolderPanel(makeContext(), { appendLine() {}, show() {} });
     check("restarting with pending newProject chat lands directly in a fresh chat in that project and clears handoff",
@@ -211,9 +227,10 @@ async function main() {
     infoAnswer = "Open folder";
     await panel.newProjectChat(mine);
     panel.tools.roots = origRoots;
+    const pendingMine = pendingList().find((e) => projectKey(e.folder) === projectKey(mine));
     check("newProjectChat with no folder open offers Open folder, records pending handoff, and calls vscode.openFolder",
       infoAsked.length === 1 && infoAsked[0].buttons.includes("Open folder")
-      && gstore.get("solder.pendingChat")?.kind === "newProject" && projectKey(gstore.get("solder.pendingChat").folder) === projectKey(mine)
+      && pendingMine?.kind === "newProject" && !!pendingMine.reqId
       && openedFolders.length === 1 && openedFolders[0][1]?.forceNewWindow === false, [infoAsked, gstore.get("solder.pendingChat"), openedFolders]);
     gstore.delete("solder.pendingChat");
     panel.projects.remove(outside);

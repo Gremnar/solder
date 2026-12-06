@@ -267,6 +267,8 @@ function message(error) {
   return error instanceof GatewayError ? error.message : "Something went wrong (see the developer tools console).";
 }
 
-function deactivate() {}
+function deactivate() {
+  try { require("./worker.js").disposeWorkers(); } catch { /* ignore */ }
+}
 
 module.exports = { activate, deactivate, keepChanges };

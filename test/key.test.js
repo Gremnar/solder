@@ -47,12 +47,14 @@ test("a key goes only to the gateway it was saved for: a new address gets none u
   assert.deepEqual([await key.any(), await key.get(), store.map.size], [false, "", 0], "removed, with what it was for");
 });
 
-test("a key saved before the gateway was kept with it is taken as the gateway's that's set, once", async () => {
+test("a key saved before the gateway was kept with it is taken as the gateway's that's set, once (migrating to atomic single record)", async () => {
+  const { unpackRecord } = require("../src/key.js");
   const store = secrets({ k: "old-key" });
   const set = { endpoint: A, trusted: false };
   const key = new SavedKey(store, "k", () => set);
   assert.equal(await key.get(), "old-key");
-  assert.equal(store.map.get("k.gateway"), "https://gw-a.example.com");
+  assert.deepEqual(unpackRecord(store.map.get("k")), { key: "old-key", origin: "https://gw-a.example.com" });
+  assert.equal(store.map.has("k.gateway"), false, "migrated out of legacy companion key");
   set.endpoint = B;
   assert.equal(await key.get(), "", "from then on it's that gateway's alone");
 });
@@ -76,7 +78,8 @@ test("your organization's address takes the key with it; an address of your own 
   await key.save("org-key");
   set.endpoint = B; // the policy's address changed
   assert.equal(await key.get(), "org-key");
-  assert.equal(store.map.get("k.gateway"), "https://gw-b.example.com");
+  const { unpackRecord } = require("../src/key.js");
+  assert.deepEqual(unpackRecord(store.map.get("k")), { key: "org-key", origin: "https://gw-b.example.com" });
   assert.equal(await key.get("https://elsewhere.example.com/v1"), "", "only the address the organization sets");
   set.trusted = false;
   set.endpoint = A;

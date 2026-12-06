@@ -37,6 +37,8 @@ class SettingsScreen {
     this.timer = null;
     /** Increments on every open()/close() so an older awaiting open() never clobbers a later close(). */
     this._seq = 0;
+    /** Active Settings tab reported by the webview so the 1.5 s poll only refreshes the visible tab. */
+    this._activeTab = "connection";
   }
 
   /** @param {string} [tab] the tab to open at (connection, docs, skills, rules or advanced); the last one used otherwise */
@@ -45,17 +47,22 @@ class SettingsScreen {
     // Read the policy again; if it changed, the panel follows it too (its connection, models and docs).
     if (await policy.refresh().catch(() => false)) this.hooks.policyChanged?.();
     if (seq !== this._seq) return;
+    if (tab) this._activeTab = tab;
     const values = await this.values();
     if (seq !== this._seq) return;
     this.view = { open: true, tab, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "", ...values, ...extra };
-    // While it's open and visible, the docs index's progress keeps the screen current, and so do skills added or edited elsewhere.
+    // While it's open and visible, poll ONLY the active tab (Docs status on Docs tab, Skills on Skills tab)
+    // so viewing Connection/Rules/Advanced never hits disk or SQLite every 1.5 s.
     clearInterval(this.timer);
     this.timer = setInterval(async () => {
       if (!this.view || this.hooks.visible?.() === false) return;
-      const docs = this.hooks.docs();
-      if (JSON.stringify(docs) !== JSON.stringify(this.view.docsStatus)) { this.view.docsStatus = docs; this.changed(); }
-      const skills = this.skills();
-      if (JSON.stringify(skills) !== JSON.stringify(this.view.skills)) { this.view.skills = skills; this.changed(); }
+      if (this._activeTab === "docs") {
+        const docs = this.hooks.docs();
+        if (JSON.stringify(docs) !== JSON.stringify(this.view.docsStatus)) { this.view.docsStatus = docs; this.changed(); }
+      } else if (this._activeTab === "skills") {
+        const skills = this.skills();
+        if (JSON.stringify(skills) !== JSON.stringify(this.view.skills)) { this.view.skills = skills; this.changed(); }
+      }
     }, 1500);
     this.changed();
   }
@@ -197,6 +204,20 @@ class SettingsScreen {
     };
     switch (action) {
       case "close": this.close(); return;
+      case "tab": {
+        const nextTab = String(message.tab || "").trim();
+        if (["connection", "docs", "skills", "rules", "advanced"].includes(nextTab)) {
+          this._activeTab = nextTab;
+          if (nextTab === "docs") {
+            const docs = this.hooks.docs();
+            if (JSON.stringify(docs) !== JSON.stringify(view.docsStatus)) { view.docsStatus = docs; changed(); }
+          } else if (nextTab === "skills") {
+            const skills = this.skills();
+            if (JSON.stringify(skills) !== JSON.stringify(view.skills)) { view.skills = skills; changed(); }
+          }
+        }
+        return;
+      }
       case "vscodeSettings": await vscode.commands.executeCommand("workbench.action.openSettings", "@ext:gremnar.solder"); return;
       case "set": {
         const field = String(message.field || "");

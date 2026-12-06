@@ -19,6 +19,12 @@ const crypto = require("node:crypto");
 
 /** What you set on a chat, apart from what's said in it: carried onto the other window's turns when a copy is behind. */
 const SETTABLE = ["title", "titleSource", "titledAt", "pinned", "archived", "model", "effort", "folder", "project", "notes", "pasteUnasked"];
+/** Caps on searchable body length per chat and total in-memory search/chat caches. */
+const MAX_SEARCH_BODY_CHARS = 400_000;
+const MAX_SEARCH_INDEX_CHARS = 24_000_000;
+const MAX_HELD_CHATS = 24;
+const MAX_HELD_BYTES = 32_000_000;
+const SEARCH_STAMP_TTL_MS = 2_000;
 
 const sha = (/** @type {string} */ text) => crypto.createHash("sha1").update(text).digest("hex");
 /** What's said in a chat, as one value to compare: its messages and its summary. @param {any} chat */
@@ -72,16 +78,22 @@ class ChatStore {
     this.listed = null;
     /** The last pass that could list the folder: what's shown while it can't be (see all). @type {any[]} */
     this.lastListed = [];
-    /** @type {Map<string, any>} whole chats, once opened */
+    /** @type {Map<string, any>} whole chats, once opened (LRU-bounded) */
     this.cache = new Map();
+    /** @type {Map<string, number>} estimated byte size per held chat for bounded cache eviction */
+    this._cacheBytes = new Map();
+    this._cacheTotalBytes = 0;
+    /** Optional hook returning chat IDs that must not be evicted from `this.cache` (e.g. open/running chats). @type {() => Iterable<string>} */
+    this.pinnedIds = () => [];
     /** @type {Map<string, Promise<void>>} each chat's save in progress, so the next waits for it */
     this.saving = new Map();
     /** Chats deleted in this window: a save that was waiting (or writing) when one went doesn't bring it back. */
     this.removed = new Set();
     /** @type {Map<string, {stamp: string, summary: any}>} each file's list entry, until the file changes */
     this.summaries = new Map();
-    /** @type {Map<string, {stamp: string, title: string, body: string}>} cached searchable chat text (no raw tool output) */
+    /** @type {Map<string, {stamp: string, validatedAt: number, title: string, titleLow: string, body: string, bodyLow: string, chars: number}>} cached searchable chat text (no raw tool output) */
     this.searchIndex = new Map();
+    this._searchIndexChars = 0;
     /**
      * Each chat's file as this window last read or wrote it: its stamp ("" for no file), its text and what's said in
      * it as hashes, and what was set on it. What another window did since is told from these.
@@ -143,7 +155,7 @@ class ChatStore {
 
   /**
    * Search across chats by title, user messages, assistant replies, and step one-line summaries (never raw tool output).
-   * Cached per file stamp so repeated keystrokes are fast and auto-invalidate on changes.
+   * Uses pre-lowercased, bounded cached entries so repeated keystrokes are fast and auto-invalidate on changes.
    * @param {string} query @param {string[]} ids chat ids in display order @returns {{id: string, snippet: string}[]}
    */
   search(query, ids) {
@@ -155,49 +167,144 @@ class ChatStore {
       if (this.removed.has(id)) continue;
       const entry = this._searchable(id);
       if (!entry) continue;
-      const titleLow = entry.title.toLowerCase();
-      const bodyLow = entry.body.toLowerCase();
-      if (!terms.every((t) => titleLow.includes(t) || bodyLow.includes(t))) continue;
-      let snippet = "";
-      if (!terms.every((t) => titleLow.includes(t))) {
-        const firstTerm = terms.find((t) => bodyLow.includes(t)) || terms[0];
-        const at = bodyLow.indexOf(firstTerm);
-        if (at >= 0) {
-          const from = Math.max(0, at - 24);
-          const to = Math.min(entry.body.length, from + 80);
-          snippet = (from > 0 ? "…" : "") + entry.body.slice(from, to).trim() + (to < entry.body.length ? "…" : "");
-        }
-      }
-      hits.push({ id, snippet });
+      const hit = matchSearchEntry(entry, terms);
+      if (hit !== null) hits.push({ id, snippet: hit });
     }
     return hits;
   }
 
+  /**
+   * Asynchronous cancellable chat search: reuses validated search stamps while typing, reads uncached transcripts
+   * asynchronously via `fs.promises`, and aborts immediately when a newer query supersedes this one.
+   * @param {string} query @param {string[]} ids @param {{isCancelled?: () => boolean}} [options]
+   * @returns {Promise<{id: string, snippet: string}[]>}
+   */
+  async searchAsync(query, ids, options = {}) {
+    const terms = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return [];
+    const cancelled = () => !!options.isCancelled?.();
+    /** @type {{id: string, snippet: string}[]} */
+    const hits = [];
+    for (const id of ids) {
+      if (cancelled()) return [];
+      if (this.removed.has(id)) continue;
+      const entry = await this._searchableAsync(id, cancelled);
+      if (cancelled()) return [];
+      if (!entry) continue;
+      const hit = matchSearchEntry(entry, terms);
+      if (hit !== null) hits.push({ id, snippet: hit });
+    }
+    return hits;
+  }
+
+  /** @param {string} id @param {any} chat @param {string} stamp */
+  _indexSearchEntry(id, chat, stamp) {
+    const entry = buildSearchEntry(chat, stamp);
+    const prev = this.searchIndex.get(id);
+    if (prev) {
+      this.searchIndex.delete(id);
+      this._searchIndexChars -= prev.chars;
+    }
+    this.searchIndex.set(id, entry);
+    this._searchIndexChars += entry.chars;
+    while (this._searchIndexChars > MAX_SEARCH_INDEX_CHARS && this.searchIndex.size > 1) {
+      const oldestKey = this.searchIndex.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.searchIndex.get(oldestKey);
+      this.searchIndex.delete(oldestKey);
+      if (oldest) this._searchIndexChars -= oldest.chars;
+    }
+    return entry;
+  }
+
   /** @param {string} id */
   _searchable(id) {
-    const stamp = stampOf(this.file(id));
-    if (stamp === null) return null;
+    const now = Date.now();
     const cached = this.searchIndex.get(id);
     const mine = this.cache.get(id);
-    if (cached && cached.stamp === stamp && !(mine && this.saving.has(id))) return cached;
-    const chat = mine && (this.saving.has(id) || this.known.get(id)?.stamp === stamp) ? mine : this.read(id) ?? mine;
-    if (!chat) return null;
-    /** @type {string[]} */
-    const parts = [];
-    if (chat.compaction?.summary) parts.push(String(chat.compaction.summary));
-    for (const m of chat.messages || []) {
-      if (m.role === "user") {
-        const text = typeof m.meta?.typed === "string" ? m.meta.typed : String(m.content || "");
-        if (text.trim() && !m.meta?.resume) parts.push(text);
-      } else if (m.role === "assistant") {
-        if (String(m.content || "").trim()) parts.push(String(m.content));
-      } else if (m.role === "tool" && m.meta?.summary) {
-        parts.push(String(m.meta.summary));
-      }
+    const saving = this.saving.has(id);
+    if (cached && !saving && now - cached.validatedAt < SEARCH_STAMP_TTL_MS && !mine) {
+      this.searchIndex.delete(id);
+      this.searchIndex.set(id, cached);
+      return cached;
     }
-    const entry = { stamp, title: String(chat.title || ""), body: parts.join(" · ").replace(/\s+/g, " ").trim() };
-    this.searchIndex.set(id, entry);
-    return entry;
+    const stamp = stampOf(this.file(id));
+    if (stamp === null) return null;
+    if (cached && cached.stamp === stamp && !(mine && saving)) {
+      cached.validatedAt = now;
+      this.searchIndex.delete(id);
+      this.searchIndex.set(id, cached);
+      return cached;
+    }
+    const chat = mine && (saving || this.known.get(id)?.stamp === stamp) ? mine : this.read(id) ?? mine;
+    if (!chat) return null;
+    return this._indexSearchEntry(id, chat, stamp);
+  }
+
+  /** @param {string} id @param {() => boolean} cancelled */
+  async _searchableAsync(id, cancelled) {
+    const now = Date.now();
+    const cached = this.searchIndex.get(id);
+    const mine = this.cache.get(id);
+    const saving = this.saving.has(id);
+    // Reuse recently validated stamp without hitting the filesystem during rapid keystrokes.
+    if (cached && !saving && now - cached.validatedAt < SEARCH_STAMP_TTL_MS && !(mine && this.known.get(id)?.stamp !== cached.stamp)) {
+      this.searchIndex.delete(id);
+      this.searchIndex.set(id, cached);
+      return cached;
+    }
+    const file = this.file(id);
+    let stamp = "";
+    try {
+      const stat = await fs.promises.stat(file);
+      stamp = `${stat.mtimeMs}:${stat.size}`;
+    } catch (error) {
+      if (/** @type {any} */ (error)?.code === "ENOENT") stamp = "";
+      else return null;
+    }
+    if (cancelled()) return null;
+    if (cached && cached.stamp === stamp && !(mine && saving)) {
+      cached.validatedAt = Date.now();
+      this.searchIndex.delete(id);
+      this.searchIndex.set(id, cached);
+      return cached;
+    }
+    let chat = mine && (saving || this.known.get(id)?.stamp === stamp) ? mine : null;
+    if (!chat && stamp) {
+      try {
+        const text = await fs.promises.readFile(file, "utf8");
+        if (cancelled()) return null;
+        chat = parse(text);
+      } catch { chat = null; }
+    }
+    if (!chat) chat = mine ?? null;
+    if (!chat) return null;
+    return this._indexSearchEntry(id, chat, stamp);
+  }
+
+  /** Track a chat in the LRU-bounded `this.cache`, evicting unpinned idle chats when over budget. @param {string} id @param {any} chat @param {number} [estBytes] */
+  _cacheSet(id, chat, estBytes) {
+    const prev = this._cacheBytes.get(id) || 0;
+    this.cache.delete(id);
+    this.cache.set(id, chat);
+    const size = typeof estBytes === "number" && estBytes > 0 ? estBytes : estimateChatBytes(chat);
+    this._cacheBytes.set(id, size);
+    this._cacheTotalBytes += size - prev;
+    if (this.cache.size <= MAX_HELD_CHATS && this._cacheTotalBytes <= MAX_HELD_BYTES) return;
+    const pinned = new Set(this.pinnedIds());
+    for (const oldId of [...this.cache.keys()]) {
+      if (this.cache.size <= MAX_HELD_CHATS && this._cacheTotalBytes <= MAX_HELD_BYTES) break;
+      if (oldId === id || pinned.has(oldId) || this.saving.has(oldId)) continue;
+      this._cacheDelete(oldId);
+    }
+  }
+
+  /** @param {string} id */
+  _cacheDelete(id) {
+    this.cache.delete(id);
+    const prev = this._cacheBytes.get(id) || 0;
+    this._cacheBytes.delete(id);
+    this._cacheTotalBytes = Math.max(0, this._cacheTotalBytes - prev);
   }
 
   /**
@@ -208,36 +315,81 @@ class ChatStore {
    */
   load(id) {
     const mine = this.cache.get(id);
-    // In this window's hands (a save under way), or its file is as this window left it: its own copy.
-    if (mine && (this.saving.has(id) || !this.changedElsewhere(id))) return mine;
-    const stamp = stampOf(this.file(id));
-    const text = this.text(id);
-    let chat = text === null ? null : parse(text);
-    if (chat) {
-      if (mine) {
-        for (const key of Object.keys(mine)) delete mine[key];
-        chat = Object.assign(mine, chat);
+    if (mine && this.saving.has(id)) return mine;
+    const file = this.file(id);
+    const stamp = stampOf(file);
+    const known = this.known.get(id);
+    if (mine) {
+      if (stamp === null) return mine; // drive didn't answer: keep current copy
+      if (known && stamp === known.stamp) { this._cacheSet(id, mine); return mine; }
+      if (stamp === "") {
+        if (!known || known.stamp === "") { this._cacheSet(id, mine); return mine; }
+        // Deleted in another window: gone here too.
+        this._cacheDelete(id);
+        this.known.delete(id);
+        return null;
       }
-      this.cache.set(id, chat);
+      // Single read + single hash when stamp changed (eliminates prior 3x sync read in refresh/load).
+      const text = this.text(id);
+      if (text === null) return mine;
+      const hash = sha(text);
+      if (known && hash === known.hash) {
+        known.stamp = stamp;
+        this._cacheSet(id, mine);
+        return mine;
+      }
+      const parsed = parse(text);
+      if (!parsed) return mine;
+      for (const key of Object.keys(mine)) delete mine[key];
+      const merged = Object.assign(mine, parsed);
+      this._cacheSet(id, merged, text.length);
+      this.known.set(id, { stamp, hash, body: bodyOf(merged), set: settable(merged) });
+      return merged;
+    }
+    const text = this.text(id);
+    const chat = text === null ? null : parse(text);
+    if (chat) {
+      this._cacheSet(id, chat, /** @type {string} */ (text).length);
       this.known.set(id, { stamp: stamp ?? "", hash: sha(/** @type {string} */ (text)), body: bodyOf(chat), set: settable(chat) });
-    } else if (mine && text === null && stamp === "") {
-      // Deleted in another window: gone here too.
-      this.cache.delete(id);
-      this.known.delete(id);
-    } else if (mine) return mine; // it couldn't be read just now: as this window has it
+    }
     return chat;
   }
 
   /**
    * Brings the chat a window is showing up to date: "same" when its file is as this window left it; "changed" when
    * another window changed it since (the chat, the same object, now has the file's contents); "gone" when it was
-   * deleted there. @param {any} chat @returns {"same" | "changed" | "gone"}
+   * deleted there. Performs at most ONE disk read and ONE SHA pass.
+   * @param {any} chat @returns {"same" | "changed" | "gone"}
    */
   refresh(chat) {
     if (this.removed.has(chat.id)) return "gone";
     // Not one of this store's (new, and not saved yet), or in this window's hands: as it is.
-    if (this.cache.get(chat.id) !== chat || this.saving.has(chat.id) || !this.changedElsewhere(chat.id)) return "same";
-    return this.load(chat.id) ? "changed" : this.cache.has(chat.id) ? "same" : "gone";
+    if (this.cache.get(chat.id) !== chat || this.saving.has(chat.id)) return "same";
+    const file = this.file(chat.id);
+    const stamp = stampOf(file);
+    if (stamp === null) return "same";
+    const known = this.known.get(chat.id);
+    if (known && stamp === known.stamp) return "same";
+    if (stamp === "") {
+      if (!known || known.stamp === "") return "same";
+      this._cacheDelete(chat.id);
+      this.known.delete(chat.id);
+      return "gone";
+    }
+    const text = this.text(chat.id);
+    if (text === null) return "same";
+    const hash = sha(text);
+    if (known && hash === known.hash) {
+      known.stamp = stamp;
+      return "same";
+    }
+    const parsed = parse(text);
+    if (!parsed) return "same";
+    for (const key of Object.keys(chat)) delete chat[key];
+    Object.assign(chat, parsed);
+    this._cacheSet(chat.id, chat, text.length);
+    this.known.set(chat.id, { stamp, hash, body: bodyOf(chat), set: settable(chat) });
+    return "changed";
   }
 
   /** A chat as this window holds it, without looking at its file (the one a task here is working in). @param {string} id */
@@ -277,7 +429,7 @@ class ChatStore {
   async save(chat) {
     // Deleted in this window: a late save (a title arriving afterwards) doesn't bring it back, here or on disk.
     if (this.removed.has(chat.id)) return;
-    this.cache.set(chat.id, chat);
+    this._cacheSet(chat.id, chat);
     if (!chat.messages.length) {
       // An empty chat isn't worth a file; one that had turns and lost them all (deleted, or its first message being
       // edited) loses its file too, in its turn, or the old conversation would be back after a reload. What another
@@ -286,15 +438,19 @@ class ChatStore {
       const before = this.saving.get(chat.id) || Promise.resolve();
       const gone = before.catch(() => {}).then(async () => {
         if (this.removed.has(chat.id)) return;
-        // Settling failed (the other window's turns couldn't be kept): the file stays as it is.
-        if (!(await this.settle(chat).catch(() => false))) return;
-        if (chat.messages.length) { // the other window's turns, now this chat's (or turns added here meanwhile)
-          if (chat.home === undefined) chat.home = this.homeOf(chat);
-          return this.write(chat);
-        }
-        await fs.promises.rm(this.file(chat.id), { force: true }).catch(() => {});
-        this.listed = null;
-        this.known.set(chat.id, { stamp: "", hash: "", body: bodyOf(chat), set: settable(chat) });
+        const release = await acquireFileLock(this.file(chat.id));
+        try {
+          if (this.removed.has(chat.id)) return;
+          // Settling failed (the other window's turns couldn't be kept): the file stays as it is.
+          if (!(await this.settle(chat).catch(() => false))) return;
+          if (chat.messages.length) { // the other window's turns, now this chat's (or turns added here meanwhile)
+            if (chat.home === undefined) chat.home = this.homeOf(chat);
+            return await this.write(chat);
+          }
+          await fs.promises.rm(this.file(chat.id), { force: true }).catch(() => {});
+          this.listed = null;
+          this.known.set(chat.id, { stamp: "", hash: "", body: bodyOf(chat), set: settable(chat) });
+        } finally { release(); }
       }).catch(() => {});
       this.listed = null;
       this.summaries.delete(chat.id + ".json");
@@ -308,9 +464,13 @@ class ChatStore {
     const prior = this.saving.get(chat.id) || Promise.resolve();
     const mine = prior.catch(() => {}).then(async () => {
       if (this.removed.has(chat.id)) return; // deleted while this save waited: it doesn't come back
-      // What another window did to this chat since this one read or wrote it, settled first.
-      if (!(await this.settle(chat))) return;
-      await this.write(chat);
+      const release = await acquireFileLock(this.file(chat.id));
+      try {
+        if (this.removed.has(chat.id)) return;
+        // What another window did to this chat since this one read or wrote it, settled first.
+        if (!(await this.settle(chat))) return;
+        await this.write(chat);
+      } finally { release(); }
     });
     this._upsertListed(chat);
     this.saving.set(chat.id, mine);
@@ -383,7 +543,7 @@ class ChatStore {
       if (mineAdded || !known.stamp) return true;
       // Deleted there, and nothing new here: deleted here too, as if it had been done in this window.
       this.removed.add(chat.id);
-      this.cache.delete(chat.id);
+      this._cacheDelete(chat.id);
       this.known.delete(chat.id);
       this.listed = null;
       return false;
@@ -443,9 +603,14 @@ class ChatStore {
   remove(id) {
     this.removed.add(id);
     this.listed = null;
-    this.cache.delete(id);
+    this._cacheDelete(id);
     this.known.delete(id);
     this.summaries.delete(id + ".json");
+    const prevSearch = this.searchIndex.get(id);
+    if (prevSearch) {
+      this.searchIndex.delete(id);
+      this._searchIndexChars = Math.max(0, this._searchIndexChars - prevSearch.chars);
+    }
     fs.rmSync(this.file(id), { force: true });
   }
 
@@ -453,6 +618,50 @@ class ChatStore {
   file(id) {
     if (!/^[a-z0-9]+$/i.test(id)) throw new Error("Not a chat id.");
     return path.join(this.folder, id + ".json");
+  }
+}
+
+/** How long a cross-window chat save lockfile may sit before being considered stale and recoverable. */
+const CHAT_LOCK_STALE_MS = 15_000;
+const CHAT_LOCK_WAIT_MS = 3_000;
+
+/** Acquire a recoverable per-file lockfile so cross-window settle -> rename/delete runs atomically. @param {string} target */
+async function acquireFileLock(target) {
+  const lock = `${target}.lock`;
+  const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const payload = JSON.stringify({ pid: process.pid, token, at: Date.now() });
+  const deadline = Date.now() + CHAT_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const fh = await fs.promises.open(lock, "wx");
+      try { await fh.writeFile(payload, "utf8"); } finally { await fh.close(); }
+      return () => {
+        try {
+          const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
+          if (cur?.token === token) fs.rmSync(lock, { force: true });
+        } catch { /* already gone */ }
+      };
+    } catch (error) {
+      if (/** @type {any} */ (error)?.code !== "EEXIST") return () => {};
+      let stale = false;
+      try {
+        const st = await fs.promises.stat(lock);
+        if (Date.now() - st.mtimeMs > CHAT_LOCK_STALE_MS) stale = true;
+        else {
+          const info = JSON.parse(await fs.promises.readFile(lock, "utf8"));
+          const pid = Number(info?.pid);
+          if (pid && pid !== process.pid) {
+            try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+          }
+        }
+      } catch { stale = true; }
+      if (stale) {
+        await fs.promises.rm(lock, { force: true }).catch(() => {});
+        continue;
+      }
+      if (Date.now() >= deadline) return () => {};
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
   }
 }
 
@@ -466,6 +675,54 @@ async function renameWithRetry(from, to) {
       await new Promise((resolve) => setTimeout(resolve, waits[attempt]));
     }
   }
+}
+
+/** Build a pre-lowercased, size-capped search index entry for one chat. @param {any} chat @param {string} stamp */
+function buildSearchEntry(chat, stamp) {
+  /** @type {string[]} */
+  const parts = [];
+  if (chat.compaction?.summary) parts.push(String(chat.compaction.summary));
+  for (const m of chat.messages || []) {
+    if (m.role === "user") {
+      const text = typeof m.meta?.typed === "string" ? m.meta.typed : String(m.content || "");
+      if (text.trim() && !m.meta?.resume) parts.push(text);
+    } else if (m.role === "assistant") {
+      if (String(m.content || "").trim()) parts.push(String(m.content));
+    } else if (m.role === "tool" && m.meta?.summary) {
+      parts.push(String(m.meta.summary));
+    }
+  }
+  let body = parts.join(" · ").replace(/\s+/g, " ").trim();
+  if (body.length > MAX_SEARCH_BODY_CHARS) {
+    const half = Math.floor(MAX_SEARCH_BODY_CHARS / 2);
+    body = body.slice(0, half) + " … " + body.slice(-half);
+  }
+  const title = String(chat.title || "");
+  const titleLow = title.toLowerCase();
+  const bodyLow = body.toLowerCase();
+  return { stamp, validatedAt: Date.now(), title, titleLow, body, bodyLow, chars: (title.length + body.length) * 2 };
+}
+
+/** Match search terms against a pre-lowercased entry; returns snippet string (possibly "") on match, or null on miss. */
+function matchSearchEntry(/** @type {{titleLow: string, body: string, bodyLow: string}} */ entry, /** @type {string[]} */ terms) {
+  if (!terms.every((t) => entry.titleLow.includes(t) || entry.bodyLow.includes(t))) return null;
+  if (terms.every((t) => entry.titleLow.includes(t))) return "";
+  const firstTerm = terms.find((t) => entry.bodyLow.includes(t)) || terms[0];
+  const at = entry.bodyLow.indexOf(firstTerm);
+  if (at < 0) return "";
+  const from = Math.max(0, at - 24);
+  const to = Math.min(entry.body.length, from + 80);
+  return (from > 0 ? "…" : "") + entry.body.slice(from, to).trim() + (to < entry.body.length ? "…" : "");
+}
+
+/** Cheap byte-size estimate of a held chat for bounded cache eviction. @param {any} chat */
+function estimateChatBytes(chat) {
+  let chars = String(chat?.compaction?.summary || "").length;
+  for (const m of chat?.messages || []) {
+    chars += String(m?.content || "").length + String(m?.meta?.raw || "").length + String(m?.meta?.sent || "").length;
+    for (const c of m?.tool_calls || []) chars += String(c?.function?.arguments || "").length;
+  }
+  return Math.max(256, chars);
 }
 
 /** A chat from its file's text, or null when it isn't one. @param {string} text */

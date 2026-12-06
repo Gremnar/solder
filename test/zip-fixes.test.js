@@ -67,3 +67,20 @@ test("the zip being written is never put in itself, but a file beside it with a 
     assert.deepEqual([...unzip(fs.readFileSync(target), () => true).keys()], ["release.zip.sha256"]);
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
+
+test("writeAll completes across short writes and rejects zero-byte progress", async () => {
+  const { writeAll } = require("../src/zip.js");
+  const chunks = [];
+  const shortHandle = {
+    async write(/** @type {Buffer} */ buf, /** @type {number} */ off, /** @type {number} */ len) {
+      const n = Math.min(2, len);
+      chunks.push(buf.subarray(off, off + n));
+      return { bytesWritten: n };
+    },
+  };
+  await writeAll(shortHandle, Buffer.from("hello-zip"));
+  assert.equal(Buffer.concat(chunks).toString("utf8"), "hello-zip");
+
+  const stuckHandle = { async write() { return { bytesWritten: 0 }; } };
+  await assert.rejects(writeAll(stuckHandle, Buffer.from("abc")), /no progress/);
+});

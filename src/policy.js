@@ -63,17 +63,23 @@ const FEEDBACK_ADDRESS = "FeedbackAddress";
 const EMAIL = /^[A-Za-z0-9.!$'*+/=^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
 
 /**
- * A .reg export's values for one key: strings, numbers (dword) and lists (multi-string). Others are left out.
- * @param {string} text @param {string} key e.g. HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Gremnar\Solder @returns {Map<string, string | number | string[]>}
+ * A .reg export's values for one key, plus whether the requested `[key]` section was actually present.
+ * @param {string} text @param {string} key e.g. HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Gremnar\Solder
+ * @returns {{found: boolean, values: Map<string, string | number | string[]>}}
  */
-function parseRegFile(text, key) {
+function parseRegFileStrict(text, key) {
   /** @type {Map<string, string | number | string[]>} */
   const values = new Map();
   const lines = text.replace(/^\uFEFF/, "").replace(/\\\r?\n\s*/g, "").split(/\r?\n/);
   let inKey = false;
+  let found = false;
   for (const line of lines) {
     const section = /^\[(.+)\]\s*$/.exec(line);
-    if (section) { inKey = section[1].toLowerCase() === key.toLowerCase(); continue; }
+    if (section) {
+      inKey = section[1].toLowerCase() === key.toLowerCase();
+      if (inKey) found = true;
+      continue;
+    }
     if (!inKey) continue;
     const entry = /^"((?:[^"\\]|\\.)*)"=(.*)$/.exec(line);
     if (!entry) continue;
@@ -91,7 +97,57 @@ function parseRegFile(text, key) {
       else values.set(name, decoded.replace(/\0+$/, ""));
     }
   }
-  return values;
+  return { found, values };
+}
+
+/**
+ * A .reg export's values for one key: strings, numbers (dword) and lists (multi-string). Others are left out.
+ * @param {string} text @param {string} key e.g. HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Gremnar\Solder @returns {Map<string, string | number | string[]>}
+ */
+function parseRegFile(text, key) {
+  return parseRegFileStrict(text, key).values;
+}
+
+/** Expand short hive prefix to full registry key path (as reg.exe prints in stdout and .reg headers). @param {string} key */
+function fullKeyName(key) {
+  return key.replace(/^HKLM\\/i, "HKEY_LOCAL_MACHINE\\").replace(/^HKCU\\/i, "HKEY_CURRENT_USER\\");
+}
+
+/**
+ * Positively confirm that `key` does not exist by walking up to the nearest readable ancestor via `reg query`
+ * and verifying the missing child segment is absent from its enumerated subkeys (locale-independent; fails closed
+ * on Access Denied or arbitrary reg.exe failures).
+ * @param {string} reg @param {string} key @returns {Promise<void>} resolves if confirmed absent, rejects otherwise
+ */
+async function confirmKeyAbsent(reg, key) {
+  const execQuery = (/** @type {string} */ target) => new Promise((resolve, reject) => {
+    execFile(reg, ["query", target, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (err, stdout) => {
+      if (!err) resolve(String(stdout || ""));
+      else reject(err);
+    });
+  });
+  const parts = key.split("\\").filter(Boolean);
+  // Walk ancestors from immediate parent up to hive\top (e.g. HKLM\SOFTWARE).
+  for (let depth = parts.length - 1; depth >= 2; depth--) {
+    const ancestor = parts.slice(0, depth).join("\\");
+    const nextChild = fullKeyName(parts.slice(0, depth + 1).join("\\")).toLowerCase();
+    try {
+      const stdout = await execQuery(ancestor);
+      const subkeys = stdout.split(/\r?\n/).map((line) => line.trim().toLowerCase()).filter(Boolean);
+      if (subkeys.includes(nextChild)) {
+        // The child key exists in its parent, yet querying/exporting it failed (e.g. restrictive ACL): fail closed!
+        throw new Error("the policy key is there, but couldn't be read");
+      }
+      return; // Readable ancestor positively confirms the missing branch does not exist.
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("couldn't be read")) throw err;
+      if (/** @type {any} */ (err)?.killed || typeof /** @type {any} */ (err)?.code === "string") {
+        throw new Error("reg.exe couldn't verify the policy key");
+      }
+      // Ancestor itself may not exist yet (e.g. SOFTWARE\Policies\Gremnar); keep walking up to a readable parent.
+    }
+  }
+  throw new Error("reg.exe couldn't verify the policy key");
 }
 
 function unescapeReg(/** @type {string} */ text) {
@@ -113,23 +169,24 @@ function readKey(key) {
         // A start that failed (missing, or blocked) has a string code; a plain exit code is a number.
         if (error && typeof /** @type {any} */ (error).code === "string") { done(() => reject(new Error(`reg.exe couldn't run: ${/** @type {any} */ (error).code}`))); return; }
         if (error || !fs.existsSync(file)) {
-          // The export failed. That's "nothing enforced" only if the key really isn't there (reg.exe's messages are
-          // translated, so its exit code is what's asked): a key that's there but couldn't be exported fails closed.
+          // The export failed. That's "nothing enforced" ONLY if `reg query` fails AND a readable ancestor positively
+          // confirms the key is absent: access denied or transient reg.exe failures always fail closed.
           execFile(reg, ["query", key, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (queryError) => {
             if (!queryError) { done(() => reject(new Error("the policy key is there, but reg.exe couldn't export it"))); return; }
             if (/** @type {any} */ (queryError).killed || typeof /** @type {any} */ (queryError).code === "string") {
               done(() => reject(new Error("reg.exe couldn't check the policy key"))); return;
             }
-            done(() => resolve(null));
+            confirmKeyAbsent(reg, key).then(() => done(() => resolve(null)), (verifyErr) => done(() => reject(verifyErr)));
           });
           return;
         }
         const raw = fs.readFileSync(file);
         const text = raw[0] === 0xff && raw[1] === 0xfe ? raw.toString("utf16le") : raw.toString("utf8");
-        const full = key.replace(/^HKLM\\/i, "HKEY_LOCAL_MACHINE\\").replace(/^HKCU\\/i, "HKEY_CURRENT_USER\\");
+        const full = fullKeyName(key);
         if (!/^\uFEFF?Windows Registry Editor/.test(text)) { done(() => reject(new Error("reg.exe's export couldn't be read"))); return; }
-        const values = parseRegFile(text, full);
-        done(() => resolve(values));
+        const parsed = parseRegFileStrict(text, full);
+        if (!parsed.found) { done(() => reject(new Error("reg.exe's export didn't contain the policy key"))); return; }
+        done(() => resolve(parsed.values));
       } catch (problem) {
         done(() => reject(problem instanceof Error ? problem : new Error(String(problem))));
       }
@@ -314,4 +371,4 @@ function coerce(given, kind, choices) {
 /** The one policy for this window. */
 const policy = new Policy();
 
-module.exports = { Policy, policy, parseRegFile, readKey, coerce, SETTINGS, KEYS, ALLOW_USER_DOCS, ALLOW_USER_SKILLS, ORG_RULES, FEEDBACK_ADDRESS };
+module.exports = { Policy, policy, parseRegFile, parseRegFileStrict, readKey, coerce, SETTINGS, KEYS, ALLOW_USER_DOCS, ALLOW_USER_SKILLS, ORG_RULES, FEEDBACK_ADDRESS };

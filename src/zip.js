@@ -45,6 +45,22 @@ function deflate(data) {
 }
 
 /**
+ * Write every byte of `buf` to an open file handle, retrying short writes and failing on zero-byte progress so
+ * truncated headers or payloads can never be renamed into place as a corrupt zip.
+ * @param {{write: (buf: Buffer, offset: number, length: number) => Promise<{bytesWritten: number}>}} handle
+ * @param {Buffer} buf
+ */
+async function writeAll(handle, buf) {
+  let offset = 0;
+  while (offset < buf.length) {
+    const res = await handle.write(buf, offset, buf.length - offset);
+    const wrote = Number(res?.bytesWritten) || 0;
+    if (wrote <= 0) throw new Error("Zip write made no progress.");
+    offset += wrote;
+  }
+}
+
+/**
  * Write a zip. Each entry is a name inside the archive (forward slashes, no leading slash, no ".." part) and either
  * the file to read or the bytes themselves. A file that can't be read is left out and named in `skipped`, as is a
  * folder that couldn't be listed (`unread`, from filesUnder). The zip itself, or one being written to its name, is
@@ -102,8 +118,8 @@ async function writeZip(target, entries, options = {}) {
       local.writeUInt32LE(body.length, 18);
       local.writeUInt32LE(data.length, 22);
       local.writeUInt16LE(label.length, 26);
-      await out.write(Buffer.concat([local, label]));
-      await out.write(body);
+      await writeAll(out, Buffer.concat([local, label]));
+      if (body.length) await writeAll(out, body);
       const central = Buffer.alloc(46);
       central.writeUInt32LE(0x02014b50, 0);
       central.writeUInt16LE(20, 4);
@@ -129,7 +145,7 @@ async function writeZip(target, entries, options = {}) {
     end.writeUInt16LE(files, 10);
     end.writeUInt32LE(directory.length, 12);
     end.writeUInt32LE(offset, 16);
-    await out.write(Buffer.concat([directory, end]));
+    await writeAll(out, Buffer.concat([directory, end]));
     await out.close();
     if (options.signal?.aborted) throw new Error("Stopped.");
     await fs.promises.rename(temporary, target);
@@ -195,4 +211,4 @@ async function filesUnder(folder, prefix, options = {}) {
   return { entries, tooMany };
 }
 
-module.exports = { writeZip, filesUnder, isZipOutput, crc32 };
+module.exports = { writeZip, writeAll, filesUnder, isZipOutput, crc32 };
