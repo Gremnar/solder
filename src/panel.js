@@ -18,7 +18,7 @@ const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel,
 const { PreviewHost } = require("./preview-host.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
-const { systemPrompt, toolDefinitions, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
+const { systemPrompt, toolDefinitions, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
@@ -435,12 +435,38 @@ class SolderPanel {
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
         const res = await this.tools.run(name, args, ctx);
         if ((name === "write_file" || name === "edit_file") && res && !res.failed && res.change?.path) {
-          this.preview.onFileChanged(res.change.path, {
-            bySolder: true,
-            shown: res.change.shown || path.basename(res.change.path),
-            roots: this.previewRootsFor(res.change.path),
-            autoOpen: autoPreview(),
-          }).catch(() => {});
+          const shown = res.change.shown || path.basename(res.change.path);
+          /** @type {any} */
+          let timer = null;
+          let previewed = false;
+          try {
+            previewed = await Promise.race([
+              this.preview.onFileChanged(res.change.path, {
+                bySolder: true,
+                shown,
+                roots: this.previewRootsFor(res.change.path),
+                autoOpen: autoPreview(),
+              }).catch(() => false),
+              new Promise((resolve) => { timer = setTimeout(() => resolve(false), 1500); timer.unref?.(); }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+          const info = previewed ? this.preview.currentInfo() : null;
+          if (info && ctx?.chat) {
+            const epoch = Number(ctx.chat.compaction?.through) || 0;
+            const key = info.full.toLowerCase();
+            const existing = ctx.chat.previewNoted;
+            const bucket = existing && existing.through === epoch && Array.isArray(existing.files)
+              ? existing
+              : (ctx.chat.previewNoted = { through: epoch, files: [] });
+            if (!bucket.files.includes(key)) {
+              bucket.files.push(key);
+              if (bucket.files.length > 32) bucket.files.splice(0, bucket.files.length - 32);
+              const label = this.tools.shown(info.full) || info.shown || shown;
+              res.output = String(res.output ?? "") + RESULTS.previewShown(label, info.kind);
+            }
+          }
         }
         return res;
       },

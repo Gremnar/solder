@@ -437,6 +437,11 @@ spaces, and new_text's indentation was changed the same way.`,
   noNewProblems: " No new problems.",
   /** A changed file of a kind nothing in VS Code has reported problems in: its silence isn't "no errors". */
   changeNotChecked: (/** @type {string} */ file) => `\n\n(${file} wasn't checked for errors: nothing in VS Code has reported problems in this kind of file.)`,
+  /** Once per previewed file per compaction epoch: appended to write_file/edit_file when Live Preview actually opens or refreshes. */
+  previewShown: (/** @type {string} */ file, /** @type {"html" | "svg" | "md"} */ kind) =>
+    kind === "md"
+      ? `\n\n(Solder opened ${file} rendered in Live Preview and refreshes it automatically on subsequent edits—don't ask to open or refresh it; invite feedback once done.)`
+      : `\n\n(Solder opened ${file} in offline Live Preview and refreshes it automatically on subsequent edits—don't ask to open or refresh it; invite feedback once done. Keep CSS/JS/assets inline or local since external network/CDN loads are blocked.)`,
   noProblems: (/** @type {string} */ file) => file ? `No errors or warnings in ${file}.`
     : "No errors or warnings in the files VS Code has checked (mostly the open ones). To check a file that isn't open, give its path.",
   moreProblems: (/** @type {number} */ more) => `(${more} more)`,

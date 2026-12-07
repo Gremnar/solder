@@ -82,6 +82,12 @@ class PreviewHost {
     return this._current?.full || "";
   }
 
+  /** Current previewed file summary, or null when closed or snippet-only. @returns {{full: string, shown: string, kind: "html" | "svg" | "md"} | null} */
+  currentInfo() {
+    if (!this._current?.full) return null;
+    return { full: this._current.full, shown: this._current.shown, kind: this._current.kind };
+  }
+
   /** Read a file asynchronously preferring any live unsaved VS Code text document buffer, enforcing MAX_PREVIEW_BYTES. @param {string} full */
   async _readSourceAsync(full) {
     const key = path.resolve(full).toLowerCase();

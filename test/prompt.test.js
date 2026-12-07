@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "d423a2e2eb07dc8a";
+const PINNED = "2599ae50b2cb7f23";
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
@@ -32,6 +32,7 @@ const RESULT_SAMPLES = {
   folderHas: [[["lib/", "a.js"], 2], [["a.js"], 150]], searchTimedOut: [[30]], searchIncomplete: [[30]], reindented: [["4 spaces", true], ["1 tab", false]], notApplied: [["a.js"]], edited: [["a.js", 1, 1, 5], ["a.js", 3, 0, 9]], searchAround: [["src/a.js", 3, 9]], searchAroundCapped: [[1], [12]], editedAll: [["a.js", 1, [4]], ["a.js", 14, [1, 2, 2, 9, 12, 13, 20, 21, 22, 30, 31, 40]]],
   written: [[true, "a.js", 1], [false, "b.js", 40]], newProblems: [["a.js", ["- line 3: X"], 0], ["a.js", ["- line 3: X"], 2]],
   problemsNow: [["a.ts", ["- line 3: X"], 0], ["a.ts", ["- line 3: X"], 2]], changeNotChecked: [["run.ps1"]],
+  previewShown: [["index.html", "html"], ["chart.svg", "svg"], ["notes.md", "md"]],
   rulesFirst: [["src/plant/pump.js", ["src/plant/AGENTS.md"], true, false], ["a.js", ["x/AGENTS.md", "AGENTS.md"], false, true], ["a.js", ["x/AGENTS.md"], true, true]],
   readInstead: [["greet.js", "src/greet.js"]],
   textOutlineHead: [["a.ps1", 1500], ["b.st", 1]], textDefinitions: [["Get-Thing", 1], ["Get-Thing", 2]], retabbed: [[4, true], [2, false]],

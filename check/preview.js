@@ -67,6 +67,9 @@ async function main() {
     const brokenHtml = "<!doctype html><html><head><title>Demo</title></head><body><h1>Demo</h1><script>throw new Error('boom-preview-42');</script></body></html>";
     const w1 = await host.runTool("write_file", { path: "demo.html", content: brokenHtml }, ctx());
     check("write_file demo.html succeeded", !w1.failed && !!w1.change?.path, w1);
+    check("first auto-opened HTML tool result appends one-time offline Live Preview note",
+      /Solder opened demo\.html in offline Live Preview/.test(w1.output) && /network\/CDN loads are blocked/.test(w1.output),
+      w1.output);
 
     const gotErr = await until(() => panel.attachments.find((a) => a.kind === "preview" && /boom-preview-42/.test(a.text)), 10000);
     check("proactive Live Preview auto-opened and captured runtime JS error into composer chip (no vscode-webview noise)",
@@ -81,6 +84,9 @@ async function main() {
     // 2. Editing demo.html to fix the error reloads the SAME preview panel in place and auto-clears the error chip.
     const e1 = await host.runTool("edit_file", { path: "demo.html", old_text: "throw new Error('boom-preview-42');", new_text: "document.body.dataset.ok = 'yes';" }, ctx());
     check("edit_file demo.html succeeded", !e1.failed, e1);
+    check("subsequent edit to already-noted HTML file omits duplicate Live Preview note",
+      !/Solder opened .*Live Preview/.test(e1.output),
+      e1.output);
 
     const cleared = await until(() => !panel.attachments.some((a) => a.kind === "preview"), 8000);
     const previewTabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => /Preview: demo\.html/.test(t.label));
@@ -90,11 +96,11 @@ async function main() {
 
     // 3. Writing an unbuilt Vite/React template shell does NOT hijack the preview tab.
     const viteShell = "<!doctype html><html><body><div id='root'></div><script type='module' src='/src/main.tsx'></script></body></html>";
-    await host.runTool("write_file", { path: "vite-index.html", content: viteShell }, ctx());
+    const wVite = await host.runTool("write_file", { path: "vite-index.html", content: viteShell }, ctx());
     await sleep(600);
     check("unbuilt Vite/TSX template shell does not auto-open or hijack Live Preview",
-      panel.preview.currentFile().toLowerCase().endsWith("demo.html"),
-      panel.preview.currentFile());
+      panel.preview.currentFile().toLowerCase().endsWith("demo.html") && !/Solder opened .*Live Preview/.test(wVite.output),
+      { current: panel.preview.currentFile(), out: wVite.output });
 
     // 4. Closing the preview tab mutes auto-open for demo.html on subsequent edits; manual previewFile re-opens it.
     panel.preview.close();
@@ -128,6 +134,9 @@ async function main() {
     // 5a. Markdown auto-open, internal file exclusions (AGENTS.md / .solder/skills/*.md), manual preview override, and md snippet.
     const wMd = await host.runTool("write_file", { path: "report.md", content: "# Summary\n\n- [x] Done\n" }, ctx());
     check("write_file report.md succeeded", !wMd.failed, wMd);
+    check("first auto-opened Markdown tool result appends one-time rendered Live Preview note (no HTML CDN line)",
+      /Solder opened report\.md rendered in Live Preview/.test(wMd.output) && !/CDN loads are blocked/.test(wMd.output),
+      wMd.output);
     await sleep(400);
     check("Markdown file auto-opens rendered in Live Preview in existing group without splitting",
       panel.preview.currentFile().toLowerCase().endsWith("report.md")
@@ -135,11 +144,19 @@ async function main() {
         && vscode.window.tabGroups.all.length === groupsBefore,
       { file: panel.preview.currentFile(), kind: panel.preview._current?.kind, groups: vscode.window.tabGroups.all.length });
 
-    await host.runTool("write_file", { path: "AGENTS.md", content: "# Project rules\n" }, ctx());
+    const prevCompaction = panel.chat.compaction;
+    panel.chat.compaction = { through: 2, summary: "recap" };
+    const eMd = await host.runTool("edit_file", { path: "report.md", old_text: "Done", new_text: "Verified" }, ctx());
+    panel.chat.compaction = prevCompaction;
+    check("new compaction epoch re-emits one-time Live Preview note on next edit",
+      /Solder opened report\.md rendered in Live Preview/.test(eMd.output),
+      eMd.output);
+
+    const wAgents = await host.runTool("write_file", { path: "AGENTS.md", content: "# Project rules\n" }, ctx());
     await sleep(400);
     check("internal AGENTS.md does not auto-open or hijack Live Preview",
-      panel.preview.currentFile().toLowerCase().endsWith("report.md"),
-      panel.preview.currentFile());
+      panel.preview.currentFile().toLowerCase().endsWith("report.md") && !/Solder opened .*Live Preview/.test(wAgents.output),
+      { current: panel.preview.currentFile(), out: wAgents.output });
 
     await panel.onMessage({ type: "previewFile", path: "AGENTS.md" });
     await sleep(400);
@@ -192,9 +209,11 @@ async function main() {
     await panel.settingsScreen.open("advanced");
     await panel.settingsScreen.handle({ type: "settingsScreen", action: "set", field: "autoPreview", value: "off" });
     check("Settings screen turns autoPreview off", panel.settingsScreen.view?.autoPreview === "off", panel.settingsScreen.view?.autoPreview);
-    await host.runTool("write_file", { path: "quiet.html", content: "<!doctype html><html><body><p>Quiet</p></body></html>" }, ctx());
+    const wQuiet = await host.runTool("write_file", { path: "quiet.html", content: "<!doctype html><html><body><p>Quiet</p></body></html>" }, ctx());
     await sleep(500);
-    check("autoPreview=off prevents proactive auto-open on new HTML file", !panel.preview.currentFile(), panel.preview.currentFile());
+    check("autoPreview=off prevents proactive auto-open on new HTML file",
+      !panel.preview.currentFile() && !/Solder opened .*Live Preview/.test(wQuiet.output),
+      { current: panel.preview.currentFile(), out: wQuiet.output });
     // Restore default
     await panel.settingsScreen.handle({ type: "settingsScreen", action: "set", field: "autoPreview", value: "on" });
     panel.settingsScreen.close();
