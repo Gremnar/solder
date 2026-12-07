@@ -207,7 +207,7 @@ Embedding the same docs on every PC spends the same tokens each time, against a 
 
 ## Packaging and the Marketplace
 
-- **Build.** `node build/vsix.js` writes `solder-<version>.vsix`. A `.vsix` is a zip that holds:
+- **Build.** `node build/vsix.js` writes `gremnar.solder-<version>.vsix`. A `.vsix` is a zip that holds:
   - `extension.vsixmanifest`;
   - `[Content_Types].xml`;
   - `extension/` (package.json, src, media, README, LICENSE, the icon).
@@ -217,7 +217,7 @@ Embedding the same docs on every PC spends the same tokens each time, against a 
   - Upload the `.vsix` through the publisher management page.
   - `package.json` needs `publisher: "gremnar"`, `name: "solder"`, `engines.vscode`, `license`, `repository`, a 128 px `icon`, `categories: ["AI", "Programming Languages"]` and the `extensionKind` `["workspace"]`.
   - Marketplace publishing scans the package. Keep it small and free of binaries.
-- **Behind a proxy that blocks the Marketplace,** installs don't update automatically. Ship the same `.vsix` through your own channel and install with `code --install-extension solder-x.y.z.vsix`. Org policy can pin it with `extensions.allowed` (allow `gremnar.solder`).
+- **Behind a proxy that blocks the Marketplace,** installs don't update automatically. Ship the same `.vsix` through your own channel and install with `code --install-extension gremnar.solder-x.y.z.vsix`. Org policy can pin it with `extensions.allowed` (allow `gremnar.solder`).
 - **Tests run with no Node installed:** `ELECTRON_RUN_AS_NODE=1` and VS Code's own `Code.exe` run `--test`.
 
 ## VS Code's Agent Host Protocol (AHP)

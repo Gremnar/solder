@@ -44,4 +44,6 @@ jobs:
         run: |
           set -euo pipefail
           node build/vsix.js
-          ls -l solder-*.vsix
+          expected=$(node -p 'const m = require("./package.json"); `${m.publisher}.${m.name}-${m.version}.vsix`')
+          test -f "$expected"
+          ls -l "$expected"

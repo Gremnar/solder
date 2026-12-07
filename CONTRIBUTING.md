@@ -16,7 +16,7 @@ Start with [AGENTS.md](AGENTS.md), which has the hard rules and the layout. Then
 
 - **Tests:** `node --test`. With no Node installed, use VS Code's own: `$env:ELECTRON_RUN_AS_NODE=1; & "<VS Code>\Code.exe" --test`.
 - **Syntax:** `node --check` each changed `src/*.js` and `media/panel.js`.
-- **Package:** `node build/vsix.js` writes `solder-<version>.vsix`, using a hand-written zip and no tools. Install it with `code --install-extension solder-<version>.vsix --force`, then reload the window.
+- **Package:** `node build/vsix.js` writes `gremnar.solder-<version>.vsix`, using a hand-written zip and no tools. Install it with `code --install-extension gremnar.solder-<version>.vsix --force`, then reload the window.
 - **Development:** open this folder in VS Code and press **F5**.
 - **Version numbers** change only for a release.
 
@@ -24,9 +24,11 @@ Start with [AGENTS.md](AGENTS.md), which has the hard rules and the layout. Then
 
 1. Set the version in `package.json`, and turn the changelog's **Unreleased** heading into that version and the date.
 2. Build it with `node build/vsix.js`, then commit, tag (`v0.1.4`) and push both.
-3. Publish a GitHub release for the tag with `solder-<version>.vsix` attached: `gh release create v0.1.4 solder-0.1.4.vsix`.
-4. Publishing the release runs **Publish to the Marketplace** (`.github/workflows/marketplace.yml`). It uploads that
-   `.vsix` to the Marketplace using only the runner's `gh` and `curl`. To run it again for a tag: Actions →
+3. Publish a GitHub release for the tag with `gremnar.solder-<version>.vsix`, `policy/Solder.admx`, and `policy/en-US/Solder.adml` attached:
+   `gh release create v0.1.4 gremnar.solder-0.1.4.vsix policy/Solder.admx policy/en-US/Solder.adml`.
+4. Publishing the release runs **Publish to the Marketplace** (`.github/workflows/marketplace.yml`). It verifies those
+   assets (`gremnar.solder-<version>.vsix`, `Solder.admx`, and `Solder.adml`) and uploads the `.vsix` to the
+   Marketplace using only the runner's `gh` and `curl`. To run it again for a tag: Actions →
    Publish to the Marketplace → Run workflow.
 
 It uses **Trusted Publishing**, so there's no token to keep or renew: GitHub vouches for the workflow, and the

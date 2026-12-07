@@ -33,18 +33,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Download the release's .vsix
+      - name: Download the release's .vsix and verify release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "solder-*.vsix" --dir out
-          file=$(ls out/solder-*.vsix)
-          # The package's version must be the tag's: v0.1.4 publishes solder-0.1.4.vsix, nothing else.
-          if [ "$(basename "$file")" != "solder-${TAG#v}.vsix" ]; then
-            echo "::error::The release $TAG holds $(basename "$file"), not solder-${TAG#v}.vsix."
+          shopt -s nullglob
+          expected="gremnar.solder-${TAG#v}.vsix"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.vsix" --dir out
+          files=(out/*.vsix)
+          # The package's filename and version must match the tag: v0.4.3 publishes gremnar.solder-0.4.3.vsix, nothing else.
+          if [ "${#files[@]}" -ne 1 ] || [ "$(basename "${files[0]}")" != "$expected" ]; then
+            echo "::error::The release $TAG must hold exactly one .vsix named $expected (found: ${files[*]:-none})."
             exit 1
+          fi
+          file="${files[0]}"
+          if [ "$EVENT_NAME" = "release" ]; then
+            assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            for req in Solder.admx Solder.adml; do
+              if ! printf '%s\n' "$assets" | grep -Fxq "$req"; then
+                echo "::error::The release $TAG is missing required Group Policy asset $req (attach policy/Solder.admx and policy/en-US/Solder.adml)."
+                exit 1
+              fi
+            done
           fi
           echo "FILE=$file" >> "$GITHUB_ENV"
           ls -l "$file"

@@ -53,7 +53,7 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 
 1. **Install it:**
    - **from the Marketplace:** search for **Solder** in VS Code's Extensions view;
-   - **or from a `.vsix` file**, for a PC that can't reach the Marketplace: in the Extensions view, choose **⋯ → Install from VSIX…**, or run `code --install-extension solder-<version>.vsix`.
+   - **or from a `.vsix` file**, for a PC that can't reach the Marketplace: in the Extensions view, choose **⋯ → Install from VSIX…**, or run `code --install-extension gremnar.solder-<version>.vsix`.
 
    Solder needs VS Code 1.100 or later. Docs search also needs SQLite in VS Code's runtime, which recent versions have. If yours doesn't, Settings says so.
 2. **Run the guided setup.** Solder offers it the first time it starts. You can also run it any time from the panel's **⋯ menu → Guided setup…**. It asks for:

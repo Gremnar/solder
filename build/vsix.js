@@ -1,7 +1,7 @@
 // @ts-check
 "use strict";
 /**
- * Builds solder-<version>.vsix with no packages: a .vsix is a zip holding extension.vsixmanifest,
+ * Builds gremnar.solder-<version>.vsix (<publisher>.<name>-<version>.vsix) with no packages: a .vsix is a zip holding extension.vsixmanifest,
  * [Content_Types].xml and the extension under extension/. Run: node build/vsix.js
  */
 const fs = require("node:fs");
@@ -172,6 +172,7 @@ const all = [
   ...files,
   { name: "extension/readme.marketplace.md", data: Buffer.from(marketplaceReadme(fs.readFileSync(path.join(root, "README.md"), "utf8")), "utf8") },
 ];
-const out = path.join(root, `${manifest.name}-${manifest.version}.vsix`);
+if (!manifest.publisher || !manifest.name || !manifest.version) throw new Error("package.json needs publisher, name, and version");
+const out = path.join(root, `${manifest.publisher}.${manifest.name}-${manifest.version}.vsix`);
 fs.writeFileSync(out, zip(all));
 console.log(`${path.basename(out)}: ${files.length} files, ${(fs.statSync(out).size / 1024).toFixed(1)} KB`);

@@ -10,6 +10,7 @@ Solder is a lean coding agent in a VS Code side panel. It talks to any OpenAI-co
 - **No shell.** Solder reads and edits code; it never starts PowerShell or any other shell, so there is no `run` tool. If running things is ever needed, add a narrow tool that starts one program directly (for example `git diff`), never a general shell.
 - **Every model-facing text** lives in `src/prompt.js`. Change it deliberately, live-test any change to it, and record the hypothesis and measured result (including reverts) in `docs/HARNESS_LOG.md`.
 - **Reliability over breadth.** If something can't be made extremely reliable, leave it out.
+- **Release packaging & GitHub release assets.** Package builds as `gremnar.solder-<version>.vsix` (keep `package.json` `"publisher": "gremnar"` and `"name": "solder"`). Every GitHub release MUST attach all three assets: `gremnar.solder-<version>.vsix`, `policy/Solder.admx`, and `policy/en-US/Solder.adml`.
 
 ## Layout
 
@@ -32,14 +33,15 @@ Solder is a lean coding agent in a VS Code side panel. It talks to any OpenAI-co
 | `src/setup.js` | The guided setup in the side bar: endpoint, key (checked by listing models), model, docs folders, rules |
 | `src/settings.js` | Settings inside the side bar (the sliders button in the bar): the same user settings, the key, and the docs index's live status |
 | `media/` | The panel's HTML, CSS and JS: plain DOM, strict CSP, VS Code theme variables, Alloy-style word fade-in. `pet.js` is the pet (`/pet`): pixel drawings as text grids on one small canvas, told the panel's state (tested under node; the extension reads its list of names) |
-| `build/vsix.js` | Packages `solder-<version>.vsix` with no tools (a hand-written zip) |
+| `build/vsix.js` | Packages `gremnar.solder-<version>.vsix` with no tools (a hand-written zip) |
 
 ## Checking your work
 
 - **Tests:** `node --test`. With no Node installed, use VS Code's own: `$env:ELECTRON_RUN_AS_NODE=1; & "<VS Code>\Code.exe" --test`.
 - **Syntax:** `node --check` every changed `src/*.js`, `media/panel.js` and `media/pet.js`.
 - **In a real VS Code:** `node check/run.js` (see `check/README.md`) for anything that touches commands, the Settings screen's actions, editors, the language services or the policy. Add to it when you add such a thing.
-- **Install locally:** `node build/vsix.js`, then `code --install-extension solder-0.0.1.vsix --force`. The user reloads the VS Code window.
+- **Install locally:** `node build/vsix.js`, then `code --install-extension gremnar.solder-<version>.vsix --force`. The user reloads the VS Code window.
 - **Looking at the panel without VS Code:** serve `media/panel.css` and `media/panel.js` next to a small `index.html` that mocks `acquireVsCodeApi` and the `--vscode-*` CSS variables, and post it `state` / `live` / `editor` messages.
 - **Live model tests:** behaviour changes are tried against real models through a local OpenAI-compatible proxy on a spare port, with a throwaway folder. Never touch the user's own running proxy or their data.
 - **Version numbers** change only when the user says to cut a release.
+- **GitHub release command:** `gh release create v<version> gremnar.solder-<version>.vsix policy/Solder.admx policy/en-US/Solder.adml --title "Solder <version>" --notes-file <utf8-notes.md>` (enforced by `.github/workflows/marketplace.yml`).
