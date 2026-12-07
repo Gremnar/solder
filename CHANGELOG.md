@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.2 (2026-12-07)
+
+- **One-time Live Preview status note in edit results (`SIM-028`).**
+  - When `write_file` or `edit_file` opens or live-reloads a file in Live Preview, Solder now appends a concise, first-person-safe note directly to that tool result telling the model the file is already visible and refreshes automatically on subsequent edits (and noting that HTML/SVG previews block external network/CDN loads so styles, scripts, and assets stay inline or local).
+  - Emitted only when Live Preview actually opens or reloads (bounded by a 1.5 s timeout; silent when `autoPreview` is off, the tab was dismissed, or the file was auto-skipped), capped to once per previewed file per compaction epoch (inherited across `/fork` and reset on compaction). Adds zero tokens to `systemPrompt` and keeps Tool-lane prompt prefixes strictly append-only.
+- **Bundled `solder:help` self-reference groundwork.**
+  - Added a compact built-in reference manual (`docs/REFERENCE.md`, packaged inside the `.vsix`) covering Live Preview's offline CSP rules, Markdown rendering, Terminal Bridge, workspace tools and approval boundaries, per-chat scratch folders, Projects, Skills, Docs search, Tool/Assist lanes & prompt caching, slash commands, and Group Policy keys.
+  - Resolved read-only virtual path `solder:help` (and aliases `solder:docs`, `solder:reference`) inside `read_file`, `search` (including `context_lines`), and `symbols` with zero approval prompts, clean virtual path labels (no local install-path leakage), and read-only refusal on all mutating tools — without polluting user `docsFolders` search results. *(The one-line `systemPrompt` pointer remains held pending live-gateway verification.)*
+- **Docs:** Added the `AutoPreview` policy row to `docs/POLICY.md`.
+
 ## 0.4.1 (2026-12-05)
 
 - **Live Preview & Integrated Browser handoff (`SIM-027`).**
