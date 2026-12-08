@@ -75,7 +75,7 @@ Solder ships a built-in Live Preview tab that opens in the user's **active edito
 
 ## Lanes, Prompt Caching & Compaction
 
-- **Tool lane:** Native tool calling, system prompt, image attachments (PNG/JPEG), and effort levels (`low`, `medium`, `high`).
+- **Tool lane:** Native tool calling, system prompt, image attachments (PNG/JPEG), and effort levels (`low`, `medium`, `high`, `xhigh`).
 - **Assist lane:** Text-only models without native tool calling, driven via Solder's fenced tool protocol and optional gateway sessions; often free/unbilled depending on gateway, and used automatically as an Assist twin to summarize or name Tool chats when available.
 - **Prompt caching (`solder.promptCaching`: `auto` | `on` | `off`):** When active, Tool-lane chats keep the prompt prefix strictly byte-for-byte append-only until compaction (pinning system prompt and tool definitions per compaction epoch), automatically defaulting auto-compaction to **225,000 tokens** (vs **100,000** uncached) and max rounds to **50** (vs **30** uncached).
 
@@ -89,7 +89,7 @@ Solder ships a built-in Live Preview tab that opens in the user's **active edito
 | `/rename [title]` | Rename the current chat |
 | `/assist` / `/tool` | Switch between Assist and Tool lanes |
 | `/model [name]` | Open the model picker or switch directly by name/id |
-| `/effort [low\|medium\|high]` | Set thinking effort for the current chat |
+| `/effort [low\|medium\|high\|xhigh]` | Set thinking effort for the current chat |
 | `/plan [task]` | Turn-scoped read-only planning pass (keeps Tool prompt cache warm) |
 | `/review [fork] [base]` | Read-only change review (optional `fork` and git `base` ref such as `main`) |
 | `/skill [topic]` | Save a reusable skill from the chat or open the new-skill form |

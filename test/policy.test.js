@@ -121,6 +121,10 @@ test("values of the wrong kind aren't used (and are reported), but a malformed g
   assert.equal(legacy.wrap(userConfig({ effort: "high" })).get("effort", "low"), "low");
   assert.ok(legacy.locked("effort"));
   assert.deepEqual(legacy.problems, []);
+  const xhigh = await policyWith({ Effort: "xhigh" });
+  assert.equal(xhigh.wrap(userConfig({ effort: "low" })).get("effort", "low"), "xhigh");
+  assert.ok(xhigh.locked("effort"));
+  assert.deepEqual(xhigh.problems, []);
 });
 
 test("a policy that can't be read fails closed; off Windows there's none", async () => {

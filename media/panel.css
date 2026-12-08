@@ -649,6 +649,7 @@ button.chip:active { transform: scale(0.95); }
 .effort button:hover { color: var(--fg); }
 .effort button.active { color: var(--fg); background: var(--hover); }
 .effort button.active[data-level="high"] { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.effort button.active[data-level="xhigh"] { color: color-mix(in srgb, var(--warn) 45%, var(--bad)); background: color-mix(in srgb, var(--bad) 14%, transparent); }
 .effort:not(:hover):not(:has(:focus-visible)) button:not(.active) { max-width: 0; padding-left: 0; padding-right: 0; opacity: 0; visibility: hidden;
   transition: max-width 200ms var(--ease), padding 200ms var(--ease), opacity var(--t-fast) ease, visibility 0s linear 200ms; }
 .effort:hover, .effort:has(:focus-visible) { background: var(--hover); }
@@ -659,6 +660,7 @@ button.chip:active { transform: scale(0.95); }
   background: var(--vscode-editorHoverWidget-background); border: 1px solid var(--vscode-editorHoverWidget-border, var(--border));
   box-shadow: 0 8px 20px -8px var(--shadow); pointer-events: none; animation: menuUp 140ms var(--ease) 260ms both;
 }
+.effort button[data-level="xhigh"][data-tip]:is(:hover, :focus-visible)::after { left: auto; right: 0; }
 
 .send { position: relative; flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; background: var(--accent); color: var(--accent-fg);
   border: 1px solid var(--vscode-button-border, transparent); animation: pop 220ms var(--spring);

@@ -1178,6 +1178,8 @@ test("effort defaults to low (including legacy 'default'), and Tool-lane side ca
   assert.equal(effortOf("low"), "low");
   assert.equal(effortOf("medium"), "medium");
   assert.equal(effortOf("high"), "high");
+  assert.equal(effortOf("xhigh"), "xhigh");
+  assert.equal(effortOf("extreme"), "low");
 
   const efforts = [];
   const client = {
@@ -1909,6 +1911,8 @@ test("turn-scoped read-only (/plan, /review) and one-turn effort boost keep prom
   assert.equal(CACHED_MAX_ROUNDS, 50);
   assert.equal(higherEffort("low", "medium"), "medium");
   assert.equal(higherEffort("high", "medium"), "high", "workflow boost never downgrades high effort");
+  assert.equal(higherEffort("xhigh", "medium"), "xhigh", "workflow boost never downgrades xhigh effort");
+  assert.equal(higherEffort("high", "xhigh"), "xhigh");
   assert.equal(higherEffort("low", "low"), "low");
 
   const sent = [];

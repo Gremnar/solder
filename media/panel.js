@@ -460,8 +460,8 @@
     const fresh = !settingsShape;
     settingsShape = shape;
     const saved = (/** @type {string} */ field) => `<span class="saved-slot" data-saved-for="${field}" aria-hidden="true">${s.saved === field ? `<span class="saved">Saved</span>` : ""}</span>`;
-    const efforts = ["low", "medium", "high"].map((level) =>
-      `<button class="seg${s.effort === level ? " on" : ""}" data-sfield="effort" data-value="${level}" aria-pressed="${s.effort === level}">${level[0].toUpperCase() + level.slice(1)}</button>`).join("");
+    const efforts = [["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "XHigh"]].map(([level, text]) =>
+      `<button class="seg${s.effort === level ? " on" : ""}" data-sfield="effort" data-value="${level}" aria-pressed="${s.effort === level}">${text}</button>`).join("");
     const modelField = s.models.length
       ? `<select class="field" id="sf-model" data-field="model">${s.models.some((/** @type {any} */ m) => m.id === s.model) ? "" : `<option value="${escape(s.model)}">${escape(s.model || "Choose a model")}</option>`}` +
         modelOptions(s) + `</select>`
@@ -484,7 +484,7 @@
         `<div class="actions-row"><button class="link-button" data-sact="check">Check connection</button></div>`) +
       section("Model",
         label("Default model", "model", saved("model")) + modelField +
-        `<div class="field-label" id="sf-effort-label"><span>Effort</span>${orgMark("effort")}${saved("effort")}</div><div class="segs" role="group" aria-labelledby="sf-effort-label">${efforts}</div><div class="hint">Low is the default: quick answers and fewer tokens. High is slower and uses many more tokens.</div>`) +
+        `<div class="field-label" id="sf-effort-label"><span>Effort</span>${orgMark("effort")}${saved("effort")}</div><div class="segs" role="group" aria-labelledby="sf-effort-label">${efforts}</div><div class="hint">Low is the default: quick answers and fewer tokens. High and XHigh are slower and use many more tokens (some endpoints map XHigh to High).</div>`) +
       section("Changes",
         `<div class="field-label" id="sf-access-label"><span>What Solder may do</span>${orgMark("access")}${saved("access")}</div><div class="segs" role="group" aria-labelledby="sf-access-label">` +
         [["read", "Read only"], ["change", "Read and change files"]].map(([value, text]) => `<button class="seg${s.access === value ? " on" : ""}" data-sfield="access" data-value="${value}" aria-pressed="${s.access === value}">${text}</button>`).join("") + `</div>` +
@@ -901,7 +901,7 @@
           [["Works by", "Using Solder's tools directly", "Writing requests as text for Solder to run"],
             ["Each step", "Faster", "A few seconds more"],
             ["A long task", "30 steps a message; older results are trimmed to save tokens", "60 steps a message; nothing is trimmed"],
-            ["Effort", "Low to High", "None"],
+            ["Effort", "Low to XHigh", "None"],
             ["Your allowance", "Uses it", "Free (depends on gateway)"],
             ["Good for", "Quick, exact changes", "Long work, and when your allowance is low"]]
             .map(([what, tool, assist]) => `<tr><th scope="row">${what}</th><td>${tool}</td><td>${assist}</td></tr>`).join("") +
@@ -1475,7 +1475,7 @@
     if (models !== shownModels) { shownModels = models; $("model-menu").innerHTML = models; } // an open menu doesn't flicker
     // effort (Assist models take no thinking level)
     $("effort").classList.toggle("hidden", !!state.assist);
-    const level = state.effort === "medium" || state.effort === "high" ? state.effort : "low";
+    const level = state.effort === "medium" || state.effort === "high" || state.effort === "xhigh" ? state.effort : "low";
     for (const button of $("effort").querySelectorAll("button")) {
       button.classList.toggle("active", button.dataset.level === level);
       /** @type {HTMLButtonElement} */ (button).disabled = !!locks.effort;
@@ -2346,7 +2346,9 @@
     clock.textContent = seconds >= 8 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : "";
     const label = document.querySelector("#status .what");
     const isThinking = !state?.status || state.status === "Thinking…";
-    if (label && seconds >= 15 && !state?.assist && state?.effort === "high" && isThinking) label.textContent = "Thinking hard on High effort…";
+    if (label && seconds >= 15 && !state?.assist && (state?.effort === "high" || state?.effort === "xhigh") && isThinking) {
+      label.textContent = state.effort === "xhigh" ? "Thinking hard on XHigh effort…" : "Thinking hard on High effort…";
+    }
     else if (label && seconds >= 20 && isThinking) label.textContent = STILL_WORKING;
   }, 1000);
 
@@ -2702,7 +2704,7 @@
     { name: "assist", about: "Switch this chat to an Assist model (free — depends on gateway)" },
     { name: "tool", about: "Switch this chat to a Tool model" },
     { name: "model", hint: "name", about: "Switch this chat's model" },
-    { name: "effort", hint: "low, medium or high", about: "How hard this chat thinks" },
+    { name: "effort", hint: "low, medium, high or xhigh", about: "How hard this chat thinks" },
     { name: "plan", hint: "task", about: "Plan read-only before editing (keeps prompt cache warm)" },
     { name: "review", hint: "[fork] [base]", about: "Review uncommitted changes, a base ref, or in a warm fork" },
     { name: "skill", hint: "what it's for", about: "Save how this was done as a skill, for next time" },

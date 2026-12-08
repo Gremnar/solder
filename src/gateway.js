@@ -238,7 +238,7 @@ class GatewayClient {
    * ending with the user's, and no tools, effort or output limit go with it; `session` continues a conversation the
    * gateway holds, and `sessionBlock` names the response object that carries one. Text streams through `onText`;
    * `stream: false` (Assist side requests) waits for the whole answer instead.
-   * @param {{model: string, messages: Message[], tools?: object[], effort?: "low"|"medium"|"high",
+   * @param {{model: string, messages: Message[], tools?: object[], effort?: "low"|"medium"|"high"|"xhigh",
    *          assist?: boolean, session?: {block: string, fields: Record<string, string>} | null, sessionBlock?: string,
    *          fastFail502?: boolean, stream?: boolean, onText?: (text: string) => void, onCalls?: (calls: any[]) => void,
    *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal}} request

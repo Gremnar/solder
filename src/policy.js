@@ -32,7 +32,7 @@ const SETTINGS = {
   assistModels: { value: "AssistModels", kind: "list" },
   assistSessionBlock: { value: "AssistSessionBlock", kind: "text" },
   modelNames: { value: "ModelNames", kind: "names" },
-  effort: { value: "Effort", kind: "choice", choices: ["low", "medium", "high"] },
+  effort: { value: "Effort", kind: "choice", choices: ["low", "medium", "high", "xhigh"] },
   promptCaching: { value: "PromptCaching", kind: "choice", choices: ["auto", "on", "off"] },
   compactAtTokens: { value: "CompactAtTokens", kind: "number" },
   maxRounds: { value: "MaxRounds", kind: "number" },

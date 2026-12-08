@@ -47,6 +47,7 @@ Enabled: these are the Assist models, and users can't change which models are wh
       <string id="Effort_Low">Low (default)</string>
       <string id="Effort_Medium">Medium</string>
       <string id="Effort_High">High (slower, many more tokens)</string>
+      <string id="Effort_XHigh">XHigh (maximum thinking, slowest and most tokens)</string>
 
       <string id="DocsFolders">Docs folders</string>
       <string id="DocsFolders_Help">Folders of reference docs Solder searches, one per line. A short note on what's in a folder can follow a | character, for example:

@@ -131,8 +131,8 @@
           "markdownDescription": "Show a VS Code notification when a reply finishes, fails, or pauses for your approval while VS Code isn't focused or Solder's side bar is hidden." },
         "solder.autoPreview": { "type": "boolean", "default": true, "scope": "application", "order": 4.8,
           "markdownDescription": "Automatically open Solder's offline Live Preview tab in the active editor group when Solder writes or edits a renderable HTML, SVG, or Markdown file (skips server templates, unbuilt bundler shells, and internal rule/skill/changelog files)." },
-        "solder.effort": { "scope": "application", "type": "string", "enum": ["low", "medium", "high"], "default": "low", "order": 5,
-          "enumDescriptions": ["Quick answers (the default).", "More thought.", "Much more thought: slower, and uses significantly more tokens."],
+        "solder.effort": { "scope": "application", "type": "string", "enum": ["low", "medium", "high", "xhigh"], "default": "low", "order": 5,
+          "enumDescriptions": ["Quick answers (the default).", "More thought.", "Much more thought: slower, and uses significantly more tokens.", "Maximum thinking effort: slowest and highest usage (some endpoints map this to high)."],
           "description": "How hard new chats think (reasoning_effort)." },
         "solder.promptCaching": { "scope": "application", "type": "string", "enum": ["auto", "on", "off"], "default": "auto", "order": 5.5,
           "enumDescriptions": [

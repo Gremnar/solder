@@ -9,7 +9,7 @@ const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, i
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
-const { effortOf, promptCachingOf, effectiveCacheDiscount, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
+const { EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { validScratchRoot } = require("./tools.js");
 const path = require("node:path");
 
@@ -229,7 +229,7 @@ class SettingsScreen {
           await save("endpoint", endpoint, field);
           if (endpoint && view.keyElsewhere) note("The saved key is another gateway's, so it isn't sent to this one. Enter this gateway's key.", "bad");
         } else if (field === "model") await save("model", String(value || "").trim(), field);
-        else if (field === "effort" && ["low", "medium", "high"].includes(value)) await save("effort", value, field);
+        else if (field === "effort" && /** @type {readonly string[]} */ (EFFORT_LEVELS).includes(value)) await save("effort", value, field);
         // Read-only mode: only ever changed here, by you (Solder never turns it on by itself).
         else if (field === "access" && ["read", "change"].includes(value)) await save("readOnly", value === "read", field);
         else if (field === "rules") await save("rules", String(value ?? "").trim(), field);

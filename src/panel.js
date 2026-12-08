@@ -16,7 +16,7 @@ const { bracesBalance } = require("./paste.js");
 const { stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
 const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel, previewChipLabel, formatPreviewErrors } = require("./preview.js");
 const { PreviewHost } = require("./preview-host.js");
-const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
+const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
@@ -2675,7 +2675,7 @@ class SolderPanel {
         return this.onMessage({ type: "model", id: found.id });
       }
       case "effort": {
-        const levels = ["low", "medium", "high"];
+        const levels = [...EFFORT_LEVELS];
         const level = arg ? levels.find((l) => l.startsWith(arg.toLowerCase())) : await vscode.window.showQuickPick(levels, { title: "How hard this chat thinks" });
         if (!level) return arg ? info(`Effort is one of: ${levels.join(", ")}.`) : undefined;
         return this.onMessage({ type: "effort", level });

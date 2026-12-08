@@ -2269,14 +2269,17 @@ function thinkingTokens(usage) {
   return explicit > 0 ? explicit : implicitThinkingTokens(usage);
 }
 
-/** Thinking effort sent on the Tool lane: low by default (legacy "default" maps to "low"). @param {string | undefined} value @returns {"low" | "medium" | "high"} */
+/** Supported Tool-lane reasoning effort levels, ordered lowest to highest. */
+const EFFORT_LEVELS = /** @type {const} */ (["low", "medium", "high", "xhigh"]);
+
+/** Thinking effort sent on the Tool lane: low by default (legacy "default" maps to "low"). @param {string | undefined} value @returns {"low" | "medium" | "high" | "xhigh"} */
 function effortOf(value) {
-  return value === "medium" || value === "high" ? value : "low";
+  return value === "medium" || value === "high" || value === "xhigh" ? value : "low";
 }
 
-/** Return the higher of two reasoning effort tiers (low < medium < high) so a workflow boost never downgrades high. @param {string | undefined} base @param {string | undefined} boost */
+/** Return the higher of two reasoning effort tiers (low < medium < high < xhigh) so a workflow boost never downgrades high or xhigh. @param {string | undefined} base @param {string | undefined} boost */
 function higherEffort(base, boost) {
-  const rank = { low: 0, medium: 1, high: 2 };
+  const rank = { low: 0, medium: 1, high: 2, xhigh: 3 };
   const a = effortOf(base);
   const b = effortOf(boost);
   return rank[b] > rank[a] ? b : a;
@@ -2410,6 +2413,6 @@ function pruneCompacted(chat) {
 }
 
 module.exports = { Engine, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
-  estimateMessages, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, epochCacheSettings, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
+  estimateMessages, EFFORT_LEVELS, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, epochCacheSettings, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
   KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS, ASSIST_TO_TOOL_TOKENS, CACHED_ASSIST_TO_TOOL_TOKENS,
   MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS, COMPACTED_TOOL_KEEP_CHARS, IN_TASK_CEILING };

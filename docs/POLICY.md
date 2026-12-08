@@ -33,7 +33,7 @@ Solder reads two registry keys, both writable only by administrators:
 | `ToolModels` | REG_SZ | A regular expression: matching model ids are Tool models (system prompt, native tool calls); every other model is an Assist model (plain text, Solder's text protocol, the gateway's sessions). Empty: all are Tool models. Enforced (without `AssistModels`), it decides on its own: users' own Assist models list doesn't apply, and Settings → Advanced → Kinds of model is shown by it and locked. |
 | `AssistSessionBlock` | REG_SZ | The name of the object in the gateway's responses that carries an Assist session. Empty: no sessions (every Assist request carries the conversation over). |
 | `ModelNames` | REG_SZ | Short names for the picker, as JSON: `{"model-a": "Model A"}`. |
-| `Effort` | REG_SZ | `low`, `medium` or `high` (a legacy `default` value maps to `low`). Users can't change it, in settings or per chat. |
+| `Effort` | REG_SZ | `low`, `medium`, `high` or `xhigh` (a legacy `default` value maps to `low`). Users can't change it, in settings or per chat. |
 | `DocsFolders` | REG_MULTI_SZ | Docs folders, one per line, each optionally followed by `\|` and a note on what's in it: `\\fileserver\docs\api\|The API reference`. |
 | `AllowUserDocsFolders` | REG_DWORD | With `DocsFolders` set: `1` lets users add folders of their own beside the organization's; `0` or absent, only the organization's. |
 | `DocsSearch` | REG_SZ | `keyword` or `hybrid` (keywords and meaning). Enforce `keyword` to keep docs text from being sent for embedding. |

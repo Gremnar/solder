@@ -114,7 +114,7 @@ The prompt is in `src/prompt.js` (`RULES`). It's about 450 tokens before `AGENTS
 - **Composer**
   - A text box. Enter sends; Shift+Enter adds a new line.
   - Context chips: selection, active file and problems, each removable.
-  - The **model picker** and **effort picker** (Low / Medium / High; collapses to the chosen word and opens on hover) beside **Send**.
+  - The **model picker** and **effort picker** (Low / Medium / High / XHigh; collapses to the chosen word and opens on hover) beside **Send**.
   - Typing while the model works queues a **steer** that goes with the next result.
   - **Stop** ends the reply. **Resume** continues after a failure from the last finished step.
 - **Status bar:** this chat's tokens and the allowance left (`2.1M left · resets 4h`). The tooltip breaks it down per answer.
@@ -163,7 +163,7 @@ Embedding the same docs on every PC spends the same tokens each time, against a 
 | `solder.model` | "" | picked from `/models` |
 | `solder.modelFilter` | "" | a regex: only models matching it are offered (for example, only tool-capable ones) |
 | `solder.modelNames` | {} | `{ "<id>": "<short name>" }` for the picker. Deployments set this privately or by policy |
-| `solder.effort` | "low" | per chat in the picker (`low`, `medium`, `high`); legacy `"default"` maps to `"low"` |
+| `solder.effort` | "low" | per chat in the picker (`low`, `medium`, `high`, `xhigh`); legacy `"default"` maps to `"low"` |
 | `solder.promptCaching` | "auto" | `auto` (detect from gateway rate-limit headers), `on` (append-only prefix until compaction; default compact at 225,000), or `off` (aggressive uncached trimming; default compact at 100,000) |
 | `solder.compactAtTokens` | 100,000 (225,000 when caching is active) | 30,000 at least; when left unset, follows `solder.promptCaching` automatically; see Decisions |
 | `solder.rules` | "" | plain lines added to the system prompt |
