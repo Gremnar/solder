@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.3 (2026-12-09)
+
+- **`xhigh` (`XHigh`) thinking effort level.**
+  - Added `xhigh` alongside `low`, `medium`, and `high` across all Tool models: the composer effort pill (distinct active tint and right-aligned tooltip for narrow sidebars), **Settings → Connection → Effort**, `/effort` (including prefix match `/effort x`), Command Palette **Set this chat's effort**, `solder.effort`, and Windows Group Policy / Intune (`Effort` in `policy/Solder.admx` and `policy/en-US/Solder.adml`).
+  - Exported shared `EFFORT_LEVELS` in `src/engine.js` and updated `effortOf()` and `higherEffort()` so one-turn `medium` workflow floors (`/plan`, `/review`) never downgrade `high` or `xhigh`. Low remains the default; tooltips and docs note that some endpoints map `xhigh` to `high`.
+  - Updated `src/gateway.js` JSDoc typing (`reasoning_effort` passes through unchanged) and synced `README.md`, `docs/POLICY.md`, `docs/REFERENCE.md`, and `docs/DESIGN.md`.
+- **Release packaging & Group Policy release assets.**
+  - Updated `build/vsix.js` to output `gremnar.solder-<version>.vsix` (`<publisher>.<name>-<version>.vsix`) while keeping the Marketplace extension identity `gremnar.solder` unchanged.
+  - Updated `.github/workflows/marketplace.yml` and `.github/workflows/tests.yml` to verify the exact `gremnar.solder-<version>.vsix` filename and require `Solder.admx` and `Solder.adml` on every published GitHub release, and documented the policy in `AGENTS.md`, `CONTRIBUTING.md`, `README.md`, and `docs/DESIGN.md`.
+
 ## 0.4.2 (2026-12-07)
 
 - **One-time Live Preview status note in edit results (`SIM-028`).**
