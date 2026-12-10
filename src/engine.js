@@ -726,7 +726,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let refused = false;
       if (signal.aborted) skip = TEXTS.notRunStopped;
       if (skip) {
-        result = { output: skip, summary: "Not run: " + label, failed: true };
+        // Harvest `keep` (e.g. nested folder rules) if an ahead-started read already settled right before Stop.
+        const kept = ahead.has(index) ? (await Promise.race([ahead.get(index).catch(() => null), Promise.resolve(null)]))?.keep : "";
+        result = { output: skip, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
       } else if (!within[index]) {
         result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
       } else if (READ_ONLY.has(name) && batchChars >= batchLimit) {
@@ -1383,10 +1385,30 @@ function outbound(chat, system, imageUrl = () => "", options = {}) {
       out.push({ role: "user", content });
     }
   };
+  // Resolve each image once in message order, then cap total encoded bytes under the gateway's 8 MiB limit (keeping newest whole).
+  const MAX_OUTBOUND_IMAGE_BYTES = 6.5 * 1024 * 1024;
+  /** @type {Map<any, string | null>} */
+  const resolvedImages = new Map();
+  for (const message of sliced) {
+    for (const img of imagesOf(message)) {
+      if (!resolvedImages.has(img)) resolvedImages.set(img, imageUrl(img));
+    }
+  }
+  let imageBytes = 0;
+  for (let i = sliced.length - 1; i >= 0; i--) {
+    const imgs = imagesOf(sliced[i]);
+    for (let j = imgs.length - 1; j >= 0; j--) {
+      const url = resolvedImages.get(imgs[j]) ?? null;
+      if (url === null) continue;
+      if (imageBytes + url.length > MAX_OUTBOUND_IMAGE_BYTES && imageBytes > 0) resolvedImages.set(imgs[j], null);
+      else imageBytes += url.length;
+    }
+  }
+  const boundedImageUrl = resolvedImages.size ? (/** @type {any} */ img) => (resolvedImages.has(img) ? /** @type {string | null} */ (resolvedImages.get(img)) : imageUrl(img)) : imageUrl;
   for (const [offset, message] of sliced.entries()) {
     const earlier = start + offset < current;
     const shrinkEarlier = earlier && !preservePrefix;
-    if (message.role === "user") pushUser(withImages(message, shrinkEarlier, imageUrl));
+    if (message.role === "user") pushUser(withImages(message, shrinkEarlier, boundedImageUrl));
     else if (message.role === "assistant") {
       if (!message.content && !message.tool_calls?.length) continue;
       // Earlier write_file/edit_file calls stay whole (stripping arguments made models copy empty calls).
@@ -1672,6 +1694,7 @@ function removeTurn(chat, index, rest = false) {
     c.cachePrefix.liveHash = hashText(c.cachePrefix.system);
     delete c.cachePrefix.liveText;
   }
+  if (removed.some((m) => m.role === "tool" && m.meta?.keep)) delete c.agentsSeen;
   chat.updated = Date.now();
   return String(message.meta?.typed ?? message.content);
 }
@@ -1923,7 +1946,7 @@ function trim(chat, compactAt = 100_000, options = {}) {
   for (let index = results.length - 1; index >= 0; index--) {
     const message = results[index];
     kept += estimate(message.content) * ratio;
-    const budget = (cached || thisTask.has(message)) ? ceiling : KEEP_RESULTS_TOKENS;
+    const budget = cached ? compactAt : thisTask.has(message) ? ceiling : KEEP_RESULTS_TOKENS;
     const keepLen = message.meta?.keep && String(message.content).endsWith(String(message.meta.keep)) ? String(message.meta.keep).length + 2 : 0;
     if (!fresh.has(message) && kept > budget && message.content.length - keepLen > STUB_MIN_CHARS) {
       message.meta.stub = true;
@@ -1991,10 +2014,13 @@ class CacheDiscount {
 
   /**
    * Record one billed Tool-lane reply. Returns `{ changed, state }` when a clear verdict is measured, else null.
-   * @param {number} total @param {number} cached @param {{bucket: string, remaining: number, used?: number} | null | undefined} credits
+   * @param {number} total @param {number} cached @param {{bucket: string, remaining: number, used?: number} | null | undefined} credits @param {number} [prompt]
    */
-  record(total, cached, credits) {
+  record(total, cached, credits, prompt = 0) {
     if (!credits || !Number.isFinite(credits.remaining) || !(total > 0)) return null;
+    const bucket = String(credits.bucket || "");
+    if (/\brequests?\b/i.test(bucket)) return null; // request-count buckets cannot measure token cache discounts
+    const promptNow = Number.isFinite(prompt) && prompt > 0 ? prompt : 0;
     const before = { tokens: this.counted.tokens, cached: this.counted.cached };
     this.counted.tokens += total;
     this.counted.cached += Math.max(0, cached || 0);
@@ -2004,32 +2030,39 @@ class CacheDiscount {
     const minCached = Math.max(CHECK_CACHED, Math.round(total * CHECK_CACHED_SHARE));
     if (used && cached >= minCached) {
       const share = discountShare(total, used, cached);
-      const value = discountVerdict(share);
+      const value = share <= 1.05 ? discountVerdict(share) : null;
       if (value) {
         found = { value, share: Math.round(Math.min(1, Math.max(0, share)) * 100) / 100,
           how: `one request: ${total.toLocaleString("en-US")} tokens with ${cached.toLocaleString("en-US")} cached, charged ${used.toLocaleString("en-US")}` };
       }
     }
-    // Streamed replies send headers before generation (showing allowance BEFORE this reply); complete replies include `used` (AFTER).
+    // Streamed replies send headers before generation (showing allowance BEFORE this reply, sometimes minus an upfront prompt pre-hold);
+    // complete replies include `used` (AFTER).
     const counted = used ? this.counted : before;
-    const bucket = String(credits.bucket || "");
     if (!this.anchor || this.anchor.bucket !== bucket || credits.remaining > this.anchor.remaining) {
-      this.anchor = { tokens: counted.tokens, cached: counted.cached, remaining: credits.remaining, bucket };
+      this.anchor = { tokens: counted.tokens, cached: counted.cached, remaining: credits.remaining, bucket, prompt: used ? 0 : promptNow };
     } else {
       const spent = this.anchor.remaining - credits.remaining;
       const stretchTokens = counted.tokens - this.anchor.tokens;
       const stretchCached = counted.cached - this.anchor.cached;
       if (stretchCached >= STRETCH_CACHED && stretchTokens >= STRETCH_TOKENS) {
-        // Guard against another client sharing the same API key during the stretch (spent >> stretchTokens).
-        if (!found && spent >= 0 && spent <= stretchTokens * 1.15) {
-          const share = discountShare(stretchTokens, spent, stretchCached);
-          const value = discountVerdict(share);
-          if (value) {
-            found = { value, share: Math.round(Math.min(1, Math.max(0, share)) * 100) / 100,
+        const anchorPrompt = Number(/** @type {any} */ (this.anchor).prompt) || 0;
+        const holdDelta = !used && promptNow > 0 && anchorPrompt > 0 ? Math.max(0, promptNow - anchorPrompt) : 0;
+        const spentLow = Math.max(0, spent - holdDelta);
+        // Guard against another client sharing the same API key during the stretch (spentLow >> stretchTokens)
+        // and require both ends of a possible upfront prompt pre-hold interval to agree on the verdict.
+        if (!found && spent >= 0 && spentLow <= stretchTokens * 1.15) {
+          const shareLow = discountShare(stretchTokens, spent, stretchCached);
+          const shareHigh = discountShare(stretchTokens, spentLow, stretchCached);
+          const vLow = discountVerdict(shareLow);
+          const vHigh = discountVerdict(shareHigh);
+          if (vLow && vLow === vHigh && shareLow <= 1.05) {
+            const share = Math.min(1, Math.max(0, (shareLow + Math.min(1, shareHigh)) / 2));
+            found = { value: vLow, share: Math.round(share * 100) / 100,
               how: `${stretchTokens.toLocaleString("en-US")} tokens with ${stretchCached.toLocaleString("en-US")} cached, allowance down ${spent.toLocaleString("en-US")}` };
           }
         }
-        this.anchor = { tokens: counted.tokens, cached: counted.cached, remaining: credits.remaining, bucket };
+        this.anchor = { tokens: counted.tokens, cached: counted.cached, remaining: credits.remaining, bucket, prompt: used ? 0 : promptNow };
       }
     }
     if (!found) return null;

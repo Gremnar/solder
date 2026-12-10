@@ -34,8 +34,8 @@
   /** Code block languages rendered in Solder Live Preview. */
   const PREVIEW_LANGS = new Set(["html", "htm", "svg", "md", "markdown"]);
   const PREVIEW_EXT_RE = /\.(?:html?|svg|md|markdown)(?::\d+)?$/i;
-  const LOCALHOST_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\s"'<>`)\]}]*)?$/i;
-  const LOCALHOST_BARE_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\s"'<>`)\]}]*)?/gi;
+  const LOCALHOST_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\x00\s"'<>`)\]}]*)?$/i;
+  const LOCALHOST_BARE_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\x00\s"'<>`)\]}]*)?/gi;
 
   /** Inline Markdown on one escaped line. @param {string} raw */
   function inline(raw) {
@@ -120,7 +120,33 @@
       if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) { flush(); out.push("<hr>"); i++; continue; }
       if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
         flush();
-        const cells = (/** @type {string} */ row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+        const cells = (/** @type {string} */ row) => {
+          const trimmed = row.trim().replace(/^\|/, "").replace(/(^|[^\\])\|$/, "$1");
+          /** @type {string[]} */
+          const outCells = [];
+          let cur = "";
+          let ticks = 0;
+          for (let k = 0; k < trimmed.length; k++) {
+            const ch = trimmed[k];
+            if (ch === "`") {
+              let run = 1;
+              while (trimmed[k + run] === "`") run++;
+              ticks = ticks === 0 ? run : ticks === run ? 0 : ticks;
+              cur += trimmed.slice(k, k + run);
+              k += run - 1;
+            } else if (!ticks && ch === "\\" && trimmed[k + 1] === "|") {
+              cur += "|";
+              k++;
+            } else if (!ticks && ch === "|") {
+              outCells.push(cur.trim());
+              cur = "";
+            } else {
+              cur += ch;
+            }
+          }
+          outCells.push(cur.trim());
+          return outCells;
+        };
         const head = cells(line);
         i += 2;
         const rows = [];
@@ -134,6 +160,7 @@
       if (item) {
         flush();
         const ordered = /\d/.test(item[2]);
+        const startNum = ordered ? parseInt(item[2], 10) : 1;
         const items = [];
         while (i < lines.length) {
           const m = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
@@ -141,7 +168,7 @@
           if (lines[i].trim() && /^\s{2,}/.test(lines[i]) && items.length) { items[items.length - 1].text += " " + lines[i].trim(); i++; continue; }
           break;
         }
-        let html = ordered ? "<ol>" : "<ul>";
+        let html = ordered ? (startNum > 0 && startNum !== 1 ? `<ol start="${startNum}">` : "<ol>") : "<ul>";
         let depth = 0;
         for (const it of items) {
           if (it.depth > depth) html += "<ul>";
@@ -401,12 +428,16 @@
   /** The tab that's open (kept while the panel lives, so Settings reopens where you left it), and the one last drawn. */
   let settingsTab = SETTINGS_TABS[0][0];
   let settingsTabShown = "";
+  let settingsTabSeq = 0;
   let skillFormShown = false;
 
   function renderSettings() {
     const s = state.settings;
-    // Opened at a particular tab (/settings skills): once, as it opens.
-    if (!settingsShape && s.tab && SETTINGS_TABS.some(([id]) => id === s.tab)) settingsTab = s.tab;
+    // Opened at a particular tab (/settings skills): apply on open or when host bumps tabSeq for an explicit open(tab).
+    if (s.tab && SETTINGS_TABS.some(([id]) => id === s.tab) && (!settingsShape || (s.tabSeq && s.tabSeq !== settingsTabSeq))) {
+      settingsTab = s.tab;
+      if (s.tabSeq) settingsTabSeq = s.tabSeq;
+    }
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
     const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch,
       promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
@@ -1063,7 +1094,8 @@
     const welcomeKey = !items.length && !busy
       ? `${state.modelsProblem || ""}|${state.locks?.endpoint ? 1 : 0}|${state.project?.path || ""}|${state.starters?.length || 0}`
       : "";
-    const serverHidden = Number(state.chat.itemsHidden) || 0;
+    const hasServerHidden = typeof state.chat.itemsHidden === "number";
+    const serverHidden = hasServerHidden ? Math.max(0, state.chat.itemsHidden) : 0;
     const coreSig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${serverHidden}|${busy ? 1 : 0}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${welcomeKey}|${transcriptExtra}`;
     const statusText = busy ? state.status || "" : "";
     const sig = `${coreSig}|${statusText}`;
@@ -1088,7 +1120,7 @@
     /** @type {string[]} one top-level element each, so only the ones that changed are redrawn */
     const parts = [];
     if (!items.length && !busy) parts.push(welcome());
-    const win = serverHidden > 0 ? { start: 0, hidden: serverHidden, slice: items } : visibleWindow(items, transcriptExtra);
+    const win = hasServerHidden ? { start: 0, hidden: serverHidden, slice: items } : visibleWindow(items, transcriptExtra);
     if (win.hidden > 0) {
       const more = Math.min(TRANSCRIPT_STEP, win.hidden);
       parts.push(`<div class="load-earlier">` +
@@ -2501,7 +2533,11 @@
     const was = state;
     // When `post()` omitted unchanged `items` over IPC, keep the cached array reference for this chat.
     if (message.chat && !Array.isArray(message.chat.items)) {
-      message.chat.items = (was && was.chat?.id === message.chat.id && Array.isArray(was.chat.items)) ? was.chat.items : [];
+      const same = was && was.chat?.id === message.chat.id && Array.isArray(was.chat.items);
+      message.chat.items = same ? was.chat.items : [];
+      if (same && typeof message.chat.itemsHidden !== "number" && typeof was.chat.itemsHidden === "number") {
+        message.chat.itemsHidden = was.chat.itemsHidden;
+      }
     }
     const drafting = (/** @type {string} */ s) => String(s || "").endsWith(" so far");
     if (!was || !message.busy || (was.status !== message.status && !(drafting(was.status) && drafting(message.status)))) thinkingSince = Date.now();
@@ -2620,6 +2656,16 @@
       // Carry forward cached `items` if a newer deferred state omitted unchanged `items` after an earlier deferred state included them.
       if (message.chat && !Array.isArray(message.chat.items) && reveal.pending?.chat?.id === message.chat.id && Array.isArray(reveal.pending.chat.items)) {
         message.chat.items = reveal.pending.chat.items;
+        if (typeof message.chat.itemsHidden !== "number" && typeof reveal.pending.chat.itemsHidden === "number") {
+          message.chat.itemsHidden = reveal.pending.chat.itemsHidden;
+        }
+      }
+      // Adopt any unsent live text carried by `state` so mid-stream state posts never leave reveal.received behind host deltas.
+      if (state && message.chat?.id === state.chat.id && typeof message.live === "string"
+        && message.live.length > reveal.received.length && message.live.startsWith(reveal.received)) {
+        reveal.buffer += message.live.slice(reveal.received.length);
+        reveal.received = message.live;
+        if (!reveal.timer) stepReveal();
       }
       // While words are still appearing, the next state (the finished answer, the next step) waits — except when
       // another screen opens/closes, or an approval card / error needs attention right away.
@@ -2653,12 +2699,15 @@
         if (!$("chat-menu").classList.contains("hidden")) renderChatMenuList();
       }
     } else if (message.type === "live" && state) {
-      if (typeof message.append === "string" && message.at === reveal.received.length) {
-        reveal.buffer += message.append;
-        reveal.received += message.append;
-        if (!reveal.timer) stepReveal();
-      } else {
-        const nextText = typeof message.text === "string" ? message.text : "";
+      if (typeof message.append === "string" && typeof message.at === "number" && message.at <= reveal.received.length) {
+        const tail = message.append.slice(reveal.received.length - message.at);
+        if (tail) {
+          reveal.buffer += tail;
+          reveal.received += tail;
+          if (!reveal.timer) stepReveal();
+        }
+      } else if (typeof message.text === "string") {
+        const nextText = message.text;
         if (!nextText.startsWith(reveal.received)) {
           // A new stream: a state still waiting for the last one's words to fade (the step between them) is shown first,
           // not dropped with the old stream.

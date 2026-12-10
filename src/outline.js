@@ -455,26 +455,21 @@ function twincat(text, lines) {
     const named = elements.filter((e) => e.name && e.end > e.start)
       .sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
     const open = entries.filter((e) => !e.end).sort((a, b) => a.start - b.start);
-    /** @type {typeof named} */
+    /** @type {{el: (typeof named)[number], best: (typeof named)[number]}[]} */
     const stack = [];
     let ei = 0;
     for (const entry of open) {
       while (ei < named.length && named[ei].start <= entry.start) {
         const el = named[ei++];
         if (el.end >= entry.start) {
-          while (stack.length && stack[stack.length - 1].end < el.start) stack.pop();
-          stack.push(el);
+          while (stack.length && stack[stack.length - 1].el.end < el.start) stack.pop();
+          const prevBest = stack.length ? stack[stack.length - 1].best : null;
+          const best = prevBest && (prevBest.end - prevBest.start) < (el.end - el.start) ? prevBest : el;
+          stack.push({ el, best });
         }
       }
-      while (stack.length && stack[stack.length - 1].end < entry.start) stack.pop();
-      if (stack.length) {
-        // Pick the smallest enclosing element currently on the stack.
-        let best = stack[stack.length - 1];
-        for (let k = stack.length - 2; k >= 0; k--) {
-          if (stack[k].end - stack[k].start < best.end - best.start) best = stack[k];
-        }
-        entry.end = best.end;
-      }
+      while (stack.length && stack[stack.length - 1].el.end < entry.start) stack.pop();
+      if (stack.length) entry.end = stack[stack.length - 1].best.end;
     }
   }
   return entries;

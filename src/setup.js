@@ -32,10 +32,12 @@ class SetupWizard {
     this.probe = probeTools;
     /** Active HTTP check AbortController, aborted immediately when leaving a step or closing setup. @type {AbortController | null} */
     this._controller = null;
+    this._checkSeq = 0;
   }
 
   /** Abort any in-flight connection/model check. */
   _abortCheck() {
+    this._checkSeq++;
     if (this._controller) {
       this._controller.abort();
       this._controller = null;
@@ -117,15 +119,18 @@ class SetupWizard {
         view.busy = true;
         view.error = "";
         changed();
+        this._abortCheck();
+        const checkSeq = this._checkSeq;
+        let timedOut = false;
         try {
-          this._abortCheck();
+          policy.gate();
           const controller = new AbortController();
           this._controller = controller;
-          const timer = setTimeout(() => controller.abort(), CHECK_MS);
+          const timer = setTimeout(() => { timedOut = true; controller.abort(); }, CHECK_MS);
           let ids;
-          policy.gate();
           try { ids = await new GatewayClient({ endpoint: gateway, apiKey: key }).models(controller.signal); }
           finally { clearTimeout(timer); if (this._controller === controller) this._controller = null; }
+          if (!current() || checkSeq !== this._checkSeq) return;
           const filter = String(config.get("modelFilter", ""));
           if (filter) {
             try { const pattern = new RegExp(filter, "i"); ids = ids.filter((id) => pattern.test(id)); }
@@ -147,8 +152,9 @@ class SetupWizard {
           }
           go(after("key"));
         } catch (error) {
+          if (!current() || checkSeq !== this._checkSeq) return;
           view.busy = false;
-          view.error = error instanceof GatewayError && error.name === "Cancelled" ? "The gateway didn't answer within 30 seconds."
+          view.error = timedOut || (error instanceof GatewayError && error.name === "Cancelled") ? "The gateway didn't answer within 30 seconds."
             : messageOf(error);
           changed();
         }
@@ -181,21 +187,22 @@ class SetupWizard {
           view.busy = true;
           view.error = "";
           changed();
+          this._abortCheck();
+          const checkSeq = this._checkSeq;
           let calls = true;
           try {
-            this._abortCheck();
+            policy.gate();
             const controller = new AbortController();
             this._controller = controller;
             const timer = setTimeout(() => controller.abort(), CHECK_MS);
             try {
-              policy.gate();
               const endpoint = String(config.get("endpoint", "") || view.endpoint);
               const client = new GatewayClient({ endpoint, apiKey: await this.key.get(endpoint) });
               calls = (await this.probe(client, model, controller.signal)).calls;
             } finally { clearTimeout(timer); if (this._controller === controller) this._controller = null; }
           } catch { calls = true; } // couldn't tell: as it was
+          if (!current() || checkSeq !== this._checkSeq) return; // setup closed, restarted, superseded, or taken Back meanwhile
           view.busy = false;
-          if (!current()) return; // setup closed, restarted or taken Back meanwhile
           if (!calls) { view.assistOffer = { model, name: listed.name }; changed(); return; }
         }
         go(after("model"));

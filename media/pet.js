@@ -343,6 +343,7 @@
       }
       if (next === doing) {
         if (HELD_STATES.has(next) && !holdUntil) holdUntil = now + HOLD_MS;
+        else if (next === "done" || next === "error") { holdUntil = 0; until = now + (next === "done" ? DONE_MS : ERROR_MS); }
         return;
       }
       doing = next; began = t;

@@ -100,7 +100,8 @@ jobs:
           echo "The Marketplace answered HTTP $status."
           if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
             # Its message says why (such as a version that's already there).
-            jq -r '.message // empty' response.json 2>/dev/null | head -c 2000 || head -c 2000 response.json
+            msg=$(jq -r '.message // empty' response.json 2>/dev/null || true)
+            if [ -n "$msg" ]; then printf '%s' "$msg" | head -c 2000; else head -c 2000 response.json; fi
             echo
             exit 1
           fi

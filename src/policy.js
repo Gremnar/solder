@@ -70,6 +70,8 @@ const EMAIL = /^[A-Za-z0-9.!$'*+/=^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0
 function parseRegFileStrict(text, key) {
   /** @type {Map<string, string | number | string[]>} */
   const values = new Map();
+  /** @type {string[]} */
+  const unsupported = [];
   const lines = text.replace(/^\uFEFF/, "").replace(/\\\r?\n\s*/g, "").split(/\r?\n/);
   let inKey = false;
   let found = false;
@@ -95,9 +97,11 @@ function parseRegFileStrict(text, key) {
       const decoded = bytes.toString("utf16le");
       if (hex[1] === "7") values.set(name, decoded.split("\0").filter(Boolean));
       else values.set(name, decoded.replace(/\0+$/, ""));
+      continue;
     }
+    if (data !== "-") unsupported.push(name);
   }
-  return { found, values };
+  return { found, values, unsupported };
 }
 
 /**
@@ -186,6 +190,9 @@ function readKey(key) {
         if (!/^\uFEFF?Windows Registry Editor/.test(text)) { done(() => reject(new Error("reg.exe's export couldn't be read"))); return; }
         const parsed = parseRegFileStrict(text, full);
         if (!parsed.found) { done(() => reject(new Error("reg.exe's export didn't contain the policy key"))); return; }
+        const known = new Set([...Object.values(SETTINGS).map((s) => s.value), ALLOW_USER_DOCS, ALLOW_USER_SKILLS, ORG_RULES, FEEDBACK_ADDRESS].map((n) => n.toLowerCase()));
+        const bad = parsed.unsupported.find((name) => known.has(name.toLowerCase()));
+        if (bad) { done(() => reject(new Error(`policy value "${bad}" uses an unsupported registry encoding`))); return; }
         done(() => resolve(parsed.values));
       } catch (problem) {
         done(() => reject(problem instanceof Error ? problem : new Error(String(problem))));

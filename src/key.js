@@ -50,16 +50,31 @@ class SavedKey {
     this.name = name;
     this.forName = name + ".gateway";
     this.now = now;
+    /** @type {Promise<any>} serializes get()/save()/migration inside this host so legacy reads cannot overwrite concurrent saves */
+    this._queue = Promise.resolve();
   }
 
-  /** Read either the atomic single-record entry or migrate-read a legacy two-key entry. */
+  /** @template T @param {() => Promise<T>} fn @returns {Promise<T>} */
+  _serial(fn) {
+    const run = this._queue.catch(() => {}).then(fn);
+    this._queue = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /** Read either the atomic single-record entry or migrate-read a legacy two-key entry, re-verifying against concurrent writes. */
   async _read() {
-    const raw = (await this.secrets.get(this.name)) ?? "";
-    if (!raw) return { key: "", origin: "", legacy: false };
-    const packed = unpackRecord(raw);
-    if (packed) return { key: packed.key, origin: packed.origin, legacy: false };
-    const savedOrigin = (await this.secrets.get(this.forName)) ?? "";
-    return { key: raw, origin: savedOrigin, legacy: true };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const raw = (await this.secrets.get(this.name)) ?? "";
+      if (!raw) return { key: "", origin: "", legacy: false };
+      const packed = unpackRecord(raw);
+      if (packed) return { key: packed.key, origin: packed.origin, legacy: false };
+      const savedOrigin = (await this.secrets.get(this.forName)) ?? "";
+      // Re-read main entry: if another writer replaced the legacy key and deleted `.gateway` mid-read, retry instead of pairing stale raw with "".
+      const confirm = (await this.secrets.get(this.name)) ?? "";
+      if (confirm !== raw) continue;
+      return { key: raw, origin: savedOrigin, legacy: true };
+    }
+    return { key: "", origin: "", legacy: false };
   }
 
   /** Persist key + origin atomically in one SecretStorage record and remove any legacy companion key. */
@@ -79,19 +94,35 @@ class SavedKey {
    * @param {string} [endpoint]
    */
   async get(endpoint) {
-    const set = this.now();
-    const gateway = gatewayOf(endpoint ?? set.endpoint);
-    const rec = await this._read();
-    if (!rec.key || !gateway) return "";
-    if (rec.origin === gateway) {
-      if (rec.legacy) await this._storeAtomic(rec.key, gateway);
+    return this._serial(async () => {
+      const set = this.now();
+      const gateway = gatewayOf(endpoint ?? set.endpoint);
+      const rec = await this._read();
+      if (!rec.key || !gateway) return "";
+      if (rec.origin === gateway) {
+        if (rec.legacy) {
+          const still = (await this.secrets.get(this.name)) ?? "";
+          if (still !== rec.key) {
+            const packed = unpackRecord(still);
+            return packed && packed.origin === gateway ? packed.key : "";
+          }
+          await this._storeAtomic(rec.key, gateway);
+        }
+        return rec.key;
+      }
+      // Your organization's address (and only the one it sets) takes the key with it.
+      const follows = !!set.trusted && gateway === gatewayOf(set.endpoint);
+      if (rec.origin && !follows) return "";
+      if (rec.legacy) {
+        const still = (await this.secrets.get(this.name)) ?? "";
+        if (still !== rec.key) {
+          const packed = unpackRecord(still);
+          return packed && packed.origin === gateway ? packed.key : "";
+        }
+      }
+      await this._storeAtomic(rec.key, gateway);
       return rec.key;
-    }
-    // Your organization's address (and only the one it sets) takes the key with it.
-    const follows = !!set.trusted && gateway === gatewayOf(set.endpoint);
-    if (rec.origin && !follows) return "";
-    await this._storeAtomic(rec.key, gateway);
-    return rec.key;
+    });
   }
 
   /** Whether a key is saved, but for another gateway than this one (so this one has none yet). @param {string} [endpoint] */
@@ -102,15 +133,17 @@ class SavedKey {
 
   /** Save a key for a gateway (the one set now, unless given); "" removes the saved key. @param {string} key @param {string} [endpoint] */
   async save(key, endpoint) {
-    const value = String(key ?? "").trim();
-    if (!value) {
-      await this.secrets.delete(this.name);
-      try { await this.secrets.delete(this.forName); } catch { /* ignore */ }
-      return;
-    }
-    const gateway = gatewayOf(endpoint ?? this.now().endpoint);
-    // Single atomic write binds key + gateway origin together so concurrent reads/writes can never mispair them.
-    await this._storeAtomic(value, gateway);
+    return this._serial(async () => {
+      const value = String(key ?? "").trim();
+      if (!value) {
+        await this.secrets.delete(this.name);
+        try { await this.secrets.delete(this.forName); } catch { /* ignore */ }
+        return;
+      }
+      const gateway = gatewayOf(endpoint ?? this.now().endpoint);
+      // Single atomic write binds key + gateway origin together so concurrent reads/writes can never mispair them.
+      await this._storeAtomic(value, gateway);
+    });
   }
 }
 

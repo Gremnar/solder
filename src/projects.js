@@ -66,6 +66,29 @@ function ownFile(file, folder) {
   } catch { return false; }
 }
 
+/** Refuse to traverse or write `.solder` metadata if `.solder` or `project.json` is a symlink/junction escaping `folder`. */
+function assertSafeProjectDir(/** @type {string} */ folder) {
+  const home = realFolderPath(folder).toLowerCase().replace(/[\\/]+$/, "");
+  const dir = path.join(folder, DIR);
+  try {
+    const lst = fs.lstatSync(dir);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) throw new Error("Refusing to write project metadata through a link or file.");
+    const realDir = realFolderPath(dir).toLowerCase().replace(/[\\/]+$/, "");
+    if (!realDir.startsWith(home + path.sep)) throw new Error("Refusing to write project metadata outside the selected folder.");
+  } catch (error) {
+    if (/** @type {any} */ (error)?.code !== "ENOENT") throw error;
+  }
+  const file = path.join(dir, FILE);
+  try {
+    const flst = fs.lstatSync(file);
+    if (flst.isSymbolicLink() || !flst.isFile()) throw new Error("Refusing to write project.json through a link or non-file.");
+    const realFile = realFolderPath(file).toLowerCase();
+    if (!realFile.startsWith(home + path.sep)) throw new Error("Refusing to write project.json outside the selected folder.");
+  } catch (error) {
+    if (/** @type {any} */ (error)?.code !== "ENOENT") throw error;
+  }
+}
+
 /** Whether a folder is a project (it has a readable .solder\project.json). @param {string} folder */
 function isProject(folder) {
   return readName(folder) !== null;
@@ -167,6 +190,13 @@ function createProject(folder, name) {
   if (!fs.statSync(full).isDirectory()) throw new Error("That isn't a folder.");
   const had = readName(full);
   if (had !== null) return { path: full, name: had, existed: true };
+  assertSafeProjectDir(full);
+  const existingMeta = path.join(full, DIR, FILE);
+  let metaExists = false;
+  try { fs.lstatSync(existingMeta); metaExists = true; } catch (error) {
+    if (/** @type {any} */ (error)?.code !== "ENOENT") throw error;
+  }
+  if (metaExists) throw new Error("This folder already has a .solder/project.json file that couldn't be read.");
   const explicit = name !== undefined && String(name).trim() !== "";
   const given = explicit ? String(name).trim() : (path.basename(full) || "Project").slice(0, MAX_NAME_CHARS).trim() || "Project";
   const problem = nameProblem(given);
@@ -190,10 +220,16 @@ function renameProject(folder, name) {
 
 /** Written whole to a temporary file first, so a crash never leaves half a project file. */
 function writeFile(folder, data) {
+  assertSafeProjectDir(folder);
   const file = path.join(folder, DIR, FILE);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file + ".tmp", JSON.stringify(data, null, 2) + "\n", "utf8");
-  fs.renameSync(file + ".tmp", file);
+  assertSafeProjectDir(folder);
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+  try { fs.renameSync(tmp, file); } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
 }
 
 /**
@@ -344,29 +380,47 @@ class ProjectList {
     const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     let locked = false;
     try { fs.mkdirSync(path.dirname(this.file), { recursive: true }); } catch { /* handled below */ }
-    for (let attempt = 0; attempt < 25; attempt++) {
+    const waitBuf = typeof SharedArrayBuffer === "function" && typeof Atomics?.wait === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+    for (let attempt = 0; attempt < 50; attempt++) {
       try {
         const fd = fs.openSync(lock, "wx");
         try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, at: Date.now() }), "utf8"); } finally { fs.closeSync(fd); }
         locked = true;
         break;
       } catch (error) {
-        if (/** @type {any} */ (error)?.code !== "EEXIST") break;
+        if (/** @type {any} */ (error)?.code !== "EEXIST") throw error;
         let stale = false;
+        let prevRaw = "";
         try {
           const st = fs.statSync(lock);
-          if (Date.now() - st.mtimeMs > 15_000) stale = true;
+          const age = Date.now() - st.mtimeMs;
+          if (age > 15_000) stale = true;
           else {
-            const info = JSON.parse(fs.readFileSync(lock, "utf8"));
-            const pid = Number(info?.pid);
-            if (pid && pid !== process.pid) {
-              try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+            prevRaw = fs.readFileSync(lock, "utf8");
+            if (!prevRaw.trim()) {
+              if (age > 2_000) stale = true; // allow creator time to write payload after open("wx")
+            } else {
+              const info = JSON.parse(prevRaw);
+              const pid = Number(info?.pid);
+              if (pid && pid !== process.pid) {
+                try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+              }
             }
           }
-        } catch { stale = true; }
-        if (stale) { try { fs.rmSync(lock, { force: true }); } catch { /* ignore */ } }
+        } catch (e) {
+          if (/** @type {any} */ (e)?.code === "ENOENT") continue;
+          try { if (Date.now() - fs.statSync(lock).mtimeMs > 2_000) stale = true; } catch { continue; }
+        }
+        if (stale) {
+          try {
+            if (!prevRaw || fs.readFileSync(lock, "utf8") === prevRaw) fs.rmSync(lock, { force: true });
+          } catch { /* ignore */ }
+          continue;
+        }
+        if (waitBuf) Atomics.wait(waitBuf, 0, 0, 20);
       }
     }
+    if (!locked) throw new Error("Solder's project list is busy in another window; try again.");
     try { return fn(); } finally {
       if (locked) {
         try {

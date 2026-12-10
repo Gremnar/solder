@@ -92,7 +92,11 @@ class Cancelled extends GatewayError {
  * NaN for anything else, so a value that can't be read isn't taken for a few seconds. @param {string} text
  */
 function resetSeconds(text) {
-  if (/^\d+(?:\.\d+)?$/.test(text)) return Number(text);
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const num = Number(text);
+    if (num >= 1e9) return Math.max(0, (num >= 1e12 ? num / 1000 : num) - Date.now() / 1000);
+    return num;
+  }
   const parts = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?$/.exec(text);
   if (!parts || !text) return NaN;
   const [, h, m, s, ms] = parts.map(Number);
@@ -144,8 +148,7 @@ function usedFor(headers, bucket) {
   const exact = entries.find(([key]) => key === bucket);
   if (exact) return exact[1];
   const prefixed = entries.find(([key]) => bucket.startsWith(key + "-") || key.startsWith(bucket + "-"));
-  if (prefixed) return prefixed[1];
-  return entries.length === 1 ? entries[0][1] : undefined;
+  return prefixed ? prefixed[1] : undefined;
 }
 
 /**
@@ -530,7 +533,8 @@ class GatewayClient {
     // and it doesn't ask for a short wait (a per-minute quota is busy). Waiting a few seconds won't help: not retried.
     const asked = retryAfterMs(headers["retry-after"]);
     const zero = !!found && found.remaining === 0
-      && !(found.resetSeconds !== undefined && found.resetSeconds * 1000 <= MAX_RETRY_AFTER_MS);
+      && !(found.resetSeconds !== undefined && found.resetSeconds * 1000 <= MAX_RETRY_AFTER_MS)
+      && !(asked !== null && asked <= MAX_RETRY_AFTER_MS);
     const said = USED_UP_WORDS.test(detail) && !(asked !== null && asked <= MAX_RETRY_AFTER_MS);
     if (status === 429 && (zero || (asked !== null && asked > EXHAUSTED_WAIT_MS) || said)) {
       const told = toldAllowance(detail);
@@ -569,9 +573,9 @@ class GatewayClient {
     if (code === "ECONNREFUSED") return new GatewayError("The gateway refused the connection.", { transient: true });
     if (code === "ECONNRESET" || code === "EPIPE" || code === "ECONNABORTED") {
       // Corporate gateways reset connections now and then (WinError 10054 on Windows).
-      return new GatewayError("The connection to the gateway was interrupted.", { transient: true, uncertain: true });
+      return new GatewayError("The connection to the gateway was interrupted.", { transient: true, uncertain: sent });
     }
-    if (code === "ETIMEDOUT") return new GatewayError("The gateway took too long to answer.", { transient: true, uncertain: true });
+    if (code === "ETIMEDOUT") return new GatewayError("The gateway took too long to answer.", { transient: true, uncertain: sent });
     if (String(code).startsWith("CERT_") || code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" || code === "SELF_SIGNED_CERT_IN_CHAIN") {
       return new GatewayError("The gateway's certificate couldn't be verified.");
     }
@@ -612,6 +616,8 @@ class ChatStream {
     this.usage = {};
     /** @type {Map<number, {id: string, name: string, arguments: string, extra?: object}>} */
     this.calls = new Map();
+    /** Remaps colliding provider tool-call indices (e.g. parallel calls both numbered index 0 with distinct ids). @type {Map<number, number>} */
+    this.indexMap = new Map();
   }
 
   /** One event's data. True once the stream is complete ([DONE] after a finish_reason). @param {string} data */
@@ -635,15 +641,20 @@ class ChatStream {
       throw new GatewayError("The gateway's stream wasn't Chat Completions events.");
     }
     for (const choice of value.choices) {
+      if (!choice || typeof choice !== "object") continue;
       if ((choice.index ?? 0) !== 0) continue;
-      const delta = choice.delta ?? {};
+      const delta = choice.delta && typeof choice.delta === "object" ? choice.delta : {};
       const pieces = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
       for (let position = 0; position < pieces.length; position++) {
         const piece = pieces[position];
-        let index = Number.isInteger(piece.index) ? piece.index : position;
+        if (!piece || typeof piece !== "object") continue;
+        const rawIndex = Number.isInteger(piece.index) ? piece.index : position;
+        let index = this.indexMap.get(rawIndex) ?? rawIndex;
         const id = callId(piece);
-        if (!Number.isInteger(piece.index) && id && this.calls.get(index)?.id && this.calls.get(index)?.id !== id) {
-          index = Math.max(...this.calls.keys()) + 1; // a new call, not more of the one at this position
+        if (id && this.calls.get(index)?.id && this.calls.get(index)?.id !== id
+          && (!Number.isInteger(piece.index) || typeof piece.function?.name === "string")) {
+          index = Math.max(...this.calls.keys()) + 1; // a new call, not more of the one at this index
+          this.indexMap.set(rawIndex, index);
         }
         const entry = this.calls.get(index) ?? { id: "", name: "", arguments: "", head: "" };
         entry.id ||= callId(piece);
@@ -734,9 +745,17 @@ class SseParser {
     this.afterCr = false;
   }
 
-  /** The stream ended: nothing is held back any more (a line without its end is dropped, as the spec says). */
+  /** The stream ended: flush any trailing complete event (or unterminated final `data: [DONE]` marker). */
   end() {
-    return [];
+    if (this.buffer.trim() === "data: [DONE]") {
+      this.data.push("[DONE]");
+      this.buffer = "";
+    }
+    if (!this.data.length) return [];
+    const out = [this.data.join("\n")];
+    this.data = [];
+    this.size = 0;
+    return out;
   }
 
   /** @param {Buffer} chunk @returns {string[]} */

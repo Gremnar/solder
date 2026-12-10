@@ -452,7 +452,8 @@ class SolderPanel {
           } finally {
             clearTimeout(timer);
           }
-          const info = previewed ? this.preview.currentInfo() : null;
+          const rawInfo = previewed ? this.preview.currentInfo() : null;
+          const info = rawInfo && path.resolve(rawInfo.full).toLowerCase() === path.resolve(res.change.path).toLowerCase() ? rawInfo : null;
           if (info && ctx?.chat) {
             const epoch = Number(ctx.chat.compaction?.through) || 0;
             const key = info.full.toLowerCase();
@@ -627,19 +628,20 @@ class SolderPanel {
     const confidence = typeof execution.commandLine?.confidence === "number" ? execution.commandLine.confidence : 2;
     const rawCmd = String(execution.commandLine?.value || "").trim();
     const command = (rawCmd ? cleanCommandLine(rawCmd, { confidence, cwd }).command : "") || (fromPaste ? String(pasted.code || "").trim() : "");
-    const done = (async () => {
+    const run = { buf, done: Promise.resolve(), fromPaste, command, confidence, cwd, terminal: event.terminal, ended: false };
+    run.done = (async () => {
       if (typeof execution.read !== "function") return;
-      let urlTail = "";
+      let rawTail = "";
       let foundUrl = false;
       try {
         for await (const chunk of execution.read()) {
           boundedAppend(buf, chunk);
-          if (!foundUrl) {
-            const cleaned = stripAnsi(chunk);
-            const scan = urlTail + cleaned;
-            urlTail = scan.length > 256 ? scan.slice(-256) : scan;
+          if (!foundUrl && !run.ended) {
+            const rawScan = rawTail + chunk;
+            rawTail = rawScan.length > 512 ? rawScan.slice(-512) : rawScan;
+            const scan = stripAnsi(rawScan);
             const picked = extractLocalhostUrls(scan, { completeOnly: true })[0];
-            if (picked) {
+            if (picked && !run.ended) {
               foundUrl = true;
               this._liveServers.set(execution, { url: picked, label: shortHostLabel(picked), terminal: event.terminal });
               this._syncActiveServer();
@@ -647,9 +649,11 @@ class SolderPanel {
             }
           }
         }
-      } catch { /* stream closed or unsupported shell */ }
+      } catch { /* stream closed or unsupported shell */ } finally {
+        if (this._liveServers.delete(execution)) { this._syncActiveServer(); this.post(); }
+      }
     })();
-    this._terminalRuns.set(execution, { buf, done, fromPaste, command, confidence, cwd, terminal: event.terminal });
+    this._terminalRuns.set(execution, run);
   }
 
   /**
@@ -663,6 +667,7 @@ class SolderPanel {
     const execution = event?.execution;
     if (!execution) return;
     const run = this._terminalRuns.get(execution);
+    if (run) run.ended = true;
     if (this._liveServers.delete(execution)) this._syncActiveServer();
     if (run) {
       this._terminalRuns.delete(execution);
@@ -740,16 +745,20 @@ class SolderPanel {
   async readTerminalSelection() {
     const selected = await this._withClipboard(async () => {
       let picked = "";
-      const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
+      const sentinel = `__solder_clip_sentinel_${crypto.randomBytes(8).toString("hex")}__`;
+      let lastWritten = sentinel;
       const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
       try {
         await vscode.env.clipboard.writeText(sentinel);
         await vscode.commands.executeCommand("workbench.action.terminal.copySelection");
         const copied = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
-        if (copied !== sentinel && copied.trim()) picked = copied;
+        if (copied !== sentinel) {
+          lastWritten = copied;
+          if (copied.trim()) picked = copied;
+        }
       } catch { /* no selection or terminal inactive */ } finally {
         const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
-        if (now === sentinel || (picked && now === picked)) await Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
+        if (now === sentinel || now === lastWritten) await Promise.resolve(vscode.env.clipboard.writeText(before)).catch(() => {});
       }
       return picked;
     });
@@ -769,7 +778,7 @@ class SolderPanel {
     if (terminal && vscode.window.activeTerminal !== terminal) return null;
     const { gotCmd, gotOut } = await this._withClipboard(async () => {
       if (!vscode.window.activeTerminal || (terminal && vscode.window.activeTerminal !== terminal)) return { gotCmd: "", gotOut: "" };
-      const sentinel = `\0solder-term-${crypto.randomBytes(6).toString("hex")}`;
+      const sentinel = `__solder_clip_sentinel_${crypto.randomBytes(8).toString("hex")}__`;
       const before = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => "");
       let c = "";
       let o = "";
@@ -780,14 +789,14 @@ class SolderPanel {
           lastWritten = sentinel;
           await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommand");
           const got = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
-          if (got !== sentinel && got.trim()) { c = got; lastWritten = got; }
+          if (got !== sentinel) { lastWritten = got; if (got.trim()) c = got; }
         }
         if (wantOutput) {
           await vscode.env.clipboard.writeText(sentinel);
           lastWritten = sentinel;
           await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommandOutput");
           const got = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => sentinel);
-          if (got !== sentinel && got.trim()) { o = got; lastWritten = got; }
+          if (got !== sentinel) { lastWritten = got; if (got.trim()) o = got; }
         }
       } catch { /* unavailable or no completed command in active terminal */ } finally {
         const now = await Promise.resolve(vscode.env.clipboard.readText()).catch(() => null);
@@ -2005,7 +2014,7 @@ class SolderPanel {
    * best allowed model in that lane ("" when none are available).
    * @param {string} current @param {"assist" | "tool"} lane @param {{toolModels?: string, assistModels?: string[]}} lanes
    */
-  laneTarget(current, lane, lanes) {
+  laneTarget(current, lane, lanes = this.settings()) {
     const ids = this.models.map((m) => m.id);
     const allowed = modelAllowed();
     const pick = allowed ? ids.filter(allowed) : ids;
@@ -2034,6 +2043,7 @@ class SolderPanel {
     this._client = null;
     this.tools.refreshDocs();
     await this.refreshModels();
+    await this.settingsScreen.refreshPolicy?.();
     this.post();
   }
 
@@ -2160,7 +2170,7 @@ class SolderPanel {
       case "usage":
         this.answerTokens = event.answer; this.answerChat = event.chat ?? this.runId; this.credits = event.credits || this.credits; this.updateStatusBar();
         if (!event.free && event.credits && event.used > 0) {
-          const verdict = this.cacheDiscount.record(event.used, event.cached || 0, event.credits);
+          const verdict = this.cacheDiscount.record(event.used, event.cached || 0, event.credits, event.prompt || 0);
           if (verdict) {
             const gw = gatewayOf(String(solderSettings().get("endpoint", "") || ""));
             this.context.globalState?.update(CACHE_DISCOUNT_KEY, { gateway: gw, state: verdict.state });
@@ -2302,6 +2312,7 @@ class SolderPanel {
         this._liveTimer = null;
         this.view?.webview.postMessage({ type: "visible", visible: this.view.visible !== false });
         this.post();
+        if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive(true);
         this.postEditor();
         return;
       case "loadEarlier":
@@ -2708,6 +2719,7 @@ class SolderPanel {
         }
         if (fork) {
           if (!this.chat.messages.length) return info("There's nothing to fork yet: run /review directly in an empty chat.");
+          if (this.folderMissing(this.chat)) return;
           await this.store.save(this.chat);
           const parentTitle = String(this.chat.title || "New chat").replace(/ \((?:fork|review)\)$/, "");
           this.chat = Engine.fork(this.chat);
@@ -2967,7 +2979,7 @@ class SolderPanel {
       return;
     }
     const settings = this.settings();
-    if (!settings.endpoint) {
+    if (!String(solderSettings().get("endpoint", "")).trim()) {
       vscode.window.showInformationMessage("Solder isn't set up yet. Run Solder: Guided setup first.");
       return;
     }
@@ -2976,7 +2988,7 @@ class SolderPanel {
     const ok = (/** @type {string} */ id) => !!id && (!allowed || allowed(id));
     const current = (settings.modelLocked ? settings.model : this.chat?.model || settings.model) || this.models[0]?.id || "";
     const currentLane = current ? laneOf(current, settings) : "tool";
-    const twin = current && currentLane === "tool" ? this.laneTarget(current, "assist") : "";
+    const twin = current && currentLane === "tool" ? this.laneTarget(current, "assist", settings) : "";
     const anyAssist = this.models.map((m) => m.id).filter((id) => ok(id) && laneOf(id, settings) === "assist");
     const freeModel = ok(twin) ? twin : (anyAssist.length ? bestModel(anyAssist) : "");
     const primary = ok(current) ? current : (this.models.find((m) => ok(m.id))?.id || "");
@@ -3066,16 +3078,17 @@ class SolderPanel {
     // From a command (the editor's menu), not the panel: the chat is brought up to date here too.
     // Deleted in another window meanwhile: what's being sent starts a chat of its own, not whichever chat is next.
     if (this.syncChat() === "gone") { this.chat = Engine.newChat(); this.useChat(this.chat); }
+    const restoreText = () => String(message.typed || message.text || "").trim();
     // Another chat's task is running: nothing is prepared here (its tools stay its own), and your words go back in the box.
     if (this.awayBusy()) {
-      const typed = String(message.text || "").trim();
+      const typed = restoreText();
       if (!typed && !this.attachments.length) return;
       vscode.window.showInformationMessage(`Solder is working in "${this.runChat?.title ?? "another chat"}". Go back to it to add to that task, or send this once it's done.`);
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
       return;
     }
     if (this.folderMissing(this.chat)) {
-      const typed = String(message.text || "").trim();
+      const typed = restoreText();
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
       return;
     }
@@ -3083,7 +3096,7 @@ class SolderPanel {
     // Images can't go to an Assist model: nothing is sent, and your words go back in the box.
     if (!this.engine.busy && this.attachments.some((a) => a.kind === "image") && this.onAssistModel()) {
       vscode.window.showInformationMessage(`${IMAGES_NEED_TOOLS} Or remove the image to send the rest.`);
-      const typed = String(message.text || "").trim();
+      const typed = restoreText();
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
       return;
     }
@@ -3134,16 +3147,15 @@ class SolderPanel {
     if (scratch) parts.push(CONTEXT.scratch(scratch));
     this.chat.notes = [];
     const editor = message.editor ?? vscode.window.activeTextEditor;
-    if (editor && editor.document.uri.scheme === "file") {
-      const shown = this.tools.shown(editor.document.uri.fsPath);
-      const picked = message.picked ?? (message.selection ? this.selectionBlock(editor) : null);
-      if (picked) {
-        parts.push(picked.block);
-        chips.push(picked.chip);
-      } else if (message.file) {
-        parts.push(CONTEXT.openFile(shown));
-        chips.push(path.basename(shown));
-      }
+    const fileEditor = editor && editor.document.uri.scheme === "file" ? editor : null;
+    const picked = message.picked ?? (fileEditor && message.selection ? this.selectionBlock(fileEditor) : null);
+    if (picked) {
+      parts.push(picked.block);
+      chips.push(picked.chip);
+    } else if (fileEditor && message.file) {
+      const shown = this.tools.shown(fileEditor.document.uri.fsPath);
+      parts.push(CONTEXT.openFile(shown));
+      chips.push(path.basename(shown));
     }
     for (const part of attached) { parts.push(part.block); chips.push(part.chip); }
     const kept = this.attachments;
@@ -3607,20 +3619,25 @@ class SolderPanel {
     const discountShare = settings.cacheDiscount === "on" && this.cacheDiscount?.state?.value === "on" && Number.isFinite(this.cacheDiscount.state.share)
       ? this.cacheDiscount.state.share : 0;
     const cacheSaved = discountShare && u.cached > 0 ? Math.round(u.cached * discountShare) : 0;
+    const compThrough = Number(chat.compaction?.through) || 0;
+    if (this._postedChatId !== chat.id || this._postedCompThrough !== compThrough) {
+      this._postedChatId = chat.id;
+      this._postedCompThrough = compThrough;
+      this._itemsExtra = 0;
+    }
     const key = this.itemsKey(chat);
     const sendItems = !this._postedItems || this._postedItems.view !== this.view || this._postedItems.key !== key;
     let itemsPayload = null;
     if (sendItems) {
       if (this._itemsCache.key !== key) this._itemsCache = { key, items: this.items().items };
       itemsPayload = visibleItemsSlice(this._itemsCache.items, this._itemsExtra);
-      this._postedItems = { view: this.view, key };
+      this._postedItems = { view: this.view, key, hidden: itemsPayload.hidden };
     }
     const liveNow = this.awayBusy() ? "" : this.live;
-    if (this._liveTimer) { clearTimeout(this._liveTimer); this._liveTimer = null; }
-    this._livePostedLen = liveNow.length;
+    const itemsHidden = itemsPayload ? itemsPayload.hidden : (this._postedItems?.hidden ?? 0);
     this.view.webview.postMessage({
       type: "state",
-      chat: { id: chat.id, title: chat.title, ...(itemsPayload ? { items: itemsPayload.slice, itemsHidden: itemsPayload.hidden } : {}), itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
+      chat: { id: chat.id, title: chat.title, ...(itemsPayload ? { items: itemsPayload.slice } : {}), itemsHidden, itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
         context: u.context || 0, compactAt: settings.compactAt, cachedPct, cachedTokens: u.cached || 0, cacheSaved },
       // The title's dropdown: your projects' chats (whichever window they were started in), each marked with its
       // project, and this window's chats that are in none. The panel groups them.

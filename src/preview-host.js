@@ -48,6 +48,7 @@ class PreviewHost {
     /** @type {any} */
     this._reloadTimer = null;
     this._reloadSeq = 0;
+    this._reloadReqSeq = 0;
     /** Monotonic open/dispose guard so slow async opens cannot clobber a newer target or revive after dispose. */
     this._openSeq = 0;
     this._disposed = false;
@@ -99,7 +100,8 @@ class PreviewHost {
     }
     const stat = await fs.promises.stat(full);
     if (!stat.isFile() || stat.size > MAX_PREVIEW_BYTES) return null;
-    return fs.promises.readFile(full, "utf8");
+    const text = await fs.promises.readFile(full, "utf8");
+    return text.replace(/^\uFEFF/, "");
   }
 
   /**
@@ -117,6 +119,8 @@ class PreviewHost {
     if (auto && this._dismissed.has(key)) return false;
     if (!auto) this._dismissed.delete(key);
 
+    clearTimeout(this._reloadTimer);
+    this._reloadTimer = null;
     const seq = ++this._openSeq;
     let source;
     try { source = await this._readSourceAsync(full); } catch { return false; }
@@ -178,6 +182,8 @@ class PreviewHost {
     const kind = norm === "svg" ? "svg" : (norm === "md" || norm === "markdown") ? "md" : "html";
     const text = String(code ?? "");
     if (!text.trim() || Buffer.byteLength(text, "utf8") > MAX_PREVIEW_BYTES) return false;
+    clearTimeout(this._reloadTimer);
+    this._reloadTimer = null;
     const seq = ++this._openSeq;
     await this.browserCapabilities();
     if (this._disposed || seq !== this._openSeq) return false;
@@ -217,7 +223,7 @@ class PreviewHost {
       }
       // If Solder wrote/edited a different renderable HTML/SVG file while auto-open is enabled, switch preview to it.
       if (bySolder && autoOpen && isPreviewablePath(full)) {
-        return this.openFile(full, { shown, focus: false, auto: true, roots });
+        if (await this.openFile(full, { shown, focus: false, auto: true, roots })) return true;
       }
       // Sibling asset change inside the previewed file's folder tree: live-reload in place (narrowed to dir to avoid
       // reloading on unrelated JS/JSON saves elsewhere in a large workspace; for Markdown, only image assets reload).
@@ -241,11 +247,11 @@ class PreviewHost {
   async reload() {
     if (this._disposed || !this._panel || !this._current) return false;
     const target = this._current;
-    const seq = ++this._openSeq;
+    const rseq = ++this._reloadReqSeq;
     let source = target.snippet ?? null;
     if (target.full) {
       try { source = await this._readSourceAsync(target.full); } catch { source = null; }
-      if (this._disposed || seq !== this._openSeq || this._current !== target || !this._panel) return false;
+      if (this._disposed || rseq !== this._reloadReqSeq || this._current !== target || !this._panel) return false;
       if (source === null) return false;
     }
     if (source === null) return false;

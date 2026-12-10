@@ -187,7 +187,7 @@ function safeMarkdownHref(raw) {
   const url = String(raw ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
   if (!url) return "";
   if (url.startsWith("#")) return url;
-  if (/^\/\//.test(url)) return "";
+  if (/^[\\/]{2}/.test(url)) return "";
   if (/^[a-z][a-z0-9+.-]*:/i.test(url)) {
     return /^(?:https?:|mailto:)/i.test(url) ? url : "";
   }
@@ -199,7 +199,7 @@ function safeMarkdownImgSrc(raw, reloadToken) {
   const url = String(raw ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
   if (!url) return "";
   if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i.test(url)) return url;
-  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(url)) return "";
+  if (/^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(url)) return "";
   const token = encodeURIComponent(String(reloadToken || "1"));
   const hashAt = url.indexOf("#");
   const base = hashAt >= 0 ? url.slice(0, hashAt) : url;
@@ -247,7 +247,7 @@ function headingSlug(text, seen) {
  * @param {string} source @param {string} [reloadToken]
  */
 function renderMarkdownHtml(source, reloadToken = "1") {
-  const clean = String(source ?? "").replace(/\r\n?/g, "\n").replace(/\x00/g, "\uFFFD");
+  const clean = String(source ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").replace(/\x00/g, "\uFFFD");
   const slugCounts = new Map();
   const MAX_QUOTE_DEPTH = 8;
 
@@ -263,16 +263,16 @@ function renderMarkdownHtml(source, reloadToken = "1") {
       const inner = body.length > 1 && body.startsWith(" ") && body.endsWith(" ") && body.trim() ? body.slice(1, -1) : body;
       return hold(`<code>${escapeAttr(inner)}</code>`, inner);
     });
-    // Images: ![alt](url "optional title") — supports one level of balanced parentheses in URLs.
-    s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"([^"]*)")?\)/g, (_m, alt, url, title) => {
+    // Images: ![alt](url "optional title") — supports one level of balanced parentheses in URLs without nested backtracking.
+    s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\)){1,2000})(?:\s+"([^"]*)")?\)/g, (_m, alt, url, title) => {
       const plainAlt = restoreRaw(alt);
       const src = safeMarkdownImgSrc(restoreRaw(url), reloadToken);
       if (!src) return hold(`<span class="md-img-alt">${escapeAttr(plainAlt || url)}</span>`, plainAlt);
       const titleAttr = title ? ` title="${escapeAttr(restoreRaw(title))}"` : "";
       return hold(`<img src="${escapeAttr(src)}" alt="${escapeAttr(plainAlt)}"${titleAttr} loading="lazy">`, plainAlt);
     });
-    // Links: [label](url "optional title") — supports one level of balanced parentheses in URLs.
-    s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"([^"]*)")?\)/g, (_m, label, url, title) => {
+    // Links: [label](url "optional title") — supports one level of balanced parentheses in URLs without nested backtracking.
+    s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\)){1,2000})(?:\s+"([^"]*)")?\)/g, (_m, label, url, title) => {
       const href = safeMarkdownHref(restoreRaw(url));
       const renderedLabel = restoreHtml(formatText(label));
       if (!href) return hold(renderedLabel, restoreRaw(label));
@@ -510,7 +510,7 @@ function bustLocalAssetUrls(html, reloadToken) {
   };
   const rewriteTag = (/** @type {string} */ tagHtml, /** @type {string} */ attrName) =>
     tagHtml.replace(
-      new RegExp(`(\\b${attrName}\\s*=\\s*)(["'])([^"']+)\\2`, "i"),
+      new RegExp(`((?:^|\\s)${attrName}\\s*=\\s*)(["'])([^"']+)\\2`, "i"),
       (/** @type {string} */ _m, /** @type {string} */ prefix, /** @type {string} */ quote, /** @type {string} */ val) =>
         `${prefix}${quote}${addParam(val)}${quote}`,
     );
@@ -630,33 +630,50 @@ function scanHtmlStructure(html) {
   let doctypeEnd = -1;
   /** @type {{start: number, end: number, tag: string} | null} */
   let baseTag = null;
+  let unsafePrefix = false;
   let i = 0;
   const n = s.length;
+  const RAW_TAGS = new Set(["script", "style", "textarea", "title", "xmp", "noscript", "iframe"]);
   while (i < n) {
     const lt = s.indexOf("<", i);
     if (lt < 0) break;
+    if (headEnd < 0 && /\S/.test(s.slice(i, lt))) unsafePrefix = true;
     if (s.startsWith("<!--", lt)) {
       const close = s.indexOf("-->", lt + 4);
       i = close < 0 ? n : close + 3;
       continue;
     }
-    // Find closing `>` respecting quoted attributes.
+    // Find closing `>` respecting HTML5 quoted attribute values (quotes only open right after `=`).
     let j = lt + 1;
     let quote = "";
+    let expectAttrVal = false;
     while (j < n) {
       const ch = s[j];
-      if (quote) { if (ch === quote) quote = ""; }
-      else if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === ">") break;
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (expectAttrVal && (ch === '"' || ch === "'")) {
+        quote = ch;
+        expectAttrVal = false;
+      } else if (ch === "=") {
+        expectAttrVal = true;
+      } else if (ch === ">") {
+        break;
+      } else if (!/\s/.test(ch)) {
+        expectAttrVal = false;
+      }
       j++;
     }
     if (j >= n) break;
     const rawTag = s.slice(lt, j + 1);
     const nameMatch = /^<(!doctype|[a-z][a-z0-9-]*)(?=[\s/>])/i.exec(rawTag);
     i = j + 1;
-    if (!nameMatch) continue;
+    if (!nameMatch) {
+      if (headEnd < 0 && !rawTag.startsWith("</") && !rawTag.startsWith("<!")) unsafePrefix = true;
+      continue;
+    }
     const tag = nameMatch[1].toLowerCase();
-    if (tag === "script" || tag === "style" || tag === "textarea") {
+    if (RAW_TAGS.has(tag)) {
+      if (headEnd < 0) unsafePrefix = true;
       const closeRe = new RegExp(`</${tag}\\s*>`, "i");
       const m = closeRe.exec(s.slice(i));
       i = m ? i + m.index + m[0].length : n;
@@ -666,21 +683,31 @@ function scanHtmlStructure(html) {
     else if (tag === "html" && htmlEnd < 0) htmlEnd = i;
     else if (tag === "head" && headEnd < 0) headEnd = i;
     else if (tag === "base" && !baseTag) baseTag = { start: lt, end: i, tag: rawTag };
+    else if (headEnd < 0) unsafePrefix = true;
   }
-  return { headEnd, htmlEnd, doctypeEnd, baseTag };
+  return { headEnd, htmlEnd, doctypeEnd, baseTag, unsafePrefix };
 }
 
-/** Resolve a document's own relative `<base href="...">` against the webview file directory `baseHref`. @param {string} tag @param {string} baseHref */
+/** Resolve a document's own relative `<base href="...">` against `baseHref`; report whether a usable href is present. @param {string} tag @param {string} baseHref */
 function resolveRelativeBaseTag(tag, baseHref) {
-  if (!baseHref) return tag;
-  return tag.replace(/(\bhref\s*=\s*)(["'])([^"']+)\2/i, (whole, prefix, quote, val) => {
-    const trimmed = String(val || "").trim();
-    if (!trimmed || /^(?:https?:|vscode-resource:|data:|blob:)/i.test(trimmed)) return whole;
+  let usable = false;
+  const rewritten = tag.replace(/((?:^|\s)href\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i, (whole, prefix, dq, sq, uq) => {
+    const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '"';
+    const val = dq ?? sq ?? uq ?? "";
+    const trimmed = String(val).trim();
+    if (!trimmed) return whole;
+    if (/^(?:https?:|vscode-resource:|data:|blob:)/i.test(trimmed)) {
+      usable = true;
+      return whole;
+    }
+    if (!baseHref) return whole;
     try {
       const resolved = new URL(trimmed, baseHref).href;
+      usable = true;
       return `${prefix}${quote}${escapeAttr(resolved)}${quote}`;
     } catch { return whole; }
   });
+  return { tag: rewritten, usable };
 }
 
 /**
@@ -765,18 +792,23 @@ function preparePreviewHtml(source, { kind, baseHref, cspSource, reloadToken = "
       `</style></head><body><div class="solder-svg-stage">${body}</div>${marker}</body></html>`;
   }
 
-  let html = bustLocalAssetUrls(String(source ?? ""), reloadToken);
+  let html = bustLocalAssetUrls(String(source ?? "").replace(/^\uFEFF/, ""), reloadToken);
   const struct = scanHtmlStructure(html);
-  if (struct.baseTag && baseHref) {
+  let hasBase = false;
+  if (struct.baseTag) {
     const resolvedBase = resolveRelativeBaseTag(struct.baseTag.tag, baseHref);
-    if (resolvedBase !== struct.baseTag.tag) {
-      html = html.slice(0, struct.baseTag.start) + resolvedBase + html.slice(struct.baseTag.end);
+    hasBase = resolvedBase.usable;
+    if (resolvedBase.tag !== struct.baseTag.tag) {
+      html = html.slice(0, struct.baseTag.start) + resolvedBase.tag + html.slice(struct.baseTag.end);
     }
   }
-  const hasBase = !!struct.baseTag;
   const inject = `${cspMeta}${hasBase ? "" : baseTagHtml}${bridgeTag}`;
   const updatedStruct = struct.baseTag ? scanHtmlStructure(html) : struct;
 
+  // If non-whitespace text or unexpected markup precedes `<head>`, prepend a real `<head>` wrapper so Chromium always applies CSP.
+  if (updatedStruct.unsafePrefix) {
+    return `<!doctype html><html><head><meta charset="utf-8">${inject}</head>${html}\n${marker}`;
+  }
   if (updatedStruct.headEnd >= 0) {
     return html.slice(0, updatedStruct.headEnd) + inject + html.slice(updatedStruct.headEnd) + "\n" + marker;
   }

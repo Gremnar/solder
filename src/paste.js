@@ -58,8 +58,8 @@ function bracesBalance(code) {
       i = end + 2;
       continue;
     }
-    // A comment starts a word: `a#b` is one word, not a comment. Only a comment's own braces are skipped.
-    if (ch === "#" && (lineStart(i) || /[\s;({]/.test(code[i - 1]))) {
+    // A comment starts after whitespace or PowerShell expression delimiters, not mid-word (`a#b` stays one word).
+    if (ch === "#" && (lineStart(i) || /[\s;({\[|)=,\]]/.test(code[i - 1]))) {
       const end = code.indexOf("\n", i);
       i = end < 0 ? n : end;
       continue;

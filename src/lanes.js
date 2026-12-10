@@ -40,7 +40,10 @@ function assistTwin(model, settings, offered) {
   if (laneOf(model, settings) !== "tool") return "";
   const id = String(model || "").toLowerCase();
   if (listed(settings).length) {
-    const twins = offered.filter((other) => other.toLowerCase() !== id && id.startsWith(other.toLowerCase()) && laneOf(other, settings) === "assist");
+    const twins = offered.filter((other) => {
+      const low = other.toLowerCase();
+      return low !== id && id.startsWith(low) && /[^a-z0-9]/.test(id[low.length] || "") && laneOf(other, settings) === "assist";
+    });
     return twins.sort((a, b) => b.length - a.length)[0] ?? "";
   }
   const pattern = String(settings.toolModels || "").trim();

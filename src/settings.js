@@ -39,18 +39,22 @@ class SettingsScreen {
     this._seq = 0;
     /** Active Settings tab reported by the webview so the 1.5 s poll only refreshes the visible tab. */
     this._activeTab = "connection";
+    this._tabSeq = 0;
+    /** @type {AbortController | null} */
+    this._checkController = null;
   }
 
   /** @param {string} [tab] the tab to open at (connection, docs, skills, rules or advanced); the last one used otherwise */
   async open(tab = "", extra = {}) {
     const seq = ++this._seq;
+    const validTab = ["connection", "docs", "skills", "rules", "advanced"].includes(tab) ? tab : "";
     // Read the policy again; if it changed, the panel follows it too (its connection, models and docs).
     if (await policy.refresh().catch(() => false)) this.hooks.policyChanged?.();
     if (seq !== this._seq) return;
-    if (tab) this._activeTab = tab;
+    if (validTab) { this._activeTab = validTab; this._tabSeq++; }
     const values = await this.values();
     if (seq !== this._seq) return;
-    this.view = { open: true, tab, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "", ...values, ...extra };
+    this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "", ...values, ...extra };
     // While it's open and visible, poll ONLY the active tab (Docs status on Docs tab, Skills on Skills tab)
     // so viewing Connection/Rules/Advanced never hits disk or SQLite every 1.5 s.
     clearInterval(this.timer);
@@ -69,10 +73,20 @@ class SettingsScreen {
 
   close() {
     this._seq++;
+    if (this._checkController) { this._checkController.abort(); this._checkController = null; }
     clearInterval(this.timer);
     this.timer = null;
     this.view = null;
     this.changed();
+  }
+
+  /** Refresh policy-derived fields and locks while the Settings screen is open. */
+  async refreshPolicy() {
+    if (!this.view) return;
+    const seq = this._seq;
+    const values = await this.values();
+    if (!this.view || seq !== this._seq) return;
+    Object.assign(this.view, values);
   }
 
   /** Refresh models and tool/assist kinds on an open Settings view after model list or lane config changes. */
@@ -222,7 +236,9 @@ class SettingsScreen {
       case "set": {
         const field = String(message.field || "");
         const value = message.value;
-        if (view.locked?.[field]) { note("Your organization sets this.", "bad"); return; }
+        const policyMap = /** @type {Record<string, string>} */ ({ compactAt: "compactAtTokens", embedBudget: "embedDailyBudget", embedRate: "embedTokensPerMinute", kinds: "assistModels", storageLimit: "storageLimitGB", access: "readOnly" });
+        const policyField = policyMap[field] || field;
+        if (view.locked?.[field] || policy.locked(policyField)) { note("Your organization sets this.", "bad"); return; }
         if (field === "endpoint") {
           const endpoint = String(value || "").trim();
           if (endpoint) { try { new GatewayClient({ endpoint, apiKey: "" }); } catch (error) { note(messageOf(error), "bad"); return; } }
@@ -269,14 +285,17 @@ class SettingsScreen {
           await save("embeddingsCache", folder, field);
         }
         else if (field === "embedBudget") {
-          const tokens = Number(String(value ?? "").replace(/[,_\s]/g, ""));
-          if (!Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { note("A whole number of tokens, from 0 to 100,000,000.", "bad"); return; }
+          const raw = String(value ?? "").replace(/[,_\s]/g, "");
+          const tokens = Number(raw);
+          if (!raw || !Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { note("A whole number of tokens, from 0 to 100,000,000.", "bad"); return; }
+          if (policy.locked("embedDailyBudget")) { note("Your organization sets this.", "bad"); return; }
           this.hooks.clearEmbedRaise?.();
           await save("embedDailyBudget", tokens, field);
         }
         else if (field === "embedRate") {
-          const tokens = Number(String(value ?? "").replace(/[,_\s]/g, ""));
-          if (!Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { note("A whole number of tokens a minute, from 0 (no limit) to 100,000,000.", "bad"); return; }
+          const raw = String(value ?? "").replace(/[,_\s]/g, "");
+          const tokens = Number(raw);
+          if (!raw || !Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { note("A whole number of tokens a minute, from 0 (no limit) to 100,000,000.", "bad"); return; }
           await save("embedTokensPerMinute", tokens, field);
         }
         else if (field === "modelFilter") {
@@ -321,19 +340,24 @@ class SettingsScreen {
         view.checking = true;
         note("Checking…");
         try {
+          policy.gate();
           const key = await this.key.get();
+          if (!current()) return;
+          if (this._checkController) this._checkController.abort();
           const controller = new AbortController();
+          this._checkController = controller;
           const timer = setTimeout(() => controller.abort(), 30_000);
           let ids;
-          policy.gate();
           try { ids = await new GatewayClient({ endpoint: String(config.get("endpoint", "")), apiKey: key }).models(controller.signal); }
-          finally { clearTimeout(timer); }
+          finally { clearTimeout(timer); if (this._checkController === controller) this._checkController = null; }
+          if (!current()) return;
           view.checking = false;
           note(`Connected: the gateway lists ${ids.length} model${ids.length === 1 ? "" : "s"}.`, "ok");
-          await this.hooks.refreshModels();
+          if (current()) await this.hooks.refreshModels();
           if (current()) this.syncModels();
           changed();
         } catch (error) {
+          if (!current()) return;
           view.checking = false;
           note(messageOf(error), "bad");
         }
@@ -350,6 +374,7 @@ class SettingsScreen {
         return;
       }
       case "removeDocs": {
+        if (view.docsLocked || policy.locked("docsFolders")) { note("Your organization sets the docs folders.", "bad"); return; }
         // The row by its path, in the setting as it is now (another window may have changed it since this screen read it).
         const gone = String(view.docs[Number(message.index)]?.path ?? "").toLowerCase();
         const docs = ownDocs(config).filter((d) => d.path.toLowerCase() !== gone);
@@ -357,6 +382,7 @@ class SettingsScreen {
         return;
       }
       case "docsAbout": {
+        if (view.docsLocked || policy.locked("docsFolders")) { note("Your organization sets the docs folders.", "bad"); return; }
         const shown = String(view.docs[Number(message.index)]?.path ?? "").toLowerCase();
         const docs = ownDocs(config);
         const index = docs.findIndex((d) => d.path.toLowerCase() === shown);
@@ -376,6 +402,7 @@ class SettingsScreen {
         return;
       }
       case "removeSkills": {
+        if (view.skillsLocked || policy.locked("skillsFolders")) { note("Your organization sets the skills folders.", "bad"); return; }
         const gone = String(view.skillsFolders[Number(message.index)] ?? "").toLowerCase();
         const folders = ownSkillsFolders(config).filter((folder) => folder.toLowerCase() !== gone);
         await save("skillsFolders", folders, "skills");

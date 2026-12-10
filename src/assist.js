@@ -46,14 +46,14 @@ function findRequests(text) {
     const tag = match[1].toLowerCase();
     const body = text.slice(start + match[0].length);
     if (tag.startsWith("tool") || SURELY_TOOL.test(body)) {
-      found.push(...attempt(body).map((tried) => ({ start, ...tried, tagged: true })));
+      found.push(...attempt(body, true).map((tried) => ({ start, ...tried, tagged: true })));
       inside = requestEnd(text, start);
     } else if (PLAIN_TAGS.has(tag) && TOOLISH.test(body)) {
-      const tried = attempt(body);
+      const tried = attempt(body, true);
       // A list whose first is a request: the rest are requests too (one that can't be used is said, not dropped).
       if (tried[0].call) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 }))); inside = requestEnd(text, start); }
     } else if (CALL_SYNTAX_TAGS.has(tag) && DEFAULT_API_CALL.test(body)) {
-      const tried = attempt(body);
+      const tried = attempt(body, true);
       if (tried[0]?.call) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 }))); inside = requestEnd(text, start); }
     }
   }
@@ -127,12 +127,13 @@ function requestEnd(text, start) {
     if (seq.blocks.length) {
       const after = from + seq.consumed;
       const tail = text.slice(after);
-      // If another broken JSON object starts right after a valid one inside the same fence, treat the rest as broken below.
+      // Inside a fence, accept the balanced JSON sequence only if optional whitespace and a closing fence (or EOF) follow directly;
+      // trailing garbage usually means an unescaped `"` followed by `}` closed the prefix early.
       const rem = tail.trimStart();
-      if (!rem.startsWith("{") && !rem.startsWith("[")) {
-        const closeHere = /^[ \t]*\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail) || /^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail);
-        return closeHere ? after + closeHere[0].length : after;
-      }
+      if (!rem) return after;
+      const closeHere = /^[ \t]*\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail) || /^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail);
+      if (closeHere) return after + closeHere[0].length;
+      if (new RegExp(FENCE.source, "y").test(rem)) return after;
     }
     const py = callSyntaxSequence(body);
     if (py.calls.length && !py.broken) {
@@ -193,7 +194,9 @@ const SMART = { "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'" };
  * trailing commas, curly quotes. Returns the parsed value, or throws. @param {string} text
  */
 function decode(text) {
-  const body = balanced(text.trimStart());
+  const trimmed = text.trimStart();
+  const body = balanced(trimmed);
+  if (trimmed.slice(body.length).trim()) throw new Error("trailing content");
   // Valid JSON is taken as it is: the forgiving passes below are only for what doesn't parse.
   try { return JSON.parse(body); } catch { /* forgive the usual slips */ }
   const straight = body.replace(/[\u201c\u201d\u2018\u2019]/g, (c) => SMART[c]);
@@ -495,7 +498,7 @@ function callSyntaxSequence(text) {
       wrappedPrint = true;
     }
     let name = readIdent();
-    if (!name) { pos = start; break; }
+    if (!name) { pos = start; if (calls.length) broken = true; break; }
     while (text[pos] === ".") {
       pos++;
       const next = readIdent();
@@ -559,9 +562,28 @@ function callSyntaxSequence(text) {
  * A block's request, or its requests when it holds a list of them (each in order, as if written one after another).
  * @param {string} text @returns {{call: {name: string, args: Record<string, any>, salvaged?: boolean} | null, problem: string, unknown?: string}[]}
  */
-function attempt(text) {
+function attempt(text, fenced = false) {
   const seq = balancedSequence(text);
   if (seq.blocks.length) {
+    const rawTail = text.slice(seq.consumed);
+    const rest = rawTail.trimStart();
+    const fenceCloses = !rest || /^[ \t]*\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.test(rawTail) || /^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.test(rawTail)
+      || new RegExp(FENCE.source, "y").test(rest);
+    if (fenced && !fenceCloses && !TOOLISH.test(rest)) {
+      // Unescaped quote followed by `}` inside a fenced tool request cut balanced() at a misleading valid prefix; salvage the full fenced body instead.
+      const next = nextRequestAt(text);
+      const fences = [...text.matchAll(CLOSING_FENCE)].filter((m) => /** @type {number} */ (m.index) <= next);
+      const afterBrace = [...fences].reverse().find((m) => text.slice(0, m.index).trimEnd().endsWith("}"));
+      const chosen = afterBrace || fences[0];
+      const fullBody = chosen ? text.slice(0, chosen.index) : text.slice(0, next);
+      try {
+        const result = toCall(salvage(fullBody));
+        if (result.call) result.call.salvaged = true;
+        return [result];
+      } catch {
+        return [{ call: null, problem: "the block didn't hold valid JSON; quotes and backslashes inside strings need escaping" }];
+      }
+    }
     /** @type {{call: {name: string, args: Record<string, any>, salvaged?: boolean} | null, problem: string, unknown?: string}[]} */
     const out = [];
     for (const block of seq.blocks) {
@@ -580,7 +602,6 @@ function attempt(text) {
       }
     }
     // If another broken JSON request follows immediately inside the same block, parse/report it rather than dropping it.
-    const rest = text.slice(seq.consumed).trimStart();
     if (TOOLISH.test(rest)) {
       try {
         const result = toCall(salvage(rest));

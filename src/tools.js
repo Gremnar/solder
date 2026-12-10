@@ -536,8 +536,8 @@ class WorkspaceTools {
     const partial = start > 1 || end < total;
     let output = (partial ? RESULTS.readPart(start, end, total) + "\n" : "") + lines.join("\n");
     if (!document.getText().length) output = RESULTS.readEmpty;
-    // A folder's AGENTS.md rides along as `keep`, so it stays when this result is later cut.
-    const agents = this.nestedAgents(file, chat);
+    // A folder's AGENTS.md rides along as `keep`, so it stays when this result is later cut (skip if Stop already fired).
+    const agents = signal?.aborted ? "" : this.nestedAgents(file, chat);
     return { output, summary: `Read ${file.shown}` + (partial ? ` · lines ${start}–${end} of ${total}` : ` · ${total} lines`),
       ...(agents ? { keep: agents } : {}) };
   }
@@ -711,6 +711,9 @@ class WorkspaceTools {
       args = { ...args, path: exact[0].location.uri.fsPath, line: exact[0].location.range.start.line + 1 };
     }
     const file = this.resolve(args.path);
+    if (fromIndex && !this.mayRead(file.full)) {
+      return { output: `${file.shown} ${args.line || 1} ${RESULTS.outsideNotShown}`, summary: `Looked up ${name}` };
+    }
     await this.mustBeFile(file, sameName);
     let document;
     try { document = await vscode.workspace.openTextDocument(file.uri); } catch { throw new ToolError(RESULTS.notText(file.shown)); }
@@ -2398,12 +2401,27 @@ class WorkspaceTools {
       throw new Error(`${change.shown} has changed since that step, so undoing it would lose those changes. Use Review to compare, and change it by hand.`);
     }
     if (change.moved) {
+      if (!fs.existsSync(change.path)) {
+        throw new Error(`${change.shown} is no longer there, so it can't be moved back to ${change.fromShown}.`);
+      }
+      let staged = "";
       if (fs.existsSync(change.from)) {
         if (!force) throw new Error(`Something is already at ${change.fromShown}; move it first.`);
-        await vscode.workspace.fs.delete(vscode.Uri.file(change.from), { recursive: true, useTrash: true });
+        staged = `${change.from}.solder-undo-${crypto.randomBytes(6).toString("hex")}`;
+        await vscode.workspace.fs.rename(vscode.Uri.file(change.from), vscode.Uri.file(staged), { overwrite: false });
       }
-      await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(change.from)));
-      await vscode.workspace.fs.rename(uri, vscode.Uri.file(change.from), { overwrite: false });
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(change.from)));
+        await vscode.workspace.fs.rename(uri, vscode.Uri.file(change.from), { overwrite: false });
+      } catch (error) {
+        if (staged && fs.existsSync(staged) && !fs.existsSync(change.from)) {
+          await vscode.workspace.fs.rename(vscode.Uri.file(staged), vscode.Uri.file(change.from), { overwrite: false }).catch(() => {});
+        }
+        throw error;
+      }
+      if (staged && fs.existsSync(staged)) {
+        await vscode.workspace.fs.delete(vscode.Uri.file(staged), { recursive: true, useTrash: true }).catch(() => {});
+      }
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
@@ -2934,10 +2952,15 @@ async function freshen(document, file) {
     if (!isBehind()) return;
   }
   try {
-    const reload = new vscode.WorkspaceEdit();
-    const contents = diskSnap.raw.length ? diskSnap.raw : fs.readFileSync(file.full);
-    reload.createFile(file.uri, { overwrite: true, contents });
-    await vscode.workspace.applyEdit(reload);
+    // Re-read raw bytes directly (never the cached poll buffer) and apply only if stat stayed stable across the read.
+    const s1 = fs.statSync(file.full);
+    const contents = fs.readFileSync(file.full);
+    const s2 = fs.statSync(file.full);
+    if (s1.mtimeMs === s2.mtimeMs && s1.size === s2.size && s1.size === contents.length) {
+      const reload = new vscode.WorkspaceEdit();
+      reload.createFile(file.uri, { overwrite: true, contents });
+      await vscode.workspace.applyEdit(reload);
+    }
   } catch { /* said below, if it's still behind */ }
   for (let waited = 0; waited <= RELOAD_MS; waited += 50) {
     if (!isBehind()) return;
@@ -2957,12 +2980,18 @@ function notFoundError(error) {
     || /^EntryNotFound/.test(String(error?.name ?? ""));
 }
 
-/** Save, or put the editor back as it was and say so: a change only counts once it's on disk. */
+/** Save, or put the editor back as it was and say so: never revert over concurrent user typing after applyEdit. */
 async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @type {any} */ file, /** @type {string} */ was) {
-  if (await document.save() && !document.isDirty) return;
-  const back = new vscode.WorkspaceEdit();
-  back.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), was);
-  await vscode.workspace.applyEdit(back);
+  const appliedVersion = typeof document.version === "number" ? document.version : -1;
+  const saved = await document.save();
+  if (saved && !document.isDirty) return;
+  const userTyped = appliedVersion >= 0 && typeof document.version === "number" && document.version !== appliedVersion;
+  if (saved && userTyped) return; // Solder's edit reached disk; leave the user's newer unsaved keystrokes intact
+  if (!userTyped) {
+    const back = new vscode.WorkspaceEdit();
+    back.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), was);
+    await vscode.workspace.applyEdit(back);
+  }
   throw new ToolError(RESULTS.notSaved(file.shown));
 }
 
@@ -3088,7 +3117,7 @@ function treeStamp(full) {
 function stampOf(full) {
   try {
     const stat = fs.statSync(full);
-    return stat.size <= 5 * 1024 * 1024 ? "c:" + hash(fs.readFileSync(full).toString("latin1")) : `s:${stat.size}`;
+    return stat.size <= 5 * 1024 * 1024 ? "b:" + crypto.createHash("sha1").update(fs.readFileSync(full)).digest("hex") : `s:${stat.size}`;
   } catch { return ""; }
 }
 
@@ -3691,7 +3720,15 @@ function planEdit(shown, text, args, eol) {
     if (!at.length) throw notFound(shown, text, withoutLineNumbers(old, eol) ?? old, eol);
     // One stretch of the file, from the first place to the end of the last, with each place replaced in it.
     const end = at[at.length - 1] + old.length;
-    return { old, found: { start: at[0], length: end - at[0], replaced: text.slice(at[0], end).split(old).join(replacement), note: "", places: at.map((index) => lineOf(text, index)) } };
+    const places = [];
+    let line = 1;
+    let cursor = 0;
+    for (const pos of at) {
+      for (let nl = text.indexOf("\n", cursor); nl >= 0 && nl < pos; nl = text.indexOf("\n", nl + 1)) line++;
+      cursor = pos;
+      places.push(line);
+    }
+    return { old, found: { start: at[0], length: end - at[0], replaced: text.slice(at[0], end).split(old).join(replacement), note: "", places } };
   }
   let found = locate(shown, text, old, replacement, eol);
   const plain = withoutLineNumbers(old, eol);

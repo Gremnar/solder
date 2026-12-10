@@ -8,6 +8,7 @@
  * Its limits are the plain zip format's: 65,535 entries, and 4 GB for any one file and for the whole archive. Past
  * them it stops with an error and removes what it wrote. No vscode here: tested under node.
  */
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -74,8 +75,8 @@ async function writeZip(target, entries, options = {}) {
   entries = entries.filter((entry) => !entry.file || !isZipOutput(entry.file, target));
   if (entries.length > MAX_ENTRIES) throw new Error(`That's ${entries.length.toLocaleString("en-US")} files: more than one zip file can hold (65,535).`);
   if (options.signal?.aborted) throw new Error("Stopped.");
-  const temporary = `${target}.${process.pid}.part`;
-  const out = await fs.promises.open(temporary, "w");
+  const temporary = `${target}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.part`;
+  const out = await fs.promises.open(temporary, "wx");
   /** @type {Buffer[]} */
   const centrals = [];
   /** @type {string[]} */
@@ -165,7 +166,7 @@ function isZipOutput(file, target) {
   const key = (/** @type {string} */ place) => path.resolve(place).toLowerCase();
   const own = key(target);
   const it = key(file);
-  return it === own || (it.startsWith(own + ".") && /^\.\d+\.part$/.test(it.slice(own.length)));
+  return it === own || (it.startsWith(own + ".") && /^\.\d+(?:\.[0-9a-f]+)?\.part$/.test(it.slice(own.length)));
 }
 
 /**

@@ -35,7 +35,7 @@ jobs:
       - name: Syntax
         run: |
           set -euo pipefail
-          for file in src/*.js media/panel.js build/vsix.js; do node --check "$file"; done
+          for file in src/*.js media/panel.js media/pet.js build/vsix.js; do node --check "$file"; done
 
       - name: Tests
         run: node --test --test-timeout=60000

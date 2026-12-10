@@ -56,16 +56,20 @@ function netChanges(changes) {
       // What the turn changed inside a folder it then removed is gone with the folder.
       for (const at of [...now.keys()]) if (at !== key && under(at, key)) now.delete(at);
       if (had && had.kind === "added") { now.delete(key); continue; } // made and removed in the same turn: nothing happened
-      // When a plain move is followed by removal, `had.before` is null — fall back to the removal backup and preserve the pre-move path.
+      // When a moved (or moved-then-edited) file is removed, fall back to the removal backup and key by its pre-move path.
       const before = had?.before || change.backup || null;
-      const movedRemoved = had?.kind === "moved" && typeof had.from === "string";
-      now.set(key, {
-        path: movedRemoved ? /** @type {string} */ (had.from) : change.path,
-        shown: movedRemoved ? (had.fromShown || /** @type {string} */ (had.from)) : change.shown,
+      const movedRemoved = typeof had?.from === "string" && had.from.length > 0;
+      const outPath = movedRemoved ? /** @type {string} */ (had.from) : change.path;
+      const outShown = movedRemoved ? (had.fromShown || /** @type {string} */ (had.from)) : change.shown;
+      const outKey = outPath.toLowerCase();
+      if (outKey !== key) now.delete(key);
+      now.set(outKey, {
+        path: outPath,
+        shown: outShown,
         kind: "removed",
         before,
         folder: !!change.folder,
-        ...(had?.from ? { from: had.from, fromShown: had.fromShown } : {}),
+        ...(movedRemoved ? { from: had.from, fromShown: had.fromShown } : {}),
       });
       continue;
     }

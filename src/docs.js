@@ -500,7 +500,9 @@ function officeText(data, ext) {
 
 /** Word: one line per paragraph, headings as Markdown headings, tabs kept. @param {Map<string, Buffer>} files */
 function wordText(files) {
-  const xml = files.get("word/document.xml")?.toString("utf8") ?? "";
+  const entry = files.get("word/document.xml");
+  if (!entry) throw new Error("Incomplete Word archive: missing word/document.xml.");
+  const xml = entry.toString("utf8");
   const lines = [];
   for (const [paragraph] of elements(xml, "w:p")) {
     const style = /<w:pStyle\s+w:val="([^"<>]+)"/.exec(paragraph)?.[1] ?? "";
@@ -892,7 +894,7 @@ class DocsIndex {
    * heartbeat (so 120 s requests and 5 m pacing sleeps are never stolen), owner-checked release, and fail-closed I/O.
    */
   _acquireEmbedLease() {
-    if (!this.file || this.file === ":memory:") return { touch() {}, release() {} };
+    if (!this.file || this.file === ":memory:") return { touch() {}, alive() { return true; }, release() {} };
     const lock = path.join(path.dirname(this.file), "embed.lock");
     const owner = crypto.randomBytes(8).toString("hex");
     const tryCreate = () => {
@@ -909,17 +911,26 @@ class DocsIndex {
       let prevOwner = "";
       try {
         const stat = fs.statSync(lock);
-        const info = JSON.parse(fs.readFileSync(lock, "utf8"));
-        prevOwner = typeof info?.owner === "string" ? info.owner : "";
-        const pid = Number(info?.pid);
-        let deadPid = false;
-        if (pid && pid !== process.pid) {
-          try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") deadPid = true; }
+        const age = Date.now() - stat.mtimeMs;
+        const raw = fs.readFileSync(lock, "utf8");
+        if (!raw.trim()) {
+          if (age > 2_000) stale = true; // allow creator time to write payload after open("wx")
+        } else {
+          const info = JSON.parse(raw);
+          prevOwner = typeof info?.owner === "string" ? info.owner : "";
+          const pid = Number(info?.pid);
+          let deadPid = false;
+          if (pid && pid !== process.pid) {
+            try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") deadPid = true; }
+          }
+          if (deadPid || age > EMBED_LEASE_MS) {
+            stale = true;
+          }
         }
-        if (deadPid || Date.now() - stat.mtimeMs > EMBED_LEASE_MS) {
-          stale = true;
-        }
-      } catch { stale = true; }
+      } catch (e) {
+        if (/** @type {any} */ (e)?.code === "ENOENT") stale = true;
+        else { try { if (Date.now() - fs.statSync(lock).mtimeMs > 2_000) stale = true; } catch { stale = true; } }
+      }
       if (!stale) return null;
       try {
         // Re-check owner before stealing so two contenders don't unlink each other's fresh lock.
@@ -931,19 +942,25 @@ class DocsIndex {
         tryCreate();
       } catch { return null; }
     }
+    let lost = false;
     const touch = () => {
+      if (lost) return;
       try {
         const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
-        if (cur?.owner !== owner) return;
+        if (cur?.owner !== owner) { lost = true; return; }
         const now = new Date();
         fs.utimesSync(lock, now, now);
-      } catch { /* best effort */ }
+      } catch (error) {
+        if (/** @type {any} */ (error)?.code === "ENOENT") lost = true;
+      }
     };
+    const alive = () => { if (!lost) touch(); return !lost; };
     // Heartbeat every 25 s so 120 s gateway requests and 5 m TPM pacing sleeps never expire the 90 s lease.
     const heartbeat = setInterval(touch, 25_000);
     if (typeof heartbeat.unref === "function") heartbeat.unref();
     return {
       touch,
+      alive,
       release() {
         clearInterval(heartbeat);
         try {
@@ -1048,13 +1065,27 @@ class DocsIndex {
         if (Date.now() - (this.sharedMisses.get(hash) ?? 0) < SHARED_AGAIN_MS) continue;
         const vectors = await cache.read(model, hash, file.sids.length, dims);
         if (!vectors) { if (!cache.off) this.sharedMisses.set(hash, Date.now()); continue; }
+        const verifyRows = db.prepare("SELECT rowid AS sid, key, path, heading, body FROM sections WHERE key = ? ORDER BY rowid");
+        let imported = false;
         await this._writeTx(db, () => {
+          // Re-verify ordered passage IDs and content hash inside the write transaction so concurrent re-indexing cannot attach stale vectors to reused rowids.
+          const curRows = verifyRows.all(key);
+          if (curRows.length !== file.sids.length) return;
+          const rehash = new PassagesHash(model);
+          for (let i = 0; i < curRows.length; i++) {
+            if (Number(curRows[i].sid) !== file.sids[i]) return;
+            rehash.add(passageText(curRows[i]));
+          }
+          if (rehash.hex() !== hash) return;
           file.sids.forEach((sid, index) => add.run(sid, key, model, vectors[index]));
           note.run(key, model, cache.folder, hash);
           this._bumpVectorGen(db);
+          imported = true;
         }, signal);
-        dims ||= vectors[0].byteLength / 4;
-        this.embedding.reused += file.sids.length;
+        if (imported) {
+          dims ||= vectors[0].byteLength / 4;
+          this.embedding.reused += file.sids.length;
+        }
         await new Promise((resolve) => setImmediate(resolve));
       }
       if (this.sharedMisses.size > 50_000) this.sharedMisses.clear();
@@ -1139,6 +1170,7 @@ class DocsIndex {
         await paused(1500, signal);
       }
       if (Date.now() > stop || signal?.aborted) return false;
+      if (lease && typeof lease.alive === "function" && !lease.alive()) return false;
       if (embed.left && embed.left() <= 0) { this.embedding.paused = true; return false; }
       const began = Date.now();
       const texts = chunk.map(passageText);
@@ -1282,8 +1314,10 @@ class DocsIndex {
       }, { timeoutMs: 15_000, signal });
       this.lastNearest = { best: res.best || 0, floor, kept: res.kept || 0 };
       return (res.hits || []).map((/** @type {{id: number, score: number}} */ h) => [h.id, h.score]);
-    } catch {
-      if (signal?.aborted) return [];
+    } catch (error) {
+      const name = /** @type {any} */ (error)?.name;
+      // On abort or worker timeout, fall back cleanly to keyword BM25 results instead of allocating an unbounded slab on the extension host.
+      if (signal?.aborted || name === "WorkerTimeoutError" || name === "WorkerAbortError") return [];
       return this.nearest(query, model, limit, floor);
     }
   }
@@ -1866,7 +1900,8 @@ class EmbedBudget {
     const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     let locked = false;
     try { fs.mkdirSync(path.dirname(this.file), { recursive: true }); } catch { /* ignore */ }
-    for (let attempt = 0; attempt < 20; attempt++) {
+    const waitBuf = typeof SharedArrayBuffer === "function" && typeof Atomics?.wait === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+    for (let attempt = 0; attempt < 40; attempt++) {
       try {
         const fd = fs.openSync(lock, "wx");
         try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, at: Date.now() }), "utf8"); } finally { fs.closeSync(fd); }
@@ -1875,18 +1910,32 @@ class EmbedBudget {
       } catch (error) {
         if (/** @type {any} */ (error)?.code !== "EEXIST") break;
         let stale = false;
+        let prevRaw = "";
         try {
           const st = fs.statSync(lock);
-          if (Date.now() - st.mtimeMs > 10_000) stale = true;
+          const age = Date.now() - st.mtimeMs;
+          if (age > 10_000) stale = true;
           else {
-            const info = JSON.parse(fs.readFileSync(lock, "utf8"));
-            const pid = Number(info?.pid);
-            if (pid && pid !== process.pid) {
-              try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+            prevRaw = fs.readFileSync(lock, "utf8");
+            if (!prevRaw.trim()) {
+              if (age > 2_000) stale = true;
+            } else {
+              const info = JSON.parse(prevRaw);
+              const pid = Number(info?.pid);
+              if (pid && pid !== process.pid) {
+                try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+              }
             }
           }
-        } catch { stale = true; }
-        if (stale) { try { fs.rmSync(lock, { force: true }); } catch { /* ignore */ } }
+        } catch (e) {
+          if (/** @type {any} */ (e)?.code === "ENOENT") continue;
+          try { if (Date.now() - fs.statSync(lock).mtimeMs > 2_000) stale = true; } catch { continue; }
+        }
+        if (stale) {
+          try { if (!prevRaw || fs.readFileSync(lock, "utf8") === prevRaw) fs.rmSync(lock, { force: true }); } catch { /* ignore */ }
+          continue;
+        }
+        if (waitBuf) Atomics.wait(waitBuf, 0, 0, 20);
       }
     }
     try { fn(); } finally {

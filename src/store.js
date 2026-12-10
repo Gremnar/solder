@@ -537,7 +537,13 @@ class ChatStore {
     const known = this.known.get(chat.id);
     const target = this.file(chat.id);
     const stamp = stampOf(target);
-    if (!known || stamp === null || stamp === known.stamp) return true;
+    if (!known || stamp === known.stamp) return true;
+    if (stamp === null) {
+      if (!known.stamp) return true;
+      const err = new Error(`Couldn't inspect ${path.basename(target)} before saving.`);
+      /** @type {any} */ (err).code = "EIO";
+      throw err;
+    }
     const mineAdded = bodyOf(chat) !== known.body;
     if (stamp === "") {
       if (mineAdded || !known.stamp) return true;
@@ -549,7 +555,17 @@ class ChatStore {
       return false;
     }
     let text;
-    try { text = await fs.promises.readFile(target, "utf8"); } catch { return true; }
+    try { text = await fs.promises.readFile(target, "utf8"); } catch (error) {
+      if (/** @type {any} */ (error)?.code === "ENOENT") {
+        if (mineAdded || !known.stamp) return true;
+        this.removed.add(chat.id);
+        this._cacheDelete(chat.id);
+        this.known.delete(chat.id);
+        this.listed = null;
+        return false;
+      }
+      throw error;
+    }
     if (sha(text) === known.hash) { known.stamp = stamp; return true; }
     const theirs = parse(text);
     if (!theirs) return true;
@@ -571,8 +587,17 @@ class ChatStore {
       }
       return true;
     }
-    // One copy per chat holds the other window's turns: written again if they go on there, never one more each time.
+    // Reuse this window's conflict copy only while it still matches what we wrote; if the user continued editing it, allocate a fresh id.
     let id = this.copies.get(chat.id);
+    if (id) {
+      const expectedHash = this._copyHashes?.get(id);
+      try {
+        const curCopy = await fs.promises.readFile(this.file(id), "utf8");
+        if (!expectedHash || sha(curCopy) !== expectedHash) id = undefined;
+      } catch (error) {
+        if (/** @type {any} */ (error)?.code !== "ENOENT") id = undefined;
+      }
+    }
     if (!id) {
       id = Date.now().toString(36) + crypto.randomBytes(4).toString("hex");
       this.copies.set(chat.id, id);
@@ -586,10 +611,13 @@ class ChatStore {
       }
       copy.assist = { lost: true, why: "fork", since: Date.now() };
     }
-    const temporary = `${this.file(id)}.${process.pid}.tmp`;
+    const serializedCopy = JSON.stringify(copy);
+    const temporary = `${this.file(id)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     try {
-      await fs.promises.writeFile(temporary, JSON.stringify(copy), "utf8");
+      await fs.promises.writeFile(temporary, serializedCopy, "utf8");
       await renameWithRetry(temporary, this.file(id));
+      if (!this._copyHashes) this._copyHashes = new Map();
+      this._copyHashes.set(id, sha(serializedCopy));
     } catch (error) {
       await fs.promises.rm(temporary, { force: true }).catch(() => {});
       throw error;
@@ -642,24 +670,42 @@ async function acquireFileLock(target) {
         } catch { /* already gone */ }
       };
     } catch (error) {
-      if (/** @type {any} */ (error)?.code !== "EEXIST") return () => {};
+      if (/** @type {any} */ (error)?.code !== "EEXIST") throw error;
       let stale = false;
+      let prevRaw = "";
       try {
         const st = await fs.promises.stat(lock);
-        if (Date.now() - st.mtimeMs > CHAT_LOCK_STALE_MS) stale = true;
+        const age = Date.now() - st.mtimeMs;
+        if (age > CHAT_LOCK_STALE_MS) stale = true;
         else {
-          const info = JSON.parse(await fs.promises.readFile(lock, "utf8"));
-          const pid = Number(info?.pid);
-          if (pid && pid !== process.pid) {
-            try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+          prevRaw = await fs.promises.readFile(lock, "utf8");
+          if (!prevRaw.trim()) {
+            if (age > 2_000) stale = true; // creator just opened with "wx" and hasn't finished writing payload
+          } else {
+            const info = JSON.parse(prevRaw);
+            const pid = Number(info?.pid);
+            if (pid && pid !== process.pid) {
+              try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
+            }
           }
         }
-      } catch { stale = true; }
+      } catch (e) {
+        if (/** @type {any} */ (e)?.code === "ENOENT") continue;
+        try { if (Date.now() - (await fs.promises.stat(lock)).mtimeMs > 2_000) stale = true; } catch { continue; }
+      }
       if (stale) {
-        await fs.promises.rm(lock, { force: true }).catch(() => {});
+        try {
+          if (!prevRaw || (await fs.promises.readFile(lock, "utf8")) === prevRaw) {
+            await fs.promises.rm(lock, { force: true });
+          }
+        } catch { /* another contender removed or replaced it */ }
         continue;
       }
-      if (Date.now() >= deadline) return () => {};
+      if (Date.now() >= deadline) {
+        const busyErr = new Error(`Timed out waiting for chat lock on ${path.basename(target)}.`);
+        /** @type {any} */ (busyErr).code = "EBUSY";
+        throw busyErr;
+      }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }

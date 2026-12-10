@@ -237,6 +237,7 @@ function truncateOutput(raw, { maxChars = DEFAULT_MAX_CHARS, headLines = DEFAULT
   let extractedLines = 0;
   let omittedChars = 0;
 
+  let failureMid = "";
   if (totalLines > headLines + tailLines) {
     const head = lines.slice(0, headLines).join("\n");
     const middle = lines.slice(headLines, totalLines - tailLines);
@@ -245,19 +246,22 @@ function truncateOutput(raw, { maxChars = DEFAULT_MAX_CHARS, headLines = DEFAULT
     extractedLines = found.extractedLines;
     omittedLines = middle.length - extractedLines;
     if (found.blocks.length) {
-      const chunks = [head];
+      const midChunks = [];
       let cursor = 0;
       for (let idx = 0; idx < found.blocks.length; idx++) {
         const block = found.blocks[idx];
         const gap = block.from - cursor;
-        if (idx === 0) {
-          chunks.push(`… (${gap > 0 ? `${gap.toLocaleString("en-US")} lines omitted; ` : ""}showing ${extractedLines.toLocaleString("en-US")} failure line${extractedLines === 1 ? "" : "s"} from the middle) …`);
-        } else if (gap > 0) {
-          chunks.push(`… (${gap.toLocaleString("en-US")} lines omitted) …`);
-        }
-        chunks.push(block.lines.join("\n"));
+        if (idx > 0 && gap > 0) midChunks.push(`… (${gap.toLocaleString("en-US")} lines omitted) …`);
+        midChunks.push(block.lines.join("\n"));
         cursor = block.to + 1;
       }
+      failureMid = midChunks.join("\n");
+      const firstGap = found.blocks[0].from;
+      const chunks = [
+        head,
+        `… (${firstGap > 0 ? `${firstGap.toLocaleString("en-US")} lines omitted; ` : ""}showing ${extractedLines.toLocaleString("en-US")} failure line${extractedLines === 1 ? "" : "s"} from the middle) …`,
+        failureMid,
+      ];
       const after = middle.length - cursor;
       if (after > 0) chunks.push(`… (${after.toLocaleString("en-US")} lines of terminal output omitted) …`);
       chunks.push(tail);
@@ -269,16 +273,51 @@ function truncateOutput(raw, { maxChars = DEFAULT_MAX_CHARS, headLines = DEFAULT
   }
 
   if (text.length > maxChars) {
-    const headBudget = Math.max(400, Math.floor(maxChars * 0.35));
-    const tailBudget = Math.max(600, Math.floor(maxChars * 0.58));
-    let headPart = text.slice(0, headBudget);
-    const lastNl = headPart.lastIndexOf("\n");
-    if (lastNl > headBudget * 0.6) headPart = headPart.slice(0, lastNl);
-    let tailPart = text.slice(text.length - tailBudget);
-    const firstNl = tailPart.indexOf("\n");
-    if (firstNl >= 0 && firstNl < tailBudget * 0.4) tailPart = tailPart.slice(firstNl + 1);
-    omittedChars = Math.max(1, text.length - headPart.length - tailPart.length);
-    text = `${headPart}\n… (${omittedChars.toLocaleString("en-US")} characters of terminal output omitted) …\n${tailPart}`;
+    if (failureMid) {
+      const headBudget = Math.max(200, Math.floor(maxChars * 0.25));
+      const midBudget = Math.max(300, Math.floor(maxChars * 0.32));
+      const tailBudget = Math.max(300, Math.floor(maxChars * 0.36));
+      let headPart = text.slice(0, headBudget);
+      const lastNl = headPart.lastIndexOf("\n");
+      if (lastNl > headBudget * 0.6) headPart = headPart.slice(0, lastNl);
+      const midLines = failureMid.split("\n");
+      const errIdx = Math.max(0, midLines.findIndex((l) => isErrorLine(l)));
+      let midPart = failureMid;
+      let keptMidCount = extractedLines;
+      if (midPart.length > midBudget) {
+        const picked = [midLines[errIdx].slice(0, midBudget)];
+        let used = picked[0].length;
+        for (let r = 1; errIdx - r >= 0 || errIdx + r < midLines.length; r++) {
+          for (const candidate of [errIdx + r, errIdx - r]) {
+            if (candidate < 0 || candidate >= midLines.length) continue;
+            const ln = midLines[candidate];
+            if (used + ln.length + 1 > midBudget) continue;
+            if (candidate < errIdx) picked.unshift(ln); else picked.push(ln);
+            used += ln.length + 1;
+          }
+        }
+        midPart = picked.join("\n");
+        keptMidCount = picked.length;
+      }
+      let tailPart = text.slice(text.length - tailBudget);
+      const firstNl = tailPart.indexOf("\n");
+      if (firstNl >= 0 && firstNl < tailBudget * 0.4) tailPart = tailPart.slice(firstNl + 1);
+      omittedChars = Math.max(1, text.length - headPart.length - midPart.length - tailPart.length);
+      extractedLines = keptMidCount;
+      text = `${headPart}\n… (${omittedChars.toLocaleString("en-US")} characters omitted; keeping ${keptMidCount} failure line${keptMidCount === 1 ? "" : "s"}) …\n${midPart}\n…\n${tailPart}`;
+    } else {
+      const headBudget = Math.max(400, Math.floor(maxChars * 0.35));
+      const tailBudget = Math.max(600, Math.floor(maxChars * 0.58));
+      let headPart = text.slice(0, headBudget);
+      const lastNl = headPart.lastIndexOf("\n");
+      if (lastNl > headBudget * 0.6) headPart = headPart.slice(0, lastNl);
+      let tailPart = text.slice(text.length - tailBudget);
+      const firstNl = tailPart.indexOf("\n");
+      if (firstNl >= 0 && firstNl < tailBudget * 0.4) tailPart = tailPart.slice(firstNl + 1);
+      omittedChars = Math.max(1, text.length - headPart.length - tailPart.length);
+      text = `${headPart}\n… (${omittedChars.toLocaleString("en-US")} characters of terminal output omitted) …\n${tailPart}`;
+      extractedLines = 0;
+    }
     truncated = true;
   }
 

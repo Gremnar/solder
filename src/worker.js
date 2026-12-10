@@ -136,7 +136,7 @@ function runVectorSearch(p, state) {
 
   const filterSql = roots ? `v.key IN (SELECT key FROM files WHERE root IN (${roots.map(() => "?").join(", ")}))` : "1";
   const filterVals = roots || [];
-  const cacheKey = `${p.dbPath}\0${p.model}\0${p.generation}\0${roots ? roots.slice().sort().join("\0") : "*"}`;
+  const cacheKey = `${p.dbPath}\0${p.model}\0${dims}\0${p.generation}\0${roots ? roots.slice().sort().join("\0") : "*"}`;
 
   /** @param {number} id @param {number} score @param {{id: number, score: number}[]} top */
   const pushTop = (id, score, top) => {
@@ -154,7 +154,7 @@ function runVectorSearch(p, state) {
     }
   };
 
-  let slab = state.vectorSlab && state.vectorSlab.key === cacheKey ? state.vectorSlab : null;
+  let slab = state.vectorSlab && state.vectorSlab.key === cacheKey && state.vectorSlab.dims === dims ? state.vectorSlab : null;
   if (!slab) {
     // Release any previous slab before allocating the new one so peak memory never doubles.
     state.vectorSlab = null;
@@ -291,6 +291,7 @@ class WorkerSlot {
     this.queue = Promise.resolve();
     /** @type {Record<string, any>} fallback in-process state */
     this._fallbackState = {};
+    this._disposed = false;
   }
 
   /**
@@ -299,6 +300,7 @@ class WorkerSlot {
    * @param {string} task @param {any} payload @param {{timeoutMs?: number, signal?: AbortSignal}} [options]
    */
   run(task, payload, options = {}) {
+    if (this._disposed) return Promise.reject(new WorkerAbortError("Worker slot has been disposed."));
     const work = this.queue.catch(() => {}).then(() => this._runOne(task, payload, options));
     this.queue = work.then(() => {}, () => {});
     return work;
@@ -307,7 +309,7 @@ class WorkerSlot {
   /** @param {string} task @param {any} payload @param {{timeoutMs?: number, signal?: AbortSignal}} options */
   async _runOne(task, payload, options) {
     const signal = options.signal;
-    if (signal?.aborted) throw new WorkerAbortError();
+    if (this._disposed || signal?.aborted) throw new WorkerAbortError();
     if (_workersDisabled) {
       return executeTask(task, payload, this._fallbackState);
     }
@@ -403,21 +405,26 @@ class WorkerSlot {
     if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
   }
 
+  _retireIdle() {
+    this._clearIdle();
+    const w = this.worker;
+    this.worker = null;
+    if (w) try { w.terminate(); } catch { /* ignore */ }
+  }
+
   _armIdle() {
     this._clearIdle();
-    if (!this.worker || !(this.idleMs > 0)) return;
+    if (this._disposed || !this.worker || !(this.idleMs > 0)) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      this.dispose();
+      this._retireIdle();
     }, this.idleMs);
     if (typeof this.idleTimer.unref === "function") this.idleTimer.unref();
   }
 
   dispose() {
-    this._clearIdle();
-    const w = this.worker;
-    this.worker = null;
-    if (w) try { w.terminate(); } catch { /* ignore */ }
+    this._disposed = true;
+    this._retireIdle();
   }
 }
 
