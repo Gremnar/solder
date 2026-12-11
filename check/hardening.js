@@ -479,6 +479,51 @@ async function main() {
       check("worker thread terminates catastrophic regex and recovers cleanly inside VS Code", killed && recovered?.ok === true, { killed, recovered });
     }
 
+    // ---- delegated edit subagent: live progress labels on pending steps and unified multi-file Undo
+    {
+      const subDir = path.join(ws, "sub-undo");
+      fs.mkdirSync(subDir, { recursive: true });
+      const f1 = path.join(subDir, "one.txt");
+      const f2 = path.join(subDir, "two.txt");
+      fs.writeFileSync(f1, "orig-1\n", "utf8");
+      fs.writeFileSync(f2, "orig-2\n", "utf8");
+      const parent = Engine.newChat();
+      panel.chat = parent;
+      panel.useChat(parent);
+      const childRef = { id: "sub_check1", backupChatId: parent.id, agentsSeen: [] };
+      const r1 = await panel.tools.run("edit_file", { path: "sub-undo/one.txt", old_text: "orig-1", new_text: "new-1" }, { chat: childRef, signal: AbortSignal.timeout(10_000) });
+      const r2 = await panel.tools.run("edit_file", { path: "sub-undo/two.txt", old_text: "orig-2", new_text: "new-2" }, { chat: childRef, signal: AbortSignal.timeout(10_000) });
+      check("subagent edit backup is stored under the parent chat id", !!r1.change?.backup?.includes(parent.id) && !!r2.change?.backup?.includes(parent.id), [r1.change, r2.change]);
+      parent.messages.push(
+        { role: "user", content: "edit both" },
+        { role: "assistant", content: "", tool_calls: [
+          { id: "del_1", type: "function", function: { name: "delegate", arguments: JSON.stringify({ role: "Update files", task: "Edit one and two", mode: "edit", paths: ["sub-undo"] }) } },
+        ] },
+        { role: "tool", tool_call_id: "del_1", content: "Done.", meta: {
+          name: "delegate", label: "delegate [edit] Update files", summary: "Subagent: Update files · edit · 2 steps · 2 files changed",
+          changes: [
+            { ...r1.change, summary: r1.summary },
+            { ...r2.change, summary: r2.summary },
+          ],
+        } },
+        { role: "assistant", content: "Updated both." },
+      );
+      panel.chat = parent;
+      panel.useChat(parent);
+      const rendered = panel.items();
+      const fold = rendered.items.find((i) => i.kind === "fold");
+      check("turn fold counts all rolled-up subagent changes for Review all and Undo all", fold?.changes === 2 && fold?.undoAll?.count === 2 && fold?.reviewAll?.at === 0, fold);
+      const confirm = stub(own.window, "showWarningMessage", async () => "Undo all");
+      try {
+        await panel.undo("del_1");
+      } finally {
+        confirm();
+      }
+      check("Undo on a delegated edit step restores every file it modified",
+        fs.readFileSync(f1, "utf8") === "orig-1\n" && fs.readFileSync(f2, "utf8") === "orig-2\n" && parent.messages[2].meta.undone === true,
+        [fs.readFileSync(f1, "utf8"), fs.readFileSync(f2, "utf8"), parent.messages[2].meta.undone]);
+    }
+
     // ---- settings held to their ranges where they're used
     const ranges = panel.settings();
     check("the step limit and Compact at are within their ranges, whatever the setting says", ranges.maxRounds >= 1 && ranges.maxRounds <= 100 && ranges.compactAt >= 30_000 && ranges.compactAt <= 2_000_000, [ranges.maxRounds, ranges.compactAt]);

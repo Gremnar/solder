@@ -15,7 +15,13 @@
 
 const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
-const { READ_ONLY, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { READ_ONLY, SUBAGENT, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { scopesOverlap } = require("./subagents.js");
+
+/** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"). @param {string} name @param {any} args */
+function isReadOnlyCall(name, args) {
+  return name === "delegate" ? args?.mode !== "edit" : READ_ONLY.has(name);
+}
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
 const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
@@ -642,7 +648,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       // A request it meant but that can't be used: asked for again (a couple of times), in the user's words.
       if (repairs >= MAX_REPAIRS) { await this._save(chat); throw new Error(ASSIST.gaveUp); }
       const text = reply.finishReason === "length" ? ASSIST.cutOff
-        : parsed.unknown ? ASSIST.unknownTool(parsed.unknown, Object.keys(TOOLS)) : ASSIST.repair(parsed.problem || "it couldn't be read");
+        : parsed.unknown ? ASSIST.unknownTool(parsed.unknown, Object.keys(TOOLS).filter((t) => t !== "delegate")) : ASSIST.repair(parsed.problem || "it couldn't be read");
       chat.messages.push({ role: "user", content: text, meta: { typed: "Asked for the tool request again", resume: true, repair: true } });
       await this._save(chat);
       this.emit({ type: "message", chat: chat.id });
@@ -693,21 +699,42 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // Reads started ahead of their turn (see READS_AT_ONCE): the call's place in the reply, and its result on the way.
     /** @type {Map<number, Promise<ToolResult>>} */
     const ahead = new Map();
-    /** Whether the call at this place can run beside its neighbours: a look that needs no asking and has no problem. */
+    const isEditDelegate = (/** @type {number} */ at) => calls[at].function.name === "delegate" && parsedAll[at].args?.mode === "edit";
+    /** Whether the call at `at` can launch concurrently beside `from` (parallel reads/scouts, or disjoint edit subagents). */
     const together = (/** @type {number} */ at) => {
       const name = calls[at].function.name;
       const parsed = parsedAll[at];
-      return TOGETHER.has(name) && within[at] && !parsed.problem && !this.host.needsApproval(name, parsed.args);
+      if (!within[at] || parsed.problem) return false;
+      if (name === "delegate") {
+        if (!this._allowDelegate()) return false;
+        if (parsed.args?.mode === "edit") return !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
+        return true;
+      }
+      return TOGETHER.has(name) && !this.host.needsApproval(name, parsed.args);
     };
-    /** Start the looks that follow the one at `from`, while they're next to each other, up to READS_AT_ONCE in all. */
+    /** Start compatible neighbour calls in parallel, up to READS_AT_ONCE in all. */
     const startAhead = (/** @type {number} */ from) => {
       if (signal.aborted || batchChars >= batchLimit) return; // stopped, or the reply's results are already as much as one may bring back
+      const fromEditDelegate = isEditDelegate(from);
+      /** @type {string[][]} */
+      const editScopes = fromEditDelegate ? [parsedAll[from].args?.paths || []] : [];
       const prints = new Set([...seen, fingerprint(calls[from].function.name, parsedAll[from].args)]);
       let running = [...ahead.keys()].filter((at) => at > from).length + 1;
       for (let at = from + 1; at < calls.length && running < READS_AT_ONCE; at++) {
-        if (ahead.has(at)) { prints.add(fingerprint(calls[at].function.name, parsedAll[at].args)); continue; }
+        const atEditDelegate = isEditDelegate(at);
+        if (atEditDelegate !== fromEditDelegate) break; // keep disjoint edit subagents grouped apart from read batches
+        if (ahead.has(at)) {
+          prints.add(fingerprint(calls[at].function.name, parsedAll[at].args));
+          if (atEditDelegate) editScopes.push(parsedAll[at].args?.paths || []);
+          continue;
+        }
         const print = together(at) ? fingerprint(calls[at].function.name, parsedAll[at].args) : "";
         if (!print || prints.has(print)) break; // a change, a call to ask about, or a repeat: in its own turn
+        if (atEditDelegate) {
+          const curPaths = parsedAll[at].args?.paths || [];
+          if (editScopes.some((prev) => scopesOverlap(prev, curPaths))) break;
+          editScopes.push(curPaths);
+        }
         prints.add(print);
         const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal);
         work.catch(() => {}); // awaited in its turn; never an unhandled rejection if that turn doesn't come
@@ -731,20 +758,22 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         result = { output: skip, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
       } else if (!within[index]) {
         result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
-      } else if (READ_ONLY.has(name) && batchChars >= batchLimit) {
+      } else if (name === "delegate" && !this._allowDelegate()) {
+        result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
+      } else if (isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
         // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
         // keep (a folder's instructions, given once) still is.
         const kept = ahead.has(index) ? (await ahead.get(index))?.keep : "";
         result = { output: TEXTS.notRunFull, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
-      } else if (!READ_ONLY.has(name) && standInArgument(parsed.args)) {
+      } else if (!isReadOnlyCall(name, parsed.args) && name !== "delegate" && standInArgument(parsed.args)) {
         // A note Solder once put in old calls, sent back as the text of a change: never run (it went into a file once).
         result = { output: TEXTS.standInArgument, summary: "Not run: " + label, failed: true };
         refused = true;
-      } else if (this._readOnlyNow(name)) {
+      } else if (this._readOnlyNow(name, parsed.args)) {
         // Read-only mode: a change isn't run, even if the model asks for one it wasn't offered. Looked at now, for
         // each call: your organization can turn it on while an earlier call of this reply is still running.
         result = { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
-      } else if (this._turnReadOnlyNow(name, chat)) {
+      } else if (this._turnReadOnlyNow(name, chat, parsed.args)) {
         // Turn-scoped read-only (/plan, /review): blocks mutations without touching systemPrompt/tools or busting cache.
         result = { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
       } else if (parsed.problem) {
@@ -772,7 +801,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (/** @type {any} */ (result).declined && !signal.aborted) {
           // A no from you stops everything after it, a read you declined as much as a change.
           skip = TEXTS.notRun;
-        } else if (result.failed && !READ_ONLY.has(name) && !signal.aborted) {
+        } else if (result.failed && !isReadOnlyCall(name, parsed.args) && name !== "delegate" && !signal.aborted) {
           // A move or removal that failed stops everything after it. An edit or a write that failed stops only what
           // was built on it.
           if (name !== "edit_file" && name !== "write_file") skip = TEXTS.notRun;
@@ -790,14 +819,16 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const output = capped(result.output, resultCap);
       batchChars += output.length;
       /** @type {Stored} */
+      const hasChanges = Array.isArray(/** @type {any} */ (result).changes) && /** @type {any} */ (result).changes.length > 0;
       const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
         meta: { name, label, summary: result.summary, failed: !!result.failed, ...(result.keep ? { keep: result.keep } : {}),
           ...(result.ms !== undefined ? { ms: result.ms } : {}),
-          ...(result.change ? { change: result.change } : {}) } };
+          ...(result.change ? { change: result.change } : {}),
+          ...(hasChanges ? { changes: /** @type {any} */ (result).changes } : {}) } };
       chat.messages.push(message);
       added.push(message);
-      // Save immediately after file mutations (so Undo survives a crash) or abort; coalesce read-only batch saves.
-      if (result.change || signal.aborted) { await this._save(chat); batchDirty = false; }
+      // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
+      if (result.change || hasChanges || signal.aborted) { await this._save(chat); batchDirty = false; }
       else batchDirty = true;
       this.emit({ type: "message", chat: chat.id });
     }
@@ -872,9 +903,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     return !chat.messages.slice(taskStart(chat)).some((m) => m.meta?.groupCue);
   }
 
-  /** Whether this tool changes files and read-only mode is on, as the settings are this moment. @param {string} name */
-  _readOnlyNow(name) {
-    return Object.hasOwn(TOOLS, name) && !READ_ONLY.has(name) && !!this.settings().readOnly;
+  /** Whether this engine is allowed to offer and invoke `delegate` (disabled inside child subagents). */
+  _allowDelegate() {
+    const s = /** @type {any} */ (this.settings());
+    return s.allowDelegate !== false && !s.isSubagent;
+  }
+
+  /** Whether this tool call changes files and read-only mode is on, as the settings are this moment. @param {string} name @param {any} [args] */
+  _readOnlyNow(name, args) {
+    return Object.hasOwn(TOOLS, name) && !isReadOnlyCall(name, args) && !!this.settings().readOnly;
   }
 
   /** Whether the current task (/plan or /review) is turn-scoped read-only (persists across Resume). @param {Chat} chat */
@@ -882,9 +919,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     return !!chat.messages[taskStart(chat)]?.meta?.readOnlyTurn;
   }
 
-  /** Whether this tool changes files during a turn-scoped read-only workflow. @param {string} name @param {Chat} chat */
-  _turnReadOnlyNow(name, chat) {
-    return Object.hasOwn(TOOLS, name) && !READ_ONLY.has(name) && this._turnReadOnly(chat);
+  /** Whether this tool call changes files during a turn-scoped read-only workflow. @param {string} name @param {Chat} chat @param {any} [args] */
+  _turnReadOnlyNow(name, chat, args) {
+    return Object.hasOwn(TOOLS, name) && !isReadOnlyCall(name, args) && this._turnReadOnly(chat);
   }
 
   /** Effective reasoning effort for this turn: respects org lock and never downgrades a higher chat effort. @param {Chat} chat @param {any} settings */
@@ -912,8 +949,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (signal.aborted) return { output: TEXTS.notRunStopped, summary: "Not run: " + label, failed: true };
       note = (answer.note || "").trim();
       // Read-only mode came on while this waited for your answer: Allow doesn't run it.
-      if (answer.decision === "allow" && this._readOnlyNow(name)) return { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
-      if (answer.decision === "allow" && this._turnReadOnlyNow(name, chat)) return { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
+      if (answer.decision === "allow" && this._readOnlyNow(name, args)) return { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
+      if (answer.decision === "allow" && this._turnReadOnlyNow(name, chat, args)) return { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
       if (answer.decision !== "allow") {
         return { output: TEXTS.declined + (note ? "\n\n" + TEXTS.userNote(note) : ""),
           summary: "Declined: " + label + (note ? " · with your note" : ""), failed: true, declined: true };
@@ -923,10 +960,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const began = Date.now();
     let result;
     try {
-      const work = this.host.runTool(name, args, edit ? { chat, signal, edit } : { chat, signal });
-      // Stop ends the wait for a tool that only looks (a slow search, a cold language server) at once. One that
-      // changes files is let finish, so Undo knows what it did.
-      result = READ_ONLY.has(name) ? await untilStopped(work, signal) : await work;
+      const work = this.host.runTool(name, args, edit ? { chat, signal, callId: id, edit } : { chat, signal, callId: id });
+      // Stop ends the wait for a read-only call at once; mutating calls (including edit subagents) finish unwinding so Undo keeps every backup.
+      result = isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;
       if (result === STOPPED) result = { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
     } catch (error) {
       result = { output: "Error: " + (error instanceof Error ? error.message : String(error)), summary: label + " failed", failed: true };
@@ -1053,21 +1089,24 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const liveReadOnly = !!settings.readOnly;
     const liveHasDocs = settings.hasDocs !== false;
     const liveHasGit = settings.hasGit !== false;
+    const liveAllowDelegate = settings.allowDelegate !== false && !settings.isSubagent;
     if (!preservePrefix) {
       const had = !!c.cachePrefix;
       if (had) delete c.cachePrefix;
-      return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit), changed: had };
+      return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), changed: had };
     }
     const epoch = chat.compaction ? chat.compaction.through : 0;
     const p = c.cachePrefix;
+    const pinnedAllowDelegate = p?.allowDelegate !== undefined ? !!p.allowDelegate : false;
     const valid = !!p && typeof p.system === "string"
       && p.epoch === epoch
       && p.readOnly === liveReadOnly
+      && pinnedAllowDelegate === liveAllowDelegate
       && !(liveHasDocs && !p.hasDocs)
       && chat.messages.length > epoch;
     if (!valid) {
-      c.cachePrefix = { epoch, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, system: liveSystem, liveHash: hashText(liveSystem), compactAt: settings.compactAt };
-      return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit), changed: true };
+      c.cachePrefix = { epoch, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, system: liveSystem, liveHash: hashText(liveSystem), compactAt: settings.compactAt };
+      return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), changed: true };
     }
     let changed = false;
     const last = chat.messages[chat.messages.length - 1];
@@ -1082,7 +1121,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         changed = true;
       }
     }
-    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit), changed };
+    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, pinnedAllowDelegate), changed };
   }
 
   /**
@@ -1136,7 +1175,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const sys = effective ? effective.system : liveSystem;
       const built = outbound(chat, sys, options.imageUrl, options.reuse ? { ...cacheOpts, lockFold: true } : cacheOpts);
       const size = estimateMessages(built)
-        + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false)));
+        + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false, settings.allowDelegate !== false && !settings.isSubagent)));
       if (size * ratio < compactAt) {
         if (options.reuse) {
           options.reuse.messages = built;
@@ -2168,14 +2207,16 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
   const liveReadOnly = !!settings?.readOnly;
   const liveHasDocs = settings?.hasDocs !== false;
   const liveHasGit = settings?.hasGit !== false;
+  const liveAllowDelegate = settings?.allowDelegate !== false && !settings?.isSubagent;
   const epoch = chat.compaction ? chat.compaction.through : 0;
   const p = /** @type {any} */ (chat).cachePrefix;
+  const pinnedAllowDelegate = p?.allowDelegate !== undefined ? !!p.allowDelegate : false;
   if (epochCacheSettings(chat, settings).cacheDiscount === "on" && p && typeof p.system === "string"
-    && p.epoch === epoch && p.readOnly === liveReadOnly && !(liveHasDocs && !p.hasDocs)
+    && p.epoch === epoch && p.readOnly === liveReadOnly && pinnedAllowDelegate === liveAllowDelegate && !(liveHasDocs && !p.hasDocs)
     && chat.messages.length > epoch) {
-    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit), pinned: true };
+    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, pinnedAllowDelegate), pinned: true };
   }
-  return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit), pinned: false };
+  return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), pinned: false };
 }
 
 /** A call's arguments checked against its definition. */
@@ -2244,6 +2285,11 @@ function fingerprint(name, args) {
 
 /** A short label for a step line: "read_file src/a.js". */
 function labelOf(/** @type {string} */ name, /** @type {any} */ args) {
+  if (name === "delegate") {
+    const tag = args.mode === "edit" ? "[edit] " : "";
+    const role = String(args.role || "").replace(/\s+/g, " ").trim();
+    return role ? `delegate ${tag}${role.length > 72 ? role.slice(0, 71) + "…" : role}` : "delegate";
+  }
   const what = args.name ? `${args.name}${args.find === "references" ? " (uses)" : ""} in ${args.path}`
     : args.from ? `${args.from} → ${args.to ?? "?"}` : args.docs ? `docs: ${args.query}` : args.path || args.glob || args.query || "";
   const shown = String(what).replace(/\s+/g, " ").trim();

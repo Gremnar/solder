@@ -1,0 +1,388 @@
+// @ts-check
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const { Engine } = require("../src/engine.js");
+const { parseReply } = require("../src/assist.js");
+const { SUBAGENT, TEXTS, systemPrompt, toolDefinitions } = require("../src/prompt.js");
+const { PathLock } = require("../src/runs.js");
+const {
+  Semaphore,
+  SubagentPool,
+  isWithinScope,
+  scopesOverlap,
+  resolveSubagentScope,
+  createSubagentTools,
+  runSubagent,
+  MAX_REPORT_CHARS,
+} = require("../src/subagents.js");
+
+const tick = (ms = 15) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const ROOT = path.resolve("subagent-ws");
+const SCRATCH = path.resolve("subagent-scratch", "parent1");
+
+/** Minimal fake WorkspaceTools matching the subset consumed by `src/subagents.js`. */
+function makeFakeTools(handlers = {}) {
+  return {
+    resolve(raw) {
+      const text = String(raw || "").trim();
+      if (!text) throw new Error("empty");
+      if (text === "solder:help") return { full: "solder:help", inside: false, builtin: true, shown: "solder:help" };
+      const full = path.isAbsolute(text) ? path.resolve(text) : path.resolve(ROOT, text);
+      const inside = isWithinScope(full, [ROOT.toLowerCase()]);
+      const inScratch = isWithinScope(full, [SCRATCH.toLowerCase()]);
+      const shown = inside ? path.relative(ROOT, full).split(path.sep).join("/") : full;
+      return { full, inside, inScratch, builtin: false, shown };
+    },
+    inScratch(full) { return isWithinScope(full, [SCRATCH.toLowerCase()]); },
+    needsApproval(name, args) {
+      if (handlers.needsApproval) return handlers.needsApproval(name, args);
+      const check = (p) => {
+        if (!p) return null;
+        const r = this.resolve(p);
+        if (/(^|[\\/])\.(git|vscode)([\\/]|$)/i.test(r.full) || /AGENTS\.md$/i.test(r.full)) return "Touches a protected file.";
+        if (!r.inside && !r.inScratch) return "Outside the workspace.";
+        return null;
+      };
+      if (name === "move_item") return check(args?.from) || check(args?.to);
+      return check(args?.path);
+    },
+    lockPaths(name, args) {
+      if (name === "move_item") return [args?.from, args?.to].filter(Boolean).map((p) => this.resolve(p).full);
+      if (name === "edit_file" || name === "write_file" || name === "remove_item") return args?.path ? [this.resolve(args.path).full] : [];
+      return [];
+    },
+    shown(full) { return path.relative(ROOT, full).split(path.sep).join("/"); },
+    settleEdits() { return []; },
+    async run(name, args, ctx) {
+      if (handlers.run) return await handlers.run(name, args, ctx);
+      return { output: `ran ${name}`, summary: `${name} ok`, failed: false };
+    },
+  };
+}
+
+test("Semaphore enforces FIFO concurrency cap and cleanly rejects aborted waiters", async () => {
+  const sem = new Semaphore(2);
+  const r1 = await sem.acquire();
+  const r2 = await sem.acquire();
+  assert.equal(sem.active, 2);
+
+  const ac = new AbortController();
+  const order = [];
+  const p3 = sem.acquire(ac.signal).then((r) => { order.push("3"); return r; });
+  const p4 = sem.acquire().then((r) => { order.push("4"); return r; });
+  ac.abort();
+  await assert.rejects(p3, { name: "AbortError" });
+  r1();
+  const r4 = await p4;
+  assert.deepEqual(order, ["4"]);
+  assert.equal(sem.active, 2);
+  r2(); r4();
+  assert.equal(sem.active, 0);
+});
+
+test("isWithinScope matches self and descendants only (never ancestors or sibling prefixes)", () => {
+  const scope = [path.join(ROOT, "src", "auth")].map((p) => process.platform === "win32" ? p.toLowerCase() : p);
+  assert.equal(isWithinScope(path.join(ROOT, "src", "auth"), scope), true);
+  assert.equal(isWithinScope(path.join(ROOT, "src", "auth", "login.js"), scope), true);
+  assert.equal(isWithinScope(path.join(ROOT, "src", "auth-extra", "login.js"), scope), false);
+  assert.equal(isWithinScope(path.join(ROOT, "src"), scope), false);
+  assert.equal(scopesOverlap(["src/a.js"], ["src/b.js"]), false);
+  assert.equal(scopesOverlap(["src"], ["src/b.js"]), true);
+});
+
+test("resolveSubagentScope rejects empty, builtin, external and protected paths while accepting workspace and scratch", () => {
+  const tools = makeFakeTools();
+  assert.equal(resolveSubagentScope([], tools).ok, false);
+  assert.equal(resolveSubagentScope(["solder:help"], tools).ok, false);
+  assert.equal(resolveSubagentScope([path.resolve("elsewhere", "x.js")], tools).ok, false);
+  assert.equal(resolveSubagentScope([".git/config"], tools).ok, false);
+  assert.equal(resolveSubagentScope(["AGENTS.md"], tools).ok, false);
+
+  const ok = resolveSubagentScope(["src/a.js", "src/a.js", path.join(SCRATCH, "draft.js")], tools);
+  assert.equal(ok.ok, true);
+  if (ok.ok) assert.equal(ok.normalized.length, 2);
+});
+
+test("createSubagentTools blocks nesting, read-mode writes, deletions, out-of-scope edits, and approval-gated calls", async () => {
+  const touched = [];
+  const changes = [];
+  const base = makeFakeTools({
+    async run(name, args) {
+      touched.push(name);
+      if (name === "edit_file" || name === "move_item") {
+        const target = base.resolve(args.to || args.path);
+        return { output: "ok", summary: `Edited ${target.shown}`, failed: false, change: { path: target.full, shown: target.shown } };
+      }
+      return { output: "read ok", summary: "Read", failed: false };
+    },
+  });
+
+  const reader = createSubagentTools(base, { mode: "read", assist: true });
+  assert.equal(reader.needsApproval(), null);
+  assert.equal((await reader.run("delegate", { role: "x", task: "y" }, {})).output, SUBAGENT.noRecursion);
+  assert.equal((await reader.run("edit_file", { path: "src/a.js" }, {})).failed, true);
+  const extRead = await reader.run("read_file", { path: path.resolve("outside", "secret.txt") }, {});
+  assert.equal(extRead.failed, true);
+  assert.match(extRead.output, /requires direct approval/);
+  assert.equal((await reader.run("read_file", { path: "src/a.js" }, {})).failed, false);
+
+  const scope = resolveSubagentScope(["src/owned"], base);
+  assert.equal(scope.ok, true);
+  const editor = createSubagentTools(base, {
+    mode: "edit",
+    normalizedScope: scope.ok ? scope.normalized : [],
+    shownScope: scope.ok ? scope.shown : [],
+    pathLock: new PathLock(),
+    changes,
+  });
+  assert.equal((await editor.run("remove_item", { path: "src/owned/a.js" }, {})).output, SUBAGENT.noRemove);
+  assert.match((await editor.run("edit_file", { path: "src/other.js" }, {})).output, /outside this subagent's assigned write scope/);
+  assert.match((await editor.run("move_item", { from: "src/other.js", to: "src/owned/x.js" }, {})).output, /outside this subagent's assigned write scope/);
+  assert.equal((await editor.run("move_item", { from: "src/other.js", to: "src/owned/x.js", copy: true }, {})).failed, false);
+  assert.equal((await editor.run("edit_file", { path: "src/owned/a.js" }, {})).failed, false);
+  assert.equal((await editor.run("read_file", { path: "src/other.js" }, {})).failed, false, "edit subagents may read outside their write scope");
+  assert.equal(changes.length, 2);
+});
+
+test("runSubagent defaults read mode to Assist lane, escalates on deep=true, keeps edit on Tool lane, queues cleanly, and preserves parent context gauge", async () => {
+  const seen = [];
+  const pool = new SubagentPool({ assistLimit: 2, toolLimit: 2 });
+  const parent = Engine.newChat();
+  parent.usage = { tokens: 1000, assistTokens: 50, context: 42_000, prompt: 42_000, cached: 38_000 };
+  const baseTools = makeFakeTools({
+    async run(name, args, ctx) {
+      assert.equal(ctx.chat.backupChatId, parent.id, "subagent backups must live under the parent chat id");
+      const r = baseTools.resolve(args.path);
+      return { output: "edited", summary: `Edited ${r.shown}`, failed: false, change: { path: r.full, shown: r.shown } };
+    },
+  });
+
+  // Read scout defaults to Assist when assistModel is present.
+  let assistPrompt = "";
+  const readRes = await runSubagent({
+    args: { role: "Auth audit", task: "Check auth folder." },
+    parentChat: parent,
+    baseTools,
+    pool,
+    assistModel: "assist-a",
+    toolModel: "model-a",
+    newChat: () => Engine.newChat(),
+    createEngine: ({ childChat, lane, onEvent }) => ({
+      stop() {},
+      async ask(chat, prompt) {
+        seen.push({ lane, model: childChat.model });
+        assistPrompt = prompt;
+        onEvent({ type: "running", label: "read_file src/auth.js" });
+        chat.usage.assistTokens = 320;
+        chat.messages.push({ role: "assistant", content: "Found nothing risky in src/auth.js:12." });
+      },
+    }),
+  });
+  assert.equal(readRes.failed, false);
+  assert.deepEqual(seen[0], { lane: "assist", model: "assist-a" });
+  assert.match(assistPrompt, /focused read-only subtask/i);
+  assert.match(readRes.output, /\[Subagent: Auth audit · read · assist · 1 step\]/);
+  assert.equal(parent.usage.assistTokens, 370);
+  assert.equal(parent.usage.context, 42_000, "parent context window gauge must stay untouched");
+
+  // Falls back to Tool model when no assistModel is configured, and clamps huge output.
+  const deepRes = await runSubagent({
+    args: { role: "Deep trace", task: "Trace race." },
+    parentChat: parent,
+    baseTools,
+    pool,
+    assistModel: "",
+    toolModel: "model-a",
+    newChat: () => Engine.newChat(),
+    createEngine: ({ childChat, lane }) => ({
+      stop() {},
+      async ask(chat) {
+        seen.push({ lane, model: childChat.model });
+        chat.usage.tokens = 500;
+        chat.messages.push({ role: "assistant", content: "X".repeat(MAX_REPORT_CHARS + 2000) });
+      },
+    }),
+  });
+  assert.deepEqual(seen[1], { lane: "tool", model: "model-a" });
+  assert.match(deepRes.output, /characters omitted/);
+  assert.equal(parent.usage.tokens, 1500);
+
+  // Edit mode always stays on Tool lane, refuses read-only / plan turns, and returns rolled-up changes.
+  const blockedRo = await runSubagent({
+    args: { role: "Fix", task: "Edit a", mode: "edit", paths: ["src/a.js"] },
+    parentChat: parent, baseTools, pool, readOnly: true, assistModel: "assist-a", toolModel: "model-a",
+    newChat: () => Engine.newChat(), createEngine: () => { throw new Error("should not run"); },
+  });
+  assert.equal(blockedRo.output, TEXTS.readOnly);
+  const blockedTurn = await runSubagent({
+    args: { role: "Fix", task: "Edit a", mode: "edit", paths: ["src/a.js"] },
+    parentChat: parent, baseTools, pool, turnReadOnly: true, assistModel: "assist-a", toolModel: "model-a",
+    newChat: () => Engine.newChat(), createEngine: () => { throw new Error("should not run"); },
+  });
+  assert.equal(blockedTurn.output, TEXTS.readOnlyTurn);
+
+  const previewed = [];
+  const editRes = await runSubagent({
+    args: { role: "Update a", task: "Edit src/a.js", mode: "edit", paths: ["src/a.js"] },
+    parentChat: parent,
+    baseTools,
+    pathLock: new PathLock(),
+    pool,
+    assistModel: "assist-a",
+    toolModel: "model-a",
+    newChat: () => Engine.newChat(),
+    onFileChanged: (full) => previewed.push(full),
+    createEngine: ({ childChat, lane, subTools, onEvent }) => ({
+      stop() {},
+      async ask(chat) {
+        seen.push({ lane, model: childChat.model });
+        onEvent({ type: "running", label: "edit_file src/a.js" });
+        await subTools.run("edit_file", { path: "src/a.js", old_text: "a", new_text: "b" }, { chat });
+        chat.messages.push({ role: "assistant", content: "Updated src/a.js." });
+      },
+    }),
+  });
+  assert.equal(editRes.failed, false);
+  assert.deepEqual(seen[2], { lane: "tool", model: "model-a" });
+  assert.equal(editRes.changes?.length, 1);
+  assert.equal(previewed.length, 1);
+
+  // Assist semaphore queues excess parallel scouts cleanly (limit = 2).
+  let active = 0;
+  let maxActive = 0;
+  const many = await Promise.all([1, 2, 3, 4, 5].map((n) => runSubagent({
+    args: { role: `Scout ${n}`, task: "Look." },
+    parentChat: parent, baseTools, pool, assistModel: "assist-a", toolModel: "model-a",
+    newChat: () => Engine.newChat(),
+    createEngine: () => ({
+      stop() {},
+      async ask(chat) {
+        active++; maxActive = Math.max(maxActive, active);
+        await tick(20);
+        active--;
+        chat.messages.push({ role: "assistant", content: `done ${n}` });
+      },
+    }),
+  })));
+  assert.equal(maxActive, 2);
+  assert.equal(many.every((r) => !r.failed), true);
+
+  // Aborting an edit subagent mid-run still hands back changes already written before Stop.
+  const ac = new AbortController();
+  const stoppedEdit = await runSubagent({
+    args: { role: "Partial", task: "Edit then wait", mode: "edit", paths: ["src/a.js"] },
+    parentChat: parent, parentSignal: ac.signal, baseTools, pool, toolModel: "model-a",
+    newChat: () => Engine.newChat(),
+    createEngine: ({ subTools }) => {
+      let release;
+      return {
+        stop() { release?.(); },
+        async ask(chat) {
+          await subTools.run("edit_file", { path: "src/a.js", old_text: "a", new_text: "b" }, { chat });
+          setTimeout(() => ac.abort(), 10);
+          await new Promise((r) => { release = r; });
+        },
+      };
+    },
+  });
+  assert.equal(stoppedEdit.failed, true);
+  assert.equal(stoppedEdit.changes?.length, 1);
+});
+
+test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, blocks recursion, and saves meta.changes", async () => {
+  let inflight = 0;
+  let maxDisjoint = 0;
+  let maxOverlap = 0;
+  let saves = 0;
+  let phase = "disjoint";
+  const toolCalls = (list) => ({
+    content: "",
+    calls: list.map((args, i) => ({ id: `${phase}_${i}`, name: "delegate", arguments: JSON.stringify(args) })),
+    finishReason: "tool_calls",
+    usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+  });
+  let turn = 0;
+  const engine = new Engine({
+    client: {
+      async reply() {
+        turn++;
+        if (turn === 1) {
+          phase = "disjoint";
+          return toolCalls([
+            { role: "A", task: "Edit a", mode: "edit", paths: ["src/a.js"] },
+            { role: "B", task: "Edit b", mode: "edit", paths: ["src/b.js"] },
+          ]);
+        }
+        if (turn === 2) {
+          phase = "overlap";
+          return toolCalls([
+            { role: "C", task: "Edit a1", mode: "edit", paths: ["src/a.js"] },
+            { role: "D", task: "Edit a2", mode: "edit", paths: ["src"] },
+          ]);
+        }
+        return { content: "All set.", calls: [], finishReason: "stop", usage: { prompt_tokens: 120, completion_tokens: 10, total_tokens: 130 } };
+      },
+    },
+    host: {
+      systemPrompt: async () => systemPrompt({ workspace: ROOT }),
+      needsApproval: () => null,
+      save: async () => { saves++; },
+      async runTool(_name, args) {
+        inflight++;
+        if (phase === "disjoint") maxDisjoint = Math.max(maxDisjoint, inflight);
+        else maxOverlap = Math.max(maxOverlap, inflight);
+        await tick(30);
+        inflight--;
+        return { output: `done ${args.role}`, summary: `Subagent: ${args.role}`, failed: false, changes: [{ path: path.join(ROOT, args.paths[0]), shown: args.paths[0] }] };
+      },
+    },
+    settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 10, readOnly: false }),
+    onEvent: () => {},
+  });
+  const chat = Engine.newChat();
+  await engine.ask(chat, "Update both modules.");
+  assert.equal(maxDisjoint, 2, "disjoint edit subagents should run concurrently");
+  assert.equal(maxOverlap, 1, "overlapping edit subagents must run sequentially");
+  assert.ok(saves >= 4, "each delegated edit result carrying meta.changes must trigger an immediate save");
+  const toolMsgs = chat.messages.filter((m) => m.role === "tool");
+  assert.equal(toolMsgs.length, 4);
+  assert.equal(toolMsgs[0].meta.changes.length, 1);
+
+  // Child subagent engine omits `delegate` from offered tools and refuses direct recursion.
+  let offeredNames = [];
+  let childTurn = 0;
+  const childEngine = new Engine({
+    client: {
+      async reply(req) {
+        offeredNames = (req.tools || []).map((t) => t.function.name);
+        childTurn++;
+        if (childTurn === 1) return toolCalls([{ role: "Nested", task: "Loop" }]);
+        return { content: "Done directly.", calls: [], finishReason: "stop", usage: { prompt_tokens: 50, completion_tokens: 5, total_tokens: 55 } };
+      },
+    },
+    host: {
+      systemPrompt: async () => systemPrompt({ workspace: ROOT, allowDelegate: false }),
+      needsApproval: () => null,
+      save: async () => {},
+      runTool: async () => { throw new Error("nested delegate must never hit host.runTool"); },
+    },
+    settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 5, allowDelegate: false, isSubagent: true }),
+    onEvent: () => {},
+  });
+  const childChat = Engine.newChat();
+  await childEngine.ask(childChat, "Check files.");
+  assert.equal(offeredNames.includes("delegate"), false);
+  const refused = childChat.messages.find((m) => m.role === "tool");
+  assert.equal(refused?.content, SUBAGENT.noRecursion);
+
+  // Assist parser rejects `delegate` blocks cleanly.
+  const assistParsed = parseReply('```tool\n{"tool":"delegate","role":"A","task":"B"}\n```');
+  assert.equal(assistParsed.calls.length, 0);
+  assert.equal(assistParsed.unknown, "delegate");
+  assert.equal(toolDefinitions(true, true, true, true).find((t) => t.function.name === "delegate")?.function.parameters.properties.mode, undefined);
+  assert.equal(toolDefinitions(false, true, true, false).some((t) => t.function.name === "delegate"), false);
+});

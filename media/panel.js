@@ -2495,6 +2495,7 @@
       read_file: "Couldn't read the file",
       search: "A search failed",
       find_files: "A file search failed",
+      delegate: "A subagent didn't finish",
     });
     return map[String(item?.name || "")] || "A step failed";
   }

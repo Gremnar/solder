@@ -32,7 +32,7 @@
   const STATES = ["idle", "thinking", "reading", "searching", "writing", "waiting", "done", "error", "sleeping"];
   /** What each tool looks like, while it runs. A tool not here is read as looking at something. */
   const DOING = /** @type {Record<string, string>} */ ({ read_file: "reading", symbols: "reading", changes: "reading", problems: "reading",
-    search: "searching", find_files: "searching", edit_file: "writing", write_file: "writing", move_item: "writing", remove_item: "writing" });
+    search: "searching", find_files: "searching", delegate: "searching", edit_file: "writing", write_file: "writing", move_item: "writing", remove_item: "writing" });
   /** Solid at the corner, thinner away from it: a pixel is drawn where the corner's strength beats its place in this pattern. */
   const BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 

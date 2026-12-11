@@ -635,7 +635,7 @@ function toCall(value) {
   const key = NAME_KEYS.find((k) => typeof value[k] === "string");
   if (!key) return { call: null, problem: "it didn't say which tool to use" };
   const name = canonical(value[key]);
-  if (!Object.hasOwn(TOOLS, name)) return { call: null, problem: `there's no tool called '${value[key]}'`, unknown: String(value[key]) };
+  if (name === "delegate" || !Object.hasOwn(TOOLS, name)) return { call: null, problem: `there's no tool called '${value[key]}'`, unknown: String(value[key]) };
   let args = ARGUMENT_KEYS.map((k) => value[k]).find((v) => v !== undefined && v !== "");
   if (typeof args === "string") { try { args = decode(args); } catch { args = undefined; } }
   if (!args || typeof args !== "object" || Array.isArray(args)) {

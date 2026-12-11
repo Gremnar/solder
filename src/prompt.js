@@ -44,15 +44,28 @@ function skillLines(skills) {
   return skills.map((skill) => `- ${skill.name} (${skill.path})${skill.when ? `: ${skill.when}` : ""}`).join("\n");
 }
 
+/** Added to # How to work only when the delegate tool is offered (never inside child subagents). */
+const DELEGATE_RULE = '- For audits, security/bug sweeps, broad exploration, or reading 4+ files across multiple folders, delegate the work \
+to parallel delegate (mode "read") calls instead of reading those files here—scouts run in isolated offloaded contexts and return \
+only concise summaries so bulk file contents never fill this chat. For 1–3 known files, quick symbol lookups, or small edits, call \
+read_file/search/symbols/edit_file directly—never delegate a single read or trivial change. Use delegate (mode "edit") only for \
+self-contained multi-file edits with explicit, disjoint paths.';
+
+const DELEGATE_RULE_READ_ONLY = "- For audits, security/bug sweeps, broad exploration, or reading 4+ files across multiple folders, \
+delegate the work to parallel delegate calls instead of reading those files here—scouts run in isolated offloaded contexts and \
+return only concise summaries so bulk file contents never fill this chat. For 1–3 known files or quick symbol lookups, call \
+read_file/search/symbols directly—never delegate a single read.";
+
 /**
  * The system message. Kept free of per-chat IDs (such as the per-chat scratch path, which goes with the first user
  * message via CONTEXT.scratch) so chats in the same workspace share a byte-identical prefix and /fork inherits a warm cache.
  * @param {{workspace: string, folders?: string[], os?: string, instructions?: {path: string, text: string}[], rules?: string,
- *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string, readOnly?: boolean, scratchFolder?: string}} context
+ *          docs?: {path: string, about?: string}[], skills?: {name: string, path: string, when: string}[], skillsFolder?: string,
+ *          readOnly?: boolean, scratchFolder?: string, allowDelegate?: boolean, subagentPrompt?: string}} context
  *   skills: the skills to offer; skillsFolder: where a new one is saved ("" when the user can't add skills);
  *   readOnly: Solder's read-only mode (the tools that change files are left out)
  */
-function systemPrompt({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false }) {
+function systemPrompt({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false, allowDelegate = true, subagentPrompt = "" }) {
   if (readOnly) skillsFolder = "";
   const several = folders.length > 1;
   const facts = [several
@@ -65,7 +78,10 @@ when the user's message names one, otherwise to this folder, or a full path; sea
     "- Each of the user's messages starts with their local date and time."];
   if (!instructions.length) facts.push(`- There's no project instructions file (AGENTS.md) at the ${several ? "top of any workspace folder" : "workspace root"}, so \
 don't look for one. One in a subfolder is added to your first read there.`);
-  let text = RULES + (readOnly ? "\n\n" + READ_ONLY_MODE : "") + "\n\n# The workspace\n" + facts.join("\n");
+  const coreRules = allowDelegate
+    ? RULES.replace("\n\n# How to answer", `\n${readOnly ? DELEGATE_RULE_READ_ONLY : DELEGATE_RULE}\n\n# How to answer`)
+    : RULES;
+  let text = coreRules + (subagentPrompt ? "\n\n" + subagentPrompt : "") + (readOnly ? "\n\n" + READ_ONLY_MODE : "") + "\n\n# The workspace\n" + facts.join("\n");
   for (const file of instructions) {
     text += `\n\n# Project instructions (${file.path})\n${file.text.trim()}`;
   }
@@ -141,10 +157,16 @@ const TOOLS = {
   problems: ["Current VS Code diagnostics (errors and warnings) for one file or the workspace.", {
     path: { type: "string", description: "Limit to one file." },
   }, []],
+  delegate: ["Delegate a slice to an isolated subagent. Required for audits, sweeps, or 4+ files across folders (never 1–3 known files or single reads). Call in parallel.", {
+    role: { type: "string", description: "Short label." },
+    task: { type: "string", description: "Goal, scope and output (cite path:line)." },
+    mode: { type: "string", enum: ["read", "edit"], description: "read (default, research) or edit (scoped changes)." },
+    paths: { type: "array", items: { type: "string" }, description: "Edit mode: disjoint owned files or folders." },
+  }, ["role", "task"]],
 };
 
-/** Tools that only look: more of them fit in one reply, and one failing doesn't stop the rest. */
-const READ_ONLY = new Set(["read_file", "symbols", "search", "find_files", "changes", "problems"]);
+/** Tools available in read-only mode (delegate enforces mode: "read" when read-only is active). */
+const READ_ONLY = new Set(["read_file", "symbols", "search", "find_files", "changes", "problems", "delegate"]);
 
 /** The tools that change files: left out in read-only mode. */
 const CHANGES = Object.keys(TOOLS).filter((name) => !READ_ONLY.has(name));
@@ -159,22 +181,28 @@ can make it, or turn on changes with Enable tools at the top of Solder's panel a
  * The tools array, in a fixed order; only those that look in read-only mode. search's docs argument goes only when
  * the user has docs folders, and changes goes only when the workspace is in a git repository (both are resent with
  * every request and mean nothing without them).
- * @param {boolean} [readOnly] @param {boolean} [hasDocs] @param {boolean} [hasGit]
+ * @param {boolean} [readOnly] @param {boolean} [hasDocs] @param {boolean} [hasGit] @param {boolean} [allowDelegate]
  */
-function toolDefinitions(readOnly = false, hasDocs = true, hasGit = true) {
+function toolDefinitions(readOnly = false, hasDocs = true, hasGit = true, allowDelegate = true) {
   return Object.entries(TOOLS)
-    .filter(([name]) => (!readOnly || READ_ONLY.has(name)) && (hasGit || name !== "changes"))
+    .filter(([name]) => (!readOnly || READ_ONLY.has(name)) && (hasGit || name !== "changes") && (allowDelegate || name !== "delegate"))
     .map(([name, [description, properties, required]]) => ({
       type: "function",
-      function: { name, description, parameters: { type: "object", properties: withoutDocs(name, properties, hasDocs), required } },
+      function: { name, description, parameters: { type: "object", properties: toolProperties(name, properties, hasDocs, readOnly), required } },
     }));
 }
 
-/** A tool's arguments, less search's docs when there are no docs folders. @param {string} name @param {any} properties @param {boolean} hasDocs */
-function withoutDocs(name, properties, hasDocs) {
-  if (hasDocs || name !== "search") return properties;
-  const { docs, ...rest } = properties;
-  return rest;
+/** A tool's arguments filtered for context (omits search.docs with no docs, and edit args on delegate in read-only mode). */
+function toolProperties(/** @type {string} */ name, /** @type {any} */ properties, /** @type {boolean} */ hasDocs, /** @type {boolean} */ readOnly) {
+  if (!hasDocs && name === "search") {
+    const { docs, ...rest } = properties;
+    return rest;
+  }
+  if (readOnly && name === "delegate") {
+    const { mode, paths, ...rest } = properties;
+    return rest;
+  }
+  return properties;
 }
 
 /** "a", "a and b", "a, b and c". @param {string[]} items */
@@ -578,6 +606,42 @@ don't need to look at my workspace unless I point you at something. When you hav
 and ask what to change. Save it only once I say it's right.",
 };
 
+/** Fixed model-facing instructions and boundary messages for delegated subagents (all first-person safe). */
+const SUBAGENT = {
+  readSystem: "# Subagent role\nYou are a focused read-only subagent helping a parent coding agent. You cannot modify files or \
+spawn subagents, and files outside the workspace, scratch or configured docs/skills folders aren't accessible (note them if relevant). \
+Inspect only what the task needs, batch reads and searches together, and finish with a concise, factual report citing path:line \
+for every claim and listing the files checked.",
+  readAssist: (/** @type {string} */ role, /** @type {string} */ task) =>
+    `This is a focused read-only subtask (${role}). Only files inside my workspace, scratch, docs and skills folders are accessible \
+here; if anything outside would matter, just note its path. Batch lookups together, read only what's needed, and finish with a \
+concise, factual report citing path:line for findings and listing the files checked.\n\nTask:\n${task}`,
+  editSystem: (/** @type {string[]} */ owned) =>
+    `# Subagent role\nYou are a focused editing subagent helping a parent coding agent. Modify only paths within your assigned \
+scope: ${owned.join(", ")}. You cannot delete files, spawn subagents, or make changes requiring extra approval (outside the \
+workspace, .git, .vscode, or rules/config files)—report those back instead. Read before editing, match local style, make the \
+smallest clean change, fix any new problems you cause, and reply with a concise summary of changed files and any blockers.`,
+  needsPaths: 'delegate with mode "edit" needs a non-empty paths list naming the disjoint files or folders it may modify.',
+  badMode: 'delegate\'s mode must be "read" or "edit".',
+  noRecursion: "Not run: subagents can't spawn other subagents. Finish with your direct tools and report back.",
+  disabled: "Not run: subagents aren't available in this chat.",
+  outsideScope: (/** @type {string} */ target, /** @type {string[]} */ owned) =>
+    `Not run: ${target} is outside this subagent's assigned write scope (${owned.join(", ")}). Report the needed change back to the parent.`,
+  needsParentApproval: (/** @type {string} */ target, /** @type {string} */ reason) =>
+    `Not run: ${target} requires direct approval (${reason}). Leave it alone and report it back to the parent.`,
+  noRemove: "Not run: subagents can't delete files or folders. Report the needed deletion back to the parent.",
+  invalidScope: (/** @type {string} */ raw) =>
+    `delegate's path "${raw}" isn't a valid writable path inside the workspace or this chat's scratch folder.`,
+  cappedNote: (/** @type {number} */ steps) =>
+    `(Reached the ${steps}-step subagent limit; partial findings or status follow.)`,
+  timeout: (/** @type {number} */ seconds) =>
+    `(Subagent timed out after ${seconds}s; partial progress follows.)`,
+  emptyReply: "(The subagent finished without a written summary.)",
+  noChanges: "No files changed.",
+  unavailable: "No model is available to run this subagent.",
+  stopped: "Stopped before the subagent finished.",
+};
+
 /** "(Wednesday, 4 November 2026, 14:05)": what each user message starts with. @param {Date} [now] */
 function timeNote(now = new Date()) {
   const day = now.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
@@ -640,10 +704,10 @@ const MESSAGE_LEAD = "Here's my message:";
  */
 function assistSetup({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false, hasGit = true, scratchFolder = "" }) {
   if (readOnly) { skillsFolder = ""; scratchFolder = ""; }
-  const lines = Object.entries(TOOLS).filter(([name]) => (!readOnly || READ_ONLY.has(name)) && (hasGit || name !== "changes")).map(([name, [description, properties, required]]) => {
+  const lines = Object.entries(TOOLS).filter(([name]) => name !== "delegate" && (!readOnly || READ_ONLY.has(name)) && (hasGit || name !== "changes")).map(([name, [description, properties, required]]) => {
     // Each argument as the Tool lane's definitions give it: its name, whether it's needed, what kind of value it
     // takes and what it means. Names alone left the meaning to be guessed (what glob covers, what docs does).
-    const args = Object.entries(/** @type {Record<string, any>} */ (withoutDocs(name, properties, docs.length > 0))).map(([arg, schema]) => {
+    const args = Object.entries(/** @type {Record<string, any>} */ (toolProperties(name, properties, docs.length > 0, readOnly))).map(([arg, schema]) => {
       const kind = schema.enum ? schema.enum.join(" or ") : schema.type === "boolean" ? "true or false" : schema.type === "integer" ? "a whole number" : "";
       const notes = [/** @type {string[]} */ (required).includes(arg) ? "" : "optional", kind].filter(Boolean).join(", ");
       return `  - ${arg}${notes ? ` (${notes})` : ""}: ${assistText(schema.description)}`;
@@ -759,4 +823,4 @@ const PROBE = {
   canary: "WREN-12",
 };
 
-module.exports = { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };
+module.exports = { RULES, DELEGATE_RULE, DELEGATE_RULE_READ_ONLY, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };

@@ -2281,7 +2281,7 @@ class WorkspaceTools {
 
   /** Keep the file's text from before a change. @returns {Promise<string>} the backup's path */
   async backup(/** @type {any} */ chat, /** @type {any} */ file, /** @type {string} */ text) {
-    const folder = path.join(this.backupsRoot(), chat.id);
+    const folder = path.join(this.backupsRoot(), chat.backupChatId || chat.id);
     this.pruneSoon();
     fs.mkdirSync(folder, { recursive: true });
     // Made only if no file has that name ("wx"): two files of the same name never share one backup.
@@ -2374,7 +2374,7 @@ class WorkspaceTools {
     // Only a copy that fits under the storage limit: one over it would be pruned straight away, after the delete.
     const limit = Math.max(0.1, Number(solderSettings().get("storageLimitGB", 5)) || 5) * 1024 ** 3;
     if (bytes <= Math.min(MAX_REMOVE_BACKUP_BYTES, limit * 0.5) && files <= MAX_REMOVE_BACKUP_FILES) {
-      const store = path.join(this.backupsRoot(), chat.id);
+      const store = path.join(this.backupsRoot(), chat.backupChatId || chat.id);
       this.pruneSoon();
       fs.mkdirSync(store, { recursive: true });
       do backup = backupPath(store, target.full); while (fs.existsSync(backup));

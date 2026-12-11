@@ -7,9 +7,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "2599ae50b2cb7f23";
+const PINNED = "da9a57de613f44b4";
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
@@ -39,6 +39,16 @@ const RESULT_SAMPLES = {
   noProblems: [[""], ["a.js"]], alsoText: [["total"]], pastEnd: [["a.js", 18], ["b.js", 1]], changedOnDisk: [["a.js"]], notChecked: [["src/x.ts"]], notReported: [["src/x.ps1"]], notSaved: [["a.js"]], notWritable: [["a.js"]], sameContent: [["a.js"]], moveExists: [["b.js"]], moveUnsaved: [["a.js"]], moveMentions: [["old-helpers", ["src/app.js:1: require('./old-helpers')"]]], moved: [[false, "a.js", "lib/a.js", null], [true, "src", "backup/src", 12]], moreProblems: [[4]], removeNoTrash: [["big"]], removed: [["a.js", null], ["src", 1], ["src", 1200]],
 };
 
+const SUBAGENT_SAMPLES = {
+  readAssist: [["Auth audit", "Check src/auth."]],
+  editSystem: [[["src/a.js", "src/b.js"]]],
+  outsideScope: [["src/other.js", ["src/a.js"]]],
+  needsParentApproval: [[".git/config", "Protected."]],
+  invalidScope: [["../escape"]],
+  cappedNote: [[12]],
+  timeout: [[240]],
+};
+
 /** @param {Record<string, any>} group @param {Record<string, any[][]>} samples @param {string} name */
 function filled(group, samples, name) {
   /** @type {Record<string, string>} */
@@ -66,6 +76,9 @@ function everything() {
     readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
     tools: toolDefinitions(),
     readOnlyTools: toolDefinitions(true),
+    noDelegateTools: toolDefinitions(false, true, true, false),
+    noDelegateSystem: systemPrompt({ workspace: "C:\\work", allowDelegate: false, subagentPrompt: SUBAGENT.readSystem }),
+    subagent: filled(SUBAGENT, SUBAGENT_SAMPLES, "SUBAGENT"),
     starters: STARTERS,
     workflows: [WORKFLOWS.planTask("TASK"), WORKFLOWS.planChat, WORKFLOWS.reviewBase("main"), WORKFLOWS.reviewFork(""), WORKFLOWS.reviewFork("main")],
     context: [CONTEXT.workingIn("src"), CONTEXT.openFile("a.js"), CONTEXT.selected("a.js", 1, 2, "js", "X", "```"), CONTEXT.cutShort, CONTEXT.undid("a.js", "Edited a.js"),
@@ -93,7 +106,7 @@ test("the model-facing texts match the pinned fingerprint", () => {
 test("the tools: a fixed order, every argument described and typed, required ones defined", () => {
   const definitions = toolDefinitions();
   assert.deepEqual(definitions.map((d) => d.function.name),
-    ["read_file", "symbols", "search", "find_files", "changes", "edit_file", "write_file", "move_item", "remove_item", "problems"]);
+    ["read_file", "symbols", "search", "find_files", "changes", "edit_file", "write_file", "move_item", "remove_item", "problems", "delegate"]);
   assert.deepEqual(toolDefinitions(), definitions, "the same every time");
   for (const { type, function: fn } of definitions) {
     assert.equal(type, "function");
@@ -130,7 +143,9 @@ test("the system prompt is stable: no time, instructions and rules only when giv
   const plain = systemPrompt({ workspace: "C:\\work" });
   assert.equal(systemPrompt({ workspace: "C:\\work" }), plain);
   assert.equal(systemPrompt({ workspace: "C:\\work", scratchFolder: "C:\\Scratch\\c1" }), plain, "per-chat scratch path never enters systemPrompt");
-  assert.ok(plain.startsWith(RULES));
+  assert.ok(plain.startsWith(RULES.split("\n\n# How to answer")[0]));
+  assert.match(plain, /parallel delegate/);
+  assert.doesNotMatch(systemPrompt({ workspace: "C:\\work", allowDelegate: false }), /parallel delegate/);
   assert.doesNotMatch(plain, /\d{1,2}:\d{2}|20\d\d/, "no time or date in it");
   assert.doesNotMatch(plain, /Project instructions|The user's rules/);
   assert.match(plain, /There's no project instructions file/, "so the model doesn't go looking for one");
@@ -189,7 +204,7 @@ test("the Assist lane's texts match their own pinned fingerprint", () => {
 
 test("every shared text, as the Assist lane says it, is in first person: none says \"the user\"", () => {
   const all = everything();
-  const texts = [...Object.values(all.texts), ...Object.values(all.results), ...all.context,
+  const texts = [...Object.values(all.texts), ...Object.values(all.results), ...Object.values(all.subagent), ...all.context,
     ...Object.values(toolDefinitions()).map((/** @type {any} */ d) => d.function.description)];
   const left = texts.map((t) => assistText(String(t))).filter((t) => /the user/i.test(t));
   assert.deepEqual(left, []);

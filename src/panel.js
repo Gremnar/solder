@@ -18,8 +18,9 @@ const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel,
 const { PreviewHost } = require("./preview-host.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { PathLock, RunRegistry } = require("./runs.js");
+const { SubagentPool, runSubagent } = require("./subagents.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
-const { systemPrompt, toolDefinitions, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
+const { systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
@@ -174,6 +175,10 @@ class SolderPanel {
     }
     /** Active per-chat runs keyed by chat id (Tool-lane runs capped at MAX_CONCURRENT_RUNS; Assist runs uncapped). */
     this.runs = new RunRegistry({ maxRuns: MAX_CONCURRENT_RUNS });
+    /** Shared abort-aware queues for ephemeral delegated subagents (Assist scouts + Tool-lane workers). */
+    this.subagents = new SubagentPool();
+    /** Active delegated child runs keyed by synthetic `sub_*` id (stopped on dispose; separate from chat list cap). @type {Map<string, any>} */
+    this.childRuns = new Map();
     /** Serializes overlapping mutating file calls (and Undo) across concurrent runs while leaving reads parallel. */
     this.pathLock = new PathLock();
     /** @type {vscode.WebviewView | null} */
@@ -278,7 +283,7 @@ class SolderPanel {
         throw error;
       }
     };
-    this.tools.pauseEmbedding = () => this.runs.countedSize() > 0;
+    this.tools.pauseEmbedding = () => this.runs.countedSize() > 0 || [...this.childRuns.values()].some((c) => c.counted);
     this.tools.isExhausted = () => !!this.credits && this.credits.remaining === 0;
     this.tools.onDocsLog = (/** @type {string} */ line) => this.log.write(line);
     // A big embedding run waits in Settings → Docs / RAG, where Start is: said once, with the way there.
@@ -369,6 +374,8 @@ class SolderPanel {
       dispose: () => {
         clearTimeout(timer);
         this.runs.stopAll();
+        for (const child of this.childRuns.values()) { try { child.engine?.stop?.(); } catch { /* best effort */ } }
+        this.childRuns.clear();
         this._clearLiveTimer();
         if (this._clipboard?.timer) { clearTimeout(this._clipboard.timer); this._clipboard = null; }
         this.settingsScreen.close();
@@ -528,6 +535,113 @@ class SolderPanel {
     return this.runs.get(id) ?? null;
   }
 
+  /** Execute a `delegate` tool call as an isolated non-interactive subagent (read Assist-first, edit scoped Tool-lane). */
+  async runSubagentFor(/** @type {any} */ run, /** @type {any} */ args, /** @type {any} */ ctx) {
+    const parentChat = ctx?.chat || run?.chat || this.chat;
+    const settings = this.settings();
+    const currentModel = String((settings.modelLocked ? settings.model : parentChat.model || settings.model) || "");
+    const assistModel = settings.modelLocked ? "" : (this.laneTarget(currentModel, "assist", settings) || "");
+    const toolModel = currentModel && laneOf(currentModel, settings) === "tool"
+      ? currentModel
+      : (settings.modelLocked ? currentModel : (this.laneTarget(currentModel, "tool", settings) || currentModel));
+    let turnReadOnly = false;
+    for (let i = (parentChat.messages?.length || 0) - 1; i >= 0; i--) {
+      const m = parentChat.messages[i];
+      if (m.role === "user" && !m.meta?.resume) { turnReadOnly = !!m.meta?.readOnlyTurn; break; }
+    }
+    const callId = ctx?.callId || "";
+    if (run && callId) run.subagents ??= new Map();
+    let lastPosted = 0;
+    /** @type {any} */
+    let progressTimer = null;
+    const flushProgress = () => {
+      progressTimer = null;
+      lastPosted = Date.now();
+      this._itemsGen++;
+      if (this.chat?.id === run?.id) this.post();
+    };
+    const baseTools = this.toolsFor(parentChat, run?.tools?.attached || []);
+    try {
+      return await runSubagent({
+        args,
+        parentChat,
+        parentSignal: ctx?.signal,
+        baseTools,
+        pathLock: this.pathLock,
+        pool: this.subagents,
+        readOnly: readOnly(),
+        turnReadOnly,
+        assistModel,
+        toolModel,
+        newChat: () => Engine.newChat(),
+        createEngine: ({ lane, mode, shownScope, subTools, maxRounds, onEvent }) => new Engine({
+          client: { reply: (/** @type {any} */ request) => this.client().reply(request) },
+          host: {
+            systemPrompt: async (/** @type {any} */ c) => systemPrompt({
+              ...this.promptContext(c),
+              readOnly: mode === "read" || readOnly(),
+              allowDelegate: false,
+              subagentPrompt: mode === "edit" ? SUBAGENT.editSystem(shownScope) : SUBAGENT.readSystem,
+            }),
+            assistContext: async (/** @type {any} */ c) => ({ ...this.promptContext(c), readOnly: true, scratchFolder: "" }),
+            runTool: (/** @type {string} */ n, /** @type {any} */ a, /** @type {any} */ c) => subTools.run(n, a, c),
+            settleEdits: (/** @type {string} */ group) => subTools.settleEdits(group),
+            needsApproval: () => null,
+            save: async () => {},
+            imageUrl: () => "",
+          },
+          settings: () => ({
+            ...this.settings(),
+            readOnly: mode === "read" || readOnly(),
+            allowDelegate: false,
+            isSubagent: true,
+            maxRounds,
+            assistMaxRounds: maxRounds,
+          }),
+          onEvent: (event) => {
+            this.log.event({ ...event, subagent: true, parent: parentChat.id, lane });
+            if (event.type === "usage" && event.credits) {
+              this.credits = event.credits;
+              this.updateStatusBar();
+            }
+            onEvent(event);
+          },
+        }),
+        onRegister: (entry) => {
+          this.childRuns.set(entry.id, entry);
+          if (entry.counted) {
+            this.cacheDiscount?.resetStretch();
+            for (const active of this.runs.values()) if (active.counted) active.billedOverlap = true;
+          }
+          return () => { this.childRuns.delete(entry.id); };
+        },
+        onProgress: ({ role, mode, lane, steps, detail, since }) => {
+          if (!run || !callId) return;
+          const tag = mode === "edit" ? "[edit] " : "";
+          const laneHint = mode === "read" ? ` · ${lane}` : "";
+          const stepHint = steps > 0 ? ` · step ${steps}` : "";
+          const tail = detail ? ` · ${detail.length > 52 ? detail.slice(0, 51) + "…" : detail}` : "";
+          run.subagents.set(callId, { label: `delegate ${tag}${role}${laneHint}${stepHint}${tail}`, since });
+          const wait = 150 - (Date.now() - lastPosted);
+          if (wait <= 0) { if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; } flushProgress(); }
+          else if (!progressTimer) { progressTimer = setTimeout(flushProgress, wait); progressTimer.unref?.(); }
+        },
+        onFileChanged: (fullPath, shown) => {
+          this.preview.onFileChanged(fullPath, {
+            bySolder: true,
+            shown,
+            roots: this.previewRootsFor(fullPath, parentChat.id),
+            autoOpen: false,
+          }).catch(() => {});
+        },
+      });
+    } finally {
+      if (progressTimer) clearTimeout(progressTimer);
+      if (run?.subagents && callId) run.subagents.delete(callId);
+      if (this.chat?.id === parentChat.id) this.updateStatusBar();
+    }
+  }
+
   host(/** @type {any} */ run = null) {
     const tools = run?.tools || this.tools;
     return {
@@ -535,6 +649,7 @@ class SolderPanel {
       // The same facts, for an Assist model's introduction (which says them in its own words).
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
+        if (name === "delegate") return await this.runSubagentFor(run, args, ctx);
         const locks = tools.lockPaths(name, args);
         const res = await this.pathLock.withPaths(locks, () => tools.run(name, args, ctx));
         if ((name === "write_file" || name === "edit_file") && res && !res.failed && res.change?.path) {
@@ -2707,8 +2822,14 @@ class SolderPanel {
       case "undoTask": return this.undoTask(Number(message.at));
       case "reviewTask": return this.reviewTask(Number(message.at));
       case "review": {
-        const change = this.change(message.id);
-        if (change) await this.tools.review(change);
+        const toolMsg = this.chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === message.id);
+        const list = this.messageChanges(toolMsg);
+        if (Array.isArray(toolMsg?.meta?.changes) && list.length) {
+          const entries = netChanges(list.map((entry) => entry.change));
+          if (entries.length) await this.tools.reviewAll(entries, `Solder: ${toolMsg.meta.summary || "Subagent changes"}`);
+        } else if (toolMsg?.meta?.change) {
+          await this.tools.review(toolMsg.meta.change);
+        }
         return;
       }
       case "openFile": return this.openFile(message.path, message.line);
@@ -3471,13 +3592,40 @@ class SolderPanel {
     return this.chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id)?.meta?.change ?? null;
   }
 
+  /** Expand not-yet-undone change record(s) recorded on a direct tool call or a delegated edit subagent step. @param {any} message */
+  messageChanges(message) {
+    if (!message || message.role !== "tool" || !message.meta || message.meta.undone) return [];
+    if (Array.isArray(message.meta.changes)) {
+      return message.meta.changes
+        .filter((/** @type {any} */ c) => c && c.path && !c.undone)
+        .map((/** @type {any} */ c) => ({
+          change: c,
+          summary: c.summary || c.shown || message.meta.summary,
+          markUndone: () => {
+            c.undone = true;
+            if (message.meta.changes.every((/** @type {any} */ entry) => !entry?.path || entry.undone)) message.meta.undone = true;
+          },
+        }));
+    }
+    if (message.meta.change?.path) {
+      return [{ change: message.meta.change, summary: message.meta.summary, markUndone: () => { message.meta.undone = true; } }];
+    }
+    return [];
+  }
+
   /** @param {string} id */
   async undo(id) {
     const chat = this.chat;
     if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat: undo this once it's done, or press Stop first."); return; }
     const message = chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id);
-    const change = message?.meta?.change;
-    if (!change || message.meta.undone) return;
+    if (!message || message.meta?.undone) return;
+    if (Array.isArray(message.meta?.changes)) {
+      const items = this.messageChanges(message).reverse();
+      if (items.length) await this.undoEntries(chat, items, "this subagent");
+      return;
+    }
+    const change = message.meta?.change;
+    if (!change) return;
     const status = this.tools.undoStatus(change);
     let force = false;
     if (status) {
@@ -3523,13 +3671,19 @@ class SolderPanel {
     if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat: undo a task's changes once it's done, or press Stop first."); return; }
     const first = chat.messages[start];
     if (!first || first.role !== "user") return;
-    const changed = this.taskMessages(start).filter((/** @type {any} */ m) => m.role === "tool" && m.meta?.change && !m.meta.undone).reverse();
+    const changed = this.taskMessages(start).flatMap((/** @type {any} */ m) => this.messageChanges(m)).reverse();
     if (!changed.length) return;
-    // Check only the newest change per file in this task: earlier edits to the same file unwind in order after it.
+    await this.undoEntries(chat, changed, "this task");
+  }
+
+  /** Prompt once for a newest-first batch of change entries (a task or a multi-file edit subagent) and unwind under `pathLock`.
+   *  @param {any} chat @param {Array<{change: any, summary: string, markUndone: () => void}>} changed @param {string} scopeLabel */
+  async undoEntries(chat, changed, scopeLabel) {
+    // Check only the newest change per file: earlier edits to the same file unwind in order after it.
     /** @type {Map<string, {shown: string, status: "" | "signed" | "changed" | "exists"}>} */
     const perFile = new Map();
-    for (const message of changed) {
-      const c = message.meta.change;
+    for (const item of changed) {
+      const c = item.change;
       const key = path.resolve(c.path).toLowerCase();
       if (!perFile.has(key)) perFile.set(key, { shown: c.shown, status: this.tools.undoStatus(c) });
     }
@@ -3545,30 +3699,31 @@ class SolderPanel {
     const listText = lines.slice(0, 12).join("\n") + (lines.length > 12 ? `\nand ${lines.length - 12} more` : "");
     let force = false;
     let queue = changed;
+    const noun = changed.length === 1 ? "1 change" : `all ${changed.length} changes`;
     if (!altered.length) {
-      const pick = await vscode.window.showWarningMessage(`Undo all ${changed.length} changes this task made?`,
+      const pick = await vscode.window.showWarningMessage(`Undo ${noun} ${scopeLabel} made?`,
         { modal: true, detail: listText }, "Undo all");
       if (pick !== "Undo all") return;
     } else {
-      const detail = `Some files changed since this task (undoing them overwrites later edits or signing):\n\n${listText}`;
+      const detail = `Some files changed since ${scopeLabel} (undoing them overwrites later edits or signing):\n\n${listText}`;
       const buttons = unchangedKeys.size ? ["Undo all anyway", "Undo unchanged only"] : ["Undo all anyway"];
-      const pick = await vscode.window.showWarningMessage(`Undo all ${changed.length} changes this task made?`,
+      const pick = await vscode.window.showWarningMessage(`Undo ${noun} ${scopeLabel} made?`,
         { modal: true, detail }, ...buttons);
       if (pick === "Undo all anyway") force = true;
-      else if (pick === "Undo unchanged only") queue = changed.filter((/** @type {any} */ m) => unchangedKeys.has(path.resolve(m.meta.change.path).toLowerCase()));
+      else if (pick === "Undo unchanged only") queue = changed.filter((item) => unchangedKeys.has(path.resolve(item.change.path).toLowerCase()));
       else return;
     }
     if (this.isChatBusy(chat.id)) return;
     let done = 0;
     let problem = "";
-    for (const message of queue) {
-      const change = message.meta.change;
+    for (const item of queue) {
+      const change = item.change;
       const locks = [change?.path, change?.from].filter(Boolean);
       try { await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force })); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
       if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
-      message.meta.undone = true;
+      item.markUndone();
       // The model is told with your next message, so it doesn't build on changes that are gone.
-      chat.notes = [...(chat.notes || []), CONTEXT.undid(change.shown, message.meta.summary)];
+      chat.notes = [...(chat.notes || []), CONTEXT.undid(change.shown, item.summary)];
       done++;
     }
     if (done) this._itemsGen++;
@@ -3585,7 +3740,7 @@ class SolderPanel {
   async reviewTask(start) {
     const first = this.chat.messages[start];
     if (!first || first.role !== "user") return;
-    const changes = this.taskMessages(start).filter((/** @type {any} */ m) => m.role === "tool" && m.meta?.change && !m.meta.undone).map((/** @type {any} */ m) => m.meta.change);
+    const changes = this.taskMessages(start).flatMap((/** @type {any} */ m) => this.messageChanges(m)).map((item) => item.change);
     const entries = netChanges(changes);
     if (!entries.length) { vscode.window.showInformationMessage("Solder: this task left nothing changed."); return; }
     try {
@@ -3995,9 +4150,15 @@ class SolderPanel {
         const step = steps.get(message.tool_call_id);
         if (!step) continue;
         const meta = message.meta || {};
+        const subChanges = Array.isArray(meta.changes) ? meta.changes : null;
+        const subRemaining = subChanges ? subChanges.filter((/** @type {any} */ c) => c?.path && !c.undone).length : 0;
         Object.assign(step, { pending: false, summary: meta.summary, failed: !!meta.failed,
           hasOutput: !!message.content,
-          change: !!meta.change, created: !!meta.change?.created, removed: !!meta.change?.removed, noDiff: !!(meta.change?.removed || meta.change?.moved || meta.change?.copied), undone: !!meta.undone,
+          change: !!(meta.change || (subChanges && subChanges.length)),
+          changeCount: subChanges ? subRemaining : (meta.change && !meta.undone ? 1 : 0),
+          created: !!meta.change?.created, removed: !!meta.change?.removed,
+          noDiff: subChanges ? false : !!(meta.change?.removed || meta.change?.moved || meta.change?.copied),
+          undone: subChanges ? subRemaining === 0 : !!meta.undone,
           previewable: !meta.failed && !meta.undone && !meta.change?.removed && (step.name === "write_file" || step.name === "edit_file") && isPreviewablePath(meta.change?.shown || step.path),
           steer: meta.steer || "",
           ms: typeof meta.ms === "number" ? meta.ms : null });
@@ -4009,8 +4170,15 @@ class SolderPanel {
     const activeRun = this.runs.get(this.chat.id);
     for (const step of steps.values()) {
       if (!step.pending) continue;
-      step.running = !!activeRun && step.id === activeRun.running;
-      if (step.running) step.since = activeRun.runningSince; // the panel shows a clock on it
+      const sub = activeRun?.subagents?.get(step.id);
+      if (sub) {
+        step.running = true;
+        step.label = sub.label;
+        step.since = sub.since;
+      } else {
+        step.running = !!activeRun && step.id === activeRun.running;
+        if (step.running) step.since = activeRun.runningSince; // the panel shows a clock on it
+      }
     }
     // The turn that's running in this chat now (none when it's idle, even if other chats are working).
     const running = activeRun ? turn : -2;
@@ -4034,7 +4202,7 @@ class SolderPanel {
       const folded = inner.filter((item) => item.kind === "step");
       items.push(...segment.slice(0, head));
       if (folded.length) {
-        const changes = folded.filter((item) => item.change && !item.undone).length;
+        const changes = folded.reduce((sum, item) => sum + (typeof item.changeCount === "number" ? item.changeCount : (item.change && !item.undone ? 1 : 0)), 0);
         items.push({ kind: "fold", id: "t" + at, items: inner, steps: folded.length, changes,
           failed: folded.filter((item) => item.failed).length,
           // How long the turn worked, start to finish (Resumes included, waits for your approval left out). A chat from
@@ -4142,7 +4310,7 @@ function draftingLabel(/** @type {{name: string, chars: number, path: string}[]}
   const last = calls[calls.length - 1];
   if (!last) return "Thinking…";
   const size = last.chars >= 1024 ? `${(last.chars / 1024).toFixed(1)} KB` : `${last.chars} characters`;
-  const what = { write_file: "Writing", edit_file: "Editing", move_item: "Moving", remove_item: "Removing" }[last.name] || "Preparing";
+  const what = { write_file: "Writing", edit_file: "Editing", move_item: "Moving", remove_item: "Removing", delegate: "Delegating" }[last.name] || "Preparing";
   const target = last.path ? last.path.split(/[\\/]/).slice(-2).join("/") : last.name || "a step";
   const more = calls.length > 1 ? ` (step ${calls.length})` : "";
   return `${what} ${target}${more} · ${size} so far`;
