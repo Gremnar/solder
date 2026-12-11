@@ -152,8 +152,8 @@ async function main() {
       const told = [];
       const quiet = stub(own.window, "showInformationMessage", async (text) => { told.push(String(text)); return undefined; });
       const asked2 = [];
-      const realAsk = panel.engine.ask;
-      panel.engine.ask = async (chat, text, extra) => { asked2.push({ text, extra }); };
+      const realCreate = panel.createEngine;
+      panel.createEngine = () => ({ ask: async (chat, text, extra) => { asked2.push({ text, extra }); }, steers: [], stop() {} });
       try {
         const dir = path.join(T, "attach");
         fs.mkdirSync(dir, { recursive: true });
@@ -203,7 +203,7 @@ async function main() {
           && posted.some((m) => m.type === "editText" && m.text === "What went wrong?"), [panel.attachments.length, posted.filter((m) => m.type === "editText")]);
         panel.attachments = [];
       } finally {
-        panel.engine.ask = realAsk;
+        panel.createEngine = realCreate;
         quiet?.();
       }
     }

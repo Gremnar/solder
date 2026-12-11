@@ -1097,8 +1097,8 @@
     const hasServerHidden = typeof state.chat.itemsHidden === "number";
     const serverHidden = hasServerHidden ? Math.max(0, state.chat.itemsHidden) : 0;
     const coreSig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${serverHidden}|${busy ? 1 : 0}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${welcomeKey}|${transcriptExtra}`;
-    const statusText = busy ? state.status || "" : "";
-    const sig = `${coreSig}|${statusText}`;
+    const statusText = busy ? formatLiveStatus(state) : "";
+    const sig = `${coreSig}|${statusText}|${busy ? state.statusUntil || 0 : 0}`;
     if (items === lastTranscriptItems && sig === transcriptCache) return;
     // Fast path: when only the working status text changed (e.g. 400 ms drafting ticks), update `#status .what` in place
     // instead of rebuilding or patching the transcript.
@@ -1106,6 +1106,8 @@
       const target = document.querySelector(reveal.shown ? "#after-live .what" : "#status .what");
       if (target) {
         target.textContent = statusText || (reveal.shown ? quietLabel() : "Working…");
+        const clock = document.querySelector(reveal.shown ? "#after-live .clock" : "#status .clock");
+        if (clock && state.statusUntil) clock.textContent = "";
         transcriptCache = sig;
         return;
       }
@@ -1153,11 +1155,11 @@
         parts.push(`<div class="status fail" id="status" data-enter="s:fail"><span class="fail-dot"></span><span class="what">${escape(failFlash.active)}</span></div>`);
       } else if (reveal.shown) {
         parts.push(`<div class="answer" id="live" aria-busy="true">${liveHtml()}</div>`);
-        parts.push(`<div class="status after-live${state.status ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(state.status || quietLabel())}</span><span class="clock"></span></div>`);
+        parts.push(`<div class="status after-live${statusText ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(statusText || quietLabel())}</span><span class="clock"></span></div>`);
       }
-      else if (!stepRunning || state.status) {
+      else if (!stepRunning || statusText) {
         // own top-level node so 400 ms drafting ticks never rebuild the trailing steps list
-        parts.push(`<div class="status" id="status" data-enter="s:status"><span class="spinner"></span><span class="what">${escape(state.status || "Working…")}</span><span class="clock"></span></div>`);
+        parts.push(`<div class="status" id="status" data-enter="s:status"><span class="spinner"></span><span class="what">${escape(statusText || "Working…")}</span><span class="clock"></span></div>`);
       }
     }
     // 2. What you typed meanwhile, waiting to go with the next step (✕ takes it back into the box).
@@ -1419,7 +1421,7 @@
 
   function renderComposer() {
     // approvals (announced through the status region, not as alerts)
-    const approvals = state.approvals.map((/** @type {any} */ a) => `<div class="approval" data-id="${escape(a.id)}" data-enter="a:${escape(a.id)}" role="region" aria-label="Approval needed">` +
+    const approvals = state.approvals.map((/** @type {any} */ a) => `<div class="approval" data-id="${escape(a.id)}" data-chat="${escape(a.chatId || state.chat.id)}" data-enter="a:${escape(a.id)}" role="region" aria-label="Approval needed">` +
       `<div class="what" id="ap-what-${escape(a.id)}">${ICONS.shield}<span>${escape(a.label)}</span></div><div class="why" id="ap-why-${escape(a.id)}">${escape(a.reason)}</div>` +
       (a.content ? `<pre><code>${escape(a.content)}</code></pre>` : "") +
       (a.removed !== undefined ? `<pre class="change" aria-label="The text taken out, then the text put in"><code>${changeLines(a.removed, a.added)}${a.cut ? `\n<span class="grey">… (the start of each: Show diff has all of it)</span>` : ""}</code></pre>` : "") +
@@ -1444,18 +1446,23 @@
     }
     // banner: redrawn only when it changes, so it's announced once and Resume keeps focus
     const banner = $("banner");
-    // Another chat is working (or waiting for you, or finished meanwhile): say so, with a way back to it.
+    // Other chats working (or waiting for approval, or finished meanwhile): compact pointer to jump straight there.
     const away = state.elsewhere;
-    const awayText = !away ? "" : away.done ? (away.problem ? `"${away.title}" stopped: ${away.problem}` : `"${away.title}" is done.`)
-      : away.waiting ? `"${away.title}" is waiting for your approval.` : `Solder is working in "${away.title}".`;
+    const extra = away && Number(away.count) > 1 ? Number(away.count) - 1 : 0;
+    const moreRunning = extra ? ` (+${extra} more running)` : "";
+    const moreDone = extra ? ` (+${extra} more)` : "";
+    const awayText = !away ? "" : away.done
+      ? (away.problem ? `"${away.title}" stopped: ${away.problem}${moreDone}` : `"${away.title}" is done.${moreDone}`)
+      : away.waiting ? `"${away.title}" is waiting for your approval.${moreRunning}`
+      : `Solder is working in "${away.title}".${moreRunning}`;
     const bannerClass = state.error && !state.busy ? "banner" + (state.error.stopped || state.error.paused ? " soft" : "") + (state.error.paused ? " paused" : "") + (state.error.switchTo ? " offer" : "")
       : away ? "banner soft" + (away.waiting ? " waiting" : "") : "banner hidden";
     const bannerHtml = state.error && !state.busy ? (state.error.stopped || state.error.paused ? ICONS.pause : ICONS.alert) + `<span class="msg">${escape(state.error.message)}` +
       (state.error.switchTo ? ` Everything so far is saved. To carry on now, switch this chat to ${escape(state.error.switchTo.name)} (an Assist model — free depending on your gateway), then resume.`
         : state.error.exhausted ? " Resume once it resets; everything so far is saved." : "") + "</span>" +
-      (state.error.switchTo && !(away && !away.done) ? `<button class="primary" data-switch="${escape(state.error.switchTo.model)}" title="Assist models are free on gateways that don't count them against your daily allowance. Each step takes a few seconds longer, and there's no thinking level.">Switch to ${escape(state.error.switchTo.name)} and resume</button>` : "") +
-      (state.error.paused && !(away && !away.done) ? `<button class="primary" data-action="resume" title="Carry on with another ${escape(String(state.error.message.match(/\d+/)?.[0] || ""))} steps">Continue</button><button class="quiet" data-action="dismiss">Stop here</button>`
-        : state.error.resumable && !(away && !away.done) ? `<button data-action="resume">Resume</button>` : "")
+      (state.error.switchTo ? `<button class="primary" data-switch="${escape(state.error.switchTo.model)}" title="Assist models are free on gateways that don't count them against your daily allowance. Each step takes a few seconds longer, and there's no thinking level.">Switch to ${escape(state.error.switchTo.name)} and resume</button>` : "") +
+      (state.error.paused ? `<button class="primary" data-action="resume" title="Carry on with another ${escape(String(state.error.message.match(/\d+/)?.[0] || ""))} steps">Continue</button><button class="quiet" data-action="dismiss">Stop here</button>`
+        : state.error.resumable ? `<button data-action="resume">Resume</button>` : "")
       : away ? (away.done ? (away.problem ? ICONS.pause : ICONS.check) : `<span class="spinner" aria-hidden="true"></span>`) + `<span class="msg">${escape(awayText)}</span>` +
         `<button data-open="${escape(away.id)}">${away.done ? "Open it" : "Go back"}</button>` : "";
     if (bannerClass + bannerHtml !== shownBanner) {
@@ -1466,7 +1473,7 @@
       if (hadFocus) /** @type {HTMLElement} */ (banner.querySelector("button") || input).focus();
     }
     input.placeholder = state.busy ? "Add to this: it goes with the next step…"
-      : away && !away.done ? "Solder is working in another chat…" : state.readOnly ? "Ask Solder about your code…" : "Ask Solder to read or change your code…";
+      : state.readOnly ? "Ask Solder about your code…" : "Ask Solder to read or change your code…";
     // composer header bar: working folder on the left, contextual actions (e.g. terminal Fix / Explain) on the right
     const barHtml = composerBarHtml(state);
     if (barHtml !== shownComposerBar) {
@@ -2354,29 +2361,54 @@
     return seconds >= 20 ? STILL_WORKING : "Thinking…";
   }
 
+  /** Format active status text, ticking `statusUntil` down locally once per second during rate-limit/retry waits. @param {any} s */
+  function formatLiveStatus(s) {
+    const base = s?.status || "";
+    const until = Number(s?.statusUntil) || 0;
+    if (!base || !until) return base;
+    const left = Math.ceil((until - Date.now()) / 1000);
+    if (s.statusKind === "rate-limit") {
+      return left > 0 ? `Rate limit hit — waiting to replenish (${left}s)…` : "Rate limit hit — retrying now…";
+    }
+    if (s.statusKind === "busy") {
+      return left > 0 ? `Gateway busy; retrying (${left}s)…` : "Gateway busy; retrying now…";
+    }
+    return left > 0 ? base.replace(/\(\d+s\)/, `(${left}s)`) : base.replace(/\s*\(\d+s\)/, " now");
+  }
+
   /** Whether Solder's side bar view is currently visible (pauses idle/pet timers when collapsed). */
   let panelVisible = true;
 
   // the "Thinking…" clock: after 8 s of quiet, show how long it's been
   setInterval(() => {
     if (!panelVisible || !state?.busy) return;
+    const countingDown = !!(state.status && Number(state.statusUntil) > 0);
+    const liveStatus = countingDown ? formatLiveStatus(state) : "";
     const after = document.getElementById("after-live");
     if (after) {
       const quiet = (Date.now() - liveMovedAt) / 1000;
       after.classList.toggle("waiting", !state?.status && (quiet < 2 || !!reveal.buffer));
       const what = after.querySelector(".what");
-      if (what && !state?.status) what.textContent = quietLabel(quiet);
+      if (what) {
+        if (countingDown) what.textContent = liveStatus;
+        else if (!state?.status) what.textContent = quietLabel(quiet);
+      }
       const clock = after.querySelector(".clock");
-      if (clock) clock.textContent = quiet >= 8 ? `${Math.floor(quiet / 60)}:${String(Math.floor(quiet % 60)).padStart(2, "0")}` : "";
+      if (clock) clock.textContent = !countingDown && quiet >= 8 ? `${Math.floor(quiet / 60)}:${String(Math.floor(quiet % 60)).padStart(2, "0")}` : "";
     }
     for (const time of document.querySelectorAll(".step .time[data-since]")) {
       time.textContent = elapsed(Date.now() - Number(/** @type {HTMLElement} */ (time).dataset.since));
     }
     const clock = document.querySelector("#status .clock");
     if (!clock) return;
+    const label = document.querySelector("#status .what");
+    if (countingDown) {
+      clock.textContent = "";
+      if (label) label.textContent = liveStatus;
+      return;
+    }
     const seconds = Math.floor((Date.now() - thinkingSince) / 1000);
     clock.textContent = seconds >= 8 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : "";
-    const label = document.querySelector("#status .what");
     const isThinking = !state?.status || state.status === "Thinking…";
     if (label && seconds >= 15 && !state?.assist && (state?.effort === "high" || state?.effort === "xhigh") && isThinking) {
       label.textContent = state.effort === "xhigh" ? "Thinking hard on XHigh effort…" : "Thinking hard on High effort…";
@@ -2699,6 +2731,7 @@
         if (!$("chat-menu").classList.contains("hidden")) renderChatMenuList();
       }
     } else if (message.type === "live" && state) {
+      if (typeof message.chatId === "string" && message.chatId && message.chatId !== state.chat.id) return;
       if (typeof message.append === "string" && typeof message.at === "number" && message.at <= reveal.received.length) {
         const tail = message.append.slice(reveal.received.length - message.at);
         if (tail) {
@@ -2943,12 +2976,12 @@
     if (event.key === "Escape") {
       // Escape stops the reply only from the chat itself: on Settings, the guided setup or Projects it's just Escape.
       const elsewhere = !!state && (!!state.setup || !!state.settings || !!state.projects);
-      if (!document.querySelectorAll(".menu:not(.hidden)").length && state?.busy && !elsewhere) vscode.postMessage({ type: "stop" });
+      if (!document.querySelectorAll(".menu:not(.hidden)").length && state?.busy && !elsewhere) vscode.postMessage({ type: "stop", chatId: state.chat.id });
       closeMenus();
     }
   });
   $("send").addEventListener("click", send);
-  $("stop").addEventListener("click", () => vscode.postMessage({ type: "stop" }));
+  $("stop").addEventListener("click", () => vscode.postMessage({ type: "stop", chatId: state?.chat?.id }));
   $("btn-new").addEventListener("click", () => { vscode.postMessage({ type: "new" }); input.focus(); });
 
   /** Each menu and the button that opens it (its chevron turns while it's open). */
@@ -3062,7 +3095,11 @@
     }
     if (d.undoTask) { vscode.postMessage({ type: "undoTask", at: Number(d.undoTask) }); return; }
     if (d.reviewTask) { vscode.postMessage({ type: "reviewTask", at: Number(d.reviewTask) }); return; }
-    if (d.preview) { vscode.postMessage({ type: "previewApproval", id: d.preview }); return; }
+    if (d.preview) {
+      const card = /** @type {HTMLElement | null} */ (el.closest(".approval"));
+      vscode.postMessage({ type: "previewApproval", id: d.preview, chatId: card?.dataset.chat || state.chat.id });
+      return;
+    }
     if (d.stab) { showSettingsTab(d.stab); return; }
     if (d.openAttachment) { vscode.postMessage({ type: "openAttachment", id: d.openAttachment }); return; }
     if (d.removeAttachment) { vscode.postMessage({ type: "removeAttachment", id: d.removeAttachment }); input.focus(); return; }
@@ -3114,12 +3151,12 @@
     else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
     else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
     else if (d.undo) vscode.postMessage({ type: "undo", id: d.undo });
-    else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer) });
+    else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer), chatId: state.chat.id });
     else if (d.review) vscode.postMessage({ type: "review", id: d.review });
     else if (d.decide) {
       const card = /** @type {HTMLElement} */ (el.closest(".approval"));
       const note = /** @type {HTMLInputElement} */ (card.querySelector("input")).value;
-      vscode.postMessage({ type: "decide", id: card.dataset.id, decision: d.decide, note });
+      vscode.postMessage({ type: "decide", id: card.dataset.id, chatId: card.dataset.chat || state.chat.id, decision: d.decide, note });
     } else if (d.step) {
       if (open.has(d.step)) {
         open.delete(d.step);

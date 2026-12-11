@@ -319,17 +319,14 @@ async function main() {
     const finished = panel.items();
     check("an old chat's plan isn't shown: the finished turn is your message, its steps folded, then the answer", JSON.stringify(finished.items.map((i) => i.kind)) === JSON.stringify(["user", "fold", "answer"])
       && finished.items[1].steps === 1, finished.items.map((i) => i.kind));
-    const realBusy = Object.getOwnPropertyDescriptor(panel.engine, "busy");
-    panel.engine.busy = true; // as if the turn were still running, in this chat
-    panel.runId = panel.chat.id;
+    const fakeRun = panel.runs.add({ id: panel.chat.id, chat: panel.chat, engine: { stop() {}, steers: [] }, tools: panel.toolsFor(panel.chat) });
     const live = panel.items();
     check("while its turn runs, the steps aren't folded", !live.items.some((i) => i.kind === "plan" || i.kind === "fold"), live.items.map((i) => i.kind));
-    if (realBusy) Object.defineProperty(panel.engine, "busy", realBusy); else panel.engine.busy = false;
+    panel.runs.delete(panel.chat.id, fakeRun);
     panel.chat.messages.length = 0;
     panel.chat.plan = undefined;
 
     // ---- the step limit: a pause with Continue and Stop here, not an error
-    panel.runId = panel.chat.id; // the chat the turn ran in
     panel.onEvent({ type: "done", chat: panel.chat.id, limit: 30 });
     check("a turn stopped at the step limit is a pause, and Stop here clears it", panel.error?.paused === true && /^Paused after 30 steps/.test(panel.error.message), panel.error);
     await panel.onMessage({ type: "dismiss" });

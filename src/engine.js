@@ -1005,7 +1005,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           this.emit({ type: "drafting", chat: chat.id, calls });
         }, onRetry: ({ waitMs, status }) => {
           if (side) return;
-          this.emit({ type: "retrying", chat: chat.id, why: status === 429 ? "busy" : `HTTP ${status}`, waitMs });
+          const why = status === 429 ? "rate-limit" : status === 503 ? "busy" : `HTTP ${status}`;
+          this.emit({ type: "retrying", chat: chat.id, why, waitMs });
         } });
       } catch (error) {
         const e = /** @type {any} */ (error);
@@ -2010,6 +2011,11 @@ class CacheDiscount {
     this.anchor = null;
     this.counted = { tokens: 0, cached: 0 };
     this._pending = null;
+  }
+
+  /** Drop any in-progress streamed stretch without clearing the established discount state (e.g. concurrent Tool runs). */
+  resetStretch() {
+    this.anchor = null;
   }
 
   /**

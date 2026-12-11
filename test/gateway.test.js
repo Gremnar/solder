@@ -462,3 +462,67 @@ test("ChatStream._pathOf stays O(N) on large content-first tool arguments and st
   assert.equal("head" in done.calls[0], false, "internal head buffer stripped on finish");
   assert.equal(done.calls[0].arguments.length, '{"content":"'.length + 500_000 + '","path":"out.txt"}'.length);
 });
+
+test("429 uses short-window reset even with partial remaining tokens and allows 1-minute rounding up to 65 s", () => {
+  const client = new GatewayClient({ endpoint: "https://gw.example.com/v1/chat/completions", apiKey: "" });
+  const partial = client._httpFailure(429, {
+    "x-ratelimit-limit-tokens-day": "10000000",
+    "x-ratelimit-remaining-tokens-day": "9000000",
+    "x-ratelimit-reset-tokens-day": "28800",
+    "x-ratelimit-limit-tokens-minute": "500000",
+    "x-ratelimit-remaining-tokens-minute": "100000",
+    "x-ratelimit-reset-tokens-minute": "38",
+  }, JSON.stringify({ error: { message: "Token quota per minute exceeded." } }));
+  assert.equal(partial.transient, true);
+  assert.equal(partial.exhausted, false);
+  assert.equal(/** @type {any} */ (partial).retryAfterMs, 38_000);
+
+  const rounded = client._httpFailure(429, { "retry-after": "62", ...CREDITS }, "{}");
+  assert.equal(rounded.transient, true);
+  assert.equal(/** @type {any} */ (rounded).retryAfterMs, 62_000);
+
+  // Daily bucket truly at 0 remains exhausted even if a short-window bucket has partial remaining.
+  const dailyGone = client._httpFailure(429, {
+    "x-ratelimit-limit-tokens-day": "10000000",
+    "x-ratelimit-remaining-tokens-day": "0",
+    "x-ratelimit-reset-tokens-day": "28800",
+    "x-ratelimit-limit-tokens-minute": "500000",
+    "x-ratelimit-remaining-tokens-minute": "400000",
+    "x-ratelimit-reset-tokens-minute": "30",
+  }, JSON.stringify({ error: { message: "Daily quota reached." } }));
+  assert.equal(dailyGone.exhausted, true);
+});
+
+test("shared per-model 429 cooldown delays sibling requests on the same model without stalling another model", async () => {
+  /** @type {Array<{model: string, at: number}>} */
+  const hits = [];
+  const recordHit = (res) => {
+    hits.push({ model: gw.seen[gw.seen.length - 1].body.model, at: Date.now() });
+    sse(res, [{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }]);
+  };
+  const gw = await fakeGateway([recordHit, recordHit]);
+  try {
+    const client = new GatewayClient({ endpoint: gw.endpoint, apiKey: "" });
+    const start = Date.now();
+    client._noteCooldown("model-a", 220);
+    /** @type {any[]} */
+    const retriesA = [];
+    const retriesB = [];
+    await Promise.all([
+      client.reply({ model: "model-a", messages: ask, onRetry: (info) => retriesA.push(info) }),
+      client.reply({ model: "model-b", messages: ask, onRetry: (info) => retriesB.push(info) }),
+    ]);
+    assert.equal(retriesB.length, 0, "unrelated model must not wait on model-a cooldown");
+    assert.equal(retriesA.length, 1);
+    assert.equal(retriesA[0].status, 429);
+    assert.equal(retriesA[0].attempt, 0);
+    const hitA = hits.find((h) => h.model === "model-a");
+    const hitB = hits.find((h) => h.model === "model-b");
+    assert.ok(hitA && hitB);
+    assert.ok(hitA.at - start >= 180, `expected model-a to wait out cooldown, waited ${hitA.at - start}ms`);
+    assert.ok(hitB.at < hitA.at, "expected model-b to hit gateway before model-a's cooldown finished");
+  } finally {
+    gw.server.closeAllConnections();
+    gw.server.close();
+  }
+});

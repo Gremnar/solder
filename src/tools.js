@@ -153,6 +153,59 @@ class WorkspaceTools {
     this._notChecked = new Set();
     /** Cached git-repo check for the current workspace roots (avoids hitting network shares on every UI redraw). */
     this._gitCache = { key: "", value: false, at: 0 };
+    /** Root owner of shared caches, listeners and DocsIndex so `forChat()` clones never duplicate them. */
+    this._root = this;
+  }
+
+  /**
+   * Lightweight per-chat view sharing this instance's VS Code listeners, tool caches, host callbacks and `DocsIndex`,
+   * while isolating the chat's folder, scratch folder, attached allowlist, project skills and pending problem state.
+   * @param {{folder?: string, scratchDir?: string, attached?: Iterable<string>, projectSkills?: string}} [scope]
+   * @returns {WorkspaceTools}
+   */
+  forChat(scope = {}) {
+    const root = this._root || this;
+    const child = Object.create(root);
+    child._root = root;
+    child.folder = String(scope.folder || "");
+    child.scratchDir = String(scope.scratchDir || "");
+    child.attached = new Set(scope.attached || []);
+    child.projectSkills = String(scope.projectSkills || "");
+    child._pendingProblems = new Map();
+    child._notChecked = new Set();
+    child.dispose = () => {};
+    for (const prop of ["_rg", "_gitCache", "_docs", "_docsReachable", "_docsProbing", "_docsRun", "_docsAgain",
+      "_budget", "_embedCache", "_embedState", "embedder", "pauseEmbedding", "isExhausted", "onDocsLog", "onEmbedWaiting"]) {
+      Object.defineProperty(child, prop, {
+        get: () => /** @type {any} */ (root)[prop],
+        set: (value) => { /** @type {any} */ (root)[prop] = value; },
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return child;
+  }
+
+  /**
+   * Resolved target paths for a mutating tool call so concurrent chats serialize overlapping edits without delaying reads.
+   * Invalid or unresolvable paths are omitted so `run()` surfaces its normal validation error untouched.
+   * @param {string} name @param {any} args @returns {string[]}
+   */
+  lockPaths(name, args) {
+    if (!args || typeof args !== "object") return [];
+    const raw = name === "move_item" ? [args.from, args.to]
+      : (name === "edit_file" || name === "write_file" || name === "remove_item") ? [args.path]
+      : [];
+    /** @type {string[]} */
+    const out = [];
+    for (const item of raw) {
+      if (typeof item !== "string" || !item.trim()) continue;
+      try {
+        const resolved = this.resolve(item);
+        if (resolved?.full && !resolved.builtin) out.push(resolved.full);
+      } catch { /* let run() report the invalid path directly */ }
+    }
+    return out;
   }
 
   /** The first workspace folder ("" when none is open). */

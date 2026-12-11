@@ -61,34 +61,76 @@ async function main() {
     const posted = [];
     panel.view = { webview: { postMessage: (m) => { posted.push(m); return Promise.resolve(true); } }, visible: true };
     const asked = [];
-    panel.engine.ask = async (chat, text, extra) => { asked.push({ chat, text, extra }); if (extra?.attachments?.length) chat.messages.push({ role: "user", content: text, meta: { typed: text, attachments: extra.attachments } }); };
-    const where = (name) => panel.tools.resolve(name).full.toLowerCase();
+    const gates = new Map();
+    const holdChat = (id) => { let release; const promise = new Promise((r) => { release = r; }); gates.set(id, { promise, release }); return release; };
+    panel.createEngine = (run) => ({
+      steers: [],
+      stop() { gates.get(run.id)?.release?.(); },
+      ask: async (chat, text, extra) => {
+        asked.push({ chat, text, extra, run });
+        if (extra?.attachments?.length) chat.messages.push({ role: "user", content: text, meta: { typed: text, attachments: extra.attachments } });
+        const gate = gates.get(chat.id);
+        if (gate) { await gate.promise; gates.delete(chat.id); }
+      },
+    });
+    const where = (name, tools = panel.tools) => tools.resolve(name).full.toLowerCase();
 
-    // ---- a running task keeps its folder: a send from another chat is refused before anything is prepared
+    // ---- concurrent chats: each active run keeps its own folder & attachments; Tool-lane cap is 4; Assist doesn't count
     const a = Engine.newChat();
     a.folder = "alpha";
+    a.model = "model-a-tools";
     const b = Engine.newChat();
     b.folder = "beta";
+    b.model = "model-a-tools";
+    const c3 = Engine.newChat(); c3.model = "model-a-tools";
+    const c4 = Engine.newChat(); c4.model = "model-a-tools";
+    const c5 = Engine.newChat(); c5.model = "model-a-tools";
+    const assistChat = Engine.newChat(); assistChat.model = "model-assist";
+    await raw().update("toolModels", "-tools$", vscode.ConfigurationTarget.Global);
+    const releaseA = holdChat(a.id);
+    const releaseB = holdChat(b.id);
+    const release3 = holdChat(c3.id);
+    const release4 = holdChat(c4.id);
+    const releaseAssist = holdChat(assistChat.id);
     panel.chat = a;
     panel.useChat(a);
     check("a chat's relative paths are in its folder", where("sample.txt") === path.join(ws, "alpha", "sample.txt").toLowerCase(), where("sample.txt"));
-    panel.engine.busy = true;
-    panel.runId = a.id;
-    panel.runChat = a;
-    panel.chat = b; // you open another chat while the task runs
+    await panel.send({ text: "work in alpha" });
+    const runA = panel.runs.get(a.id);
+    panel.chat = b; // switch to another chat while alpha is actively running
+    panel.useChat(b);
     panel.attachPaste(Array.from({ length: 60 }, (_, i) => `line ${i}`).join("\n"));
+    await panel.send({ text: "work in beta" });
+    const runB = panel.runs.get(b.id);
+    check("two chats can run concurrently, each bound to its own folder", !!runA && !!runB
+      && where("sample.txt", runA.tools) === path.join(ws, "alpha", "sample.txt").toLowerCase()
+      && where("sample.txt", runB.tools) === path.join(ws, "beta", "sample.txt").toLowerCase()
+      && panel.awayBusy() && panel.elsewhere()?.id === a.id, [!!runA, !!runB, runA && where("sample.txt", runA.tools), runB && where("sample.txt", runB.tools)]);
+    panel.onEvent({ type: "retrying", chat: a.id, why: "rate-limit", waitMs: 32_000 }, runA);
+    check("rate-limit retry records replenishing wording and a countdown deadline", /Rate limit hit/.test(runA.status) && runA.statusKind === "rate-limit" && runA.statusUntil > Date.now(), [runA.status, runA.statusKind, runA.statusUntil]);
+    // Deleting an actively running chat is blocked until it stops.
+    panel.chat = a;
+    await panel.onMessage({ type: "delete" });
+    check("deleting a running chat is blocked until stopped", panel.isChatBusy(a.id) && panel.chat.id === a.id);
+    // Tool-lane concurrency caps at 4; the 5th restores typed text; Assist chats do not count toward the cap.
+    panel.chat = c3; await panel.send({ text: "three" });
+    panel.chat = c4; await panel.send({ text: "four" });
+    panel.chat = c5;
     posted.length = 0;
-    await panel.send({ text: "do this in beta" });
-    check("Send from another chat while a task runs is refused, and your words go back in the box", asked.length === 0 && /Solder is working in/.test(told.join(" "))
-      && posted.some((m) => m.type === "restore" && m.text === "do this in beta"), [asked.length, told, posted.filter((m) => m.type === "restore")]);
-    check("... and the running task's paths are still in its own folder", where("sample.txt") === path.join(ws, "alpha", "sample.txt").toLowerCase(), where("sample.txt"));
-    panel.selectionBlock({ selection: { isEmpty: false, start: { line: 0 }, end: { line: 1, character: 0 } }, document: { uri: vscode.Uri.file(path.join(ws, "beta", "sample.txt")), getText: () => "beta", languageId: "plaintext" } });
-    panel.useChat(b);
-    check("... whatever else the other chat does meanwhile", where("sample.txt") === path.join(ws, "alpha", "sample.txt").toLowerCase(), where("sample.txt"));
-    check("... and what's attached there stays there, unsent", panel.attachments.length === 1 && (panel.drafts.get(a.id) || []).length === 0);
-    panel.engine.busy = false;
-    panel.useChat(b);
-    check("once the task is done, the open chat's folder is used", where("sample.txt") === path.join(ws, "beta", "sample.txt").toLowerCase(), where("sample.txt"));
+    told.length = 0;
+    await panel.send({ text: "fifth tool chat" });
+    check("a 5th simultaneous Tool-lane chat is refused and restores your typed text", !panel.isChatBusy(c5.id)
+      && /Up to 4 Tool-lane chats/.test(told.join(" "))
+      && posted.some((m) => m.type === "restore" && m.text === "fifth tool chat"), [panel.runs.countedSize(), told]);
+    panel.chat = assistChat;
+    await panel.send({ text: "assist runs freely" });
+    check("an Assist chat still starts even when 4 Tool-lane chats are running", panel.isChatBusy(assistChat.id) && panel.runs.countedSize() === 4 && panel.runs.size === 5, [panel.runs.countedSize(), panel.runs.size]);
+    releaseA(); releaseB(); release3(); release4(); releaseAssist();
+    await new Promise((r) => setImmediate(r));
+    check("once active runs settle, all slots are released", panel.runs.size === 0, panel.runs.size);
+    await raw().update("toolModels", undefined, vscode.ConfigurationTarget.Global);
+    delete a.model; delete b.model;
+    asked.length = 0;
     panel.attachments = [];
 
     // ---- attachments belong to their chat; a file sent by its path is read without asking from then, in that chat only
@@ -240,7 +282,7 @@ async function main() {
 
     // ---- the right-click menu on a file's name in an answer
     {
-      panel.engine.busy = false;
+      panel.runs.stopAll();
       panel.chat = a;
       panel.useChat(a);
       const clip = own.env.clipboard;
@@ -341,9 +383,9 @@ async function main() {
       const warnings = [];
       let reply;
       const ask = stub(own.window, "showWarningMessage", async (text, options, ...buttons) => { warnings.push({ text: String(text), detail: options?.detail || "", buttons }); return reply; });
-      const realCompact = panel.engine.compactNow;
+      const realCreate = panel.createEngine;
       const compacted = [];
-      panel.engine.compactNow = async (chat, _focus, opts) => { compacted.push({ id: chat.id, summariser: opts?.summariser || "" }); chat.compaction = { summary: "SUMMARY", through: chat.messages.length }; return "done"; };
+      panel.createEngine = () => ({ compactNow: async (chat, _focus, opts) => { compacted.push({ id: chat.id, summariser: opts?.summariser || "" }); chat.compaction = { summary: "SUMMARY", through: chat.messages.length }; return "done"; }, steers: [], stop() {} });
       await raw().update("toolModels", "-tools$", vscode.ConfigurationTarget.Global);
       await raw().update("assistCarryTokens", 20000, vscode.ConfigurationTarget.Global);
       panel.models = [{ id: "model-a-tools", name: "Model A" }, { id: "model-b", name: "Model B" }, { id: "model-c", name: "Model C" }];
@@ -393,7 +435,7 @@ async function main() {
         check("a small Assist chat moved to a Tool model switches without a question", warnings.length === 0 && small.model === "model-a-tools");
       } finally {
         ask();
-        panel.engine.compactNow = realCompact;
+        panel.createEngine = realCreate;
         await raw().update("toolModels", undefined, vscode.ConfigurationTarget.Global);
         await raw().update("assistCarryTokens", undefined, vscode.ConfigurationTarget.Global);
       }

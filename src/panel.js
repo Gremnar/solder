@@ -17,6 +17,7 @@ const { stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, cl
 const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel, previewChipLabel, formatPreviewErrors } = require("./preview.js");
 const { PreviewHost } = require("./preview-host.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
+const { PathLock, RunRegistry } = require("./runs.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, RESULTS, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
@@ -36,6 +37,8 @@ const PET_NAMES = /** @type {string[]} */ (require("../media/pet.js").NAMES);
 const PET_TITLES = /** @type {Record<string, string>} */ (Object.fromEntries(Object.entries(require("../media/pet.js").PETS).map(([key, p]) => [key, /** @type {any} */ (p).name])));
 const PET_KEY = "solder.pet";
 const CACHE_DISCOUNT_KEY = "solder.cacheDiscount";
+/** Maximum simultaneous Tool-lane chats per window; Assist-lane runs do not count toward this cap. */
+const MAX_CONCURRENT_RUNS = 4;
 
 const READ_ONLY_LOCKED = "Your organization keeps Solder in read-only mode, so it can't change files.";
 /** An image with an Assist model: they read text only. */
@@ -165,10 +168,14 @@ class SolderPanel {
     // Chats live in the global storage, each with its home folder: a window shows its folders' chats.
     this.store = new ChatStore(context.globalStorageUri.fsPath, { homes: () => this.tools.roots(),
       homeOf: (/** @type {any} */ chat) => (chat.folder && path.isAbsolute(chat.folder) && this.tools.rootOf(chat.folder)) || this.tools.root() });
-    this.store.pinnedIds = () => [this.chat?.id, this.runId].filter(Boolean);
+    this.store.pinnedIds = () => [this.chat?.id, ...this.runs.ids()].filter(Boolean);
     if (context.storageUri) {
       try { adoptChats(context.storageUri.fsPath, this.store, this.tools.root()); } catch { /* the old ones stay where they were */ }
     }
+    /** Active per-chat runs keyed by chat id (Tool-lane runs capped at MAX_CONCURRENT_RUNS; Assist runs uncapped). */
+    this.runs = new RunRegistry({ maxRuns: MAX_CONCURRENT_RUNS });
+    /** Serializes overlapping mutating file calls (and Undo) across concurrent runs while leaving reads parallel. */
+    this.pathLock = new PathLock();
     /** @type {vscode.WebviewView | null} */
     this.view = null;
     /** @type {any} */
@@ -176,35 +183,29 @@ class SolderPanel {
     /** @type {{id: string, name: string}[]} */
     this.models = [];
     this.modelsProblem = "";
-    this.live = "";        // the answer streaming in
-    this.status = "";      // "Thinking…", "Retrying…"
     /** @type {{ on: boolean, pet: string, corner: boolean } | null} the pet as last set in this window (see pet()) */
     this.petChoice = null;
-    this.running = "";     // the call that's running
-    this.runningSince = 0; // when it started
-    /** @type {any[]} */
-    this.approvals = [];
-    /** @type {any} */
-    this.error = null;
-    this.errorChat = "";   // the chat the error is about
-    this.runId = "";       // the chat a task runs (or last ran) in: the state above is its
-    /** @type {any} */
-    this.runChat = null;
-    this.awayDone = "";    // a task that finished while another chat was open
+    /** Most recent banner error/pause/stop state per chat id. @type {Map<string, any>} */
+    this.errors = new Map();
+    /** Background interactive chats that finished since they were last opened, newest first. @type {Array<{id: string, title: string}>} */
+    this.awayDone = [];
+    /** Latest reported output token count per chat id (shown for that chat only). @type {Map<string, number>} */
+    this.lastAnswers = new Map();
     /** @type {Map<string, "done" | "error">} away chats that finished or failed since you last opened them */
     this.unreadChats = new Map();
     /** Monotonic counter bumped on in-place transcript changes (undo, sync, edits, engine events) for `items()` caching. */
     this._itemsGen = 0;
     /** Last built `items()` payload keyed by transcript fingerprint. @type {{key: string, items: any[]}} */
     this._itemsCache = { key: "", items: [] };
-    /** Last transcript fingerprint delivered to the current webview (omits `items` over IPC when unchanged). @type {{view: any, key: string} | null} */
+    /** Last transcript fingerprint delivered to the current webview (omits `items` over IPC when unchanged). @type {{view: any, key: string, hidden?: number} | null} */
     this._postedItems = null;
     /** Extra earlier top-level items requested by "Show earlier" for the currently open chat. */
     this._itemsExtra = 0;
     /** Whether a state/live update was deferred while the webview view was hidden. */
     this._dirtyPost = false;
     this._dirtyLive = false;
-    /** Length of `this.live` already delivered to the active webview, plus coalescing timer for delta streaming. */
+    /** Chat id and length of `run.live` already delivered to the active webview, plus delta-coalescing timer. */
+    this._livePostedChatId = "";
     this._livePostedLen = 0;
     /** @type {any} */
     this._liveTimer = null;
@@ -240,9 +241,6 @@ class SolderPanel {
     /** @type {any} */
     this.credits = null;
     this.cacheDiscount = this._loadCacheDiscount();
-    this.answerTokens = 0;
-    /** The chat the latest answer's count belongs to. */
-    this.answerChat = "";
     /** The project folders you use (being on the list is your yes to a project's rules and skills). */
     this.projects = new ProjectList(path.join(context.globalStorageUri.fsPath, "projects.json"));
     /** @type {{page: string, skillForm: boolean, notice: string, noticeKind: string} | null} the Projects screen, when it's open */
@@ -280,7 +278,7 @@ class SolderPanel {
         throw error;
       }
     };
-    this.tools.pauseEmbedding = () => this.engine.busy && !this.onAssistModel(this.runChat ?? this.chat);
+    this.tools.pauseEmbedding = () => this.runs.countedSize() > 0;
     this.tools.isExhausted = () => !!this.credits && this.credits.remaining === 0;
     this.tools.onDocsLog = (/** @type {string} */ line) => this.log.write(line);
     // A big embedding run waits in Settings → Docs / RAG, where Start is: said once, with the way there.
@@ -307,6 +305,7 @@ class SolderPanel {
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     this.statusBar.command = "solder.focus";
     context.subscriptions.push(this.statusBar);
+    // Idle Engine helper used for read-only calculations such as switchAdvice(); active turns run on per-chat Engines.
     this.engine = new Engine({ client: { reply: (/** @type {any} */ request) => this.client().reply(request) },
       host: this.host(), settings: () => this.settings(), onEvent: (event) => this.onEvent(event) });
     if (!this.consumePendingChat()) {
@@ -322,7 +321,7 @@ class SolderPanel {
       ...(typeof vscode.workspace.onDidChangeWorkspaceFolders === "function"
         ? [vscode.workspace.onDidChangeWorkspaceFolders(() => {
             this.foundCache = null;
-            if (!this.engine.busy) this.useChat(this.chat);
+            this.useChat(this.chat);
             this.post();
           })] : []),
       ...(typeof vscode.window.onDidStartTerminalShellExecution === "function"
@@ -355,7 +354,7 @@ class SolderPanel {
         }
         if (["docsFolders", "docsSearch", "embeddingModel", "embeddingsCache", "embedDailyBudget", "embedTokensPerMinute"]
           .some((k) => event.affectsConfiguration(`solder.${k}`))) this.tools.refreshDocs();
-        if (event.affectsConfiguration("solder.scratchFolder") && !this.engine.busy) this.useChat(this.chat);
+        if (event.affectsConfiguration("solder.scratchFolder")) this.useChat(this.chat);
       }),
     );
     // The organisation's policy, read again every so often (Group Policy refreshes about every 90 minutes).
@@ -369,8 +368,8 @@ class SolderPanel {
     context.subscriptions.push({
       dispose: () => {
         clearTimeout(timer);
-        clearTimeout(this._liveTimer);
-        this._liveTimer = null;
+        this.runs.stopAll();
+        this._clearLiveTimer();
         if (this._clipboard?.timer) { clearTimeout(this._clipboard.timer); this._clipboard = null; }
         this.settingsScreen.close();
         this.setup.dispose();
@@ -385,9 +384,7 @@ class SolderPanel {
     this.view = view;
     this._postedItems = null;
     this._lastEditorKey = "";
-    this._livePostedLen = 0;
-    clearTimeout(this._liveTimer);
-    this._liveTimer = null;
+    this._resetPostedLive();
     const media = vscode.Uri.joinPath(this.context.extensionUri, "media");
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
     view.webview.html = this.html(view.webview, media);
@@ -401,7 +398,7 @@ class SolderPanel {
         this._lastEditorKey = "";
         this.postEditor();
         this.post();
-        if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive(true);
+        if (this.runs.get(this.chat.id)?.live) this.postLive(true);
       }
     });
     if (typeof view.onDidDispose === "function") {
@@ -410,9 +407,7 @@ class SolderPanel {
           this.view = null;
           this._postedItems = null;
           this._lastEditorKey = "";
-          this._livePostedLen = 0;
-          clearTimeout(this._liveTimer);
-          this._liveTimer = null;
+          this._resetPostedLive();
         }
       });
     }
@@ -427,15 +422,124 @@ class SolderPanel {
 
   // ------------------------------------------------------------------ the host --
 
-  host() {
+  /** The banner error/pause/stop state for the currently displayed chat, or null. */
+  get error() { return this.errors.get(this.chat?.id) ?? null; }
+  set error(value) {
+    const id = this.chat?.id;
+    if (!id) return;
+    if (value) this.errors.set(id, value);
+    else this.errors.delete(id);
+  }
+
+  /** Whether `chatId` (defaulting to the displayed chat) currently has an active run. @param {string} [chatId] */
+  isChatBusy(chatId = this.chat?.id) {
+    return this.runs.has(chatId);
+  }
+
+  /** Resolve a chat by id, preferring the open copy or any live running instance over a stale disk snapshot. @param {string} id */
+  chatById(id) {
+    if (!id) return null;
+    if (this.chat?.id === id) return this.chat;
+    return this.runs.get(id)?.chat || this.store.load(id);
+  }
+
+  /** Whether a run for `chat` (or `overrideModel`) counts toward `MAX_CONCURRENT_RUNS` (Assist-lane runs do not). @param {any} chat @param {string} [overrideModel] */
+  countsTowardCap(chat, overrideModel = "") {
+    if (overrideModel) return laneOf(overrideModel, this.settings()) === "tool";
+    return !this.onAssistModel(chat);
+  }
+
+  /** Clear the background-finished banner queue entry for `id`. @param {string} id */
+  _removeAwayDone(id) {
+    if (!id || !this.awayDone.length) return;
+    this.awayDone = this.awayDone.filter((entry) => entry.id !== id);
+  }
+
+  /** Build a lightweight per-chat `WorkspaceTools` scope isolated from the panel viewer and sibling runs. @param {any} chat @param {Iterable<string>} [extraAttached] */
+  toolsFor(chat, extraAttached = []) {
+    const attached = this.attachedPaths(chat);
+    for (const full of extraAttached) if (full) attached.add(String(full).toLowerCase());
+    const folder = String(chat?.project || "");
+    const projectSkills = folder && this.projects.has(folder) && !policy.locked("skillsFolders") ? skillsFolder(path.resolve(folder)) : "";
+    return this.tools.forChat({
+      folder: this.folderOf(chat),
+      scratchDir: chat?.id ? this.tools.scratchPath(chat.id) : "",
+      attached,
+      projectSkills,
+    });
+  }
+
+  /** Build an isolated `Engine` instance bound to `run`'s scoped host and event handler. @param {any} run */
+  createEngine(run) {
+    return new Engine({
+      client: { reply: (/** @type {any} */ request) => this.client().reply(request) },
+      host: this.host(run),
+      settings: () => this.settings(),
+      onEvent: (event) => this.onEvent(event, run),
+    });
+  }
+
+  /**
+   * Register a new per-chat run (Tool-lane runs capped at `MAX_CONCURRENT_RUNS`; Assist-lane runs uncapped).
+   * Returns null if that chat is already running or the Tool-lane cap is reached.
+   * @param {any} chat @param {{model?: string, counted?: boolean, interactive?: boolean, readOnly?: boolean, tools?: WorkspaceTools, extraAttached?: Iterable<string>}} [opts]
+   */
+  beginRun(chat, opts = {}) {
+    if (!chat?.id || this.runs.has(chat.id)) return null;
+    const counted = opts.counted !== undefined ? !!opts.counted : this.countsTowardCap(chat, opts.model || "");
+    const interactive = opts.interactive !== false;
+    if (!this.runs.canStart(chat.id, counted)) {
+      if (interactive) {
+        vscode.window.showInformationMessage(`Up to ${this.runs.maxRuns} Tool-lane chats can run at once (Assist chats don't count toward this limit). Wait for one to finish or press Stop first.`);
+      }
+      return null;
+    }
+    const tools = opts.tools || this.toolsFor(chat, opts.extraAttached);
+    const run = this.runs.add({
+      id: chat.id,
+      chat,
+      engine: null,
+      tools,
+      interactive,
+      readOnly: !!opts.readOnly,
+      counted,
+    });
+    if (counted && this.runs.countedSize() > 1) this.cacheDiscount?.resetStretch();
+    run.engine = this.createEngine(run);
+    this._removeAwayDone(chat.id);
+    this.unreadChats.delete(chat.id);
+    return run;
+  }
+
+  /** Run `fn(run)` to completion and always release `run`'s slot in `this.runs`. @template T @param {any} run @param {(run: any) => Promise<T>} fn */
+  async executeRun(run, fn) {
+    try {
+      return await fn(run);
+    } finally {
+      this.runs.delete(run.id, run);
+      if (this.chat?.id === run.id) this._clearLiveTimer();
+      this.post();
+    }
+  }
+
+  /** Find the active run targeted by a webview IPC message (honoring `message.chatId` when supplied). @param {any} message */
+  targetRun(message) {
+    const id = typeof message?.chatId === "string" && message.chatId ? message.chatId : this.chat?.id;
+    return this.runs.get(id) ?? null;
+  }
+
+  host(/** @type {any} */ run = null) {
+    const tools = run?.tools || this.tools;
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       // The same facts, for an Assist model's introduction (which says them in its own words).
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
-        const res = await this.tools.run(name, args, ctx);
+        const locks = tools.lockPaths(name, args);
+        const res = await this.pathLock.withPaths(locks, () => tools.run(name, args, ctx));
         if ((name === "write_file" || name === "edit_file") && res && !res.failed && res.change?.path) {
           const shown = res.change.shown || path.basename(res.change.path);
+          const isFocused = !run || (run.interactive !== false && run.id === this.chat?.id);
           /** @type {any} */
           let timer = null;
           let previewed = false;
@@ -444,8 +548,8 @@ class SolderPanel {
               this.preview.onFileChanged(res.change.path, {
                 bySolder: true,
                 shown,
-                roots: this.previewRootsFor(res.change.path),
-                autoOpen: autoPreview(),
+                roots: this.previewRootsFor(res.change.path, run?.id),
+                autoOpen: autoPreview() && isFocused,
               }).catch(() => false),
               new Promise((resolve) => { timer = setTimeout(() => resolve(false), 1500); timer.unref?.(); }),
             ]);
@@ -464,15 +568,15 @@ class SolderPanel {
             if (!bucket.files.includes(key)) {
               bucket.files.push(key);
               if (bucket.files.length > 32) bucket.files.splice(0, bucket.files.length - 32);
-              const label = this.tools.shown(info.full) || info.shown || shown;
+              const label = tools.shown(info.full) || info.shown || shown;
               res.output = String(res.output ?? "") + RESULTS.previewShown(label, info.kind);
             }
           }
         }
         return res;
       },
-      settleEdits: (/** @type {string} */ group) => this.tools.settleEdits(group),
-      needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => this.tools.needsApproval(name, args),
+      settleEdits: (/** @type {string} */ group) => tools.settleEdits(group),
+      needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args),
       save: (/** @type {any} */ chat) => this.store.save(chat),
       imageUrl: (/** @type {any} */ image) => imageUrl(this.imagesFolder(), image?.file),
     };
@@ -508,7 +612,11 @@ class SolderPanel {
    */
   async interviewSkill() {
     if (policy.locked("skillsFolders")) { vscode.window.showInformationMessage("Your organization sets Solder's skills, so you can't add your own."); return; }
-    if (this.engine.busy) { vscode.window.showInformationMessage("Solder is busy with a task. Try again once it's done."); return; }
+    const fresh = Engine.newChat();
+    if (!this.runs.canStart(fresh.id, this.countsTowardCap(fresh))) {
+      vscode.window.showInformationMessage(`Up to ${this.runs.maxRuns} Tool-lane chats can run at once (Assist chats don't count toward this limit). Wait for one to finish or press Stop first.`);
+      return;
+    }
     if (!this.skillsFolder()) {
       const folder = DEFAULT_SKILLS();
       try { fs.mkdirSync(folder, { recursive: true }); } catch (error) {
@@ -518,10 +626,11 @@ class SolderPanel {
     }
     this.settingsScreen.close();
     const folder = this.chat.folder || "";
-    this.chat = Engine.newChat();
+    this.chat = fresh;
     if (folder) this.chat.folder = folder;
     this.chat.title = "Write a skill";
-    this.error = null;
+    this._resetPostedLive();
+    this.errors.delete(this.chat.id);
     await this.send({ text: SKILL.interview });
   }
 
@@ -890,7 +999,7 @@ class SolderPanel {
 
   /** One-click Fix / Explain action on an attached terminal chip above the composer. @param {string} id @param {"fix" | "explain"} action */
   async terminalAction(id, action) {
-    if (this.engine.busy) return;
+    if (this.isChatBusy(this.chat.id)) return;
     const found = this.attachments.find((a) => a.id === id && a.kind === "terminal");
     if (!found) return;
     if (action === "fix" && readOnly()) {
@@ -900,10 +1009,9 @@ class SolderPanel {
     await this.send({ text: action === "fix" ? TERMINAL.fix : TERMINAL.explain });
   }
 
-  /** Resource root folders allowed for a Live Preview of `fullPath` (workspace root and chat scratch folder). @param {string} fullPath */
-  previewRootsFor(fullPath) {
-    const chatId = this.engine.busy ? this.runId : this.chat?.id;
-    const scratch = chatId ? this.tools.scratchPath(chatId) : "";
+  /** Resource root folders allowed for a Live Preview of `fullPath` (workspace root and chat scratch folder). @param {string} fullPath @param {string} [forChatId] */
+  previewRootsFor(fullPath, forChatId = this.chat?.id) {
+    const scratch = forChatId ? this.tools.scratchPath(forChatId) : "";
     return [this.tools.rootOf(fullPath), this.tools.root(), scratch].filter(Boolean);
   }
 
@@ -976,7 +1084,7 @@ class SolderPanel {
 
   /** One-click Fix / Explain action on an attached Live Preview error chip above the composer. @param {string} id @param {"fix" | "explain"} action */
   async previewAction(id, action) {
-    if (this.engine.busy) return;
+    if (this.isChatBusy(this.chat.id)) return;
     const found = this.attachments.find((a) => a.id === id && a.kind === "preview");
     if (!found) return;
     if (action === "fix" && readOnly()) {
@@ -1032,7 +1140,7 @@ class SolderPanel {
    */
   async changeMessage(edit, index) {
     const chat = this.chat;
-    if (this.engine.busy && this.runId === chat.id) { vscode.window.showInformationMessage("Solder is working in this chat. Stop it first, or wait until it's done."); return; }
+    if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat. Stop it first, or wait until it's done."); return; }
     const message = chat.messages[index];
     if (!message || message.role !== "user" || message.meta?.resume) return;
     if (chat.compaction && index < chat.compaction.through) { vscode.window.showInformationMessage("This message has been summarised, so it can't be changed."); return; }
@@ -1047,7 +1155,7 @@ class SolderPanel {
     if (typed === null) return;
     this._itemsGen++;
     if (!chat.messages.length && chat.usage) { chat.usage.context = 0; chat.usage.assistContext = 0; }
-    if (this.errorChat === chat.id || !this.errorChat) this.error = null;
+    this.errors.delete(chat.id);
     await this.store.save(chat);
     this.useChat(chat); // what the removed turns had attached is no longer read without asking
     this.post();
@@ -1104,10 +1212,8 @@ class SolderPanel {
    * shown, when nothing runs). An organization that sets the skills leaves no room for a project's. @param {any} chat
    */
   useChat(chat) {
-    // A task that's running keeps the tools as they are (its folder, its project's skills, what it may read): looking
-    // at another chat meanwhile, or trying to send from it, must not move the task's files under it; nor may a change
-    // to its own chat's folder or project made while it runs (that applies from the next message, as the task ends).
-    if (this.engine?.busy && this.runId) return;
+    // Active tasks hold their own isolated `WorkspaceTools` clone created by `toolsFor(chat)`, so the root `this.tools`
+    // can safely follow whichever chat is open in the panel without moving files out from under a running task.
     this.tools.useFolder(this.folderOf(chat));
     this.tools.scratchDir = chat?.id ? this.tools.scratchPath(chat.id) : "";
     this.tools.attached = this.attachedPaths(chat);
@@ -1503,9 +1609,9 @@ class SolderPanel {
       vscode.window.showWarningMessage(`Solder: the project folder "${full}" couldn't be found.`);
       return;
     }
-    if (this.engine.busy) { vscode.window.showInformationMessage("Solder is working. Start the new chat once it's done, or stop it first."); return; }
     const name = this.projectName(full);
     if (!this.tools.root()) {
+      if (this.runs.size > 0) { vscode.window.showInformationMessage("Solder is working in another chat. Wait for it to finish, or stop it before opening another folder."); return; }
       const pick = await vscode.window.showInformationMessage(`Open "${name}" in this window to start a chat in this project?`,
         { modal: true, detail: "A project's chats work in its folder. VS Code will open the folder and launch your new chat in this project." },
         "Open folder");
@@ -1526,6 +1632,7 @@ class SolderPanel {
         return;
       }
       if (pick !== ADD) return;
+      if (this.runs.size > 0) { vscode.window.showInformationMessage("Solder is working in another chat. Wait for it to finish before adding a folder to this workspace, or open the project in a new window."); return; }
       const reqId = await this.savePendingChat({ kind: "newProject", folder: full });
       const count = vscode.workspace.workspaceFolders?.length ?? 0;
       // Watched for, not waited on as an event: in a single-folder window VS Code restarts the extension host here,
@@ -1541,8 +1648,8 @@ class SolderPanel {
     this.chat = Engine.newChat();
     this.chat.project = full;
     this.chat.folder = this.relativeOrFull(full, this.chat);
-    this.error = null;
-    this.awayDone = "";
+    this._resetPostedLive();
+    this.errors.delete(this.chat.id);
     this.projectsView = null;
     this.useChat(this.chat);
     this.post();
@@ -2031,7 +2138,7 @@ class SolderPanel {
     if (!event.exhausted) return null;
     const settings = this.settings();
     if (settings.modelLocked) return null;
-    const chat = event.chat === this.chat.id ? this.chat : this.runChat;
+    const chat = this.chatById(event.chat);
     const current = String(chat?.model || settings.model || "");
     if (laneOf(current, settings) !== "tool") return null;
     const twin = this.laneTarget(current, "assist", settings);
@@ -2122,59 +2229,98 @@ class SolderPanel {
 
   // ------------------------------------------------------------- engine events --
 
-  /** @param {any} event */
-  onEvent(event) {
+  /** @param {any} event @param {any} [run] */
+  onEvent(event, run = null) {
     this.log.event(event);
-    if (event.type === "busy" && event.busy) {
-      // The task's chat: its state below is that chat's, shown only while it's the one open.
-      this.runId = event.chat;
-      // The very copy the task works in, as this window holds it (not read again from its file).
-      this.runChat = event.chat === this.chat.id ? this.chat : (this.store.held(event.chat) ?? this.chat);
-      this.awayDone = "";
+    const chatId = run?.id || event.chat || "";
+    const active = run || this.runs.get(chatId) || null;
+    if (!active) {
+      if (event.type === "done" && event.limit && chatId) {
+        this.errors.set(chatId, { message: `Paused after ${event.limit} steps, the limit for one message. The work so far is saved.`, resumable: true, paused: true });
+      }
+      this.post();
+      return;
     }
-    if (event.chat !== this.runId) { this.post(); return; }
+    if (run && this.runs.get(run.id) && this.runs.get(run.id) !== run) return;
+    const isViewed = this.chat?.id === active.id;
+    const interactive = active.interactive !== false;
+    const title = active.chat?.title || (isViewed ? this.chat.title : "another chat");
+    const clearWait = () => { active.statusUntil = 0; active.statusKind = ""; };
     switch (event.type) {
-      case "delta": this.live += event.text; this.status = ""; if (this.chat.id === this.runId) this.postLive(); return;
-      case "thinking": this.status = event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
-        : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…"; this.running = ""; break;
+      case "delta":
+        active.live += event.text;
+        active.status = "";
+        clearWait();
+        if (isViewed) this.postLive();
+        return;
+      case "thinking":
+        clearWait();
+        active.status = event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
+          : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…";
+        active.running = "";
+        break;
       case "assist":
-        if (event.kind === "ended") { this.status = "Assist session expired; carrying chat over…"; break; }
+        if (event.kind === "ended") { clearWait(); active.status = "Assist session expired; carrying chat over…"; break; }
         return;
       case "reply": case "ran": return;
-      case "drafting": this.status = draftingLabel(event.calls); break;
+      case "drafting":
+        clearWait();
+        active.status = draftingLabel(event.calls);
+        break;
       case "retrying": {
-        this._resetLiveStream();
-        const wait = event.waitMs >= 1000 ? ` (${Math.ceil(event.waitMs / 1000)}s)` : "";
-        this.status = event.why === "empty" ? "The reply came back empty; asking again…"
+        this._resetRunLive(active);
+        const waitMs = Number(event.waitMs) > 0 ? Number(event.waitMs) : 0;
+        const secs = waitMs >= 1000 ? Math.ceil(waitMs / 1000) : 0;
+        const wait = secs ? ` (${secs}s)` : "";
+        active.statusUntil = waitMs >= 1000 ? Date.now() + waitMs : 0;
+        active.statusKind = event.why === "rate-limit" ? "rate-limit" : event.why === "busy" ? "busy" : "";
+        active.status = event.why === "empty" ? "The reply came back empty; asking again…"
           : event.carriedOn ? "The reply was cut off partway; carrying on…"
+          : event.why === "rate-limit" ? (secs ? `Rate limit hit — waiting to replenish${wait}…` : "Rate limit hit — retrying…")
           : event.why === "busy" ? `Gateway busy; retrying${wait}…`
           : `Connection trouble; trying again${wait}…`;
         break;
       }
-      case "compacting": this.status = "Summarising the older part of this chat to save tokens…"; break;
-      case "compaction-failed": this.status = "Couldn't summarise the older part of this chat; sending it as it is."; this.compactProblem = event.message || ""; break;
-      case "message": this._resetLiveStream(); this.running = ""; this.status = ""; this._itemsGen++; break;
-      case "running": this.running = event.id; this.runningSince = Date.now(); this.status = ""; this._itemsGen++; break;
+      case "compacting": clearWait(); active.status = "Summarising the older part of this chat to save tokens…"; break;
+      case "compaction-failed": clearWait(); active.status = "Couldn't summarise the older part of this chat; sending it as it is."; active.compactProblem = event.message || ""; break;
+      case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); this._itemsGen++; break;
+      case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
-        this.approvals.push(event);
-        if (this.chat.id !== this.runId) {
-          // You're reading another chat: a banner there, and a notification (the task waits for you).
-          vscode.window.showInformationMessage(`Solder is waiting for your approval in "${this.runChat?.title ?? "another chat"}".`, "Go back")
-            .then((pick) => { if (pick) this.onMessage({ type: "open", id: event.chat }); });
-        } else {
-          this.notifyAway("approval", event.chat, this.runChat?.title || this.chat.title);
+        active.approvals.push(event);
+        if (interactive) {
+          if (!isViewed) {
+            // You're reading or working in another chat: a banner there, and a notification (the task waits for you).
+            vscode.window.showInformationMessage(`Solder is waiting for your approval in "${title}".`, "Go back")
+              .then((pick) => { if (pick) this.onMessage({ type: "open", id: active.id }); });
+          } else {
+            this.notifyAway("approval", active.id, title);
+          }
         }
         break;
-      case "approval-done": this.approvals = this.approvals.filter((a) => a.id !== event.id); break;
+      case "approval-done": active.approvals = active.approvals.filter((/** @type {any} */ a) => a.id !== event.id); break;
       case "usage":
-        this.answerTokens = event.answer; this.answerChat = event.chat ?? this.runId; this.credits = event.credits || this.credits; this.updateStatusBar();
+        active.answerTokens = event.answer;
+        this.lastAnswers.set(active.id, event.answer);
+        if (this.lastAnswers.size > 64) {
+          const oldest = this.lastAnswers.keys().next().value;
+          if (oldest && oldest !== active.id) this.lastAnswers.delete(oldest);
+        }
+        this.credits = event.credits || this.credits;
+        this.updateStatusBar();
         if (!event.free && event.credits && event.used > 0) {
-          const verdict = this.cacheDiscount.record(event.used, event.cached || 0, event.credits, event.prompt || 0);
-          if (verdict) {
-            const gw = gatewayOf(String(solderSettings().get("endpoint", "") || ""));
-            this.context.globalState?.update(CACHE_DISCOUNT_KEY, { gateway: gw, state: verdict.state });
-            if (verdict.changed) this.log.write(`Cache discount: ${verdict.state.value === "on" ? "cached tokens are discounted" : "cached tokens cost the same as the rest"} (${verdict.state.how})`);
+          const overlapped = !!active.billedOverlap || this.runs.countedSize() > 1;
+          const hasPerRequestUsed = Number.isFinite(event.credits.used) && event.credits.used > 0;
+          if (overlapped && !hasPerRequestUsed) {
+            this.cacheDiscount.resetStretch();
+          } else {
+            const verdict = this.cacheDiscount.record(event.used, event.cached || 0, event.credits, event.prompt || 0);
+            if (verdict) {
+              const gw = gatewayOf(String(solderSettings().get("endpoint", "") || ""));
+              this.context.globalState?.update(CACHE_DISCOUNT_KEY, { gateway: gw, state: verdict.state });
+              if (verdict.changed) this.log.write(`Cache discount: ${verdict.state.value === "on" ? "cached tokens are discounted" : "cached tokens cost the same as the rest"} (${verdict.state.how})`);
+            }
+            if (overlapped) this.cacheDiscount.resetStretch();
           }
         }
         break;
@@ -2186,32 +2332,45 @@ class SolderPanel {
       }
       case "busy":
         this._itemsGen++;
-        if (event.busy) { this.error = null; this.answerTokens = 0; this.unreadChats.delete(event.chat ?? this.runId); } else {
-          this.status = ""; this._resetLiveStream(); this.running = ""; this.approvals = [];
-          if (this.chat.id !== this.runId) {
-            this.awayDone = this.runId; // finished while you were reading another chat
-            const failed = !!(this.error && this.errorChat === this.runId && !this.error.stopped && !this.error.paused);
-            this.unreadChats.set(this.runId, failed ? "error" : "done");
+        if (event.busy) {
+          this.errors.delete(active.id);
+          active.answerTokens = 0;
+          this._removeAwayDone(active.id);
+          this.unreadChats.delete(active.id);
+        } else {
+          active.status = "";
+          clearWait();
+          this._resetRunLive(active);
+          active.running = "";
+          active.approvals = [];
+          if (interactive && !isViewed) {
+            this.awayDone = [{ id: active.id, title }, ...this.awayDone.filter((entry) => entry.id !== active.id)].slice(0, 16);
+            const err = this.errors.get(active.id);
+            const failed = !!(err && !err.stopped && !err.paused);
+            this.unreadChats.set(active.id, failed ? "error" : "done");
           }
-          setImmediate(() => { if (!this.engine.busy) this.useChat(this.chat); }); // the tools are the open chat's again
+          this.runs.delete(active.id, active);
         }
         break;
-      case "error": this.error = { message: event.message, resumable: event.resumable, exhausted: event.exhausted, switchTo: this.switchOffer(event) }; this.errorChat = event.chat;
+      case "error":
+        this.errors.set(active.id, { message: event.message, resumable: event.resumable, exhausted: event.exhausted, switchTo: this.switchOffer(event) });
         if (event.credits) { this.credits = event.credits; this.updateStatusBar(); } // a used-up allowance shows as 0 left
-        this.notifyAway("error", event.chat, this.runChat?.title || this.chat.title, String(event.message || "").slice(0, 140));
+        if (interactive) this.notifyAway("error", active.id, title, String(event.message || "").slice(0, 140));
         break;
-      case "stopped": this.error = { message: "Stopped.", resumable: true, stopped: true }; this.errorChat = event.chat; break;
+      case "stopped":
+        this.errors.set(active.id, { message: "Stopped.", resumable: true, stopped: true });
+        break;
       // The step limit is a pause Solder chose, not a failure: Continue or Stop here.
       case "done":
         this._itemsGen++;
-        if (event.limit) { this.error = { message: `Paused after ${event.limit} steps, the limit for one message. The work so far is saved.`, resumable: true, paused: true }; this.errorChat = event.chat; }
-        this.notifyAway("done", event.chat, this.runChat?.title || this.chat.title, event.limit ? `paused after ${event.limit} steps` : "");
+        if (event.limit) this.errors.set(active.id, { message: `Paused after ${event.limit} steps, the limit for one message. The work so far is saved.`, resumable: true, paused: true });
+        if (interactive) this.notifyAway("done", active.id, title, event.limit ? `paused after ${event.limit} steps` : "");
         break;
       case "steer-unsent":
         // Typed while it worked but never delivered: the next message (after a Stop, back into the box instead).
-        if (event.send) { setImmediate(() => this.sendQueued(event)); return; }
+        if (event.send) { setImmediate(() => this.sendQueued(active.chat, event)); return; }
         this.post();
-        if (this.chat.id === this.runId) this.view?.webview.postMessage({ type: "restore", text: event.text });
+        if (isViewed) this.view?.webview.postMessage({ type: "restore", text: event.text });
         return;
     }
     this.post();
@@ -2225,19 +2384,20 @@ class SolderPanel {
    * @returns {"same" | "changed" | "gone"}
    */
   syncChat() {
-    if (this.engine.busy && this.chat.id === this.runId) return "same";
+    if (this.isChatBusy(this.chat.id)) return "same";
     let how;
     try { how = this.store.refresh(this.chat); } catch { return "same"; }
     if (how === "same") return how;
     this._itemsGen++;
     if (how === "gone") {
       const gone = this.chat;
-      const next = this.store.list().find((c) => !c.archived);
-      this.chat = (next && this.store.load(next.id)) || Engine.newChat();
-      if (this.errorChat === gone.id) this.error = null;
-      if (this.runChat === gone) this.runChat = null;
+      const next = this.store.list().find((c) => !c.archived && c.id !== gone.id);
+      this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+      this.errors.delete(gone.id);
+      this._removeAwayDone(gone.id);
+      this._resetPostedLive();
     }
-    if (!this.engine.busy) this.useChat(this.chat);
+    this.useChat(this.chat);
     return how;
   }
 
@@ -2275,16 +2435,17 @@ class SolderPanel {
     const pick = await vscode.window.showWarningMessage(
       headline,
       { modal: true, detail },
-      ...(this.engine.busy ? [] : [SUMMARISE]), "Switch anyway"); // a summary waits its turn while Solder works in another chat
+      ...(this.isChatBusy(chat.id) ? [] : [SUMMARISE]), "Switch anyway");
     if (pick === "Switch anyway") return true;
     if (pick !== SUMMARISE) return false;
-    this.error = null;
-    this.compactProblem = "";
     const summariser = laneOf(target, settings) === "assist" ? target : "";
-    const result = await this.engine.compactNow(chat, "", summariser ? { summariser } : {});
+    const run = this.beginRun(chat, { counted: this.countsTowardCap(chat, summariser) });
+    if (!run) { this.post(); return false; }
+    this.errors.delete(chat.id);
+    const result = await this.executeRun(run, () => run.engine.compactNow(chat, "", summariser ? { summariser } : {}));
     if (result === "done" || result === "nothing") return true;
     if (result === "stopped") { this.post(); return false; }
-    vscode.window.showWarningMessage(`Couldn't summarise this chat${this.compactProblem ? ` (${this.compactProblem})` : ""}, so it's still on ${current || "its model"}. ` +
+    vscode.window.showWarningMessage(`Couldn't summarise this chat${run.compactProblem ? ` (${run.compactProblem})` : ""}, so it's still on ${current || "its model"}. ` +
       `Switch again to go ahead without a summary.`);
     this.post();
     return false;
@@ -2307,12 +2468,10 @@ class SolderPanel {
       case "ready":
         this._postedItems = null;
         this._lastEditorKey = "";
-        this._livePostedLen = 0;
-        clearTimeout(this._liveTimer);
-        this._liveTimer = null;
+        this._resetPostedLive();
         this.view?.webview.postMessage({ type: "visible", visible: this.view.visible !== false });
         this.post();
-        if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive(true);
+        if (this.runs.get(this.chat.id)?.live) this.postLive(true);
         this.postEditor();
         return;
       case "loadEarlier":
@@ -2325,40 +2484,53 @@ class SolderPanel {
       case "command": return this.command(String(message.name || ""), String(message.arg || "").trim(), message);
       case "chatAction": return this.chatAction(String(message.action || ""), String(message.id || ""));
       case "moveChatProject": return this.moveChatToProject(String(message.id || ""), String(message.project ?? ""));
-      case "stop": this.engine.stop(); return;
+      case "stop": this.targetRun(message)?.engine.stop(); return;
       case "switch-and-resume": {
         // The allowance ran out: this chat (not the default) moves to the Assist twin, which doesn't use it, and carries on.
-        if (this.engine.busy || policy.locked("model")) return;
+        const chat = this.chat;
+        if (this.isChatBusy(chat.id) || policy.locked("model")) return;
         const target = String(message.model || "");
         if (!this.models.some((m) => m.id === target)) return;
         // The chat this was asked in: a summary first can take a while, and another chat may be open by its end.
-        const chat = this.chat;
         if (!(await this.confirmSwitch(chat, target))) { this.post(); return; }
-        if (this.engine.busy || this.folderMissing(chat)) { this.post(); return; } // Resume is still there
+        if (this.isChatBusy(chat.id) || this.folderMissing(chat)) { this.post(); return; } // Resume is still there
         chat.model = target;
         await this.store.save(chat);
-        if (this.chat === chat) this.error = null;
-        this.useChat(chat); this.engine.resume(chat).catch(() => {}); return;
+        const run = this.beginRun(chat, { model: target });
+        if (!run) { this.post(); return; }
+        this.errors.delete(chat.id);
+        if (this.chat === chat) this.useChat(chat);
+        this.executeRun(run, () => run.engine.resume(chat)).catch(() => {});
+        return;
       }
-      case "dismiss": this.error = null; this.post(); return;
-      case "resume":
-        if (this.folderMissing(this.chat)) return;
-        if (this.engine.busy) { vscode.window.showInformationMessage(`Solder is working in "${this.runChat?.title ?? "another chat"}". Resume this one when it's done.`); return; }
-        this.error = null; this.useChat(this.chat); this.engine.resume(this.chat).catch(() => {}); return;
-      case "decide": this.engine.decide(message.id, { decision: message.decision, note: message.note }); return;
+      case "dismiss": this.errors.delete(this.chat.id); this.post(); return;
+      case "resume": {
+        const chat = this.chat;
+        if (this.folderMissing(chat) || this.isChatBusy(chat.id)) return;
+        const run = this.beginRun(chat);
+        if (!run) return;
+        this.errors.delete(chat.id);
+        this.useChat(chat);
+        this.executeRun(run, () => run.engine.resume(chat)).catch(() => {});
+        return;
+      }
+      case "decide": this.targetRun(message)?.engine.decide(message.id, { decision: message.decision, note: message.note }); return;
       case "previewApproval": {
         // The change a card is asking about, opened as a diff before you answer (nothing is changed by looking).
-        const asked = this.approvals.find((a) => a.id === message.id);
-        if (!asked) return;
-        const why = await this.tools.previewChange(asked.name, asked.args);
+        const run = this.targetRun(message);
+        const asked = run?.approvals.find((/** @type {any} */ a) => a.id === message.id);
+        if (!run || !asked) return;
+        const why = await run.tools.previewChange(asked.name, asked.args);
         if (why) vscode.window.showInformationMessage(`Solder: ${why}`);
         return;
       }
       case "unsteer": {
         // Taken back before it went: back into the box, to change or send later.
-        const text = this.engine.unsteer(Number(message.index));
+        const run = this.targetRun(message);
+        if (!run) return;
+        const text = run.engine.unsteer(Number(message.index));
         this.post();
-        if (text) this.view?.webview.postMessage({ type: "restore", text });
+        if (text && this.chat.id === run.id) this.view?.webview.postMessage({ type: "restore", text });
         return;
       }
       case "rename": {
@@ -2443,71 +2615,76 @@ class SolderPanel {
         return;
       }
       case "editMessage": case "deleteMessage": return this.changeMessage(message.type === "editMessage", Number(message.index));
-      case "new":
-        if (!this.engine.busy) {
-          this.awayDone = "";
-          // A new chat is in no project (a project's are started from the New chat menu, or the Projects screen). It
-          // keeps working where you were, unless that was a project's folder.
-          const folder = this.chat.project && this.projects.has(this.chat.project) ? "" : this.chat.folder || "";
-          this.chat = Engine.newChat();
-          if (folder) this.chat.folder = folder;
-          this._itemsExtra = 0;
-          this.useChat(this.chat);
-          this.projectsView = null;
-          this.error = null;
-          this.post();
-        }
+      case "new": {
+        // A new chat is in no project (a project's are started from the New chat menu, or the Projects screen). It
+        // keeps working where you were, unless that was a project's folder.
+        const folder = this.chat.project && this.projects.has(this.chat.project) ? "" : this.chat.folder || "";
+        this.chat = Engine.newChat();
+        if (folder) this.chat.folder = folder;
+        this._itemsExtra = 0;
+        this._resetPostedLive();
+        this.useChat(this.chat);
+        this.projectsView = null;
+        this.post();
         return;
+      }
       case "open": {
-        // While a task runs, any chat can be read; the task's own state shows again when you go back to it.
-        const chat = message.id === this.runId && this.runChat ? this.runChat : this.store.load(message.id);
+        // Any chat can be read or worked in concurrently; reattach to the live in-memory copy while a run is active.
+        const chat = this.chatById(message.id);
         if (!chat) return;
         const switched = this.chat?.id !== chat.id;
         this.chat = chat;
-        if (switched) this._itemsExtra = 0;
+        if (switched) {
+          this._itemsExtra = 0;
+          this._resetPostedLive();
+        }
         if (this.syncChat() === "gone") { this.post(); return; } // deleted in another window meanwhile
-        this.useChat(this.chat); // the tools follow the chat shown (not while a task runs: it keeps its own)
+        this.useChat(this.chat);
         this.projectsView = null;
-        if (this.chat.id === this.awayDone) this.awayDone = "";
+        this._removeAwayDone(this.chat.id);
         this.unreadChats.delete(this.chat.id);
-        // A project's chat opened in a window its folder isn't in: the folder is added (after asking), so it can work there.
-        if (this.chat.project && this.projects.has(this.chat.project) && this.tools.root() && !this.tools.rootOf(this.chat.project) && !this.engine.busy) {
+        // A project's chat opened in a window its folder isn't in: add the folder only while no run is active so roots don't shift mid-task.
+        if (this.chat.project && this.projects.has(this.chat.project) && this.tools.root() && !this.tools.rootOf(this.chat.project) && this.runs.size === 0) {
           await this.setFolder(this.chat.project, { kind: "open", id: this.chat.id, folder: path.resolve(this.chat.project) });
         }
         this.post();
-        if (this.engine.busy && this.chat.id === this.runId && this.live) this.postLive(true);
+        if (this.runs.get(this.chat.id)?.live) this.postLive(true);
         return;
       }
       case "delete": {
         const chat = this.chat; // the chat asked about
-        if (this.engine.busy && chat.id === this.runId) return;
+        if (this.isChatBusy(chat.id)) return;
         const pick = await vscode.window.showWarningMessage(`Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
-        if (pick !== "Delete") return;
+        if (pick !== "Delete" || this.isChatBusy(chat.id)) return;
         this.store.remove(chat.id);
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
         this.drafts.delete(chat.id);
-        if (this.awayDone === chat.id) this.awayDone = "";
-        if (this.runId === chat.id) { this.runId = ""; this.runChat = null; }
-        if (this.errorChat === chat.id) this.error = null;
+        this._removeAwayDone(chat.id);
+        this.unreadChats.delete(chat.id);
+        this.errors.delete(chat.id);
+        this.lastAnswers.delete(chat.id);
         if (this.chat === chat) {
-          const next = this.store.list().find((c) => !c.archived);
-          this.chat = (next && this.store.load(next.id)) || Engine.newChat();
+          const next = this.store.list().find((c) => !c.archived && c.id !== chat.id);
+          this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+          this._resetPostedLive();
           this.useChat(this.chat);
         }
         this.post();
+        if (this.runs.get(this.chat.id)?.live) this.postLive(true);
         return;
       }
       case "model": {
         if (policy.locked("model")) { vscode.window.showInformationMessage("Your organization sets the model Solder uses."); return; }
         const id = String(message.id || "");
         if (!id || (this.models.length && !this.models.some((m) => m.id === id))) return;
-        if (this.engine.busy && this.runId === this.chat.id) { vscode.window.showInformationMessage("Solder can switch models once this reply is done, or press Stop first."); return; }
+        if (this.isChatBusy(this.chat.id)) { vscode.window.showInformationMessage("Solder can switch models once this reply is done, or press Stop first."); return; }
         const chat = this.chat;
         if (!(await this.confirmSwitch(chat, id))) { this.post(); return; }
-        if (this.engine.busy && this.runId === chat.id) { this.post(); return; }
+        if (this.isChatBusy(chat.id)) { this.post(); return; }
         chat.model = id;
-        if (this.error && this.errorChat === chat.id && this.error.switchTo?.model === id) this.error = { ...this.error, switchTo: null };
+        const err = this.errors.get(chat.id);
+        if (err && err.switchTo?.model === id) this.errors.set(chat.id, { ...err, switchTo: null });
         this.post();
         await this.store.save(chat);
         return;
@@ -2610,27 +2787,29 @@ class SolderPanel {
         this.post();
         return;
       }
-      case "new": return this.engine.busy ? busy() : this.onMessage({ type: "new" });
+      case "new": return this.onMessage({ type: "new" });
       case "fork": {
-        if (this.engine.busy) return busy();
+        if (this.isChatBusy(this.chat.id)) return busy();
         if (!this.chat.messages.length) return info("There's nothing to fork yet: this chat is empty.");
         await this.store.save(this.chat);
         this.chat = Engine.fork(this.chat);
         await this.store.save(this.chat);
+        this._resetPostedLive();
         this.useChat(this.chat);
-        this.error = null;
         this.post();
         return;
       }
       case "compact": {
-        if (this.engine.busy) return busy();
-        if (!this.chat.messages.length) return info("There's nothing to summarise yet: this chat is empty.");
-        this.error = null;
-        this.compactProblem = "";
-        const result = await this.engine.compactNow(this.chat, arg);
+        const chat = this.chat;
+        if (this.isChatBusy(chat.id)) return busy();
+        if (!chat.messages.length) return info("There's nothing to summarise yet: this chat is empty.");
+        const run = this.beginRun(chat);
+        if (!run) return;
+        this.errors.delete(chat.id);
+        const result = await this.executeRun(run, () => run.engine.compactNow(chat, arg));
         if (result === "nothing") info("This chat is already summarised: there's nothing new since.");
         else if (result === "failed") {
-          vscode.window.showWarningMessage(`Couldn't summarise this chat${this.compactProblem ? ` (${this.compactProblem})` : ""}. It's unchanged.`);
+          vscode.window.showWarningMessage(`Couldn't summarise this chat${run.compactProblem ? ` (${run.compactProblem})` : ""}. It's unchanged.`);
         }
         this.post();
         return;
@@ -2648,7 +2827,7 @@ class SolderPanel {
       case "tool": {
         const settings = this.settings();
         if (settings.modelLocked) return info("Your organization sets Solder's model, so it can't be changed here.");
-        if (this.engine.busy && this.runId === this.chat.id) return busy();
+        if (this.isChatBusy(this.chat.id)) return busy();
         const current = String(this.chat.model || settings.model || "");
         const lane = /** @type {"assist" | "tool"} */ (name);
         if (current && laneOf(current, settings) === lane) {
@@ -2692,7 +2871,7 @@ class SolderPanel {
         return this.onMessage({ type: "effort", level });
       }
       case "plan": {
-        if (this.engine.busy) return busy();
+        if (this.isChatBusy(this.chat.id)) return busy();
         if (!arg && !this.chat.messages.length && !this.attachments.length) {
           return info("Describe what you want to plan: /plan <task> (or run /plan inside an existing chat).");
         }
@@ -2712,7 +2891,7 @@ class SolderPanel {
         return;
       }
       case "review": {
-        if (this.engine.busy) return busy();
+        if (this.isChatBusy(this.chat.id)) return busy();
         const { fork, base } = parseReviewArg(arg);
         if (base && !validGitRef(base)) {
           return info(`"${base}" isn't a valid git branch, tag or commit (examples: /review main, /review fork main).`);
@@ -2720,13 +2899,16 @@ class SolderPanel {
         if (fork) {
           if (!this.chat.messages.length) return info("There's nothing to fork yet: run /review directly in an empty chat.");
           if (this.folderMissing(this.chat)) return;
+          if (this.countsTowardCap(this.chat) && this.runs.countedSize() >= this.runs.maxRuns) {
+            return info(`Up to ${this.runs.maxRuns} Tool-lane chats can run at once (Assist chats don't count toward this limit). Wait for one to finish or press Stop first.`);
+          }
           await this.store.save(this.chat);
           const parentTitle = String(this.chat.title || "New chat").replace(/ \((?:fork|review)\)$/, "");
           this.chat = Engine.fork(this.chat);
           this.chat.title = `${parentTitle} (review)`;
           await this.store.save(this.chat);
+          this._resetPostedLive();
           this.useChat(this.chat);
-          this.error = null;
         } else if (!this.chat.messages.length && this.chat.title === "New chat") {
           this.chat.title = base ? `Review vs ${base}` : "Review my changes";
         }
@@ -2746,7 +2928,7 @@ class SolderPanel {
         return;
       }
       case "skill": {
-        if (this.engine.busy) return busy();
+        if (this.isChatBusy(this.chat.id)) return busy();
         if (policy.locked("skillsFolders")) return info("Your organization sets Solder's skills, so you can't add your own.");
         // In read-only mode the model can't write one: made by hand, as Settings' New skill does.
         if (readOnly()) { await this.newSkill(); return; }
@@ -2772,8 +2954,8 @@ class SolderPanel {
    */
   async chatAction(action, id) {
     const current = id === this.chat.id;
-    // The chat a task runs (or last ran) in is the copy the engine saves: changed anywhere else, its next save would undo it.
-    const chat = current ? this.chat : id === this.runId && this.runChat ? this.runChat : this.store.load(id);
+    // Prefer the open copy or active running copy: editing a disk reload would be overwritten on its next save.
+    const chat = this.chatById(id);
     if (!chat) return;
     const busy = () => vscode.window.showInformationMessage("Solder is working on a reply. That can wait until it's done, or press Stop first.");
     switch (action) {
@@ -2803,34 +2985,36 @@ class SolderPanel {
         break;
       }
       case "fork": {
-        if (this.engine.busy) return busy();
+        if (this.isChatBusy(chat.id)) return busy();
         if (!chat.messages.length) return;
         if (current) await this.store.save(chat);
         this.chat = Engine.fork(chat);
         await this.store.save(this.chat);
+        this._resetPostedLive();
         this.useChat(this.chat);
-        this.error = null;
         this.post();
         return;
       }
       case "delete": {
-        if (chat.id === this.runId && this.engine.busy) return busy();
+        if (this.isChatBusy(chat.id)) return busy();
         const pick = await vscode.window.showWarningMessage(`Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
-        if (pick !== "Delete") return;
+        if (pick !== "Delete" || this.isChatBusy(chat.id)) return;
         this.store.remove(chat.id);
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
         this.drafts.delete(chat.id);
-        if (this.awayDone === chat.id) this.awayDone = "";
-        if (this.runId === chat.id) { this.runId = ""; this.runChat = null; }
-        if (this.errorChat === chat.id) this.error = null;
-        if (current) {
-          const next = this.store.list().find((c) => !c.archived);
-          this.chat = (next && this.store.load(next.id)) || Engine.newChat();
+        this._removeAwayDone(chat.id);
+        this.unreadChats.delete(chat.id);
+        this.errors.delete(chat.id);
+        this.lastAnswers.delete(chat.id);
+        if (this.chat.id === chat.id) {
+          const next = this.store.list().find((c) => !c.archived && c.id !== chat.id);
+          this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+          this._resetPostedLive();
           this.useChat(this.chat);
-          this.error = null;
         }
         this.post();
+        if (this.runs.get(this.chat.id)?.live) this.postLive(true);
         return;
       }
       default: return;
@@ -2847,9 +3031,9 @@ class SolderPanel {
    */
   async moveChatToProject(id, targetFolder) {
     const current = id === this.chat.id;
-    const chat = current ? this.chat : id === this.runId && this.runChat ? this.runChat : this.store.load(id);
+    const chat = this.chatById(id);
     if (!chat) return;
-    if (chat.id === this.runId && this.engine.busy) {
+    if (this.isChatBusy(chat.id)) {
       vscode.window.showInformationMessage("Solder is working in this chat. Move it once the reply finishes, or press Stop first.");
       return;
     }
@@ -2890,7 +3074,7 @@ class SolderPanel {
   /** A starter card: its prompt, as your first message, in a chat named after it. @param {string} id */
   async start(id) {
     const starter = STARTERS.find((s) => s.id === id);
-    if (!starter || this.engine.busy || this.chat.messages.length) return;
+    if (!starter || this.isChatBusy(this.chat.id) || this.chat.messages.length) return;
     this.chat.title = starter.title;
     await this.send({ text: starter.prompt });
   }
@@ -3064,37 +3248,37 @@ class SolderPanel {
     return already ? "" : dir;
   }
 
-  /** A queued message that never went with a step: now as a message of its own. @param {any} queued */
-  async sendQueued(queued) {
-    if (this.engine.busy) { this.engine.steer(queued.text, { context: queued.context, chips: queued.chips }); this.post(); return; }
-    this.error = null;
-    const target = this.runChat ?? this.chat;
+  /** A queued message that never went with a step: now as a message of its own in that same chat. @param {any} target @param {any} queued */
+  async sendQueued(target, queued) {
+    if (!target?.id) return;
+    const active = this.runs.get(target.id);
+    if (active) { active.engine.steer(queued.text, { context: queued.context, chips: queued.chips }); this.post(); return; }
+    const run = this.beginRun(target);
+    if (!run) {
+      if (this.chat?.id === target.id && queued.text) this.view?.webview.postMessage({ type: "restore", text: queued.text });
+      return;
+    }
+    this.errors.delete(target.id);
     const scratch = this.scratchNoteFor(target);
     const context = [scratch ? CONTEXT.scratch(scratch) : "", queued.context || ""].filter(Boolean).join("\n\n");
-    this.engine.ask(target, queued.text, { context, chips: queued.chips, ...(scratch ? { scratch } : {}) }).catch(() => {});
+    this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, ...(scratch ? { scratch } : {}) })).catch(() => {});
   }
 
   async send(message) {
     // From a command (the editor's menu), not the panel: the chat is brought up to date here too.
     // Deleted in another window meanwhile: what's being sent starts a chat of its own, not whichever chat is next.
     if (this.syncChat() === "gone") { this.chat = Engine.newChat(); this.useChat(this.chat); }
+    const chat = this.chat;
+    const active = this.runs.get(chat.id) ?? null;
     const restoreText = () => String(message.typed || message.text || "").trim();
-    // Another chat's task is running: nothing is prepared here (its tools stay its own), and your words go back in the box.
-    if (this.awayBusy()) {
-      const typed = restoreText();
-      if (!typed && !this.attachments.length) return;
-      vscode.window.showInformationMessage(`Solder is working in "${this.runChat?.title ?? "another chat"}". Go back to it to add to that task, or send this once it's done.`);
-      if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
-      return;
-    }
-    if (this.folderMissing(this.chat)) {
+    if (this.folderMissing(chat)) {
       const typed = restoreText();
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
       return;
     }
-    this.useChat(this.chat);
+    this.useChat(chat);
     // Images can't go to an Assist model: nothing is sent, and your words go back in the box.
-    if (!this.engine.busy && this.attachments.some((a) => a.kind === "image") && this.onAssistModel()) {
+    if (!active && this.attachments.some((a) => a.kind === "image") && this.onAssistModel(chat)) {
       vscode.window.showInformationMessage(`${IMAGES_NEED_TOOLS} Or remove the image to send the rest.`);
       const typed = restoreText();
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
@@ -3102,7 +3286,7 @@ class SolderPanel {
     }
     // While it works, what you add goes with the next step, as text: an image waits above the box for your next message.
     const images = this.attachments.filter((a) => a.kind === "image");
-    if (this.engine.busy && images.length) {
+    if (active && images.length) {
       const typed = String(message.text || "").trim();
       vscode.window.showInformationMessage("An image goes with your next message, once this reply is done: it's kept above the box until then.");
       if (!typed && this.attachments.length === images.length) return;
@@ -3112,9 +3296,11 @@ class SolderPanel {
     // Something attached and nothing typed: it still goes, with a line saying so.
     const text = String(message.text || "").trim() || (attached.length ? CONTEXT.attachedOnly : "");
     if (!text) return;
-    // Sent by its path: from here the task may read it without asking.
-    for (const a of this.attachments) if (a.kind === "path" && a.full) this.tools.attached.add(String(a.full).toLowerCase());
-    if (this.engine.busy) {
+    // Sent by its path: from here this chat's task may read it without asking.
+    const extraAttached = this.attachments.filter((a) => a.kind === "path" && a.full).map((a) => String(a.full).toLowerCase());
+    for (const full of extraAttached) this.tools.attached.add(full);
+    if (active) {
+      for (const full of extraAttached) active.tools.attached.add(full);
       // Busy: it goes with the next step, with what the box's chips hold (the selection, or the open file), as it
       // would have when idle; the selection from the editor's menu too.
       const editor = message.editor ?? vscode.window.activeTextEditor;
@@ -3124,28 +3310,34 @@ class SolderPanel {
         else if (message.file) { const shown = this.tools.shown(editor.document.uri.fsPath); picked = { block: CONTEXT.openFile(shown), chip: path.basename(shown) }; }
       }
       const going = [...(picked ? [picked] : []), ...attached];
-      this.engine.steer(text, going.length ? { context: going.map((part) => part.block).join("\n\n"), chips: going.map((part) => part.chip) } : {});
+      active.engine.steer(text, going.length ? { context: going.map((part) => part.block).join("\n\n"), chips: going.map((part) => part.chip) } : {});
       this.attachments = images;
       this.post();
       return;
     }
     // No model chosen anywhere: the best Tool model by its name, as the guided setup would choose (never a lite one first).
-    if (!this.chat.model && !this.settings().model && this.models[0]) {
+    if (!chat.model && !this.settings().model && this.models[0]) {
       const settings = this.settings();
       const ids = this.models.map((m) => m.id);
       const tools = ids.filter((id) => laneOf(id, settings) === "tool");
-      this.chat.model = bestModel(tools.length ? tools : ids);
+      chat.model = bestModel(tools.length ? tools : ids);
+    }
+    const run = this.beginRun(chat, { readOnly: !!message.readOnlyTurn, extraAttached });
+    if (!run) {
+      const typed = restoreText();
+      if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
+      return;
     }
     const parts = [];
     const chips = Array.isArray(message.extraChips) ? [...message.extraChips] : [];
-    for (const note of this.chat.notes || []) parts.push(note);
-    if (this.chat.folder) {
+    for (const note of chat.notes || []) parts.push(note);
+    if (chat.folder) {
       // Where you are, not something to read: the model reads only what the request is about.
-      parts.push(CONTEXT.workingIn(path.isAbsolute(this.folderOf(this.chat)) ? this.folderOf(this.chat) : this.chat.folder));
+      parts.push(CONTEXT.workingIn(path.isAbsolute(this.folderOf(chat)) ? this.folderOf(chat) : chat.folder));
     }
-    const scratch = this.scratchNoteFor(this.chat);
+    const scratch = this.scratchNoteFor(chat);
     if (scratch) parts.push(CONTEXT.scratch(scratch));
-    this.chat.notes = [];
+    chat.notes = [];
     const editor = message.editor ?? vscode.window.activeTextEditor;
     const fileEditor = editor && editor.document.uri.scheme === "file" ? editor : null;
     const picked = message.picked ?? (fileEditor && message.selection ? this.selectionBlock(fileEditor) : null);
@@ -3160,13 +3352,13 @@ class SolderPanel {
     for (const part of attached) { parts.push(part.block); chips.push(part.chip); }
     const kept = this.attachments;
     this.attachments = [];
-    this.error = null;
-    this.engine.ask(this.chat, text, { context: parts.join("\n\n"), chips, attachments: kept,
+    this.errors.delete(chat.id);
+    this.executeRun(run, () => run.engine.ask(chat, text, { context: parts.join("\n\n"), chips, attachments: kept,
       ...(scratch ? { scratch } : {}),
       ...(message.typed ? { typed: String(message.typed) } : {}),
       ...(message.readOnlyTurn ? { readOnlyTurn: true } : {}),
       ...(message.turnEffort ? { effort: String(message.turnEffort) } : {}),
-      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) }).catch(() => {});
+      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) })).catch(() => {});
   }
 
   /** The selected text as context for the model, and its chip ("cart.js:12–18"), or null with nothing selected. @param {vscode.TextEditor} editor */
@@ -3199,12 +3391,15 @@ class SolderPanel {
    * @param {{kind: "newProject" | "open", folder: string, id?: string} | null} [pending] handoff if VS Code restarts the extension host
    */
   async setFolder(full, pending = null) {
-    if (this.awayBusy()) { vscode.window.showInformationMessage("Solder is working in another chat: change this chat's folder once it's done."); return; }
     const chat = this.chat; // the chat asked about, whichever is open once the question below is answered
     const root = this.tools.root();
     let folder = "";
     if (full && root) {
       if (!this.tools.rootOf(full)) {
+        if (this.runs.size > 0) {
+          vscode.window.showInformationMessage("Solder is working in another chat: wait for it to finish before adding a folder to the workspace.");
+          return;
+        }
         const name = path.basename(full) || full;
         const pick = await vscode.window.showInformationMessage(`"${name}" isn't in this window's workspace. Add it, so Solder can work there?`,
           { modal: true, detail: "It's added as another folder of the workspace, as File → Add Folder to Workspace does. Save the workspace (File → Save Workspace As…) to open it this way again." },
@@ -3226,9 +3421,8 @@ class SolderPanel {
       folder = this.relativeOrFull(full, chat);
     }
     chat.folder = folder;
-    // A task running in this chat finishes where it started (its paths, and any change waiting for your answer,
-    // stay where they were): the new folder applies from the next message, as the end of the task sets it.
-    if (this.chat === chat && !(this.engine.busy && this.runId === chat.id)) this.useChat(chat);
+    // A running task keeps its own snapshotted WorkspaceTools: the new folder applies from its next message.
+    if (this.chat === chat) this.useChat(chat);
     this.post();
     await this.store.save(chat);
   }
@@ -3279,8 +3473,9 @@ class SolderPanel {
 
   /** @param {string} id */
   async undo(id) {
-    if (this.engine.busy) { vscode.window.showInformationMessage("Solder is working: undo this once it's done, or press Stop first."); return; }
-    const message = this.chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id);
+    const chat = this.chat;
+    if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat: undo this once it's done, or press Stop first."); return; }
+    const message = chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id);
     const change = message?.meta?.change;
     if (!change || message.meta.undone) return;
     const status = this.tools.undoStatus(change);
@@ -3295,17 +3490,18 @@ class SolderPanel {
       const buttons = reviewable ? ["Undo anyway", "Review diff"] : ["Undo anyway"];
       const pick = await vscode.window.showWarningMessage(`Undo ${change.shown}?`, { modal: true, detail }, ...buttons);
       if (pick === "Review diff") { await this.tools.review(change); return; }
-      if (pick !== "Undo anyway") return;
+      if (pick !== "Undo anyway" || this.isChatBusy(chat.id)) return;
       force = true;
     }
-    await this.tools.undo(change, { force });
+    const locks = [change.path, change.from].filter(Boolean);
+    await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force }));
     if (change.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
     message.meta.undone = true;
     this._itemsGen++;
     // The model is told with your next message, so it doesn't build on a change that's gone.
-    this.chat.notes = [...(this.chat.notes || []), CONTEXT.undid(change.shown, message.meta.summary)];
+    chat.notes = [...(chat.notes || []), CONTEXT.undid(change.shown, message.meta.summary)];
     this.post();
-    await this.store.save(this.chat);
+    await this.store.save(chat);
   }
 
   /** A task's messages: from the message that began it (at `start`) up to the next one you typed. @param {number} start */
@@ -3323,8 +3519,9 @@ class SolderPanel {
    * @param {number} start the index of the message that began the task
    */
   async undoTask(start) {
-    if (this.engine.busy) { vscode.window.showInformationMessage("Solder is working: undo a task's changes once it's done, or press Stop first."); return; }
-    const first = this.chat.messages[start];
+    const chat = this.chat;
+    if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat: undo a task's changes once it's done, or press Stop first."); return; }
+    const first = chat.messages[start];
     if (!first || first.role !== "user") return;
     const changed = this.taskMessages(start).filter((/** @type {any} */ m) => m.role === "tool" && m.meta?.change && !m.meta.undone).reverse();
     if (!changed.length) return;
@@ -3361,19 +3558,22 @@ class SolderPanel {
       else if (pick === "Undo unchanged only") queue = changed.filter((/** @type {any} */ m) => unchangedKeys.has(path.resolve(m.meta.change.path).toLowerCase()));
       else return;
     }
+    if (this.isChatBusy(chat.id)) return;
     let done = 0;
     let problem = "";
     for (const message of queue) {
-      try { await this.tools.undo(message.meta.change, { force }); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
-      if (message.meta.change?.path) this.preview.onFileChanged(message.meta.change.path, { bySolder: false }).catch(() => {});
+      const change = message.meta.change;
+      const locks = [change?.path, change?.from].filter(Boolean);
+      try { await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force })); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
+      if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
       message.meta.undone = true;
       // The model is told with your next message, so it doesn't build on changes that are gone.
-      this.chat.notes = [...(this.chat.notes || []), CONTEXT.undid(message.meta.change.shown, message.meta.summary)];
+      chat.notes = [...(chat.notes || []), CONTEXT.undid(change.shown, message.meta.summary)];
       done++;
     }
     if (done) this._itemsGen++;
     this.post();
-    await this.store.save(this.chat);
+    await this.store.save(chat);
     if (problem) vscode.window.showWarningMessage(`Solder undid ${done} of ${queue.length} changes, then stopped: ${problem}`);
   }
 
@@ -3459,13 +3659,8 @@ class SolderPanel {
    * folder so clickable references like `scratch/probe.js` or `probe.js` open directly. @param {string} file
    */
   shownChatPath(file) {
-    const resolveInWorkspace = () => {
-      if (!this.awayBusy()) { this.useChat(this.chat); return this.tools.resolve(file); }
-      const running = this.tools.folder;
-      this.tools.useFolder(this.folderOf(this.chat));
-      try { return this.tools.resolve(file); } finally { this.tools.useFolder(running); }
-    };
-    const target = resolveInWorkspace();
+    this.useChat(this.chat);
+    const target = this.tools.resolve(file);
     if (fs.existsSync(target.full)) return target;
     const scratch = this.chat?.id ? this.tools.scratchPath(this.chat.id) : "";
     if (!scratch || !fs.existsSync(scratch)) return target;
@@ -3517,18 +3712,30 @@ class SolderPanel {
     }, () => {});
   }
 
-  /** Whether a task is running in a chat other than the one shown. */
+  /** Whether at least one interactive task is running in a chat other than the one shown. */
   awayBusy() {
-    return this.engine.busy && this.chat.id !== this.runId;
+    return this.runs.values().some((r) => r.interactive !== false && r.id !== this.chat?.id);
   }
 
-  /** Where Solder is working (or waiting for your approval), when it's another chat; or that one finished meanwhile. */
+  /** Summary of other active interactive chats (prioritizing approval waits), else the newest background completion. */
   elsewhere() {
-    const title = this.runChat?.title || "another chat";
-    if (this.awayBusy()) return { id: this.runId, title, waiting: this.approvals.length > 0 };
-    if (this.awayDone && this.awayDone !== this.chat.id) {
-      const problem = this.error && this.errorChat === this.awayDone ? this.error.message : "";
-      return { id: this.awayDone, title, done: true, problem };
+    const others = this.runs.values().filter((r) => r.interactive !== false && r.id !== this.chat?.id);
+    if (others.length) {
+      const waiting = others.filter((r) => r.approvals.length > 0);
+      const focus = waiting[0] || others[0];
+      return {
+        id: focus.id,
+        title: focus.chat?.title || "another chat",
+        waiting: waiting.length > 0,
+        count: others.length,
+        waitingCount: waiting.length,
+      };
+    }
+    while (this.awayDone.length && this.awayDone[0].id === this.chat?.id) this.awayDone.shift();
+    const done = this.awayDone[0];
+    if (done) {
+      const problem = this.errors.get(done.id)?.message || "";
+      return { id: done.id, title: done.title || "another chat", done: true, problem, count: this.awayDone.length };
     }
     return null;
   }
@@ -3567,7 +3774,8 @@ class SolderPanel {
 
   /** Status dot for a chat in the dropdown: working, waiting for approval, or finished/failed while away. @param {string} id */
   chatDot(id) {
-    if (this.engine.busy && id === this.runId) return this.approvals.length > 0 ? "waiting" : "busy";
+    const run = this.runs.get(id);
+    if (run) return run.approvals.length > 0 ? "waiting" : "busy";
     return this.unreadChats.get(id) || "";
   }
 
@@ -3591,19 +3799,30 @@ class SolderPanel {
   itemsKey(chat = this.chat) {
     const msgs = chat.messages;
     const last = msgs.length ? msgs[msgs.length - 1] : null;
-    const busyHere = this.engine.busy && !this.awayBusy();
+    const run = this.runs.get(chat.id);
     const lastLen = typeof last?.content === "string" ? last.content.length : 0;
     const lastCalls = Array.isArray(last?.tool_calls) ? last.tool_calls.length : 0;
-    return `${chat.id}|${this._itemsGen}|${this._itemsExtra}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${busyHere ? 1 : 0}|${busyHere ? this.running : ""}|${busyHere ? this.runningSince : 0}|${chat.forkedFrom?.title || ""}`;
+    return `${chat.id}|${this._itemsGen}|${this._itemsExtra}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${run ? 1 : 0}|${run ? run.running : ""}|${run ? run.runningSince : 0}|${chat.forkedFrom?.title || ""}`;
   }
 
-  /** Clear buffered streaming text and any queued delta-coalescing timer. */
-  _resetLiveStream() {
-    this.live = "";
-    this._livePostedLen = 0;
-    this._dirtyLive = false;
+  /** Cancel any queued webview delta-coalescing timer. */
+  _clearLiveTimer() {
     clearTimeout(this._liveTimer);
     this._liveTimer = null;
+  }
+
+  /** Forget the stream offset last sent to the webview (used on view mount, reload or chat switch). */
+  _resetPostedLive() {
+    this._livePostedChatId = "";
+    this._livePostedLen = 0;
+    this._dirtyLive = false;
+    this._clearLiveTimer();
+  }
+
+  /** Clear one run's buffered streaming answer, resetting webview tracking when that run is open. @param {any} run */
+  _resetRunLive(run) {
+    run.live = "";
+    if (this.chat?.id === run.id || this._livePostedChatId === run.id) this._resetPostedLive();
   }
 
   post() {
@@ -3633,7 +3852,7 @@ class SolderPanel {
       itemsPayload = visibleItemsSlice(this._itemsCache.items, this._itemsExtra);
       this._postedItems = { view: this.view, key, hidden: itemsPayload.hidden };
     }
-    const liveNow = this.awayBusy() ? "" : this.live;
+    const run = this.runs.get(chat.id) ?? null;
     const itemsHidden = itemsPayload ? itemsPayload.hidden : (this._postedItems?.hidden ?? 0);
     this.view.webview.postMessage({
       type: "state",
@@ -3655,23 +3874,25 @@ class SolderPanel {
       defaultModel: String(settings.model || ""),
       effort: effortOf(settings.effortLocked ? settings.effort : chat.effort || settings.effort),
       locks: { model: settings.modelLocked, effort: settings.effortLocked, endpoint: policy.locked("endpoint") },
-      busy: this.engine.busy && !this.awayBusy(),
+      busy: !!run,
       elsewhere: this.elsewhere(),
       folder: this.chat.folder || "",
       workspaceName: (vscode.workspace.workspaceFolders || []).map((folder) => folder.name).join(" + "),
-      status: this.awayBusy() ? "" : this.status,
-      live: this.awayBusy() ? "" : this.live,
+      status: run ? run.status : "",
+      statusUntil: run ? run.statusUntil || 0 : 0,
+      statusKind: run ? run.statusKind || "" : "",
+      live: run ? run.live : "",
       // What each would do, to decide on: a write's text, an edit's old and new text (the start of each), and whether
       // Show diff can open the file as it is beside the file as it would be.
-      approvals: (this.awayBusy() ? [] : this.approvals).map((a) => ({ id: a.id, label: a.label, reason: a.reason, content: a.name === "write_file" ? String(a.args.content || "").slice(0, 2000) : "",
+      approvals: (run ? run.approvals : []).map((/** @type {any} */ a) => ({ id: a.id, chatId: chat.id, label: a.label, reason: a.reason, content: a.name === "write_file" ? String(a.args.content || "").slice(0, 2000) : "",
         ...(a.name === "edit_file" ? { removed: String(a.args.old_text ?? "").slice(0, 1200), added: String(a.args.new_text ?? "").slice(0, 1200),
           cut: String(a.args.old_text ?? "").length > 1200 || String(a.args.new_text ?? "").length > 1200 } : {}),
         diff: a.name === "edit_file" || a.name === "write_file" })),
-      error: this.error && (!this.errorChat || this.errorChat === chat.id) ? this.error : null,
+      error: this.errors.get(chat.id) ?? null,
       pet: this.pet(),
-      answerTokens: this.awayBusy() ? 0 : this.answerTokens,
+      answerTokens: run ? run.answerTokens : (this.lastAnswers.get(chat.id) ?? 0),
       credits: this.credits,
-      steers: this.awayBusy() ? [] : this.engine.steers.map((s) => s.text),
+      steers: run ? (run.engine?.steers || []).map((/** @type {any} */ s) => s.text) : [],
       workspace: !!this.tools.root(),
       readOnly: readOnly(), readOnlyLocked: policy.locked("readOnly"),
       // Each chip says what it will cost: about how many tokens when it goes whole (sent again with every step of
@@ -3694,27 +3915,31 @@ class SolderPanel {
     });
   }
 
-  /** Stream live answer text to the webview: coalesced delta appends during streaming, full text on reset/reveal. @param {boolean} [reset] */
+  /** Stream the viewed chat's live answer text to the webview: coalesced delta appends during streaming, full text on reset/switch. @param {boolean} [reset] */
   postLive(reset = false) {
     if (!this.view) return;
     if (this.view.visible === false) { this._dirtyLive = true; return; }
     this._dirtyLive = false;
-    if (reset || this._livePostedLen > this.live.length) {
-      clearTimeout(this._liveTimer);
-      this._liveTimer = null;
-      this._livePostedLen = this.live.length;
-      this.view.webview.postMessage({ type: "live", text: this.live });
+    const chatId = this.chat.id;
+    const run = this.runs.get(chatId);
+    const text = run ? run.live : "";
+    if (reset || this._livePostedChatId !== chatId || this._livePostedLen > text.length) {
+      this._clearLiveTimer();
+      this._livePostedChatId = chatId;
+      this._livePostedLen = text.length;
+      this.view.webview.postMessage({ type: "live", chatId, text });
       return;
     }
     if (this._liveTimer) return;
     this._liveTimer = setTimeout(() => {
       this._liveTimer = null;
-      if (!this.view || this.view.visible === false || this.chat.id !== this.runId) return;
-      if (this._livePostedLen >= this.live.length) return;
+      if (!this.view || this.view.visible === false || this.chat.id !== chatId) return;
+      const current = this.runs.get(chatId);
+      if (!current || this._livePostedChatId !== chatId || this._livePostedLen >= current.live.length) return;
       const at = this._livePostedLen;
-      const append = this.live.slice(at);
-      this._livePostedLen = this.live.length;
-      this.view.webview.postMessage({ type: "live", append, at });
+      const append = current.live.slice(at);
+      this._livePostedLen = current.live.length;
+      this.view.webview.postMessage({ type: "live", chatId, append, at });
     }, 30);
   }
 
@@ -3781,13 +4006,14 @@ class SolderPanel {
     if (this.chat.compaction && this.chat.compaction.through >= messages.length) {
       flat.push({ kind: "note", key: "n" + messages.length, text: "Older messages were summarised here to save tokens.", summary: this.chat.compaction.summary || "", turn });
     }
+    const activeRun = this.runs.get(this.chat.id);
     for (const step of steps.values()) {
       if (!step.pending) continue;
-      step.running = !this.awayBusy() && step.id === this.running;
-      if (step.running) step.since = this.runningSince; // the panel shows a clock on it
+      step.running = !!activeRun && step.id === activeRun.running;
+      if (step.running) step.since = activeRun.runningSince; // the panel shows a clock on it
     }
-    // The turn that's running in this chat now (none when it's done, or when Solder works in another chat).
-    const running = this.engine.busy && !this.awayBusy() ? turn : -2;
+    // The turn that's running in this chat now (none when it's idle, even if other chats are working).
+    const running = activeRun ? turn : -2;
     /** @type {any[]} */
     const items = [];
     if (this.chat.forkedFrom) items.push({ kind: "note", key: "fork", text: `A copy of "${this.chat.forkedFrom.title}" to carry on in. The original is unchanged.` });
@@ -3825,7 +4051,8 @@ class SolderPanel {
     if (!this.statusBar) return;
     const tokens = this.chat.usage.tokens;
     // The latest answer's count is its own chat's: not shown on another.
-    const answer = this.answerChat === this.chat.id ? this.answerTokens : 0;
+    const activeRun = this.runs.get(this.chat.id);
+    const answer = activeRun ? activeRun.answerTokens : (this.lastAnswers.get(this.chat.id) ?? 0);
     const left = this.credits ? ` · ${compact(this.credits.remaining)} left` : "";
     // An Assist model's tokens aren't counted against the allowance: shown apart, so a chat on one doesn't read as 0.
     const unbilled = Number(this.chat.usage.assistTokens) || 0;

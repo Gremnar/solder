@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0 (2026-12-10)
+
+*Multi-chat concurrency and clearer, header-aware rate-limit backoff (`src/prompt.js` unchanged).*
+
+- **Multi-chat concurrency.**
+  - **Run multiple chats in parallel in the same window:** Switch to another chat (or start a new one, fork, compact, resume, `/plan`, or `/review`) without waiting for an in-flight reply to finish. Up to **4** Tool-lane chats can run concurrently per window; **Assist-lane chats do not count** toward that cap.
+  - **Per-run isolation & write safety (`src/runs.js`, `WorkspaceTools.forChat`):** Each active turn runs on its own `Engine` instance and lightweight scoped `WorkspaceTools` clone — isolating working folder, per-chat scratch directory, attached-path allowlist, project skills, and pending diagnostics while sharing the root VS Code diagnostics listener, caches, and single `DocsIndex` SQLite handle. Reads run concurrently across chats, while overlapping mutating file calls (`edit_file`, `write_file`, `move_item`, `remove_item`) and Undo serialize through a FIFO path-level async lock (`PathLock`) with ancestor/descendant awareness and deadlock-free sorted multi-path locking.
+  - **Background run discipline & routing:** Deleting an actively running chat stays blocked until stopped (idle chats can be deleted freely while others run). All active chat IDs stay pinned against store eviction, background docs embedding pauses while any Tool-lane run is active, workspace-folder additions wait until running chats finish so roots don't shift mid-turn, Live Preview auto-opens only for the focused chat (still refreshing an already-open preview in place), IPC actions (`stop`, `decide`, `previewApproval`, `unsteer`) carry `chatId` so clicks racing a chat switch target the intended run, switching directly onto a streaming chat flushes its full live buffer with `chatId` filtering, and the compact away banner summarizes additional background runs (e.g., `(+N more running)`) while prioritizing chats waiting for approval.
+  - **Prompt-cache discount safety:** Overlapping billed Tool-lane runs drop in-progress streamed stretches via `CacheDiscount.resetStretch()` so interleaved upfront prompt pre-holds can't skew automatic discount detection, while self-contained per-request `used` verdicts still record normally.
+  - **Multi-window deletion fallback:** Fixed deleted-chat fallback selection in `syncChat()` and delete handlers to explicitly exclude the removed chat ID so a stale index entry cannot reopen the closed chat.
+- **Rate-limit handling & live countdown.**
+  - **Clearer retry status with live 1 s countdown:** Distinct wording for HTTP 429 (`Rate limit hit — waiting to replenish (Xs)…`, ticking down locally in the webview every second and updating to `retrying now…` at 0 s without extra host IPC) and HTTP 503 (`Gateway busy; retrying (Xs)…`).
+  - **Partial-remaining short-window resets & window rounding:** On HTTP 429 responses without `Retry-After`, falls back to the tightest depleted short-window `x-ratelimit-reset-*` header even when `remaining > 0` (such as when a large prompt exceeds what remains in a per-minute token bucket), while keeping daily/long-window exhaustion checks strictly at `remaining === 0`. Raised `MAX_RETRY_AFTER_MS` from 60 s to 65 s to accommodate minute-boundary rounding and allowed one additional retry when a 429 returns an explicit wait duration.
+  - **Shared reactive per-model cooldown:** When a model hits a transient HTTP 429 wait, sibling concurrent requests targeting that same model pause through the recorded cooldown window (honoring Stop immediately) instead of colliding immediately and burning a retry attempt; unrelated models (including Assist-lane models) remain unaffected.
+
 ## 0.4.4 (2026-12-09)
 
 *Reliability, security, streaming, preview, and multi-window hardening pass (`src/prompt.js` unchanged).*

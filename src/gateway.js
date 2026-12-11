@@ -27,7 +27,7 @@ const https = require("node:https");
 const TRANSIENT_HTTP = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
 const BUSY_HTTP = new Set([429, 503]); // turned away before the model saw it: safe to resend
 const BACKOFF_MS = [1000, 4000, 8000];
-const MAX_RETRY_AFTER_MS = 60_000;
+const MAX_RETRY_AFTER_MS = 65_000;
 /** How far into a call being written its path is looked for. */
 const PATH_LOOK_CHARS = 2_000;
 /** A 429 that asks to wait longer than this is an allowance used up, not a busy moment. */
@@ -233,6 +233,31 @@ class GatewayClient {
     this.maxRetries = settings.maxRetries ?? 2;
     this.maxResponseBytes = settings.maxResponseBytes ?? 8 * 1024 * 1024;
     this.maxOutputTokens = settings.maxOutputTokens || NATIVE_MAX_TOKENS;
+    /** Active reactive HTTP 429 cooldown expiry (epoch ms) per model id, shared across concurrent chats. @type {Map<string, number>} */
+    this._cooldowns = new Map();
+  }
+
+  /** Wait out an active per-model HTTP 429 cooldown before sending a sibling request, without spending a retry slot.
+   *  @param {string} model @param {(info: {waitMs: number, status: number, attempt: number}) => void} onRetry @param {AbortSignal | undefined} signal */
+  async _waitCooldown(model, onRetry, signal) {
+    for (;;) {
+      const until = this._cooldowns.get(model) || 0;
+      const waitMs = until - Date.now();
+      if (waitMs < 50) {
+        if (until && waitMs <= 0) this._cooldowns.delete(model);
+        return;
+      }
+      onRetry({ waitMs, status: 429, attempt: 0 });
+      await sleep(waitMs, signal);
+    }
+  }
+
+  /** Record a reactive per-model cooldown expiry from a transient HTTP 429 backoff wait. @param {string} model @param {number} waitMs */
+  _noteCooldown(model, waitMs) {
+    const capped = Math.min(Math.max(0, waitMs), MAX_RETRY_AFTER_MS);
+    if (capped < 50) return;
+    const until = Date.now() + capped;
+    if (until > (this._cooldowns.get(model) || 0)) this._cooldowns.set(model, until);
   }
 
   /**
@@ -286,17 +311,20 @@ class GatewayClient {
     const retries = assist && session ? Math.min(this.maxRetries, 1) : this.maxRetries;
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw new Cancelled();
+      await this._waitCooldown(model, onRetry, signal);
       try {
         const result = stream ? await this._streamOnce(body, (text) => { streamed = true; onText(text); }, signal, onCalls, block)
           : await this._wholeOnce(body, signal, block);
         return { ...result, ms: Date.now() - started };
       } catch (error) {
         if (error instanceof Cancelled || !(error instanceof GatewayError)) throw error;
+        const limit = error.status === 429 && /** @type {any} */ (error).retryAfterMs !== undefined && retries > 0 ? retries + 1 : retries;
         // Never resend once words have reached the user, or when the model may have seen it.
         // Fast-fail expired/small Assist sessions on 502 so the engine carries over immediately instead of waiting out a retry.
-        if (!error.transient || error.uncertain || streamed || error.exhausted || attempt >= retries
+        if (!error.transient || error.uncertain || streamed || error.exhausted || attempt >= limit
           || (fastFail502 && assist && session && error.status === 502)) throw error;
         const wait = /** @type {any} */ (error).retryAfterMs ?? BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+        if (error.status === 429) this._noteCooldown(model, wait);
         onRetry({ waitMs: wait, status: error.status, attempt: attempt + 1 });
         await sleep(wait, signal);
       }
@@ -532,10 +560,16 @@ class GatewayClient {
     // Retry-After of hours and no usable bucket header), or when its words say so ("credit limit", "quota")
     // and it doesn't ask for a short wait (a per-minute quota is busy). Waiting a few seconds won't help: not retried.
     const asked = retryAfterMs(headers["retry-after"]);
+    // A tight short-window bucket rejected a large request even when some allowance remains (remaining < limit, not just 0).
+    const shortBucket = status === 429 ? allowances(headers)
+      .filter((b) => b.resetSeconds !== undefined && b.resetSeconds >= 0 && b.resetSeconds * 1000 <= MAX_RETRY_AFTER_MS && b.remaining < b.limit)
+      .sort((a, b) => (a.remaining / a.limit) - (b.remaining / b.limit) || (/** @type {number} */ (a.resetSeconds) - /** @type {number} */ (b.resetSeconds)))[0] ?? null
+      : null;
+    const tightIsShort = !!shortBucket && !!found && shortBucket.bucket === found.bucket;
     const zero = !!found && found.remaining === 0
       && !(found.resetSeconds !== undefined && found.resetSeconds * 1000 <= MAX_RETRY_AFTER_MS)
       && !(asked !== null && asked <= MAX_RETRY_AFTER_MS);
-    const said = USED_UP_WORDS.test(detail) && !(asked !== null && asked <= MAX_RETRY_AFTER_MS);
+    const said = USED_UP_WORDS.test(detail) && !(asked !== null && asked <= MAX_RETRY_AFTER_MS) && !tightIsShort;
     if (status === 429 && (zero || (asked !== null && asked > EXHAUSTED_WAIT_MS) || said)) {
       const told = toldAllowance(detail);
       const seconds = zero && found?.resetSeconds ? found.resetSeconds
@@ -550,8 +584,8 @@ class GatewayClient {
     }
     if (TRANSIENT_HTTP.has(status)) {
       let retryAfter = asked;
-      if (retryAfter === null && status === 429 && found && found.remaining === 0 && found.resetSeconds !== undefined) {
-        retryAfter = found.resetSeconds * 1000; // a short bucket at 0: wait for its reset
+      if (retryAfter === null && shortBucket && shortBucket.resetSeconds !== undefined) {
+        retryAfter = shortBucket.resetSeconds * 1000; // short bucket waiting to replenish (empty or too low for this prompt)
       }
       if (retryAfter !== null && retryAfter > MAX_RETRY_AFTER_MS) {
         // Not retried automatically (Resume still works): hammering a limiter that asked for minutes won't help.

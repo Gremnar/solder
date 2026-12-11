@@ -114,7 +114,7 @@ async function main() {
       panel.chat = away;
       told.length = 0;
       await panel.send({ text: "change the script" });
-      check("a chat whose folder isn't in this window: not sent, and you're told why", !panel.engine.busy && away.messages.length === 0 && told.some((t) => /isn't in this window's workspace/.test(t)), told);
+      check("a chat whose folder isn't in this window: not sent, and you're told why", !panel.isChatBusy(away.id) && away.messages.length === 0 && told.some((t) => /isn't in this window's workspace/.test(t)), told);
     }
 
     // ---- /pet: off until asked for; a name picks one, "corner" gives or takes its corner, anything else is explained.
@@ -205,9 +205,9 @@ async function main() {
       await panel.openAttachment(panel.attachments[1].id);
       check("clicking an image's chip opens it (the copy that's sent)", vscode.window.tabGroups.activeTabGroup.activeTab?.label === panel.attachments[1].file, vscode.window.tabGroups.activeTabGroup.activeTab?.label);
       // Sent with a Tool model: the images go to the engine, their names in the message's context.
-      const realAsk = panel.engine.ask;
+      const realCreate = panel.createEngine;
       let asked = null;
-      panel.engine.ask = async (chat, text, extra) => { asked = { text, extra }; };
+      panel.createEngine = () => ({ ask: async (chat, text, extra) => { asked = { text, extra }; }, steers: [], stop() {} });
       try {
         await panel.send({ text: "What colours are these?" });
         check("sent with a Tool model, the images go with the message, and the message says so",
@@ -229,7 +229,7 @@ async function main() {
         check("an image waiting when the chat is on an Assist model: nothing is sent, the image stays, your words come back",
           asked === null && panel.attachments.length === 1 && posted.some((m) => m.type === "restore" && m.text === "And this one?") && told.some((t) => /switch to a Tool model/.test(t)), [asked, told]);
       } finally {
-        panel.engine.ask = realAsk;
+        panel.createEngine = realCreate;
         panel.attachments = [];
         await config.update("assistModels", undefined, own.ConfigurationTarget.Global);
       }
