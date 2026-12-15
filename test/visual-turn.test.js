@@ -631,6 +631,63 @@ for (const fail of [false, true]) {
   });
 }
 
+for (const duplicate of [true, false]) {
+  test("Edit refuses an unavailable draft image before deduplication, duplicate " + duplicate, async t => {
+    const { panel, chat, send, writes, requests } = await fixture(t);
+    panel.attachImage(url(green));
+    await send();
+    panel.attachImage(url(duplicate ? green : red), "draft.png");
+    panel.attachPaste("keep");
+    const folder = panel.imagesFolder();
+    const file = path.join(folder, panel.attachments[0].file);
+    if (duplicate) fs.unlinkSync(file);
+    else fs.writeFileSync(file, green);
+    for (let n = 0; n < 66; n++) imageUrl(folder, keepImage(folder, Buffer.concat([red, Buffer.of(n)])).file);
+    const before = JSON.stringify([panel.attachments, chat.messages]);
+    const notice = t.mock.method(editor.window, "showInformationMessage");
+    await panel.changeMessage(true, 0);
+    assert.equal(JSON.stringify([panel.attachments, chat.messages]), before);
+    assert.equal(requests.length, 1);
+    assert.ok(!writes.some(m => m.type === "editText"));
+    assert.match(notice.mock.calls.at(-1).arguments[0], /draft.*unavailable/);
+  });
+}
+
+for (const switchChat of [true, false]) {
+  test("a picker confirming a reserved image survives Edit rollback, switch " + switchChat, async t => {
+    const { panel, dir, chat, send, stage, view, requests } = await fixture(t);
+    const bytes = switchChat ? noisyImage(5) : green;
+    panel.attachImage(url(bytes), "saved.png");
+    await send();
+    panel.attachPaste("keep");
+    await stage();
+    const picked = path.join(dir, "picked.png");
+    fs.writeFileSync(picked, bytes);
+    const picker = Promise.withResolvers(), save = Promise.withResolvers();
+    editor.window.showOpenDialog = () => picker.promise;
+    t.after(() => { delete editor.window.showOpenDialog; });
+    const files = panel.attachFiles();
+    panel.store.save = () => save.promise;
+    const editing = assert.rejects(panel.changeMessage(true, 0), /failed save/);
+    if (switchChat) { await panel.onMessage({ type: "new" }); panel.attachPaste("other"); }
+    picker.resolve([editor.Uri.file(picked)]);
+    await files;
+    save.reject(new Error("failed save"));
+    await editing;
+    if (switchChat) {
+      assert.equal(panel.attachments.length, 1);
+      assert.equal(panel.attachments[0].text, "other");
+      await panel.onMessage({ type: "open", id: chat.id });
+    }
+    assert.equal(chat.messages.length, 2);
+    assert.equal(panel.attachments.length, 2);
+    assert.equal(panel.attachments[0].name, "picked.png");
+    assert.equal(panel.attachments[1].text, "keep");
+    assert.ok(!view.grant && !view.urls.size);
+    assert.equal(requests.length, 1);
+  });
+}
+
 test("stale Edit indices and switching during confirmation leave both chats untouched", async t => {
   const f = await fixture(t);
   await f.send();
