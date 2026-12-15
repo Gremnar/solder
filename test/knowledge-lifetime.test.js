@@ -15,8 +15,9 @@ const { RunRegistry } = require("../src/runs.js");
 const { ChatStore } = require("../src/store.js");
 
 const load = /** @type {any} */ (Module)._load;
+const windowStub = { showInputBox: async () => "" };
 /** @type {any} */ (Module)._load = function (/** @type {string} */ request, /** @type {any[]} */ ...rest) {
-  return request === "vscode" ? { workspace: { isTrusted: true }, window: {} } : load.call(this, request, ...rest);
+  return request === "vscode" ? { workspace: { isTrusted: true }, window: windowStub } : load.call(this, request, ...rest);
 };
 const { SolderPanel } = require("../src/panel.js");
 /** @type {any} */ (Module)._load = load;
@@ -58,14 +59,61 @@ function setup(t, assist) {
   return { panel, store, chat, gateway, settings, ask, events, receipts, reviewed, undone, change, reload: () => new ChatStore(root) };
 }
 
+for (const menu of [false, true]) {
+  test((menu ? "Menu" : "Direct") + " Rename cannot restore a chat deleted during the dialog", { timeout: 15000 }, async t => {
+    const { panel, chat, store, reload } = setup(t, false);
+    Object.assign(panel, { errors: new Map(), useChat() {}, _resetPostedLive() {} });
+    chat.messages.push({ role: "user", content: "first" });
+    await store.save(chat);
+    const opened = Promise.withResolvers(), input = Promise.withResolvers();
+    t.mock.method(windowStub, "showInputBox", () => { opened.resolve(); return input.promise; });
+    const job = panel.onMessage(menu ? { type: "chatAction", action: "rename", id: chat.id } : { type: "rename" });
+    await opened.promise;
+    if (menu) panel.chat = Engine.newChat();
+    assert.ok(reload().remove(chat.id));
+    input.resolve("Stale rename");
+    await job;
+    assert.equal(reload().load(chat.id), null);
+    assert.notEqual(panel.chat.id, chat.id);
+    assert.equal(panel.chat.title, "New chat");
+  });
+}
+
 for (const assist of [false, true]) {
   const lane = assist ? "Assist" : "Tool";
-  for (const late of ["title", "usage", "title and usage"]) {
+  test(lane + " does not announce or restore an automatic title after peer deletion", { timeout: 15000 }, async t => {
+    const { panel, store, chat, gateway, events, reload } = setup(t, assist);
+    chat.messages.push({ role: "user", content: "first" }, { role: "assistant", content: "answer" });
+    await store.save(chat);
+    const saved = Promise.withResolvers(), save = store.save.bind(store);
+    t.mock.method(store, "save", async (/** @type {any} */ c) => {
+      assert.ok(reload().remove(chat.id));
+      await save(c);
+      saved.resolve();
+    });
+    gateway.reply = async () => ({ content: "Delayed name", usage: { total_tokens: 17 } });
+    panel.createEngine(null)._title(chat);
+    await saved.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!events.some(e => e.type === "titled"));
+    assert.equal(reload().load(chat.id), null);
+  });
+
+  for (const late of ["title", "usage", "title and usage", "menu rename", "direct rename", "peer rename"]) {
     test(lane + " keeps admitted history and saved Review and Undo after late " + late, { timeout: 15000 }, async t => {
-      const { panel, store, chat, gateway, ask, reload, reviewed, undone, change, receipts } = setup(t, assist);
+      const { panel, store, chat, gateway, ask, reload, reviewed, undone, change, receipts, events } = setup(t, assist);
       const pending = Promise.withResolvers(), title = Promise.withResolvers(), saved = Promise.withResolvers();
+      t.after(() => title.resolve({ content: "" }));
+      const input = Promise.withResolvers(), opened = Promise.withResolvers();
+      t.mock.method(windowStub, "showInputBox", () => { opened.resolve(); return input.promise; });
+      let renaming;
       let calls = 0;
       gateway.reply = async (/** @type {any} */ request) => {
+        if (calls === 2 && (late === "menu rename" || late === "direct rename")) {
+          renaming = panel.onMessage(late === "direct rename" ? { type: "rename" }
+            : { type: "chatAction", action: "rename", id: chat.id });
+          await opened.promise;
+        }
         request.beforeSend();
         request.beforeAttempt?.();
         request.onDispatch?.();
@@ -85,6 +133,19 @@ for (const assist of [false, true]) {
       const before = store.read(chat.id);
       assert.equal(before.messages.length, 6);
       assert.match(before.messages[2].content, /note-content/);
+      if (renaming) {
+        if (late === "direct rename") panel.chat = Engine.newChat();
+        input.resolve("My title");
+        await renaming;
+        const disk = reload().load(chat.id);
+        assert.deepEqual(disk.messages, before.messages);
+        assert.equal(disk.title, "My title");
+        if (late === "direct rename") assert.equal(panel.chat.title, "New chat");
+      }
+      if (late === "peer rename") {
+        const peer = reload(), copy = peer.load(chat.id);
+        await peer.save(Object.assign(copy, { title: "My title", titleSource: "user", pinned: true }));
+      }
       if (late === "usage") {
         panel.chat.title = "My title";
         panel.chat.titleSource = "user";
@@ -94,14 +155,18 @@ for (const assist of [false, true]) {
       const save = store.save.bind(store);
       t.mock.method(store, "save", async (/** @type {any} */ c) => {
         await save(c);
-        if (late === "usage" || c.title === "Delayed name") saved.resolve();
+        saved.resolve();
       });
       title.resolve({ content: "Delayed name", ...(late === "title" ? {} : { usage: { total_tokens: 17 } }) });
       await saved.promise;
+      await new Promise(resolve => setImmediate(resolve)); // Include any titled event after the checkpoint.
       const reader = reload();
       const after = reader.load(chat.id);
       assert.deepEqual(after.messages, before.messages);
-      assert.equal(after.title, late === "usage" ? "My title" : "Delayed name");
+      const manual = late === "usage" || late.endsWith("rename");
+      assert.deepEqual([after.title, after.titleSource], manual ? ["My title", "user"] : ["Delayed name", "auto"]);
+      if (late === "peer rename") assert.equal(after.pinned, true);
+      if (manual) assert.ok(!events.some(e => e.type === "titled"));
       const field = assist ? "assistTokens" : "tokens";
       assert.equal(after.usage[field], (before.usage[field] || 0) + (late === "title" ? 0 : 17));
       panel.store = reader;

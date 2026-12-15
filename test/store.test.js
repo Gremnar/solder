@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { ChatStore, adoptChats } = require("../src/store.js");
+const { Engine } = require("../src/engine.js");
 
 const chat = (/** @type {string} */ id, /** @type {any} */ more = {}) =>
   ({ id, title: id, created: 1, updated: 1, messages: [{ role: "user", content: "hi" }], compaction: null, usage: { tokens: 0 }, ...more });
@@ -105,6 +106,73 @@ async function twoWindows(/** @type {string} */ folder) {
   return { a, b, mine, theirs, onDisk: () => JSON.parse(fs.readFileSync(path.join(folder, "chats", "shared1.json"), "utf8")),
     files: () => fs.readdirSync(path.join(folder, "chats")).sort() };
 }
+
+for (const assist of [false, true]) {
+  for (const timing of ["name alone", "with usage", "newer turns"]) {
+    test((assist ? "Assist" : "Tool") + " manual peer title wins at the checkpoint: " + timing, { timeout: 15000 }, async t => {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "name-"));
+      t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+      const { a, b, mine, theirs, onDisk, files } = await twoWindows(folder);
+      const ready = Promise.withResolvers(), release = Promise.withResolvers(), saved = Promise.withResolvers();
+      const billed = timing !== "name alone", newer = timing === "newer turns";
+      let titles = 0, writes = 0;
+      const engine = new Engine({
+        client: { reply: async () => ({ content: "Automatic title", ...(billed ? { usage: { total_tokens: 17 } } : {}) }) },
+        settings: () => ({ model: "model-a", assistModels: assist ? ["model-a"] : [], compactAt: 100000, maxRounds: 2 }),
+        host: { systemPrompt: async () => "", needsApproval: () => null, runTool: async () => ({ output: "", summary: "" }),
+          save: async c => {
+            writes++;
+            ready.resolve();
+            await release.promise;
+            await a.save(c);
+            saved.resolve();
+          } },
+        onEvent: e => { if (e.type === "titled") titles++; },
+      });
+      engine._title(mine);
+      await ready.promise; // The reply has landed. The lock still belongs to neither window.
+      Object.assign(theirs, { title: "Explicit name", titleSource: "user", pinned: true, effort: "high" });
+      if (newer) {
+        theirs.messages.push({ role: "user", content: "three" }, { role: "assistant", content: "four" });
+        theirs.usage = { tokens: 53, side: 5, assistTokens: 11, requests: 2 };
+      }
+      await b.save(theirs);
+      release.resolve();
+      await saved.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      const expected = { ...theirs.usage };
+      if (billed && assist) expected.assistTokens = (expected.assistTokens || 0) + 17;
+      if (billed && !assist) { expected.tokens += 17; expected.side = (expected.side || 0) + 17; }
+      for (const current of [mine, onDisk()]) {
+        assert.deepEqual([current.title, current.titleSource, current.pinned, current.effort], ["Explicit name", "user", true, "high"]);
+        assert.deepEqual(current.messages, theirs.messages);
+        assert.deepEqual(current.usage, expected);
+      }
+      assert.deepEqual([titles, writes], [0, 1]);
+      theirs.archived = true;
+      await b.save(theirs); // Its next metadata save must neither double-count nor discard the charge.
+      assert.deepEqual(onDisk().usage, expected);
+      assert.deepEqual(files(), ["shared1.json"]);
+    });
+  }
+}
+
+test("rename uses the locked bytes even if a peer manual name reuses the stamp", async t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "name-"));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const { a, b, mine, theirs, onDisk } = await twoWindows(folder);
+  Object.assign(mine, { title: "Initial", titleSource: "auto" });
+  await a.save(mine);
+  Object.assign(theirs, { title: "Renamed", titleSource: "user" });
+  await b.save(theirs);
+  const stat = fs.statSync(a.file(mine.id));
+  const known = a.known.get(mine.id);
+  assert.ok(known);
+  known.stamp = `${stat.mtimeMs}:${stat.size}`;
+  mine.title = "Auto again";
+  await a.save(mine);
+  assert.deepEqual([onDisk().title, onDisk().titleSource], ["Renamed", "user"]);
+});
 
 test("two windows, one chat: a window whose copy is behind doesn't write over the other's newer turns", async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "solder-two-"));
