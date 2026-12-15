@@ -75,6 +75,8 @@
   }
   get("controls").hidden = false;
   status.textContent = "Drag to mark an area, or use the arrow keys on the image. Shift resizes. Esc clears.";
+  // Keep the wrapped guidance's space as the live status changes under the pointer.
+  get("feedback").dataset.guide = status.textContent;
   /** @type {number[] | null} */
   let rect = null, anchor = /** @type {number[] | null} */ (null);
   /** @param {number[] | null} box */

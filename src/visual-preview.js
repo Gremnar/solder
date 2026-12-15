@@ -21,13 +21,16 @@ body{padding:12px;font:var(--vscode-font-size) var(--vscode-font-family);color:v
 button{font:inherit;background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:1px solid var(--vscode-contrastBorder,transparent);padding:5px 10px;margin:0 5px 6px 0}
 button:hover{background:var(--vscode-button-hoverBackground)}
 :focus-visible{outline:2px solid var(--vscode-focusBorder);outline-offset:2px}
+#feedback{display:grid;overflow-wrap:anywhere}
+#feedback::before,#status{grid-area:1/1}
+#feedback::before{content:attr(data-guide);visibility:hidden}
 #stage{position:relative;max-width:${WIDTH}px;margin:10px 0}
 canvas{display:block;max-width:100%;height:auto;touch-action:none;cursor:crosshair}
 #mark{position:absolute;outline:2px solid #1479fa;box-shadow:inset 0 0 0 2px white;pointer-events:none;background:#1479fa24}
 #text{white-space:pre-wrap;overflow-wrap:anywhere;max-height:12em;overflow:auto}
 </style></head><body>
 <strong>Static Preview · ${WIDTH} × ${HEIGHT}</strong>
-<p id="status" role="status">Rendering saved source…</p>
+<p id="feedback"><span id="status" role="status">Rendering saved source…</span></p>
 <div id="controls" hidden>
 <button id="inspect">Inspect with Solder…</button><button id="draft">Add selection to draft</button>
 <div>Inspect adds the full image. Selection adds only coordinates or selected text. Describe the changes in chat, then press Send.</div>

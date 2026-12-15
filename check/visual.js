@@ -14,6 +14,72 @@ async function until(fn, ms = 14000) {
   if (!fn()) throw new Error("Timed out waiting for " + fn);
 }
 
+// Runs inside the real webview. Synthetic pointers need capture emulation, but
+// layout, event handlers, overlay geometry and the final draft are all real.
+function selectionLayout() {
+  const get = id => document.getElementById(id);
+  const canvas = get("view"), mark = get("mark"), status = get("status");
+  const guide = status.textContent;
+  document.body.style.cssText = 'box-sizing:content-box;font:13px "Segoe UI",sans-serif';
+  let capture;
+  canvas.setPointerCapture = id => { capture = id; };
+  canvas.hasPointerCapture = id => capture === id;
+  const key = (key, shiftKey = false) => canvas.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, cancelable: true }));
+  const widths = [260, 320, 540, 1024, 1400];
+  for (const width of widths) {
+    const assert = (ok, what) => { if (!ok) throw Error(width + "px " + what); };
+    document.body.style.width = width + "px";
+    status.textContent = guide;
+    const box = canvas.getBoundingClientRect();
+    const stable = action => {
+      const now = canvas.getBoundingClientRect();
+      assert(now.top === box.top && now.left === box.left && now.width === box.width && now.height === box.height,
+        action + " moved the canvas by " + (now.top - box.top) + "px");
+      assert(status.clientHeight >= status.scrollHeight && status.clientWidth >= status.scrollWidth, action + " clipped status");
+    };
+    const area = () => {
+      const r = mark.getBoundingClientRect();
+      return [r.left - box.left, r.top - box.top, r.width, r.height].map(n => Math.round(n * canvas.width / box.width));
+    };
+    assert(guide.includes("Drag") && guide.includes("Shift") && status.getAttribute("role") === "status"
+      && canvas.getAttribute("aria-describedby") === status.id && status.getBoundingClientRect().height, "guidance");
+    assert(box.width === Math.min(width, canvas.width), "canvas fit");
+    for (const id of ["inspect", "draft"]) {
+      const button = get(id).getBoundingClientRect();
+      assert(button.width > 20 && button.height > 0 && button.left >= box.left && button.right <= box.left + width, id + " fit");
+    }
+    for (const direction of [1, -1]) {
+      const x = box.left + 100, y = box.top + 60;
+      const pointer = (type, dx, dy) => canvas.dispatchEvent(new PointerEvent(type, { isPrimary: true, pointerId: 7,
+        button: 0, clientX: x + dx, clientY: y + dy }));
+      pointer("pointerdown", 0, 0);
+      stable("pointerdown");
+      assert(mark.hidden, "new drag clears the old mark");
+      pointer("pointermove", 15 * direction, 10 * direction);
+      stable("pointermove");
+      const r = mark.getBoundingClientRect();
+      const near = (a, b) => Math.abs(a - b) <= 1.02; // inclusive canvas pixels
+      assert(!mark.hidden && near(r.left, x + Math.min(0, 15 * direction)) && near(r.top, y + Math.min(0, 10 * direction))
+        && near(r.width, 15) && near(r.height, 10), "drag geometry " + [r.left - x, r.top - y, r.width, r.height]);
+      pointer("lostpointercapture", 0, 0);
+    }
+    key("Escape");
+    stable("Clear");
+    assert(mark.hidden, "Escape");
+    get("draft").click();
+    stable("empty draft");
+    key("ArrowRight"); key("ArrowDown"); key("ArrowRight", true); key("ArrowUp", true); key("a");
+    stable("keyboard");
+    assert(!mark.hidden && area().join() === "8,8,136,88", "keyboard area " + area());
+    key("Escape");
+  }
+  key("ArrowRight");
+  document.querySelector("details").open = true;
+  getSelection().selectAllChildren(get("text"));
+  get("draft").click();
+  return widths;
+}
+
 // Sample the model-bound PNG independently of the renderer, reversing all five PNG filters.
 function pixel(bytes, x = 0, y = 0) {
   if (bytes[24] !== 8 || bytes[25] !== 6) throw new Error("Unexpected pixel format");
@@ -100,17 +166,22 @@ exports.run = async () => {
     check(pixel(frame.bytes) === "d02030", "HTML and CSS render a red rectangle");
     check(!view.panel.webview.options.localResourceRoots.length && !view.panel.webview.html.includes("caption"),
       "static HTML isolated with empty resource roots and no page markup");
-    // Execute keyboard selection and click through the real webview handlers, in this test only.
-    view.panel.webview.html = view.panel.webview.html.replace("</script>", `
-      const ready = setInterval(() => {
-        if (document.getElementById("controls").hidden) return;
-        clearInterval(ready);
-        document.getElementById("view").dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowRight"}));
-        document.querySelector("details").open = true;
-        getSelection().selectAllChildren(document.getElementById("text"));
-        document.getElementById("draft").click();
-      }, 50);
-    </script>`);
+    // Append the test to the end of the renderer, after it has registered its handlers.
+    let layout;
+    const events = [];
+    const observer = view.panel.webview.onDidReceiveMessage(msg => {
+      if (msg.type === "layout") layout = msg;
+      else events.push(msg.type);
+    });
+    view.panel.webview.html = view.panel.webview.html.replace(/\}\)\(\);\s*<\/script>/, `
+      try { api.postMessage({ type: "layout", widths: (${selectionLayout})() }); }
+      catch (e) { api.postMessage({ type: "layout", error: e.message }); }
+    })();</script>`);
+    await until(() => layout);
+    observer.dispose();
+    if (layout.error) throw Error(layout.error);
+    check(layout.widths.join() === "260,320,540,1024,1400", "stable forward and reverse drags, Clear and keyboard selection at " + layout.widths);
+    check(events.join() === "frame,draft" && !view.grant && !requests.length, "only one deliberate draft, no automatic inspection or Send");
     await until(() => panel.attachments.length > 0);
     check(panel.attachments[0].text.includes("(8, 0) 128×96") && !requests.length,
       "keyboard selection uses canvas coordinates and waits for Send");
