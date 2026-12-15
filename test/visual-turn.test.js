@@ -522,6 +522,120 @@ for (const earlier of [false, true]) {
   });
 }
 
+/** Valid, incompressible test images that fit alone but not together. @param {number} seed */
+function noisyImage(seed) {
+  return png(1024, 915, () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return [seed >>> 24, seed >>> 16 & 255, seed >>> 8 & 255];
+  });
+}
+
+test("Edit refuses oversized image merges before changing history or the draft", async t => {
+  const { panel, chat, dir, requests, writes, send, open } = await fixture(t);
+  const notice = t.mock.method(editor.window, "showInformationMessage");
+  const original = path.join(dir, "original.png"), later = path.join(dir, "later.png");
+  fs.writeFileSync(original, noisyImage(1));
+  fs.writeFileSync(later, noisyImage(2));
+  await panel.attachFiles([editor.Uri.file(original)]);
+  await send();
+  await panel.attachFiles([editor.Uri.file(later)]);
+  panel.attachPaste("existing draft");
+  const before = JSON.stringify(chat.messages), chips = JSON.stringify(panel.attachments);
+  assert.ok(chat.messages[0].meta.attachments[0].bytes + panel.attachments[0].bytes > 5_000_000);
+  await panel.onMessage({ type: "editMessage", chatId: chat.id, index: 0, itemsKey: panel.itemsKey(chat) });
+  assert.equal(JSON.stringify(chat.messages), before);
+  assert.equal(JSON.stringify(open().chat.messages), before);
+  assert.equal(JSON.stringify(panel.attachments), chips);
+  chat.messages[0].meta.attachments[0].bytes = 1; // stale metadata cannot bypass the limit
+  await panel.changeMessage(true, 0);
+  assert.equal(chat.messages.length, 2);
+  assert.equal(JSON.stringify(panel.attachments), chips);
+  assert.ok(!writes.some(m => m.type === "editText"));
+  assert.match(notice.mock.calls.at(-1).arguments[0], /images.*too large/);
+  assert.equal(requests.length, 1);
+});
+
+test("Edit leaves unavailable images in history and the current draft intact", async t => {
+  const { panel, chat, writes } = await fixture(t);
+  const notice = t.mock.method(editor.window, "showInformationMessage");
+  const image = keepImage(panel.imagesFolder(), green);
+  chat.messages.push({ role: "user", content: "question", meta: { attachments: [{ ...image, kind: "image" }] } });
+  await panel.store.save(chat);
+  fs.unlinkSync(path.join(panel.imagesFolder(), image.file));
+  panel.attachPaste("draft");
+  await panel.changeMessage(true, 0);
+  assert.equal(chat.messages[0].content, "question");
+  assert.equal(panel.attachments.length, 1);
+  assert.equal(panel.attachments[0].text, "draft");
+  assert.ok(!writes.some(m => m.type === "editText"));
+  assert.match(notice.mock.calls.at(-1).arguments[0], /unavailable/);
+});
+
+test("Edit keeps the newer copy of duplicate files before counting chips and sends each image once", async t => {
+  const { panel, chat, dir, requests, send } = await fixture(t);
+  const first = path.join(dir, "first.png"), same = path.join(dir, "same.png"), text = path.join(dir, "sample.txt");
+  fs.writeFileSync(first, green);
+  fs.writeFileSync(same, green);
+  fs.writeFileSync(text, "earlier");
+  await panel.attachFiles([editor.Uri.file(first), editor.Uri.file(text)]);
+  await send();
+  fs.writeFileSync(text, "latest");
+  await panel.attachFiles([editor.Uri.file(same), editor.Uri.file(text)]);
+  for (let i = 0; i < 8; i++) panel.attachPaste("draft " + i);
+  const before = JSON.stringify(panel.attachments);
+  await panel.changeMessage(true, 0);
+  assert.equal(chat.messages.length, 0);
+  assert.equal(JSON.stringify(panel.attachments), before);
+  assert.equal(panel.attachments[1].text, "latest");
+  await send();
+  assert.deepEqual(images(requests.at(-1)), [url(green)]);
+  assert.equal(chat.messages[0].meta.images.length, 1);
+});
+
+for (const fail of [false, true]) {
+  test("a file picker settling during Edit sees the combined limit, save failure " + fail, async t => {
+    const { panel, chat, dir, stage, view, requests, send, writes } = await fixture(t);
+    const original = noisyImage(3);
+    panel.attachImage(url(original));
+    await send();
+    panel.attachPaste("still here");
+    await stage();
+    const later = path.join(dir, "later.png"), small = path.join(dir, "small.png");
+    fs.writeFileSync(later, noisyImage(4));
+    fs.writeFileSync(small, green);
+    const notice = t.mock.method(editor.window, "showInformationMessage");
+    const picker = Promise.withResolvers();
+    editor.window.showOpenDialog = () => picker.promise;
+    t.after(() => { delete editor.window.showOpenDialog; });
+    const files = panel.attachFiles();
+    const gate = Promise.withResolvers();
+    const save = panel.store.save.bind(panel.store);
+    panel.store.save = async (/** @type {any[]} */ ...args) => {
+      await gate.promise;
+      if (fail) throw new Error("failed save");
+      return save(...args);
+    };
+    const edited = panel.changeMessage(true, 0);
+    picker.resolve([editor.Uri.file(later), editor.Uri.file(small)]);
+    await files;
+    gate.resolve();
+    if (fail) await assert.rejects(edited, /failed save/);
+    else await edited;
+    assert.ok(!view.grant && !view.urls.size && !panel.attachments.some((/** @type {any} */ a) => a.visual));
+    assert.equal(writes.some(m => m.type === "editText"), !fail);
+    assert.equal(chat.messages.length, fail ? 2 : 0);
+    assert.equal(panel.attachments.length, fail ? 2 : 3);
+    assert.equal(panel.attachments.at(-2).text, "still here");
+    assert.equal(panel.attachments.at(-1).name, "small.png");
+    assert.match(notice.mock.calls.at(-1).arguments[0], /later.png.*too large/);
+    assert.equal(requests.length, 1);
+    if (!fail) {
+      await send();
+      assert.deepEqual(images(requests.at(-1)), [url(original), url(green)]);
+    }
+  });
+}
+
 test("stale Edit indices and switching during confirmation leave both chats untouched", async t => {
   const f = await fixture(t);
   await f.send();
