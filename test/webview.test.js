@@ -431,6 +431,16 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.equal(elements.get("input").value, "", "accepted command stays settled across reload");
   onMessage({ data: { type: "draftResult", ...result, accepted: false } });
   assert.equal(elements.get("input").value, "");
+  elements.get("input").value = "/coordinate align";
+  clickSend();
+  const redirected = { type: "draftResult", chatId: "c1", target: "replacement", draftId: posted.at(-1).draftId, accepted: false };
+  elements.get("input").value = "typing";
+  onMessage({ data: { type: "noteResult", ...receipt, handle: "second", target: "replacement" } });
+  onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "replacement" } }) });
+  onMessage({ data: redirected });
+  onMessage({ data: redirected });
+  assert.equal(elements.get("input").value, "/coordinate align\n\ntyping");
+  assert.ok(!savedDraft.drafts.c1);
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {

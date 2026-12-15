@@ -32,7 +32,16 @@
   /** @param {any} result */
   function noteResult(result) {
     const draft = waiting.get(result.handle);
-    if (!draft || draft.chatId !== result.chatId) return;
+    if (!draft) {
+      // A pending note can be retired by a cross-window deletion before
+      // Send. An in-flight command already owns its own redirection.
+      if (!result.sent && result.target && result.target !== result.chatId && !pendingDrafts.has(result.chatId)) {
+        const text = takeDraft(result.chatId);
+        if (text) { restoreDraft(result.target, text); saveDraft(); }
+      }
+      return;
+    }
+    if (draft.chatId !== result.chatId) return;
     waiting.delete(result.handle);
     recover.delete(result.handle);
     if (!result.sent) {
@@ -40,10 +49,7 @@
       const here = state?.chat.id === target;
       let text = draft.text;
       if (target !== draft.chatId) {
-        const current = state?.chat.id === draft.chatId;
-        text = [text, current ? input.value : drafts.get(draft.chatId)].filter(Boolean).join("\n");
-        if (current) input.value = "";
-        drafts.delete(draft.chatId);
+        text = [text, takeDraft(draft.chatId)].filter(Boolean).join("\n");
       }
       text = [text, here ? input.value : drafts.get(target)].filter(Boolean).join("\n");
       if (here) input.value = text;
@@ -63,6 +69,22 @@
   const receivedEdits = new Set(saved.receivedEdits || []);
   /** @param {string} first @param {string} rest */
   function joinDraft(first, rest) { return first && rest ? first + "\n\n" + rest : first || rest; }
+  /** Move type-ahead only when the host has replaced a deleted chat.
+   * @param {string} id */
+  function takeDraft(id) {
+    const current = state?.chat.id === id;
+    const text = current ? input.value : drafts.get(id);
+    if (current) input.value = "";
+    drafts.delete(id);
+    return text || "";
+  }
+  /** @param {string} target @param {string} text */
+  function restoreDraft(target, text) {
+    if (state?.chat.id === target) {
+      input.value = joinDraft(text, input.value);
+      autosize();
+    } else drafts.set(target, joinDraft(text, drafts.get(target) || ""));
+  }
   function saveDraft() {
     if (!state) return;
     const chat = state.chat.id;
@@ -89,10 +111,7 @@
     inherited.delete(result.chatId);
     if (!result.accepted) {
       const target = result.target || result.chatId;
-      if (state?.chat.id === target) {
-        input.value = joinDraft(pending.text, input.value);
-        autosize();
-      } else drafts.set(target, joinDraft(pending.text, drafts.get(target) || ""));
+      restoreDraft(target, target === result.chatId ? pending.text : joinDraft(pending.text, takeDraft(result.chatId)));
     }
     saveDraft();
   }

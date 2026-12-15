@@ -2830,6 +2830,8 @@ class SolderPanel {
     if (previous) return view?.webview.postMessage(previous);
     if (this.submitting.has(key)) return;
     this.submitting.add(key);
+    // A recovery destination is assigned by syncChat, never by the composer.
+    message = { ...message, restoreTarget: undefined };
     let accepted = false;
     try {
       if (chatId !== this.chat.id) return;
@@ -2851,8 +2853,10 @@ class SolderPanel {
         return;
       }
       // What another window did to this chat since, before anything is done to it here.
-      const synced = this.syncChat();
+      const recover = message.type === "command" && !!message.draftId && message.chatId === this.chat.id;
+      const synced = this.syncChat(recover);
       if (synced === "gone") {
+        if (recover) message.restoreTarget = this.chat.id;
         this.post();
         vscode.window.showInformationMessage("That chat was deleted in another window.");
         return;

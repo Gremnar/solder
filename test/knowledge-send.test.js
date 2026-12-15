@@ -387,6 +387,19 @@ test("deleted chat moves unsent work to a fresh draft, never to a neighboring ch
   assert.equal(s.ui.pending.size, 0);
 });
 
+test("command after another window deletes a chat redirects both receipts to the same fresh draft", async t => {
+  const s = await setup(t, false);
+  s.panel.attachPaste("kept");
+  assert.ok(s.other.remove(s.chat.id));
+  await s.panel.onMessage({ type: "command", name: "coordinate", arg: "align", chatId: s.chat.id, draftId: "question" });
+  assert.equal(s.sent.length, 0);
+  assert.notEqual(s.panel.chat.id, s.chat.id);
+  assert.equal(s.panel.attachments[0].text, "kept");
+  assert.equal(s.panel.noteReceipts.get(s.handle).target, s.panel.chat.id);
+  assert.deepEqual(s.posted.at(-1), { type: "draftResult", draftId: "question", chatId: s.chat.id,
+    accepted: false, target: s.panel.chat.id });
+});
+
 test("deletion while sending after removing a chip keeps the text and attachments in a fresh chat", async (t) => {
   const s = await setup(t, false);
   s.ui.pending.clear();
