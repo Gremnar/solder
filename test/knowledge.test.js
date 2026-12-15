@@ -90,12 +90,18 @@ test("case aliases require the same real workspace, project, home and source", (
   }
 });
 
-test("export excludes the local database and sidecars while keeping unrelated same-named files", (t) => {
-  const { store, scope, a } = workspace(t);
+test("export excludes the local database and sidecars before the file limit while keeping unrelated namesakes", async (t) => {
+  const { exportGuard } = require("../src/export-guard.js");
+  const { filesUnder } = require("../src/zip.js");
+  const { store, scope, a, top } = workspace(t);
   store.save(scope, entry);
-  const keep = { name: "other", file: path.join(a, "knowledge.sqlite") };
-  const files = ["", "-wal", "-journal", "-shm"].map((suffix) => ({ name: "db", file: store.file + suffix }));
-  assert.deepEqual(store.exportable([...files, keep]), [keep]);
+  const keep = path.join(a, "knowledge.sqlite");
+  fs.writeFileSync(keep, "project data");
+  for (const suffix of ["-wal", "-journal", "-shm"]) fs.writeFileSync(store.file + suffix, "private");
+  const guard = await exportGuard(top, path.join(top, "output.zip"), path.dirname(store.file));
+  const listed = await filesUnder(top, "", { limit: 2, exclude: guard.exclude });
+  assert.equal(listed.tooMany, false);
+  assert.deepEqual(listed.entries.filter((e) => e.name.includes("knowledge.sqlite")), [{ name: "a/knowledge.sqlite", file: keep }]);
 });
 
 test("fingerprints catch same-size edits, dirty files, deletion and changed links, without storing source text", (t) => {

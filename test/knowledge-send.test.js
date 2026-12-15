@@ -37,11 +37,11 @@ const { SolderPanel } = require("../src/panel.js");
 
 const marker = "private-finding-725";
 /** @param {import("node:test").TestContext} t @param {boolean} assist */
-async function setup(t, assist, inProject = false) {
+async function setup(t, assist, inProject = false, profile = "store") {
   endpoint = base;
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "kn-"));
   t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 3 }));
-  const root = path.join(top, "ws"), storage = path.join(top, "store");
+  const root = path.join(top, "ws"), storage = path.join(top, profile);
   fs.mkdirSync(root);
   const store = new ChatStore(storage);
   const other = new ChatStore(storage);
@@ -348,4 +348,79 @@ test("whole project ZIP skips the overlapping profile's note database and sideca
   }
   for (const [name, bytes] of files) assert.equal(bytes.includes(marker), false, name);
   assert.equal(sent.length, 0);
+});
+
+test("both panel exports omit private history after Forget and a new unsent note, without changing either", async (t) => {
+  const { panel, ui, scope, note, chat, store, run, sent } = await setup(t, false, false, "bundle/.solder/profile");
+  await run();
+  assert.equal(sent.length, 1);
+  ui.store.forget(scope, note);
+  assert.deepEqual(ui.store.list(scope), []);
+  const pending = ui.store.save(scope, { kind: "Decision", text: "unsent-private-731", source: null });
+  await ui.actions(scope, pending);
+  const history = String(store.text(chat.id));
+  assert.ok(history.includes(marker));
+  assert.ok(fs.readFileSync(ui.store.file).includes(pending.text));
+
+  const profile = path.dirname(ui.store.file);
+  const metadata = path.dirname(profile), folder = path.dirname(metadata);
+  createProject(folder);
+  panel.projects.add(folder);
+  panel.projectNames = new Map();
+  panel.projectsView = {};
+  const legacy = path.join(metadata, "legacy");
+  const scratch = path.join(metadata, "custom-scratch");
+  panel.context.storageUri = { scheme: "file", fsPath: legacy };
+  panel.tools.scratchRoot = () => scratch;
+  const privateText = "private-export-327";
+  for (const place of ["backups/b", "images/image.png", "pastes/p", "scratch/temp", "docs/docs.sqlite",
+    "knowledge.sqlite-wal", "knowledge.sqlite-shm", "knowledge.sqlite-journal", "unknown-future-file"]) {
+    const file = path.join(profile, place);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, privateText);
+  }
+  for (const dir of [legacy, scratch]) {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "chat.json"), privateText);
+  }
+  fs.writeFileSync(path.join(folder, "source.js"), "project code");
+  fs.writeFileSync(path.join(folder, "AGENTS.md"), "project rules");
+  fs.mkdirSync(path.join(metadata, "profile-copy"));
+  fs.writeFileSync(path.join(metadata, "profile-copy", "projects.json"), "project list");
+  for (const mode of ["own", "all"]) {
+    const target = path.join(path.dirname(folder), mode + ".zip");
+    const result = await panel.exportProject(folder, mode, target);
+    assert.ok(result, panel.projectsView.notice);
+    assert.deepEqual(result.skipped, []);
+    const files = unzip(fs.readFileSync(target), () => true);
+    assert.deepEqual([...files.keys()].sort(), ["bundle/.solder/profile-copy/projects.json", "bundle/.solder/project.json",
+      "bundle/AGENTS.md", ...(mode === "all" ? ["bundle/source.js"] : [])]);
+    assert.equal(files.get("bundle/.solder/profile-copy/projects.json")?.toString(), "project list");
+    for (const [name, bytes] of files) {
+      for (const canary of [marker, pending.text, privateText]) assert.equal(bytes.includes(canary), false, name);
+    }
+  }
+  assert.equal(store.text(chat.id), history);
+  assert.equal(ui.pending.get(chat.id)?.id, pending.id);
+  assert.equal(sent.length, 1);
+});
+
+test("the panel refuses a project or destination inside storage without replacing anything", async (t) => {
+  const { panel, ui, project, chat, store } = await setup(t, false);
+  const profile = path.dirname(ui.store.file);
+  const nested = path.join(profile, "nested");
+  fs.mkdirSync(nested);
+  createProject(nested);
+  panel.projects.add(nested);
+  panel.projectNames = new Map();
+  panel.projectsView = {};
+  const target = path.join(project, "archive.zip");
+  fs.writeFileSync(target, "previous");
+  const history = store.text(chat.id);
+  assert.equal(await panel.exportProject(nested, "all", target), null);
+  assert.match(panel.projectsView.notice, /outside Solder's private storage/);
+  assert.equal(fs.readFileSync(target, "utf8"), "previous");
+  assert.equal(await panel.exportProject(project, "own", store.file(chat.id)), null);
+  assert.match(panel.projectsView.notice, /outside Solder's private storage/);
+  assert.equal(store.text(chat.id), history);
 });
