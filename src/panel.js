@@ -707,6 +707,7 @@ class SolderPanel {
     const tools = run?.tools || this.tools;
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
+      titleTarget: (/** @type {string} */ id) => this.chatById(id),
       reviewSystem: async (/** @type {any} */ chat) => {
         const { workspace, folders, instructions, rules } = this.promptContext(chat, true);
         return systemPrompt({ workspace, folders, instructions, rules, readOnly: true, allowDelegate: false });
