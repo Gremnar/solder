@@ -215,12 +215,38 @@ class WorkspaceTools {
   /** @param {string} full */
   canonical(full) { return realPath(full); }
 
+  /** @param {string} full */
+  linkEntry(full) {
+    try { return fs.lstatSync(full).isSymbolicLink(); } catch { return true; }
+  }
+
+  /** @param {any} args */
+  moveDestination(args) {
+    const to = this.resolve(args.to).full;
+    const into = /[\\/]$/.test(String(args.to).trim()) || (fs.existsSync(to) && fs.statSync(to).isDirectory());
+    return into ? path.join(to, path.basename(this.resolve(args.from).full)) : to;
+  }
+
+  /** @param {string} full @param {boolean} [dirtyOnly] */
+  editors(full, dirtyOnly = false) {
+    const real = realPath(full);
+    return vscode.workspace.textDocuments.filter((d) => (!dirtyOnly || d.isDirty) && d.uri.scheme === "file"
+      && (within(d.uri.fsPath, full) || within(realPath(d.uri.fsPath), real)));
+  }
+
+  /** A different URI can have an independent buffer for the same bytes. @param {string} full */
+  openTarget(full) {
+    const docs = this.editors(full);
+    if (docs.length > 1 || (docs.length && path.resolve(docs[0].uri.fsPath) !== path.resolve(full))) throw new ToolError(TEXTS.targetChanged);
+    return docs[0];
+  }
+
   /** Bind a decision to the resolved disk targets and unsaved editor versions.
    * Use only metadata while deciding whether to ask, without reading file contents.
    * @param {string[]} paths @param {boolean} [trees] @param {boolean} [metadataOnly] */
   targetStamp(paths, trees = false, metadataOnly = false) {
     return JSON.stringify(paths.map((full) => {
-      const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === "file" && within(d.uri.fsPath, full))
+      const dirty = this.editors(full, true)
         .map((d) => [d.uri.fsPath, d.version, hash(d.getText())]);
       let disk;
       try {
@@ -247,7 +273,22 @@ class WorkspaceTools {
   }
 
   /** @param {any} change */
-  undoStamp(change) { return this.targetStamp([change.path, change.from].filter(Boolean), true); }
+  undoPaths(change) {
+    return [change.path, change.moved && change.from].filter(Boolean);
+  }
+
+  /** @param {any} change */
+  undoLocks(change) {
+    return [...new Set([...this.undoPaths(change), ...this.undoPaths(change).map(realPath), ...(change.targets || [])])];
+  }
+
+  /** @param {any} change */
+  redirected(change) {
+    return change.targets && this.undoPaths(change).some((full, i) => realPath(full) !== change.targets[i]);
+  }
+
+  /** @param {any} change */
+  undoStamp(change) { return this.targetStamp(this.undoPaths(change), true, true); }
 
   /** The first workspace folder ("" when none is open). */
   root() {
@@ -401,12 +442,12 @@ class WorkspaceTools {
       try {
         if (/[\\/]$/.test(args.to) || fs.statSync(to.full).isDirectory()) to = this.resolve(path.join(to.full, path.basename(from.full)));
       } catch { /* destination not present */ }
-      const risky = programRisk(from.full) || programRisk(to.full);
+      const risky = programRisk(from.full) || programRisk(to.full) || programRisk(realPath(from.full)) || programRisk(realPath(to.full));
       if (risky) return RUNS_PROGRAMS(risky);
       const fromOk = from.inside || this.inScratch(from.full);
       const toOk = to.inside || this.inScratch(to.full);
       if (!fromOk || !toOk) return args.copy ? "It copies to or from outside the workspace folder." : "It moves something into or out of the workspace folder.";
-      return this.followed(from.full) || this.followed(to.full) || null;
+      return this.followed(from.full) || this.followed(to.full) || this.followed(realPath(from.full)) || this.followed(realPath(to.full)) || null;
     }
     if (name === "read_file" || name === "symbols" || name === "problems" || name === "search") {
       if (!args.path || (name === "search" && args.docs)) return null;
@@ -439,10 +480,10 @@ class WorkspaceTools {
       return what + place + unsaved;
     }
     if (name !== "write_file" && name !== "edit_file") return null;
-    const risky = programRisk(target.full);
+    const risky = programRisk(target.full) || programRisk(realPath(target.full));
     if (risky) return RUNS_PROGRAMS(risky);
     if (!target.inside && !this.inScratch(target.full)) return "It changes a file outside the workspace folder.";
-    const followed = this.followed(target.full);
+    const followed = this.followed(target.full) || this.followed(realPath(target.full));
     if (followed) return followed;
     // Solder saves what it changes: unsaved typing in that file would be saved along with it.
     if (scope) {
@@ -465,7 +506,7 @@ class WorkspaceTools {
 
   /** Whether an open editor has unsaved changes in this file, or in a file inside this folder. @param {string} full */
   dirty(full) {
-    return vscode.workspace.textDocuments.some((doc) => doc.isDirty && doc.uri.scheme === "file" && within(doc.uri.fsPath, full));
+    return this.editors(full, true).length > 0;
   }
 
   /** @param {string} name @param {any} args @param {any} ctx */
@@ -2028,6 +2069,8 @@ class WorkspaceTools {
     const blocked = ctx.guard?.();
     if (blocked) throw new ToolError(blocked.output);
     if (this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
+    this.openTarget(change.path);
+    change.targets = [realPath(change.path)];
     try {
       const saved = await apply();
       change.after = hash(saved);
@@ -2078,6 +2121,7 @@ class WorkspaceTools {
     });
     if (!problems) return { failed: true, change, output: TEXTS.diagnosticsFailed, summary: "Saved without diagnostics: " + file.shown };
     const result = this._edited(file, after, afterCode, text, backup, removed, added, start, shiftNote, problems);
+    Object.assign(result.change, change);
     // Every place at once (replace_all): how many, and where, in place of the one range.
     if (found.places) {
       result.output = RESULTS.editedAll(file.shown, found.places.length, found.places.slice(0, 12)) + problems.text + (SIGNED.test(text) ? "\n" + RESULTS.signatureBroken : "");
@@ -2096,6 +2140,7 @@ class WorkspaceTools {
     const file = this.resolve(args.path);
     this.assertNotBuiltin(file);
     await this.mustBeFile(file);
+    this.openTarget(file.full);
     const document = await vscode.workspace.openTextDocument(file.uri);
     await freshen(document, file);
     const text = document.getText();
@@ -2130,7 +2175,7 @@ class WorkspaceTools {
       // hiding one, which would then be overwritten with no backup, and Undo would remove it.
       if (!notFoundError(error)) throw new ToolError(RESULTS.notWritable(file.shown));
     }
-    const open = vscode.workspace.textDocuments.find((doc) => doc.uri.scheme === "file" && doc.uri.fsPath.toLowerCase() === file.full.toLowerCase());
+    const open = this.openTarget(file.full);
     // VS Code's copy made the disk's first (as an edit does): the backup, and the "unchanged" check, are of what's there.
     if (open) await freshen(open, file);
     // #5: a file that isn't open is read as its encoding says (UTF-16 included), so its backup is its text.
@@ -2402,12 +2447,13 @@ class WorkspaceTools {
     if (folder && within(target.full, source.full)) throw new ToolError(RESULTS.moveIntoItself);
     if (fs.existsSync(target.full)) throw new ToolError(RESULTS.moveExists(target.shown));
     // The file on disk is what moves: an editor's unsaved changes would be left behind.
-    const dirty = vscode.workspace.textDocuments.find((doc) => doc.isDirty && doc.uri.scheme === "file" && within(doc.uri.fsPath, source.full));
+    const dirty = this.editors(source.full, true)[0];
     if (dirty) throw new ToolError(RESULTS.moveUnsaved(this.shown(dirty.uri.fsPath)));
     // Where it lands may have rules of its own (names, layout): as an edit's, given first.
     const rules = this.rulesFirst(target, chat);
     if (rules) return rules;
     const copy = !!args.copy;
+    const targets = [realPath(target.full), ...(!copy ? [realPath(source.full)] : [])];
     const madeFolder = firstMissing(path.dirname(target.full));
     await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.full)));
     // Plain file operations, not a rename with import updates: those could change other files Undo doesn't know about.
@@ -2422,13 +2468,13 @@ class WorkspaceTools {
       // Never manufacture an Undo that could remove their file.
       if (!copy && !fs.existsSync(source.full) && fs.existsSync(target.full)) {
         const change = { path: target.full, shown: target.shown, from: source.full, fromShown: source.shown,
-          moved: true, folder, madeFolder, uncertain: true };
+          moved: true, folder, madeFolder, targets, uncertain: true };
         await ctx.onChange?.(change);
         return { change, failed: true, output: TEXTS.recovered, summary: "Check move: " + target.shown };
       }
       throw error;
     }
-    const change = { path: target.full, shown: target.shown, from: source.full, fromShown: source.shown, moved: !copy, copied: copy, folder,
+    const change = { path: target.full, shown: target.shown, from: source.full, fromShown: source.shown, moved: !copy, copied: copy, folder, targets,
         madeFolder, stamp: folder ? (copy ? treeStamp(target.full) : "") : stampOf(target.full) };
     await ctx.onChange?.(change);
     const files = folder ? measure(target.full).files : null;
@@ -2484,7 +2530,7 @@ class WorkspaceTools {
     }
     const blocked = ctx.guard?.();
     if (blocked) return blocked;
-    const change = { path: target.full, shown: target.shown, backup, removed: true, folder };
+    const change = { path: target.full, shown: target.shown, backup, removed: true, folder, targets: [realPath(target.full)] };
     try {
       await vscode.workspace.fs.delete(target.uri, { recursive: true, useTrash: true });
     } catch {
@@ -2515,7 +2561,7 @@ class WorkspaceTools {
    */
   undoStatus(change) {
     if (!change) return "";
-    if (change.uncertain) return "changed";
+    if (change.uncertain || this.redirected(change) || this.dirty(change.path)) return "changed";
     if (change.moved && !change.copied) {
       return fs.existsSync(change.from) ? "exists" : "";
     }
@@ -2566,9 +2612,10 @@ class WorkspaceTools {
    * @param {any} change @param {{force?: boolean, confirmed?: string}} [options]
    */
   async undo(change, { force = false, confirmed } = {}) {
+    if (this.redirected(change)) throw new Error("The path now points somewhere else. Check the original target before undoing.");
     const stamp = confirmed ?? this.undoStamp(change);
     const verify = () => {
-      if (stamp !== this.undoStamp(change)) throw new Error(change.shown + " changed while waiting for Undo. Check it again.");
+      if (this.redirected(change) || stamp !== this.undoStamp(change)) throw new Error(change.shown + " changed while waiting for Undo. Check it again.");
     };
     verify();
     const uri = vscode.Uri.file(change.path);
@@ -2630,6 +2677,7 @@ class WorkspaceTools {
       fs.writeFileSync(change.path, text, { flag: "wx" });
       return;
     }
+    this.openTarget(change.path);
     const document = await vscode.workspace.openTextDocument(uri);
     if (!document.isDirty) await freshen(document, { full: change.path, uri, shown: change.shown });
     verify();

@@ -3667,7 +3667,7 @@ class SolderPanel {
       if (pick !== "Undo anyway" || this.isChatBusy(chat.id)) return;
       force = true;
     }
-    const locks = [change.path, change.from].filter(Boolean);
+    const locks = this.tools.undoLocks(change);
     await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force, confirmed }));
     if (change.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
     message.meta.undone = true;
@@ -3749,7 +3749,7 @@ class SolderPanel {
     let problem = "";
     for (const item of queue) {
       const change = item.change;
-      const locks = [change?.path, change?.from].filter(Boolean);
+      const locks = this.tools.undoLocks(change);
       const confirmed = force ? conflicts.get(change) : undefined;
       try { await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force: confirmed !== undefined, confirmed })); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
       if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});

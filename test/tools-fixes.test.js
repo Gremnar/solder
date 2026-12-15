@@ -753,3 +753,84 @@ test("a second clean save during write and a force decision for a different file
     assert.equal(fs.readFileSync(b, "utf8"), "second typed");
   } finally { vscodeStub.window = old; done(); }
 });
+
+test("a worker cannot rename a junction entry or edit through an alias of a newly dirty document", async () => {
+  const { createSubagentTools, resolveSubagentScope } = require("../src/subagents.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("links");
+  try {
+    const real = path.join(top, "owned"), other = path.join(top, "else");
+    fs.mkdirSync(path.join(real, "sub"), { recursive: true });
+    fs.mkdirSync(other);
+    fs.symlinkSync(path.join(real, "sub"), path.join(other, "x"), "junction");
+    fs.symlinkSync(real, path.join(top, "alias"), "junction");
+    const pathLock = new PathLock();
+    const child = (folder) => {
+      const scope = resolveSubagentScope([folder], tools);
+      assert.ok(scope.ok);
+      return createSubagentTools(tools, { mode: "edit", normalizedScope: scope.normalized, logicalScope: scope.logical, pathLock });
+    };
+    const move = await child("owned").run("move_item", { from: "else/x", to: "owned/new" }, { chat });
+    assert.equal(move.failed, true);
+    assert.ok(fs.lstatSync(path.join(other, "x")).isSymbolicLink());
+    assert.equal(fs.existsSync(path.join(real, "new")), false);
+    const file = path.join(real, "a.txt");
+    fs.writeFileSync(file, "original");
+    const gate = Promise.withResolvers();
+    const held = pathLock.withPaths([file], () => gate.promise);
+    const args = { path: "alias/a.txt", content: "wrong" };
+    const work = child("alias").run("write_file", args, { chat });
+    const doc = openDoc(file, "UNSAVED");
+    doc.isDirty = true;
+    gate.resolve();
+    await held;
+    assert.match(tools.needsApproval("write_file", args), /unsaved/);
+    assert.equal((await work).failed, true);
+    assert.equal((await child("owned").run("write_file", args, { chat })).failed, true);
+    assert.equal(doc.text, "UNSAVED");
+    assert.equal(fs.readFileSync(file, "utf8"), "original");
+  } finally { done(); }
+});
+
+test("step and task Undo wait for the real path and refuse a retargeted alias even with identical contents", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  for (const mode of ["step", "task", "redirect"]) {
+    const { top, tools, done } = workspace("target");
+    const oldWindow = vscodeStub.window;
+    try {
+      vscodeStub.window = { showWarningMessage: async () => "Undo all" };
+      const real = path.join(top, "dir"), alias = path.join(top, "alias"), other = path.join(top, "other");
+      fs.mkdirSync(real);
+      fs.mkdirSync(other);
+      fs.symlinkSync(real, alias, "junction");
+      const file = path.join(real, "a.txt");
+      fs.writeFileSync(file, "original");
+      fs.writeFileSync(path.join(other, "a.txt"), "edited");
+      tools.problemsAfter = async () => ({ text: "", summary: "" });
+      const { change } = await tools.writeFile({ path: "alias/a.txt", content: "edited" }, chat);
+      if (mode === "redirect") {
+        fs.unlinkSync(alias);
+        fs.symlinkSync(other, alias, "junction");
+        assert.equal(tools.undoStatus(change), "changed");
+        await assert.rejects(tools.undo(change, { force: true }), /points somewhere else/);
+        assert.equal(fs.readFileSync(file, "utf8"), "edited");
+        assert.equal(fs.readFileSync(path.join(other, "a.txt"), "utf8"), "edited");
+        continue;
+      }
+      const pathLock = new PathLock();
+      const release = Promise.withResolvers();
+      const held = pathLock.withPaths([file], () => release.promise);
+      const panel = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock, chat: { id: "c1", messages: [{ role: "user" }, { role: "tool", tool_call_id: "t", meta: { change } }] },
+        isChatBusy: () => false, preview: { onFileChanged: async () => {} }, store: { save: async () => {} }, post() {},
+      });
+      const work = mode === "step" ? panel.undo("t") : panel.undoTask(0);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(fs.readFileSync(file, "utf8"), "edited");
+      release.resolve();
+      await Promise.all([held, work]);
+      assert.equal(fs.readFileSync(file, "utf8"), "original");
+    } finally { vscodeStub.window = oldWindow; done(); }
+  }
+});

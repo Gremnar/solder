@@ -114,12 +114,14 @@ function scopesOverlap(listA, listB) {
  * Validate and resolve an edit subagent's explicit `paths` list up front so invalid, out-of-workspace,
  * or approval-protected scopes fail immediately before spending any model turn.
  * @param {any} rawPaths @param {any} tools
- * @returns {{ok: true, normalized: string[], shown: string[]} | {ok: false, error: string}}
+ * @returns {{ok: true, normalized: string[], logical: string[], shown: string[]} | {ok: false, error: string}}
  */
 function resolveSubagentScope(rawPaths, tools) {
   if (!Array.isArray(rawPaths) || !rawPaths.length) return { ok: false, error: SUBAGENT.needsPaths };
   /** @type {string[]} */
   const normalized = [];
+  /** @type {string[]} */
+  const logical = [];
   /** @type {string[]} */
   const shown = [];
   const seen = new Set();
@@ -138,12 +140,14 @@ function resolveSubagentScope(rawPaths, tools) {
     }
     const approval = tools.needsApproval?.("write_file", { path: raw }, true);
     if (approval) return { ok: false, error: SUBAGENT.needsParentApproval(resolved.shown || raw, approval) };
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const entryKey = normalizeLockPath(resolved.full);
+    if (seen.has(entryKey)) continue;
+    seen.add(entryKey);
+    logical.push(entryKey);
     normalized.push(key);
     shown.push(resolved.shown || raw);
   }
-  return normalized.length ? { ok: true, normalized, shown } : { ok: false, error: SUBAGENT.needsPaths };
+  return normalized.length ? { ok: true, normalized, logical, shown } : { ok: false, error: SUBAGENT.needsPaths };
 }
 
 /**
@@ -153,7 +157,7 @@ function resolveSubagentScope(rawPaths, tools) {
  * - Fails closed with `SUBAGENT.needsParentApproval` instead of raising unreachable background approval prompts.
  * - Serializes mutating calls against sibling runs/chats through `pathLock` and collects applied `change` records.
  * @param {any} baseTools
- * @param {{mode: "read" | "edit", assist?: boolean, normalizedScope?: string[], shownScope?: string[],
+ * @param {{mode: "read" | "edit", assist?: boolean, normalizedScope?: string[], logicalScope?: string[], shownScope?: string[],
  *          pathLock?: {withPaths: <T>(paths: string[], fn: () => Promise<T> | T, signal?: AbortSignal) => Promise<T>},
  *          onChange?: (change: any) => Promise<void>, readOnlyNow?: () => boolean,
  *          changes?: any[], onFileChanged?: (fullPath: string, shown: string) => void}} opts
@@ -172,7 +176,11 @@ function createSubagentTools(baseTools, opts) {
     let resolved;
     try { resolved = baseTools.resolve(raw); } catch { return { ok: false, target: String(raw || ""), shown: String(raw || "") }; }
     if (!resolved?.full || resolved.builtin) return { ok: false, target: resolved?.full || "", shown: resolved?.shown || String(raw || "") };
-    return { ok: isWithinScope(baseTools.canonical?.(resolved.full) || resolved.full, normalizedScope), target: resolved.full, shown: resolved.shown || String(raw || "") };
+    const real = baseTools.canonical?.(resolved.full) || resolved.full;
+    const logical = opts.logicalScope || normalizedScope;
+    // A rename changes the directory entry. The two names must belong to the same grant.
+    const ok = normalizedScope.some((root, i) => isWithinScope(real, [root]) && isWithinScope(resolved.full, [logical[i]]));
+    return { ok, target: resolved.full, shown: resolved.shown || String(raw || "") };
   };
 
   return {
@@ -192,11 +200,11 @@ function createSubagentTools(baseTools, opts) {
             const check = checkWriteTarget(args?.path);
             if (!check.ok) return deny(SUBAGENT.outsideScope(check.shown, shownScope), `Outside scope: ${check.shown}`);
           } else if (name === "move_item") {
-            const toCheck = checkWriteTarget(args?.to);
+            const toCheck = checkWriteTarget(baseTools.moveDestination?.(args) || args?.to);
             if (!toCheck.ok) return deny(SUBAGENT.outsideScope(toCheck.shown, shownScope), `Outside scope: ${toCheck.shown}`);
             if (!args?.copy) {
               const fromCheck = checkWriteTarget(args?.from);
-              if (!fromCheck.ok) return deny(SUBAGENT.outsideScope(fromCheck.shown, shownScope), `Outside scope: ${fromCheck.shown}`);
+              if (!fromCheck.ok || baseTools.linkEntry?.(fromCheck.target)) return deny(SUBAGENT.outsideScope(fromCheck.shown, shownScope), `Outside scope: ${fromCheck.shown}`);
             }
           }
         }
@@ -315,11 +323,14 @@ async function runSubagent(opts) {
   /** @type {string[]} */
   let normalizedScope = [];
   /** @type {string[]} */
+  let logicalScope = [];
+  /** @type {string[]} */
   let shownScope = [];
   if (mode === "edit") {
     const scope = resolveSubagentScope(opts.args?.paths, opts.baseTools);
     if (!scope.ok) return { output: scope.error, summary: `Subagent ${role}: invalid scope`, failed: true };
     normalizedScope = scope.normalized;
+    logicalScope = scope.logical;
     shownScope = scope.shown;
   }
 
@@ -365,6 +376,7 @@ async function runSubagent(opts) {
       mode,
       assist: lane === "assist",
       normalizedScope,
+      logicalScope,
       shownScope,
       pathLock: opts.pathLock,
       onChange: opts.onChange, readOnlyNow: opts.readOnlyNow,
