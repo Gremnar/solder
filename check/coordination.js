@@ -37,6 +37,7 @@ exports.run = async function () {
     panel.view = { webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); } }, visible: true };
     const command = { type: "command", name: "coordinate", arg: "--review Align examples" };
     let reviews = 0;
+    let isolated = false;
     const client1 = { reply: async (/** @type {any} */ req) => {
       req.beforeSend?.();
       const last = req.messages.at(-1);
@@ -44,6 +45,9 @@ exports.run = async function () {
         reviews++;
         assert.ok(names.every(name => last.content.includes("saved " + name)));
         assert.match(last.content, /original/);
+        assert.match(last.content, /selected text/);
+        assert.doesNotMatch(JSON.stringify(req.messages), /unrelated undo|private draft|image_url|data:image/);
+        isolated = true;
         return { content: "FINDINGS Check both formats", calls: [], finishReason: "stop" };
       }
       if (last.role === "tool") return { content: "Done", calls: [], finishReason: "stop" };
@@ -69,10 +73,19 @@ exports.run = async function () {
     assert.equal(panel.attachments.length, 1);
     assert.equal(panel.runs.size, 0);
     log("PASS oversized context retains attachments and costs no request");
-    panel.attachments = [];
-    await panel.onMessage(command);
+    panel.chat.notes = ["unrelated undo"];
+    panel.knowledge.pending.set(panel.chat.id, { chip: { id: "private draft", knowledge: true, label: "Finding" } });
+    panel.attachments = [{ kind: "paste", text: "selected text", lines: 1, visual: true, id: "selected" }];
+    const request = { ...command, draftId: "coord", chatId: panel.chat.id, visualIds: ["selected"] };
+    await panel.onMessage(request);
+    await panel.onMessage(request);
     for (let i = 0; i < 600 && panel.runs.get(panel.chat.id); i++) await new Promise(r => setTimeout(r, 50));
     assert.equal(reviews, 1);
+    assert.ok(isolated);
+    assert.equal(panel.knowledge.pending.get(panel.chat.id).chip.id, "private draft");
+    assert.equal(panel.chat.messages.filter((/** @type {any} */ m) => m.role === "user").length, 1);
+    assert.ok(posted.some(m => m.type === "draftResult" && m.accepted));
+    log("PASS duplicate submission starts one turn and only the selected text reaches review");
     assert.equal(panel.chat.folder, "next");
     assert.deepEqual(fs.readdirSync(next), []);
     assert.ok(names.every(file => fs.readFileSync(path.join(start, file), "utf8").includes("saved " + file)));

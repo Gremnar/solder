@@ -41,6 +41,11 @@ async function scenario(opt) {
   const chat = Engine.newChat();
   chat.titleSource = "user";
   chat.messages.push({ role: "user", content: "old private conversation" }, { role: "assistant", content: "old reply" });
+  if (opt.history) chat.messages.push(
+    { role: "user", content: "previous personal finding", meta: { personalNote: true, images: [{ file: "prior.png", name: "prior" }] } },
+    { role: "assistant", content: "old response" },
+    { role: "user", content: "expired inspection", meta: { visualFrame: { visual: true, name: "card #1" } } },
+    { role: "assistant", content: "old inspection response" });
   const events = [], writes = [], children = [], reviews = [], parents = [];
   let pending, readOnly = !!opt.readOnly, allowed = true, savedPending = false, switched = false, cooldowns = 0;
   const settings = () => ({ model: switched ? "model-b" : "model-a", effort: "low", maxRounds: 4, compactAt: 100000, cacheDiscount: "on",
@@ -109,6 +114,7 @@ async function scenario(opt) {
       return answer("Finished");
     } },
     host: {
+      imageUrl: image => "visual" in image ? null : "data:image/png;base64,AAAA",
       ...base, save: async c => {
         if (c.messages.some(m => m.content?.includes(COORDINATION.pending) || m.meta?.summary?.includes("check outstanding"))) savedPending = true;
         return store.save(c);
@@ -144,6 +150,7 @@ async function scenario(opt) {
   });
   try {
     await engine.ask(chat, opt.small ? "Fix one typo." : task, { coordinate: opt.coordinate, readOnlyTurn: opt.plan, context: opt.context,
+      coordinationContext: opt.coordinationContext,
       typed: opt.forged ? "/coordinate --review " + task : task });
     if (opt.resume) await engine.resume(chat);
     const again = parents.length ? reload() : chat;
@@ -193,6 +200,21 @@ test("planted mismatch: same four saves, shared assignments and fresh review of 
   const changes = s.results.flatMap((/** @type {any} */ r) => r.meta.changes);
   assert.deepEqual(changes.map((/** @type {any} */ c) => c.backup), Object.keys(saved).map(p => s.chat.id + "/" + p));
   assert.ok(!JSON.stringify(s.chat).includes("original in.js"));
+});
+
+test("parent keeps personal history while editors and tool-free review see only the selected passage", async () => {
+  const s = await scenario({ coordinate: "review", history: true, context: "unrelated undo\n\nselected passage", coordinationContext: "selected passage" });
+  const parent = JSON.stringify(s.parents[0].messages);
+  for (const text of ["unrelated undo", "previous personal finding", "expired inspection", "image_url"]) assert.ok(parent.includes(text), text);
+  assert.equal(s.children.length, 4);
+  assert.equal(s.reviews.length, 1);
+  assert.equal(s.reviews[0].tools, undefined);
+  for (const request of [...s.children, ...s.reviews]) {
+    const body = JSON.stringify(request.messages);
+    assert.match(body, /selected passage/);
+    assert.doesNotMatch(body, /unrelated undo|previous personal finding|expired inspection|card #1|image_url|data:image/);
+  }
+  assert.equal(s.chat.messages[2].meta.personalNote, true);
 });
 
 test("normal delegation, typed text, plan-only and a repeated batch cannot authorize another review", async () => {
