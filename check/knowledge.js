@@ -20,12 +20,12 @@ exports.run = async function () {
       secrets: { get: async () => undefined }, globalState: { get() {}, async update() {} },
     })));
     panel.client = () => { throw new Error("Unexpected client access"); };
-    // No docs work in this check. Older WorkspaceTools.dispose calls an absent stopDocs.
-    panel.tools.refreshDocs = () => {};
-    if (!panel.tools.stopDocs) {
-      fs.appendFileSync(log, "NOTE No docs run. Stubbing missing WorkspaceTools.stopDocs for teardown.\n");
-      panel.tools.stopDocs = () => {};
-    }
+    const index = panel.tools.docsIndex();
+    index.count();
+    subscriptions.push({ dispose() {
+      panel.tools.dispose();
+      check("SQLite closed on shutdown without reopening", !index.db && panel.tools.docsIndex() === null);
+    } });
     panel.view = { visible: true, webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); return Promise.resolve(true); } } };
     panel.beginRun = () => ({ id: panel.chat.id, engine: { ask: async (/** @type {any} */ _chat, /** @type {string} */ text, /** @type {any} */ extra) => asks.push({ text, extra }) } });
     const state = () => { panel.post(); return posted.filter((m) => m.type === "state").at(-1); };
@@ -76,7 +76,9 @@ exports.run = async function () {
     check("forget removes the saved note", !panel.knowledge.store.list(scope).length);
   } catch (error) { fs.appendFileSync(log, "!!! " + String(error instanceof Error ? error.stack : error) + "\n"); }
   finally {
-    for (const subscription of subscriptions) subscription.dispose();
+    for (const subscription of subscriptions) {
+      try { subscription.dispose(); } catch (error) { fs.appendFileSync(log, "!!! teardown " + String(error) + "\n"); }
+    }
     fs.appendFileSync(log, "=== end\n");
   }
 };
