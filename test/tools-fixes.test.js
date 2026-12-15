@@ -212,8 +212,13 @@ function findRipgrep() {
     let entries = [];
     try { entries = fs.readdirSync(home); } catch { continue; }
     for (const name of ["", ...entries]) {
-      const rg = path.join(home, name, "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe");
-      if (fs.existsSync(rg)) return rg;
+      const app = path.join(home, name, "resources", "app");
+      // Exercise the same modern and legacy layouts as WorkspaceTools.ripgrep.
+      for (const rg of [
+        path.join(app, "node_modules.asar.unpacked", "@vscode", "ripgrep-universal", "bin", process.platform + "-" + process.arch, "rg.exe"),
+        path.join(app, "node_modules.asar.unpacked", "@vscode", "ripgrep", "bin", "rg.exe"),
+        path.join(app, "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+      ]) if (fs.existsSync(rg)) return rg;
     }
   }
   return null;
@@ -590,4 +595,161 @@ test("read ranges and capped searches report observed limits with no source text
     assert.equal(hits.observed.clipped, true);
     assert.equal(hits.observed.incomplete, true);
   } finally { done(); }
+});
+
+test("panel and real child loops drain a queued write on Stop and reload the committed sibling for Undo", { timeout: 6000 }, async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { Engine } = require("../src/engine.js");
+  const { ChatStore } = require("../src/store.js");
+  const { PathLock } = require("../src/runs.js");
+  const { SubagentPool } = require("../src/subagents.js");
+  const { top, tools, done } = workspace("drain");
+  const old = vscodeStub.workspace.getConfiguration;
+  const a = path.join(top, "a.txt"), b = path.join(top, "b.txt");
+  const blocked = Promise.withResolvers(), committed = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const pathLock = new PathLock();
+  const held = pathLock.withPaths([b], () => release.promise);
+  try {
+    fs.writeFileSync(a, "A");
+    fs.writeFileSync(b, "B");
+    vscodeStub.workspace.getConfiguration = () => ({ get: (key, fallback) => key === "readOnly" ? false : fallback });
+    tools.problemsAfter = async () => ({ text: "", summary: "" });
+    const chat = Engine.newChat();
+    chat.titleSource = "user";
+    const run = { chat, id: chat.id, tools, counted: true };
+    const dir = path.join(top, ".store");
+    const panel = Object.assign(Object.create(SolderPanel.prototype), {
+      chat, tools, pathLock, subagents: new SubagentPool(), runs: new Map([[chat.id, run]]), childRuns: new Map(),
+      settings: () => ({ model: "model-a", compactAt: 100000, maxRounds: 6 }), models: [],
+      toolsFor: () => tools.forChat(), store: new ChatStore(dir), post() {}, updateStatusBar() {},
+      preview: { onFileChanged: async () => false }, previewRootsFor: () => [], log: { event() {} },
+      promptContext: () => ({ workspace: top }),
+      client: () => ({ async reply(req) {
+        if (req.messages.at(-1).role === "tool") {
+          committed.resolve();
+          await new Promise((resolve, reject) => req.signal.addEventListener("abort", () => reject(req.signal.reason), { once: true }));
+        }
+        const file = req.messages.at(-1).content.includes("task-a") ? a : b;
+        return { content: "", calls: [{ id: "write", name: "write_file", arguments: JSON.stringify({ path: file, content: "new" }) }] };
+      } }),
+    });
+    const acquire = pathLock.withPaths.bind(pathLock);
+    pathLock.withPaths = (paths, fn, signal) => {
+      const work = acquire(paths, fn, signal);
+      if (paths.includes(b)) blocked.resolve();
+      return work;
+    };
+    const engine = new Engine({ host: panel.host(run), settings: panel.settings, onEvent() {},
+      client: { reply: async () => ({ content: "", calls: ["a", "b"].map((id) => ({ id, name: "delegate",
+        arguments: JSON.stringify({ role: id, task: "task-" + id, mode: " EDIT ", paths: [id + ".txt"] }) })) }) } });
+    const asking = engine.ask(chat, "Change both");
+    await Promise.all([committed.promise, blocked.promise]);
+    const reload = () => new ChatStore(dir).read(chat.id).messages.filter((m) => m.role === "tool");
+    assert.equal(reload()[0].meta.changes.length, 1);
+    engine.stop();
+    await asking;
+    assert.equal(panel.childRuns.size, 0);
+    assert.equal(panel.subagents.tool.active, 0);
+    fs.writeFileSync(b, "USER");
+    release.resolve();
+    await held;
+    assert.equal(fs.readFileSync(b, "utf8"), "USER");
+    const results = reload();
+    assert.equal(results.length, 2);
+    assert.equal(results[1].meta.changes, undefined);
+    assert.equal(results[0].meta.changes.length, 1);
+    const record = results[0].meta.changes[0];
+    assert.equal(path.basename(path.dirname(record.backup)), chat.id);
+    await tools.undo(record);
+    assert.equal(fs.readFileSync(a, "utf8"), "A");
+  } finally {
+    release.resolve();
+    await held;
+    vscodeStub.workspace.getConfiguration = old;
+    done();
+  }
+});
+
+test("delegated directory scope allows unrelated dirty descendants but refuses the dirty file, a junction escape and the workspace root", async () => {
+  const { resolveSubagentScope, createSubagentTools } = require("../src/subagents.js");
+  const { top, tools, done } = workspace("scope");
+  try {
+    fs.mkdirSync(path.join(top, "owned"));
+    fs.mkdirSync(path.join(top, "other"));
+    fs.symlinkSync(path.join(top, "other"), path.join(top, "owned", "link"), process.platform === "win32" ? "junction" : "dir");
+    const dirty = path.join(top, "owned", "dirty.txt");
+    fs.writeFileSync(dirty, "original");
+    openDoc(dirty).isDirty = true;
+    assert.equal(resolveSubagentScope(["."], tools).ok, false);
+    const scope = resolveSubagentScope(["owned"], tools);
+    assert.equal(scope.ok, true);
+    const child = createSubagentTools(tools, { mode: "edit", normalizedScope: scope.normalized });
+    const run = (file) => child.run("write_file", { path: file, content: "new" }, { chat });
+    assert.equal((await run(dirty)).failed, true);
+    assert.equal((await run("owned/link/out.txt")).failed, true);
+    assert.equal(fs.existsSync(path.join(top, "other", "out.txt")), false);
+  } finally { done(); }
+});
+
+test("a conflict copy retains direct and delegated backups when the original chat is deleted", async () => {
+  const { ChatStore } = require("../src/store.js");
+  const { Engine } = require("../src/engine.js");
+  const { top, tools, done } = workspace("copies");
+  try {
+    const dir = path.join(top, ".store");
+    const a = new ChatStore(dir), b = new ChatStore(dir);
+    const original = { ...Engine.newChat(), id: "c1", messages: [{ role: "user", content: "Edit" }] };
+    await a.save(original);
+    const second = b.load(original.id);
+    tools.problemsAfter = async () => ({ text: "", summary: "" });
+    for (const name of ["direct", "delegate"]) {
+      const file = path.join(top, name);
+      fs.writeFileSync(file, "old");
+      const { change } = await tools.writeFile({ path: name, content: "new" }, second);
+      second.messages.push({ role: "tool", content: "saved", meta: name === "direct" ? { change } : { changes: [change] } });
+    }
+    await b.save(second);
+    original.messages.push({ role: "assistant", content: "Other window" });
+    await a.save(original);
+    const id = a.copies.get(original.id);
+    assert.ok(id);
+    a.remove(original.id);
+    tools.removeBackups(original.id);
+    const records = new ChatStore(dir).read(id).messages.slice(1).map((m) => m.meta.change || m.meta.changes[0]);
+    assert.equal(records.length, 2);
+    for (const record of records) {
+      await tools.undo(record);
+      assert.equal(fs.readFileSync(record.path, "utf8"), "old");
+    }
+  } finally { done(); }
+});
+
+test("a second clean save during write and a force decision for a different file never silently erase typing", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("force");
+  const old = vscodeStub.window;
+  try {
+    tools.problemsAfter = async () => ({ text: "", summary: "" });
+    const a = path.join(top, "a"), b = path.join(top, "b");
+    fs.writeFileSync(a, "before");
+    fs.writeFileSync(b, "before");
+    const first = await tools.writeFile({ path: a, content: "first" }, chat);
+    const doc = openDoc(b);
+    doc.save = async () => { doc.text += " typed"; fs.writeFileSync(b, doc.text); doc.isDirty = false; return true; };
+    const second = await tools.writeFile({ path: b, content: "second" }, chat);
+    assert.equal(tools.undoStatus(second.change), "changed");
+    let marked = 0;
+    const mock = { tools, pathLock: new PathLock(), isChatBusy: () => false, post() {}, store: { save: async () => {} } };
+    vscodeStub.window = { showWarningMessage: async () => {
+      fs.writeFileSync(a, "during dialog");
+      return "Undo all anyway";
+    } };
+    await SolderPanel.prototype.undoEntries.call(mock, chat, [first, second].map((r) =>
+      ({ change: r.change, summary: r.summary, markUndone() { marked++; } })), "this task");
+    assert.equal(marked, 0);
+    assert.equal(fs.readFileSync(a, "utf8"), "during dialog");
+    assert.equal(fs.readFileSync(b, "utf8"), "second typed");
+  } finally { vscodeStub.window = old; done(); }
 });

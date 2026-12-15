@@ -19,6 +19,7 @@ function delegateMode(args) {
 const MAX_READ_STEPS = 12;
 const MAX_EDIT_STEPS = 18;
 const MAX_REPORT_CHARS = 14_000;
+const WORKER_PROMPT_BUDGET = 250_000;
 const MAX_ASSIST_SUBAGENTS = 4;
 const MAX_TOOL_SUBAGENTS = 3;
 const SUBAGENT_TIMEOUT_MS = 240_000;
@@ -58,8 +59,11 @@ class Semaphore {
       signal?.addEventListener("abort", onAbort, { once: true });
       this._waiters.push(entry);
     });
-    this.active++;
-    return this._releaser();
+    // A released slot is already ours. If cancelled in the handoff microtask,
+    // pass it straight on without giving a newcomer a chance to jump the queue.
+    const release = this._releaser();
+    if (signal?.aborted) { release(); throw abortError(); }
+    return release;
   }
 
   _releaser() {
@@ -67,9 +71,9 @@ class Semaphore {
     return () => {
       if (released) return;
       released = true;
-      this.active = Math.max(0, this.active - 1);
       const next = this._waiters.shift();
       if (next) next.grant();
+      else this.active--;
     };
   }
 }
@@ -96,6 +100,9 @@ function isWithinScope(fullPath, normalizedScope) {
 /** Whether two raw edit-subagent scope arrays overlap lexically (used to keep overlapping workers sequential).
  *  @param {string[]} listA @param {string[]} listB */
 function scopesOverlap(listA, listB) {
+  // Without a scoped host, relative and absolute paths cannot safely be
+  // compared using the extension process's working directory.
+  if (new Set([...listA, ...listB].filter((p) => typeof p === "string").map((p) => path.isAbsolute(p))).size > 1) return true;
   const normA = (listA || []).filter((p) => typeof p === "string" && p.trim()).map(normalizeLockPath);
   const normB = (listB || []).filter((p) => typeof p === "string" && p.trim()).map(normalizeLockPath);
   if (!normA.length || !normB.length) return true;
@@ -125,12 +132,12 @@ function resolveSubagentScope(rawPaths, tools) {
     const allowedArea = !!resolved.inside || (typeof tools.inScratch === "function" && !!tools.inScratch(resolved.full));
     if (!allowedArea) return { ok: false, error: SUBAGENT.invalidScope(raw) };
     const roots = tools.roots?.() || [];
-    if (roots.some((/** @type {string} */ root) => normalizeLockPath(root) === normalizeLockPath(resolved.full))) {
+    const key = normalizeLockPath(tools.canonical?.(resolved.full) || resolved.full);
+    if (roots.some((/** @type {string} */ root) => normalizeLockPath(tools.canonical?.(root) || root) === key)) {
       return { ok: false, error: SUBAGENT.invalidScope(raw) };
     }
     const approval = tools.needsApproval?.("write_file", { path: raw }, true);
     if (approval) return { ok: false, error: SUBAGENT.needsParentApproval(resolved.shown || raw, approval) };
-    const key = normalizeLockPath(tools.canonical?.(resolved.full) || resolved.full);
     if (seen.has(key)) continue;
     seen.add(key);
     normalized.push(key);
@@ -147,7 +154,7 @@ function resolveSubagentScope(rawPaths, tools) {
  * - Serializes mutating calls against sibling runs/chats through `pathLock` and collects applied `change` records.
  * @param {any} baseTools
  * @param {{mode: "read" | "edit", assist?: boolean, normalizedScope?: string[], shownScope?: string[],
- *          pathLock?: {withPaths: <T>(paths: string[], fn: () => Promise<T> | T) => Promise<T>},
+ *          pathLock?: {withPaths: <T>(paths: string[], fn: () => Promise<T> | T, signal?: AbortSignal) => Promise<T>},
  *          onChange?: (change: any) => Promise<void>, readOnlyNow?: () => boolean,
  *          changes?: any[], onFileChanged?: (fullPath: string, shown: string) => void}} opts
  */
@@ -209,7 +216,7 @@ function createSubagentTools(baseTools, opts) {
         await opts.onChange?.(change);
       };
       const exec = () => guard() || baseTools.run(name, args, { ...ctx, guard, onChange });
-      const res = opts.pathLock && locks.length ? await opts.pathLock.withPaths(locks, exec) : await exec();
+      const res = opts.pathLock && locks.length ? await opts.pathLock.withPaths(locks, exec, ctx?.signal) : await exec();
       if (mode === "edit" && res?.change?.path) {
         res.change.summary = res.summary || res.change.shown;
         if (!recorded) await onChange(res.change);
@@ -323,128 +330,135 @@ async function runSubagent(opts) {
   };
   reportProgress("waiting for slot…");
 
+  const timeoutMs = opts.timeoutMs ?? SUBAGENT_TIMEOUT_MS;
+  const deadline = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null;
+  const signal = deadline && opts.parentSignal ? AbortSignal.any([deadline, opts.parentSignal]) : deadline || opts.parentSignal;
   let release;
   try {
-    release = await opts.pool.acquire(lane, opts.parentSignal);
+    release = await opts.pool.acquire(lane, signal);
   } catch {
+    if (deadline?.aborted && !opts.parentSignal?.aborted) {
+      return { output: SUBAGENT.timeout(Math.round(timeoutMs / 1000)), summary: "Subagent " + role + " · queue timed out", failed: true };
+    }
     return { output: SUBAGENT.stopped, summary: `Subagent ${role} · stopped`, failed: true };
   }
 
-  /** @type {any[]} */
-  const changes = [];
-  let hitLimit = 0;
-  let failureText = "";
-  let timedOut = false;
-  const maxRounds = mode === "edit" ? (opts.maxEditSteps ?? MAX_EDIT_STEPS) : (opts.maxReadSteps ?? MAX_READ_STEPS);
-  const timeoutMs = opts.timeoutMs ?? SUBAGENT_TIMEOUT_MS;
-
-  const childChat = opts.newChat();
-  childChat.id = "sub_" + crypto.randomBytes(6).toString("hex");
-  childChat.backupChatId = opts.parentChat?.id || childChat.id;
-  childChat.model = model;
-  childChat.title = `Subagent: ${role}`;
-  if (opts.parentChat?.folder) childChat.folder = opts.parentChat.folder;
-  if (opts.parentChat?.project) childChat.project = opts.parentChat.project;
-  if (opts.parentChat?.home) childChat.home = opts.parentChat.home;
-  if (lane === "tool" && opts.parentChat?.effort) childChat.effort = opts.parentChat.effort;
-
-  const subTools = createSubagentTools(opts.baseTools, {
-    mode,
-    assist: lane === "assist",
-    normalizedScope,
-    shownScope,
-    pathLock: opts.pathLock,
-    onChange: opts.onChange, readOnlyNow: opts.readOnlyNow,
-    changes,
-    onFileChanged: opts.onFileChanged,
-  });
-
-  /** @type {any} */
-  let childEngine = null;
-  const seenCalls = new Set();
-  const onEvent = (/** @type {any} */ ev) => {
-    if (!ev || typeof ev !== "object") return;
-    if (ev.type === "thinking") reportProgress("thinking…");
-    else if (ev.type === "running") {
-      if (!ev.id || !seenCalls.has(ev.id)) {
-        if (ev.id) seenCalls.add(ev.id);
-        steps++;
-      }
-      const label = String(ev.label || "").trim();
-      reportProgress(label || `step ${steps}`);
-    } else if (ev.type === "retrying") {
-      const secs = Number(ev.waitMs) >= 1000 ? ` (${Math.ceil(Number(ev.waitMs) / 1000)}s)` : "";
-      reportProgress(ev.why === "rate-limit" ? `rate limit${secs}…` : `retrying${secs}…`);
-    } else if (ev.type === "reply" && ev.finish === "content_filter") {
-      failureText = SUBAGENT.filtered;
-    } else if (ev.type === "done" && ev.limit && ev.refusedBatch) {
-      hitLimit = Number(ev.limit) || maxRounds;
-    } else if (ev.type === "error" && ev.message) {
-      failureText = String(ev.message);
-    }
-  };
-
-  childEngine = opts.createEngine({ childChat, lane, mode, shownScope, subTools, maxRounds, onEvent });
-  const unregister = opts.onRegister?.({ id: childChat.id, chat: childChat, engine: childEngine, counted: lane === "tool" }) || (() => {});
-
-  const stopChild = () => { try { childEngine?.stop?.(); } catch { /* ignore */ } };
-  const onParentAbort = () => stopChild();
-  opts.parentSignal?.addEventListener("abort", onParentAbort, { once: true });
-  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; stopChild(); }, timeoutMs) : null;
-  timer?.unref?.();
-
+  // Setup may throw too (including registration). Always return the slot.
   try {
-    if (opts.parentSignal?.aborted) {
-      return { output: SUBAGENT.stopped, summary: `Subagent ${role} · stopped`, failed: true };
-    }
-    reportProgress("starting…");
-    const prompt = lane === "assist" ? SUBAGENT.readAssist(role, task) : task;
-    await childEngine.ask(childChat, prompt);
-  } catch (error) {
-    if (!failureText) failureText = error instanceof Error ? error.message : String(error);
-  } finally {
-    if (timer) clearTimeout(timer);
-    opts.parentSignal?.removeEventListener("abort", onParentAbort);
-    unregister();
-    release();
-    // Roll total session token spend onto the parent without altering its context-window gauge or last-turn prompt cache %.
-    if (opts.parentChat?.usage && childChat.usage) {
-      opts.parentChat.usage.tokens = (Number(opts.parentChat.usage.tokens) || 0) + (Number(childChat.usage.tokens) || 0);
-      opts.parentChat.usage.assistTokens = (Number(opts.parentChat.usage.assistTokens) || 0) + (Number(childChat.usage.assistTokens) || 0);
-    }
-  }
+    /** @type {any[]} */
+    const changes = [];
+    let hitLimit = 0;
+    let failureText = "";
+    const maxRounds = mode === "edit" ? (opts.maxEditSteps ?? MAX_EDIT_STEPS) : (opts.maxReadSteps ?? MAX_READ_STEPS);
+    const childChat = opts.newChat();
+    childChat.id = "sub_" + crypto.randomBytes(6).toString("hex");
+    childChat.backupChatId = opts.parentChat?.id || childChat.id;
+    childChat.model = model;
+    childChat.titleSource = "user";
+    childChat.title = `Subagent: ${role}`;
+    if (opts.parentChat?.folder) childChat.folder = opts.parentChat.folder;
+    if (opts.parentChat?.project) childChat.project = opts.parentChat.project;
+    if (opts.parentChat?.home) childChat.home = opts.parentChat.home;
+    if (lane === "tool" && opts.parentChat?.effort) childChat.effort = opts.parentChat.effort;
 
-  const uniqueFiles = [...new Set(changes.map((c) => c.shown || path.basename(c.path)))];
-  const fileList = uniqueFiles.length <= 6
-    ? uniqueFiles.join(", ")
-    : `${uniqueFiles.slice(0, 6).join(", ")} (+${uniqueFiles.length - 6} more)`;
-  const laneTag = mode === "read" ? (lane === "assist" ? "read · assist" : "read · tool") : "edit";
-  const last = childChat.messages.at(-1);
-  const final = last?.role === "assistant" && !last.tool_calls?.length && !last.meta?.incomplete;
-  const answer = final && !failureText ? String(last.content || "").trim() : "";
-  const evidence = observations(childChat.messages);
-  const reason = opts.parentSignal?.aborted ? SUBAGENT.stopped
-    : timedOut ? SUBAGENT.timeout(Math.round(timeoutMs / 1000))
-    : hitLimit ? SUBAGENT.cappedNote(hitLimit)
-    : failureText ? failureText.slice(0, 600)
-    : last?.meta?.incomplete ? SUBAGENT.cutShort
-    : !answer ? SUBAGENT.emptyReply
-    : evidence.failed ? SUBAGENT.toolFailure : "";
-  const header = SUBAGENT.report({ role, lane: laneTag, calls: steps, reason, ...evidence,
-    changed: fileList.length > 480 ? fileList.slice(0, 479) + "…" : fileList });
-  const body = answer || (mode === "edit" && !changes.length ? SUBAGENT.noChanges : SUBAGENT.emptyReply);
-  const truncated = body.length > MAX_REPORT_CHARS - header.length;
-  const outcome = opts.parentSignal?.aborted ? "stopped" : timedOut ? "timed out" : hitLimit ? "round limit"
-    : last?.meta?.finish === "length" ? "output limit" : reason ? "incomplete" : "";
-  const changeTag = mode === "edit" ? " · " + uniqueFiles.length + " files changed" : "";
-  return {
-    output: header + clampReport(body, MAX_REPORT_CHARS - header.length),
-    summary: "Subagent: " + role + " · " + laneTag + " · " + model + " · " + steps + (steps === 1 ? " call" : " calls")
-      + changeTag + (outcome ? " · " + outcome : "") + (evidence.limited ? " · partial results" : "")
-      + (truncated ? " · report shortened" : ""),
-    failed: !!reason,
-    ...(changes.length ? { changes } : {}),
-  };
+    const subTools = createSubagentTools(opts.baseTools, {
+      mode,
+      assist: lane === "assist",
+      normalizedScope,
+      shownScope,
+      pathLock: opts.pathLock,
+      onChange: opts.onChange, readOnlyNow: opts.readOnlyNow,
+      changes,
+      onFileChanged: opts.onFileChanged,
+    });
+
+    /** @type {any} */
+    let childEngine = null;
+    const seenCalls = new Set();
+    const onEvent = (/** @type {any} */ ev) => {
+      if (!ev || typeof ev !== "object") return;
+      if (ev.type === "thinking") reportProgress("thinking…");
+      else if (ev.type === "running") {
+        if (!ev.id || !seenCalls.has(ev.id)) {
+          if (ev.id) seenCalls.add(ev.id);
+          steps++;
+        }
+        const label = String(ev.label || "").trim();
+        reportProgress(label || `step ${steps}`);
+      } else if (ev.type === "retrying") {
+        const secs = Number(ev.waitMs) >= 1000 ? ` (${Math.ceil(Number(ev.waitMs) / 1000)}s)` : "";
+        reportProgress(ev.why === "rate-limit" ? `rate limit${secs}…` : `retrying${secs}…`);
+      } else if (ev.type === "reply" && ev.finish === "content_filter") {
+        failureText = SUBAGENT.filtered;
+      } else if (ev.type === "done" && ev.limit && ev.refusedBatch) {
+        hitLimit = Number(ev.limit) || maxRounds;
+      } else if (ev.type === "error" && ev.message) {
+        failureText = String(ev.message);
+      }
+    };
+
+    childEngine = opts.createEngine({ childChat, lane, mode, shownScope, subTools, maxRounds, onEvent });
+    const unregister = opts.onRegister?.({ id: childChat.id, chat: childChat, engine: childEngine, counted: lane === "tool" }) || (() => {});
+
+    const stopChild = () => { try { childEngine?.stop?.(); } catch { /* ignore */ } };
+    signal?.addEventListener("abort", stopChild, { once: true });
+    try {
+      if (signal?.aborted) {
+        return { output: SUBAGENT.stopped, summary: `Subagent ${role} · stopped`, failed: true };
+      }
+      reportProgress("starting…");
+      const prompt = lane === "assist" ? SUBAGENT.readAssist(role, task) : task;
+      await childEngine.ask(childChat, prompt);
+    } catch (error) {
+      if (!failureText) failureText = error instanceof Error ? error.message : String(error);
+    } finally {
+      signal?.removeEventListener("abort", stopChild);
+      try { unregister(); } catch { /* UI cleanup cannot discard recorded changes */ }
+      // Roll total session token spend onto the parent without altering its context-window gauge or last-turn prompt cache %.
+      if (opts.parentChat?.usage && childChat.usage) {
+        const paid = Number(childChat.usage.tokens) || 0;
+        opts.parentChat.usage.subagentTokens = (Number(opts.parentChat.usage.subagentTokens) || 0) + paid;
+        opts.parentChat.usage.tokens = (Number(opts.parentChat.usage.tokens) || 0) + paid;
+        opts.parentChat.usage.assistTokens = (Number(opts.parentChat.usage.assistTokens) || 0) + (Number(childChat.usage.assistTokens) || 0);
+      }
+    }
+
+    const timedOut = !!deadline?.aborted;
+    const uniqueFiles = [...new Set(changes.map((c) => c.shown || path.basename(c.path)))];
+    const fileList = uniqueFiles.length <= 6
+      ? uniqueFiles.join(", ")
+      : `${uniqueFiles.slice(0, 6).join(", ")} (+${uniqueFiles.length - 6} more)`;
+    const laneTag = mode === "read" ? (lane === "assist" ? "read · assist" : "read · tool") : "edit";
+    const last = childChat.messages.at(-1);
+    const final = last?.role === "assistant" && !last.tool_calls?.length && !last.meta?.incomplete;
+    const answer = final && !failureText ? String(last.content || "").trim() : "";
+    const evidence = observations(childChat.messages);
+    const reason = opts.parentSignal?.aborted ? SUBAGENT.stopped
+      : timedOut ? SUBAGENT.timeout(Math.round(timeoutMs / 1000))
+      : hitLimit ? SUBAGENT.cappedNote(hitLimit)
+      : failureText ? failureText.slice(0, 600)
+      : last?.meta?.incomplete ? SUBAGENT.cutShort
+      : !answer ? SUBAGENT.emptyReply
+      : evidence.failed ? SUBAGENT.toolFailure : "";
+    const header = SUBAGENT.report({ role, lane: laneTag, calls: steps, reason, ...evidence,
+      changed: fileList.length > 480 ? fileList.slice(0, 479) + "…" : fileList });
+    const body = answer || (mode === "edit" && !changes.length ? SUBAGENT.noChanges : SUBAGENT.emptyReply);
+    const truncated = body.length > MAX_REPORT_CHARS - header.length;
+    const outcome = opts.parentSignal?.aborted ? "stopped" : timedOut ? "timed out" : hitLimit ? "round limit"
+      : reason === SUBAGENT.promptBudget ? "prompt budget" : last?.meta?.finish === "length" ? "output limit" : reason ? "incomplete" : "";
+    const changeTag = mode === "edit" ? " · " + uniqueFiles.length + (uniqueFiles.length === 1 ? " file changed" : " files changed") : "";
+    return {
+      output: header + clampReport(body, MAX_REPORT_CHARS - header.length),
+      summary: "Subagent: " + role + " · " + laneTag + " · " + model + " · " + steps + (steps === 1 ? " call" : " calls")
+        + changeTag + (outcome ? " · " + outcome : "") + (evidence.limited ? " · partial results" : "")
+        + (truncated ? " · report shortened" : ""),
+      failed: !!reason,
+      workerTokens: Number(childChat.usage?.tokens) || 0,
+      ...(changes.length ? { changes } : {}),
+    };
+  } finally {
+    release();
+  }
 }
 
 module.exports = {
@@ -459,6 +473,7 @@ module.exports = {
   MAX_READ_STEPS,
   MAX_EDIT_STEPS,
   MAX_REPORT_CHARS,
+  WORKER_PROMPT_BUDGET,
   MAX_ASSIST_SUBAGENTS,
   MAX_TOOL_SUBAGENTS,
   SUBAGENT_TIMEOUT_MS,

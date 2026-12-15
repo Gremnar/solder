@@ -216,17 +216,18 @@ class WorkspaceTools {
   canonical(full) { return realPath(full); }
 
   /** Bind a decision to the resolved disk targets and unsaved editor versions.
-   * @param {string[]} paths @param {boolean} [trees] */
-  targetStamp(paths, trees = false) {
+   * Use only metadata while deciding whether to ask, without reading file contents.
+   * @param {string[]} paths @param {boolean} [trees] @param {boolean} [metadataOnly] */
+  targetStamp(paths, trees = false, metadataOnly = false) {
     return JSON.stringify(paths.map((full) => {
       const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === "file" && within(d.uri.fsPath, full))
         .map((d) => [d.uri.fsPath, d.version, hash(d.getText())]);
       let disk;
       try {
         const st = fs.statSync(full);
-        disk = st.isFile() && st.size <= 5 * 1024 * 1024
+        disk = !metadataOnly && st.isFile() && st.size <= 5 * 1024 * 1024
           ? [st.dev, st.ino, stampOf(full)]
-          : [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, trees && st.isDirectory() ? treeStamp(full) : ""];
+          : [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, trees && st.isDirectory() ? treeStamp(full, metadataOnly) : ""];
       } catch (error) { disk = /** @type {any} */ (error).code; }
       return [full, realPath(full), disk, dirty];
     }));
@@ -239,10 +240,10 @@ class WorkspaceTools {
         const from = this.resolve(args.from).full;
         const to = this.resolve(args.to).full;
         const into = /[\\/]$/.test(args.to) || (fs.existsSync(to) && fs.statSync(to).isDirectory());
-        return this.targetStamp([from, into ? path.join(to, path.basename(from)) : to]);
+        return this.targetStamp([from, into ? path.join(to, path.basename(from)) : to], false, true);
       } catch { /* invalid paths fail in moveItem */ }
     }
-    return this.targetStamp(this.lockPaths(name, args), name === "remove_item");
+    return this.targetStamp(this.lockPaths(name, args), name === "remove_item", true);
   }
 
   /** @param {any} change */
@@ -650,7 +651,7 @@ class WorkspaceTools {
    * A skill's file, read: always whole (a range asked for is ignored), without line numbers, and as `keep`, so
    * it stays in the chat when the result is cut. A skill the chat already holds, word
    * for word, isn't sent again. null when the file isn't a skill (or has nothing in it to follow): read as a file.
-   * @param {string} full @param {any} chat @returns {{output: string, summary: string, keep?: string} | null}
+   * @param {string} full @param {any} chat @returns {{output: string, summary: string, keep?: string, observed?: any} | null}
    */
   readSkill(full, chat) {
     const real = realPath(full);
@@ -663,7 +664,7 @@ class WorkspaceTools {
     const leftOut = new Set(chat?.assist?.leftOut || []);
     const held = (chat?.messages || []).slice(since).some((/** @type {any} */ m) => m.role === "tool" && !leftOut.has(m.tool_call_id) && String(m.meta?.keep ?? "").includes(keep));
     if (held) return { output: RESULTS.skillAgain(skill.name), summary: `Skill ${skill.name} · already in this chat` };
-    return { output: RESULTS.skillRead(skill.name, skill.cut ? skills.MAX_SKILL_CHARS : 0), summary: `Read the skill ${skill.name}`, keep };
+    return { observed: { path: this.shown(full), clipped: !!skill.cut }, output: RESULTS.skillRead(skill.name, skill.cut ? skills.MAX_SKILL_CHARS : 0), summary: `Read the skill ${skill.name}`, keep };
   }
 
   /**
@@ -2065,7 +2066,7 @@ class WorkspaceTools {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(file.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
       if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
-      return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length));
+      return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change);
     });
     if (uncertain) return uncertain;
     const { after, afterCode } = change;
@@ -2153,7 +2154,7 @@ class WorkspaceTools {
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
         edit.replace(file.uri, new vscode.Range(open.positionAt(0), open.positionAt(previous.length)), next);
         if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
-        return saveOrRevert(open, file, previous, next);
+        return saveOrRevert(open, file, previous, next, change);
       }
       const written = raw ? encodedLike(raw, previous, content) : Buffer.from(content, "utf8");
       if (raw) {
@@ -2483,17 +2484,27 @@ class WorkspaceTools {
     }
     const blocked = ctx.guard?.();
     if (blocked) return blocked;
+    const change = { path: target.full, shown: target.shown, backup, removed: true, folder };
     try {
       await vscode.workspace.fs.delete(target.uri, { recursive: true, useTrash: true });
     } catch {
+      if (!fs.existsSync(target.full)) {
+        await ctx.onChange?.(change);
+        return { failed: true, change, output: TEXTS.recovered, summary: "Check removal: " + target.shown };
+      }
       if (!backup) throw new ToolError(RESULTS.removeNoTrash(target.shown));
       const retryBlocked = ctx.guard?.();
       if (retryBlocked) return retryBlocked;
-      await vscode.workspace.fs.delete(target.uri, { recursive: true, useTrash: false });
+      try { await vscode.workspace.fs.delete(target.uri, { recursive: true, useTrash: false }); }
+      catch (error) {
+        if (fs.existsSync(target.full)) throw error;
+        await ctx.onChange?.(change);
+        return { failed: true, change, output: TEXTS.recovered, summary: "Check removal: " + target.shown };
+      }
     }
-    await ctx.onChange?.({ path: target.full, shown: target.shown, backup, removed: true, folder });
+    await ctx.onChange?.(change);
     return { output: RESULTS.removed(target.shown, folder ? files : null), summary: `Removed ${target.shown}` + (folder ? ` · ${files} file${files === 1 ? "" : "s"}` : ""),
-      change: { path: target.full, shown: target.shown, backup, removed: true, folder } };
+      change };
   }
 
   /**
@@ -2528,7 +2539,7 @@ class WorkspaceTools {
         if (now === null && missing && open) now = open.getText();
       }
       if (now === null) return change.created && missing ? "" : "changed";
-      if (hash(now) === change.after) return "";
+      if (hash(now) === change.after) return open?.isDirty ? "changed" : "";
       if (SIGNED.test(now) && change.afterCode && hash(stripSignatureBlock(now)) === change.afterCode) return "signed";
       return "changed";
     }
@@ -3156,17 +3167,25 @@ function notFoundError(error) {
 
 /** Save, or put the editor back as it was and say so: never revert over concurrent user typing after applyEdit. */
 async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @type {any} */ file,
-  /** @type {string} */ was, /** @type {string} */ expected) {
+  /** @type {string} */ was, /** @type {string} */ expected, /** @type {any} */ change = null) {
   const appliedVersion = document.version;
   const applied = document.getText();
   if (hash(applied) !== hash(expected)) throw new ToolError(TEXTS.targetChanged);
   const saved = await document.save().then((ok) => ok, () => false);
   const changed = document.version !== appliedVersion || document.getText() !== applied;
-  if (saved && !document.isDirty) return document.getText(); // includes format-on-save
+  if (saved && !document.isDirty) {
+    // A formatter and a second user save are indistinguishable here. Record
+    // the saved contents, but ask before undoing a different revision.
+    if (change && hash(document.getText()) !== hash(expected)) change.uncertain = true;
+    return document.getText();
+  }
   if (saved && changed) {
     // Hash the committed bytes, never the newer dirty buffer.
     const disk = decodeText(fs.readFileSync(file.full));
-    if (disk !== null) return disk;
+    if (disk !== null) {
+      if (change && hash(disk) !== hash(expected)) change.uncertain = true;
+      return disk;
+    }
   }
   if (!changed && !document.isClosed) {
     const back = new vscode.WorkspaceEdit();
@@ -3269,7 +3288,7 @@ function shownInEditor(full) {
 
 /** A file's time and size, to tell later whether it changed. @param {string} full */
 /** A folder's whole tree as one stamp: every file's path, size and time, so any change in it shows. @param {string} full */
-function treeStamp(full) {
+function treeStamp(full, metadataOnly = false) {
   const parts = [];
   let truncated = false;
   const walk = (/** @type {string} */ dir, /** @type {string} */ rel) => {
@@ -3280,6 +3299,13 @@ function treeStamp(full) {
       const next = path.join(dir, entry.name);
       if (entry.isDirectory()) { parts.push(rel + entry.name + "/"); walk(next, rel + entry.name + "/"); }
       else {
+        if (metadataOnly) {
+          try {
+            const stat = fs.lstatSync(next);
+            parts.push([rel + entry.name, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":"));
+          } catch { truncated = true; }
+          continue;
+        }
         const st = stampOf(next);
         if (st.startsWith("s:")) truncated = true;
         parts.push(rel + entry.name + ":" + st);

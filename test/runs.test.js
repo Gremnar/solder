@@ -126,3 +126,21 @@ test("CacheDiscount.resetStretch drops the active streamed anchor while preservi
   assert.equal(discount.anchor, null);
   assert.deepEqual(discount.state, saved);
 });
+
+test("a blocked multi-path operation cannot be overtaken, and Stop removes its reservation immediately", async () => {
+  const lock = new PathLock();
+  const ac = new AbortController();
+  const entered = [];
+  await lock.withPaths(["a"], async () => {
+    const waiting = lock.withPaths(["a", "b"], () => entered.push("ab"), ac.signal);
+    const later = lock.withPaths(["b"], () => entered.push("b"));
+    await Promise.resolve();
+    assert.deepEqual(entered, []);
+    ac.abort();
+    await assert.rejects(waiting, { name: "AbortError" });
+    await later;
+    assert.deepEqual(entered, ["b"]);
+  });
+  await lock.withPaths(["a", "b"], () => entered.push("both"));
+  assert.deepEqual(entered, ["b", "both"]);
+});

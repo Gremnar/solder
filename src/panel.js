@@ -670,7 +670,11 @@ class SolderPanel {
           }
           return null;
         };
-        const res = await this.pathLock.withPaths(locks, () => guard() || tools.run(name, args, { ...ctx, guard }));
+        const res = await this.pathLock.withPaths(locks, () => guard() || tools.run(name, args, { ...ctx, guard }), ctx.signal)
+          .catch((error) => {
+            if (ctx.signal?.aborted && error === ctx.signal.reason) return guard();
+            throw error;
+          });
         if ((name === "write_file" || name === "edit_file") && res && !res.failed && res.change?.path) {
           const shown = res.change.shown || path.basename(res.change.path);
           const isFocused = !run || (run.interactive !== false && run.id === this.chat?.id);

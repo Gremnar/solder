@@ -40,13 +40,21 @@ Solder ships a built-in Live Preview tab that opens in the user's **active edito
 | `find_files` | Lists workspace files matching a glob (respects `.gitignore` and `files.exclude`, up to 300). |
 | `changes` | Hardened direct `git`: status/diff since `HEAD`, merge-base diff against `base`, recent `log` (1–50), or `blame` (up to 200 lines). |
 | `edit_file` | Exact-match `WorkspaceEdit` (single unique match or `replace_all: true`), preserves line endings and encoding, saves immediately, and reports new diagnostics. |
-| `write_file` | Creates or overwrites a file via `WorkspaceEdit`, saves immediately, and reports diagnostics. |
+| `write_file` | Creates files exclusively, replaces open files through the editor, preserves the encoding of closed text files and reports diagnostics. |
 | `move_item` | Renames/moves or copies (`copy: true`) without overwriting; lists up to 20 remaining references to the old name. |
 | `remove_item` | Deletes a file or folder (always asks for approval first; keeps a backup for Undo). |
 | `problems` | Reads VS Code diagnostics (errors and warnings) for the workspace or one path. |
 
 - **Approval prompts:** Required for `remove_item`, writes/edits/moves outside the workspace (except the chat's scratch folder), changes to instruction files (`AGENTS.md`, etc.), project `.solder/` files, `.git/` or `.vscode/` config files, files with unsaved editor changes, and reads/searches outside the workspace, docs folders, skills folders, attached paths, or `solder:help`.
 - **Network shares (`\\server\share`):** Only opened inside the workspace or configured docs/skills folders (compared as written) so fabricated paths cannot leak Windows credentials.
+
+## Delegated work
+
+A Tool chat can send a focused task to a separate worker. Read scouts prefer the paired Assist model, then another allowed Assist model. If neither is available or policy locks the Tool model, scouts use that Tool model. Edit workers use the Tool lane and need explicit files or folders below the workspace root or in the chat's scratch folder. Workers cannot delegate again, delete files or approve their own operations.
+
+Expand a worker step to see its report and a bounded list of observed results. A returned range can omit long lines or signatures. Search results and file lists do not prove that each matching file was read. Check incomplete steps before relying on their conclusions. Review and Undo include recorded changes even when the worker stopped early.
+
+The panel counts tool calls. One reply can request many calls. Read scouts may use 12 rounds of calls, edit workers 18, with a final answer allowed after the last round. The 240-second timeout includes queue time. Stop cancels queued writes and waits for launched workers to settle. A save already in progress can finish. The Tool worker budget estimates the next prompt against 250,000 cumulative input tokens. Reported usage replaces estimates when available, so the last request can exceed the estimate. Paid workers can cost more than direct reads.
 
 ## Per-Chat Scratch Folder
 

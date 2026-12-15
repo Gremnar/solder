@@ -613,6 +613,7 @@ and ask what to change. Save it only once I say it's right.",
 /** Fixed model-facing instructions and boundary messages for delegated subagents (all first-person safe). */
 const SUBAGENT = {
   omitted: (/** @type {number} */ count) => "\n\n…(" + count.toLocaleString("en-US") + " characters omitted)…\n\n",
+  promptBudget: "Stopped before another Tool request because it could exceed the worker prompt budget.",
   toolFailure: "Some tool requests failed or were not run.",
   cutShort: "The worker reply was cut short.",
   report: (/** @type {any} */ data) => {

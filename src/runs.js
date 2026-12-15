@@ -41,8 +41,13 @@ class PathLock {
   }
 
   /** @param {string[]} paths */
-  _canAcquire(paths) {
+  _canAcquire(paths, before = this._queue.length) {
     for (const wanted of paths) {
+      // Don't pass an earlier waiter for an overlapping path, even if it
+      // is blocked on a different member of a multi-path operation.
+      for (let i = 0; i < before; i++) {
+        if (this._queue[i].paths.some((p) => pathsOverlap(wanted, p))) return false;
+      }
       for (const active of this._held) {
         if (pathsOverlap(wanted, active)) return false;
       }
@@ -54,7 +59,7 @@ class PathLock {
     let i = 0;
     while (i < this._queue.length) {
       const next = this._queue[i];
-      if (!this._canAcquire(next.paths)) { i++; continue; }
+      if (!this._canAcquire(next.paths, i)) { i++; continue; }
       this._queue.splice(i, 1);
       for (const p of next.paths) this._held.add(p);
       next.grant();
@@ -67,19 +72,33 @@ class PathLock {
    * @template T
    * @param {string[]} rawPaths
    * @param {() => Promise<T> | T} fn
+   * @param {AbortSignal} [signal]
    * @returns {Promise<T>}
    */
-  async withPaths(rawPaths, fn) {
+  async withPaths(rawPaths, fn, signal) {
+    signal?.throwIfAborted();
     const normalized = [...new Set((rawPaths || []).filter(Boolean).map(normalizeLockPath))].sort();
     if (!normalized.length) return await fn();
     if (this._canAcquire(normalized)) {
       for (const p of normalized) this._held.add(p);
     } else {
-      await new Promise((resolve) => {
-        this._queue.push({ paths: normalized, grant: () => resolve(undefined) });
+      await new Promise((resolve, reject) => {
+        const entry = { paths: normalized, grant: () => {
+          signal?.removeEventListener("abort", abort);
+          resolve(undefined);
+        } };
+        const abort = () => {
+          const index = this._queue.indexOf(entry);
+          if (index >= 0) this._queue.splice(index, 1);
+          reject(signal?.reason);
+          this._drain();
+        };
+        this._queue.push(entry);
+        signal?.addEventListener("abort", abort, { once: true });
       });
     }
     try {
+      signal?.throwIfAborted();
       return await fn();
     } finally {
       for (const p of normalized) this._held.delete(p);

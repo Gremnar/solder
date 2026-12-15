@@ -16,7 +16,7 @@
 const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { READ_ONLY, SUBAGENT, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
-const { scopesOverlap, delegateMode } = require("./subagents.js");
+const { scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
 
 /** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"). @param {string} name @param {any} args */
 function isReadOnlyCall(name, args) {
@@ -115,10 +115,10 @@ function estimate(text) {
  * @typedef {{role: string, content: string, tool_calls?: any[], tool_call_id?: string, meta?: any}} Stored
  * @typedef {{id: string, title: string, created: number, updated: number, messages: Stored[],
  *            compaction: {through: number, summary: string} | null,
- *            usage: {tokens: number, assistTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
+ *            usage: {tokens: number, assistTokens?: number, subagentTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
  *            effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
  *            titleSource?: "auto" | "user", titledAt?: number}} Chat
- * @typedef {{output: string, summary: string, failed?: boolean, change?: any, changes?: any[], observed?: any, keep?: string, ms?: number}} ToolResult
+ * @typedef {{output: string, summary: string, failed?: boolean, change?: any, changes?: any[], workerTokens?: number, observed?: any, keep?: string, ms?: number}} ToolResult
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
@@ -132,7 +132,7 @@ function estimate(text) {
  * }} Host
  *   imageUrl: an image attached to a message (meta.images) as a data URL, or null when it's gone
  * @typedef {{model: string, effort?: string, compactAt: number, maxRounds: number, assistMaxRounds?: number, assistCarryTokens?: number, modelAllowed?: ((id: string) => boolean) | null,
- *            readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
+ *            isSubagent?: boolean, readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
  *   assistTwinOf: a Tool model's Assist twin on offer ("" for none): it writes summaries and titles, free of the allowance
  *   readOnly: Solder's read-only mode: the tools that change files are neither offered nor run
  */
@@ -386,6 +386,7 @@ class Engine {
     const controller = this.controller = new AbortController();
     this.emit({ type: "busy", chat: chat.id, busy: true });
     this.answerTokens = 0;
+    this.workerPromptTokens = 0;
     // How long this run works for, less the time it waits on you (an approval card): added to the turn's own record.
     const began = Date.now();
     this.waited = 0;
@@ -672,6 +673,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    */
   async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "") {
     const calls = assistant.tool_calls || [];
+    const failure = new AbortController();
+    signal = AbortSignal.any([signal, failure.signal]);
     const within = calls.map((_, index) => index < MAX_BATCH);
     const seen = new Set();
     /** @type {string | null} why the rest won't run */
@@ -741,6 +744,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const startAhead = (/** @type {number} */ from) => {
       if (signal.aborted || batchChars >= batchLimit) return; // stopped, or the reply's results are already as much as one may bring back
       const fromEditDelegate = isEditDelegate(from);
+      // Reserve worst-case space before paying for another report. Direct reads
+      // retain their usual concurrency, even when no more scouts would fit.
+      const reserve = (/** @type {number} */ at) => calls[at].function.name === "delegate" ? MAX_REPORT_CHARS : resultCap + 256;
+      let reserved = batchChars + reserve(from);
       /** @type {string[][]} */
       const editScopes = fromEditDelegate ? [scopeAt(from)] : [];
       const prints = new Set([...seen, fingerprint(calls[from].function.name, parsedAll[from].args)]);
@@ -748,6 +755,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       for (let at = from + 1; at < calls.length && running < READS_AT_ONCE; at++) {
         const atEditDelegate = isEditDelegate(at);
         if (atEditDelegate !== fromEditDelegate) break; // keep disjoint edit subagents grouped apart from read batches
+        reserved += reserve(at);
+        if (calls[at].function.name === "delegate" && reserved > batchLimit) break;
         if (ahead.has(at)) {
           prints.add(fingerprint(calls[at].function.name, parsedAll[at].args));
           if (atEditDelegate) editScopes.push(scopeAt(at));
@@ -788,6 +797,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
         } else if (name === "delegate" && !this._allowDelegate()) {
           result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
+        } else if (name === "delegate" && batchChars + MAX_REPORT_CHARS > batchLimit) {
+          result = { output: TEXTS.notRunFull, summary: "Not run (batch budget): " + label, failed: true };
         } else if (isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
           // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
           // keep (a folder's instructions, given once) still is.
@@ -849,15 +860,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         reconcile(index, result);
         const output = capped(result.output, resultCap);
         batchChars += output.length;
+        const hasChanges = Array.isArray(result.changes) && result.changes.length > 0;
         /** @type {Stored} */
-        const hasChanges = Array.isArray(/** @type {any} */ (result).changes) && /** @type {any} */ (result).changes.length > 0;
         const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
           meta: { name, label, summary: result.summary, failed: !!result.failed,
             ...(settings.isSubagent ? { observed: { ...result.observed, resultCut: result.output.length > resultCap } } : {}),
             ...(result.keep ? { keep: result.keep } : {}),
             ...(result.ms !== undefined ? { ms: result.ms } : {}),
             ...(result.change ? { change: result.change } : {}),
-            ...(hasChanges ? { changes: /** @type {any} */ (result).changes } : {}) } };
+            ...(hasChanges ? { changes: result.changes } : {}) } };
         chat.messages.push(message);
         added.push(message);
         // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
@@ -866,6 +877,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.emit({ type: "message", chat: chat.id });
       }
     } catch (error) {
+      failure.abort();
       // Even saving/emitting can fail mid-batch. Drain before _settle, keeping wire order.
       for (let at = added.length; at < calls.length; at++) {
         const call = calls[at];
@@ -873,7 +885,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const label = labelOf(name, parsedAll[at].args);
         const work = ahead.get(at);
         const result = reconcile(at, (await work?.catch(() => null)) || {
-          output: TEXTS.notRunFailed, summary: "Interrupted: " + label, failed: true,
+          output: assistant.meta?.pendingChanges?.[at] ? TEXTS.recovered : TEXTS.notRunFailed, summary: "Interrupted: " + label, failed: true,
         });
         chat.messages.push({ role: "tool", tool_call_id: call.id,
           content: result.output + (result.keep ? "\n\n" + result.keep : ""),
@@ -1019,6 +1031,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     } catch (error) {
       result = { output: "Error: " + (error instanceof Error ? error.message : String(error)), summary: label + " failed", failed: true };
     }
+    if (name === "delegate" && result.workerTokens && result.workerTokens > 0) {
+      this.answerTokens += result.workerTokens;
+      this.emit({ type: "usage", chat: chat.id, answer: this.answerTokens, total: chat.usage.tokens, prompt: 0 });
+    }
     result = { ...result, ms: Date.now() - began };
     this.emit({ type: "ran", chat: chat.id, name, ms: result.ms, failed: !!result.failed, chars: String(result.output || "").length });
     if (note) {
@@ -1039,7 +1055,19 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   async _patient(chat, request, side = false) {
     let uncertainTried = false;
     let emptyTried = false;
+    const budgeted = !request.assist && this.settings().isSubagent;
     for (;;) {
+      // Estimate before dispatch, reconcile with returned usage. Missing usage
+      // leaves the estimate charged to this guard only, never to billing totals.
+      const estimateNext = budgeted ? Math.ceil((estimateMessages(request.messages) +
+        estimate(JSON.stringify(request.tools || []))) * (chat.tokenRatio || 1)) : 0;
+      if (budgeted) {
+        if (this.workerPromptTokens + estimateNext > WORKER_PROMPT_BUDGET) throw new Error(SUBAGENT.promptBudget);
+        this.workerPromptTokens += estimateNext;
+      }
+      const reconcileUsage = (/** @type {any} */ usage) => {
+        if (budgeted && usage?.prompt_tokens > 0) this.workerPromptTokens += Number(usage.prompt_tokens) - estimateNext;
+      };
       /** @type {string[]} */
       const shownChunks = [];
       let shownLen = 0;
@@ -1050,7 +1078,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let recentTail = "";
       let cutFound = false;
       try {
-        return await this.client.reply({ ...request, onText: (/** @type {string} */ text) => {
+        const reply = await this.client.reply({ ...request, onText: (/** @type {string} */ text) => {
           shownChunks.push(text);
           shownLen += text.length;
           if (side) return;
@@ -1096,8 +1124,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const why = status === 429 ? "rate-limit" : status === 503 ? "busy" : `HTTP ${status}`;
           this.emit({ type: "retrying", chat: chat.id, why, waitMs });
         } });
+        reconcileUsage(reply.usage);
+        return reply;
       } catch (error) {
         const e = /** @type {any} */ (error);
+        reconcileUsage(e.usage);
         if (e.usage) this._spend(chat, e.usage, e.credits, !!request.assist, !!side); // an empty reply was still billed (an Assist one is free, as ever)
         const stopped = error instanceof Cancelled || request.signal.aborted;
         const partial = e.partial || getShown();
@@ -1348,6 +1379,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {Chat} chat
    */
   _title(chat) {
+    if (this.settings().isSubagent) return;
     const answers = chat.messages.filter((m) => m.role === "assistant" && !m.tool_calls?.length && !m.meta?.incomplete
       && m.content.trim()).length;
     if (chat.titleSource === "user" || !TITLE_AFTER.includes(answers) || (chat.titledAt ?? 0) >= answers) return;
@@ -1707,8 +1739,9 @@ function tokenReport(chat, system, tools, options = {}) {
       .map(([kind, amount]) => `  ${(/** @type {any} */ (KINDS)[kind] ?? kind).padEnd(36)} ${n(amount).padStart(11)}  ${String(Math.round(amount / total * 100)).padStart(3)}%`);
   };
   const lines = [];
+  if (u.subagentTokens) lines.push("Delegated Tool requests (included in total): " + n(u.subagentTokens) + " tokens.");
   if (u.requests) {
-    const counted = (u.prompt || 0) + (u.output || 0) + (u.thinkingExtra || 0) + (u.side || 0);
+    const counted = (u.subagentTokens || 0) + (u.prompt || 0) + (u.output || 0) + (u.thinkingExtra || 0) + (u.side || 0);
     const share = options.cacheDiscount === "on" && Number.isFinite(options.discountShare) && /** @type {number} */ (options.discountShare) > 0
       ? /** @type {number} */ (options.discountShare) : 0;
     const saved = share && u.cached ? Math.round(u.cached * share) : 0;
@@ -1719,7 +1752,7 @@ function tokenReport(chat, system, tools, options = {}) {
       (u.cacheDrops ? ` · ${u.cacheDrops} cache drop${u.cacheDrops === 1 ? "" : "s"}` : "") +
       (chat.usage.tokens - counted > 100 ? ` · ${n(chat.usage.tokens - counted)} from before this was recorded` : ""));
     if (u.by) lines.push("What the tokens in carried, over every request:", ...table(u.by));
-  } else if (chat.usage.tokens) lines.push(`Where this chat's tokens went: not recorded (its ${n(chat.usage.tokens)} tokens were used before Solder kept count by kind).`);
+  } else if (chat.usage.tokens && !u.subagentTokens) lines.push(`Where this chat's tokens went: not recorded (its ${n(chat.usage.tokens)} tokens were used before Solder kept count by kind).`);
   if (u.assistTokens) lines.push(`Assist models (not billed): ${n(u.assistTokens)} tokens, not broken down.`);
   const ratio = chat.tokenRatio || 1;
   const next = Object.fromEntries(Object.entries(breakdown(chat, system, tools, options)).map(([kind, chars]) => [kind, chars / CHARS_PER_TOKEN * ratio]));
@@ -2319,6 +2352,7 @@ function parseArguments(/** @type {string} */ name, /** @type {string} */ text, 
     }
     if (type === "string" && typeof value === "number") args[arg] = String(value);
   }
+  if (name === "delegate") args.mode = delegateMode(args);
   return { args, ignored, problem: "" };
 }
 

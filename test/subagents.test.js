@@ -526,3 +526,132 @@ test("observations survive contrary prose, report clipping, a failed request and
   assert.deepEqual(JSON.parse(messages[0].tool_calls[0].function.arguments), { role: "Audit", mode: "edit", paths: ["src"] });
   assert.equal(messages[1].content, result.output);
 });
+
+test("a slot passes directly to the oldest waiter, including abort in the grant microtask and setup errors", async () => {
+  const sem = new Semaphore(1);
+  const first = await sem.acquire();
+  const order = [];
+  const queued = sem.acquire().then((release) => { order.push("queued"); return release; });
+  first(); first();
+  const newcomer = sem.acquire().then((release) => { order.push("new"); return release; });
+  const second = await queued;
+  assert.deepEqual(order, ["queued"]);
+  assert.equal(sem.active, 1);
+  second();
+  const third = await newcomer;
+  const ac = new AbortController();
+  const cancelled = sem.acquire(ac.signal);
+  const last = sem.acquire();
+  third();
+  ac.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  (await last)();
+  assert.equal(sem.active, 0);
+
+  const pool = new SubagentPool({ toolLimit: 1 });
+  await assert.rejects(scriptedChild(() => {}, { pool, createEngine() { throw new Error("setup"); } }), /setup/);
+  assert.equal(pool.tool.active, 0);
+  const release = await pool.acquire("tool");
+  const keepAlive = setTimeout(() => {}, 1000);
+  try {
+    const stopped = await scriptedChild(() => assert.fail("no request"), { pool, timeoutMs: 20 });
+    assert.match(stopped.summary, /queue timed out/);
+    assert.equal(stopped.failed, true);
+  } finally { clearTimeout(keepAlive); release(); }
+  assert.equal(pool.tool.active, 0);
+});
+
+test("real child engines make no title request, meter repeated prompts, and attribute Tool spend", async () => {
+  const parentChat = Engine.newChat();
+  parentChat.usage = { tokens: 150, requests: 1, prompt: 100, output: 50, context: 150 };
+  let requests = 0;
+  const result = await scriptedChild(async () => {
+    requests++;
+    return { calls: [], content: "Done", usage: { prompt_tokens: 150, completion_tokens: 20 } };
+  }, { parentChat });
+  await tick(0);
+  assert.equal(requests, 1);
+  assert.equal(result.workerTokens, 170);
+  assert.equal(parentChat.usage.context, 150);
+  assert.equal(parentChat.usage.tokens, 320);
+  const diagnostic = require("../src/engine.js").tokenReport(parentChat, "test", []).join("\n");
+  assert.match(diagnostic, /Delegated Tool requests .*170 tokens/);
+  assert.doesNotMatch(diagnostic, /before this was recorded/);
+
+  requests = 0;
+  const capped = await scriptedChild(async () => {
+    requests++;
+    return { calls: [{ id: "r", name: "read_file", arguments: '{"path":"src/a"}' }],
+      content: "", usage: { prompt_tokens: 60000, completion_tokens: 20 } };
+  }, { parentChat, baseTools: makeFakeTools() });
+  assert.equal(requests, 5);
+  assert.equal(capped.failed, true);
+  assert.match(capped.output, /prompt budget/);
+  assert.equal(parentChat.usage.subagentTokens, 170 + 5 * 60020);
+});
+
+test("large parallel reports reserve room before launch and started siblings are never replaced by Not run", async () => {
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  let sent = false;
+  const launched = [];
+  const engine = new Engine({
+    settings: () => ({ model: "model-a", maxRounds: 10, compactAt: 100000 }),
+    host: {
+      systemPrompt: async () => "test", needsApproval: () => null, save: async () => {},
+      runTool: async (name, args) => {
+        launched.push(args.role);
+        return { output: args.role.padEnd(MAX_REPORT_CHARS, "x"), summary: args.role, workerTokens: 12 };
+      },
+    },
+    client: { reply: async () => {
+      if (sent) return { content: "Done", calls: [] };
+      sent = true;
+      return { content: "", usage: { prompt_tokens: 50000 }, calls: Array.from({ length: 8 }, (_, i) => ({
+        id: "c" + i, name: "delegate", arguments: JSON.stringify({ role: "s" + i, task: "Read " + i }),
+      })) };
+    } },
+    onEvent() {},
+  });
+  await engine.ask(chat, "Go");
+  const tools = chat.messages.filter((m) => m.role === "tool");
+  assert.deepEqual(launched, ["s0", "s1", "s2"]);
+  assert.equal(tools.length, 8);
+  for (let i = 0; i < 8; i++) {
+    assert.equal(tools[i].content, i < 3 ? ("s" + i).padEnd(MAX_REPORT_CHARS, "x") : TEXTS.notRunFull);
+  }
+  assert.equal(engine.answerTokens, 50036);
+});
+
+test("Assist scout repair exhaustion stays on Assist and streamed Tool errors never promote partial text", async () => {
+  const { ASSIST } = require("../src/prompt.js");
+  const parentChat = Engine.newChat();
+  const models = [];
+  const request = String.fromCharCode(96).repeat(3);
+  const failed = await scriptedChild(() => {}, {
+    args: { role: "Read", task: "Read src" }, parentChat, assistModel: "assist-a",
+    createEngine: ({ onEvent, subTools }) => new Engine({
+      client: { async reply(req) {
+        models.push(req.model);
+        return { content: "Starting.\n" + request + 'tool\n{"tool":"unknown"}\n' + request, calls: [] };
+      } },
+      host: { save: async () => {}, needsApproval: () => null, runTool: subTools.run,
+        assistContext: async () => ({ workspace: ROOT, readOnly: true }) },
+      settings: () => ({ model: "model-a", assistModels: ["assist-a"], isSubagent: true, readOnly: true, maxRounds: 12, compactAt: 100000 }),
+      onEvent,
+    }),
+  });
+  assert.deepEqual(models, ["assist-a", "assist-a", "assist-a"]);
+  assert.equal(failed.failed, true);
+  assert.ok(failed.output.includes(ASSIST.gaveUp));
+  assert.doesNotMatch(failed.output, /Starting/);
+  assert.equal(parentChat.usage.tokens, 0);
+  assert.ok(parentChat.usage.assistTokens > 0);
+  const partial = await scriptedChild(async (req) => {
+    req.onText("A partial answer");
+    throw new Error("stream broke");
+  });
+  assert.equal(partial.failed, true);
+  assert.match(partial.output, /stream broke/);
+  assert.doesNotMatch(partial.output, /A partial answer/);
+});
