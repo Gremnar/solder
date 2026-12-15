@@ -605,8 +605,7 @@ class SolderPanel {
     const flushProgress = () => {
       progressTimer = null;
       lastPosted = Date.now();
-      this._itemsGen++;
-      if (this.chat?.id === run?.id) this.post();
+      if (this.chat?.id === run?.id) { this._itemsGen++; this.post(); }
     };
     const baseTools = run?.tools ? run.tools.forChat(run.tools) : this.toolsFor(parentChat);
     let result;
@@ -2544,8 +2543,8 @@ class SolderPanel {
         return;
       case "compacting": clearWait(); active.status = "Summarising the older part of this chat to save tokens…"; break;
       case "compaction-failed": clearWait(); active.status = "Couldn't summarise the older part of this chat; sending it as it is."; active.compactProblem = event.message || ""; break;
-      case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); this._itemsGen++; break;
-      case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); this._itemsGen++; break;
+      case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
+      case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
         active.approvals.push(event);
@@ -2592,7 +2591,7 @@ class SolderPanel {
         break;
       }
       case "busy":
-        this._itemsGen++;
+        if (isViewed) this._itemsGen++;
         if (event.busy) {
           this.errors.delete(active.id);
           active.answerTokens = 0;
@@ -2623,7 +2622,7 @@ class SolderPanel {
         break;
       // The step limit is a pause Solder chose, not a failure: Continue or Stop here.
       case "done":
-        this._itemsGen++;
+        if (isViewed) this._itemsGen++;
         if (event.limit) this.errors.set(active.id, { message: `Paused after ${event.limit} steps, the limit for one message. The work so far is saved.`, resumable: true, paused: true });
         if (interactive) this.notifyAway("done", active.id, title, event.limit ? `paused after ${event.limit} steps` : "");
         break;

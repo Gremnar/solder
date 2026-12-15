@@ -93,3 +93,16 @@ test("Undo rechecks the displayed target after waiting for a file lock", async (
     assert.ok(!source.messages[5].meta.undone);
   }
 });
+
+test("a different chat starting work does not cancel a valid Undo all", async () => {
+  const { panel, address, seen } = fixture();
+  const background = { id: "other", chat: example("other") };
+  panel.runs.set(background.id, background);
+  panel.log = { event() {} };
+  panel.pathLock.withPaths = async (/** @type {any} */ _paths, /** @type {Function} */ act) => {
+    panel.onEvent({ type: "running", id: "same" }, background);
+    return act();
+  };
+  await panel.onMessage({ type: "undoTask", at: 3, ...address() });
+  assert.deepEqual(seen, ["undo two", "save"]);
+});

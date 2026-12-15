@@ -1417,8 +1417,8 @@
     const mark = item.pending ? "" : item.undone ? ICONS.undo : item.failed ? ICONS.cross : ICONS.check;
     const acts = item.change && !item.pending
       ? `<span class="acts">${item.previewable ? `<button data-preview-file="${escape(item.path)}" title="Open in Solder Live Preview" aria-label="Preview: ${escape(item.path)}">Preview</button>` : ""}` +
-        `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" data-at="${item.at}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
-        `${item.undone ? "" : `<button data-undo="${escape(item.id)}" data-at="${item.at}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
+        `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" data-index="${item.at}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
+        `${item.undone ? "" : `<button data-undo="${escape(item.id)}" data-index="${item.at}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
     const label = item.pending ? item.label : (item.summary || item.label) + (item.undone ? " · undone" : "");
     const hasOut = !!(item.hasOutput || item.output);
     const outText = item.output ?? stepOutputs.get(item.id);
@@ -3195,7 +3195,7 @@
     if (d.undo || d.review || d.undoTask || d.reviewTask) {
       const type = d.undo ? "undo" : d.review ? "review" : d.undoTask ? "undoTask" : "reviewTask";
       vscode.postMessage({ type, chatId: state.chat.id, itemsKey: state.chat.itemsKey,
-        id: d.undo || d.review, at: Number(d.at ?? d.undoTask ?? d.reviewTask) });
+        id: d.undo || d.review, at: Number(d.index ?? d.undoTask ?? d.reviewTask) });
       return;
     }
     if (d.preview) {
