@@ -4037,7 +4037,8 @@ class SolderPanel {
       `This chat: ${this.chat.messages.length} messages, ${this.chat.usage.tokens} tokens, token ratio ${(this.chat.tokenRatio || 1).toFixed(2)}${this.chat.compaction ? ", compacted" : ""}`,
       "",
       // Numbers only, by kind: what the chat's tokens carried, so the biggest cost is plain.
-      ...tokenReport(this.chat, effective.system, effective.tools, { cacheDiscount: settings.cacheDiscount, discountShare }),
+      ...tokenReport(this.chat, effective.system, effective.tools, { cacheDiscount: settings.cacheDiscount, discountShare,
+        imageUrl: image => this.runs.get(this.chat.id)?.visual?.urls.get(image) ?? null }),
       "",
       "Recent log:",
       ...this.log.recent(200),
