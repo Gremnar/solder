@@ -22,6 +22,7 @@ const { scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = 
 function isReadOnlyCall(name, args) {
   return name === "delegate" ? delegateMode(args) !== "edit" : READ_ONLY.has(name);
 }
+const { beginBatch, endBatch, batchAlive } = require("./store.js");
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
 const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
@@ -116,7 +117,7 @@ function estimate(text) {
  * @typedef {{id: string, title: string, created: number, updated: number, messages: Stored[],
  *            compaction: {through: number, summary: string} | null,
  *            usage: {tokens: number, assistTokens?: number, subagentTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
- *            effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
+ *            batchOwner?: {pid: number, id: string}, effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
  *            titleSource?: "auto" | "user", titledAt?: number}} Chat
  * @typedef {{output: string, summary: string, failed?: boolean, change?: any, changes?: any[], workerTokens?: number, observed?: any, keep?: string, ms?: number}} ToolResult
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
@@ -264,7 +265,8 @@ class Engine {
       // Results that say a step was stopped read like "the user said no": say plainly to run them again.
       let tail = chat.messages.length - 1;
       while (tail >= 0 && chat.messages[tail].role === "tool") tail--;
-      const stoppedSteps = chat.messages.slice(tail + 1).some((m) => m.content.startsWith(TEXTS.stoppedRunning) || m.content.startsWith(TEXTS.notRunStopped));
+      const results = chat.messages.slice(tail + 1);
+      const stoppedSteps = !results.some((m) => m.meta?.interrupted) && results.some((m) => m.content.startsWith(TEXTS.stoppedRunning) || m.content.startsWith(TEXTS.notRunStopped));
       // Stopped at the step limit: a call refused for it would otherwise read as still refused.
       const limited = !!chat.limitHit;
       delete chat.limitHit;
@@ -381,6 +383,7 @@ class Engine {
   /** @param {Chat} chat @param {(signal: AbortSignal) => Promise<void>} start */
   async _run(chat, start, loop = true) {
     if (this.busy) throw new Error("Solder is already working on a reply.");
+    if (batchAlive(chat.batchOwner)) throw new Error("Another window is still working on this batch.");
     this.busy = true;
     this.steers = [];
     const controller = this.controller = new AbortController();
@@ -539,6 +542,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         }
         chat.messages.push(assistant);
       }
+      // Persist ownership before dispatch, including the gap between a provider
+      // changing the file and its first checkpoint.
+      if (reply.calls.length) beginBatch(chat);
       await this._save(chat);
       this.emit({ type: "message", chat: chat.id });
       if (!reply.calls.length) {
@@ -674,6 +680,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "") {
     const calls = assistant.tool_calls || [];
     const failure = new AbortController();
+    /** @type {Error | null} */
+    let checkpointFailure = null;
     signal = AbortSignal.any([signal, failure.signal]);
     const within = calls.map((_, index) => index < MAX_BATCH);
     const seen = new Set();
@@ -717,7 +725,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       assistant.meta ??= {};
       const pending = assistant.meta.pendingChanges ??= {};
       (pending[at] ??= []).push(change);
-      await this._save(chat);
+      try { await this._save(chat); }
+      catch {
+        // A provider has already committed. Stop siblings inside the callback,
+        // before the child can queue another write or ask the model to retry.
+        checkpointFailure ??= new Error("A file changed but its recovery record could not be saved. Further changes stopped. Check the files and backups before continuing.");
+        failure.abort();
+      }
     };
     const reconcile = (/** @type {number} */ at, /** @type {ToolResult} */ result) => {
       const pending = assistant.meta?.pendingChanges;
@@ -871,6 +885,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             ...(hasChanges ? { changes: result.changes } : {}) } };
         chat.messages.push(message);
         added.push(message);
+        if (added.length === calls.length) endBatch(chat);
         // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
         if (result.change || hasChanges || signal.aborted) { await this._save(chat); batchDirty = false; }
         else batchDirty = true;
@@ -888,12 +903,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           output: assistant.meta?.pendingChanges?.[at] ? TEXTS.recovered : TEXTS.notRunFailed, summary: "Interrupted: " + label, failed: true,
         });
         chat.messages.push({ role: "tool", tool_call_id: call.id,
-          content: result.output + (result.keep ? "\n\n" + result.keep : ""),
+          content: capped(result.output, resultCap) + (result.keep ? "\n\n" + result.keep : ""),
           meta: { name, label, summary: result.summary, failed: !!result.failed,
-            change: result.change, changes: result.changes, keep: result.keep, ms: result.ms } });
+            change: result.change, ...(result.changes?.length ? { changes: result.changes } : {}), keep: result.keep, ms: result.ms } });
       }
-      throw error;
+      throw checkpointFailure || error;
     }
+    if (checkpointFailure) throw checkpointFailure;
     // A file's problems still waiting (its later change failed or didn't run) go with its last edit or write that ran.
     let settled = false;
     for (const left of this.host.settleEdits ? await this.host.settleEdits(group) : []) {
@@ -1415,6 +1431,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
 
   /** Answer every call still owed one (a reply that stopped mid-batch). @param {Chat} chat @param {string} why */
   _settle(chat, why) {
+    endBatch(chat);
     const answered = new Set();
     for (let index = chat.messages.length - 1; index >= 0; index--) {
       const message = chat.messages[index];

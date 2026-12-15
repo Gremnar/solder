@@ -18,6 +18,36 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
+const batches = new Map();
+
+/** A batch is owned by one engine until it settles, even while other windows save metadata.
+ * @param {any} chat */
+function beginBatch(chat) {
+  const id = crypto.randomBytes(16).toString("hex");
+  chat.batchOwner = { pid: process.pid, id };
+  batches.set(id, chat);
+}
+
+/** @param {any} chat */
+function ownsBatch(chat) {
+  return !!chat?.batchOwner && batches.get(chat.batchOwner.id) === chat;
+}
+
+/** @param {any} chat */
+function endBatch(chat) {
+  if (ownsBatch(chat)) batches.delete(chat.batchOwner.id);
+  delete chat.batchOwner;
+}
+
+/** Only a dead process proves abandonment across windows. A slow worker or
+ * permission error is not evidence of a crash. @param {any} owner */
+function batchAlive(owner) {
+  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid > 0x7fffffff) return false;
+  if (owner.pid === process.pid) return batches.has(owner.id);
+  try { process.kill(owner.pid, 0); return true; }
+  catch (error) { return /** @type {any} */ (error).code !== "ESRCH"; }
+}
+
 /** What you set on a chat, apart from what's said in it: carried onto the other window's turns when a copy is behind. */
 const SETTABLE = ["title", "titleSource", "titledAt", "pinned", "archived", "model", "effort", "folder", "project", "notes", "pasteUnasked"];
 /** Caps on searchable body length per chat and total in-memory search/chat caches. */
@@ -72,6 +102,7 @@ class ChatStore {
    */
   constructor(folder, scope = {}) {
     this.folder = path.join(folder, "chats");
+    this.batchAlive = batchAlive;
     fs.mkdirSync(this.folder, { recursive: true });
     this.homes = scope.homes || (() => []);
     this.homeOf = scope.homeOf || (() => "");
@@ -316,13 +347,13 @@ class ChatStore {
    */
   load(id) {
     const mine = this.cache.get(id);
-    if (mine && this.saving.has(id)) return mine;
+    if (mine && (this.saving.has(id) || ownsBatch(mine))) return mine;
     const file = this.file(id);
     const stamp = stampOf(file);
     const known = this.known.get(id);
     if (mine) {
       if (stamp === null) return mine; // drive didn't answer: keep current copy
-      if (known && stamp === known.stamp) { this._cacheSet(id, mine); return mine; }
+      if (known && stamp === known.stamp) { this._cacheSet(id, mine); return mine.batchOwner ? this.view(mine) : mine; }
       if (stamp === "") {
         if (!known || known.stamp === "") { this._cacheSet(id, mine); return mine; }
         // Deleted in another window: gone here too.
@@ -339,7 +370,7 @@ class ChatStore {
         this._cacheSet(id, mine);
         return mine;
       }
-      const parsed = parse(text);
+      const parsed = this.view(parse(text));
       if (!parsed) return mine;
       for (const key of Object.keys(mine)) delete mine[key];
       const merged = Object.assign(mine, parsed);
@@ -348,7 +379,7 @@ class ChatStore {
       return merged;
     }
     const text = this.text(id);
-    const chat = text === null ? null : parse(text);
+    const chat = text === null ? null : this.view(parse(text));
     if (chat) {
       this._cacheSet(id, chat, /** @type {string} */ (text).length);
       this.known.set(id, { stamp: stamp ?? "", hash: sha(/** @type {string} */ (text)), body: bodyOf(chat), set: settable(chat) });
@@ -365,12 +396,16 @@ class ChatStore {
   refresh(chat) {
     if (this.removed.has(chat.id)) return "gone";
     // Not one of this store's (new, and not saved yet), or in this window's hands: as it is.
-    if (this.cache.get(chat.id) !== chat || this.saving.has(chat.id)) return "same";
+    if (this.cache.get(chat.id) !== chat || this.saving.has(chat.id) || ownsBatch(chat)) return "same";
     const file = this.file(chat.id);
     const stamp = stampOf(file);
     if (stamp === null) return "same";
     const known = this.known.get(chat.id);
-    if (known && stamp === known.stamp) return "same";
+    if (known && stamp === known.stamp) {
+      if (!chat.batchOwner || this.batchAlive(chat.batchOwner)) return "same";
+      this.view(chat);
+      return "changed";
+    }
     if (stamp === "") {
       if (!known || known.stamp === "") return "same";
       this._cacheDelete(chat.id);
@@ -384,7 +419,7 @@ class ChatStore {
       known.stamp = stamp;
       return "same";
     }
-    const parsed = parse(text);
+    const parsed = this.view(parse(text));
     if (!parsed) return "same";
     for (const key of Object.keys(chat)) delete chat[key];
     Object.assign(chat, parsed);
@@ -423,7 +458,32 @@ class ChatStore {
   /** @param {string} id */
   read(id) {
     const text = this.text(id);
-    return text === null ? null : parse(text);
+    return text === null ? null : this.view(parse(text));
+  }
+
+  /** Only materialize interrupted results on a reader's view. Reconciliation
+   * always compares raw snapshots, so a pin cannot detach a live assistant.
+   * @param {any} chat */
+  view(chat) {
+    if (!chat || this.batchAlive(chat.batchOwner)) return chat;
+    const last = chat.messages.findLastIndex((/** @type {any} */ m) => m.role === "assistant");
+    const reply = chat.messages[last];
+    const pending = reply?.meta?.pendingChanges;
+    if ((pending || chat.batchOwner) && Array.isArray(reply?.tool_calls)) {
+      for (let at = chat.messages.length - last - 1; at < reply.tool_calls.length; at++) {
+        const call = reply.tool_calls[at];
+        const name = call.function.name;
+        const changes = pending?.[at];
+        const summary = changes ? "Recovered changes: " + name : "Interrupted: " + name;
+        chat.messages.push({ role: "tool", tool_call_id: call.id,
+          content: changes ? TEXTS.recovered : TEXTS.unknownOutcome,
+          meta: { name, label: name, summary, failed: true, interrupted: true,
+            ...(changes ? (name === "delegate" ? { changes } : { change: changes[0] }) : {}) } });
+      }
+      if (pending) delete reply.meta.pendingChanges;
+    }
+    delete chat.batchOwner;
+    return chat;
   }
 
   /** Written to a temporary file first, so a crash mid-save never leaves half a chat. @param {any} chat */
@@ -777,24 +837,6 @@ function parse(text) {
   try {
     const chat = JSON.parse(text);
     if (!chat || !Array.isArray(chat.messages)) return null;
-    // The live batch replaces each checkpoint with its ordered tool result atomically.
-    // On restart fill every outstanding slot, including earlier, still-running siblings.
-    const last = chat.messages.findLastIndex((/** @type {any} */ m) => m.role === "assistant");
-    const reply = chat.messages[last];
-    const pending = reply?.meta?.pendingChanges;
-    if (pending && Array.isArray(reply.tool_calls)) {
-      for (let at = chat.messages.length - last - 1; at < reply.tool_calls.length; at++) {
-        const call = reply.tool_calls[at];
-        const name = call.function.name;
-        const changes = pending[at];
-        const summary = changes ? "Recovered changes: " + name : "Interrupted: " + name;
-        chat.messages.push({ role: "tool", tool_call_id: call.id,
-          content: changes ? TEXTS.recovered : TEXTS.notRunStopped,
-          meta: { name, label: name, summary, failed: true,
-            ...(changes ? (name === "delegate" ? { changes } : { change: changes[0] }) : {}) } });
-      }
-      delete reply.meta.pendingChanges;
-    }
     chat.usage = chat.usage || { tokens: 0 };
     chat.compaction = chat.compaction || null;
     return chat;
@@ -833,4 +875,4 @@ function adoptChats(old, store, home) {
   return copied;
 }
 
-module.exports = { ChatStore, adoptChats, homeKey, serializeChat, bodyOf };
+module.exports = { beginBatch, endBatch, batchAlive, ChatStore, adoptChats, homeKey, serializeChat, bodyOf };

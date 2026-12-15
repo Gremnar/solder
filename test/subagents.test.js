@@ -430,7 +430,11 @@ test("Stop, policy changes and save errors drain launched delegates and recover 
       });
       const asking = engine.ask(chat, "Go");
       await committed.promise;
-      const reload = () => new ChatStore(dir).read(chat.id).messages.filter((m) => m.role === "tool");
+      const reload = () => {
+        const fresh = new ChatStore(dir);
+        fresh.batchAlive = () => false; // simulate the original extension host having exited
+        return fresh.read(chat.id).messages.filter((m) => m.role === "tool");
+      };
       assert.equal(reload()[1].meta.changes[0].path, "b");
       if (fault === "stop") engine.stop();
       if (fault === "policy") readOnly = true;
@@ -654,4 +658,130 @@ test("Assist scout repair exhaustion stays on Assist and streamed Tool errors ne
   assert.equal(partial.failed, true);
   assert.match(partial.output, /stream broke/);
   assert.doesNotMatch(partial.output, /A partial answer/);
+});
+
+test("a rejected pending-change save cancels siblings and the child's remaining edits before another request", { timeout: 5000 }, async () => {
+  const pool = new SubagentPool(), pathLock = new PathLock();
+  const release = Promise.withResolvers(), queued = Promise.withResolvers();
+  const held = pathLock.withPaths([path.join(ROOT, "b")], () => release.promise);
+  const acquire = pathLock.withPaths.bind(pathLock);
+  pathLock.withPaths = (paths, fn, signal) => {
+    const p = acquire(paths, fn, signal);
+    if (paths[0].endsWith("b")) queued.resolve();
+    return p;
+  };
+  const writes = [], requests = [], errors = [];
+  const baseTools = makeFakeTools({ run: async (_name, args, ctx) => {
+    await queued.promise;
+    const change = { path: args.path };
+    writes.push(args.path);
+    await ctx.onChange(change);
+    return { output: "ok", summary: "saved", change };
+  } });
+  let failed = false, saved;
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  const settings = () => ({ model: "model-a", maxRounds: 3, compactAt: 100000 });
+  const shared = { systemPrompt: async () => "test", needsApproval: () => null };
+  const engine = new Engine({ settings, onEvent: e => { if (e.type === "error") errors.push(e.message); },
+    client: { reply: async () => ({ content: "", calls: ["a", "b"].map(id => ({ id, name: "delegate",
+      arguments: JSON.stringify({ role: id, task: id, mode: "edit", paths: [id] }) })) }) },
+    host: { ...shared, save: async c => {
+      if (!failed && c.messages.some(m => m.meta?.pendingChanges)) { failed = true; throw new Error("busy"); }
+      saved = structuredClone(c);
+    }, runTool: async (_name, args, ctx) => runSubagent({
+      args, pool, pathLock, parentChat: chat, parentSignal: ctx.signal, onChange: ctx.onChange, baseTools,
+      toolModel: "model-a", newChat: () => Engine.newChat(),
+      createEngine: ({ subTools, onEvent }) => new Engine({
+        onEvent, settings: () => ({ ...settings(), isSubagent: true }), host: { ...shared, save: async () => {}, runTool: subTools.run },
+        client: { reply: async () => {
+          requests.push(args.role);
+          return { content: "", calls: [1, 2].map(n => ({ id: "w" + n, name: "write_file",
+            arguments: JSON.stringify({ path: args.role, content: String(n) }) })) };
+        } },
+      })
+    }) }
+  });
+  try { await engine.ask(chat, "Change"); } finally { release.resolve(); await held; }
+  assert.deepEqual(writes, ["a"]);
+  assert.deepEqual(requests.sort(), ["a", "b"]);
+  assert.equal(failed, true);
+  assert.match(errors.join(" "), /recovery record/);
+  const results = saved.messages.filter(m => m.role === "tool");
+  assert.equal(results.length, 2);
+  assert.equal(results[0].meta.changes.length, 1);
+  assert.equal(results[1].meta.changes, undefined);
+});
+
+test("metadata saves preserve running calls and only an abandoned snapshot gets inspect-first recovery", async () => {
+  const fs = require("node:fs");
+  const { ChatStore } = require("../src/store.js");
+  for (const delegated of [false, true]) {
+    const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "batch-"));
+    const owner = new ChatStore(dir), reader = new ChatStore(dir);
+    const chat = Engine.newChat();
+    chat.titleSource = "user";
+    const first = Promise.withResolvers(), second = Promise.withResolvers(), release = Promise.withResolvers();
+    let next, resumed;
+    const settings = () => ({ model: "model-a", maxRounds: 3, compactAt: 100000 });
+    const host = { systemPrompt: async () => "test", needsApproval: () => null, save: c => owner.save(c) };
+    const reply = async req => {
+      if (req.messages.at(-1).role === "tool") {
+        next = req.messages;
+        return { content: "done", calls: [] };
+      }
+      return { content: "", calls: ["a", "b"].map(id => ({ id, name: delegated ? "delegate" : "write_file",
+        arguments: JSON.stringify(delegated ? { role: id, task: id, paths: [id], mode: "edit" } : { path: id, content: id }) })) };
+    };
+    const engine = new Engine({ settings, onEvent() {}, client: { reply }, host: { ...host,
+      runTool: async (_name, args, ctx) => {
+        const id = args.role || args.path;
+        // A provider has changed bytes, but has yet to resolve its operation.
+        fs.writeFileSync(path.join(dir, id), "edited");
+        if (id === "a" && delegated) await release.promise;
+        const change = { path: id, backup: id + ".bak" };
+        await ctx.onChange(change);
+        if (id === (delegated ? "b" : "a")) { first.resolve(); await second.promise; }
+        if (!delegated && id === "b") {
+          const mid = reader.load(chat.id);
+          assert.equal(mid.messages.find(m => m.role === "assistant").meta.pendingChanges[1][0].backup, "b.bak");
+        }
+        return { output: "ok", summary: "saved", ...(delegated ? { changes: [change] } : { change }) };
+      }
+    } });
+    const running = engine.ask(chat, "change");
+    try {
+      await first.promise;
+      const live = reader.load(chat.id);
+      assert.equal(live.messages.filter(m => m.role === "tool").length, 0);
+      await assert.rejects(new Engine({ settings, host, onEvent() {}, client: { reply } }).resume(live), /another window/i);
+      live.pinned = true;
+      await reader.save(live);
+      chat.archived = true;
+      await owner.save(chat);
+      if (delegated) {
+        const abandoned = new ChatStore(dir);
+        abandoned.batchAlive = () => false;
+        const recovered = abandoned.load(chat.id);
+        const rows = recovered.messages.filter(m => m.role === "tool");
+        assert.equal(rows[0].content, TEXTS.unknownOutcome);
+        assert.equal(rows[1].meta.changes[0].backup, "b.bak");
+        const recovery = new Engine({ settings, onEvent() {}, host: { ...host, save: async () => {} },
+          client: { reply: async req => { resumed = req.messages; return { content: "done", calls: [] }; } } });
+        await recovery.resume(recovered);
+        assert.ok(!JSON.stringify(resumed).includes(TEXTS.resumeStopped));
+        assert.deepEqual(resumed.filter(m => m.role === "tool").map(m => m.tool_call_id), ["a", "b"]);
+      }
+      second.resolve();
+      release.resolve();
+      await running;
+      const final = new ChatStore(dir).read(chat.id);
+      assert.ok(final.pinned && final.archived);
+      assert.equal(fs.readdirSync(path.join(dir, "chats")).filter(s => s.endsWith(".json")).length, 1);
+      for (const list of [next, final.messages]) assert.deepEqual(list.filter(m => m.role === "tool").map(m => m.tool_call_id), ["a", "b"]);
+    } finally {
+      release.resolve(); second.resolve(); await running;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

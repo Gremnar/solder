@@ -493,6 +493,10 @@ class SolderPanel {
    */
   beginRun(chat, opts = {}) {
     if (!chat?.id || this.runs.has(chat.id)) return null;
+    if (chat.batchOwner && this.store.batchAlive(chat.batchOwner)) {
+      vscode.window.showInformationMessage("Another window is still working on this batch.");
+      return null;
+    }
     const counted = opts.counted !== undefined ? !!opts.counted : this.countsTowardCap(chat, opts.model || "");
     const interactive = opts.interactive !== false;
     if (!this.runs.canStart(chat.id, counted)) {

@@ -649,7 +649,11 @@ test("panel and real child loops drain a queued write on Stop and reload the com
         arguments: JSON.stringify({ role: id, task: "task-" + id, mode: " EDIT ", paths: [id + ".txt"] }) })) }) } });
     const asking = engine.ask(chat, "Change both");
     await Promise.all([committed.promise, blocked.promise]);
-    const reload = () => new ChatStore(dir).read(chat.id).messages.filter((m) => m.role === "tool");
+    const reload = () => {
+      const fresh = new ChatStore(dir);
+      fresh.batchAlive = () => false; // simulate the original extension host having exited
+      return fresh.read(chat.id).messages.filter((m) => m.role === "tool");
+    };
     assert.equal(reload()[0].meta.changes.length, 1);
     engine.stop();
     await asking;
