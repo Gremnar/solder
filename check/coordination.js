@@ -43,6 +43,8 @@ exports.run = async function () {
         reviews++;
         assert.ok(names.every(name => last.content.includes("saved " + name)));
         assert.match(last.content, /original/);
+        assert.match(last.content, /selected text/);
+        assert.doesNotMatch(JSON.stringify(req.messages), /unrelated undo|image_url|data:image/);
         return { content: "FINDINGS Check both formats", calls: [], finishReason: "stop" };
       }
       if (last.role === "tool") return { content: "Done", calls: [], finishReason: "stop" };
@@ -67,7 +69,8 @@ exports.run = async function () {
     assert.equal(panel.attachments.length, 1);
     assert.equal(panel.runs.size, 0);
     log("PASS oversized context retains attachments and costs no request");
-    panel.attachments = [];
+    panel.chat.notes = ["unrelated undo"];
+    panel.attachments = [{ kind: "paste", text: "selected text", lines: 1 }];
     await panel.onMessage(command);
     for (let i = 0; i < 600 && panel.runs.get(panel.chat.id); i++) await new Promise(r => setTimeout(r, 50));
     assert.equal(reviews, 1);
