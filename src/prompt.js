@@ -531,7 +531,6 @@ const CONTEXT = {
   openFile: (/** @type {string} */ file) => `(The file open in my editor, for reference: ${file}.)`,
   selected: (/** @type {string} */ file, /** @type {number} */ first, /** @type {number} */ last, /** @type {string} */ language,
     /** @type {string} */ text, /** @type {string} */ fence) => `(Selected in ${file}, lines ${first}–${last}:)\n${fence}${language}\n${text}\n${fence}`,
-  filtered: "A content filter interrupted the worker reply.",
   cutShort: "\n…(cut short)",
   /** Text you pasted that's long enough to go as a chip, and a text file you attached: whole, after your message. */
   pasted: (/** @type {number} */ lines, /** @type {string} */ text, /** @type {string} */ fence) =>
@@ -613,6 +612,7 @@ and ask what to change. Save it only once I say it's right.",
 
 /** Fixed model-facing instructions and boundary messages for delegated subagents (all first-person safe). */
 const SUBAGENT = {
+  filtered: "A content filter interrupted the worker reply.",
   omitted: (/** @type {number} */ count) => "\n\n…(" + count.toLocaleString("en-US") + " characters omitted)…\n\n",
   promptBudget: "Stopped before another Tool request because it could exceed the worker prompt budget.",
   toolFailure: "Some tool requests failed or were not run.",

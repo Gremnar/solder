@@ -102,7 +102,7 @@ function isWithinScope(fullPath, normalizedScope) {
 function scopesOverlap(listA, listB) {
   // Without a scoped host, relative and absolute paths cannot safely be
   // compared using the extension process's working directory.
-  if (new Set([...listA, ...listB].filter((p) => typeof p === "string").map((p) => path.isAbsolute(p))).size > 1) return true;
+  if (new Set([...(listA || []), ...(listB || [])].filter((p) => typeof p === "string").map((p) => path.isAbsolute(p))).size > 1) return true;
   const normA = (listA || []).filter((p) => typeof p === "string" && p.trim()).map(normalizeLockPath);
   const normB = (listB || []).filter((p) => typeof p === "string" && p.trim()).map(normalizeLockPath);
   if (!normA.length || !normB.length) return true;
@@ -224,7 +224,10 @@ function createSubagentTools(baseTools, opts) {
         await opts.onChange?.(change);
       };
       const exec = () => guard() || baseTools.run(name, args, { ...ctx, guard, onChange });
-      const res = opts.pathLock && locks.length ? await opts.pathLock.withPaths(locks, exec, ctx?.signal) : await exec();
+      const res = opts.pathLock && locks.length ? await opts.pathLock.withPaths(locks, exec, ctx?.signal).catch((error) => {
+        if (ctx?.signal?.aborted && error === ctx.signal.reason) return deny(TEXTS.notRunStopped, "Stopped");
+        throw error;
+      }) : await exec();
       if (mode === "edit" && res?.change?.path) {
         res.change.summary = res.summary || res.change.shown;
         if (!recorded) await onChange(res.change);
@@ -249,15 +252,24 @@ function clampReport(text, limit) {
 function observations(messages) {
   const results = messages.filter((m) => m.role === "tool").map((m) => m.meta || {});
   let failed = 0, limited = 0;
-  const rows = [];
-  let chars = 0;
+  /** @type {any[][]} */
+  const priority = [[], [], []];
   for (const meta of results) {
     const o = meta.observed || {};
-    if (meta.failed || meta.unread) failed++;
-    if (o.partial || o.clipped || o.resultCut || o.incomplete) limited++;
+    const problem = meta.failed || meta.unread;
+    const partial = o.partial || o.clipped || o.resultCut || o.incomplete;
+    if (problem) failed++;
+    if (partial) limited++;
+    priority[problem ? 0 : partial ? 1 : 2].push(meta);
+  }
+  const rows = [];
+  let chars = 0;
+  for (const group of priority) for (const meta of group) {
+    if (rows.length >= 24 || chars >= 4000) break;
     const row = SUBAGENT.observed(meta);
+    if (chars + row.length + 1 > 4000) continue;
     chars += row.length + 1;
-    if (chars <= 4000 && rows.length < 24) rows.push(row);
+    rows.push(row);
   }
   return { rows, total: results.length, failed, limited };
 }
@@ -343,19 +355,23 @@ async function runSubagent(opts) {
 
   const timeoutMs = opts.timeoutMs ?? SUBAGENT_TIMEOUT_MS;
   const deadline = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null;
+  // Keep the queue inside the same deadline. A slot with too little time left
+  // for a useful round goes directly to the next waiter, without a paid call.
+  const tooLate = () => timeoutMs > 0 && (deadline?.aborted || Date.now() - since >= timeoutMs - Math.min(60_000, timeoutMs / 2));
+  const cancelled = () => !opts.parentSignal?.aborted && tooLate()
+    ? { output: SUBAGENT.timeout(Math.round(timeoutMs / 1000)), summary: "Subagent " + role + " · queue timed out", failed: true, workerTokens: 0 }
+    : { output: SUBAGENT.stopped, summary: "Subagent " + role + " · stopped", failed: true, workerTokens: 0 };
   const signal = deadline && opts.parentSignal ? AbortSignal.any([deadline, opts.parentSignal]) : deadline || opts.parentSignal;
   let release;
   try {
     release = await opts.pool.acquire(lane, signal);
   } catch {
-    if (deadline?.aborted && !opts.parentSignal?.aborted) {
-      return { output: SUBAGENT.timeout(Math.round(timeoutMs / 1000)), summary: "Subagent " + role + " · queue timed out", failed: true };
-    }
-    return { output: SUBAGENT.stopped, summary: `Subagent ${role} · stopped`, failed: true };
+    return cancelled();
   }
 
   // Setup may throw too (including registration). Always return the slot.
   try {
+    if (signal?.aborted || tooLate()) return cancelled();
     /** @type {any[]} */
     const changes = [];
     let hitLimit = 0;
@@ -415,9 +431,7 @@ async function runSubagent(opts) {
     const stopChild = () => { try { childEngine?.stop?.(); } catch { /* ignore */ } };
     signal?.addEventListener("abort", stopChild, { once: true });
     try {
-      if (signal?.aborted) {
-        return { output: SUBAGENT.stopped, summary: `Subagent ${role} · stopped`, failed: true };
-      }
+      if (signal?.aborted || tooLate()) return cancelled();
       reportProgress("starting…");
       const prompt = lane === "assist" ? SUBAGENT.readAssist(role, task) : task;
       await childEngine.ask(childChat, prompt);

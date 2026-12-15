@@ -424,6 +424,14 @@ test("changes supports base branch diff, commit log, and line-range blame (and r
     assert.match(blame.output, /^1 \| [0-9a-f]{8} \| \d{4}-\d{2}-\d{2} \| Test Author \| line 1$/m);
     assert.match(blame.output, /^2 \| [0-9a-f]{8} \| \d{4}-\d{2}-\d{2} \| Test Author \| line 2 changed$/m);
 
+    assert.equal(blame.observed.clipped, false);
+    const tooMany = await tools.changes({ log: 51 }, AbortSignal.timeout(10_000));
+    assert.equal(tooMany.observed.clipped, true);
+    fs.writeFileSync(path.join(top, "app.js"), "change".repeat(6000));
+    const summary = await tools.changes({}, AbortSignal.timeout(10_000));
+    const diff = await tools.changes({ path: "app.js" }, AbortSignal.timeout(10_000));
+    assert.ok(summary.observed.clipped && diff.observed.clipped);
+
     // 5. blame without path & invalid/flag base refs fail cleanly
     await assert.rejects(tools.changes({ blame: true }, AbortSignal.timeout(10_000)), /blame needs a file path/);
     await assert.rejects(tools.changes({ base: "--no-index" }, AbortSignal.timeout(10_000)), /isn't a valid git/);
@@ -1013,4 +1021,33 @@ test("missing remove is accurate, unapproved delete is refused and exclusive-cre
     assert.ok(result.failed && !result.output.includes(top));
     assert.ok(result.output.includes(RESULTS.notWritable("new.txt")));
   } finally { fs.writeFileSync = write; vscodeStub.workspace.getConfiguration = old; done(); }
+});
+
+test("observed limits cover text matches, reference previews, unfinished docs, extracted text and diagnostics", async () => {
+  const { tools, top, done } = workspace("evidence");
+  const original = vscodeStub.languages.getDiagnostics;
+  try {
+    const many = Array.from({ length: 201 }, (_, i) => "a:" + i + ": hit");
+    assert.ok((await tools.textMatches("hit", undefined, many)).observed.clipped);
+    tools.wordMatches = async () => [];
+    tools.mayRead = () => false;
+    const full = path.join(top, "a.txt"), uri = vscodeStub.Uri.file(full);
+    const places = many.map((_, line) => ({ uri, range: { start: { line } } }));
+    const refs = await tools.references("hit", places);
+    assert.ok(refs.observed.clipped && refs.observed.incomplete);
+    tools.docsFolders = () => [{ path: top }];
+    tools.semantic = () => "";
+    tools.docsIndex = () => ({ setRoots() {}, walkedAt: () => 0,
+      refresh: async () => ({ files: 2, unfinished: true, truncated: true }), search: async () => [] });
+    const docs = await tools.searchDocs("test");
+    assert.ok(docs.observed.incomplete && docs.observed.clipped);
+    fs.writeFileSync(full, "example");
+    for (const filesOnly of [false, true]) {
+      const found = await tools.searchOffice(tools.resolve(full), "example", false, filesOnly);
+      assert.ok(found.observed.extracted);
+      assert.equal(found.observed.path, "a.txt");
+    }
+    vscodeStub.languages.getDiagnostics = () => [[uri, many.map(message => ({ severity: 0, message, range: { start: { line: 1, character: 1 } } }))]];
+    assert.ok((await tools.problems({})).observed.clipped);
+  } finally { vscodeStub.languages.getDiagnostics = original; done(); }
 });

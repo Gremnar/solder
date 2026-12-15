@@ -841,6 +841,7 @@ class WorkspaceTools {
     const name = plainName(String(args.name));
     /** @type {string[]} other places the name is declared, when none was given */
     let others = [];
+    let otherDefinitionsClipped = false;
     const fromIndex = !args.path;
     if (!args.path) {
       // No file given: VS Code's workspace symbols find where the name is declared.
@@ -853,12 +854,13 @@ class WorkspaceTools {
       if (!exact.length) return this.textFallback(name, find, signal);
       // Declared in several places: every definition (up to the cap), or the first's uses with the others named.
       if (exact.length > 1 && find === "definition") return this.definitions(name, exact.map((s) => s.location));
+      otherDefinitionsClipped = exact.length > MAX_DEFINITIONS + 1;
       if (exact.length > 1) others = exact.slice(1, 1 + MAX_DEFINITIONS).map((s) => `${this.shown(s.location.uri.fsPath)} ${s.location.range.start.line + 1}`);
       args = { ...args, path: exact[0].location.uri.fsPath, line: exact[0].location.range.start.line + 1 };
     }
     const file = this.resolve(args.path);
     if (fromIndex && !this.mayRead(file.full)) {
-      return { output: `${file.shown} ${args.line || 1} ${RESULTS.outsideNotShown}`, summary: `Looked up ${name}` };
+      return { observed: { incomplete: true }, output: `${file.shown} ${args.line || 1} ${RESULTS.outsideNotShown}`, summary: `Looked up ${name}` };
     }
     await this.mustBeFile(file, sameName);
     let document;
@@ -889,7 +891,7 @@ class WorkspaceTools {
     const found = locations(rawRefs);
     if (!found.length) return this.textFallback(name, find, signal);
     const uses = await this.references(name, found, signal, locations(rawDefs, true), document);
-    return others.length ? { ...uses, output: uses.output + "\n\n" + RESULTS.alsoDefined(name, others) } : uses;
+    return others.length ? { ...uses, observed: { ...uses.observed, clipped: otherDefinitionsClipped || uses.observed.clipped }, output: uses.output + "\n\n" + RESULTS.alsoDefined(name, others) } : uses;
   }
 
   /** A file the model may see without asking: in the workspace, this chat's scratch folder, a docs/skills folder, or an attached file (as read_file's approval). @param {string} full */
@@ -913,14 +915,15 @@ class WorkspaceTools {
   /** Definitions with their code (the whole symbol when VS Code knows its extent, capped). */
   async definitions(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found, /** @type {vscode.TextDocument | null} */ originDoc = null, /** @type {AbortSignal | undefined} */ signal = undefined) {
     const blocks = [];
+    const observed = { clipped: found.length > MAX_DEFINITIONS, incomplete: false };
     for (const place of found.slice(0, MAX_DEFINITIONS)) {
       const shown = this.shown(place.uri.fsPath);
-      if (place.uri.scheme !== "file") { blocks.push(`${shown} ${place.range.start.line + 1}`); continue; }
+      if (place.uri.scheme !== "file") { observed.incomplete = true; blocks.push(`${shown} ${place.range.start.line + 1}`); continue; }
       const sameOrigin = sameFileUri(place.uri, originDoc?.uri);
-      if (!sameOrigin && !this.mayRead(place.uri.fsPath)) { blocks.push(`${shown} ${place.range.start.line + 1} ` + RESULTS.outsideNotShown); continue; }
+      if (!sameOrigin && !this.mayRead(place.uri.fsPath)) { observed.incomplete = true; blocks.push(`${shown} ${place.range.start.line + 1} ` + RESULTS.outsideNotShown); continue; }
       let document = sameOrigin ? originDoc : null;
       if (!document) {
-        try { document = await vscode.workspace.openTextDocument(place.uri); } catch { blocks.push(`${shown} ${place.range.start.line + 1} ` + RESULTS.previewUnavailable); continue; }
+        try { document = await vscode.workspace.openTextDocument(place.uri); } catch { observed.incomplete = true; blocks.push(`${shown} ${place.range.start.line + 1} ` + RESULTS.previewUnavailable); continue; }
       }
       const extent = enclosing(await this.symbolsOf(document, signal), place.range.start.line) ?? place.range;
       const first = Math.min(extent.start.line, place.range.start.line);
@@ -935,9 +938,10 @@ class WorkspaceTools {
         lines.push(text);
         size += text.length + 1;
       }
+      observed.clipped ||= cut;
       blocks.push(`${shown} ${first + 1}–${last + 1}:\n${lines.join("\n")}` + (cut ? "\n" + RESULTS.definitionCut : ""));
     }
-    return { output: RESULTS.definitions(name, found.length) + "\n\n" + blocks.join("\n\n"),
+    return { observed, output: RESULTS.definitions(name, found.length) + "\n\n" + blocks.join("\n\n"),
       summary: `Definition of ${short(name)} · ${found.length === 1 ? this.shown(found[0].uri.fsPath) : found.length + " places"}` };
   }
 
@@ -968,6 +972,7 @@ class WorkspaceTools {
         if (defKeys.has(locationLineKey(uri, line))) declCount++;
       }
     }
+    const observed = { clipped: count > MAX_REFERENCES, incomplete: false };
     const labelHits = declCount > 0;
     const out = [];
     // Open only files that actually contribute to the first MAX_REFERENCES displayed preview lines.
@@ -983,6 +988,8 @@ class WorkspaceTools {
       for (const line of [...lineSet].sort((a, b) => a - b)) {
         if (out.length >= MAX_REFERENCES) break;
         const tag = labelHits ? (defKeys.has(locationLineKey(uri, line)) ? " [declaration]" : " [reference]") : "";
+        if (outside || !document || line >= document.lineCount) observed.incomplete = true;
+        else if (document.lineAt(line).text.trim().length > 200) observed.clipped = true;
         const text = outside ? RESULTS.outsideNotShown
           : (document && line < document.lineCount ? document.lineAt(line).text.trim().slice(0, 200) || RESULTS.previewUnavailable : RESULTS.previewUnavailable);
         out.push(`${this.shown(uri.fsPath)}:${line + 1}${tag}: ${text}`);
@@ -993,17 +1000,20 @@ class WorkspaceTools {
     const base = this.base();
     /** @type {string[]} */
     const allExtra = [];
-    for (const line of await this.wordMatches(name, signal).catch(() => [])) {
+    for (const line of await this.wordMatches(name, signal).catch(() => { observed.incomplete = true; return []; })) {
       const m = /^(.+?):(\d+):/.exec(line);
       if (!m || /\.(?:md|txt)$/i.test(m[1])) continue;
       const key = `${path.resolve(base, m[1]).toLowerCase()}:${m[2]}`;
       if (counted.has(key)) continue;
       const body = line.slice(m[0].length).trim();
+      observed.clipped ||= body.length > 200;
       allExtra.push(body.length > 200 ? m[0] + body.slice(0, 200) + "…" : m[0] + body);
     }
     const extra = allExtra.slice(0, MAX_EXTRA_MATCHES);
     const extraTail = allExtra.length > MAX_EXTRA_MATCHES ? "\n" + RESULTS.moreProblems(allExtra.length - MAX_EXTRA_MATCHES) : "";
-    return { output: RESULTS.references(name, count, files.size, declCount) + "\n" + out.join("\n")
+    observed.clipped ||= !!extraTail || count > out.length;
+    observed.incomplete ||= !!signal?.aborted;
+    return { observed, output: RESULTS.references(name, count, files.size, declCount) + "\n" + out.join("\n")
       + (count > out.length ? "\n" + RESULTS.referencesCapped(count - out.length) : "")
       + (extra.length ? "\n\n" + RESULTS.alsoText(name) + "\n" + extra.join("\n") + extraTail : ""),
       summary: `References to ${short(name)} · ${count} in ${files.size} file${files.size === 1 ? "" : "s"}` };
@@ -1040,7 +1050,7 @@ class WorkspaceTools {
     if (!lines.length) return { output: RESULTS.noHitsAtAll(name), summary: `${short(name)} · not found` };
     const more = lines.length > MAX_SEARCH_LINES;
     lines = lines.slice(0, MAX_SEARCH_LINES);
-    return { output: RESULTS.noLanguageHits(name) + "\n" + lines.join("\n") + (more ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : ""),
+    return { observed: { clipped: more }, output: RESULTS.noLanguageHits(name) + "\n" + lines.join("\n") + (more ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : ""),
       summary: `${short(name)} · ${lines.length}${more ? "+" : ""} text matches` };
   }
 
@@ -1104,6 +1114,7 @@ class WorkspaceTools {
     }
     if (!found.length) return null;
     const blocks = [];
+    const observed = { clipped: found.length > MAX_DEFINITIONS, incomplete: false };
     for (const { full, document, first, last } of found.slice(0, MAX_DEFINITIONS)) {
       const end = Math.min(last, first + MAX_DEFINITION_LINES - 1);
       const lines = [];
@@ -1115,9 +1126,10 @@ class WorkspaceTools {
         lines.push(text);
         size += text.length + 1;
       }
+      observed.clipped ||= cut;
       blocks.push(`${this.shown(full)} ${first + 1}–${last + 1}:\n${lines.join("\n")}` + (cut ? "\n" + RESULTS.definitionCut : ""));
     }
-    return { output: RESULTS.textDefinitions(name, found.length) + "\n\n" + blocks.join("\n\n"),
+    return { observed, output: RESULTS.textDefinitions(name, found.length) + "\n\n" + blocks.join("\n\n"),
       summary: `Definition of ${short(name)} · ${found.length === 1 ? this.shown(found[0].full) : found.length + " places"} (by text)` };
   }
 
@@ -1151,6 +1163,7 @@ class WorkspaceTools {
     // Literal, so a folder like app/[slug] isn't read as a pattern.
     const pathspec = ["--", spec && spec !== "." ? ":(literal)" + spec : "."];
     const where = target ? target.shown : (this.folder || "");
+    const observed = { path: where, clipped: false, incomplete: false };
     const [quiet, hasHead] = await Promise.all([
       quietFilters(git, top, signal),
       runGit(git, top, ["rev-parse", "--verify", "--quiet", "HEAD"], signal).then(() => true, () => false),
@@ -1170,6 +1183,7 @@ class WorkspaceTools {
     // Helper: cap a diff cleanly and list any remaining files omitted past MAX_DIFF_CHARS.
     const capDiff = (/** @type {string} */ diff) => {
       if (diff.length <= MAX_DIFF_CHARS) return diff;
+      observed.clipped = true;
       const shownPart = diff.slice(0, MAX_DIFF_CHARS);
       const shownHeaders = new Set([...shownPart.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]));
       const moreFiles = [...new Set([...diff.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]).filter((f) => !shownHeaders.has(f)))]
@@ -1182,7 +1196,7 @@ class WorkspaceTools {
     if (args.blame) {
       if (!target) throw new ToolError(RESULTS.blameNeedsPath);
       await this.mustBeFile(target);
-      if (!hasHead) return { output: RESULTS.noCommits, summary: `Blame ${target.shown} · no commits` };
+      if (!hasHead) return { observed, output: RESULTS.noCommits, summary: `Blame ${target.shown} · no commits` };
       const start = Math.max(1, Math.trunc(Number(args.start_line) || 1));
       const requestedEnd = Number(args.end_line) ? Math.max(start, Math.trunc(Number(args.end_line))) : start + MAX_BLAME_LINES - 1;
       const capped = requestedEnd - start + 1 > MAX_BLAME_LINES;
@@ -1191,23 +1205,25 @@ class WorkspaceTools {
       const raw = await runGit(git, top, ["blame", "--porcelain", `-L${start},${end}`, "--", rel], signal, quiet).catch(fail);
       let out = formatBlame(raw);
       const count = out ? out.split("\n").length : 0;
+      observed.clipped = out.length > MAX_DIFF_CHARS || capped || (!args.end_line && count >= MAX_BLAME_LINES);
       if (out.length > MAX_DIFF_CHARS) out = out.slice(0, MAX_DIFF_CHARS) + "\n" + TEXTS.resultCut(out.length - MAX_DIFF_CHARS);
       if (capped || (!args.end_line && count >= MAX_BLAME_LINES)) out += "\n\n" + RESULTS.blameCapped(MAX_BLAME_LINES);
-      return { output: out || RESULTS.noChanges(where), summary: `Blame ${target.shown} · lines ${start}–${start + Math.max(0, count - 1)}` };
+      return { observed, output: out || RESULTS.noChanges(where), summary: `Blame ${target.shown} · lines ${start}–${start + Math.max(0, count - 1)}` };
     }
 
     // Mode 2: git log (last N commits, optionally scoped to path and/or since base).
     if (args.log !== undefined && args.log !== null) {
       const count = Math.min(MAX_LOG_COMMITS, Math.max(1, Math.trunc(Number(args.log) || 10)));
-      if (!hasHead) return { output: RESULTS.noCommits, summary: "Git log · no commits" };
+      if (!hasHead) return { observed, output: RESULTS.noCommits, summary: "Git log · no commits" };
       const base = args.base ? await resolveRef(args.base) : "";
       const rev = base ? `${base}..HEAD` : "HEAD";
       const logArgs = ["log", `-n${count}`, "--date=short", "--format=%h %ad %an — %s", ...(count <= 10 ? ["--stat"] : []), rev, ...pathspec];
       let out = (await runGit(git, top, logArgs, signal, quiet).catch(fail)).trim();
-      if (!out) return { output: RESULTS.noLog(where, base), summary: "Git log · none" };
+      if (!out) return { observed, output: RESULTS.noLog(where, base), summary: "Git log · none" };
       if (out.length > MAX_DIFF_CHARS) out = out.slice(0, MAX_DIFF_CHARS) + "\n" + TEXTS.resultCut(out.length - MAX_DIFF_CHARS);
+      observed.clipped = out.length > MAX_DIFF_CHARS || Number(args.log) > MAX_LOG_COMMITS;
       const shownCommits = out.split("\n").filter((line) => /^[0-9a-f]{6,} \d{4}-\d{2}-\d{2} /.test(line)).length || count;
-      return { output: out, summary: `Git log · ${shownCommits} commit${shownCommits === 1 ? "" : "s"}${where ? ` · ${where}` : ""}${base ? ` since ${base}` : ""}` };
+      return { observed, output: out, summary: `Git log · ${shownCommits} commit${shownCommits === 1 ? "" : "s"}${where ? ` · ${where}` : ""}${base ? ` since ${base}` : ""}` };
     }
 
     // Mode 3: diff against a base ref (e.g. main for PR self-review), from merge-base to working tree.
@@ -1218,41 +1234,44 @@ class WorkspaceTools {
         : base;
       const unsaved = vscode.workspace.textDocuments
         .filter((doc) => doc.isDirty && doc.uri.scheme === "file" && within(doc.uri.fsPath, scope)).map((doc) => this.shown(doc.uri.fsPath));
+      observed.incomplete = unsaved.length > 0;
       const tail = unsaved.length ? "\n\n" + RESULTS.unsaved(unsaved) : "";
       const [numstat, rawDiff, commitsRaw, statusRaw] = await Promise.all([
         runGit(git, top, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", compare, ...pathspec], signal, quiet).catch(fail),
         runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", compare, ...pathspec], signal, quiet).catch(fail),
-        hasHead ? runGit(git, top, ["log", "--oneline", "-n20", `${compare}..HEAD`, ...pathspec], signal, quiet).catch(() => "") : Promise.resolve(""),
-        runGit(git, top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ...pathspec], signal, quiet).catch(() => ""),
+        hasHead ? runGit(git, top, ["log", "--oneline", "-n20", `${compare}..HEAD`, ...pathspec], signal, quiet).catch(() => { observed.incomplete = true; return ""; }) : Promise.resolve(""),
+        runGit(git, top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ...pathspec], signal, quiet).catch(() => { observed.incomplete = true; return ""; }),
       ]);
       const diff = withoutSignatureLines(rawDiff);
       const fresh = parseStatus(statusRaw).filter((e) => e.state === "new").map((e) => this.shown(fullOf(e.path)));
       const statPairs = parseNumstat(numstat);
       if (!statPairs.length && !fresh.length) {
-        return { output: RESULTS.noBaseChanges(base, where) + tail, summary: `Changes vs ${base} · none` };
+        return { observed, output: RESULTS.noBaseChanges(base, where) + tail, summary: `Changes vs ${base} · none` };
       }
       if (!target) {
         const lines = statPairs.slice(0, MAX_CHANGED).map(([file, count]) => `${this.shown(fullOf(file))} · ${count}`);
         for (const f of fresh) if (lines.length < MAX_CHANGED) lines.push(`${f} · new`);
         const total = statPairs.length + fresh.length;
+        observed.clipped = total > MAX_CHANGED || diff.length > INLINE_DIFF_CHARS || commitsRaw.trim().split("\n").length >= 20;
         const commits = commitsRaw.trim() ? `\n\nCommits since ${base}:\n${commitsRaw.trim()}` : "";
         const inline = diff.trim() && diff.length <= INLINE_DIFF_CHARS ? "\n\n" + diff.trim() : "";
-        return {
+        return { observed,
           output: RESULTS.baseChanges(base, total, !!inline) + "\n" + lines.join("\n")
             + (total > MAX_CHANGED ? "\n" + RESULTS.changedCapped(total - MAX_CHANGED) : "") + commits + inline + tail,
           summary: `Changes vs ${base} · ${total} file${total === 1 ? "" : "s"}`,
         };
       }
       const parts = [capDiff(diff).trim(), fresh.length ? RESULTS.newFiles(fresh) : ""].filter(Boolean);
-      return { output: (parts.join("\n\n") || RESULTS.noBaseChanges(base, where)) + tail,
+      return { observed, output: (parts.join("\n\n") || RESULTS.noBaseChanges(base, where)) + tail,
         summary: `Changes in ${target.shown} vs ${base}` };
     }
 
     const entries = parseStatus(await runGit(git, top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ...pathspec], signal, quiet).catch(fail));
     const unsaved = vscode.workspace.textDocuments
       .filter((doc) => doc.isDirty && doc.uri.scheme === "file" && within(doc.uri.fsPath, scope)).map((doc) => this.shown(doc.uri.fsPath));
+    observed.incomplete = unsaved.length > 0;
     const tail = (unsaved.length ? "\n\n" + RESULTS.unsaved(unsaved) : "") + (hasHead ? "" : "\n\n" + RESULTS.noCommits);
-    if (!entries.length) return { output: RESULTS.noChanges(where) + tail, summary: "Changes · none" };
+    if (!entries.length) return { observed, output: RESULTS.noChanges(where) + tail, summary: "Changes · none" };
     const fresh = entries.filter((entry) => entry.state === "new").map((entry) => this.shown(fullOf(entry.path)));
     const hasTracked = entries.some((entry) => entry.state !== "new");
     if (!target) {
@@ -1261,8 +1280,8 @@ class WorkspaceTools {
       let diff = "";
       if (hasHead && hasTracked) {
         const [numstat, rawDiff] = await Promise.all([
-          runGit(git, top, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", "HEAD", ...pathspec], signal, quiet).catch(() => ""),
-          runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(() => ""),
+          runGit(git, top, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", "HEAD", ...pathspec], signal, quiet).catch(() => { observed.incomplete = true; return ""; }),
+          runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(() => { observed.incomplete = true; return ""; }),
         ]);
         for (const [file, count] of parseNumstat(numstat)) counts.set(file, count);
         diff = withoutSignatureLines(rawDiff);
@@ -1270,13 +1289,14 @@ class WorkspaceTools {
       const lines = entries.slice(0, MAX_CHANGED).map((entry) =>
         `${this.shown(fullOf(entry.path))} · ${entry.label}${counts.has(entry.path) ? " · " + counts.get(entry.path) : ""}`);
       const inline = diff.trim() && diff.length <= INLINE_DIFF_CHARS ? "\n\n" + diff.trim() : "";
-      return { output: RESULTS.changedFiles(entries.length, !!inline) + "\n" + lines.join("\n")
+      observed.clipped = entries.length > MAX_CHANGED || diff.length > INLINE_DIFF_CHARS;
+      return { observed, output: RESULTS.changedFiles(entries.length, !!inline) + "\n" + lines.join("\n")
         + (entries.length > MAX_CHANGED ? "\n" + RESULTS.changedCapped(entries.length - MAX_CHANGED) : "") + inline + tail,
         summary: `Changes · ${entries.length} file${entries.length === 1 ? "" : "s"}` };
     }
     const diff = capDiff(hasHead && hasTracked ? withoutSignatureLines(await runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(fail)) : "");
     const parts = [diff.trim(), fresh.length ? RESULTS.newFiles(fresh) : ""].filter(Boolean);
-    return { output: (parts.join("\n\n") || RESULTS.noChanges(where)) + tail,
+    return { observed, output: (parts.join("\n\n") || RESULTS.noChanges(where)) + tail,
       summary: `Changes in ${target.shown} · ${entries.length} file${entries.length === 1 ? "" : "s"}` };
   }
 
@@ -1348,13 +1368,13 @@ class WorkspaceTools {
       const lines = own ? outlineLines(own) : [];
       if (!lines.length) return { output: RESULTS.noOutline(file.shown, document.lineCount), summary: `Outline of ${file.shown} · none` };
       const first = lines.slice(0, MAX_OUTLINE);
-      return { output: RESULTS.textOutlineHead(file.shown, document.lineCount) + "\n" + first.join("\n")
+      return { observed: { path: file.shown, clipped: first.length < lines.length }, output: RESULTS.textOutlineHead(file.shown, document.lineCount) + "\n" + first.join("\n")
         + (lines.length > first.length ? "\n" + RESULTS.outlineCapped(lines.length - first.length) : ""),
         summary: `Outline of ${file.shown} · ${lines.length} entr${lines.length === 1 ? "y" : "ies"} (by text)` };
     }
     const shown = entries.slice(0, MAX_OUTLINE);
     const more = entries.length - shown.length;
-    return { output: RESULTS.outlineHead(file.shown, document.lineCount) + "\n" + shown.join("\n")
+    return { observed: { path: file.shown, clipped: more > 0 }, output: RESULTS.outlineHead(file.shown, document.lineCount) + "\n" + shown.join("\n")
       + (more > 0 ? "\n" + RESULTS.outlineCapped(more) : ""),
       summary: `Outline of ${file.shown} · ${entries.length} entr${entries.length === 1 ? "y" : "ies"}` };
   }
@@ -1818,11 +1838,12 @@ class WorkspaceTools {
     if (near) this.onDocsLog?.(near.kept ? `docs search by meaning · best similarity ${near.best.toFixed(3)} · ${near.kept} at or above the floor (${near.floor})`
       : `docs search by meaning · best similarity ${near.best.toFixed(3)}, below the floor (${near.floor}): keywords only`);
     if (near && !near.kept) meaning = null;
+    const observed = { incomplete: !!state.unfinished, clipped: !!state.truncated };
     const notes = [state.unfinished ? RESULTS.docsBuilding(state.files) : "", state.truncated ? RESULTS.docsTruncated : ""].filter(Boolean);
-    if (!hits.length) return { output: [RESULTS.docsNoMatches(query), ...notes].join("\n\n"), summary: `Searched docs for "${short(query)}" · no matches` };
+    if (!hits.length) return { observed, output: [RESULTS.docsNoMatches(query), ...notes].join("\n\n"), summary: `Searched docs for "${short(query)}" · no matches` };
     const vague = meaning ? null : loose(hits, query);
     const lines = hits.map((hit) => `${hit.path} · ${hit.location}${hit.heading ? ` · ${hit.heading}` : ""}\n  ${hit.excerpt}`);
-    return { output: RESULTS.docsHits(query, hits.length) + "\n\n" + lines.join("\n\n")
+    return { observed, output: RESULTS.docsHits(query, hits.length) + "\n\n" + lines.join("\n\n")
       + (vague ? "\n\n" + RESULTS.docsLoose(vague.best, vague.of) : "") + (notes.length ? "\n\n" + notes.join("\n") : ""),
       summary: `Searched docs for "${short(query)}" · ${hits.length} passage${hits.length === 1 ? "" : "s"}` };
   }
@@ -1859,13 +1880,14 @@ class WorkspaceTools {
     const text = await documentText(file.full, { offload: true, signal }).catch(() => null);
     if (text === null) throw new ToolError(RESULTS.notText(file.shown));
     const lines = await this.searchInJs(path.dirname(file.full), query, regex, undefined, false, { count: filesOnly, signal, text: { file: file.full, text } });
-    if (!lines.length) return { output: RESULTS.noMatches(query, file.shown), summary: `Searched "${short(query)}" · no matches` };
+    const observed = { path: file.shown, extracted: true, incomplete: !!signal?.aborted };
+    if (!lines.length) return { observed, output: RESULTS.noMatches(query, file.shown), summary: `Searched "${short(query)}" · no matches` };
     if (filesOnly) {
       const cut = lines[0].lastIndexOf(":");
-      return { output: `${lines[0].slice(0, cut)} (${lines[0].slice(cut + 1)})`, summary: `Searched "${short(query)}" · 1 file` };
+      return { observed, output: `${lines[0].slice(0, cut)} (${lines[0].slice(cut + 1)})`, summary: `Searched "${short(query)}" · 1 file` };
     }
     const more = lines.length > MAX_SEARCH_LINES;
-    return { observed: { path: file.shown, clipped: more }, output: lines.slice(0, MAX_SEARCH_LINES).join("\n") + (more ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : ""),
+    return { observed: { ...observed, clipped: more }, output: lines.slice(0, MAX_SEARCH_LINES).join("\n") + (more ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : ""),
       summary: `Searched "${short(query)}" · ${more ? MAX_SEARCH_LINES + "+" : lines.length} lines` };
   }
 
@@ -2254,8 +2276,8 @@ class WorkspaceTools {
       // A clean file reports nothing (VS Code says nothing when an empty list stays empty), so silence is
       // "no problems" only where this kind of file does get checked.
       if (!wasOpen && !heard && !list[0][1].length) {
-        if (!tab) return { output: RESULTS.notChecked(file.shown), summary: `Problems · ${file.shown} not checked` };
-        if (!this._diagnosed.has(doc.languageId)) return { output: RESULTS.notReported(file.shown), summary: `Problems · ${file.shown} maybe not checked` };
+        if (!tab) return { observed: { path: file.shown, incomplete: true }, output: RESULTS.notChecked(file.shown), summary: `Problems · ${file.shown} not checked` };
+        if (!this._diagnosed.has(doc.languageId)) return { observed: { path: file.shown, incomplete: true }, output: RESULTS.notReported(file.shown), summary: `Problems · ${file.shown} maybe not checked` };
       }
     } else {
       list = vscode.languages.getDiagnostics().filter(([uri]) => uri?.scheme === "file");
@@ -2276,7 +2298,7 @@ class WorkspaceTools {
     const errors = items.filter((item) => item.severity === vscode.DiagnosticSeverity.Error).length;
     if (!items.length) return { output: RESULTS.noProblems(args.path || ""), summary: "Problems · none" };
     const shown = items.slice(0, 100).map((item) => item.line);
-    return { output: shown.join("\n") + (items.length > 100 ? "\n\n" + RESULTS.moreProblems(items.length - 100) : ""),
+    return { observed: { clipped: items.length > 100 }, output: shown.join("\n") + (items.length > 100 ? "\n\n" + RESULTS.moreProblems(items.length - 100) : ""),
       summary: `Problems · ${errors} error${errors === 1 ? "" : "s"}, ${items.length - errors} warning${items.length - errors === 1 ? "" : "s"}` };
   }
 

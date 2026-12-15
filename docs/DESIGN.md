@@ -90,6 +90,16 @@ Details that matter:
 - **Undo.** Before the first change a step makes to a file, keep its text (in memory and in `globalStorageUri/backups`). The step's **Undo** restores it. **Review** opens `vscode.diff(backup, current)`. VS Code's own Ctrl+Z also works, because edits go through the editor.
 - **Paths.** Everything resolves against the workspace folder. Writes outside it ask first. Reads outside it are allowed but shown in the step line.
 
+## Delegated work
+
+A Tool chat can delegate independent parts of a broad review or an edit. One to three known files normally stay in the parent. Workers get a separate conversation and cannot delegate again. A read scout uses the allowed Assist twin or another allowed Assist model when available. Without one it runs on Tool, which may incur a charge. A failed Assist request stays on Assist. Edit workers always use Tool and own explicit paths. Both the directory entry and its resolved target must be inside the same grant. An action needing approval goes back to the parent.
+
+Each window admits up to four Assist and three Tool workers in FIFO order, separate from the chat limit. The four-minute deadline includes queue time. A worker with a minute or less remaining at admission gives the slot back without starting. Scouts have 12 rounds and editors 18. A round can contain multiple calls. Each Tool worker checks an estimated 250,000 cumulative prompt tokens before sending and reconciles estimates with reported use. This is a per-worker guard. Parallel and repeated batches can exceed that amount in one turn. The parent reserves room for each 14,000-character report and counts child usage without increasing its own context gauge.
+
+The parent records each committed change as it arrives and settles calls in request order. A failed checkpoint stops further work and the parent drains operations already dispatched. A second window keeps a live batch intact when saving metadata. After a host exits, unaccounted calls have unknown outcomes. Inspect their files before continuing. Undo rechecks the original resolved targets and stops on unexpected changes. Shared backups remain subject to the storage limit. A stale clean editor must catch up or be reloaded by the user before a write.
+
+The report separates the worker's own conclusions from observed tool returns. Up to 24 observations fit within 4,000 characters. Failed and partial calls take priority, with an omission count when rows do not fit. A partial range shows what came back, without claiming comprehension or complete coverage.
+
 ## Context the model gets
 
 - **System prompt:** a short set of rules (draft below), then:

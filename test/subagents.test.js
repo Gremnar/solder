@@ -785,3 +785,98 @@ test("metadata saves preserve running calls and only an abandoned snapshot gets 
     }
   }
 });
+
+test("a filtered reply never promotes partial prose on either worker lane", async () => {
+  for (const assist of [false, true]) {
+    const result = await scriptedChild(() => {}, {
+      args: { role: "Scout", task: "Check" }, assistModel: assist ? "assist-a" : "",
+      createEngine: ({ onEvent }) => new Engine({
+        client: { reply: async () => ({ content: "Filtered partial prose", calls: [], finishReason: "content_filter" }) },
+        host: { save: async () => {}, systemPrompt: async () => "test", assistContext: async () => ({ workspace: ROOT }) },
+        settings: () => ({ model: "model-a", assistModels: ["assist-a"], isSubagent: true, readOnly: true, compactAt: 100000, maxRounds: 2 }),
+        onEvent,
+      }),
+    });
+    assert.equal(result.failed, true);
+    assert.match(result.output, /Incomplete: A content filter/);
+    assert.doesNotMatch(result.output, /Filtered partial prose/);
+  }
+});
+
+test("an expiring queue grant costs no request and releases its slot, and a cancelled path wait returns Stopped", async () => {
+  const pool = new SubagentPool({ toolLimit: 1 });
+  const realNow = Date.now, clock = realNow();
+  const release = await pool.acquire("tool");
+  try {
+    Date.now = () => clock;
+    const queued = scriptedChild(() => assert.fail(), { pool, timeoutMs: 1000, createEngine: () => assert.fail() });
+    Date.now = () => clock + 960;
+    release();
+    const expired = await queued;
+    assert.equal(expired.failed, true);
+    assert.match(expired.summary, /queue timed out/);
+    assert.equal(expired.workerTokens, 0);
+    assert.equal(pool.tool.active, 0);
+  } finally { Date.now = realNow; }
+  const pathLock = new PathLock(), gate = Promise.withResolvers(), cancel = new AbortController();
+  const held = pathLock.withPaths([ROOT], () => gate.promise);
+  const child = createSubagentTools(makeFakeTools(), { mode: "edit", normalizedScope: [ROOT.toLowerCase()], pathLock });
+  const work = child.run("write_file", { path: "a" }, { signal: cancel.signal });
+  cancel.abort();
+  const refused = await work;
+  gate.resolve(); await held;
+  assert.equal(refused.output, TEXTS.notRunStopped);
+  assert.equal(scopesOverlap(null, ["a"]), true);
+});
+
+test("a short first result admits the next scout and all launched calls keep ignored-argument feedback", async () => {
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  const gates = Array.from({ length: 5 }, () => Promise.withResolvers());
+  const launched = [];
+  let n = 0;
+  const engine = new Engine({
+    settings: () => ({ model: "model-a", maxRounds: 3, compactAt: 100000 }), onEvent() {},
+    client: { reply: async () => n++ ? { content: "done", calls: [] } : {
+      content: "", usage: { prompt_tokens: 50000 }, calls: gates.map((_g, i) => ({ id: "c" + i,
+        name: "delegate", arguments: JSON.stringify({ role: String(i), task: "Read " + i, deep: true }) }))
+    } },
+    host: { systemPrompt: async () => "test", save: async () => {}, needsApproval: () => null,
+      runTool: async (_name, args) => {
+        const index = Number(args.role);
+        launched.push(index);
+        await gates[index].promise;
+        return { output: "ok", summary: args.role };
+      } }
+  });
+  const work = engine.ask(chat, "Check");
+  try {
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(launched, [0, 1, 2]);
+    gates[0].resolve();
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(launched, [0, 1, 2, 3]);
+  } finally {
+    for (const gate of gates) gate.resolve();
+    await work;
+  }
+  const results = chat.messages.filter(m => m.role === "tool");
+  assert.equal(results.length, gates.length);
+  for (const result of results) assert.match(result.content, /deep/);
+});
+
+test("bounded worker evidence gives late failures and clipped results priority over complete reads", async () => {
+  const result = await scriptedChild(() => {}, {
+    createEngine: () => ({ ask: async chat => {
+      for (let i = 0; i < 26; i++) chat.messages.push({ role: "tool", meta: { name: "read_file", summary: "ok" } });
+      chat.messages.push({ role: "tool", meta: { name: "symbols", observed: { clipped: true } } });
+      chat.messages.push({ role: "tool", meta: { name: "problems", failed: true } });
+      chat.messages.push({ role: "assistant", content: "Checked." });
+    } }),
+  });
+  assert.equal(result.failed, true);
+  assert.match(result.output, /problems failed/);
+  assert.match(result.output, /symbols.*clipped/);
+  assert.match(result.output, /4 results omitted/);
+  assert.ok(result.output.length <= MAX_REPORT_CHARS);
+});

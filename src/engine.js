@@ -534,6 +534,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
           finish: reply.finishReason || "", calls: reply.calls.length });
+        if (settings.isSubagent && reply.finishReason === "content_filter") throw new Error(SUBAGENT.filtered);
         assistant = { role: "assistant", content: reply.content };
         if (reply.calls.length) {
           const used = new Set(chat.messages.flatMap((m) => (m.tool_calls || []).map((/** @type {any} */ c) => c.id)));
@@ -647,6 +648,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const parsed = parseReply(reply.content, { cutOff: reply.finishReason === "length" });
     this.emit({ type: "reply", chat: chat.id, model, ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
       completion: reply.usage?.completion_tokens || 0, finish: reply.finishReason || "", calls: parsed.calls.length });
+    if (settings.isSubagent && reply.finishReason === "content_filter") throw new Error(SUBAGENT.filtered);
     /** @type {Stored} */
     const assistant = { role: "assistant", content: parsed.visible, meta: { lane: "assist", raw: reply.content } };
     if (parsed.calls.length) assistant.tool_calls = assistCalls(chat, parsed.calls);
@@ -804,6 +806,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (ahead.has(index) && (skip || name === "delegate")) {
           // A launched worker owns a real result even if Stop, policy or the budget changed.
           seen.add(fingerprint(name, parsed.args));
+          if (!skip && together(index)) startAhead(index);
+          this.emit({ type: "running", chat: chat.id, id: call.id, label });
           result = await /** @type {Promise<ToolResult>} */ (ahead.get(index));
         } else if (skip) {
           result = { output: skip, summary: "Not run: " + label, failed: true };
@@ -851,8 +855,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (started || together(index)) startAhead(index);
           if (started) this.emit({ type: "running", chat: chat.id, id: call.id, label }); // the one now waited for
           result = await work;
-          // Arguments the tool doesn't take were left out: said once, so the next call can drop or rename them.
-          if (parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
           if (/** @type {any} */ (result).declined && !signal.aborted) {
             // A no from you stops everything after it, a read you declined as much as a change.
             skip = TEXTS.notRun;
@@ -870,6 +872,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (name === "edit_file" || name === "write_file") failedFiles.add(pathKey(parsed.args.path) || ANY_FILE);
           else skip = TEXTS.notRun;
         }
+        if (ahead.has(index) && parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
         // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
         reconcile(index, result);
         const output = capped(result.output, resultCap);
