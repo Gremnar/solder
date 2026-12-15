@@ -2540,21 +2540,27 @@ class WorkspaceTools {
     const blocked = ctx.guard?.();
     if (blocked) return blocked;
     const change = { path: target.full, shown: target.shown, backup, removed: true, folder, targets: [realPath(target.full)] };
+    const stamp = () => this.targetStamp([target.full], true, true);
+    const before = stamp();
+    const partial = () => !fs.existsSync(target.full) || before.includes("tree-truncated:") || stamp() !== before;
+    const recordFailure = async () => {
+      Object.assign(change, { uncertain: true });
+      await ctx.onChange?.(change);
+      return { failed: true, change, output: TEXTS.recovered, summary: "Check removal: " + target.shown };
+    };
     try {
       await vscode.workspace.fs.delete(target.uri, { recursive: true, useTrash: true });
     } catch {
-      if (!fs.existsSync(target.full)) {
-        await ctx.onChange?.(change);
-        return { failed: true, change, output: TEXTS.recovered, summary: "Check removal: " + target.shown };
-      }
+      // A recursive delete can fail after removing some children. A surviving
+      // root alone never authorizes a second, permanent attempt.
+      if (partial()) return recordFailure();
       if (!backup) throw new ToolError(RESULTS.removeNoTrash(target.shown));
       const retryBlocked = ctx.guard?.();
       if (retryBlocked) return retryBlocked;
       try { await vscode.workspace.fs.delete(target.uri, { recursive: true, useTrash: false }); }
       catch (error) {
-        if (fs.existsSync(target.full)) throw error;
-        await ctx.onChange?.(change);
-        return { failed: true, change, output: TEXTS.recovered, summary: "Check removal: " + target.shown };
+        if (partial()) return recordFailure();
+        throw error;
       }
     }
     await ctx.onChange?.(change);
@@ -2621,6 +2627,10 @@ class WorkspaceTools {
    * @param {any} change @param {{force?: boolean, confirmed?: string}} [options]
    */
   async undo(change, { force = false, confirmed } = {}) {
+    if (change.removed && change.uncertain && fs.existsSync(change.path)) {
+      const note = change.backup && fs.existsSync(change.backup) ? " Recover missing items from the backup using Review." : " No backup is available.";
+      throw new Error("Removal was interrupted. Existing items were left in place." + note);
+    }
     if (this.redirected(change)) throw new Error("The path now points somewhere else. Check the original target before undoing.");
     const stamp = confirmed ?? this.undoStamp(change);
     const verify = () => {
@@ -2702,22 +2712,17 @@ class WorkspaceTools {
     return path.join(this.context.globalStorageUri.fsPath, "backups");
   }
 
-  /** A chat was deleted: its backups go too (its steps can't be undone any more). @param {string} chatId */
+  /** A different window can still be writing the deleted chat. Its changes
+   * (and saved forks) share this folder until normal size-based pruning.
+   * @param {string} chatId */
   removeBackups(chatId) {
     if (!/^[\w-]+$/.test(chatId)) return;
-    const folder = path.join(this.backupsRoot(), chatId);
-    // Forks and conflict copies can still point here. Keep shared backups under
-    // normal size-based pruning, also when a retained chat cannot be checked.
-    const chats = path.join(this.context.globalStorageUri.fsPath, "chats");
-    if (fs.existsSync(chats)) {
-      const prefix = JSON.stringify(folder + path.sep).slice(1, -1);
-      try {
-        for (const name of fs.readdirSync(chats)) {
-          if (/\.(json|tmp)$/.test(name) && fs.readFileSync(path.join(chats, name), "utf8").includes(prefix)) return;
-        }
-      } catch { return; }
+    if (fs.existsSync(path.join(this.context.globalStorageUri.fsPath, "chats"))) {
+      this.pruneSoon();
+      return;
     }
-    fs.rmSync(folder, { recursive: true, force: true });
+    // Standalone tools without a shared chat store.
+    fs.rmSync(path.join(this.backupsRoot(), chatId), { recursive: true, force: true });
   }
 
   /** Prune soon, but not on every backup: at most once a minute, after the step. */
@@ -2763,6 +2768,11 @@ class WorkspaceTools {
 
   /** VS Code's diff: before the step ↔ the file now. */
   async review(/** @type {any} */ change) {
+    if (change.removed && change.uncertain && change.backup) {
+      if (!fs.existsSync(change.backup)) throw new Error(BACKUP_GONE);
+      await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(change.backup));
+      return;
+    }
     const now = vscode.Uri.file(change.path);
     const before = change.backup ? vscode.Uri.file(change.backup) : vscode.Uri.parse("untitled:" + path.basename(change.path) + " (new)");
     await vscode.commands.executeCommand("vscode.diff", before, now, `${change.shown} (before ↔ after Solder's step)`, { preview: true });

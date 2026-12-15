@@ -871,3 +871,64 @@ test("Stop while checking a missing file or a stale editor causes no side effect
     assert.equal(fs.readFileSync(file, "utf8"), "USER SAVED");
   } finally { vscodeStub.workspace.applyEdit = apply; done(); }
 });
+
+test("partial trash or permanent deletion records the backup once and never replaces a survivor", async () => {
+  const { ChatStore } = require("../src/store.js");
+  for (const trash of [true, false]) {
+    const { top, tools, done } = workspace("partial");
+    const remove = vscodeStub.workspace.fs.delete;
+    try {
+      const folder = path.join(top, "d");
+      fs.mkdirSync(folder);
+      fs.writeFileSync(path.join(folder, "a"), "old");
+      fs.writeFileSync(path.join(folder, "b"), "kept");
+      const dir = path.join(top, ".store");
+      const store = new ChatStore(dir);
+      let attempts = 0;
+      vscodeStub.workspace.fs.delete = async (_uri, opts) => {
+        attempts++;
+        if (trash === opts.useTrash) {
+          fs.unlinkSync(path.join(folder, "a"));
+          fs.writeFileSync(path.join(folder, "b"), "USER");
+        }
+        throw new Error("locked");
+      };
+      const messages = [];
+      const result = await tools.run("remove_item", { path: folder }, { chat, onChange: async (change) => {
+        messages.push({ role: "tool", meta: { change } });
+        await store.save({ ...chat, messages });
+      } });
+      assert.equal(attempts, trash ? 1 : 2);
+      assert.ok(result.failed && result.change.uncertain);
+      assert.equal(messages.length, 1);
+      const change = new ChatStore(dir).load(chat.id).messages[0].meta.change;
+      assert.equal(fs.readFileSync(path.join(change.backup, "a"), "utf8"), "old");
+      await assert.rejects(tools.undo(change, { force: true }), /Recover missing items/);
+      assert.equal(fs.readFileSync(path.join(folder, "b"), "utf8"), "USER");
+    } finally { vscodeStub.workspace.fs.delete = remove; done(); }
+  }
+});
+
+test("another store deleting the chat cannot remove the backup of an outstanding worker", async () => {
+  const { ChatStore } = require("../src/store.js");
+  const { top, tools, done } = workspace("other-window");
+  try {
+    const dir = path.join(top, ".store"), owner = new ChatStore(dir), other = new ChatStore(dir);
+    const parent = { id: "parent", messages: [{ role: "user", content: "Change" }] };
+    const file = path.join(top, "a.txt");
+    fs.writeFileSync(file, "before");
+    tools.problemsAfter = async () => ({ text: "", summary: "" });
+    const worker = { id: "worker", backupChatId: parent.id };
+    const { change } = await tools.writeFile({ path: file, content: "after" }, worker);
+    parent.messages.push({ role: "assistant", meta: { pendingChanges: { 0: [change] } } });
+    await owner.save(parent);
+    assert.ok(other.load(parent.id));
+    other.remove(parent.id);
+    tools.removeBackups(parent.id);
+    assert.ok(fs.existsSync(change.backup));
+    parent.messages.push({ role: "tool", meta: { changes: [change] } });
+    await owner.save(parent);
+    await tools.undo(new ChatStore(dir).load(parent.id).messages.at(-1).meta.changes[0]);
+    assert.equal(fs.readFileSync(file, "utf8"), "before");
+  } finally { done(); }
+});

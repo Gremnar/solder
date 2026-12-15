@@ -3651,6 +3651,11 @@ class SolderPanel {
     }
     const change = message.meta?.change;
     if (!change) return;
+    if (change.removed && change.uncertain && change.backup && fs.existsSync(change.path)) {
+      const pick = await vscode.window.showWarningMessage("Removal was interrupted. Restore missing items from the backup to keep surviving files.", "Show backup");
+      if (pick) await this.tools.review(change);
+      return;
+    }
     const status = this.tools.undoStatus(change);
     const confirmed = status ? this.tools.undoStamp(change) : undefined;
     let force = false;
