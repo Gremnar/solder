@@ -9,7 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 const Module = /** @type {any} */ (require("node:module"));
 const { png } = require("./png.js");
-const { Engine, outbound } = require("../src/engine.js");
+const { Engine, outbound, breakdown, tokenReport } = require("../src/engine.js");
 const { GatewayError } = require("../src/gateway.js");
 const { routeKey, digest } = require("../src/visual.js");
 const { keepImage, imageUrl } = require("../src/images.js");
@@ -487,4 +487,46 @@ test("stale Edit indices and switching during confirmation leave both chats unto
   await edit;
   assert.equal(f.chat.messages.length, 4);
   assert.ok(!f.writes.some(m => m.type === "editText"));
+});
+
+test("26 completed inspections produce only text on cached Resume without buying a summary", async t => {
+  const f = await fixture(t);
+  const options = { cacheDiscount: "on", promptCaching: "on", maxRounds: 4, compactAt: 30000 };
+  f.panel.settings = () => ({ ...options, model: "model-a" });
+  for (let i = 0; i < 26; i++) {
+    await f.stage();
+    await f.send();
+    assert.equal(f.requests.length, i + 1);
+    assert.deepEqual(images(f.requests[i]), [url(red)]);
+  }
+  const past = f.chat.usage.by.images;
+  assert.ok(past > 0, "the actual inspections counted toward historical usage");
+  assert.equal(breakdown(f.chat, "system", [], options).images, 0);
+  assert.deepEqual(images({ messages: outbound(f.chat, "system", undefined, options) }), []);
+  const lines = tokenReport(f.chat, "system", [], options);
+  const next = lines.findIndex(line => line.startsWith("The next request"));
+  assert.ok(next > 0 && !lines.slice(next).some(line => line.trim().startsWith("images ")));
+  await f.send({ type: "resume" });
+  assert.equal(f.requests.length, 27);
+  assert.deepEqual(images(f.requests[26]), []);
+  assert.equal(f.chat.compaction?.through || 0, 0);
+  assert.equal(f.chat.usage.by.images, past);
+  assert.ok(!f.events.some(e => e.type === "compacting"));
+});
+
+test("a visual label costs exactly its missing notice unless its own marker resolves", () => {
+  const chat = Engine.newChat();
+  const marker = { visual: true, name: "card #1" };
+  chat.messages.push({ role: "user", content: "look", meta: { visualFrame: marker } });
+  const imageUrl = (/** @type {any} */ image) => image === marker ? url(red) : null;
+  assert.ok(breakdown(chat, "s", [], { imageUrl }).images > 0);
+  const expired = JSON.parse(JSON.stringify(chat));
+  const text = outbound(expired, "s", imageUrl)[1].content;
+  assert.equal(typeof text, "string");
+  assert.match(text, /card #1/);
+  for (const cacheDiscount of ["on", "off"]) {
+    const report = breakdown(expired, "s", [], { cacheDiscount, imageUrl });
+    assert.equal(report.images, 0);
+    assert.equal(report.user, text.length);
+  }
 });

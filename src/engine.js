@@ -263,7 +263,7 @@ class Engine {
       if (!chat.messages.length) throw new Error("There's nothing to resume.");
       // As before any step: only earlier turns are summarised, never the task being resumed (summarising it lost the
       // model its place, and it read everything again).
-      await this._compactIfDue(chat, signal, taskStart(chat));
+      await this._compactIfDue(chat, signal, taskStart(chat), { imageUrl: image => this.host.imageUrl?.(image) ?? null });
       const last = chat.messages[chat.messages.length - 1];
       const summarisedAll = !!chat.compaction && chat.compaction.through >= chat.messages.length;
       // Results that say a step was stopped read like "the user said no": say plainly to run them again.
@@ -525,7 +525,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           && reuse.system === system && reuse.cacheDiscount === cacheOpts.cacheDiscount
           ? reuse.messages
           : outbound(chat, system, imgFn, cacheOpts);
-        const made = breakdown(chat, system, tools, cacheOpts); // what this request is made of, as it goes out
+        const made = breakdown(chat, system, tools, { ...cacheOpts, imageUrl: imgFn }); // what goes out
         this.emit({ type: "thinking", chat: chat.id });
         reply = await this._patient(chat, { model, messages, tools,
           effort: this._turnEffort(chat, settings), signal });
@@ -1322,13 +1322,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let kept = 0;
     for (let index = limit - 1; index > start; index--) {
       const message = chat.messages[index];
-      kept += sizeOf(message, !preservePrefix);
+      kept += sizeOf(message, !preservePrefix, options.imageUrl);
       if (kept > keep) break;
       if (message.role === "user" && !message.meta?.resume) cut = index;
     }
     if (cut <= start) return force ? "nothing" : "skipped";
     // Summarising a sliver (a warm-up turn before a huge one) costs a request and saves nothing.
-    const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, !preservePrefix), 0) * ratio;
+    const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, !preservePrefix, options.imageUrl), 0) * ratio;
     if (!force && summarisable < compactAt * MIN_COMPACT_SHARE) return "skipped";
     // A summary that failed isn't asked for again before every step of the same task: once per task and model.
     const attempt = `${start}:${cut}:${limit}:${modelOf(chat, settings)}`;
@@ -1409,7 +1409,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     delete /** @type {any} */ (chat).cachePrefix;
     // Refresh displayed context estimate so the footer immediately reflects the condensed history.
     if (chat.usage) {
-      const afterTokens = estimate(chat.compaction.summary) + chat.messages.slice(cut).reduce((sum, m) => sum + sizeOf(m), 0);
+      const afterTokens = estimate(chat.compaction.summary) + chat.messages.slice(cut).reduce((sum, m) => sum + sizeOf(m, false, options.imageUrl), 0);
       if (chat.usage.context) chat.usage.context = afterTokens;
       if (chat.usage.assistContext) chat.usage.assistContext = 0;
     }
@@ -1538,7 +1538,7 @@ function isClosedCallTurn(sliced, offset) {
  * @param {Chat} chat @param {string} system @param {(image: any) => string | null} [imageUrl]
  * @param {{cacheDiscount?: string | null, lockFold?: boolean}} [options]
  */
-function outbound(chat, system, imageUrl = () => "", options = {}) {
+function outbound(chat, system, imageUrl = image => image?.visual ? null : "", options = {}) {
   const preservePrefix = options?.cacheDiscount === "on";
   /** @type {any[]} */
   const out = [{ role: "system", content: system }];
@@ -1656,7 +1656,7 @@ function withImages(message, earlier, imageUrl) {
   const parts = [{ type: "text", text }];
   for (const image of images) {
     const url = imageUrl(image);
-    if (url === null) parts[0].text += "\n\n" + TEXTS.imageGone(String(image.name || "image"));
+    if (url === null) parts[0].text += missingImage(image);
     else parts.push({ type: "image_url", image_url: earlier ? { url, detail: "low" } : { url } });
   }
   return parts.length > 1 ? parts : parts[0].text;
@@ -1667,6 +1667,19 @@ function imagesOf(message) {
   // A label only. The owning turn alone can resolve this exact object to an in-memory URL.
   if (message.role === "user" && message.meta?.visualFrame?.visual === true) return [message.meta.visualFrame];
   return message.role === "user" && Array.isArray(message.meta?.images) ? message.meta.images : [];
+}
+
+/** @param {any} image */
+function missingImage(image) { return "\n\n" + TEXTS.imageGone(String(image.name || "image")); }
+
+/** Only an owning run can resolve its Preview markers. Expired labels cost the
+ * text of the missing-image notice. Ordinary attachment estimates stay unchanged.
+ * @param {Stored} message @param {(image: any) => string | null} [imageUrl] */
+function imageEstimate(message, imageUrl) {
+  const marker = message.meta?.visualFrame;
+  if (message.role === "user" && marker?.visual === true && !imageUrl?.(marker))
+    return { count: 0, notice: missingImage(marker) };
+  return { count: imagesOf(message).length, notice: "" };
 }
 
 /** A message's content in estimated tokens: its text, and what each image part costs. @param {any} content */
@@ -1687,7 +1700,7 @@ const KINDS = /** @type {const} */ ({
 
 /**
  * The request as outbound() builds it, by kind, in characters.
- * @param {Chat} chat @param {string} system @param {any[]} tools @param {{cacheDiscount?: string | null}} [options]
+ * @param {Chat} chat @param {string} system @param {any[]} tools @param {{cacheDiscount?: string | null, imageUrl?: (image: any) => string | null}} [options]
  * @returns {Record<keyof typeof KINDS, number>}
  */
 function breakdown(chat, system, tools, options = {}) {
@@ -1706,12 +1719,13 @@ function breakdown(chat, system, tools, options = {}) {
   for (const [offset, message] of sliced.entries()) {
     const shrinkEarlier = start + offset < current && !preservePrefix;
     if (message.role === "user") {
-      parts.user += message.content.length;
+      const images = imageEstimate(message, options.imageUrl);
+      parts.user += message.content.length + images.notice.length;
       if (typeof message.meta?.systemUpdate === "string" && message.meta.systemUpdate) {
         parts.kept += message.meta.systemUpdate.length + 2;
       }
       // In characters as the rest is (what an image costs in tokens, as that many characters would).
-      parts.images += imagesOf(message).length * (shrinkEarlier ? IMAGE_TOKENS_LOW : IMAGE_TOKENS) * CHARS_PER_TOKEN;
+      parts.images += images.count * (shrinkEarlier ? IMAGE_TOKENS_LOW : IMAGE_TOKENS) * CHARS_PER_TOKEN;
     } else if (message.role === "assistant") {
       const closed = message.tool_calls?.length ? isClosedCallTurn(sliced, offset) : true;
       parts.text += message.content.length;
@@ -1789,7 +1803,7 @@ function repeatReads(chat) {
 /**
  * Where a chat's tokens went, as lines for Copy diagnostics: the billed totals, the prompt tokens by what they
  * carried (recorded request by request, so re-sending shows), the next request as it stands, and repeat reads.
- * @param {Chat} chat @param {string} system @param {any[]} tools @param {{cacheDiscount?: string | null, discountShare?: number | null}} [options] @returns {string[]}
+ * @param {Chat} chat @param {string} system @param {any[]} tools @param {{cacheDiscount?: string | null, discountShare?: number | null, imageUrl?: (image: any) => string | null}} [options] @returns {string[]}
  */
 function tokenReport(chat, system, tools, options = {}) {
   const n = (/** @type {number} */ x) => Math.round(x || 0).toLocaleString("en-US");
@@ -2521,8 +2535,9 @@ function estimateMessages(/** @type {any[]} */ messages) {
   return messages.reduce((sum, m) => sum + contentTokens(m.content) + estimate(JSON.stringify(m.tool_calls || "")) + 4, 0);
 }
 
-/** One stored message's size as it's sent (a cut result as its stand-in; earlier turns use low-detail images and no signatures). @param {Stored} message @param {boolean} [earlier] */
-function sizeOf(message, earlier = false) {
+/** One stored message's size as it's sent. @param {Stored} message @param {boolean} [earlier]
+ * @param {(image: any) => string | null} [imageUrl] */
+function sizeOf(message, earlier = false, imageUrl) {
   let calls = message.tool_calls;
   if (earlier && calls?.some((/** @type {any} */ c) => c.extra_content !== undefined)) {
     calls = calls.map((/** @type {any} */ c) => {
@@ -2531,8 +2546,9 @@ function sizeOf(message, earlier = false) {
       return rest;
     });
   }
-  return estimate(message.role === "tool" ? resultText(message, earlier) : message.role === "user" ? userText(message) : message.content)
-    + imagesOf(message).length * (earlier ? IMAGE_TOKENS_LOW : IMAGE_TOKENS)
+  const images = imageEstimate(message, imageUrl);
+  return estimate(message.role === "tool" ? resultText(message, earlier) : message.role === "user" ? userText(message) + images.notice : message.content)
+    + images.count * (earlier ? IMAGE_TOKENS_LOW : IMAGE_TOKENS)
     + estimate(JSON.stringify(calls || "")) + 4;
 }
 
