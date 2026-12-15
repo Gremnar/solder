@@ -700,7 +700,7 @@ test("delegated directory scope allows unrelated dirty descendants but refuses t
     assert.equal(resolveSubagentScope(["."], tools).ok, false);
     const scope = resolveSubagentScope(["owned"], tools);
     assert.equal(scope.ok, true);
-    const child = createSubagentTools(tools, { mode: "edit", normalizedScope: scope.normalized });
+    const child = createSubagentTools(tools, { mode: "edit", normalizedScope: scope.normalized, logicalScope: scope.logical });
     const run = (file) => child.run("write_file", { path: file, content: "new" }, { chat });
     assert.equal((await run(dirty)).failed, true);
     assert.equal((await run("owned/link/out.txt")).failed, true);
@@ -836,7 +836,10 @@ test("step and task Undo wait for the real path and refuse a retargeted alias ev
       }
       const pathLock = new PathLock();
       const release = Promise.withResolvers();
-      const held = pathLock.withPaths([file], () => release.promise);
+      // TEMP itself can be a short name or a junction. Hold the actual target of the write.
+      const target = fs.realpathSync.native(file);
+      assert.ok(tools.lockPaths("write_file", { path: file }).includes(target));
+      const held = pathLock.withPaths([target], () => release.promise);
       const panel = Object.assign(Object.create(SolderPanel.prototype), {
         tools, pathLock, chat: { id: "c1", messages: [{ role: "user" }, { role: "tool", tool_call_id: "t", meta: { change } }] },
         isChatBusy: () => false, preview: { onFileChanged: async () => {} }, store: { save: async () => {} }, post() {},
@@ -948,7 +951,7 @@ test("another store deleting the chat cannot remove the backup of an outstanding
 test("Undo all rechecks a path just restored by a move or create and confirms earlier uncertain edits", async () => {
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
-  const { createSubagentTools } = require("../src/subagents.js");
+  const { createSubagentTools, resolveSubagentScope } = require("../src/subagents.js");
   for (const kind of ["edit-move", "move-create", "uncertain", "delegated", "intervening"]) {
     const { top, tools, done } = workspace("chain");
     const old = vscodeStub.window;
@@ -970,9 +973,14 @@ test("Undo all rechecks a path just restored by a move or create and confirms ea
         if (kind !== "edit-move") doc.save = async () => { doc.text += " formatted"; return save.call(doc); };
         const args = { path: a, old_text: "original", new_text: "edited" };
         const ctx = { chat, onChange: async c => { records.push(c); } };
-        const result = kind === "delegated"
-          ? await createSubagentTools(tools, { mode: "edit", normalizedScope: [top.toLowerCase()], onChange: ctx.onChange }).run("edit_file", args, { chat })
-          : await tools.run("edit_file", args, ctx);
+        let result;
+        if (kind === "delegated") {
+          const scope = resolveSubagentScope([a], tools);
+          assert.ok(scope.ok);
+          const child = createSubagentTools(tools, { mode: "edit", normalizedScope: scope.normalized, logicalScope: scope.logical, onChange: ctx.onChange });
+          result = await child.run("edit_file", args, { chat });
+        } else result = await tools.run("edit_file", args, ctx);
+        assert.ok(result.change, result.output);
         assert.equal(result.change, records[0]);
         if (kind === "delegated") assert.equal(records[0].summary, result.summary);
         doc.save = save;
@@ -1113,7 +1121,8 @@ test("move Undo rechecks the source and both names after mkdir or staging, resto
       fs.mkdirSync(real);
       fs.mkdirSync(other);
       fs.symlinkSync(real, alias, "junction");
-      const x = path.join(top, "x"), y = path.join(real, "y"), user = path.join(other, "y");
+      // Undo renames via the resolved parent, even when the workspace uses an alias.
+      const x = path.join(fs.realpathSync.native(top), "x"), y = path.join(real, "y"), user = path.join(other, "y");
       const targetSwap = race === "destination";
       const before = targetSwap ? path.join(real, "x") : x;
       fs.writeFileSync(before, "original");
@@ -1122,7 +1131,9 @@ test("move Undo rechecks the source and both names after mkdir or staging, resto
       assert.ok(result.change, result.output);
       const staged = race.includes("staged");
       if (staged) fs.writeFileSync(x, "collision");
+      let injected = 0;
       const redirect = () => {
+        injected++;
         fs.unlinkSync(alias);
         fs.symlinkSync(other, alias, "junction");
       };
@@ -1134,11 +1145,12 @@ test("move Undo rechecks the source and both names after mkdir or staging, resto
       } else {
         api.createDirectory = async (uri) => {
           await createDirectory(uri);
-          if (race === "replace") fs.writeFileSync(y, "changed meanwhile");
+          if (race === "replace") { injected++; fs.writeFileSync(y, "changed meanwhile"); }
           else redirect();
         };
       }
       await assert.rejects(tools.undo(result.change, { force: staged }), /changed while waiting/);
+      assert.equal(injected, 1, race);
       assert.equal(fs.readFileSync(user, "utf8"), "USER");
       assert.equal(fs.readFileSync(targetSwap ? x : y, "utf8"), race === "replace" ? "changed meanwhile" : "original");
       if (staged) assert.equal(fs.readFileSync(x, "utf8"), "collision");
@@ -1232,7 +1244,8 @@ test("forced move Undo only trashes the exact collision confirmed in the panel",
     const api = vscodeStub.workspace.fs, { createDirectory, rename, delete: remove } = api, window = vscodeStub.window;
     let fd, staged = "", prompts = 0;
     try {
-      const x = path.join(top, "x"), y = path.join(top, "y");
+      const parent = fs.realpathSync.native(top);
+      const x = path.join(parent, "x"), y = path.join(parent, "y");
       fs.writeFileSync(x, "original");
       const { change } = await tools.moveItem({ from: "x", to: "y" }, chat);
       const item = { role: "tool", tool_call_id: "t", content: "moved", meta: { change, summary: "moved", undone: false } };
@@ -1286,6 +1299,7 @@ test("forced move Undo only trashes the exact collision confirmed in the panel",
         await assert.rejects(panel.undo("t"), (error) => {
           const message = String(error);
           assert.ok(!message.includes(top), message);
+          assert.ok(!message.includes(parent), message);
           if (race === "unverified") assert.match(message, /Cannot verify/);
           else assert.ok(staged && message.includes(path.basename(staged)), message);
           return true;
@@ -1302,6 +1316,7 @@ test("forced move Undo only trashes the exact collision confirmed in the panel",
         assert.equal(current.notes, undefined, "recovery locations stay out of the next model request");
       }
       assert.equal(prompts, 1);
+      assert.equal(!!staged, race !== "unverified", race);
       assert.equal(!!item.meta.undone, race === "normal");
       assert.equal(!!new ChatStore(path.join(top, ".store")).load(chat.id).messages[1].meta.undone, race === "normal");
     } finally {
@@ -1318,7 +1333,7 @@ test("forced directory collision tolerates a rename but detects a nested edit", 
     const { top, tools, done } = workspace("staged-folder");
     const api = vscodeStub.workspace.fs, { rename } = api;
     try {
-      const x = path.join(top, "x"), y = path.join(top, "y");
+      const x = path.join(fs.realpathSync.native(top), "x"), y = path.join(top, "y");
       fs.writeFileSync(x, "moved");
       const { change } = await tools.moveItem({ from: "x", to: "y" }, chat);
       fs.mkdirSync(x);
@@ -1342,6 +1357,7 @@ test("forced directory collision tolerates a rename but detects a nested edit", 
         assert.ok(!fs.existsSync(staged));
         assert.equal(fs.readFileSync(x, "utf8"), "moved");
       }
+      assert.ok(staged, "observed the directory being staged");
     } finally { api.rename = rename; done(); }
   }
 });
