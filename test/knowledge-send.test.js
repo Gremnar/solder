@@ -699,3 +699,124 @@ test("draft navigation replays a focus redirect for text alone, exactly once", a
   assert.ok(!listed(target));
   assert.equal(sent.length, 0);
 });
+
+for (const beforeSwitch of [true, false]) {
+  test("offscreen deletion during a note wait recovers once, deleted before switch " + beforeSwitch, async t => {
+    const { panel, chat, handle, c, gateway, run, neighbor, store, other, listed, sent } = await navigation(t);
+    panel.attachPaste("source paste");
+    await c.type("submitted");
+    const message = c.click();
+    const paused = Promise.withResolvers(), release = Promise.withResolvers();
+    gateway._waitCooldown = async () => { paused.resolve(); await release.promise; };
+    const job = run(message);
+    await Promise.race([paused.promise, job.then(() => assert.fail("missed cooldown"))]);
+    await c.type("source typing");
+    if (beforeSwitch) {
+      assert.ok(other.remove(chat.id));
+      assert.equal(panel.syncChat(), "same");
+    }
+    await c.open(neighbor);
+    await c.type("neighbor typing");
+    panel.attachPaste("neighbor paste");
+    const active = panel.chat, history = store.text(neighbor);
+    if (!beforeSwitch) assert.ok(other.remove(chat.id));
+    release.resolve();
+    await job;
+    const receipt = panel.noteReceipts.get(handle);
+    assert.equal(receipt.sent, false);
+    const id = receipt.target;
+    assert.ok(id !== chat.id && id !== neighbor);
+    await panel.receiveMessage(panel.view, message);
+    await c.flush();
+    assert.equal(panel.chat, active);
+    assert.equal(c.input.value, "neighbor typing");
+    assert.deepEqual(panel.attachments.map(a => a.text), ["neighbor paste"]);
+    assert.equal(store.text(neighbor), history);
+    assert.ok(listed(id)?.draft && !listed(chat.id));
+    assert.equal(panel.draftChats.size, 1);
+    assert.ok(!panel.knowledge.pending.has(chat.id) && !panel.drafts.has(chat.id));
+    await c.open(id);
+    assert.equal(c.input.value, "submitted\nsource typing");
+    assert.deepEqual(panel.attachments.map(a => a.text), ["source paste"]);
+    assert.equal(panel.chat.messages.length, 0);
+    assert.equal(store.text(chat.id), null);
+    assert.equal(store.text(id), null);
+    assert.equal(sent.length, 0);
+  });
+}
+
+test("offscreen deletion before ordinary admission preserves a missed Edit handoff and ignores duplicate receipts", async t => {
+  const { panel, chat, c, handle, neighbor, other, store, sent, listed } = await navigation(t);
+  panel.removeAttachment(handle);
+  panel.attachPaste("source paste");
+  await c.type("submitted");
+  const message = c.click();
+  await c.type("later");
+  await c.open(neighbor);
+  await c.type("stay here");
+  const post = panel.view.webview.postMessage;
+  panel.view.webview.postMessage = () => false;
+  panel.deliverDraftReply({ type: "editText", chatId: chat.id, text: "editing" });
+  panel.view.webview.postMessage = post;
+  assert.ok(other.remove(chat.id));
+  assert.equal(panel.chatById(chat.id), null, "a stale Open already saw the deletion");
+  await panel.receiveMessage(panel.view, message);
+  const receipt = panel.draftReceipts.get(JSON.stringify([chat.id, message.draftId]));
+  assert.equal(receipt.accepted, false);
+  const id = receipt.target;
+  assert.ok(id && id !== neighbor && id !== chat.id);
+  panel.replayDraftReplies();
+  await panel.receiveMessage(panel.view, message);
+  await c.flush();
+  assert.equal(panel.draftReplies.size, 0);
+  assert.equal(panel.chat.id, neighbor);
+  assert.equal(c.input.value, "stay here");
+  assert.equal(panel.attachments.length, 0);
+  assert.ok(listed(id)?.draft && !listed(chat.id));
+  await c.open(id);
+  assert.equal(c.input.value, "submitted\n\nediting\n\nlater");
+  assert.equal(panel.attachments[0].text, "source paste");
+  assert.equal(store.text(chat.id), null);
+  assert.equal(store.text(id), null);
+  assert.equal(sent.length, 0);
+});
+
+test("offscreen deletion keeps a text-only draft reachable across queued presence and a repeated note result", async t => {
+  const { panel, chat, handle, c, neighbor, other, sent, listed } = await navigation(t);
+  await c.type("only text");
+  const message = c.click();
+  await c.open(neighbor);
+  assert.ok(other.remove(chat.id));
+  await panel.receiveMessage(panel.view, message);
+  const target = panel.noteReceipts.get(handle).target;
+  assert.notEqual(target, chat.id);
+  // A presence report already in transit can still name the deleted source.
+  await panel.onMessage({ type: "draftPresence", ids: [chat.id] });
+  panel.scopedChats();
+  await c.flush();
+  await panel.receiveMessage(panel.view, message);
+  assert.ok(listed(target)?.draft);
+  await c.open(target);
+  assert.equal(c.input.value, "only text");
+  await c.type("");
+  assert.ok(!listed(target));
+  assert.equal(sent.length, 0);
+});
+
+test("offscreen deletion requires a known file and a confirmed peer removal", async t => {
+  const { chat, store, other, panel, neighbor, c, sent } = await navigation(t);
+  await c.open(neighbor);
+  assert.equal(panel.recoverOffscreen(Engine.newChat().id), undefined);
+  const peer = other.load(chat.id);
+  peer.model = "model-b";
+  await other.save(peer);
+  assert.equal(panel.recoverOffscreen(chat.id), undefined);
+  const stat = t.mock.method(fs, "statSync", () => { throw Object.assign(new Error("drive unavailable"), { code: "EACCES" }); });
+  try { assert.equal(panel.recoverOffscreen(chat.id), undefined); }
+  finally { stat.mock.restore(); }
+  assert.equal(store.remove(chat.id), true);
+  assert.equal(panel.recoverOffscreen(chat.id), undefined);
+  assert.equal(panel.chat.id, neighbor);
+  assert.equal(panel.draftChats?.size || 0, 0);
+  assert.equal(sent.length, 0);
+});

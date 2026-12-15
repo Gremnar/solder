@@ -2811,6 +2811,39 @@ class SolderPanel {
 
   // ------------------------------------------------------------ panel messages --
 
+  /** Move only unsent work, never the deleted history or its recipient.
+   * The receipt must still address the source chat. @param {string} id @param {any} target */
+  redirectDraft(id, target) {
+    const pending = this.knowledge.pending.get(id);
+    this.knowledge.pending.delete(id);
+    const chips = this.drafts.get(id);
+    if (chips) this.drafts.set(target.id, chips);
+    this.drafts.delete(id);
+    this.draftChats?.delete(id);
+    if (this.composerDrafts?.delete(id)) this.composerDrafts.add(target.id);
+    const handoffs = [];
+    for (const [receipt, reply] of this.draftReplies || []) {
+      if ((reply.target || reply.chatId) !== id) continue;
+      const moved = reply.target ? { ...reply, target: target.id } : { ...reply, chatId: target.id };
+      this.draftReplies.set(receipt, moved);
+      handoffs.push(moved);
+    }
+    if (pending) this.noteResult(id, pending.chip.id, false, target.id);
+    else this.deliverDraftReply({ type: "moveDraft", chatId: id, target: target.id });
+    this.trackDraft(target);
+    if (this.view) for (const reply of handoffs) void this.tryPost(this.view, reply);
+  }
+
+  /** A stale click or a refused note may outlive the visible source. Keep
+   * the conversation now on screen and its tools untouched. @param {string} id */
+  recoverOffscreen(id) {
+    if (!id || id === this.chat.id || this.runs.has(id) || this.editing?.has(id) ||
+        !this.store.takePeerDeletion(id)) return;
+    const target = Engine.newChat();
+    this.redirectDraft(id, target);
+    return target.id;
+  }
+
   /**
    * The open chat as it is now, when another window changed its file since this one read or saved it: its newer turns
    * are shown and built on, not written over. Deleted there, it's closed here. Never while a task here is working in it.
@@ -2825,21 +2858,11 @@ class SolderPanel {
     if (how === "gone") {
       const gone = this.chat;
       const pending = this.knowledge.pending.get(gone.id);
-      this.knowledge.pending.delete(gone.id);
       const recover = pending || recoverSend || this.hasDraft(gone.id);
       const next = !recover && this.store.list().find((c) => !c.archived && c.id !== gone.id);
       this.chat = (next && this.chatById(next.id)) || Engine.newChat();
-      if (recover) {
-        this.attachments = this.drafts.get(gone.id) || [];
-        this.drafts.delete(gone.id);
-        this.draftChats?.delete(gone.id);
-        if (this.composerDrafts?.delete(gone.id)) this.composerDrafts.add(this.chat.id);
-        for (const reply of this.draftReplies?.values() || []) if (reply.chatId === gone.id) reply.chatId = this.chat.id;
-        if (!pending)
-          this.deliverDraftReply({ type: "moveDraft", chatId: gone.id, target: this.chat.id });
-      }
+      if (recover) this.redirectDraft(gone.id, this.chat);
       if (pending) {
-        this.noteResult(gone.id, pending.chip.id, false, this.chat.id);
         vscode.window.showWarningMessage("This chat was deleted elsewhere. Its note was removed. Review your draft in the new chat before sending.");
       }
       this.errors.delete(gone.id);
@@ -2957,6 +2980,7 @@ class SolderPanel {
     if (message.composer === undefined) return true;
     const sameChat = message.chatId === this.chat.id;
     if (sameChat && this.syncChat(true) === "gone") message.restoreTarget = this.chat.id;
+    if (!sameChat) message.restoreTarget = this.recoverOffscreen(message.chatId);
     const pendingEdit = [...(this.draftReplies?.values() || [])].some(reply => reply.chatId === message.chatId);
     if (sameChat && this.chat.id === message.chatId && this.view && this.view.visible !== false &&
         !this.editing?.has(message.chatId) && !pendingEdit &&
@@ -3020,11 +3044,14 @@ class SolderPanel {
     if (previous) return this.postReceipt(previous);
     if (this.submitting.has(key)) return;
     this.submitting.add(key);
-    // A recovery destination is assigned by syncChat, never by the composer.
+    // A recovery destination is assigned by the host, never by the composer.
     message = { ...message, restoreTarget: undefined };
     let accepted = false;
     try {
-      if (chatId !== this.chat.id && message.composer === undefined) return;
+      if (chatId !== this.chat.id && message.composer === undefined) {
+        message.restoreTarget = this.recoverOffscreen(chatId);
+        return;
+      }
       const result = await this.handleMessage(message);
       const local = message.type === "command" && !["coordinate", "plan", "review", "skill"].includes(message.name);
       accepted = !message.refused && (local || result === true);
@@ -3085,6 +3112,12 @@ class SolderPanel {
       case "draftPresence": {
         if (!Array.isArray(message.ids)) return;
         this.composerDrafts = new Set(message.ids.filter((/** @type {any} */ id) => typeof id === "string"));
+        // Presence queued before a redirect can name the old chat until the
+        // composer processes its receipt. Keep the text-only target reachable.
+        for (const reply of [...this.noteReceipts.values(), ...this.draftReceipts.values(), ...this.draftReplies?.values() || []]) {
+          if (reply.target && reply.target !== reply.chatId && this.composerDrafts.delete(reply.chatId))
+            this.composerDrafts.add(reply.target);
+        }
         this.trackDraft(this._lastEmpty);
         this.trackDraft(this.chat);
         this.post();
@@ -3961,8 +3994,9 @@ class SolderPanel {
   /** @param {any} message @param {string} reason */
   rejectNote(message, reason) {
     const { chatId, knowledge: handle } = message;
+    const target = this.recoverOffscreen(chatId);
     if (this.knowledge.pending.get(chatId)?.chip.id === handle) this.knowledge.pending.delete(chatId);
-    this.noteResult(chatId, handle, false);
+    this.noteResult(chatId, handle, false, target);
     vscode.window.showWarningMessage(reason + " Nothing was sent with this note. The note was removed from the draft. Review it and press Send again.");
     this.post();
   }

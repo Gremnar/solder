@@ -173,6 +173,8 @@ class ChatStore {
     this.saving = new Map();
     /** Chats deleted in this window: a save that was waiting (or writing) when one went doesn't bring it back. */
     this.removed = new Set();
+    /** A lookup can observe a peer deletion before a delayed Send settles. IDs only. @type {Set<string>} */
+    this.missing = new Set();
     /** @type {Map<string, {stamp: string, summary: any}>} each file's list entry, until the file changes */
     this.summaries = new Map();
     /** @type {Map<string, {stamp: string, validatedAt: number, title: string, titleLow: string, body: string, bodyLow: string, chars: number}>} cached searchable chat text (no raw tool output) */
@@ -371,6 +373,7 @@ class ChatStore {
 
   /** Track a chat in the LRU-bounded `this.cache`, evicting unpinned idle chats when over budget. @param {string} id @param {any} chat @param {number} [estBytes] */
   _cacheSet(id, chat, estBytes) {
+    this.missing.delete(id);
     const prev = this._cacheBytes.get(id) || 0;
     this.cache.delete(id);
     this.cache.set(id, chat);
@@ -414,6 +417,8 @@ class ChatStore {
         // Deleted in another window: gone here too.
         this._cacheDelete(id);
         this.known.delete(id);
+        this.missing.add(id);
+        if (this.missing.size > 32) this.missing.delete([...this.missing][0]);
         return null;
       }
       // Single read + single hash when stamp changed (eliminates prior 3x sync read in refresh/load).
@@ -504,6 +509,18 @@ class ChatStore {
     if (sha(text) !== known.hash) return true;
     known.stamp = stamp;
     return false;
+  }
+
+  /** Consume a confirmed peer deletion for an offscreen draft. An unknown ID,
+   * unsaved chat, local removal or unreadable drive is not evidence. @param {string} id */
+  takePeerDeletion(id) {
+    if (this.removed.has(id) || this.saving.has(id) || ownsBatch(this.cache.get(id)) ||
+        (!this.known.get(id)?.stamp && !this.missing.has(id)) || stampOf(this.file(id)) !== "") return false;
+    this._cacheDelete(id);
+    this.known.delete(id);
+    this.missing.delete(id);
+    this.listed = null;
+    return true;
   }
 
   /** For sensitive Sends, check actual bytes even if a file stamp was reused.
@@ -836,6 +853,7 @@ class ChatStore {
       fs.rmSync(target, { force: true });
     } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
     this.removed.add(id);
+    this.missing.delete(id);
     this.listed = null;
     this._cacheDelete(id);
     this.known.delete(id);
