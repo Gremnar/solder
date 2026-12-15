@@ -18,6 +18,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
+/** @typedef {{stamp: string, hash: string, body: string, set: Record<string, any>}} Revision */
+
 /** @type {Map<string, {chat: any, close?: () => void}>} */
 const batches = new Map();
 
@@ -179,9 +181,12 @@ class ChatStore {
     /**
      * Each chat's file as this window last read or wrote it: its stamp ("" for no file), its text and what's said in
      * it as hashes, and what was set on it. What another window did since is told from these.
-     * @type {Map<string, {stamp: string, hash: string, body: string, set: Record<string, any>}>}
+     * @type {Map<string, Revision>}
      */
     this.known = new Map();
+    /** Peer revision already merged into this exact object, pending a
+     * successful write. @type {WeakMap<object, {base: Revision, peer: Revision}>} */
+    this.merged = new WeakMap();
     /** @type {Map<string, string>} by chat: the copy that holds another window's turns, when both added some */
     this.copies = new Map();
   }
@@ -655,6 +660,7 @@ class ChatStore {
     }
     const stamp = stampOf(target) ?? "";
     this.known.set(chat.id, { stamp, hash: sha(text), body, set });
+    this.merged.delete(chat);
     this._upsertListed(chat, stamp);
   }
 
@@ -669,7 +675,12 @@ class ChatStore {
    * @param {any} chat @returns {Promise<boolean>} whether to go on and save
    */
   async settle(chat) {
-    const known = this.known.get(chat.id);
+    // A failed write leaves the merge and any later local work in memory.
+    // Retry from the peer revision already incorporated, without certifying
+    // the failed save to readers or to the dispatch guards.
+    const base = this.known.get(chat.id);
+    const pending = this.merged.get(chat);
+    const known = base && pending?.base === base ? pending.peer : base;
     const target = this.file(chat.id);
     const stamp = stampOf(target);
     // On first claim check the saved owner under the chat lock even when
@@ -680,7 +691,7 @@ class ChatStore {
     // An equal-length peer rename can reuse the stamp. Check actual bytes
     // under the lock before committing a changed title or its source.
     const renamed = () => known && (chat.title !== known.set.title || chat.titleSource !== known.set.titleSource);
-    if (known && stamp === known.stamp && !renamed() && !claiming && !foreign) return true;
+    if (known && known === base && stamp === known.stamp && !renamed() && !claiming && !foreign) return true;
     if (stamp === null) {
       if (!known?.stamp && !claiming && !foreign) return true;
       const err = new Error(`Couldn't inspect ${path.basename(target)} before saving.`);
@@ -709,7 +720,8 @@ class ChatStore {
       }
       throw error;
     }
-    const unchanged = known && sha(text) === known.hash;
+    const hash = sha(text);
+    const unchanged = known && hash === known.hash;
     if (known && unchanged && !claiming && !foreign) { known.stamp = stamp; return true; }
     const theirs = parse(text);
     if (!theirs) return true;
@@ -719,7 +731,7 @@ class ChatStore {
     if (mineAdded && active && (!own || theirs.batchOwner.id !== chat.batchOwner.id)) {
       throw new Error("Another window is still working on this batch.");
     }
-    if (!known) return true;
+    if (!known || !base) return true;
     if (unchanged) { known.stamp = stamp; return true; }
     // An explicit name wins even if this window already set an automatic
     // one before acquiring the lock. Keep text and source together.
@@ -727,10 +739,12 @@ class ChatStore {
       chat.title = theirs.title;
       chat.titleSource = "user";
     }
-    const newer = bodyOf(theirs) !== known.body;
+    const body = bodyOf(theirs);
+    const newer = body !== known.body;
     if (!newer || !mineAdded) {
       const localTitle = renamed();
       const mine = settable(chat);
+      const peer = { stamp, hash, body, set: settable(theirs) };
       if (newer) {
         for (const key of Object.keys(chat)) delete chat[key];
         Object.assign(chat, theirs);
@@ -753,6 +767,7 @@ class ChatStore {
         const value = local ? mine[name] : theirs[name];
         if (value === undefined) delete chat[name]; else chat[name] = value;
       }
+      this.merged.set(chat, { base, peer });
       return true;
     }
     // Reuse this window's conflict copy only while it still matches what we wrote; if the user continued editing it, allocate a fresh id.
