@@ -669,7 +669,16 @@ class SolderPanel {
         const guard = () => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
           if (locks.length && readOnly()) return { failed: true, output: TEXTS.readOnly, summary: "Read-only" };
-          if (tools.needsApproval(name, args) !== (ctx.reason ?? null) || tools.approvalStamp(name, args) !== stamp || (name === "remove_item" && !ctx.reason)) {
+          if (name === "remove_item" && !ctx.reason) {
+            // A missing path never reaches delete, even if it appears while we wait.
+            const target = tools.resolve(args.path);
+            try { fs.lstatSync(target.full); }
+            catch (error) {
+              if (/** @type {any} */ (error).code === "ENOENT") return { failed: true, summary: "Missing file", output: RESULTS.error(RESULTS.missing(target.shown)) };
+            }
+            return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
+          }
+          if (tools.needsApproval(name, args) !== (ctx.reason ?? null) || tools.approvalStamp(name, args) !== stamp) {
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
           }
           return null;
@@ -3714,14 +3723,14 @@ class SolderPanel {
   /** Prompt once for a newest-first batch of change entries (a task or a multi-file edit subagent) and unwind under `pathLock`.
    *  @param {any} chat @param {Array<{change: any, summary: string, markUndone: () => void}>} changed @param {string} scopeLabel */
   async undoEntries(chat, changed, scopeLabel) {
-    // Check only the newest change per file: earlier edits to the same file unwind in order after it.
+    // Include earlier uncertain saves in the decision even when a newer edit is clean.
     /** @type {Map<string, {shown: string, status: "" | "signed" | "changed" | "exists"}>} */
     const perFile = new Map();
     const conflicts = new Map();
     for (const item of changed) {
       const c = item.change;
       const key = path.resolve(c.path).toLowerCase();
-      if (!perFile.has(key)) {
+      if (!perFile.has(key) || c.uncertain) {
         const status = this.tools.undoStatus(c);
         perFile.set(key, { shown: c.shown, status });
         if (status) conflicts.set(c, this.tools.undoStamp(c));
@@ -3756,11 +3765,23 @@ class SolderPanel {
     if (this.isChatBusy(chat.id)) return;
     let done = 0;
     let problem = "";
+    const unwound = new Set();
     for (const item of queue) {
       const change = item.change;
       const locks = this.tools.undoLocks(change);
-      const confirmed = force ? conflicts.get(change) : undefined;
-      try { await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force: confirmed !== undefined, confirmed })); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
+      const touched = locks.some((p) => unwound.has(path.resolve(p).toLowerCase()));
+      try {
+        await this.pathLock.withPaths(locks, async () => {
+          // A later move or create may just have restored this path. In that
+          // case recheck the recorded result, never force a new mismatch.
+          let confirmed = force && !touched ? conflicts.get(change) : undefined;
+          if (force && touched && change.uncertain && change.after && !this.tools.undoStatus({ ...change, uncertain: false })) {
+            confirmed = this.tools.undoStamp(change);
+          }
+          await this.tools.undo(change, { force: confirmed !== undefined, confirmed });
+        });
+      } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
+      for (const p of locks) unwound.add(path.resolve(p).toLowerCase());
       if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
       item.markUndone();
       // The model is told with your next message, so it doesn't build on changes that are gone.

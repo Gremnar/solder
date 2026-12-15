@@ -2077,7 +2077,10 @@ class WorkspaceTools {
       change.afterCode = hash(stripSignatureBlock(saved));
     } catch (error) {
       if (change.created && /** @type {any} */ (error)?.code === "EEXIST") throw new ToolError(TEXTS.targetChanged);
-      if (this.targetStamp([change.path]) === stamp) throw error;
+      if (this.targetStamp([change.path]) === stamp) {
+        if (!(error instanceof ToolError)) throw new ToolError(RESULTS.notWritable(change.shown));
+        throw error;
+      }
       change.uncertain = true;
       await ctx.onChange?.(change);
       return { failed: true, change, output: TEXTS.recovered, summary: "Check file: " + change.shown };
@@ -2112,7 +2115,6 @@ class WorkspaceTools {
       return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change);
     });
     if (uncertain) return uncertain;
-    const { after, afterCode } = change;
     const removed = lineCount(old);
     const added = lineCount(replaced);
     const problems = await this.problemsAfter(file, before, hint, chat, String(args.path)).catch((error) => {
@@ -2120,8 +2122,7 @@ class WorkspaceTools {
       return null;
     });
     if (!problems) return { failed: true, change, output: TEXTS.diagnosticsFailed, summary: "Saved without diagnostics: " + file.shown };
-    const result = this._edited(file, after, afterCode, text, backup, removed, added, start, shiftNote, problems);
-    Object.assign(result.change, change);
+    const result = this._edited(file, change, text, removed, added, start, shiftNote, problems);
     // Every place at once (replace_all): how many, and where, in place of the one range.
     if (found.places) {
       result.output = RESULTS.editedAll(file.shown, found.places.length, found.places.slice(0, 12)) + problems.text + (SIGNED.test(text) ? "\n" + RESULTS.signatureBroken : "");
@@ -2149,11 +2150,11 @@ class WorkspaceTools {
   }
 
   /** An edit's result, once it's made. */
-  _edited(/** @type {any} */ file, /** @type {string} */ after, /** @type {string} */ afterCode, /** @type {string} */ text, /** @type {string} */ backup, /** @type {number} */ removed, /** @type {number} */ added,
+  _edited(/** @type {any} */ file, /** @type {any} */ change, /** @type {string} */ text, /** @type {number} */ removed, /** @type {number} */ added,
     /** @type {number} */ start, /** @type {string} */ shiftNote, /** @type {{text: string, summary: string}} */ problems) {
     return { output: RESULTS.edited(file.shown, removed, added, lineOf(text, start)) + shiftNote + problems.text + (SIGNED.test(text) ? "\n" + RESULTS.signatureBroken : ""),
       summary: `Edited ${file.shown} · −${removed} +${added}` + problems.summary,
-      change: { path: file.full, shown: file.shown, backup, created: false, after, afterCode } };
+      change };
   }
 
   // ----------------------------------------------------------------- write_file --
@@ -2201,7 +2202,8 @@ class WorkspaceTools {
       const blocked = ctx.guard?.();
       if (blocked) return blocked;
       if (ctx.signal?.aborted || this.targetStamp([file.full]) !== stamp) throw new ToolError(TEXTS.targetChanged);
-      await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(file.full)));
+      try { await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(file.full))); }
+      catch { throw new ToolError(RESULTS.notWritable(file.shown)); }
     }
     const change = { path: file.full, shown: file.shown, backup, created: !exists, madeFolder, after: "", afterCode: "" };
     const uncertain = await this.commitText(ctx, change, stamp, async () => {

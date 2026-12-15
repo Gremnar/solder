@@ -936,3 +936,81 @@ test("another store deleting the chat cannot remove the backup of an outstanding
     assert.equal(fs.readFileSync(file, "utf8"), "before");
   } finally { done(); }
 });
+
+test("Undo all rechecks a path just restored by a move or create and confirms earlier uncertain edits", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { createSubagentTools } = require("../src/subagents.js");
+  for (const kind of ["edit-move", "move-create", "uncertain", "delegated", "intervening"]) {
+    const { top, tools, done } = workspace("chain");
+    const old = vscodeStub.window;
+    try {
+      const a = path.join(top, "a"), b = path.join(top, "b");
+      fs.writeFileSync(a, "original");
+      tools.problemsAfter = async () => ({ text: "", summary: "" });
+      const panel = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock: new PathLock(), isChatBusy: () => false, post() {}, store: { save: async () => {} },
+        preview: { onFileChanged: async () => {} },
+      });
+      const records = [];
+      if (kind === "move-create") {
+        records.push((await tools.moveItem({ from: a, to: b }, chat)).change);
+        records.push((await tools.writeFile({ path: a, content: "new file" }, chat)).change);
+      } else {
+        const doc = openDoc(a);
+        const save = doc.save;
+        if (kind !== "edit-move") doc.save = async () => { doc.text += " formatted"; return save.call(doc); };
+        const args = { path: a, old_text: "original", new_text: "edited" };
+        const ctx = { chat, onChange: async c => { records.push(c); } };
+        const result = kind === "delegated"
+          ? await createSubagentTools(tools, { mode: "edit", normalizedScope: [top.toLowerCase()], onChange: ctx.onChange }).run("edit_file", args, { chat })
+          : await tools.run("edit_file", args, ctx);
+        assert.equal(result.change, records[0]);
+        if (kind === "delegated") assert.equal(records[0].summary, result.summary);
+        doc.save = save;
+        if (kind === "edit-move") {
+          docs.length = 0;
+          records.push((await tools.moveItem({ from: a, to: b }, chat)).change);
+        } else {
+          assert.equal(records[0].uncertain, true);
+          records.push((await tools.writeFile({ path: a, content: "second" }, chat)).change);
+        }
+      }
+      let count = 0, offered = false;
+      vscodeStub.window = { showWarningMessage: async (_message, _options, button) => {
+        if (button === "Undo all anyway") offered = true;
+        return button;
+      } };
+      const entries = records.reverse().map(change => ({ change, summary: "test", markUndone: () => {
+        count++;
+        if (kind === "intervening" && count === 1) fs.writeFileSync(a, "user");
+      } }));
+      await panel.undoEntries({ ...chat }, entries, "test");
+      assert.equal(offered, true, kind);
+      assert.equal(count, kind === "intervening" ? 1 : 2);
+      assert.equal(fs.readFileSync(a, "utf8"), kind === "intervening" ? "user" : "original");
+      assert.equal(fs.existsSync(b), false);
+    } finally { vscodeStub.window = old; done(); }
+  }
+});
+
+test("missing remove is accurate, unapproved delete is refused and exclusive-create errors hide the full path", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("missing");
+  const write = fs.writeFileSync, old = vscodeStub.workspace.getConfiguration;
+  try {
+    vscodeStub.workspace.getConfiguration = () => ({ get: (key, fallback) => key === "readOnly" ? false : fallback });
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock() });
+    const run = () => panel.host().runTool("remove_item", { path: "a.txt" }, { chat });
+    const missing = await run();
+    assert.ok(missing.failed && missing.output.includes(RESULTS.missing("a.txt")), missing.output);
+    fs.writeFileSync(path.join(top, "a.txt"), "user");
+    assert.ok((await run()).failed);
+    assert.equal(fs.readFileSync(path.join(top, "a.txt"), "utf8"), "user");
+    fs.writeFileSync = () => { throw Object.assign(new Error("Failed in " + top), { code: "EACCES" }); };
+    const result = await tools.run("write_file", { path: "new.txt", content: "new" }, { chat });
+    assert.ok(result.failed && !result.output.includes(top));
+    assert.ok(result.output.includes(RESULTS.notWritable("new.txt")));
+  } finally { fs.writeFileSync = write; vscodeStub.workspace.getConfiguration = old; done(); }
+});
