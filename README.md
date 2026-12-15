@@ -208,6 +208,15 @@ A project is a folder you work in, with its own rules, skills and chats. Everyth
 
 <p><img src="media/screenshots/new-chat-menu.png" width="380" alt="The arrow beside New chat: a chat in no project, a chat in one of your projects, or a new project"> <img src="media/screenshots/project-skills.png" width="380" alt="A project's page, further down: switches for the project's own skills and for your skills in this project"></p>
 
+### Project knowledge
+
+Open **⋯ → Project knowledge…** in a trusted local workspace. Save a decision or finding in your own words, up to 2,000 characters on one line. The picker searches up to 100 notes by text or source. Select a note to view it in full, edit it, open its source or forget it.
+
+- **Scope.** Chats in a listed project share its notes when that project is in the workspace. Other chats have separate notes for the workspace folder they work in. Choose one folder when the chat spans several roots.
+- **Source.** To add a link, place the cursor in a saved text file in that folder before saving the note. Solder keeps a relative path, line and file fingerprint. A change anywhere in the file, unsaved edits in this window or a missing file block attachment and Send. Review the note and use **Edit note or source…** to link the current file again or remove the link. Links exclude files over 2 MiB, linked files and common credential paths.
+- **Reuse.** Choose **Attach to this chat…** to preview one note. Click its chip to inspect it or **×** to remove it. Only **Send** in an idle chat includes its text as a paste. Check the other chips too, especially the editor selection. Commands leave the note pending. Changing or forgetting the saved note invalidates pending copies.
+- **Privacy.** Notes are unencrypted in Solder's local VS Code profile storage, outside project files and exports. Keep secrets out. No background generation, indexing or automatic recall. Notes survive chat deletion and removing a project from your list. Forget notes before removing the folder if you want them gone. **Sent text becomes chat history** and may be sent again or included in summaries and forks. Forgetting a note leaves those copies intact. Use the chat's message or chat deletion controls separately.
+
 ## Assist models in detail
 
 What an Assist model is, and how to tell Solder which models are, is at the top: [Tool models and Assist models](#tool-models-and-assist-models). How Solder runs them:

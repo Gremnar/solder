@@ -142,6 +142,14 @@ The prompt is in `src/prompt.js` (`RULES`). It's about 450 tokens before `AGENTS
   - **Its own screen.** The Projects screen (in the chat's place, as Settings is) lists projects with their chats, and a project's page shows its rules and skills in full. They're read there and edited in the editor, which is better at it; the page only renames the project and makes or deletes files.
 - **Theme:** VS Code's own CSS variables (`--vscode-*`), so it matches every theme. No CDN, no web fonts.
 
+## Personal project knowledge
+
+Saved decisions and findings belong to the user, like chats. They never become project rules or skills. `src/knowledge.js` keeps them in `knowledge.sqlite` under extension global storage. The database requires Node's built-in SQLite and opens only on a knowledge action. A single conditional statement checks the previous revision on edit or forget. A revision includes a random component and a content hash. A conflict requires reopening the picker. SQLite secure deletion is enabled, with no guarantee about filesystem snapshots or backups.
+
+The scope key includes the canonical directory, filesystem identity and whether the chat belongs to a project. A replacement folder gets a new scope. Reopening a previously removed project in the same directory restores access to its personal notes. A moved or deleted folder can leave inaccessible rows behind. The window checks the current project list on disk, workspace membership, trust and both lexical and resolved paths. File links compare hashes of saved bytes. The user reviews whether the decision still applies. Remote extension hosts and UNC paths are unsupported.
+
+`src/knowledge-ui.js` owns the native pickers and pending references. The webview receives only a label, cost and single-use handle. The ordinary composer echoes the handle and chat ID on Send. The panel rechecks scope, revision, policy and source before an idle ask and uses the existing pasted-text wrapper. The source link stays local. No pending reference enters the attachment file allowlist, pasted-file storage, system prefix, background requests, steers or restored Edit drafts. After Send normal history, deletion, retry, compaction and cache semantics apply.
+
 ## What's resent every step
 
 Decided 2026-11-18, after six reviewers were asked for the one change that would save the most. Cost is chat size times round trips, so text that rides along on every step is the expensive kind.

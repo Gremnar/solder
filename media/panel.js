@@ -1591,7 +1591,8 @@
   /** Render one attachment chip inside the composer (Fix / Explain actions live in the composer bar above). @param {any} a @param {any} s */
   function attachmentChipHtml(a, s) {
     const cost = a.image && s.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
-    const why = a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
+    const why = a.knowledge ? "Only with Send while idle. Commands leave this in place. Sent text becomes chat history."
+      : a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
       : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
       : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
       : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
@@ -2765,6 +2766,7 @@
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
     } else if (message.type === "restore") {
+      if (message.chatId && message.chatId !== state?.chat.id) return;
       if (!input.value.trim()) { input.value = message.text; autosize(); }
     } else if (message.type === "attachSelection") {
       // "Add to chat" from the editor: the selection chip on, the cursor in the box.
@@ -2937,7 +2939,9 @@
       runCommand(typed[1].toLowerCase(), (typed[2] || "").trim());
       return;
     }
-    vscode.postMessage({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
+    const note = state.attachments?.find((/** @type {any} */ a) => a.knowledge);
+    vscode.postMessage({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file,
+      ...(note ? { chatId: state.chat.id, knowledge: note.id } : {}) });
     replay($("send"), "launch");
     input.value = "";
     stickToBottom = true;
@@ -3110,7 +3114,7 @@
     if (d.localUrl) { event.preventDefault(); vscode.postMessage({ type: "openUrl", url: d.localUrl }); return; }
     if (d.editMsg !== undefined) { vscode.postMessage({ type: "editMessage", index: Number(d.editMsg) }); return; }
     if (d.deleteMsg !== undefined) { vscode.postMessage({ type: "deleteMessage", index: Number(d.deleteMsg) }); return; }
-    if (d.action) { closeMenus(); vscode.postMessage({ type: d.action }); }
+    if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "knowledge" ? { chatId: state?.chat.id } : {}) }); }
     else if (d.switch) { closeMenus(); vscode.postMessage({ type: "switch-and-resume", model: d.switch }); }
     else if (d.starter) { stickToBottom = true; vscode.postMessage({ type: "starter", id: d.starter }); }
     else if (d.sact) {

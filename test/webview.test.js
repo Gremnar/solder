@@ -300,7 +300,12 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   let nextTimer = 1;
   /** @type {Set<number>} */
   const revealTimers = new Set();
+  /** @type {any[]} */
+  const posted = [];
+  let clickSend = () => {};
+  doc.getElementById("send").addEventListener = (/** @type {string} */ type, /** @type {()=>void} */ fn) => { if (type === "click") clickSend = fn; };
   const sandbox = /** @type {any} */ ({
+    acquireVsCodeApi: () => ({ getState() {}, setState() {}, postMessage(/** @type {any} */ message) { posted.push(message); } }),
     document: doc,
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     setInterval: () => 0,
@@ -360,6 +365,21 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.match(barHtml, /data-term-act="fix"/);
   assert.match(barHtml, /data-term-act="explain"/);
   assert.equal(elements.get("composer-shell").classList.contains("has-bar"), true);
+
+  // A project note is an opaque removable handle scoped to the chat shown when Send was clicked.
+  onMessage({ data: baseState({ busy: false, attachments: [{ id: "opaque", label: "Project · Decision", knowledge: true, tokens: 12 }] }) });
+  assert.match(elements.get("chips").innerHTML, /data-remove-attachment="opaque".*aria-label="Remove Project · Decision"/);
+  assert.ok(!posted.some((m) => m.type === "send"));
+  elements.get("input").value = "Question";
+  clickSend();
+  const sent = posted.at(-1);
+  assert.equal(sent.knowledge, "opaque");
+  assert.equal(sent.chatId, "c1");
+  assert.equal(sent.text, "Question");
+  onMessage({ data: { type: "restore", chatId: "other", text: "Foreign draft" } });
+  assert.equal(elements.get("input").value, "");
+  onMessage({ data: { type: "restore", chatId: "c1", text: "Question" } });
+  assert.equal(elements.get("input").value, "Question");
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {
