@@ -300,7 +300,14 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   let nextTimer = 1;
   /** @type {Set<number>} */
   const revealTimers = new Set();
+  /** @type {any[]} */
+  const posted = [];
+  let clickSend = () => {};
+  let savedDraft = /** @type {any} */ ({});
+  doc.getElementById("send").addEventListener = (/** @type {string} */ type, /** @type {()=>void} */ fn) => { if (type === "click") clickSend = fn; };
   const sandbox = /** @type {any} */ ({
+    acquireVsCodeApi: () => ({ getState: () => savedDraft, setState(/** @type {any} */ value) { savedDraft = value; },
+      postMessage(/** @type {any} */ message) { posted.push(message); } }),
     document: doc,
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     setInterval: () => 0,
@@ -360,6 +367,27 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.match(barHtml, /data-term-act="fix"/);
   assert.match(barHtml, /data-term-act="explain"/);
   assert.equal(elements.get("composer-shell").classList.contains("has-bar"), true);
+
+  assert.ok(!posted.some(m => m.type === "send"));
+  for (const text of ["  my message  ", "/coordinate align", "/plan labels", "/review fork"]) {
+    onMessage({ data: baseState({ busy: false, composer: "displayed" }) });
+    onMessage({ data: { type: "editor", file: "active.js", selection: "2", version: "lines" } });
+    elements.get("input").value = text;
+    clickSend();
+    const queued = posted.at(-1);
+    assert.equal(queued.composer, "displayed");
+    assert.equal(queued.editorVersion, "lines");
+    assert.equal(queued.chatId, "c1");
+    assert.ok(queued.draftId);
+    elements.get("input").value = "type ahead";
+    const rejection = { chatId: queued.chatId, draftId: queued.draftId, accepted: false };
+    onMessage({ data: baseState({ busy: false, composer: "fresh", draftReceipts: [rejection] }) });
+    onMessage({ data: { type: "draftResult", ...rejection } });
+    assert.equal(elements.get("input").value, text + "\n\ntype ahead");
+    assert.equal(posted.at(-1), queued, "a new click is required");
+  }
+  elements.get("input").value = "";
+  posted.length = 0;
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {
