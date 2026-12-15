@@ -35,11 +35,21 @@ async function main() {
   const loaded = Object.keys(require.cache).filter((key) => /[\\/]src[\\/]policy\.js$/i.test(key));
   if (loaded.length) REPO = path.dirname(path.dirname(loaded[0]));
   const { policy } = require(path.join(REPO, "src", "policy.js"));
-  const { SolderPanel } = require(path.join(REPO, "src", "panel.js"));
+  const { SolderPanel, KEY } = require(path.join(REPO, "src", "panel.js"));
+  const { unpackRecord } = require(path.join(REPO, "src", "key.js"));
+  const { GatewayClient } = require(path.join(REPO, "src", "gateway.js"));
+  const models = GatewayClient.prototype.models;
+  GatewayClient.prototype.models = async () => { throw new Error("Simulated connection failure"); };
   const refresh = policy.refresh;
   policy.refresh = async () => false; // the policy set here stays (there's none in this PC's registry)
-  const held = new Map(); // the secret storage: the key, and the gateway it's for
-  const make = () => new SolderPanel({ secrets: { get: async (name) => held.get(name), store: async (name, v) => { held.set(name, v); }, delete: async (name) => { held.delete(name); } },
+  const held = new Map();
+  let stores = 0;
+  // Count writes as well as checking the final state. Never put the record or its key in the log.
+  const stored = (key, origin, writes) => {
+    const record = unpackRecord(held.get(KEY));
+    return stores === writes && held.size === 1 && record?.key === key && record.origin === origin;
+  };
+  const make = () => new SolderPanel({ secrets: { get: async (name) => held.get(name), store: async (name, v) => { stores++; held.set(name, v); }, delete: async (name) => { held.delete(name); } },
     subscriptions: [], extension: ext, globalStorageUri: vscode.Uri.file(path.join(T, "gs-setup")), storageUri: undefined,
     extensionUri: ext.extensionUri }, { appendLine() {}, show() {} });
   try {
@@ -56,9 +66,10 @@ async function main() {
     await panel.refreshModels();
     check("... and Not now leaves the 'Set up Solder' card, not a connection error", panel.modelsProblem === "setup", panel.modelsProblem);
 
-    held.set("solder.apiKey", "a-wrong-key");
+    held.set(KEY, "a-wrong-key");
     await panel.refreshModels();
     check("a key that's there is tried: a failure then is a connection problem, as before", panel.modelsProblem && panel.modelsProblem !== "setup", panel.modelsProblem);
+    check("a legacy key without an address is bound once in one record", stored("a-wrong-key", "https://gateway.invalid", 1));
     const again = make();
     again.resolveWebviewView(fakeView());
     await sleep(1500);
@@ -211,16 +222,23 @@ async function main() {
       const other = "https://gateway-two.invalid/v1/chat/completions";
       policy.apply(new Map(), "");
       held.clear();
+      stores = 0;
+      held.set(KEY, "legacy-key");
+      held.set(KEY + ".gateway", "https://gateway-one.invalid");
+      check("a different gateway cannot take a legacy key", await again.savedKey.get(other) === "" && stores === 0);
+      check("a matching legacy pair migrates with one write and drops its companion",
+        await again.savedKey.get(first) === "legacy-key" && stored("legacy-key", "https://gateway-one.invalid", 1));
       await raw().update("endpoint", first, vscode.ConfigurationTarget.Global);
       await again.onMessage({ type: "settings" });
       await again.onMessage({ type: "settingsScreen", action: "key", key: " key-for-one " });
       await again.refreshModels();
-      check("a key saved in Settings is kept with the gateway that's set, and used for it", held.get("solder.apiKey") === "key-for-one" && held.get("solder.apiKey.gateway") === "https://gateway-one.invalid"
-        && again.client().apiKey === "key-for-one" && again.settingsScreen.view.hasKey === true, [...held.entries()].map(([name]) => name));
+      check("a key saved in Settings is kept with the gateway that's set, and used for it", stored("key-for-one", "https://gateway-one.invalid", 2)
+        && again.client().apiKey === "key-for-one" && again.settingsScreen.view.hasKey === true);
       await again.onMessage({ type: "settingsScreen", action: "set", field: "endpoint", value: other });
       await again.refreshModels();
       check("another gateway's address entered: the saved key isn't sent there, and Settings says whose it is", again.client().apiKey === "" && again.settingsScreen.view.hasKey === false
-        && again.settingsScreen.view.keyElsewhere === true && /another gateway's/.test(again.settingsScreen.view.notice) && again.modelsProblem === "setup",
+        && again.settingsScreen.view.keyElsewhere === true && /another gateway's/.test(again.settingsScreen.view.notice) && again.modelsProblem === "setup"
+        && stored("key-for-one", "https://gateway-one.invalid", 2),
         [again.client().apiKey === "", again.settingsScreen.view.hasKey, again.settingsScreen.view.notice, again.modelsProblem]);
       check("... and that gateway counts as not set up yet (it needs its own key)", await again.setup.needed() === true);
       await again.setup.start();
@@ -232,14 +250,14 @@ async function main() {
       await again.onMessage({ type: "settingsScreen", action: "set", field: "endpoint", value: other });
       await again.onMessage({ type: "settingsScreen", action: "key", key: "key-for-two" });
       await again.refreshModels();
-      check("a key entered for the new gateway is that gateway's", again.client().apiKey === "key-for-two" && held.get("solder.apiKey.gateway") === "https://gateway-two.invalid", held.get("solder.apiKey.gateway"));
+      check("a key entered for the new gateway is that gateway's", again.client().apiKey === "key-for-two" && stored("key-for-two", "https://gateway-two.invalid", 3));
       // Your organization's address takes the key with it: the address is theirs to move.
       policy.apply(new Map([["endpoint", "https://gateway.invalid/v1/chat/completions"]]), "");
       await again.refreshModels();
-      check("an address your organization sets is sent the key you have", again.client().apiKey === "key-for-two" && held.get("solder.apiKey.gateway") === "https://gateway.invalid", held.get("solder.apiKey.gateway"));
+      check("an address your organization sets is sent the key you have", again.client().apiKey === "key-for-two" && stored("key-for-two", "https://gateway.invalid", 4));
       await raw().update("endpoint", undefined, vscode.ConfigurationTarget.Global);
       held.clear();
-      held.set("solder.apiKey", "a-wrong-key");
+      held.set(KEY, "a-wrong-key");
       await again.onMessage({ type: "settings" });
     }
 
@@ -299,5 +317,6 @@ async function main() {
   } finally {
     policy.apply(new Map(), "");
     policy.refresh = refresh;
+    GatewayClient.prototype.models = models;
   }
 }
