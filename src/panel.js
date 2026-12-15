@@ -1478,6 +1478,7 @@ class SolderPanel {
     this.preview.visual?.revoke();
     // Reserve the space in place. A picker opened before Edit holds this array,
     // and must see the same count, files and byte limit while the save settles.
+    for (const a of back) if (a.kind === "image") (this.reservedImages ??= new WeakSet()).add(a);
     if (back.length) this.attachments.unshift(...back);
     this._itemsGen++;
     if (!chat.messages.length && chat.usage) { chat.usage.context = 0; chat.usage.assistContext = 0; }
@@ -1494,6 +1495,7 @@ class SolderPanel {
       this.post();
       throw error;
     } finally {
+      for (const a of back) this.reservedImages?.delete(a);
       this.editing.delete(chat.id);
       if (this.chat === chat) this.useChat(chat);
     }
@@ -1509,6 +1511,11 @@ class SolderPanel {
    * a successful Edit will revoke any pending inspection. @param {any} message */
   editAttachments(message) {
     const draft = this.attachments.filter(a => !(a.visual && a.kind === "image"));
+    // Validate retained chips too, even if a matching key would skip restoration.
+    if (draft.some(a => a.kind === "image" && !imageUrl(this.imagesFolder(), a.file))) {
+      vscode.window.showInformationMessage("A draft image is unavailable. Remove it or attach it again before editing.");
+      return null;
+    }
     const seen = new Set(draft.map(attachmentKey));
     let left = remainingImageBytes(draft);
     /** @type {any[]} */
@@ -2249,10 +2256,11 @@ class SolderPanel {
     /** @type {string[]} */
     const refused = [];
     for (const uri of picked || []) {
-      if (into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); break; }
       const full = uri.fsPath;
       const name = path.basename(full);
-      if (into.some((a) => a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
+      const reserved = IMAGE_FILE.test(name) && into.some(a => this.reservedImages?.has(a));
+      if (!reserved && into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); break; }
+      if (into.some((a) => !this.reservedImages?.has(a) && a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
       // A PNG or JPEG goes as an image, for a Tool model to see.
       if (IMAGE_FILE.test(name)) {
         if (into.some(a => a.visual && a.kind === "image")) { refused.push("Remove the inspection before attaching another image."); continue; }
@@ -2260,10 +2268,21 @@ class SolderPanel {
         try {
           const size = fs.statSync(full).size;
           if (size > MAX_IMAGE_BYTES) throw new Error(`it's bigger than ${MAX_IMAGE_BYTES / 1_000_000} MB (paste a screenshot or resize it first)`);
-          if (size > remainingImageBytes(into)) throw new Error("the attached images together are too large for one request");
+          const fits = size <= remainingImageBytes(into);
+          if (!reserved && !fits) throw new Error("the attached images together are too large for one request");
           const data = fs.readFileSync(full);
           if (data.length !== size) throw new Error("the image changed while it was being read");
+          // An explicit pick of the same image takes ownership of that slot.
+          // Rollback removes only the original provisional object.
+          const slot = reserved ? into.findIndex(a => this.reservedImages?.has(a) && a.bytes === size &&
+            fromDataUrl(imageUrl(this.imagesFolder(), a.file) || "")?.equals(data)) : -1;
+          if (slot < 0 && into.length >= MAX_ATTACHMENTS) throw new Error(`only ${MAX_ATTACHMENTS} things can go with one message`);
+          if (slot < 0 && !fits) throw new Error("the attached images together are too large for one request");
           const kept = keepImage(this.imagesFolder(), data);
+          if (slot >= 0) {
+            into[slot] = { ...into[slot], id: attachmentId(), name, ...kept };
+            continue;
+          }
           if (into.some((a) => a.kind === "image" && a.file === kept.file)) continue;
           into.push({ id: attachmentId(), kind: "image", name, ...kept, full: path.join(this.imagesFolder(), kept.file) });
         } catch (error) { refused.push(`${name}: ${/** @type {Error} */ (error).message}`); }
@@ -4697,12 +4716,14 @@ class SolderPanel {
       // the task), or that it goes by its path, for the model to read the lines it needs.
       visualIds: this.attachments.filter(a => a.visual).map(a => a.id),
       attachments: [...(noteChip ? [noteChip] : []), ...((whole) => this.attachments.map((a) => a.kind === "image"
-        ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, later: IMAGE_TOKENS_LOW, byPath: false }
+        ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, byPath: false,
+          ...(a.visual ? { visual: true } : { later: IMAGE_TOKENS_LOW }) }
         : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", preview: a.kind === "preview", failed: !!a.failed,
           peek: (a.kind === "terminal" || a.kind === "preview") && a.errorSummary
             ? `${a.errorSummary}\n${String(a.text || "").split("\n").slice(0, 4).join("\n")}`.slice(0, 400)
             : (a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400)),
-          tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments())],
+          tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !a.visual && !whole.has(a),
+          ...(a.visual ? { visual: true, overLimit: !whole.has(a) } : {}) }))(this.inlineAttachments())],
       localhostUrl: this.activeServer?.url ? { url: this.activeServer.url, label: this.activeServer.label } : null,
       lastTerminal: this.lastTerminal ? {
         label: terminalLabel({ command: this.lastTerminal.command, exitCode: this.lastTerminal.exitCode, lines: this.lastTerminal.lines }),

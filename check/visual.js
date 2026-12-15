@@ -25,7 +25,7 @@ function selectionLayout() {
   canvas.setPointerCapture = id => { capture = id; };
   canvas.hasPointerCapture = id => capture === id;
   const key = (key, shiftKey = false) => canvas.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, cancelable: true }));
-  const widths = [260, 320, 540, 1024, 1400];
+  const widths = [200, 260, 320, 540, 1024, 1400];
   for (const width of widths) {
     const assert = (ok, what) => { if (!ok) throw Error(width + "px " + what); };
     document.body.style.width = width + "px";
@@ -66,6 +66,20 @@ function selectionLayout() {
     key("Escape");
     stable("Clear");
     assert(mark.hidden, "Escape");
+    for (const modifier of ["ctrlKey", "altKey", "metaKey"]) {
+      const e = new KeyboardEvent("keydown", { key: "ArrowLeft", [modifier]: true, cancelable: true });
+      assert(canvas.dispatchEvent(e) && mark.hidden, modifier + " shortcut intercepted");
+    }
+    capture = null;
+    canvas.style.width = "0";
+    canvas.dispatchEvent(new PointerEvent("pointerdown", { isPrimary: true, pointerId: 7, button: 0 }));
+    assert(!capture && mark.hidden, "zero-width start");
+    canvas.style.width = "";
+    canvas.dispatchEvent(new PointerEvent("pointerdown", { isPrimary: true, pointerId: 7, button: 0 }));
+    canvas.style.height = "0";
+    canvas.dispatchEvent(new PointerEvent("pointermove", { isPrimary: true, pointerId: 7 }));
+    assert(mark.hidden && !status.textContent.includes("NaN"), "zero-height move");
+    canvas.style.height = "";
     get("draft").click();
     stable("empty draft");
     key("ArrowRight"); key("ArrowDown"); key("ArrowRight", true); key("ArrowUp", true); key("a");
@@ -75,7 +89,14 @@ function selectionLayout() {
   }
   key("ArrowRight");
   document.querySelector("details").open = true;
-  getSelection().selectAllChildren(get("text"));
+  const passage = get("text");
+  if (!passage.readOnly || !get(passage.getAttribute("aria-labelledby"))) throw Error("Unlabelled page text");
+  passage.focus();
+  passage.select();
+  if (passage.selectionStart !== 0 || passage.selectionEnd !== passage.value.length
+    || !/ColA\s+ColB\s+Save\s+Cancel/.test(passage.value)) throw Error("Page text selection or block separators");
+  passage.setSelectionRange(0, passage.value.indexOf("caption") + "caption".length);
+  get("draft").focus();
   get("draft").click();
   return widths;
 }
@@ -142,7 +163,8 @@ exports.run = async () => {
       && panel.attachments[1].text.endsWith("article.html\nSample passage") && !panel.chat.messages.length,
       "Live Preview selection appends a contextual draft chip without sending");
     panel.attachments = [];
-    const original = "<!doctype html><style>body{margin:0}main{height:100px;background:#d02030}</style><main></main><h1>Heading</h1><p>caption</p>";
+    const original = "<!doctype html><style>body{margin:0}main{height:100px;background:#d02030}</style><main></main><h1>Heading</h1><p>caption</p>" +
+      "<table><tr><th>ColA</th><th>ColB</th></tr></table><button>Save</button><button>Cancel</button>";
     fs.writeFileSync(full, original);
     const requests = [];
     const endpoint = "https://example.invalid/v1/chat/completions";
@@ -162,12 +184,13 @@ exports.run = async () => {
     } };
     panel.client = () => client1;
     panel.openVisualPreview(full);
+    check(!panel.preview._dismissed.has(article.toLowerCase()), "switching Live to Static leaves Live auto-open enabled");
     const view = panel.preview.visual;
     if (!view) throw new Error("Static Preview did not open");
     await until(() => view.frame?.bytes);
     const frame = view.frame;
     check(pixel(frame.bytes) === "d02030", "HTML and CSS render a red rectangle");
-    check(!view.panel.webview.options.localResourceRoots.length && !view.panel.webview.html.includes("caption"),
+    check(!view.panel.webview.options.localResourceRoots.length && !/ColA|<p>caption<\/p>/.test(view.panel.webview.html),
       "static HTML isolated with empty resource roots and no page markup");
     // Append the test to the end of the renderer, after it has registered its handlers.
     let layout;
@@ -183,12 +206,12 @@ exports.run = async () => {
     await until(() => layout);
     observer.dispose();
     if (layout.error) throw Error(layout.error);
-    check(layout.widths.join() === "260,320,540,1024,1400", "stable forward and reverse drags, Clear and keyboard selection at " + layout.widths);
+    check(layout.widths.join() === "200,260,320,540,1024,1400", "stable drags, zero-size refusal, Clear and keyboard shortcuts at " + layout.widths);
     check(events.join() === "frame,draft" && !view.grant && !requests.length, "only one deliberate draft, no automatic inspection or Send");
     await until(() => panel.attachments.length > 0);
     check(panel.attachments[0].text.includes("(8, 0) 128×96") && !requests.length,
       "keyboard selection uses canvas coordinates and waits for Send");
-    check(/Heading\s+caption/.test(panel.attachments[0].text), "Page text separates adjacent blocks");
+    check(/Heading\s+caption$/.test(panel.attachments[0].text), "read-only Page text keeps only the selected passage across focus changes");
     panel.attachments = [];
     view.consent = async () => false;
     await view.stage(frame, { type: "inspect" });
@@ -197,6 +220,15 @@ exports.run = async () => {
     await view.stage(frame, { type: "inspect", rect: [2,4,60,30], text: "caption" });
     const marked = panel.attachments.map(a => a.id);
     check(marked.length === 2 && panel.attachments[1].text.includes("caption") && !requests.length, "selection and image wait for Send");
+    const savedView = panel.view;
+    let chips;
+    panel.view = { visible: true, webview: { postMessage(msg) { if (msg.type === "state") chips = msg.attachments; return Promise.resolve(true); } } };
+    panel.attachments.unshift({ id: "large", kind: "paste", lines: 1, name: "large", text: "x".repeat(panel.inlineLimit()) });
+    panel.post();
+    check(chips[1].visual && chips[1].image && !chips[1].later && chips[2].visual && chips[2].overLimit && !chips[2].byPath,
+      "inspection has no later-turn charge and an oversized selection cannot become a path");
+    panel.attachments.shift();
+    panel.view = savedView;
     await panel.send({ text: "unrelated" });
     check(!requests.length && panel.attachments.length === 2, "unrelated actions cannot send the inspection");
     await panel.onMessage({ type: "send", text: "Check the color and revise it to green.", chatId: panel.chat.id, visualIds: marked });
@@ -212,6 +244,8 @@ exports.run = async () => {
     await panel.undo("edit");
     await until(() => view.frame?.bytes && pixel(view.frame.bytes) === "d02030");
     check(fs.readFileSync(full, "utf8") === original && requests.length === 2, "parent Undo restores red without another request");
+    panel.preview.close();
+    check(await panel.preview.onFileChanged(full, { bySolder: true, autoOpen: true }), "host close allows later Live auto-open");
     const svg = path.join(ws, "visual.svg");
     fs.writeFileSync(svg, '<svg width="1024" height="768"><rect width="1024" height="768" fill="#0088ee"/></svg>');
     panel.openVisualPreview(svg);
@@ -340,8 +374,11 @@ exports.run = async () => {
       && cap.frame.token !== aborted && pixel(cap.frame.bytes) === "103090" && !cap.urls.size,
       "Stop during rendering keeps Undo, refreshes local controls, sends no follow-up");
 
-    // Edit a single ordinary message, then switch while the real save is pending.
+    // Switching away from a pinned Static Preview must not mute later Live Preview.
     await panel.onMessage({ type: "new" });
+    check(!panel.preview.visual && await panel.preview.onFileChanged(card, { bySolder: true, autoOpen: true }),
+      "chat switch leaves auto-open available");
+    // Edit a single ordinary message, then switch while the real save is pending.
     const source = panel.chat;
     source.model = "model-a";
     source.folder = "source";

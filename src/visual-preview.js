@@ -27,7 +27,7 @@ button:hover{background:var(--vscode-button-hoverBackground)}
 #stage{position:relative;max-width:${WIDTH}px;margin:10px 0}
 canvas{display:block;max-width:100%;height:auto;touch-action:none;cursor:crosshair}
 #mark{position:absolute;outline:2px solid #1479fa;box-shadow:inset 0 0 0 2px white;pointer-events:none;background:#1479fa24}
-#text{white-space:pre-wrap;overflow-wrap:anywhere;max-height:12em;overflow:auto}
+#text{display:block;width:100%;box-sizing:border-box;resize:vertical;font:inherit;color:var(--vscode-input-foreground);background:var(--vscode-input-background);white-space:pre-wrap;overflow-wrap:anywhere}
 </style></head><body>
 <strong>Static Preview · ${WIDTH} × ${HEIGHT}</strong>
 <p id="feedback"><span id="status" role="status">Rendering saved source…</span></p>
@@ -35,7 +35,7 @@ canvas{display:block;max-width:100%;height:auto;touch-action:none;cursor:crossha
 <button id="inspect">Inspect with Solder…</button><button id="draft">Add selection to draft</button>
 <div>Inspect adds the full image. Selection adds only coordinates or selected text. Describe the changes in chat, then press Send.</div>
 <div id="stage"><canvas id="view" tabindex="0" aria-label="Mark an area. Arrows move, Shift and arrows resize, Escape clears." aria-describedby="status" width="${WIDTH}" height="${HEIGHT}"></canvas><div id="mark" hidden></div></div>
-<details><summary>Page text · includes hidden text</summary><div tabindex="0" id="text"></div></details>
+<details><summary id="page-text">Page text · includes hidden text</summary><textarea id="text" readonly rows="6" aria-labelledby="page-text"></textarea></details>
 </div>
 <script nonce="${nonce}" data-token="${token}" data-kind="${kind}" data-source="${Buffer.from(source).toString("base64")}">${script}</script></body></html>`;
 }
