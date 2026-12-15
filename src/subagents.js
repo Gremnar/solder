@@ -220,33 +220,31 @@ function createSubagentTools(baseTools, opts) {
   };
 }
 
-/** Trim the subagent's final report so one verbose worker cannot flood the parent's cached transcript. @param {string} text */
-function clampReport(text) {
-  const s = String(text || "").trim();
-  if (s.length <= MAX_REPORT_CHARS) return s;
-  const keepHead = Math.floor(MAX_REPORT_CHARS * 0.75);
-  const keepTail = MAX_REPORT_CHARS - keepHead;
-  return `${s.slice(0, keepHead).trimEnd()}\n\n…(${(s.length - MAX_REPORT_CHARS).toLocaleString("en-US")} characters omitted)…\n\n${s.slice(-keepTail).trimStart()}`;
+/** Reserve the header and observed results before clipping the unverified prose.
+ * @param {string} text @param {number} limit */
+function clampReport(text, limit) {
+  if (text.length <= limit) return text;
+  const keep = Math.max(0, limit - 64);
+  const head = Math.floor(keep * 0.75);
+  return text.slice(0, head) + SUBAGENT.omitted(text.length - keep) + text.slice(text.length - (keep - head));
 }
 
-/** Pull the last non-empty assistant prose answer from a finished subagent transcript. @param {any[]} messages */
-function extractFinalText(messages) {
-  for (let i = (messages?.length || 0) - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m?.role === "assistant" && typeof m.content === "string" && m.content.trim()) {
-      return m.content.trim();
-    }
+/** Summaries are tool-produced metadata, never inferred from the worker's claims.
+ * @param {any[]} messages */
+function observations(messages) {
+  const results = messages.filter((m) => m.role === "tool").map((m) => m.meta || {});
+  let failed = 0, limited = 0;
+  const rows = [];
+  let chars = 0;
+  for (const meta of results) {
+    const o = meta.observed || {};
+    if (meta.failed || meta.unread) failed++;
+    if (o.partial || o.clipped || o.resultCut || o.incomplete) limited++;
+    const row = SUBAGENT.observed(meta);
+    chars += row.length + 1;
+    if (chars <= 4000 && rows.length < 24) rows.push(row);
   }
-  return "";
-}
-
-/** Compact step trail appended only when a subagent stops short without producing a final written summary. @param {string[]} trail */
-function formatTrail(trail) {
-  if (!trail.length) return "";
-  const shown = trail.slice(-16);
-  const more = trail.length - shown.length;
-  return "\n\nSteps completed:\n" + (more > 0 ? `- …(${more} earlier step${more === 1 ? "" : "s"})\n` : "")
-    + shown.map((line) => `- ${line}`).join("\n");
+  return { rows, total: results.length, failed, limited };
 }
 
 /** Shared window-level concurrency queues for Assist-lane scouts and Tool-lane subagents. */
@@ -334,8 +332,6 @@ async function runSubagent(opts) {
 
   /** @type {any[]} */
   const changes = [];
-  /** @type {string[]} */
-  const trail = [];
   let hitLimit = 0;
   let failureText = "";
   let timedOut = false;
@@ -373,15 +369,15 @@ async function runSubagent(opts) {
       if (!ev.id || !seenCalls.has(ev.id)) {
         if (ev.id) seenCalls.add(ev.id);
         steps++;
-        const label = String(ev.label || "").trim();
-        if (label) trail.push(label);
       }
       const label = String(ev.label || "").trim();
       reportProgress(label || `step ${steps}`);
     } else if (ev.type === "retrying") {
       const secs = Number(ev.waitMs) >= 1000 ? ` (${Math.ceil(Number(ev.waitMs) / 1000)}s)` : "";
       reportProgress(ev.why === "rate-limit" ? `rate limit${secs}…` : `retrying${secs}…`);
-    } else if (ev.type === "done" && ev.limit) {
+    } else if (ev.type === "reply" && ev.finish === "content_filter") {
+      failureText = SUBAGENT.filtered;
+    } else if (ev.type === "done" && ev.limit && ev.refusedBatch) {
       hitLimit = Number(ev.limit) || maxRounds;
     } else if (ev.type === "error" && ev.message) {
       failureText = String(ev.message);
@@ -405,7 +401,7 @@ async function runSubagent(opts) {
     const prompt = lane === "assist" ? SUBAGENT.readAssist(role, task) : task;
     await childEngine.ask(childChat, prompt);
   } catch (error) {
-    if (!failureText && error instanceof Error && error.name !== "Cancelled") failureText = error.message;
+    if (!failureText) failureText = error instanceof Error ? error.message : String(error);
   } finally {
     if (timer) clearTimeout(timer);
     opts.parentSignal?.removeEventListener("abort", onParentAbort);
@@ -423,32 +419,30 @@ async function runSubagent(opts) {
     ? uniqueFiles.join(", ")
     : `${uniqueFiles.slice(0, 6).join(", ")} (+${uniqueFiles.length - 6} more)`;
   const laneTag = mode === "read" ? (lane === "assist" ? "read · assist" : "read · tool") : "edit";
-  const stepWord = `${steps} step${steps === 1 ? "" : "s"}`;
-  const changeTag = mode === "edit" ? (changes.length ? ` · ${uniqueFiles.length} file${uniqueFiles.length === 1 ? "" : "s"} changed` : " · no changes") : "";
-  const header = `[Subagent: ${role} · ${laneTag} · ${stepWord}${mode === "edit" && uniqueFiles.length ? ` · changed: ${fileList}` : ""}]`;
-
-  const aborted = !!opts.parentSignal?.aborted;
-  const answer = clampReport(extractFinalText(childChat.messages));
-  /** @type {string[]} */
-  const bodyParts = [];
-  if (aborted) bodyParts.push(SUBAGENT.stopped);
-  else if (timedOut) bodyParts.push(SUBAGENT.timeout(Math.round(timeoutMs / 1000)));
-  else if (hitLimit) bodyParts.push(SUBAGENT.cappedNote(hitLimit));
-  else if (failureText && !answer) bodyParts.push(`Error: ${failureText}`);
-
-  if (answer) bodyParts.push(answer);
-  else {
-    bodyParts.push(mode === "edit" && !changes.length ? SUBAGENT.noChanges : SUBAGENT.emptyReply);
-    const trailText = formatTrail(trail);
-    if (trailText) bodyParts.push(trailText.trim());
-  }
-
-  const failed = aborted || (timedOut && !answer && !changes.length) || (!!failureText && !answer);
-  const summary = `Subagent: ${role} · ${laneTag} · ${stepWord}${changeTag}${aborted ? " · stopped" : timedOut ? " · timed out" : ""}`;
+  const last = childChat.messages.at(-1);
+  const final = last?.role === "assistant" && !last.tool_calls?.length && !last.meta?.incomplete;
+  const answer = final && !failureText ? String(last.content || "").trim() : "";
+  const evidence = observations(childChat.messages);
+  const reason = opts.parentSignal?.aborted ? SUBAGENT.stopped
+    : timedOut ? SUBAGENT.timeout(Math.round(timeoutMs / 1000))
+    : hitLimit ? SUBAGENT.cappedNote(hitLimit)
+    : failureText ? failureText.slice(0, 600)
+    : last?.meta?.incomplete ? SUBAGENT.cutShort
+    : !answer ? SUBAGENT.emptyReply
+    : evidence.failed ? SUBAGENT.toolFailure : "";
+  const header = SUBAGENT.report({ role, lane: laneTag, calls: steps, reason, ...evidence,
+    changed: fileList.length > 480 ? fileList.slice(0, 479) + "…" : fileList });
+  const body = answer || (mode === "edit" && !changes.length ? SUBAGENT.noChanges : SUBAGENT.emptyReply);
+  const truncated = body.length > MAX_REPORT_CHARS - header.length;
+  const outcome = opts.parentSignal?.aborted ? "stopped" : timedOut ? "timed out" : hitLimit ? "round limit"
+    : last?.meta?.finish === "length" ? "output limit" : reason ? "incomplete" : "";
+  const changeTag = mode === "edit" ? " · " + uniqueFiles.length + " files changed" : "";
   return {
-    output: `${header}\n\n${bodyParts.join("\n\n")}`,
-    summary,
-    failed,
+    output: header + clampReport(body, MAX_REPORT_CHARS - header.length),
+    summary: "Subagent: " + role + " · " + laneTag + " · " + model + " · " + steps + (steps === 1 ? " call" : " calls")
+      + changeTag + (outcome ? " · " + outcome : "") + (evidence.limited ? " · partial results" : "")
+      + (truncated ? " · report shortened" : ""),
+    failed: !!reason,
     ...(changes.length ? { changes } : {}),
   };
 }

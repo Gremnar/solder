@@ -575,3 +575,19 @@ test("exclusive create, provider rejection, diagnostics failure and shared fork 
     assert.equal(fs.readFileSync(file, "utf8"), "rep");
   } finally { api.createDirectory = mkdir; api.writeFile = put; done(); }
 });
+
+test("read ranges and capped searches report observed limits with no source text", async () => {
+  const { top, tools, done } = workspace("coverage");
+  try {
+    fs.writeFileSync(path.join(top, "a.txt"), "x\n".repeat(2200) + "end");
+    const read = await tools.readFile({ path: "a.txt" }, chat);
+    assert.deepEqual(read.observed, { path: "a.txt", start: 1, end: 2000, total: 2201, partial: true, clipped: false, extracted: false });
+    fs.writeFileSync(path.join(top, "b.txt"), "y".repeat(50000));
+    assert.equal((await tools.readFile({ path: "b.txt" }, chat)).observed.clipped, true);
+    tools.ripgrep = () => "";
+    tools.searchInJs = async () => Object.assign(["a.txt:1:x"], { capped: true, incomplete: true });
+    const hits = await tools.search({ path: "a.txt", query: "x" });
+    assert.equal(hits.observed.clipped, true);
+    assert.equal(hits.observed.incomplete, true);
+  } finally { done(); }
+});

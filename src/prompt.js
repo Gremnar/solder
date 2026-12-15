@@ -66,7 +66,7 @@ read_file/search/symbols directly—never delegate a single read.";
  *   readOnly: Solder's read-only mode (the tools that change files are left out)
  */
 function systemPrompt({ workspace, folders = [], os = "Windows", instructions = [], rules = "", docs = [], skills = [], skillsFolder = "", readOnly = false, allowDelegate = true, subagentPrompt = "" }) {
-  if (readOnly) skillsFolder = "";
+  if (readOnly || subagentPrompt) skillsFolder = "";
   const several = folders.length > 1;
   const facts = [several
     ? `- Workspace folders: ${folders[0]} (the main one), ${folders.slice(1).join(", ")}. A path in a tool call is relative \
@@ -81,7 +81,7 @@ don't look for one. One in a subfolder is added to your first read there.`);
   const coreRules = allowDelegate
     ? RULES.replace("\n\n# How to answer", `\n${readOnly ? DELEGATE_RULE_READ_ONLY : DELEGATE_RULE}\n\n# How to answer`)
     : RULES;
-  let text = coreRules + (subagentPrompt ? "\n\n" + subagentPrompt : "") + (readOnly ? "\n\n" + READ_ONLY_MODE : "") + "\n\n# The workspace\n" + facts.join("\n");
+  let text = coreRules + (subagentPrompt ? "\n\n" + subagentPrompt : "") + (readOnly && !subagentPrompt ? "\n\n" + READ_ONLY_MODE : "") + "\n\n# The workspace\n" + facts.join("\n");
   for (const file of instructions) {
     text += `\n\n# Project instructions (${file.path})\n${file.text.trim()}`;
   }
@@ -530,6 +530,7 @@ const CONTEXT = {
   openFile: (/** @type {string} */ file) => `(The file open in my editor, for reference: ${file}.)`,
   selected: (/** @type {string} */ file, /** @type {number} */ first, /** @type {number} */ last, /** @type {string} */ language,
     /** @type {string} */ text, /** @type {string} */ fence) => `(Selected in ${file}, lines ${first}–${last}:)\n${fence}${language}\n${text}\n${fence}`,
+  filtered: "A content filter interrupted the worker reply.",
   cutShort: "\n…(cut short)",
   /** Text you pasted that's long enough to go as a chip, and a text file you attached: whole, after your message. */
   pasted: (/** @type {number} */ lines, /** @type {string} */ text, /** @type {string} */ fence) =>
@@ -611,6 +612,31 @@ and ask what to change. Save it only once I say it's right.",
 
 /** Fixed model-facing instructions and boundary messages for delegated subagents (all first-person safe). */
 const SUBAGENT = {
+  omitted: (/** @type {number} */ count) => "\n\n…(" + count.toLocaleString("en-US") + " characters omitted)…\n\n",
+  toolFailure: "Some tool requests failed or were not run.",
+  cutShort: "The worker reply was cut short.",
+  report: (/** @type {any} */ data) => {
+    const { role, lane, calls, reason, rows, total, failed, limited, changed } = data;
+    return "[Subagent: " + role + " · " + lane + " · " + calls + (calls === 1 ? " call" : " calls") + "]\n"
+      + (reason ? "Incomplete: " + reason + "\n" : "")
+      + (changed ? "Changes recorded: " + changed + "\n" : "")
+      + "Observed tool results (" + total + " total, " + failed + " failed or skipped, " + limited + " partial or clipped):\n"
+      + rows.join("\n") + (total > rows.length ? "\n… " + (total - rows.length) + " results omitted" : "")
+      + "\n\nWorker report (unverified):\n";
+  },
+  observed: (/** @type {any} */ meta) => {
+    const item = meta.observed || {};
+    const brief = (/** @type {any} */ value) => {
+      const text = String(value || "").replace(/\s+/g, " ").trim();
+      return text.length > 100 ? text.slice(0, 70) + "…" + text.slice(-29) : text;
+    };
+    const range = item.start ? " lines " + item.start + "–" + item.end + " of " + item.total : "";
+    return "- " + brief(meta.name) + (meta.failed ? " failed/skipped" : "") + ": "
+      + (item.path ? brief(item.path) + " " : "") + (item.glob ? brief(item.glob) + " " : "")
+      + (range || brief(meta.summary)) + (item.extracted ? " (extracted text)" : "")
+      + (item.partial ? " [partial]" : "") + (item.clipped ? " [clipped]" : "")
+      + (item.resultCut ? " [result truncated]" : "") + (item.incomplete || meta.unread ? " [incomplete]" : "");
+  },
   readSystem: "# Subagent role\nYou are a focused read-only subagent helping a parent coding agent. You cannot modify files or \
 spawn subagents, and files outside the workspace, scratch or configured docs/skills folders aren't accessible (note them if relevant). \
 Inspect only what the task needs, batch reads and searches together, and finish with a concise, factual report citing path:line \
@@ -636,7 +662,7 @@ smallest clean change, fix any new problems you cause, and reply with a concise 
   invalidScope: (/** @type {string} */ raw) =>
     `delegate's path "${raw}" isn't a valid writable path inside the workspace or this chat's scratch folder.`,
   cappedNote: (/** @type {number} */ steps) =>
-    `(Reached the ${steps}-step subagent limit; partial findings or status follow.)`,
+    `(Reached the ${steps}-round subagent limit; partial findings or status follow.)`,
   timeout: (/** @type {number} */ seconds) =>
     `(Subagent timed out after ${seconds}s; partial progress follows.)`,
   emptyReply: "(The subagent finished without a written summary.)",

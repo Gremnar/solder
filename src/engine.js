@@ -118,7 +118,7 @@ function estimate(text) {
  *            usage: {tokens: number, assistTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
  *            effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
  *            titleSource?: "auto" | "user", titledAt?: number}} Chat
- * @typedef {{output: string, summary: string, failed?: boolean, change?: any, changes?: any[], keep?: string, ms?: number}} ToolResult
+ * @typedef {{output: string, summary: string, failed?: boolean, change?: any, changes?: any[], observed?: any, keep?: string, ms?: number}} ToolResult
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
@@ -572,7 +572,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         chat.limitHit = true;
         await this._save(chat);
         this.emit({ type: "message", chat: chat.id });
-        this.emit({ type: "done", chat: chat.id, limit: maxRounds });
+        this.emit({ type: "done", chat: chat.id, limit: maxRounds, refusedBatch: true });
         return;
       }
       await this._batch(chat, assistant, reply.finishReason === "length", maxRounds - rounds, signal, unread);
@@ -650,7 +650,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       // A request it meant but that can't be used: asked for again (a couple of times), in the user's words.
       if (repairs >= MAX_REPAIRS) { await this._save(chat); throw new Error(ASSIST.gaveUp); }
       const text = reply.finishReason === "length" ? ASSIST.cutOff
-        : parsed.unknown ? ASSIST.unknownTool(parsed.unknown, Object.keys(TOOLS).filter((t) => t !== "delegate")) : ASSIST.repair(parsed.problem || "it couldn't be read");
+        : parsed.unknown ? ASSIST.unknownTool(parsed.unknown, Object.keys(TOOLS).filter((t) => t !== "delegate" && (!settings.readOnly || READ_ONLY.has(t)))) : ASSIST.repair(parsed.problem || "it couldn't be read");
       chat.messages.push({ role: "user", content: text, meta: { typed: "Asked for the tool request again", resume: true, repair: true } });
       await this._save(chat);
       this.emit({ type: "message", chat: chat.id });
@@ -852,7 +852,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         /** @type {Stored} */
         const hasChanges = Array.isArray(/** @type {any} */ (result).changes) && /** @type {any} */ (result).changes.length > 0;
         const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
-          meta: { name, label, summary: result.summary, failed: !!result.failed, ...(result.keep ? { keep: result.keep } : {}),
+          meta: { name, label, summary: result.summary, failed: !!result.failed,
+            ...(settings.isSubagent ? { observed: { ...result.observed, resultCut: result.output.length > resultCap } } : {}),
+            ...(result.keep ? { keep: result.keep } : {}),
             ...(result.ms !== undefined ? { ms: result.ms } : {}),
             ...(result.change ? { change: result.change } : {}),
             ...(hasChanges ? { changes: /** @type {any} */ (result).changes } : {}) } };
@@ -2520,7 +2522,7 @@ function pruneCompacted(chat) {
       delete m.meta.raw;
       delete m.meta.sent;
     }
-    if (m.role === "tool" && typeof m.content === "string" && m.content.length > COMPACTED_TOOL_KEEP_CHARS) {
+    if (m.role === "tool" && m.meta?.name !== "delegate" && typeof m.content === "string" && m.content.length > COMPACTED_TOOL_KEEP_CHARS) {
       m.content = m.content.slice(0, COMPACTED_TOOL_KEEP_CHARS) + "\n…";
     } else if (m.role === "assistant") {
       if (Array.isArray(m.tool_calls) && m.tool_calls.some((/** @type {any} */ c) => c.extra_content !== undefined
@@ -2537,6 +2539,11 @@ function pruneCompacted(chat) {
             const slim = {};
             for (const key of ["path", "from", "to", "query", "glob", "name", "find", "base", "copy", "docs"]) {
               if (parsed[key] !== undefined) slim[key] = parsed[key];
+            }
+            if (next.function.name === "delegate") {
+              slim.role = String(parsed.role || "").slice(0, 72);
+              slim.mode = delegateMode(parsed);
+              if (Array.isArray(parsed.paths)) slim.paths = parsed.paths.slice(0, 6).map((/** @type {any} */ p) => String(p).slice(0, 160));
             }
             next = { ...next, function: { ...next.function, arguments: JSON.stringify(slim) } };
           }

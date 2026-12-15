@@ -78,6 +78,23 @@ async function main() {
     }
     await doc.save();
 
+    const report = "x".repeat(12000) + "end";
+    const sibling = { done: true, label: "Finished scout", failed: false, output: report };
+    const active = { running: "second", subagents: new Map([["second", sibling]]) };
+    const calls = ["first", "second"].map((id) => ({ id, function: { name: "delegate", arguments: '{"role":"Audit","task":"Inspect"}' } }));
+    const messages = [{ role: "user", content: "Audit" }, { role: "assistant", tool_calls: calls }];
+    let shown;
+    const mock = { chat: { id: "ui", messages }, runs: { get: () => active },
+      view: { webview: { postMessage: (msg) => { shown = msg.output; } } } };
+    const row = panel.items.call(mock).items.find((m) => m.id === "second");
+    panel.sendStepOutput.call(mock, "second");
+    check("A completed sibling stops its clock and exposes its report before the first finishes",
+      !row.pending && !row.running && row.summary === sibling.label && shown === report);
+    messages.push({ role: "tool", tool_call_id: "second", meta: { name: "delegate" }, content: report });
+    panel.items.call(mock);
+    panel.sendStepOutput.call(mock, "second");
+    check("A recorded report keeps its tail without a cached progress row", !active.subagents.size && shown === report);
+
     // 0. Open an existing text file in Group 1 so we can verify Live Preview opens in the SAME group without splitting.
     const existingPath = path.join(ws, "existing.txt");
     fs.writeFileSync(existingPath, "hello\n");

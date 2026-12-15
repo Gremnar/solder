@@ -597,12 +597,14 @@ class WorkspaceTools {
     let size = 0;
     let notedLongReadable = false;
     let notedLongHuge = false;
+    let clipped = false;
     // A digital signature's lines (several thousand tokens of base64) are one line here.
     const signature = SIGNED.test(document.getText())
       ? signatureBlocks(Array.from({ length: total }, (_, index) => document.lineAt(index).text)) : [];
     for (let line = start; line <= end; line++) {
       const block = signature.find(([first, last]) => line - 1 >= first && line - 1 <= last);
       if (block) {
+        clipped = true;
         const note = RESULTS.signatureLeftOut(block[0] + 1, block[1] + 1);
         lines.push(note);
         size += note.length + 1;
@@ -614,6 +616,7 @@ class WorkspaceTools {
       // Emit the full advice once per kind, then a compact length marker on further long lines to save tokens.
       let text;
       if (raw.length > LONG_LINE_CHARS && !narrow) {
+        clipped = true;
         const readable = raw.length < MAX_OUTPUT_CHARS - 100;
         const already = readable ? notedLongReadable : notedLongHuge;
         if (readable) notedLongReadable = true; else notedLongHuge = true;
@@ -624,6 +627,7 @@ class WorkspaceTools {
       }
       if (size + text.length > MAX_OUTPUT_CHARS) {
         if (lines.length) { end = line - 1; break; }
+        clipped = true;
         // One line longer than the whole cap (minified code, a data file): its start only.
         lines.push(text.slice(0, MAX_OUTPUT_CHARS) + "\n" + RESULTS.longLine(line, text.length - String(line).length - 1, false));
         end = line;
@@ -637,7 +641,8 @@ class WorkspaceTools {
     if (!document.getText().length) output = RESULTS.readEmpty;
     // A folder's AGENTS.md rides along as `keep`, so it stays when this result is later cut (skip if Stop already fired).
     const agents = signal?.aborted ? "" : this.nestedAgents(file, chat);
-    return { output, summary: `Read ${file.shown}` + (partial ? ` · lines ${start}–${end} of ${total}` : ` · ${total} lines`),
+    return { output, observed: { path: file.shown, start, end, total, partial, clipped,
+      extracted: isOffice(file.full) || isSqlite(file.full) }, summary: `Read ${file.shown}` + (partial ? ` · lines ${start}–${end} of ${total}` : ` · ${total} lines`),
       ...(agents ? { keep: agents } : {}) };
   }
 
@@ -1410,8 +1415,9 @@ class WorkspaceTools {
       if (lines.length > limit) break;
     }
     const count = lines.length;
+    const observed = { path: scope?.shown || "", glob, clipped: count > limit || capped || busyFiles.length > 0, incomplete };
     if (!count) {
-      return { output: RESULTS.noMatches(query, [where, args.glob].filter(Boolean).join(", ")), summary: `Searched "${short(query)}" · no matches` };
+      return { observed, output: RESULTS.noMatches(query, [where, args.glob].filter(Boolean).join(", ")), summary: `Searched "${short(query)}" · no matches` };
     }
     const singleFile = places.length === 1 && places[0].target !== ".";
     let note = incomplete ? "\n\n" + RESULTS.searchIncomplete(SEARCH_MS / 1000) : "";
@@ -1423,7 +1429,7 @@ class WorkspaceTools {
       const files = lines.map((line) => { const cut = line.lastIndexOf(":"); return `${line.slice(0, cut)} (${line.slice(cut + 1)})`; })
         .sort((a, b) => a.localeCompare(b));
       const over = count > MAX_FOUND || capped;
-      return { output: files.slice(0, MAX_FOUND).join("\n") + (over ? "\n\n" + RESULTS.filesCapped(MAX_FOUND) : "") + note,
+      return { observed, output: files.slice(0, MAX_FOUND).join("\n") + (over ? "\n\n" + RESULTS.filesCapped(MAX_FOUND) : "") + note,
         summary: `Searched "${short(query)}" · ${over ? MAX_FOUND + "+" : count} file${count === 1 ? "" : "s"}` };
     }
     // With the lines around each match: read from the files as the editor has them (unsaved changes included).
@@ -1440,7 +1446,7 @@ class WorkspaceTools {
       const moreFiles = !singleFile ? formatUnshownFiles(unshown) : "";
       const over = count > MAX_SEARCH_LINES || capped;
       const cap = left ? "" : capped ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : "";
-      return { output: shown + (moreFiles ? "\n" + moreFiles : "") + busyNote + cap + note,
+      return { observed: { ...observed, clipped: observed.clipped || !!left }, output: shown + (moreFiles ? "\n" + moreFiles : "") + busyNote + cap + note,
         summary: `Searched "${short(query)}" · ${over ? MAX_SEARCH_LINES + "+" : count} matches, with the lines around them` };
     }
     if (count > MAX_SEARCH_LINES || capped) {
@@ -1451,7 +1457,7 @@ class WorkspaceTools {
     } else {
       note = busyNote + note;
     }
-    return { output: lines.join("\n") + note, summary: `Searched "${short(query)}" · ${count > MAX_SEARCH_LINES || capped ? MAX_SEARCH_LINES + "+" : count} lines` };
+    return { observed, output: lines.join("\n") + note, summary: `Searched "${short(query)}" · ${count > MAX_SEARCH_LINES || capped ? MAX_SEARCH_LINES + "+" : count} lines` };
   }
 
   // ----------------------------------------------------------------------- docs --
@@ -1817,7 +1823,7 @@ class WorkspaceTools {
       return { output: `${lines[0].slice(0, cut)} (${lines[0].slice(cut + 1)})`, summary: `Searched "${short(query)}" · 1 file` };
     }
     const more = lines.length > MAX_SEARCH_LINES;
-    return { output: lines.slice(0, MAX_SEARCH_LINES).join("\n") + (more ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : ""),
+    return { observed: { path: file.shown, clipped: more }, output: lines.slice(0, MAX_SEARCH_LINES).join("\n") + (more ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : ""),
       summary: `Searched "${short(query)}" · ${more ? MAX_SEARCH_LINES + "+" : lines.length} lines` };
   }
 
@@ -2010,7 +2016,7 @@ class WorkspaceTools {
       }
       if (dirs.size) foldersNote = `\nTop-level folders: ${[...dirs].sort((a, b) => a.localeCompare(b)).slice(0, 30).join(", ")}`;
     }
-    return { output: shown.slice(0, MAX_FOUND).join("\n") + (more ? "\n\n" + RESULTS.filesCapped(MAX_FOUND) + foldersNote : ""),
+    return { observed: { clipped: more }, output: shown.slice(0, MAX_FOUND).join("\n") + (more ? "\n\n" + RESULTS.filesCapped(MAX_FOUND) + foldersNote : ""),
       summary: `Found ${more ? MAX_FOUND + "+" : shown.length} file${shown.length === 1 ? "" : "s"} · ${args.glob}` };
   }
 

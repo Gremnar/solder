@@ -561,8 +561,9 @@ class SolderPanel {
       if (this.chat?.id === run?.id) this.post();
     };
     const baseTools = this.toolsFor(parentChat, run?.tools?.attached || []);
+    let result;
     try {
-      return await runSubagent({
+      result = await runSubagent({
         args,
         parentChat,
         parentSignal: ctx?.signal,
@@ -619,8 +620,8 @@ class SolderPanel {
         onProgress: ({ role, mode, lane, steps, detail, since }) => {
           if (!run || !callId) return;
           const tag = mode === "edit" ? "[edit] " : "";
-          const laneHint = mode === "read" ? ` · ${lane}` : "";
-          const stepHint = steps > 0 ? ` · step ${steps}` : "";
+          const laneHint = " · " + lane + " · " + (lane === "assist" ? assistModel : toolModel);
+          const stepHint = steps > 0 ? " · " + steps + (steps === 1 ? " call" : " calls") : "";
           const tail = detail ? ` · ${detail.length > 52 ? detail.slice(0, 51) + "…" : detail}` : "";
           run.subagents.set(callId, { label: `delegate ${tag}${role}${laneHint}${stepHint}${tail}`, since });
           const wait = 150 - (Date.now() - lastPosted);
@@ -636,9 +637,15 @@ class SolderPanel {
           }).catch(() => {});
         },
       });
+      return result;
     } finally {
       if (progressTimer) clearTimeout(progressTimer);
-      if (run?.subagents && callId) run.subagents.delete(callId);
+      if (run?.subagents && callId) {
+        // Wire order may leave this completed sibling waiting behind an earlier call.
+        run.subagents.set(callId, { done: true, label: result?.summary || "Subagent interrupted",
+          failed: result?.failed ?? true, output: result?.output });
+        flushProgress();
+      }
       if (this.chat?.id === parentChat.id) this.updateStatusBar();
     }
   }
@@ -2836,9 +2843,11 @@ class SolderPanel {
       case "review": {
         const toolMsg = this.chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === message.id);
         const list = this.messageChanges(toolMsg);
-        if (Array.isArray(toolMsg?.meta?.changes) && list.length) {
+        if (Array.isArray(toolMsg?.meta?.changes)) {
           const entries = netChanges(list.map((entry) => entry.change));
-          if (entries.length) await this.tools.reviewAll(entries, `Solder: ${toolMsg.meta.summary || "Subagent changes"}`);
+          if (!entries.length) { vscode.window.showInformationMessage("Solder: no changes remain for this step."); return; }
+          const { notes } = await this.tools.reviewAll(entries, "Solder: " + (toolMsg.meta.summary || "Subagent changes"));
+          if (notes.length) vscode.window.showInformationMessage("Solder: " + notes.join(" · "));
         } else if (toolMsg?.meta?.change) {
           await this.tools.review(toolMsg.meta.change);
         }
@@ -3962,10 +3971,11 @@ class SolderPanel {
       const m = messages[i];
       if (m.role === "tool" && m.tool_call_id === id) {
         const text = String(m.content || "");
-        output = text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
+        output = m.meta?.name === "delegate" ? text : text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
         break;
       }
     }
+    if (!output) output = this.runs.get(this.chat.id)?.subagents?.get(id)?.output || "";
     this.view.webview.postMessage({ type: "stepOutput", chatId: this.chat.id, id, output });
   }
 
@@ -4176,7 +4186,7 @@ class SolderPanel {
           change: !!(meta.change || (subChanges && subChanges.length)),
           changeCount: subChanges ? subRemaining : (meta.change && !meta.undone ? 1 : 0),
           created: !!meta.change?.created, removed: !!meta.change?.removed,
-          noDiff: subChanges ? false : !!(meta.change?.removed || meta.change?.moved || meta.change?.copied),
+          noDiff: subChanges ? subRemaining === 0 : !!(meta.change?.removed || meta.change?.moved || meta.change?.copied),
           undone: subChanges ? subRemaining === 0 : !!meta.undone,
           previewable: !meta.failed && !meta.undone && !meta.change?.removed && (step.name === "write_file" || step.name === "edit_file") && isPreviewablePath(meta.change?.shown || step.path),
           steer: meta.steer || "",
@@ -4188,9 +4198,11 @@ class SolderPanel {
     }
     const activeRun = this.runs.get(this.chat.id);
     for (const step of steps.values()) {
-      if (!step.pending) continue;
+      if (!step.pending) { activeRun?.subagents?.delete(step.id); continue; }
       const sub = activeRun?.subagents?.get(step.id);
-      if (sub) {
+      if (sub?.done) {
+        Object.assign(step, { pending: false, running: false, summary: sub.label, failed: sub.failed, hasOutput: !!sub.output });
+      } else if (sub) {
         step.running = true;
         step.label = sub.label;
         step.since = sub.since;
@@ -4332,6 +4344,7 @@ function draftingLabel(/** @type {{name: string, chars: number, path: string}[]}
   const what = { write_file: "Writing", edit_file: "Editing", move_item: "Moving", remove_item: "Removing", delegate: "Delegating" }[last.name] || "Preparing";
   const target = last.path ? last.path.split(/[\\/]/).slice(-2).join("/") : last.name || "a step";
   const more = calls.length > 1 ? ` (step ${calls.length})` : "";
+  if (last.name === "delegate") return "Delegating" + more + " · " + size + " so far";
   return `${what} ${target}${more} · ${size} so far`;
 }
 

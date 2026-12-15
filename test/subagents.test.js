@@ -148,7 +148,7 @@ test("createSubagentTools blocks nesting, read-mode writes, deletions, out-of-sc
   assert.equal(changes.length, 2);
 });
 
-test("runSubagent defaults read mode to Assist lane, escalates on deep=true, keeps edit on Tool lane, queues cleanly, and preserves parent context gauge", async () => {
+test("runSubagent defaults read mode to Assist lane, falls back without an Assist target, keeps edit on Tool lane, queues cleanly, and preserves parent context gauge", async () => {
   const seen = [];
   const pool = new SubagentPool({ assistLimit: 2, toolLimit: 2 });
   const parent = Engine.newChat();
@@ -185,7 +185,7 @@ test("runSubagent defaults read mode to Assist lane, escalates on deep=true, kee
   assert.equal(readRes.failed, false);
   assert.deepEqual(seen[0], { lane: "assist", model: "assist-a" });
   assert.match(assistPrompt, /focused read-only subtask/i);
-  assert.match(readRes.output, /\[Subagent: Auth audit · read · assist · 1 step\]/);
+  assert.match(readRes.output, /\[Subagent: Auth audit · read · assist · 1 call\]/);
   assert.equal(parent.usage.assistTokens, 370);
   assert.equal(parent.usage.context, 42_000, "parent context window gauge must stay untouched");
 
@@ -464,4 +464,65 @@ test("a queued edit checks cancellation, approval and scope after acquiring the 
     });
     assert.equal((await sub.run("write_file", { path: "src/x" }, { signal: ac.signal })).failed, true);
   }
+});
+
+/** Script a real child loop, including the round limit and its terminal events. */
+async function scriptedChild(reply, extra = {}) {
+  const parent = Engine.newChat();
+  return runSubagent({
+    args: { role: "Audit", task: "Review", mode: "edit", paths: ["src"] },
+    parentChat: parent, toolModel: "model-a", pool: new SubagentPool(),
+    baseTools: makeFakeTools({ run: async () => ({ output: "saved", summary: "Saved", change: { path: "src/a" } }) }),
+    newChat: () => Engine.newChat(),
+    createEngine: ({ onEvent, subTools, maxRounds }) => new Engine({
+      client: { reply },
+      host: { systemPrompt: async () => "test", save: async () => {}, needsApproval: () => null, runTool: subTools.run },
+      settings: () => ({ model: "model-a", isSubagent: true, maxRounds, compactAt: 100000 }), onEvent,
+    }),
+    ...extra,
+  });
+}
+
+test("child errors, cutoff, timeout and refused batches never become successful narration, even after an edit", async () => {
+  for (const end of ["error", "length", "timeout", "round", "complete"]) {
+    let n = 0;
+    const result = await scriptedChild(async (req) => {
+      if (!n++ || end === "round") return { content: "I will edit both.", calls: [
+        { id: "a", name: "write_file", arguments: '{"path":"src/a","content":"ok"}' }] };
+      if (end === "timeout") await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        req.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      if (end === "error") throw new Error("scripted failure");
+      return { content: "Final text", calls: [], finishReason: end === "length" ? "length" : "stop" };
+    }, { maxEditSteps: 1, timeoutMs: end === "timeout" ? 30 : 10000 });
+    assert.equal(result.failed, end !== "complete", result.output);
+    assert.equal(result.changes?.length, 1);
+    assert.doesNotMatch(result.output, /I will edit/);
+    assert.match(result.output, { error: /scripted failure/, length: /output limit/, timeout: /timed out/, round: /round subagent limit/, complete: /Final text/ }[end]);
+  }
+});
+
+test("observations survive contrary prose, report clipping, a failed request and compaction", async () => {
+  let calls = 0;
+  const result = await scriptedChild(async () => calls++ === 0 ? { content: "", calls: [
+    { id: "a", name: "read_file", arguments: '{"path":"requested"}' },
+    { id: "b", name: "search", arguments: '{"query":"x"}' },
+    { id: "c", name: "read_file", arguments: '{"path":"AGENTS.md"}' },
+  ] } : { content: "Everything checked." + "x".repeat(20000) + "TAIL", calls: [] }, {
+    baseTools: makeFakeTools({ run: async (name) => name === "search"
+      ? { output: "x".repeat(90000), summary: "200+ hits", observed: { clipped: true, incomplete: true } }
+      : { output: "source", summary: "Read", observed: { path: "actual", start: 1, end: 2000, total: 2201, partial: true } } }),
+  });
+  assert.equal(result.failed, true);
+  assert.ok(result.output.length <= MAX_REPORT_CHARS);
+  assert.match(result.output, /actual +lines 1–2000 of 2201 \[partial\]/);
+  assert.match(result.output, /200\+ hits \[clipped\] \[result truncated\] \[incomplete\]/);
+  assert.match(result.output, /failed\/skipped: Needs approval/);
+  assert.match(result.output, /unverified[\s\S]*Everything checked[\s\S]*characters omitted[\s\S]*TAIL$/);
+  const fn = { name: "delegate", arguments: JSON.stringify({ role: "Audit", mode: "edit", task: "x".repeat(4000), paths: ["src"] }) };
+  const messages = [{ role: "assistant", tool_calls: [{ function: fn }] }, { role: "tool", meta: { name: "delegate" }, content: result.output }];
+  require("../src/engine.js").pruneCompacted({ messages, compaction: { through: 2 } });
+  assert.deepEqual(JSON.parse(messages[0].tool_calls[0].function.arguments), { role: "Audit", mode: "edit", paths: ["src"] });
+  assert.equal(messages[1].content, result.output);
 });

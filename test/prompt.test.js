@@ -45,6 +45,10 @@ const SUBAGENT_SAMPLES = {
   outsideScope: [["src/other.js", ["src/a.js"]]],
   needsParentApproval: [[".git/config", "Protected."]],
   invalidScope: [["../escape"]],
+  omitted: [[123]],
+  report: [[{ role: "Audit", lane: "read", calls: 1, reason: "Stopped", rows: ["result"], total: 2, failed: 1, limited: 1, changed: "a.js" }]],
+  observed: [[{ name: "read_file", observed: { path: "a.js", start: 1, end: 2, total: 5, partial: true, clipped: true } }],
+    [{ name: "search", summary: "hits", failed: true, observed: { incomplete: true, resultCut: true } }]],
   cappedNote: [[12]],
   timeout: [[240]],
 };

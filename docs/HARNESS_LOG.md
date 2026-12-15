@@ -402,3 +402,10 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
 - **Hypothesis.** Draining launched work in request order and checkpointing each mutation prevents Stop or an earlier failure from hiding later changes. Explicit refusal and recovery messages should discourage blind retries.
 - **Offline evidence.** Scripted two-worker tests cover Stop, a read-only switch, an injected parent save failure and fresh-store recovery while a sibling is outstanding. Editor simulations cover competing creation, partial rejection, failed diagnostics and typing during saves and Undo.
 - **Pending live validation.** Exercise scoped and direct edits, Stop, new approval requirements and recovery on throwaway files before refreshing the prompt fingerprint. No live results or model-quality claims. Revisit on evidence of premature retries or missed recovery records.
+
+
+### SIM-031 — Distinguish worker evidence from the answer (2026-12-14)
+
+- **Hypothesis.** Showing observations first and explicitly marking interruptions helps the parent avoid treating an unverified summary or earlier narration as proof. One round can contain multiple calls.
+- **Offline evidence.** Scripted child engines returned an incomplete result for an error, an output cutoff, a timeout and a refused extra batch, retaining one change in each case. A genuine answer at the same round boundary succeeded. A clipped report kept the observed range, search truncation, refusal and tail. Unit fixtures cover 2,201 lines and a 50,000-character line.
+- **Pending live validation.** Check both lanes on a planted bug beyond line 2,000, misleading coverage prose, blocked access, pagination, partial streaming and the final round. Check direct edits still stay direct. The bounded evidence describes tool returns, without certifying that a model understood the files. Revisit if wording prompts unnecessary retries.
