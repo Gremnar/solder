@@ -10,7 +10,7 @@
   const input = /** @type {HTMLTextAreaElement} */ ($("input"));
   /** @type {any} */
   let state = null;
-  const editor = { file: "", selection: "" };
+  const editor = { file: "", selection: "", version: "" };
   const chipsOn = { file: true, selection: true };
   /** @type {Set<string>} */
   const open = new Set(); // steps whose output is shown
@@ -28,17 +28,19 @@
   }
   // An opaque handle stays pending until the transport receipt. No private text here.
   const waiting = new Map(saved.noteWaiting || []);
+  const redirected = new Set(saved.redirected || []);
   const recover = new Set(waiting.keys());
   /** @param {any} result */
   function noteResult(result) {
+    if (!result.sent && result.target && result.target !== result.chatId) {
+      if (redirected.has(result.handle)) return;
+      redirected.add(result.handle);
+      if (redirected.size > 32) redirected.delete(redirected.values().next().value);
+    }
     const draft = waiting.get(result.handle);
     if (!draft) {
-      // A pending note can be retired by a cross-window deletion before
-      // Send. An in-flight command already owns its own redirection.
-      if (!result.sent && result.target && result.target !== result.chatId && !pendingDrafts.has(result.chatId)) {
-        const text = takeDraft(result.chatId);
-        if (text) { restoreDraft(result.target, text); saveDraft(); }
-      }
+      // Focus can retire a pending note before an in-flight command is admitted.
+      if (!result.sent && result.target && result.target !== result.chatId) moveDraft(result.chatId, result.target);
       return;
     }
     if (draft.chatId !== result.chatId) return;
@@ -58,7 +60,7 @@
     }
     saveDraft();
   }
-  /** @type {Map<string, {id: string, text: string, later?: string}>} */
+  /** @type {Map<string, {id: string, text: string, later?: string, target?: string}>} */
   const pendingDrafts = new Map(saved.pendingDrafts || []);
   const inherited = new Set(pendingDrafts.keys());
   for (const [key, pending] of pendingDrafts) {
@@ -93,24 +95,41 @@
     if (input.value) drafts.set(chat, input.value); else drafts.delete(chat);
     const stored = new Map(drafts);
     for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
-    vscode.setState({ noteWaiting: [...waiting], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
+    vscode.setState({ noteWaiting: [...waiting], redirected: [...redirected], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
       receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
     // The host needs only IDs for draft-only navigation, including the interval
     // between clearing the composer and receiving an admission decision.
     const ids = new Set([...stored.keys(), ...[...waiting.values()].map(draft => draft.chatId)]);
+    for (const [key, pending] of pendingDrafts) if (pending.target) {
+      ids.delete(key);
+      ids.add(pending.target);
+    }
     if (ids.size !== reportedDrafts.size || [...ids].some(id => !reportedDrafts.has(id))) {
       reportedDrafts = ids;
       vscode.postMessage({ type: "draftPresence", ids: [...ids] });
     }
   }
+  /** The receipt still names the original chat, even after a focus refresh
+   * moves its attachments and type-ahead to a new chat. @param {string} chatId @param {string} target */
+  function moveDraft(chatId, target) {
+    const pending = pendingDrafts.get(chatId);
+    if (pending) pending.target = target;
+    const text = takeDraft(chatId);
+    if (text) restoreDraft(target, text);
+    saveDraft();
+  }
+  /** @param {string} chatId */
+  function submitting(chatId) {
+    return pendingDrafts.has(chatId) || [...pendingDrafts.values()].some(item => item.target === chatId);
+  }
   /** @param {any} fields */
   function submitDraft(fields) {
     const chatId = state.chat.id;
-    if (pendingDrafts.has(chatId)) return;
+    if (submitting(chatId)) return;
     const draftId = Date.now().toString(36) + "-" + (++draftSequence);
     pendingDrafts.set(chatId, { id: draftId, text: input.value });
     clearBox();
-    vscode.postMessage({ ...fields, draftId, chatId, visualIds: state.visualIds || [] });
+    vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, draftId, chatId, visualIds: state.visualIds || [] });
   }
   /** @param {any} result */
   function settleDraft(result) {
@@ -119,7 +138,7 @@
     pendingDrafts.delete(result.chatId);
     inherited.delete(result.chatId);
     if (!result.accepted) {
-      const target = result.target || result.chatId;
+      const target = pending.target || result.target || result.chatId;
       restoreDraft(target, target === result.chatId ? pending.text : joinDraft(pending.text, takeDraft(result.chatId)));
     }
     saveDraft();
@@ -1462,8 +1481,8 @@
     const mark = item.pending ? "" : item.undone ? ICONS.undo : item.failed ? ICONS.cross : ICONS.check;
     const acts = item.change && !item.pending
       ? `<span class="acts">${item.previewable ? `<button data-preview-file="${escape(item.path)}" title="Open in Solder Live Preview" aria-label="Preview: ${escape(item.path)}">Preview</button>` : ""}` +
-        `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
-        `${item.undone ? "" : `<button data-undo="${escape(item.id)}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
+        `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" data-index="${item.at}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
+        `${item.undone ? "" : `<button data-undo="${escape(item.id)}" data-index="${item.at}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
     const label = item.pending ? item.label : (item.summary || item.label) + (item.undone ? " · undone" : "");
     const hasOut = !!(item.hasOutput || item.output);
     const outText = item.output ?? stepOutputs.get(item.id);
@@ -2674,8 +2693,10 @@
     const was = state;
     // When `post()` omitted unchanged `items` over IPC, keep the cached array reference for this chat.
     if (message.chat && !Array.isArray(message.chat.items)) {
-      const same = was && was.chat?.id === message.chat.id && Array.isArray(was.chat.items);
+      const same = was && was.chat?.id === message.chat.id && was.chat.itemsKey === message.chat.itemsKey && Array.isArray(was.chat.items);
       message.chat.items = same ? was.chat.items : [];
+      // A lost full update must never give an older button a new address.
+      if (!same && message.chat.itemsKey) vscode.postMessage({ type: "refreshTranscript" });
       if (same && typeof message.chat.itemsHidden !== "number" && typeof was.chat.itemsHidden === "number") {
         message.chat.itemsHidden = was.chat.itemsHidden;
       }
@@ -2693,17 +2714,15 @@
     }
     state = message;
     for (const receipt of message.draftReceipts || []) settleDraft(receipt);
-    if (inherited.has(state.chat.id)) {
-      const key = state.chat.id;
+    for (const key of inherited) {
+      if ((pendingDrafts.get(key)?.target || key) !== state.chat.id) continue;
       const draftId = pendingDrafts.get(key)?.id;
       if (!message.submitting?.includes(JSON.stringify([key, draftId]))) {
         settleDraft({ chatId: key, draftId, accepted: false });
         announce("Draft recovered. Check chat history before sending again.");
       }
     }
-    if (!was || waiting.size) {
-      for (const receipt of message.noteReceipts || []) if (!was || waiting.has(receipt.handle)) noteResult(receipt);
-    }
+    for (const receipt of message.noteReceipts || []) noteResult(receipt);
     // A replacement extension host may have no outcome for a prior attempt.
     // Recover only drafts inherited at startup, when their own chat is idle.
     if (!state.busy) for (const handle of recover) {
@@ -2822,7 +2841,8 @@
     const message = event.data;
     if (message.type === "state") {
       // Carry forward cached `items` if a newer deferred state omitted unchanged `items` after an earlier deferred state included them.
-      if (message.chat && !Array.isArray(message.chat.items) && reveal.pending?.chat?.id === message.chat.id && Array.isArray(reveal.pending.chat.items)) {
+      if (message.chat && !Array.isArray(message.chat.items) && reveal.pending?.chat?.id === message.chat.id &&
+          reveal.pending.chat.itemsKey === message.chat.itemsKey && Array.isArray(reveal.pending.chat.items)) {
         message.chat.items = reveal.pending.chat.items;
         if (typeof message.chat.itemsHidden !== "number" && typeof reveal.pending.chat.itemsHidden === "number") {
           message.chat.itemsHidden = reveal.pending.chat.itemsHidden;
@@ -2890,16 +2910,15 @@
       }
     } else if (message.type === "editor") {
       if (message.selection !== editor.selection) chipsOn.selection = true;
+      editor.version = message.version;
       editor.file = message.file;
       editor.selection = message.selection;
       if (state) renderComposer();
     } else if (message.type === "draftResult") {
       settleDraft(message);
     } else if (message.type === "moveDraft") {
-      // A peer deleted the source on focus, with no note or Send to redirect it.
       if (!state) return;
-      const text = takeDraft(message.chatId);
-      if (text) { restoreDraft(message.target, text); saveDraft(); }
+      moveDraft(message.chatId, message.target);
       vscode.postMessage({ type: "draftReceived", chatId: message.chatId, receipt: message.receipt });
     } else if (message.type === "editText") {
       if (!state) return; // ready replays unsettled edits after the initial state
@@ -3010,16 +3029,10 @@
   }
   /** @param {string} name @param {string} arg */
   function runCommand(name, arg) {
-    if (["plan", "review", "skill", "coordinate"].includes(name)) {
-      stickToBottom = true;
-      submitDraft({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
-      return;
-    }
-    clearBox();
-    if (name === "help") { vscode.postMessage({ type: "guide" }); return; }
-    if (name === "model" && !arg) { if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (name === "new" || name === "fork") stickToBottom = true;
-    vscode.postMessage({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
+    if (name === "help") { clearBox(); vscode.postMessage({ type: "guide" }); return; }
+    if (name === "model" && !arg) { clearBox(); if (!state?.locks?.model) toggle("model-menu"); return; }
+    if (["plan", "review", "skill", "coordinate", "new", "fork"].includes(name)) stickToBottom = true;
+    submitDraft({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
   }
   function clearBox() {
     input.value = "";
@@ -3113,10 +3126,10 @@
     if (note && state.busy && (!state.noteRun || (!text && state.attachments.length === 1))) return;
     const fields = { type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file };
     if (note && !state.busy) {
-      if (pendingDrafts.has(state.chat.id)) return;
+      if (submitting(state.chat.id)) return;
       waiting.set(note.id, { chatId: state.chat.id, text: input.value });
       clearBox();
-      vscode.postMessage({ ...fields, chatId: state.chat.id, knowledge: note.id, visualIds: state.visualIds || [] });
+      vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, chatId: state.chat.id, knowledge: note.id, visualIds: state.visualIds || [] });
     } else submitDraft({ ...fields, ...(note ? { noteSteer: state.noteRun } : {}) });
     replay($("send"), "launch");
     stickToBottom = true;
@@ -3271,8 +3284,12 @@
       renderTranscript();
       return;
     }
-    if (d.undoTask) { vscode.postMessage({ type: "undoTask", at: Number(d.undoTask) }); return; }
-    if (d.reviewTask) { vscode.postMessage({ type: "reviewTask", at: Number(d.reviewTask) }); return; }
+    if (d.undo || d.review || d.undoTask || d.reviewTask) {
+      const type = d.undo ? "undo" : d.review ? "review" : d.undoTask ? "undoTask" : "reviewTask";
+      vscode.postMessage({ type, chatId: state.chat.id, itemsKey: state.chat.itemsKey,
+        id: d.undo || d.review, at: Number(d.index ?? d.undoTask ?? d.reviewTask) });
+      return;
+    }
     if (d.preview) {
       const card = /** @type {HTMLElement | null} */ (el.closest(".approval"));
       vscode.postMessage({ type: "previewApproval", id: d.preview, chatId: card?.dataset.chat || state.chat.id });
@@ -3331,9 +3348,7 @@
     else if (d.model) { closeMenus(); vscode.postMessage({ type: "model", id: d.model }); }
     else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
     else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
-    else if (d.undo) vscode.postMessage({ type: "undo", id: d.undo });
     else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer), chatId: state.chat.id });
-    else if (d.review) vscode.postMessage({ type: "review", id: d.review });
     else if (d.decide) {
       const card = /** @type {HTMLElement} */ (el.closest(".approval"));
       const note = /** @type {HTMLInputElement} */ (card.querySelector("input")).value;

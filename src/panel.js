@@ -54,8 +54,8 @@ const IMAGES_NEED_TOOLS = "This chat's model is an Assist model, which reads tex
 const IMAGES_NEED_TOOLS_SHORT = "images need a Tool model (Assist models read text only)";
 /** Attachments: the most with one message, and the biggest read at all (inline budget is MAX_INLINE_CHARS / CACHED_INLINE_CHARS). */
 const MAX_ATTACHMENTS = 10;
-const MAX_ATTACH_BYTES = 20_000_000;
 const MAX_MESSAGE_IMAGE_BYTES = 5_000_000;
+const MAX_ATTACH_BYTES = 20_000_000;
 /** The longest paste taken at all. */
 const MAX_PASTE_CHARS = 400_000;
 /**
@@ -146,8 +146,9 @@ const PASTE_UNASKED = "Paste, and don't ask again in this chat";
 /** Messages from the panel that act on the open chat: it's brought up to date first (see syncChat). */
 const ON_THE_CHAT = new Set(["starter", "command", "chatAction", "moveChatProject", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
   "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "attachTerminal", "terminalAction", "previewAction", "folder", "clearFolder"]);
+const CHANGE_ACTION = new Set(["undo", "undoTask", "review", "reviewTask"]);
 /** Of those, the ones that name a message or a step by its place in the chat. */
-const BY_PLACE = new Set(["editMessage", "deleteMessage", "undo", "undoTask", "review", "reviewTask"]);
+const BY_PLACE = new Set(["editMessage", "deleteMessage", ...CHANGE_ACTION]);
 const MAX_SELECTION_CHARS = 12_000;
 const SHOWN_OUTPUT_CHARS = 6_000;
 /** Cached display label/path per immutable tool-call object so rebuilding `items()` skips repeated JSON.parse calls. @type {WeakMap<any, {label: string, path: string}>} */
@@ -236,7 +237,10 @@ class SolderPanel {
     /** @type {any} */
     this._liveTimer = null;
     /** Last `{file, selection}` payload posted by `postEditor()` to skip identical cursor-move redraws. */
-    this._lastEditorKey = "";
+    /** @type {{inputs: any[], id: string} | undefined} */
+    this._composer = undefined;
+    this._editorVersion = "";
+    this._lastEditorKey = "\0";
     /** Short-TTL cache for `readProject()` while viewing a project page so 400 ms posts don't re-read disk. @type {{key: string, at: number, project: any} | null} */
     this._projectPageCache = null;
     /** Last terminal Solder pasted into, so the next command finished there auto-feeds its output back as a chip. @type {{terminal: vscode.Terminal, at: number, code: string} | null} */
@@ -272,10 +276,6 @@ class SolderPanel {
     this.knowledge = new KnowledgeUI(vscode, this, () => policy.gate());
     /** Outcome handles only. A reloaded webview can reconcile its unsent draft. @type {Map<string, any>} */
     this.noteReceipts = new Map();
-    /** @type {Map<string, any>} */
-    this.draftReceipts = new Map();
-    /** @type {Set<string>} */
-    this.submitting = new Set();
     this.noteView = 0;
     /** @type {{page: string, skillForm: boolean, notice: string, noticeKind: string} | null} the Projects screen, when it's open */
     this.projectsView = null;
@@ -289,13 +289,17 @@ class SolderPanel {
     this.foundLast = [];
     /** @type {Map<string, any[]>} by chat: a chat's unsent attachments are its own, and go nowhere else */
     this.drafts = new Map();
-    /** @type {Set<string>} A source chat is changing until its save settles. */
+    /** @type {Map<string, any>} */
+    this.draftReceipts = new Map();
+    /** @type {Set<string>} */
+    this.submitting = new Set();
+    /** @type {Set<string>} */
     this.editing = new Set();
-    /** Empty chats with unsent work in this window only. @type {Map<string, any>} */
+    /** @type {Map<string, any>} */
     this.draftChats = new Map();
-    /** Only presence crosses the bridge. The composer owns the words. @type {Set<string>} */
+    /** @type {Set<string>} */
     this.composerDrafts = new Set();
-    /** @type {Map<string, any>} Source-scoped handoffs awaiting a webview receipt. */
+    /** @type {Map<string, any>} */
     this.draftReplies = new Map();
     /** Your key, which goes only to the gateway it was saved for (your organization's address takes it along). */
     this.savedKey = new SavedKey(context.secrets, KEY, () => ({ endpoint: String(solderSettings().get("endpoint", "") || ""), trusted: policy.locked("endpoint") }));
@@ -429,19 +433,19 @@ class SolderPanel {
   resolveWebviewView(view) {
     this.view = view;
     this._postedItems = null;
-    this._lastEditorKey = "";
+    this._lastEditorKey = "\0";
     this._resetPostedLive();
     const media = vscode.Uri.joinPath(this.context.extensionUri, "media");
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
     view.webview.html = this.html(view.webview, media);
-    view.webview.onDidReceiveMessage((message) => this.onMessage(message).catch((error) =>
+    view.webview.onDidReceiveMessage((message) => this.receiveMessage(view, message).catch((error) =>
       vscode.window.showErrorMessage(`Solder: ${error instanceof Error ? error.message : error}`)));
     view.onDidChangeVisibility(() => {
       if (this.view !== view) return;
       view.webview.postMessage({ type: "visible", visible: view.visible });
       if (view.visible) {
         this.syncChat();
-        this._lastEditorKey = "";
+        this._lastEditorKey = "\0";
         this.postEditor();
         this.post();
         this.replayDraftReplies();
@@ -453,7 +457,7 @@ class SolderPanel {
         if (this.view === view) {
           this.view = null;
           this._postedItems = null;
-          this._lastEditorKey = "";
+          this._lastEditorKey = "\0";
           this._resetPostedLive();
         }
       });
@@ -555,6 +559,8 @@ class SolderPanel {
     const check = () => {
       const s = this.settings();
       if (request.signal?.aborted || (run?.route && run.route !== client)
+        || (run?.recipient && (this.recipientModel(run.chat, s) !== run.recipient.model ||
+          String(solderSettings().get("endpoint", "") || "") !== run.recipient.endpoint))
         || (run?.tools?.location && !run.tools.location.current())
         || (s.modelAllowed && !s.modelAllowed(request.model)) || (s.modelLocked && request.model !== s.model)
         || laneOf(request.model, s) !== (request.assist ? "assist" : "tool")
@@ -660,8 +666,7 @@ class SolderPanel {
     const flushProgress = () => {
       progressTimer = null;
       lastPosted = Date.now();
-      this._itemsGen++;
-      if (this.chat?.id === run?.id) this.post();
+      if (this.chat?.id === run?.id) { this._itemsGen++; this.post(); }
     };
     const baseTools = run?.tools ? run.tools.forChat(run.tools) : this.toolsFor(parentChat);
     let result;
@@ -768,6 +773,14 @@ class SolderPanel {
     const tools = run?.tools || this.tools;
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
+      updateTitle: async (/** @type {string} */ id, /** @type {(chat: any) => Promise<void>} */ apply) => {
+        const target = this.chatById(id);
+        if (!target) return;
+        const note = this.runs.get(id)?.note;
+        const saved = apply(target);
+        if (note?.chat === target) note.titleSave = saved;
+        await saved;
+      },
       reviewSystem: async (/** @type {any} */ chat) => {
         const { workspace, folders, instructions, rules } = this.promptContext(chat, true);
         return systemPrompt({ workspace, folders, instructions, rules, readOnly: true, allowDelegate: false });
@@ -1462,10 +1475,10 @@ class SolderPanel {
     if (ask) {
       const button = edit ? "Edit" : "Delete";
       if ((await vscode.window.showWarningMessage(ask, { modal: true }, button)) !== button) return;
-      if (this.chat !== chat || this.isChatBusy(chat.id) || this.syncChat() !== "same" || chat.messages[index] !== message) {
-        this.post();
-        return;
-      }
+    }
+    if (this.chat !== chat || this.isChatBusy(chat.id) || this.syncChat() !== "same" || chat.messages[index] !== message) {
+      this.post();
+      return;
     }
     const back = edit ? this.editAttachments(message) : [];
     if (!back) return;
@@ -1482,8 +1495,10 @@ class SolderPanel {
     if (back.length) this.attachments.unshift(...back);
     this._itemsGen++;
     if (!chat.messages.length && chat.usage) { chat.usage.context = 0; chat.usage.assistContext = 0; }
+    let saved = false;
     try {
       await this.store.save(chat, { strict: true });
+      saved = true;
     } catch (error) {
       Object.assign(chat, before);
       const list = this.drafts.get(chat.id);
@@ -1492,12 +1507,12 @@ class SolderPanel {
         for (let i = list.length - 1; i >= 0; i--) if (back.includes(list[i])) list.splice(i, 1);
       }
       this._itemsGen++;
-      this.post();
       throw error;
     } finally {
       for (const a of back) this.reservedImages?.delete(a);
       this.editing.delete(chat.id);
       if (this.chat === chat) this.useChat(chat);
+      if (!saved) this.post();
     }
     this.errors.delete(chat.id);
     if (edit) {
@@ -1507,17 +1522,25 @@ class SolderPanel {
     this.post();
   }
 
-  /** Plan the merge before touching history. The newer draft wins ties, and
-   * a successful Edit will revoke any pending inspection. @param {any} message */
+  /** Plan the merge before touching history. The newer draft wins ties. @param {any} message */
   editAttachments(message) {
     const draft = this.attachments.filter(a => !(a.visual && a.kind === "image"));
-    // Validate retained chips too, even if a matching key would skip restoration.
-    if (draft.some(a => a.kind === "image" && !imageUrl(this.imagesFolder(), a.file))) {
-      vscode.window.showInformationMessage("A draft image is unavailable. Remove it or attach it again before editing.");
+    // Confirm both retained and returning images against disk. A warm URL or
+    // stale byte count must not authorize deleting the original turn.
+    let left = MAX_MESSAGE_IMAGE_BYTES;
+    for (const a of draft) if (a.kind === "image") {
+      const url = imageUrl(this.imagesFolder(), a.file, true);
+      if (!url) {
+        vscode.window.showInformationMessage("A draft image is unavailable. Remove it or attach it again before editing.");
+        return null;
+      }
+      left -= Buffer.byteLength(url.slice(url.indexOf(",") + 1), "base64");
+    }
+    if (left < 0) {
+      vscode.window.showInformationMessage("The attached images together are too large. The message and draft are unchanged.");
       return null;
     }
     const seen = new Set(draft.map(attachmentKey));
-    let left = remainingImageBytes(draft);
     /** @type {any[]} */
     const back = [];
     for (const a of Array.isArray(message.meta?.attachments) ? message.meta.attachments : []) {
@@ -1532,7 +1555,7 @@ class SolderPanel {
       const copy = { ...a, id: attachmentId() };
       if (a.kind === "image") {
         // The saved descriptor can be stale. Count the bytes actually available to Send.
-        const url = imageUrl(this.imagesFolder(), a.file);
+        const url = imageUrl(this.imagesFolder(), a.file, true);
         if (!url) {
           vscode.window.showInformationMessage("An image in that message is unavailable. The message was left unchanged.");
           return null;
@@ -1555,14 +1578,13 @@ class SolderPanel {
     const receipt = crypto.randomBytes(16).toString("hex");
     const reply = { ...payload, receipt };
     (this.draftReplies ??= new Map()).set(receipt, reply);
-    this.view?.webview.postMessage(reply);
+    if (this.view) void this.tryPost(this.view, reply);
   }
 
   replayDraftReplies() {
-    for (const reply of this.draftReplies?.values() || []) this.view?.webview.postMessage(reply);
+    if (this.view) for (const reply of this.draftReplies?.values() || []) void this.tryPost(this.view, reply);
   }
 
-  /** @param {string} id */
   forgetDraft(id) {
     this.knowledge.pending.delete(id);
     this.drafts.delete(id);
@@ -2752,8 +2774,8 @@ class SolderPanel {
         return;
       case "compacting": clearWait(); active.status = "Summarising the older part of this chat to save tokens…"; break;
       case "compaction-failed": clearWait(); active.status = "Couldn't summarise the older part of this chat; sending it as it is."; active.compactProblem = event.message || ""; break;
-      case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); this._itemsGen++; break;
-      case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); this._itemsGen++; break;
+      case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
+      case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
         active.approvals.push(event);
@@ -2800,7 +2822,7 @@ class SolderPanel {
         break;
       }
       case "busy":
-        this._itemsGen++;
+        if (isViewed) this._itemsGen++;
         if (event.busy) {
           this.errors.delete(active.id);
           active.answerTokens = 0;
@@ -2831,7 +2853,7 @@ class SolderPanel {
         break;
       // The step limit is a pause Solder chose, not a failure: Continue or Stop here.
       case "done":
-        this._itemsGen++;
+        if (isViewed) this._itemsGen++;
         if (event.limit) this.errors.set(active.id, { message: `Paused after ${event.limit} steps, the limit for one message. The work so far is saved.`, resumable: true, paused: true });
         if (interactive) this.notifyAway("done", active.id, title, event.limit ? `paused after ${event.limit} steps` : "");
         break;
@@ -2872,7 +2894,7 @@ class SolderPanel {
         this.draftChats?.delete(gone.id);
         if (this.composerDrafts?.delete(gone.id)) this.composerDrafts.add(this.chat.id);
         for (const reply of this.draftReplies?.values() || []) if (reply.chatId === gone.id) reply.chatId = this.chat.id;
-        if (!pending && !recoverSend)
+        if (!pending)
           this.deliverDraftReply({ type: "moveDraft", chatId: gone.id, target: this.chat.id });
       }
       if (pending) {
@@ -2937,6 +2959,87 @@ class SolderPanel {
     return false;
   }
 
+  /** Keep the inputs here. Only a random version travels with webview state.
+   * A refresh can replace messages in place on the same chat before Send.
+   * @param {any} settings */
+  composerVersion(settings) {
+    const chat = this.chat;
+    const model = this.recipientModel(chat, settings);
+    /** @type {any[]} */
+    const inputs = [
+      this.view, chat, chat.id, chat.home, chat.project, chat.folder, this.folderOf(chat),
+      ...this.tools.roots(), null, this.runs.get(chat.id), this.editing?.has(chat.id),
+      chat.messages, chat.messages.length, chat.messages.at(-1), this._itemsGen,
+      model, laneOf(model, settings), String(solderSettings().get("endpoint", "") || ""),
+      settings.modelLocked, settings.readOnly, settings.allowDelegate, this.inlineLimit(),
+      this.knowledge.pending.get(chat.id)?.chip.id,
+    ];
+    // Keep references and the actual inline values. No extra copies of large pastes.
+    for (const a of this.attachments) inputs.push(a, a.id, a.kind, a.file, a.full, a.text, a.name);
+    const previous = this._composer;
+    if (previous && inputs.length === previous.inputs.length && inputs.every((v, i) => v === previous.inputs[i])) return previous.id;
+    this._composer = { inputs, id: crypto.randomUUID() };
+    return this._composer.id;
+  }
+
+  /** @param {any} chat @param {any} settings */
+  recipientModel(chat, settings) {
+    const current = settings.modelLocked ? settings.model : chat.model || settings.model;
+    if (current || settings.modelLocked || !this.models.length) return String(current || "");
+    const ids = this.models.map(m => m.id);
+    const tools = ids.filter(id => laneOf(id, settings) === "tool");
+    return bestModel(tools.length ? tools : ids);
+  }
+
+  /** @param {vscode.TextEditor | undefined} editor */
+  editorKey(editor) {
+    if (!editor || editor.document.uri.scheme !== "file") return "";
+    const { start, end } = editor.selection;
+    return JSON.stringify([editor.document.uri.fsPath, editor.document.version, start.line, start.character, end.line, end.character]);
+  }
+
+  /** Only native commands may use the programmatic unbound Send path.
+   * @param {vscode.WebviewView} view @param {any} message */
+  async receiveMessage(view, message) {
+    if (this.view !== view) return;
+    if (message.type === "send" || message.type === "command") {
+      const { type, text, name, arg, file, selection, editorVersion, draftId, chatId, knowledge, noteSteer, visualIds } = message;
+      return this.onMessage({ type, text, name, arg, file, selection, editorVersion, draftId, chatId, knowledge, noteSteer, visualIds,
+        composer: message.composer || "" });
+    }
+    return this.onMessage(message);
+  }
+
+  /** Recheck before side effects and after command waits. A changed view gets
+   * the current chips, never an automatic retry. @param {any} message */
+  checkComposer(message) {
+    if (message.composer === undefined) return true;
+    const sameChat = message.chatId === this.chat.id;
+    if (sameChat && this.syncChat(true) === "gone") message.restoreTarget = this.chat.id;
+    const pendingEdit = [...(this.draftReplies?.values() || [])].some(reply => reply.chatId === message.chatId);
+    if (sameChat && this.chat.id === message.chatId && this.view && this.view.visible !== false &&
+        !this.editing?.has(message.chatId) && !pendingEdit &&
+        message.composer === this.composerVersion(this.settings()) &&
+        (!(message.selection || message.file) || (message.editorVersion && message.editorVersion === this._editorVersion &&
+          this._lastEditorKey === this.editorKey(vscode.window.activeTextEditor)))) return true;
+
+    message.refused = true;
+    if (message.type === "send" && message.knowledge) {
+      // Retire the attempt, not the reviewed chip. Its original scope, model
+      // and revision are still required on the next deliberate submission.
+      const ref = this.knowledge.pending.get(message.chatId);
+      if (ref?.chip.id === message.knowledge) ref.chip = { ...ref.chip, id: crypto.randomUUID() };
+      this.noteResult(message.chatId, message.knowledge, false, message.restoreTarget);
+    }
+    this._postedItems = null;
+    this._lastEditorKey = "\0";
+    this.post();
+    this.postEditor();
+    if (pendingEdit) this.replayDraftReplies();
+    vscode.window.showInformationMessage("The conversation, recipient or attachments changed. Check the draft and send again.");
+    return false;
+  }
+
   /** @param {vscode.WebviewView} view @param {any} payload */
   async tryPost(view, payload) {
     try { if (await view.webview.postMessage(payload) !== false) return true; }
@@ -2980,8 +3083,10 @@ class SolderPanel {
     message = { ...message, restoreTarget: undefined };
     let accepted = false;
     try {
-      if (chatId !== this.chat.id) return;
-      accepted = await this.handleMessage(message) === true;
+      if (chatId !== this.chat.id && message.composer === undefined) return;
+      const result = await this.handleMessage(message);
+      const local = message.type === "command" && !["coordinate", "plan", "review", "skill"].includes(message.name);
+      accepted = !message.refused && (local || result === true);
     } finally {
       this.submitting.delete(key);
       const receipt = { type: "draftResult", draftId, chatId, accepted, ...(message.restoreTarget ? { target: message.restoreTarget } : {}) };
@@ -2993,7 +3098,10 @@ class SolderPanel {
 
   /** @param {any} message */
   async handleMessage(message) {
-    if (ON_THE_CHAT.has(message.type)) {
+    const bound = message.composer !== undefined && (message.type === "send" || message.type === "command");
+    if (bound) {
+      if (!this.checkComposer(message)) return;
+    } else if (ON_THE_CHAT.has(message.type)) {
       if (this.editing?.has(this.chat.id)) {
         vscode.window.showInformationMessage("Wait for the message edit to finish first.");
         return;
@@ -3009,12 +3117,23 @@ class SolderPanel {
       }
       // Something picked by its place in a chat that has just changed under it: shown as it is now, to pick again.
       if (synced === "changed" && BY_PLACE.has(message.type)) { this.post(); return; }
+      if (CHANGE_ACTION.has(message.type)) {
+        // A click may arrive after navigation or a focus refresh. Call IDs are local
+        // to a provider response and can be reused, even within one chat.
+        if (message.chatId !== this.chat.id || message.itemsKey !== this.itemsKey() ||
+            !Number.isSafeInteger(message.at) || message.at < 0) { this.post(); return; }
+        const target = this.chat.messages[message.at];
+        if (message.type.endsWith("Task")) {
+          if (target?.role !== "user" || target.meta?.resume) return;
+        } else if (target?.role !== "tool" || !message.id || target.tool_call_id !== message.id) return;
+      }
     }
     switch (message.type) {
       case "ready":
+        this._composer = undefined;
         this.noteView++;
         this._postedItems = null;
-        this._lastEditorKey = "";
+        this._lastEditorKey = "\0";
         this._resetPostedLive();
         this.view?.webview.postMessage({ type: "visible", visible: this.view.visible !== false });
         this.post();
@@ -3033,6 +3152,10 @@ class SolderPanel {
       case "draftReceived":
         if (message.chatId && this.draftReplies?.get(message.receipt)?.chatId === message.chatId)
           this.draftReplies.delete(message.receipt);
+        return;
+      case "refreshTranscript":
+        this._postedItems = null;
+        this.post();
         return;
       case "loadEarlier":
         this._itemsExtra = message.all ? Infinity : (this._itemsExtra === Infinity ? Infinity : this._itemsExtra + TRANSCRIPT_STEP);
@@ -3271,11 +3394,11 @@ class SolderPanel {
       case "effort":
         if (policy.locked("effort")) { vscode.window.showInformationMessage("Your organization sets the effort Solder uses."); return; }
         this.chat.effort = effortOf(message.level); this.post(); await this.store.save(this.chat); return;
-      case "undo": return this.undo(message.id);
-      case "undoTask": return this.undoTask(Number(message.at));
-      case "reviewTask": return this.reviewTask(Number(message.at));
+      case "undo": return this.undo(message.id, message.at, this.undoGuard(message));
+      case "undoTask": return this.undoTask(message.at, this.undoGuard(message));
+      case "reviewTask": return this.reviewTask(message.at);
       case "review": {
-        const toolMsg = this.chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === message.id);
+        const toolMsg = this.chat.messages[message.at];
         const list = this.messageChanges(toolMsg);
         if (Array.isArray(toolMsg?.meta?.changes)) {
           const entries = netChanges(list.map((entry) => entry.change));
@@ -3375,9 +3498,13 @@ class SolderPanel {
       case "fork": {
         if (this.isChatBusy(this.chat.id)) return busy();
         if (!this.chat.messages.length) return info("There's nothing to fork yet: this chat is empty.");
-        await this.store.save(this.chat);
-        this.chat = Engine.fork(this.chat);
-        await this.store.save(this.chat);
+        const parent = this.chat;
+        await this.store.save(parent);
+        if (!this.checkComposer(message) || this.chat !== parent) return;
+        const fork = Engine.fork(parent);
+        await this.store.save(fork);
+        if (!this.checkComposer(message) || this.chat !== parent) return;
+        this.chat = fork;
         this._resetPostedLive();
         this.useChat(this.chat);
         this.post();
@@ -3436,7 +3563,7 @@ class SolderPanel {
           const picked = await vscode.window.showQuickPick(this.models.map((m) => ({ label: m.name, description: [m.id !== m.name ? m.id : "",
             laneOf(m.id, settings) === "assist" ? "Assist: free (depends on gateway), slower, no thinking level" : "", m.id === current ? "(this chat's)" : ""].filter(Boolean).join(" · "), id: m.id })),
           { title: "This chat's model", matchOnDescription: true });
-          return picked ? this.onMessage({ type: "model", id: picked.id }) : undefined;
+          return picked && this.checkComposer(message) ? this.onMessage({ type: "model", id: picked.id }) : undefined;
         }
         const wanted = arg.toLowerCase();
         const exact = this.models.filter((m) => m.id.toLowerCase() === wanted || m.name.toLowerCase() === wanted);
@@ -3452,7 +3579,8 @@ class SolderPanel {
         const levels = [...EFFORT_LEVELS];
         const level = arg ? levels.find((l) => l.startsWith(arg.toLowerCase())) : await vscode.window.showQuickPick(levels, { title: "How hard this chat thinks" });
         if (!level) return arg ? info(`Effort is one of: ${levels.join(", ")}.`) : undefined;
-        return this.onMessage({ type: "effort", level });
+        if (this.checkComposer(message)) return this.onMessage({ type: "effort", level });
+        return;
       }
       case "coordinate": {
         const typed = ("/coordinate " + arg).trim();
@@ -3469,7 +3597,7 @@ class SolderPanel {
           restore();
           return info("Coordinated edits need a writable Tool chat with delegation enabled and a text request without images.");
         }
-        return this.send({ draftId: message.draftId, chatId: message.chatId, visualIds: message.visualIds,
+        return this.send({ composer: message.composer, draftId: message.draftId, chatId: message.chatId, visualIds: message.visualIds,
           text, typed, selection: !!message.selection, file: !!message.file }, review ? "review" : "plan");
       }
       case "plan": {
@@ -3482,7 +3610,7 @@ class SolderPanel {
         }
         const turnEffort = this.settings().cacheDiscount === "on" && !this.onAssistModel() ? "medium" : "";
         return this.send({
-          ...(composer ? { draftId: message.draftId, chatId: message.chatId, visualIds: message.visualIds } : {}),
+          ...(message.draftId ? { composer: message.composer, draftId: message.draftId, chatId: message.chatId, visualIds: message.visualIds } : {}),
           text: arg ? WORKFLOWS.planTask(arg) : WORKFLOWS.planChat,
           typed: arg ? `/plan ${arg}` : "/plan",
           selection: !!message.selection,
@@ -3506,12 +3634,12 @@ class SolderPanel {
           }
           const parent = this.chat;
           await this.store.save(parent);
-          if (this.chat !== parent || this.isChatBusy(parent.id)) return;
+          if (!this.checkComposer(message) || this.chat !== parent || this.isChatBusy(parent.id)) return;
           const parentTitle = String(parent.title || "New chat").replace(/ \((?:fork|review)\)$/, "");
           const review = Engine.fork(parent);
           review.title = `${parentTitle} (review)`;
           await this.store.save(review);
-          if (this.chat !== parent || this.isChatBusy(parent.id)) return;
+          if (!this.checkComposer(message) || this.chat !== parent || this.isChatBusy(parent.id)) return;
           this.chat = review;
           this._resetPostedLive();
           this.useChat(this.chat);
@@ -3523,7 +3651,7 @@ class SolderPanel {
         if (!prompt) return;
         const turnEffort = this.settings().cacheDiscount === "on" && !this.onAssistModel() ? "medium" : "";
         return this.send({
-          ...(composer ? { draftId: message.draftId, chatId: this.chat.id, visualIds: message.visualIds } : {}),
+          ...(message.draftId ? { composer: message.composer, draftId: message.draftId, chatId: this.chat.id, visualIds: message.visualIds } : {}),
           text: prompt,
           typed: arg ? `/review ${arg}` : "/review",
           selection: !!message.selection,
@@ -3537,16 +3665,17 @@ class SolderPanel {
         if (this.isChatBusy(this.chat.id)) return busy();
         if (policy.locked("skillsFolders")) return info("Your organization sets Solder's skills, so you can't add your own.");
         // In read-only mode the model can't write one: made by hand, as Settings' New skill does.
-        if (readOnly()) { await this.newSkill(); return; }
+        if (readOnly()) { await this.newSkill(); return true; }
         // Nothing to go on (a new chat, and nothing said about it): made by hand, as Settings' New skill does.
-        if (!arg && !this.chat.messages.length) { await this.newSkill(); return; }
+        if (!arg && !this.chat.messages.length) { await this.newSkill(); return true; }
         // The model is told where skills go once you have a folder for them: yours is made now if there's none.
         if (!this.skillsFolder()) {
           const folder = DEFAULT_SKILLS();
           try { fs.mkdirSync(folder, { recursive: true }); } catch (error) { return info(`Solder couldn't make your skills folder (${/** @type {any} */ (error)?.code || error}).`); }
           if (!(await this.addSkillsFolder(folder))) return;
         }
-        return this.send({ draftId: message.draftId, chatId: message.chatId, text: arg ? SKILL.about(arg) : SKILL.fromChat });
+        if (!this.checkComposer(message)) return;
+        return this.send({ composer: message.composer, draftId: message.draftId, chatId: message.chatId, text: arg ? SKILL.about(arg) : SKILL.fromChat });
       }
       case "settings": await this.settingsScreen.open(arg.toLowerCase()); return;
       default: return info(`There's no /${name} command.`);
@@ -3909,7 +4038,7 @@ class SolderPanel {
     // keep unsent work in a fresh draft, away from any neighboring conversation.
     const pending = this.knowledge.pending.has(this.chat.id);
     const recover = message.type === "send" && (!message.chatId || message.chatId === this.chat.id);
-    if (this.syncChat(recover) === "gone") {
+    if (!message.composer && this.syncChat(recover) === "gone") {
       if (message.type === "send" || pending) {
         const target = recover ? this.chat.id : message.chatId;
         if (message.knowledge) this.noteResult(message.chatId, message.knowledge, false, target);
@@ -4020,12 +4149,7 @@ class SolderPanel {
       return true;
     }
     // No model chosen anywhere: the best Tool model by its name, as the guided setup would choose (never a lite one first).
-    if (!chat.model && !this.settings().model && this.models[0]) {
-      const settings = this.settings();
-      const ids = this.models.map((m) => m.id);
-      const tools = ids.filter((id) => laneOf(id, settings) === "tool");
-      chat.model = bestModel(tools.length ? tools : ids);
-    }
+    if (!chat.model && !this.settings().model && this.models[0]) chat.model = this.recipientModel(chat, this.settings());
     if (coordinate && this.onAssistModel(chat)) {
       if (!message.draftId) this.view?.webview.postMessage({ type: "restore", text: restoreText() });
       vscode.window.showInformationMessage("Select a Tool model before coordinating edits.");
@@ -4069,6 +4193,8 @@ class SolderPanel {
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
       return;
     }
+    if (message.composer) run.recipient = { model: this.recipientModel(chat, this.settings()),
+      endpoint: String(solderSettings().get("endpoint", "") || "") };
     if (coordinate) for (const full of extraAttached) this.tools.attached.add(full);
     if (!knowledge) chat.notes = [];
     const kept = this.attachments.filter(a => !a.visual);
@@ -4236,22 +4362,33 @@ class SolderPanel {
     return [];
   }
 
-  /** @param {string} id */
-  async undo(id) {
+  /** Recheck after confirmation and any wait for the first file lock. @param {any} message */
+  undoGuard(message) {
+    const chat = this.chat;
+    return () => {
+      if (this.chat === chat && !this.isChatBusy(chat.id) && this.syncChat() === "same" &&
+          this.itemsKey() === message.itemsKey) return true;
+      this.post();
+      return false;
+    };
+  }
+
+  /** @param {string} id @param {number} [at] @param {() => boolean} [current] */
+  async undo(id, at, current = () => true) {
     const chat = this.chat;
     if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat: undo this once it's done, or press Stop first."); return; }
-    const message = chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id);
-    if (!message || message.meta?.undone) return;
+    const message = at === undefined ? chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id) : chat.messages[at];
+    if (message?.role !== "tool" || message.tool_call_id !== id || message.meta?.undone) return;
     if (Array.isArray(message.meta?.changes)) {
       const items = this.messageChanges(message).reverse();
-      if (items.length) await this.undoEntries(chat, items, "this subagent");
+      if (items.length) await this.undoEntries(chat, items, "this subagent", current);
       return;
     }
     const change = message.meta?.change;
     if (!change) return;
     if (change.removed && change.uncertain && change.backup && fs.existsSync(change.path)) {
       const pick = await vscode.window.showWarningMessage("Removal was interrupted. Restore missing items from the backup to keep surviving files.", "Show backup");
-      if (pick) await this.tools.review(change);
+      if (pick && current()) await this.tools.review(change);
       return;
     }
     const status = this.tools.undoStatus(change);
@@ -4266,12 +4403,17 @@ class SolderPanel {
           : `${change.shown} has changed since this step (later edits or turns will be overwritten). ${change.created || change.copied ? "Undoing will move it to the Recycle Bin." : "You can press Ctrl+Z in the editor afterwards if you change your mind."}`;
       const buttons = reviewable ? ["Undo anyway", "Review diff"] : ["Undo anyway"];
       const pick = await vscode.window.showWarningMessage(`Undo ${change.shown}?`, { modal: true, detail }, ...buttons);
-      if (pick === "Review diff") { await this.tools.review(change); return; }
+      if (pick === "Review diff") { if (current()) await this.tools.review(change); return; }
       if (pick !== "Undo anyway" || this.isChatBusy(chat.id)) return;
       force = true;
     }
     const locks = this.tools.undoLocks(change);
-    await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force, confirmed }));
+    const applied = await this.pathLock.withPaths(locks, async () => {
+      if (!current()) return false;
+      await this.tools.undo(change, { force, confirmed });
+      return true;
+    });
+    if (applied === false) return;
     if (change.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
     message.meta.undone = true;
     this._itemsGen++;
@@ -4294,20 +4436,22 @@ class SolderPanel {
    * asking. Files changed since the task (signed, edited by hand, or edited in later turns) are called out in the
    * warning so you can choose to overwrite them anyway or undo only the unchanged files.
    * @param {number} start the index of the message that began the task
+   * @param {() => boolean} [current]
    */
-  async undoTask(start) {
+  async undoTask(start, current = () => true) {
     const chat = this.chat;
     if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat: undo a task's changes once it's done, or press Stop first."); return; }
     const first = chat.messages[start];
     if (!first || first.role !== "user") return;
     const changed = this.taskMessages(start).flatMap((/** @type {any} */ m) => this.messageChanges(m)).reverse();
     if (!changed.length) return;
-    await this.undoEntries(chat, changed, "this task");
+    await this.undoEntries(chat, changed, "this task", current);
   }
 
   /** Prompt once for a newest-first batch of change entries (a task or a multi-file edit subagent) and unwind under `pathLock`.
-   *  @param {any} chat @param {Array<{change: any, summary: string, markUndone: () => void}>} changed @param {string} scopeLabel */
-  async undoEntries(chat, changed, scopeLabel) {
+   *  @param {any} chat @param {Array<{change: any, summary: string, markUndone: () => void}>} changed @param {string} scopeLabel
+   *  @param {() => boolean} [current] */
+  async undoEntries(chat, changed, scopeLabel, current = () => true) {
     // Include earlier uncertain saves in the decision even when a newer edit is clean.
     /** @type {Map<string, {shown: string, status: "" | "signed" | "changed" | "exists"}>} */
     const perFile = new Map();
@@ -4356,7 +4500,9 @@ class SolderPanel {
       const locks = this.tools.undoLocks(change);
       const touched = locks.some((p) => unwound.has(path.resolve(p).toLowerCase()));
       try {
-        await this.pathLock.withPaths(locks, async () => {
+        const applied = await this.pathLock.withPaths(locks, async () => {
+          // Once this batch has started, finish recording its changes on the source chat.
+          if (!done && !current()) return false;
           // A later move or create may just have restored this path. In that
           // case recheck the recorded result, never force a new mismatch.
           let confirmed = force && !touched ? conflicts.get(change) : undefined;
@@ -4364,7 +4510,9 @@ class SolderPanel {
             confirmed = this.tools.undoStamp(change);
           }
           await this.tools.undo(change, { force: confirmed !== undefined, confirmed });
+          return true;
         });
+        if (applied === false) return;
       } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
       for (const p of locks) unwound.add(path.resolve(p).toLowerCase());
       if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
@@ -4609,6 +4757,12 @@ class SolderPanel {
   /** Lightweight fingerprint for `this.items()` so unchanged composer/menu updates skip rebuilding and IPC-sending the transcript. */
   itemsKey(chat = this.chat) {
     const msgs = chat.messages;
+    // A title-only save can adopt a peer's same-size transcript in place.
+    // Track the actual array without retaining a deleted chat's full history.
+    if (this._itemsSource?.deref() !== msgs) {
+      this._itemsSource = new WeakRef(msgs);
+      this._itemsGen = (this._itemsGen || 0) + 1;
+    }
     const last = msgs.length ? msgs[msgs.length - 1] : null;
     const run = this.runs.get(chat.id);
     const lastLen = typeof last?.content === "string" ? last.content.length : 0;
@@ -4643,7 +4797,7 @@ class SolderPanel {
     this._dirtyPost = false;
     const chat = this.chat;
     const settings = this.settings();
-    const current = (settings.modelLocked ? settings.model : chat.model || settings.model) || "";
+    const current = this.recipientModel(chat, settings);
     const u = /** @type {any} */ (chat.usage);
     const cachedPct = u.prompt > 0 && u.cached > 0 ? Math.round(u.cached / u.prompt * 100) : 0;
     const discountShare = settings.cacheDiscount === "on" && this.cacheDiscount?.state?.value === "on" && Number.isFinite(this.cacheDiscount.state.share)
@@ -4668,7 +4822,7 @@ class SolderPanel {
     const itemsHidden = itemsPayload ? itemsPayload.hidden : (this._postedItems?.hidden ?? 0);
     const noteChip = this.knowledge.pending.get(chat.id)?.chip;
     return this.tryPost(this.view, {
-      type: "state",
+      type: "state", composer: this.composerVersion(settings),
       chat: { id: chat.id, title: chat.title, ...(itemsPayload ? { items: itemsPayload.slice } : {}), itemsHidden, itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
         context: u.context || 0, compactAt: settings.compactAt, cachedPct, cachedTokens: u.cached || 0, cacheSaved },
       // The title's dropdown: your projects' chats (whichever window they were started in), each marked with its
@@ -4769,10 +4923,11 @@ class SolderPanel {
     const file = editor && editor.document.uri.scheme === "file" ? vscode.workspace.asRelativePath(editor.document.uri, false) : "";
     const selection = editor && !editor.selection.isEmpty
       ? `${editor.selection.start.line + 1}–${editor.selection.end.line + (editor.selection.end.character === 0 ? 0 : 1)}` : "";
-    const ekey = `${file}\0${selection}`;
+    const ekey = this.editorKey(editor);
     if (ekey === this._lastEditorKey) return;
     this._lastEditorKey = ekey;
-    this.view.webview.postMessage({ type: "editor", file, selection });
+    this._editorVersion = crypto.randomUUID();
+    void this.tryPost(this.view, { type: "editor", file, selection, version: this._editorVersion });
   }
 
   /**
@@ -4817,7 +4972,7 @@ class SolderPanel {
         const meta = message.meta || {};
         const subChanges = Array.isArray(meta.changes) ? meta.changes : null;
         const subRemaining = subChanges ? subChanges.filter((/** @type {any} */ c) => c?.path && !c.undone).length : 0;
-        Object.assign(step, { pending: false, summary: meta.summary, failed: !!meta.failed,
+        Object.assign(step, { at: index, pending: false, summary: meta.summary, failed: !!meta.failed,
           hasOutput: !!message.content,
           change: !!(meta.change || (subChanges && subChanges.length)),
           changeCount: subChanges ? subRemaining : (meta.change && !meta.undone ? 1 : 0),

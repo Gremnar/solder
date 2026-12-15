@@ -380,6 +380,74 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.match(barHtml, /data-term-act="explain"/);
   assert.equal(elements.get("composer-shell").classList.contains("has-bar"), true);
 
+  assert.ok(!posted.some(m => m.type === "send"));
+  for (const text of ["  my message  ", "/coordinate align", "/plan labels", "/review fork"]) {
+    onMessage({ data: baseState({ busy: false, composer: "displayed" }) });
+    onMessage({ data: { type: "editor", file: "active.js", selection: "2", version: "lines" } });
+    elements.get("input").value = text;
+    clickSend();
+    const queued = posted.at(-1);
+    assert.equal(queued.composer, "displayed");
+    assert.equal(queued.editorVersion, "lines");
+    assert.equal(queued.chatId, "c1");
+    assert.ok(queued.draftId);
+    elements.get("input").value = "type ahead";
+    const rejection = { chatId: queued.chatId, draftId: queued.draftId, accepted: false };
+    onMessage({ data: baseState({ busy: false, composer: "fresh", draftReceipts: [rejection] }) });
+    onMessage({ data: { type: "draftResult", ...rejection } });
+    assert.equal(elements.get("input").value, text + "\n\ntype ahead");
+    assert.equal(posted.at(-1), queued, "a new click is required");
+  }
+  const presence = posted.find(m => m.type === "draftPresence");
+  assert.deepEqual([...presence.ids], ["c1"]);
+  assert.deepEqual(Object.keys(presence).sort(), ["ids", "type"]);
+  onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "temporary" } }) });
+  assert.equal(elements.get("input").value, "");
+  onMessage({ data: baseState({ busy: false }) });
+  assert.equal(elements.get("input").value, "/review fork\n\ntype ahead");
+  for (const early of [true, false]) for (const reload of [true, false]) for (const accepted of [false, true]) {
+    const sourceId = "source-" + [early, reload, accepted].join("-");
+    const target = "destination-" + sourceId;
+    onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: sourceId } }) });
+    elements.get("input").value = "  submitted  ";
+    clickSend();
+    const sent = posted.at(-1);
+    const count = posted.filter(m => m.type === "send").length;
+    elements.get("input").value = "new typing";
+    const receipt = { type: "draftResult", chatId: sourceId, draftId: sent.draftId, accepted };
+    const move = { type: "moveDraft", chatId: sourceId, target, receipt: sourceId };
+    const next = baseState({ busy: false, chat: { ...baseState().chat, id: target },
+      submitting: [JSON.stringify([sourceId, sent.draftId])] });
+    onMessage({ data: early ? move : receipt });
+    onMessage({ data: next });
+    if (reload) {
+      vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+      onMessage({ data: next });
+    }
+    onMessage({ data: early ? receipt : move });
+    assert.equal(elements.get("input").value, accepted ? "new typing" : "  submitted  \n\nnew typing");
+    onMessage({ data: move });
+    onMessage({ data: receipt });
+    assert.equal(elements.get("input").value, accepted ? "new typing" : "  submitted  \n\nnew typing");
+    assert.ok(!savedDraft.drafts[sourceId]);
+    assert.equal(posted.filter(m => m.type === "send").length, count);
+  }
+  onMessage({ data: baseState({ busy: false }) });
+  elements.get("input").value = "";
+  posted.length = 0;
+
+  // A lost direct result can redirect an unsent draft even with no waiting Send.
+  elements.get("input").value = "unsent before deletion";
+  const moved = { chatId: "c1", target: "new", handle: "deleted", sent: false };
+  const movedState = baseState({ busy: false, chat: { ...baseState().chat, id: "new" }, noteReceipts: [moved] });
+  onMessage({ data: movedState });
+  onMessage({ data: movedState });
+  assert.equal(elements.get("input").value, "unsent before deletion");
+  onMessage({ data: baseState({ busy: false }) });
+  elements.get("input").value = "independent typing";
+  onMessage({ data: { type: "noteResult", ...moved } });
+  assert.equal(elements.get("input").value, "independent typing");
+  elements.get("input").value = "";
   // A project note is an opaque removable handle scoped to the chat shown when Send was clicked.
   onMessage({ data: baseState({ busy: false, attachments: [{ id: "opaque", label: "Project · Decision", knowledge: true, tokens: 12 }] }) });
   assert.match(elements.get("chips").innerHTML, /data-remove-attachment="opaque".*aria-label="Remove Project · Decision"/);
@@ -785,6 +853,27 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   const writesBefore = transcriptWrites;
   onMessage({ data: { ...initialState, effort: "medium", chat: { ...initialState.chat, items: undefined } } });
   assert.equal(transcriptWrites, writesBefore, "composer-only update with omitted items skips transcript redraw");
+
+  const saved = { ...stepItem, id: "repeat", at: 8, change: true };
+  onMessage({ data: { ...initialState, chat: { ...initialState.chat, itemsKey: "k2", items: [saved] } } });
+  const shown = elements.get("transcript").innerHTML;
+  assert.match(shown, /data-review="repeat" data-index="8"/);
+  assert.match(shown, /data-undo="repeat" data-index="8"/);
+  for (const type of ["review", "undo", "reviewTask", "undoTask"]) {
+    const task = type.endsWith("Task");
+    const button = { matches: () => false, closest: () => null,
+      dataset: task ? { [type]: "0" } : { [type]: "repeat", index: "8" } };
+    onClick({ target: { closest: (/** @type {string} */ sel) => sel.includes("data-undo") ? button : null } });
+    assert.deepEqual({ ...posted.at(-1) }, { type, at: task ? 0 : 8, id: task ? undefined : "repeat",
+      chatId: "c9", itemsKey: "k2" });
+  }
+  // Losing the next full state must not give an old button the new transcript's address.
+  onMessage({ data: { ...initialState, chat: { ...initialState.chat, itemsKey: "k3", items: undefined } } });
+  assert.doesNotMatch(elements.get("transcript").innerHTML, /data-undo="repeat"/);
+  assert.equal(posted.at(-1).type, "refreshTranscript");
+  onMessage({ data: { ...initialState, chat: { ...initialState.chat, itemsKey: "k3", items: [saved] } } });
+  assert.match(elements.get("transcript").innerHTML, /data-undo="repeat"/);
+  onMessage({ data: initialState });
 
   // Clicking the step requests lazy stepOutput, shows Loading…, and renders full output once delivered.
   const fakeBtn = { dataset: { step: "s1" }, matches: () => false, closest: () => null };

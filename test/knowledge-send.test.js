@@ -49,7 +49,7 @@ function receiptPanel() {
     draftReceipts: new Map(), submitting: new Set(), preview: {},
     view: { visible: true, webview: { postMessage(/** @type {any} */ m) { posted.push(m); return false; } } },
     knowledge: { pending: new Map() }, setup: {}, settingsScreen: {}, projects: { paths: () => [] },
-    tools: { root: () => "synthetic" }, models: [], _itemsCache: {}, settings: () => ({ model: "model-a", compactAt: 100000 }),
+    tools: { root: () => "synthetic", roots: () => ["synthetic"] }, models: [], _itemsCache: {}, settings: () => ({ model: "model-a", compactAt: 100000 }),
     updateStatusBar() {}, itemsKey: () => "1", items: () => ({ items: [] }), scopedChats: () => [],
     projectsState: () => null, elsewhere: () => null, pet: () => null,
     send() { assert.fail("delivery must never resend"); },
@@ -149,7 +149,7 @@ async function setup(t, assist, inProject = false, profile = "store") {
     compactAt: 100000, cacheDiscount: "on", assistModels: assist ? ["model-a", "model-b"] : [] };
   const panel = Object.assign(Object.create(SolderPanel.prototype), {
     store, projects, chat, context: { globalStorageUri: { scheme: "file", fsPath: storage } },
-    preview: {}, draftReceipts: new Map(), submitting: new Set(),
+    preview: {},
     tools: { roots: () => [root], attached: new Set() }, toolsFor: () => ({}), useChat() {},
     folderMissing: () => false, settings: () => settings, scratchNoteFor: () => "", client: () => gateway,
     view: { webview: { postMessage(/** @type {any} */ m) {
@@ -157,6 +157,7 @@ async function setup(t, assist, inProject = false, profile = "store") {
       if (m.type === "noteResult") receipts.emit(m.handle, m);
     } } },
     promptContext: () => ({ workspace: root }), errors: new Map(), awayDone: [], unreadChats: new Map(),
+    draftReceipts: new Map(), submitting: new Set(),
     noteReceipts: new Map(), runs: new RunRegistry(), drafts: new Map(), _itemsGen: 0, post() {},
     onEvent: (/** @type {any} */ e) => events.push(e),
   });
@@ -322,6 +323,35 @@ async function combined(t) {
   assert.equal(visualIds.length, 2);
   return { ...s, view, message: { ...s.request, visualIds } };
 }
+
+test("a changed ordinary chip blocks the displayed note and Preview until a fresh explicit Send", async t => {
+  const { panel, chat, message, sent, store, ui, handle, view } = await combined(t);
+  const stale = { ...message, composer: panel.composerVersion(panel.settings()) };
+  panel.attachPaste("last change");
+  const chips = panel.attachments.slice();
+  await panel.receiveMessage(panel.view, stale);
+  assert.equal(panel.noteReceipts.get(handle)?.sent, false);
+  const knowledge = ui.pending.get(chat.id).chip.id;
+  assert.notEqual(knowledge, handle);
+  await panel.receiveMessage(panel.view, stale);
+  assert.equal(ui.pending.get(chat.id).chip.id, knowledge);
+  assert.deepEqual(panel.attachments, chips);
+  assert.ok(view.grant);
+  assert.equal(sent.length, 0);
+  assert.ok(!String(store.text(chat.id)).includes(marker));
+
+  const fresh = { ...message, knowledge, composer: panel.composerVersion(panel.settings()) };
+  await panel.receiveMessage(panel.view, fresh);
+  for (const call of panel.executeRun.mock.calls) await call.result;
+  await store.saving.get(chat.id);
+  await panel.receiveMessage(panel.view, fresh);
+  assert.equal(panel.noteReceipts.get(knowledge)?.sent, true);
+  assert.equal(sent.length, 1);
+  for (const part of [marker, "marked passage", "last change", "data:image/png"])
+    assert.ok(JSON.stringify(sent).includes(part), part);
+  assert.doesNotMatch(String(store.text(chat.id)), /data:image/);
+  assert.equal(view.urls.size, 0);
+});
 
 for (const fail of ["none", "route", "note", "visual", "model", "policy", "stale chip"]) {
   test("joint note and Preview admission, " + fail, async t => {

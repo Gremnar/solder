@@ -131,3 +131,61 @@ test("a failed canonical lookup never falls back to the spelling of the storage 
   await assert.rejects(exportGuard(root, target, alias), /verify/);
   assert.equal(fs.readFileSync(target, "utf8"), "previous");
 });
+
+test("both panel ZIP modes omit private storage while preserving unrelated namesakes", async (t) => {
+  const { root, top, profile } = fixture(t);
+  const { ProjectList } = require("../src/projects.js");
+  const { ChatStore } = require("../src/store.js");
+  const { Engine } = require("../src/engine.js");
+  const Module = /** @type {any} */ (require("node:module"));
+  const load = Module._load;
+  const api = {
+    workspace: { getConfiguration: () => ({ get: (/** @type {string} */ _key, /** @type {any} */ value) => value }) },
+    ProgressLocation: { Notification: 1 },
+    window: { withProgress: (/** @type {any} */ _options, /** @type {any} */ task) => task({ report() {} }, { onCancellationRequested() {} }) },
+  };
+  Module._load = function (/** @type {string} */ name, /** @type {any[]} */ ...rest) {
+    return name === "vscode" ? api : load.call(this, name, ...rest);
+  };
+  let Panel;
+  try { Panel = require("../src/panel.js").SolderPanel; } finally { Module._load = load; }
+
+  const projects = new ProjectList(path.join(profile, "projects.json"));
+  projects.add(root);
+  const store = new ChatStore(profile);
+  const chat = Engine.newChat();
+  chat.messages.push({ role: "user", content: "private-marker" });
+  await store.save(chat);
+  const history = store.text(chat.id);
+  assert.match(String(history), /private-marker/);
+  const dir = path.dirname(profile);
+  const workspace = path.join(dir, "legacy"), scratch = path.join(dir, "scratch");
+  for (const name of ["profile/backups/a", "profile/images/b", "profile/pastes/c", "profile/docs/docs.sqlite-wal",
+    "profile/unknown", "legacy/chats/old.json", "scratch/chat/file"]) {
+    const file = path.join(dir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "private-marker");
+  }
+  fs.mkdirSync(path.join(dir, "profile-copy"));
+  fs.writeFileSync(path.join(dir, "profile-copy", "projects.json"), "public list");
+  fs.writeFileSync(path.join(dir, "docs.sqlite-wal"), "public file");
+  fs.writeFileSync(path.join(root, "code.js"), "project code");
+  const panel = Object.assign(Object.create(Panel.prototype), {
+    context: { globalStorageUri: { fsPath: profile }, storageUri: { fsPath: workspace } },
+    projects, projectNames: new Map(), projectsView: {}, tools: { scratchRoot: () => scratch }, post() {},
+  });
+  for (const mode of ["own", "all"]) {
+    const output = path.join(top, mode + ".zip");
+    const result = await panel.exportProject(root, mode, output);
+    assert.ok(result, panel.projectsView.notice);
+    assert.deepEqual(result.skipped, []);
+    const files = unzip(fs.readFileSync(output), () => true);
+    assert.deepEqual([...files.keys()].sort(), ["project/.solder/docs.sqlite-wal", "project/.solder/profile-copy/projects.json",
+      "project/.solder/project.json", ...(mode === "all" ? ["project/code.js"] : [])]);
+    assert.equal(files.get("project/.solder/profile-copy/projects.json")?.toString(), "public list");
+    assert.equal(files.get("project/.solder/docs.sqlite-wal")?.toString(), "public file");
+    for (const [name, bytes] of files) assert.equal(bytes.includes("private-marker"), false, name);
+  }
+  assert.equal(await panel.exportProject(root, "own", store.file(chat.id)), null);
+  assert.equal(store.text(chat.id), history);
+});

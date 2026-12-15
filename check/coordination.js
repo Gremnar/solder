@@ -73,6 +73,14 @@ exports.run = async function () {
     assert.equal(panel.attachments.length, 1);
     assert.equal(panel.runs.size, 0);
     log("PASS oversized context retains attachments and costs no request");
+    panel.post();
+    const displayed = posted.filter(m => m.type === "state").at(-1);
+    panel.attachments = [{ id: "added", kind: "paste", text: "queued elsewhere", lines: 1 }];
+    await panel.receiveMessage(panel.view, { ...command, draftId: "old", chatId: panel.chat.id, composer: displayed.composer });
+    assert.ok(posted.some(m => m.type === "draftResult" && m.draftId === "old" && !m.accepted));
+    assert.equal(panel.chat.messages.length + panel.runs.size, 0);
+    assert.equal(panel.attachments[0].id, "added");
+    log("PASS stale command refuses a newly added chip and refreshes the draft");
     panel.chat.notes = ["unrelated undo"];
     panel.knowledge.pending.set(panel.chat.id, { chip: { id: "private draft", knowledge: true, label: "Finding" } });
     panel.attachments = [{ kind: "paste", text: "selected text", lines: 1, visual: true, id: "selected" }];

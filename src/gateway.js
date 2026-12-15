@@ -270,13 +270,13 @@ class GatewayClient {
    * @param {{model: string, messages: Message[], tools?: object[], effort?: "low"|"medium"|"high"|"xhigh",
    *          assist?: boolean, session?: {block: string, fields: Record<string, string>} | null, sessionBlock?: string,
    *          fastFail502?: boolean, stream?: boolean, onText?: (text: string) => void, onCalls?: (calls: any[]) => void,
-   *          beforeAttempt?: () => void, onDispatch?: () => void,
+   *          beforeAttempt?: () => void, onDispatch?: () => void, beforeRetry?: () => Promise<void>,
    *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal,
    *          beforeSend?: () => void}} request
    * @returns {Promise<Reply>}
    */
   async reply({ model, messages, tools, effort, assist = false, session = null, sessionBlock = "", fastFail502 = false, stream = true,
-    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal, beforeAttempt, onDispatch, beforeSend }) {
+    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal, beforeAttempt, onDispatch, beforeRetry, beforeSend }) {
     if (typeof model !== "string" || !model.trim() || model.length > 500) {
       throw new GatewayError("Choose a model before sending a message.");
     }
@@ -336,6 +336,9 @@ class GatewayClient {
         if (error.status === 429) this._noteCooldown(model, wait);
         onRetry({ waitMs: wait, status: error.status, attempt: attempt + 1 });
         await sleep(wait, signal);
+        // Only an eligible retry can wait here. Cooldown and every final
+        // synchronous guard run again after the dispatch checkpoint.
+        if (beforeRetry) await beforeRetry();
       }
     }
   }

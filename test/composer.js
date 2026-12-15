@@ -44,7 +44,8 @@ function composer(panel) {
   panel.view.webview.postMessage = (/** @type {any} */ data) => { send(data); receive({ data }); };
   const sync = () => {
     const chat = panel.chat, note = panel.knowledge.pending.get(chat.id)?.chip;
-    receive({ data: { type: "state", chat: { id: chat.id, title: chat.title, items: [], compactAt: 100000 }, chats: panel.scopedChats(),
+    receive({ data: { type: "state", composer: panel.composerVersion(panel.settings()),
+      chat: { id: chat.id, title: chat.title, items: [], compactAt: 100000 }, chats: panel.scopedChats(),
       attachments: [...panel.attachments.map((/** @type {any} */ a) => ({ ...a, label: a.name })), ...(note ? [note] : [])],
       visualIds: panel.attachments.filter((/** @type {any} */ a) => a.visual).map((/** @type {any} */ a) => a.id),
       models: [], model: "model-a", approvals: [], locks: {}, projectList: [], starters: [], steers: [], busy: false } });
@@ -60,7 +61,7 @@ function composer(panel) {
   sync();
   return { input, posted, sync, flush,
     async type(/** @type {string} */ text) { input.value = text; input.emit("input"); await flush(); },
-    click() { document.getElementById("send").emit("click"); return posted.at(-1); },
+    click() { document.getElementById("send").emit("click"); return posted.findLast(m => m.type === "send"); },
     async open(/** @type {string} */ id = "") {
       await panel.onMessage(id ? { type: "open", id } : { type: "new" });
       await flush();

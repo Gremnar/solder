@@ -148,11 +148,12 @@ function storedBytes(full) {
 
 /**
  * A kept image as the model is sent it (a data URL), or null when it's gone or isn't what its name says. Only a name
- * Solder gave is read, so a chat file can't point it anywhere else. @param {string} folder @param {string} file
+ * Solder gave is read, so a chat file can't point it anywhere else. @param {string} folder @param {string} file @param {boolean} [verifyDisk]
  */
-function imageUrl(folder, file) {
+function imageUrl(folder, file, verifyDisk = false) {
   if (typeof file !== "string" || !NAME.test(file)) return null;
   const key = urlCacheKey(folder, file);
+  if (verifyDisk) urlCacheDelete(key);
   const cached = _urlCache.get(key);
   if (cached !== undefined) {
     // Refresh LRU recency.
