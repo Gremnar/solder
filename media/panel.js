@@ -10,7 +10,7 @@
   const input = /** @type {HTMLTextAreaElement} */ ($("input"));
   /** @type {any} */
   let state = null;
-  const editor = { file: "", selection: "" };
+  const editor = { file: "", selection: "", version: "" };
   const chipsOn = { file: true, selection: true };
   /** @type {Set<string>} */
   const open = new Set(); // steps whose output is shown
@@ -18,37 +18,109 @@
   let stickToBottom = true;
 
   const saved = vscode.getState() || {};
-  input.value = saved.draft || "";
-  // Preserve the user's text across the host's admission checks. No note text
-  // comes here. A rejection restores the draft ahead of anything typed since.
-  const waiting = new Map(saved.noteWaiting || []);
-  const recover = new Set(waiting.keys());
-  const parked = new Map(saved.noteDrafts || []);
-  let draftOwner = saved.noteChat || "";
-  function saveDraft() {
-    vscode.setState({ draft: input.value, noteWaiting: [...waiting], noteDrafts: [...parked], noteChat: draftOwner });
+  input.value = saved.drafts ? "" : saved.draft || "";
+  // Text and attachments follow the same chat. Until the host accepts Send, save
+  // the original alongside any further typing, including across a webview reload.
+  const drafts = new Map(Object.entries(saved.drafts || Object.fromEntries(saved.noteDrafts || [])));
+  if (!saved.drafts && saved.noteChat && saved.draft) {
+    drafts.set(saved.noteChat, saved.draft);
+    input.value = "";
   }
-
+  // An opaque handle stays pending until the transport receipt. No private text here.
+  const waiting = new Map(saved.noteWaiting || []);
+  const redirected = new Set(saved.redirected || []);
+  const recover = new Set(waiting.keys());
   /** @param {any} result */
   function noteResult(result) {
+    if (!result.sent && result.target && result.target !== result.chatId) {
+      if (redirected.has(result.handle)) return;
+      redirected.add(result.handle);
+      if (redirected.size > 32) redirected.delete(redirected.values().next().value);
+    }
     const draft = waiting.get(result.handle);
-    if (draft && draft.chatId === result.chatId) {
-      waiting.delete(result.handle);
-      recover.delete(result.handle);
-      if (!result.sent) {
-        const here = state?.chat.id === result.target;
-        const next = here ? input.value : parked.get(result.target);
-        const text = [draft.text, next].filter(Boolean).join("\n");
-        if (here) { input.value = text; draftOwner = result.target; autosize(); }
-        else parked.set(result.target, text);
+    if (!draft) {
+      // A pending note can be retired by a cross-window deletion before
+      // Send. An in-flight command already owns its own redirection.
+      if (!result.sent && result.target && result.target !== result.chatId && !pendingDrafts.has(result.chatId)) {
+        const text = takeDraft(result.chatId);
+        if (text) restoreDraft(result.target, text);
+        saveDraft();
       }
+      return;
     }
-    if (draftOwner === result.chatId && result.target !== result.chatId) {
-      parked.set(result.target, [parked.get(result.target), input.value].filter(Boolean).join("\n"));
-      input.value = "";
-      draftOwner = result.target;
+    if (draft.chatId !== result.chatId) return;
+    waiting.delete(result.handle);
+    recover.delete(result.handle);
+    if (!result.sent) {
+      const target = result.target || draft.chatId;
+      const here = state?.chat.id === target;
+      let text = draft.text;
+      if (target !== draft.chatId) {
+        text = [text, takeDraft(draft.chatId)].filter(Boolean).join("\n");
+      }
+      text = [text, here ? input.value : drafts.get(target)].filter(Boolean).join("\n");
+      if (here) input.value = text;
+      else drafts.set(target, text);
+      autosize();
     }
-    if (draft || result.target !== result.chatId) saveDraft();
+    saveDraft();
+  }
+  /** @type {Map<string, {id: string, text: string, later?: string}>} */
+  const pendingDrafts = new Map(saved.pendingDrafts || []);
+  const inherited = new Set(pendingDrafts.keys());
+  for (const [key, pending] of pendingDrafts) {
+    if (pending.later) drafts.set(key, pending.later);
+    else drafts.delete(key);
+  }
+  let draftSequence = saved.draftSequence || 0;
+  const receivedEdits = new Set(saved.receivedEdits || []);
+  /** @param {string} first @param {string} rest */
+  function joinDraft(first, rest) { return first && rest ? first + "\n\n" + rest : first || rest; }
+  /** Move type-ahead only when the host has replaced a deleted chat.
+   * @param {string} id */
+  function takeDraft(id) {
+    const current = state?.chat.id === id;
+    const text = current ? input.value : drafts.get(id);
+    if (current) input.value = "";
+    drafts.delete(id);
+    return text || "";
+  }
+  /** @param {string} target @param {string} text */
+  function restoreDraft(target, text) {
+    if (state?.chat.id === target) {
+      input.value = joinDraft(text, input.value);
+      autosize();
+    } else drafts.set(target, joinDraft(text, drafts.get(target) || ""));
+  }
+  function saveDraft() {
+    if (!state) return;
+    const chat = state.chat.id;
+    if (input.value) drafts.set(chat, input.value); else drafts.delete(chat);
+    const stored = new Map(drafts);
+    for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
+    vscode.setState({ noteWaiting: [...waiting], redirected: [...redirected], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
+      receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
+  }
+  /** @param {any} fields */
+  function submitDraft(fields) {
+    const chatId = state.chat.id;
+    if (pendingDrafts.has(chatId)) return;
+    const draftId = Date.now().toString(36) + "-" + (++draftSequence);
+    pendingDrafts.set(chatId, { id: draftId, text: input.value });
+    clearBox();
+    vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, draftId, chatId });
+  }
+  /** @param {any} result */
+  function settleDraft(result) {
+    const pending = pendingDrafts.get(result.chatId);
+    if (!pending || result.draftId !== pending.id) return;
+    pendingDrafts.delete(result.chatId);
+    inherited.delete(result.chatId);
+    if (!result.accepted) {
+      const target = result.target || result.chatId;
+      restoreDraft(target, target === result.chatId ? pending.text : joinDraft(pending.text, takeDraft(result.chatId)));
+    }
+    saveDraft();
   }
 
   // ---------------------------------------------------------------- markdown --
@@ -2610,10 +2682,22 @@
     if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
     announceChanges(was, message);
     trackStepFailures(message);
-    state = message;
-    if (!was || waiting.size) {
-      for (const receipt of message.noteReceipts || []) if (!was || waiting.has(receipt.handle)) noteResult(receipt);
+    if (was?.chat.id !== message.chat.id) {
+      if (was) saveDraft();
+      input.value = drafts.get(message.chat.id) ?? (was ? "" : input.value);
+      hideSlash();
     }
+    state = message;
+    for (const receipt of message.draftReceipts || []) settleDraft(receipt);
+    if (inherited.has(state.chat.id)) {
+      const key = state.chat.id;
+      const draftId = pendingDrafts.get(key)?.id;
+      if (!message.submitting?.includes(JSON.stringify([key, draftId]))) {
+        settleDraft({ chatId: key, draftId, accepted: false });
+        announce("Draft recovered. Check chat history before sending again.");
+      }
+    }
+    for (const receipt of message.noteReceipts || []) noteResult(receipt);
     // A replacement extension host may have no outcome for a prior attempt.
     // Recover only drafts inherited at startup, when their own chat is idle.
     if (!state.busy) for (const handle of recover) {
@@ -2623,18 +2707,7 @@
         announce("Draft recovered. Check chat history before sending again.");
       }
     }
-    if (draftOwner && draftOwner !== state.chat.id) {
-      if (input.value) parked.set(draftOwner, input.value);
-      input.value = "";
-      draftOwner = "";
-    }
-    if (parked.has(state.chat.id)) {
-      input.value = [parked.get(state.chat.id), input.value].filter(Boolean).join("\n");
-      parked.delete(state.chat.id);
-      draftOwner = state.chat.id;
-    }
-    if (parked.size || waiting.size || (state.attachments || []).some((/** @type {any} */ a) => a.knowledge)) draftOwner = state.chat.id;
-    if (draftOwner || parked.size || waiting.size) saveDraft();
+    if (waiting.size || was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
     render();
     if (pet) pet.update(state);
   }
@@ -2811,28 +2884,43 @@
       }
     } else if (message.type === "editor") {
       if (message.selection !== editor.selection) chipsOn.selection = true;
+      editor.version = message.version;
       editor.file = message.file;
       editor.selection = message.selection;
       if (state) renderComposer();
+    } else if (message.type === "draftResult") {
+      settleDraft(message);
     } else if (message.type === "editText") {
-      // Edit: your message back in the box, the cursor at its end.
-      input.value = message.text;
-      autosize();
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
+      if (!state) return; // ready replays unsettled edits after the initial state
+      const { receipt, chatId, text } = message;
+      if (!receipt || !receivedEdits.has(receipt)) {
+        if (receipt) {
+          receivedEdits.add(receipt);
+          if (receivedEdits.size > 128) receivedEdits.delete(receivedEdits.values().next().value);
+        }
+        if (chatId && chatId !== state.chat.id) {
+          drafts.set(chatId, joinDraft(text, drafts.get(chatId) || ""));
+        } else {
+          const prior = input.value;
+          input.value = joinDraft(text, prior);
+          autosize();
+          if (!prior) {
+            input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
+          }
+        }
+        saveDraft();
+      }
+      if (receipt) vscode.postMessage({ type: "draftReceived", chatId, receipt });
     } else if (message.type === "noteResult") {
       noteResult(message);
     } else if (message.type === "restore") {
-      if (message.prepend) {
-        if (message.chatId === state?.chat.id) {
-          input.value = [message.text, input.value].filter(Boolean).join("\n");
-          autosize();
-        } else parked.set(message.chatId, [message.text, parked.get(message.chatId)].filter(Boolean).join("\n"));
-        saveDraft();
-        return;
-      }
-      if (message.chatId && message.chatId !== state?.chat.id) return;
-      if (!input.value.trim()) { input.value = message.text; autosize(); }
+      if (message.chatId && message.chatId !== state?.chat.id && !message.prepend && !drafts.has(message.chatId) && !pendingDrafts.has(message.chatId)) return;
+      if (message.chatId && message.chatId !== state?.chat.id)
+        drafts.set(message.chatId, joinDraft(message.text, drafts.get(message.chatId) || ""));
+      else input.value = joinDraft(message.text, input.value);
+      saveDraft();
+      autosize();
     } else if (message.type === "attachSelection") {
       // "Add to chat" from the editor: the selection chip on, the cursor in the box.
       chipsOn.selection = true;
@@ -2907,15 +2995,14 @@
       input.focus();
       return;
     }
-    clearBox();
     runCommand(command.name, "");
   }
   /** @param {string} name @param {string} arg */
   function runCommand(name, arg) {
-    if (name === "help") { vscode.postMessage({ type: "guide" }); return; }
-    if (name === "model" && !arg) { if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (name === "new" || name === "fork" || name === "plan" || name === "coordinate" || name === "review" || name === "skill") stickToBottom = true;
-    vscode.postMessage({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
+    if (name === "help") { clearBox(); vscode.postMessage({ type: "guide" }); return; }
+    if (name === "model" && !arg) { clearBox(); if (!state?.locks?.model) toggle("model-menu"); return; }
+    if (["plan", "review", "skill", "coordinate", "new", "fork"].includes(name)) stickToBottom = true;
+    submitDraft({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
   }
   function clearBox() {
     input.value = "";
@@ -3001,21 +3088,21 @@
     const typed = /^\/(\w+)(?:\s+([\s\S]*))?$/.exec(text);
     if (typed && COMMANDS.some((c) => c.name === typed[1].toLowerCase())) {
       hideSlash();
-      clearBox();
       runCommand(typed[1].toLowerCase(), (typed[2] || "").trim());
       return;
     }
     const note = state.attachments?.find((/** @type {any} */ a) => a.knowledge);
     if (note && waiting.has(note.id)) return;
     if (note && state.busy && (!state.noteRun || (!text && state.attachments.length === 1))) return;
-    if (note && !state.busy) waiting.set(note.id, { chatId: state.chat.id, text: input.value });
-    vscode.postMessage({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file,
-      ...(note ? { chatId: state.chat.id, ...(state.busy ? { noteSteer: state.noteRun } : { knowledge: note.id }) } : {}) });
+    const fields = { type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file };
+    if (note && !state.busy) {
+      if (pendingDrafts.has(state.chat.id)) return;
+      waiting.set(note.id, { chatId: state.chat.id, text: input.value });
+      clearBox();
+      vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, chatId: state.chat.id, knowledge: note.id });
+    } else submitDraft({ ...fields, ...(note ? { noteSteer: state.noteRun } : {}) });
     replay($("send"), "launch");
-    input.value = "";
     stickToBottom = true;
-    autosize();
-    saveDraft();
   }
 
   function autosize() {
@@ -3181,8 +3268,11 @@
     if (d.previewAct && d.previewId) { stickToBottom = true; vscode.postMessage({ type: "previewAction", id: d.previewId, action: d.previewAct }); return; }
     if (d.previewFile) { vscode.postMessage({ type: "previewFile", path: d.previewFile }); return; }
     if (d.localUrl) { event.preventDefault(); vscode.postMessage({ type: "openUrl", url: d.localUrl }); return; }
-    if (d.editMsg !== undefined) { vscode.postMessage({ type: "editMessage", index: Number(d.editMsg) }); return; }
-    if (d.deleteMsg !== undefined) { vscode.postMessage({ type: "deleteMessage", index: Number(d.deleteMsg) }); return; }
+    if (d.editMsg !== undefined || d.deleteMsg !== undefined) {
+      vscode.postMessage({ type: d.editMsg !== undefined ? "editMessage" : "deleteMessage", index: Number(d.editMsg ?? d.deleteMsg),
+        chatId: state.chat.id, itemsKey: state.chat.itemsKey });
+      return;
+    }
     if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "knowledge" ? { chatId: state?.chat.id } : {}) }); }
     else if (d.switch) { closeMenus(); vscode.postMessage({ type: "switch-and-resume", model: d.switch }); }
     else if (d.starter) { stickToBottom = true; vscode.postMessage({ type: "starter", id: d.starter }); }

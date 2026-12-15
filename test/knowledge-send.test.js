@@ -43,9 +43,10 @@ function receiptPanel() {
   const posted = /** @type {any[]} */ ([]);
   const panel = Object.assign(Object.create(SolderPanel.prototype), {
     chat, runs: new Map(), noteReceipts: new Map(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(),
+    draftReceipts: new Map(), submitting: new Set(),
     view: { visible: true, webview: { postMessage(/** @type {any} */ m) { posted.push(m); return false; } } },
     knowledge: { pending: new Map() }, setup: {}, settingsScreen: {}, projects: { paths: () => [] },
-    tools: { root: () => "synthetic" }, models: [], _itemsCache: {}, settings: () => ({ model: "model-a", compactAt: 100000 }),
+    tools: { root: () => "synthetic", roots: () => ["synthetic"] }, models: [], _itemsCache: {}, settings: () => ({ model: "model-a", compactAt: 100000 }),
     updateStatusBar() {}, itemsKey: () => "1", items: () => ({ items: [] }), scopedChats: () => [],
     projectsState: () => null, elsewhere: () => null, pet: () => null,
     send() { assert.fail("delivery must never resend"); },

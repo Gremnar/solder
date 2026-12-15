@@ -368,6 +368,39 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.match(barHtml, /data-term-act="explain"/);
   assert.equal(elements.get("composer-shell").classList.contains("has-bar"), true);
 
+  assert.ok(!posted.some(m => m.type === "send"));
+  for (const text of ["  my message  ", "/coordinate align", "/plan labels", "/review fork"]) {
+    onMessage({ data: baseState({ busy: false, composer: "displayed" }) });
+    onMessage({ data: { type: "editor", file: "active.js", selection: "2", version: "lines" } });
+    elements.get("input").value = text;
+    clickSend();
+    const queued = posted.at(-1);
+    assert.equal(queued.composer, "displayed");
+    assert.equal(queued.editorVersion, "lines");
+    assert.equal(queued.chatId, "c1");
+    assert.ok(queued.draftId);
+    elements.get("input").value = "type ahead";
+    const rejection = { chatId: queued.chatId, draftId: queued.draftId, accepted: false };
+    onMessage({ data: baseState({ busy: false, composer: "fresh", draftReceipts: [rejection] }) });
+    onMessage({ data: { type: "draftResult", ...rejection } });
+    assert.equal(elements.get("input").value, text + "\n\ntype ahead");
+    assert.equal(posted.at(-1), queued, "a new click is required");
+  }
+  elements.get("input").value = "";
+  posted.length = 0;
+
+  // A lost direct result can redirect an unsent draft even with no waiting Send.
+  elements.get("input").value = "unsent before deletion";
+  const moved = { chatId: "c1", target: "new", handle: "deleted", sent: false };
+  const movedState = baseState({ busy: false, chat: { ...baseState().chat, id: "new" }, noteReceipts: [moved] });
+  onMessage({ data: movedState });
+  onMessage({ data: movedState });
+  assert.equal(elements.get("input").value, "unsent before deletion");
+  onMessage({ data: baseState({ busy: false }) });
+  elements.get("input").value = "independent typing";
+  onMessage({ data: { type: "noteResult", ...moved } });
+  assert.equal(elements.get("input").value, "independent typing");
+  elements.get("input").value = "";
   // A project note is an opaque removable handle scoped to the chat shown when Send was clicked.
   onMessage({ data: baseState({ busy: false, attachments: [{ id: "opaque", label: "Project · Decision", knowledge: true, tokens: 12 }] }) });
   assert.match(elements.get("chips").innerHTML, /data-remove-attachment="opaque".*aria-label="Remove Project · Decision"/);
@@ -397,6 +430,7 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   clickSend();
   assert.equal(posted.at(-1).noteSteer, 123);
   assert.equal(posted.at(-1).knowledge, undefined, "steering carries no note handle");
+  onMessage({ data: { type: "draftResult", draftId: posted.at(-1).draftId, chatId: "c1", accepted: true } });
   onMessage({ data: baseState({ busy: false, attachments: attached }) });
   elements.get("input").value = "Reload me";
   clickSend();
