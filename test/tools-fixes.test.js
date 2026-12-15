@@ -1051,3 +1051,174 @@ test("observed limits cover text matches, reference previews, unfinished docs, e
     assert.ok((await tools.problems({})).observed.clipped);
   } finally { vscodeStub.languages.getDiagnostics = original; done(); }
 });
+
+test("case variants of the same Windows file support write, edit and both Undos", { skip: process.platform !== "win32" }, async () => {
+  const { top, tools, done } = workspace("win-case");
+  try {
+    const full = path.join(top, "App.txt");
+    const request = path.join(top, "app.txt").replace(/^[a-z]:/i, (d) => d.toUpperCase());
+    fs.writeFileSync(full, "before\n");
+    const doc = openDoc(full.replace(/^[a-z]:/i, (d) => d.toLowerCase()));
+    const write = await tools.run("write_file", { path: request, content: "written\n" }, { chat });
+    assert.ok(write.change, write.output);
+    assert.equal(doc.text, "written\n");
+    const edit = await tools.run("edit_file", { path: request, old_text: "written", new_text: "edited" }, { chat });
+    assert.ok(edit.change, edit.output);
+    assert.equal(doc.text, "edited\n");
+    await tools.undo(edit.change);
+    assert.equal(doc.text, "written\n");
+    await tools.undo(write.change);
+    assert.equal(doc.text, "before\n");
+    assert.equal(fs.readFileSync(full, "utf8"), doc.text);
+    openDoc(request);
+    await assert.rejects(tools.writeFile({ path: request, content: "ambiguous" }, chat), /target/);
+  } finally { done(); }
+});
+
+test("a clean editor through a different junction URI is still ambiguous", async () => {
+  const { top, tools, done } = workspace("uri");
+  try {
+    const real = path.join(top, "real"), alias = path.join(top, "alias");
+    fs.mkdirSync(real);
+    fs.symlinkSync(real, alias, "junction");
+    const full = path.join(real, "app.txt");
+    fs.writeFileSync(full, "before\n");
+    openDoc(full);
+    await assert.rejects(tools.writeFile({ path: "alias/app.txt", content: "after" }, chat), /target/);
+    assert.equal(fs.readFileSync(full, "utf8"), "before\n");
+  } finally { done(); }
+});
+
+test("direct moves and copies refuse a junction entry before touching the destination", async () => {
+  const { top, tools, done } = workspace("entry");
+  try {
+    const real = path.join(top, "real"), alias = path.join(top, "alias");
+    fs.mkdirSync(real);
+    fs.symlinkSync(real, alias, "junction");
+    for (const copy of [false, true]) {
+      const result = await tools.run("move_item", { from: "alias", to: "nested/y", copy }, { chat });
+      assert.ok(result.failed && result.output.includes(RESULTS.moveLink), result.output);
+      assert.ok(fs.lstatSync(alias).isSymbolicLink());
+      assert.equal(fs.existsSync(path.join(top, "nested")), false);
+    }
+  } finally { done(); }
+});
+
+test("move Undo rechecks the source and both names after mkdir or staging, restoring any staged collision", async () => {
+  for (const race of ["mkdir", "mkdir-staged", "rename-staged", "replace", "destination"]) {
+    const { top, tools, done } = workspace("move-wait");
+    const api = vscodeStub.workspace.fs, { createDirectory, rename } = api;
+    try {
+      const real = path.join(top, "real"), other = path.join(top, "other"), alias = path.join(top, "alias");
+      fs.mkdirSync(real);
+      fs.mkdirSync(other);
+      fs.symlinkSync(real, alias, "junction");
+      const x = path.join(top, "x"), y = path.join(real, "y"), user = path.join(other, "y");
+      const targetSwap = race === "destination";
+      const before = targetSwap ? path.join(real, "x") : x;
+      fs.writeFileSync(before, "original");
+      fs.writeFileSync(user, "USER");
+      const result = await tools.run("move_item", targetSwap ? { from: "alias/x", to: "x" } : { from: "x", to: "alias/y" }, { chat });
+      assert.ok(result.change, result.output);
+      const staged = race.includes("staged");
+      if (staged) fs.writeFileSync(x, "collision");
+      const redirect = () => {
+        fs.unlinkSync(alias);
+        fs.symlinkSync(other, alias, "junction");
+      };
+      if (race === "rename-staged") {
+        api.rename = async (from, to) => {
+          await rename(from, to);
+          if (from.fsPath === x) redirect();
+        };
+      } else {
+        api.createDirectory = async (uri) => {
+          await createDirectory(uri);
+          if (race === "replace") fs.writeFileSync(y, "changed meanwhile");
+          else redirect();
+        };
+      }
+      await assert.rejects(tools.undo(result.change, { force: staged }), /changed while waiting/);
+      assert.equal(fs.readFileSync(user, "utf8"), "USER");
+      assert.equal(fs.readFileSync(targetSwap ? x : y, "utf8"), race === "replace" ? "changed meanwhile" : "original");
+      if (staged) assert.equal(fs.readFileSync(x, "utf8"), "collision");
+      else assert.equal(fs.existsSync(before), false);
+      assert.equal(fs.existsSync(path.join(other, "x")), false);
+      assert.ok(!fs.readdirSync(top).some((name) => name.includes("solder-undo")));
+    } finally { api.createDirectory = createDirectory; api.rename = rename; done(); }
+  }
+});
+
+test("closed Windows-1252 writes preserve bytes, reject unsupported text and undo exactly after reload", async () => {
+  const { top, tools, backups, done } = workspace("legacy");
+  try {
+    const full = path.join(top, "legacy.txt");
+    const original = Buffer.from("caf\xe9 \x80\r\n", "latin1");
+    fs.writeFileSync(full, original);
+    const overwrite = (/** @type {string} */ content) => tools.run("write_file", { path: "legacy.txt", content }, { chat });
+    const bad = await overwrite("snow \u2603");
+    assert.ok(bad.failed && bad.output.includes(RESULTS.legacyEncoding), bad.output);
+    assert.deepEqual(fs.readFileSync(full), original);
+    assert.deepEqual(backups(), []);
+    const write = await overwrite("crème €\n");
+    assert.ok(write.change && !write.failed, write.output);
+    assert.equal(docs.length, 0);
+    const after = Buffer.from("cr\xe8me \x80\r\n", "latin1");
+    assert.deepEqual(fs.readFileSync(full), after);
+    const record = JSON.parse(JSON.stringify(write.change));
+    assert.equal(tools.undoStatus(record), "");
+    fs.writeFileSync(full, "USER");
+    await assert.rejects(tools.undo(record), /has changed/);
+    assert.equal(fs.readFileSync(full, "utf8"), "USER");
+    fs.writeFileSync(full, after);
+    await tools.undo(record);
+    assert.deepEqual(fs.readFileSync(full), original);
+    openDoc(full);
+    const wrong = await overwrite("after");
+    assert.ok(wrong.failed && wrong.output.includes(RESULTS.legacyOpen), wrong.output);
+    assert.deepEqual(fs.readFileSync(full), original);
+  } finally { done(); }
+});
+
+test("closed legacy writes refuse an intervening save or newly opened editor", async () => {
+  for (const open of [false, true]) {
+    const { top, tools, done } = workspace("legacy-race");
+    try {
+      const full = path.join(top, "legacy.txt");
+      const original = Buffer.from("caf\xe9\n", "latin1");
+      fs.writeFileSync(full, original);
+      const backup = tools.backup.bind(tools);
+      tools.backup = async (...args) => {
+        const saved = await backup(...args);
+        if (open) openDoc(full, "unsaved").isDirty = true;
+        else fs.writeFileSync(full, "USER");
+        return saved;
+      };
+      const result = await tools.run("write_file", { path: full, content: "after" }, { chat });
+      assert.ok(result.failed && !result.change, result.output);
+      assert.deepEqual(fs.readFileSync(full), open ? original : Buffer.from("USER"));
+      if (open) assert.equal(docs[0].text, "unsaved");
+    } finally { done(); }
+  }
+});
+
+test("move refuses a destination junction redirected while preparing the parent", async () => {
+  const { top, tools, done } = workspace("move-redirect");
+  const api = vscodeStub.workspace.fs, { createDirectory } = api;
+  try {
+    const real = path.join(top, "real"), other = path.join(top, "other"), alias = path.join(top, "alias");
+    fs.mkdirSync(real);
+    fs.mkdirSync(other);
+    fs.symlinkSync(real, alias, "junction");
+    fs.writeFileSync(path.join(top, "x"), "original");
+    api.createDirectory = async (uri) => {
+      await createDirectory(uri);
+      fs.unlinkSync(alias);
+      fs.symlinkSync(other, alias, "junction");
+    };
+    const result = await tools.run("move_item", { from: "x", to: "alias/y" }, { chat });
+    assert.ok(result.failed && !result.change, result.output);
+    assert.deepEqual(fs.readdirSync(other), []);
+    assert.equal(fs.readFileSync(path.join(top, "x"), "utf8"), "original");
+  } finally { api.createDirectory = createDirectory; done(); }
+});

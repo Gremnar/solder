@@ -39,9 +39,9 @@ Solder ships a built-in Live Preview tab that opens in the user's **active edito
 | `search` | Ripgrep (with off-host JS worker fallback) across workspace, single file/folder, or Office files; supports `regex`, `glob`, `files_only`, `context_lines` (1–5), and `docs: true` for configured docs folders. |
 | `find_files` | Lists workspace files matching a glob (respects `.gitignore` and `files.exclude`, up to 300). |
 | `changes` | Hardened direct `git`: status/diff since `HEAD`, merge-base diff against `base`, recent `log` (1–50), or `blame` (up to 200 lines). |
-| `edit_file` | Exact-match `WorkspaceEdit` (single unique match or `replace_all: true`), preserves line endings and encoding, saves immediately, and reports new diagnostics. |
-| `write_file` | Creates files exclusively, replaces open files through the editor, preserves the encoding of closed text files and reports diagnostics. |
-| `move_item` | Renames/moves or copies (`copy: true`) without overwriting; lists up to 20 remaining references to the old name. |
+| `edit_file` | Exact-match `WorkspaceEdit` (single unique match or `replace_all: true`), uses the editor’s line endings and encoding, saves immediately, and reports new diagnostics. Reopen legacy text with the correct encoding if the editor decoded it incorrectly. |
+| `write_file` | Creates files exclusively. Existing text normally goes through the editor and its save checks. For closed Windows-1252 files Solder checks the original bytes, preserves the encoding and refuses unrepresentable text. Close the legacy file before Undo. A stale editor may need a reload. Diagnostics depend on editor support. |
+| `move_item` | Renames/moves or copies (`copy: true`) without overwriting. Link and junction entries cannot be moved or copied. Lists up to 20 remaining references to the old name. |
 | `remove_item` | Deletes a file or folder (always asks for approval first; keeps a backup for Undo). |
 | `problems` | Reads VS Code diagnostics (errors and warnings) for the workspace or one path. |
 

@@ -231,13 +231,13 @@ class WorkspaceTools {
   editors(full, dirtyOnly = false) {
     const real = realPath(full);
     return vscode.workspace.textDocuments.filter((d) => (!dirtyOnly || d.isDirty) && d.uri.scheme === "file"
-      && (within(d.uri.fsPath, full) || within(realPath(d.uri.fsPath), real)));
+      && (editorWithin(d.uri.fsPath, full) || editorWithin(realPath(d.uri.fsPath), real)));
   }
 
   /** A different URI can have an independent buffer for the same bytes. @param {string} full */
   openTarget(full) {
     const docs = this.editors(full);
-    if (docs.length > 1 || (docs.length && path.resolve(docs[0].uri.fsPath) !== path.resolve(full))) throw new ToolError(TEXTS.targetChanged);
+    if (docs.length > 1 || (docs.length && !sameEditorPath(docs[0].uri.fsPath, full))) throw new ToolError(TEXTS.targetChanged);
     return docs[0];
   }
 
@@ -2132,7 +2132,7 @@ class WorkspaceTools {
     const uncertain = await this.commitText(ctx, change, stamp, async () => {
       if (document.getText() !== text || document.isClosed) throw new ToolError(TEXTS.targetChanged);
       const edit = new vscode.WorkspaceEdit();
-      edit.replace(file.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
+      edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
       await applyTextEdit(edit, file);
       return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change);
     });
@@ -2163,8 +2163,9 @@ class WorkspaceTools {
     const file = this.resolve(args.path);
     this.assertNotBuiltin(file);
     await this.mustBeFile(file);
-    this.openTarget(file.full);
-    const document = await vscode.workspace.openTextDocument(file.uri);
+    const already = this.openTarget(file.full);
+    const document = await vscode.workspace.openTextDocument(already?.uri || file.uri);
+    if (!sameEditorPath(document.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
     await freshen(document, file, signal);
     const text = document.getText();
     const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
@@ -2208,10 +2209,18 @@ class WorkspaceTools {
     if (exists && hash(previous) === hash(content)) return { output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
     const rules = this.rulesFirst(file, chat); // as an edit's
     if (rules) return rules;
+    // The default editor decoder can be lossy on a legacy single-byte file.
+    // Retain an exact reversible backup and use the verified closed-file path.
+    const legacy = raw && isWindows1252(raw) ? raw : null;
+    const replacement = legacy ? encodedLike(legacy, previous, content) : null;
+    if (legacy && (!encodeWindows1252(previous)?.equals(legacy) || !encodeWindows1252(content) || content.includes("\0"))) {
+      throw new ToolError(RESULTS.legacyEncoding);
+    }
     // Use VS Code's versioned text edit and save-conflict checks for closed files too.
     // Never let opening a file with the wrong encoding change the bytes we meant to replace.
-    if (exists && !open) {
+    if (exists && !open && !legacy) {
       open = await vscode.workspace.openTextDocument(file.uri);
+      if (!sameEditorPath(open.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
       await freshen(open, file, ctx.signal);
       if (open.isDirty || hash(open.getText()) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
     }
@@ -2220,7 +2229,7 @@ class WorkspaceTools {
     const before = this.baseline(file, hint, !exists);
     const madeFolder = exists ? "" : firstMissing(path.dirname(file.full));
     if (!exists && open) throw new ToolError(TEXTS.targetChanged);
-    if (!open) {
+    if (!exists) {
       const blocked = ctx.guard?.();
       if (blocked) return blocked;
       if (ctx.signal?.aborted || this.targetStamp([file.full]) !== stamp) throw new ToolError(TEXTS.targetChanged);
@@ -2229,12 +2238,18 @@ class WorkspaceTools {
     }
     const change = { path: file.full, shown: file.shown, backup, created: !exists, madeFolder, after: "", afterCode: "" };
     const uncertain = await this.commitText(ctx, change, stamp, async () => {
+      if (legacy && replacement) {
+        Object.assign(change, { windows1252: true, bytesAfter: hashBytes(replacement) });
+        if (this.openTarget(file.full)) throw new ToolError(TEXTS.targetChanged);
+        replaceClosedBytes(file.full, legacy, replacement);
+        return content;
+      }
       if (open) {
         const current = open.getText();
         if (open.isClosed || hash(current) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
         const edit = new vscode.WorkspaceEdit();
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
-        edit.replace(file.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
+        edit.replace(open.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
         await applyTextEdit(edit, file);
         return saveOrRevert(open, file, current, next, change);
       }
@@ -2242,7 +2257,7 @@ class WorkspaceTools {
       return content;
     });
     if (uncertain) return uncertain;
-    if (!open) await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
+    if (!exists) await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
     const lines = lineCount(content);
     const problems = await this.problemsAfter(file, before, hint, chat, String(args.path)).catch((error) => {
       if (!ctx.onChange) throw error;
@@ -2466,6 +2481,7 @@ class WorkspaceTools {
       || path.parse(source.full).root === source.full) {
       throw new ToolError(RESULTS.moveRoot);
     }
+    if (this.linkEntry(source.full)) throw new ToolError(RESULTS.moveLink);
     const given = String(args.to ?? "").trim();
     let target = this.resolve(given);
     this.assertNotBuiltin(target);
@@ -2484,6 +2500,7 @@ class WorkspaceTools {
     if (rules) return rules;
     const copy = !!args.copy;
     const targets = [realPath(target.full), ...(!copy ? [realPath(source.full)] : [])];
+    const beforeMove = this.targetStamp([source.full, target.full], false, true);
     const madeFolder = firstMissing(path.dirname(target.full));
     const beforeCreate = ctx.guard?.();
     if (beforeCreate) return beforeCreate;
@@ -2492,7 +2509,8 @@ class WorkspaceTools {
     // Plain file operations, not a rename with import updates: those could change other files Undo doesn't know about.
     const blocked = ctx.guard?.();
     if (blocked) return blocked;
-    if (ctx.signal?.aborted || this.dirty(source.full) || this.dirty(target.full)) throw new ToolError(TEXTS.targetChanged);
+    if (ctx.signal?.aborted || this.linkEntry(source.full) || this.dirty(source.full) || this.dirty(target.full)
+      || this.targetStamp([source.full, target.full], false, true) !== beforeMove) throw new ToolError(TEXTS.targetChanged);
     try {
       if (copy) await vscode.workspace.fs.copy(source.uri, target.uri, { overwrite: false });
       else await vscode.workspace.fs.rename(source.uri, target.uri, { overwrite: false });
@@ -2607,6 +2625,10 @@ class WorkspaceTools {
     if (change.removed) {
       return fs.existsSync(change.path) ? "exists" : "";
     }
+    if (change.windows1252) {
+      try { return hashBytes(fs.readFileSync(change.path)) === change.bytesAfter ? "" : "changed"; }
+      catch { return "changed"; }
+    }
     if (change.after) {
       const open = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === change.path.toLowerCase());
       /** @type {string | null} */
@@ -2670,22 +2692,38 @@ class WorkspaceTools {
       if (!fs.existsSync(change.path)) {
         throw new Error(`${change.shown} is no longer there, so it can't be moved back to ${change.fromShown}.`);
       }
-      let staged = "";
-      if (fs.existsSync(change.from)) {
-        if (!force) throw new Error(`Something is already at ${change.fromShown}; move it first.`);
-        staged = `${change.from}.solder-undo-${crypto.randomBytes(6).toString("hex")}`;
-        await vscode.workspace.fs.rename(vscode.Uri.file(change.from), vscode.Uri.file(staged), { overwrite: false });
-      }
+      // A confirmed collision is staged deliberately. Keep the source and
+      // destination bound to their original parents across both provider waits.
+      const source = realPath(change.path), dest = realPath(change.from);
+      const sourceStamp = this.targetStamp([source], true, true);
+      let staged = "", stagedStamp = "";
+      const stagedIntact = () => staged && fs.existsSync(staged) && realPath(staged) === staged
+        && (!stagedStamp || this.targetStamp([staged], true, true) === stagedStamp);
+      const verifyMove = () => {
+        if (realPath(change.path) !== source || realPath(change.from) !== dest || this.redirected(change)
+          || this.targetStamp([source], true, true) !== sourceStamp || fs.existsSync(dest) || this.dirty(dest)
+          || (staged && !stagedIntact())) {
+          throw new Error(change.shown + " changed while waiting for Undo. Check it again.");
+        }
+      };
       try {
-        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(change.from)));
-        await vscode.workspace.fs.rename(uri, vscode.Uri.file(change.from), { overwrite: false });
+        if (fs.existsSync(dest)) {
+          if (!force) throw new Error("Something is already at " + change.fromShown + ". Move it first.");
+          staged = dest + ".solder-undo-" + crypto.randomBytes(6).toString("hex");
+          await vscode.workspace.fs.rename(vscode.Uri.file(dest), vscode.Uri.file(staged), { overwrite: false });
+          stagedStamp = this.targetStamp([staged], true, true);
+          verifyMove();
+        }
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(dest)));
+        verifyMove();
+        await vscode.workspace.fs.rename(vscode.Uri.file(source), vscode.Uri.file(dest), { overwrite: false });
       } catch (error) {
-        if (staged && fs.existsSync(staged) && !fs.existsSync(change.from)) {
-          await vscode.workspace.fs.rename(vscode.Uri.file(staged), vscode.Uri.file(change.from), { overwrite: false }).catch(() => {});
+        if (stagedIntact() && !fs.existsSync(dest) && realPath(dest) === dest) {
+          await vscode.workspace.fs.rename(vscode.Uri.file(staged), vscode.Uri.file(dest), { overwrite: false }).catch(() => {});
         }
         throw error;
       }
-      if (staged && fs.existsSync(staged)) {
+      if (stagedIntact()) {
         await vscode.workspace.fs.delete(vscode.Uri.file(staged), { recursive: true, useTrash: true }).catch(() => {});
       }
       removeEmpty(path.dirname(change.path), change.madeFolder);
@@ -2714,19 +2752,34 @@ class WorkspaceTools {
     }
     if (!fs.existsSync(change.backup)) throw new Error(BACKUP_GONE);
     const text = fs.readFileSync(change.backup, "utf8");
+    if (change.windows1252) {
+      const restored = encodeWindows1252(text);
+      if (!restored || this.openTarget(change.path)) throw new Error("Close the legacy file in the editor before restoring its original bytes.");
+      if (fs.existsSync(change.path)) {
+        const current = fs.readFileSync(change.path);
+        if (!force && hashBytes(current) !== change.bytesAfter) throw new ToolError(TEXTS.targetChanged);
+        verify();
+        replaceClosedBytes(change.path, current, restored);
+      } else {
+        verify();
+        fs.writeFileSync(change.path, restored, { flag: "wx" });
+      }
+      return;
+    }
     if (!fs.existsSync(change.path)) {
       await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(change.path)));
       verify();
       fs.writeFileSync(change.path, text, { flag: "wx" });
       return;
     }
-    this.openTarget(change.path);
-    const document = await vscode.workspace.openTextDocument(uri);
+    const already = this.openTarget(change.path);
+    const document = await vscode.workspace.openTextDocument(already?.uri || uri);
+    if (!sameEditorPath(document.uri.fsPath, change.path)) throw new ToolError(TEXTS.targetChanged);
     if (!document.isDirty) await freshen(document, { full: change.path, uri, shown: change.shown });
     verify();
     const now = document.getText();
     const edit = new vscode.WorkspaceEdit();
-    edit.replace(uri, new vscode.Range(document.positionAt(0), document.positionAt(now.length)), text);
+    edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(now.length)), text);
     await applyTextEdit(edit, { full: change.path, shown: change.shown });
     await saveOrRevert(document, { full: change.path, shown: change.shown }, now, text);
   }
@@ -3208,6 +3261,7 @@ async function freshen(document, file, signal) {
     const ver = typeof document.version === "number" ? document.version : -1;
     if (ver < 0 || ver !== docVer) {
       docVer = ver;
+      if (document.getText().includes("\uFFFD") && isWindows1252(diskSnap.raw)) throw new ToolError(RESULTS.legacyOpen);
       docDigest = hash(document.getText());
     }
     return diskSnap.digest !== docDigest;
@@ -3229,6 +3283,32 @@ function notFoundError(error) {
   const code = error?.code;
   return code === "FileNotFound" || code === "ENOENT" || code === "FileNotADirectory" || code === "ENOTDIR"
     || /^EntryNotFound/.test(String(error?.name ?? ""));
+}
+
+/** @param {Buffer} data */
+function hashBytes(data) {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+/** Compare and write on the same handle without truncating on open or
+ * yielding between verification and dispatch. @param {string} full
+ * @param {Buffer} expected @param {Buffer} next */
+function replaceClosedBytes(full, expected, next) {
+  const fd = fs.openSync(full, "r+");
+  try {
+    const current = fs.readFileSync(fd);
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const target = fs.statSync(full, { bigint: true });
+    if (!current.equals(expected) || opened.dev !== target.dev || opened.ino !== target.ino) throw new ToolError(TEXTS.targetChanged);
+    let offset = 0;
+    while (offset < next.length) {
+      const written = fs.writeSync(fd, next, offset, next.length - offset, offset);
+      if (!written) throw new ToolError(TEXTS.targetChanged);
+      offset += written;
+    }
+    fs.ftruncateSync(fd, next.length);
+    if (!fs.readFileSync(full).equals(next)) throw new ToolError(TEXTS.targetChanged);
+  } finally { fs.closeSync(fd); }
 }
 
 /** Check for an intervening disk save while VS Code applied the versioned buffer edit.
@@ -3651,7 +3731,6 @@ function withoutSignatureLines(diff) {
 }
 const SIGNATURE_LINE = /^[ +-]\s*(?:(?:#|''|\/\/)\s+[A-Za-z0-9+/=]{16,}|<!--\s*[A-Za-z0-9+/=]{16,}\s*-->)\s*$/;
 
-/** Whether `full` is `folder` or inside it. @param {string} full @param {string} folder */
 /**
  * New text, written as an existing file was: the same byte-order mark and encoding (UTF-8, UTF-8 with BOM, UTF-16 LE
  * or BE, or legacy Windows-1252 when the new text fits in it), and its line endings when it used CRLF throughout.
@@ -3680,6 +3759,26 @@ function isNetwork(full) {
   return /^(\\\\|\/\/)/.test(full);
 }
 
+/** @param {string} candidate @param {string} root */
+function editorWithin(candidate, root) {
+  const rel = path.relative(root, candidate);
+  return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+}
+
+/** A case variant is only safe if Windows actually resolved both names to
+ * the same file. Keep distinct aliases and case-sensitive directories apart.
+ * @param {string} candidate @param {string} full */
+function sameEditorPath(candidate, full) {
+  const a = path.resolve(candidate), b = path.resolve(full);
+  if (a === b) return true;
+  if (process.platform !== "win32" || a.toLowerCase() !== b.toLowerCase()) return false;
+  try {
+    const x = fs.statSync(a, { bigint: true }), y = fs.statSync(b, { bigint: true });
+    return x.ino !== 0n && x.ino === y.ino && x.dev === y.dev;
+  } catch { return false; }
+}
+
+/** @param {string} full @param {string} folder */
 function within(full, folder) {
   const a = path.resolve(full).toLowerCase();
   const b = path.resolve(folder).toLowerCase();

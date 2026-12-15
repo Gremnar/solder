@@ -31,6 +31,34 @@ async function main() {
   const wrote = await tools.run("write_file", { path: lf, content: "a\rb" }, { chat });
   check("a lone CR in replacement text is saved using the editor's LF", !wrote.failed && !wrote.change?.uncertain
     && !docLF.isDirty && docLF.getText() === "a\nb" && fs.readFileSync(lf, "utf8") === "a\nb", wrote.output);
+  if (process.platform === "win32") {
+    const full = path.join(ws, "MixedCase.txt");
+    const request = path.join(ws, "mixedcase.txt").replace(/^[a-z]:/i, (drive) => drive.toUpperCase());
+    fs.writeFileSync(full, "before\n");
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(full));
+    const write = await tools.run("write_file", { path: request, content: "written\n" }, { chat });
+    check("Windows case variants write the existing document", !write.failed && doc.getText() === "written\n"
+      && fs.readFileSync(full, "utf8") === "written\n", write.output);
+    const edit = await tools.run("edit_file", { path: request, old_text: "written", new_text: "edited" }, { chat });
+    check("Windows case variants edit the same document", !edit.failed && doc.getText() === "edited\n"
+      && fs.readFileSync(full, "utf8") === "edited\n", edit.output);
+    if (edit.change) await tools.undo(edit.change);
+    check("Windows case variants undo the edit", doc.getText() === "written\n" && !doc.isDirty);
+    if (write.change) await tools.undo(write.change);
+    check("Windows case variants undo the write", doc.getText() === "before\n" && !doc.isDirty && fs.readFileSync(full, "utf8") === "before\n");
+  }
+  {
+    const full = path.join(ws, "legacy.txt");
+    const original = Buffer.from("caf\xe9\r\n", "latin1");
+    fs.writeFileSync(full, original);
+    const write = await tools.run("write_file", { path: full, content: "crème\n" }, { chat });
+    check("closed legacy write preserves Windows-1252 and CRLF", !write.failed && fs.readFileSync(full).equals(Buffer.from("cr\xe8me\r\n", "latin1")), write.output);
+    if (write.change) await tools.undo(write.change);
+    check("legacy Undo restores exact original bytes", fs.readFileSync(full).equals(original));
+    const bad = await tools.run("write_file", { path: full, content: "snow \u2603" }, { chat });
+    check("legacy write refuses unrepresentable data without changing the file", bad.failed && /Windows-1252/.test(bad.output)
+      && fs.readFileSync(full).equals(original), bad.output);
+  }
   const file = path.join(ws, "calc.ts");
   const start = "export function total(items: number[]): number {\n    let sum = 0;\n    for (const item of items) {\n        if (item > 0) {\n            sum += item;\n        }\n    }\n    return sum;\n}\n";
   fs.writeFileSync(file, start);
