@@ -3,6 +3,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const { EventEmitter } = require("node:events");
+const { Readable } = require("node:stream");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
@@ -110,6 +112,79 @@ for (const assist of [false, true]) {
       assert.deepEqual(reviewed, [change]);
       assert.deepEqual(undone, [change]);
       assert.equal(reload().load(chat.id).messages[4].meta.undone, true);
+    });
+  }
+
+  for (const outcome of ["retry", "stop", "denied", "write failure", "changed file"]) {
+    test(lane + " 503 while saving an admitted turn: " + outcome, { timeout: 15000 }, async t => {
+      const { panel, store, chat, gateway, settings, ask, reload, events, receipts } = setup(t, assist);
+      const writing = Promise.withResolvers(), release = Promise.withResolvers();
+      const waiting = Promise.withResolvers(), finished = Promise.withResolvers();
+      const write = store.write.bind(store);
+      let first = true;
+      t.mock.method(store, "write", async (/** @type {any} */ c) => {
+        if (!first) return write(c);
+        first = false;
+        writing.resolve();
+        await release.promise;
+        if (outcome === "write failure") throw new Error("Checkpoint failed");
+        await write(c);
+        if (outcome === "changed file") fs.appendFileSync(store.file(chat.id), "\n");
+      });
+      // Observe the retry barrier itself. No timer guess about when the
+      // gateway will finish processing the 503 and its Retry-After.
+      const reply = gateway.reply.bind(gateway);
+      gateway.reply = (/** @type {any} */ request) => reply({ ...request, beforeRetry: () => {
+        const checkpoint = request.beforeRetry();
+        waiting.resolve();
+        return checkpoint;
+      } }).finally(() => finished.resolve());
+      /** @type {string[]} */
+      const bodies = [];
+      t.mock.method(require("node:http"), "request", () => {
+        const req = Object.assign(new EventEmitter(), {
+          setTimeout() {}, destroy() {},
+          end(/** @type {Buffer} */ body) {
+            const busy = !bodies.length;
+            bodies.push(String(body));
+            const data = { choices: [{ delta: { content: "Done." }, finish_reason: "stop" }], usage: { total_tokens: 41 } };
+            const res = Readable.from([Buffer.from(busy ? "{}" : "data: " + JSON.stringify(data) + "\n\ndata: [DONE]\n\n")]);
+            req.emit("finish");
+            req.emit("response", Object.assign(res, { statusCode: busy ? 503 : 200,
+              headers: { "content-type": "text/event-stream", "retry-after": "0.001" } }));
+          },
+        });
+        return req;
+      });
+      const job = ask(true);
+      try {
+        await writing.promise;
+        assert.equal(await Promise.race([waiting.promise.then(() => true), finished.promise.then(() => false)]), true,
+          "gateway reached the retry barrier before returning");
+        assert.ok(store.saving.has(chat.id));
+        assert.equal(bodies.length, 1);
+        if (outcome === "denied") settings.modelAllowed = () => false;
+        if (outcome === "stop") {
+          panel.runs.get(chat.id).engine.stop();
+          await finished.promise;
+        }
+      } finally {
+        release.resolve();
+        await job;
+      }
+      assert.equal(events.filter(e => e.type === "retrying").length, 1);
+      assert.deepEqual(receipts, [[chat.id, "chip", true]]);
+      assert.equal(bodies.length, outcome === "retry" ? 2 : 1);
+      assert.match(bodies[0], /note-content/);
+      assert.match(reload().load(chat.id).messages[0].content, /note-content/);
+      if (outcome === "retry") {
+        assert.equal(bodies[1], bodies[0]);
+        assert.equal(events.filter(e => e.type === "usage").length, 1);
+        assert.equal(panel.chat.messages.at(-1).content, "Done.");
+      } else {
+        assert.ok(events.some(e => e.type === (outcome === "stop" ? "stopped" : "error")));
+        if (outcome === "write failure") assert.equal(events.find(e => e.type === "error").message, "Checkpoint failed");
+      }
     });
   }
 }

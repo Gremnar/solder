@@ -76,9 +76,23 @@ class KnowledgeSend {
     panel.knowledge.pending.delete(chat.id);
     panel.attachments = [];
     panel._itemsGen++;
-    panel.store.save(chat).catch(() => {}); // Engine also checkpoints every result or error.
+    this.dispatchSave = panel.store.save(chat);
+    this.dispatchSave.catch(() => {}); // Engine also checkpoints every result or error.
     panel.noteResult(chat.id, this.handle, true);
     panel.post();
+  }
+
+  /** Wait only for this request's handoff. Stop leaves the save running,
+   * and a failed checkpoint must not unblock a retry. @param {AbortSignal} [signal] */
+  async beforeRetry(signal) {
+    const save = this.dispatchSave;
+    if (!save || !signal) return save;
+    signal.throwIfAborted();
+    await new Promise((resolve, reject) => {
+      const stop = () => reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
+      save.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+    });
   }
 
   /** @param {any} client @param {any} request */
@@ -94,7 +108,7 @@ class KnowledgeSend {
     };
     beforeAttempt();
     const result = await client.reply({ ...request, beforeAttempt,
-      ...(main ? { onDispatch: () => this.dispatched() } : {}) });
+      ...(main && !this.sent ? { onDispatch: () => this.dispatched(), beforeRetry: () => this.beforeRetry(request.signal) } : {}) });
     if (main && !this.sent) throw new KnowledgeError(CANCEL);
     return result;
   }
