@@ -186,6 +186,62 @@ for (const assist of [false, true]) {
     });
   }
 
+  for (const outcome of ["dispatch", "denied", "stop", "rename", "recipient", "history", "deletion"]) {
+    test(lane + " naming during note preflight waits for " + outcome, { timeout: 15000 }, async t => {
+      const { panel, chat, gateway, store, other, settings, sent, handle, run, events } = await setup(t, assist);
+      const reply = Promise.withResolvers(), started = Promise.withResolvers(), arrived = Promise.withResolvers();
+      const finished = Promise.withResolvers(), engine = panel.createEngine(null);
+      const clientReply = gateway.reply, apply = engine.host.updateTitle;
+      gateway.reply = (/** @type {any} */ request) => { started.resolve(request.messages); return reply.promise; };
+      engine.host.updateTitle = async (/** @type {any[]} */ ...args) => {
+        arrived.resolve();
+        try { await apply(...args); finished.resolve(); } catch (error) { finished.reject(error); }
+      };
+      engine._title(chat);
+      assert.doesNotMatch(JSON.stringify(await started.promise), /private-finding/);
+      gateway.reply = clientReply;
+      const original = JSON.stringify(chat);
+      let staged;
+      gateway._waitCooldown = async () => {
+        reply.resolve({ content: "Delayed name", usage: { total_tokens: 17 } });
+        await arrived.promise;
+        staged = JSON.stringify(chat);
+        if (outcome === "denied") settings.modelAllowed = () => false;
+        if (outcome === "stop") panel.runs.get(chat.id).engine.stop();
+        if (outcome === "deletion") other.remove(chat.id);
+        if (["rename", "recipient", "history"].includes(outcome)) {
+          const peer = other.load(chat.id);
+          if (outcome === "rename") Object.assign(peer, { title: "Peer name", titleSource: "user" });
+          if (outcome === "recipient") peer.model = "model-b";
+          if (outcome === "history") peer.messages.push({ role: "user", content: "newer" });
+          await other.save(peer);
+        }
+      };
+      await run();
+      await finished.promise;
+      await store.saving.get(chat.id);
+      const dispatched = outcome === "dispatch";
+      assert.equal(sent.length, dispatched ? 1 : 0);
+      assert.equal(panel.noteReceipts.get(handle).sent, dispatched);
+      assert.equal(staged, original);
+      const after = other.load(chat.id);
+      if (outcome === "deletion") {
+        assert.equal(after, null);
+        assert.notEqual(panel.chat.id, chat.id);
+        return;
+      }
+      assert.equal(after.title, outcome === "rename" ? "Peer name" : "Delayed name");
+      assert.equal(after.titleSource, outcome === "rename" ? "user" : "auto");
+      assert.equal(after.model, outcome === "recipient" ? "model-b" : "model-a");
+      if (outcome === "history") assert.equal(after.messages.at(-1).content, "newer");
+      assert.equal(JSON.stringify(after).includes(marker), dispatched);
+      assert.equal(after.messages.length, dispatched ? 4 : outcome === "history" ? 3 : 2);
+      assert.equal(events.filter(e => e.type === "usage").length, dispatched ? 2 : 1);
+      if (!assist) assert.equal(after.usage.side, 17);
+      if (!dispatched || !assist) assert.equal(after.usage[assist ? "assistTokens" : "tokens"], 17);
+    });
+  }
+
   test(lane + " a personal first turn stays off disk through cooldown and is admitted on dispatch", async (t) => {
     const { panel, scope, ui, note, gateway, store, sent, run } = await setup(t, assist);
     panel.chat = Engine.newChat();
