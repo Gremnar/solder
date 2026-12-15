@@ -766,11 +766,11 @@ class SolderPanel {
     const tools = run?.tools || this.tools;
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
-      updateTitle: async (/** @type {string} */ id, /** @type {(chat: any) => Promise<void>} */ apply) => {
+      updateTitle: async (/** @type {string} */ id, /** @type {(chat: any, current: () => boolean) => Promise<void>} */ apply) => {
         const target = this.chatById(id);
         if (!target) return;
         const note = this.runs.get(id)?.note;
-        const saved = apply(target);
+        const saved = apply(target, () => this.store.held(id) === target);
         if (note?.chat === target) note.titleSave = saved;
         await saved;
       },
@@ -3151,16 +3151,8 @@ class SolderPanel {
         return;
       }
       case "rename": {
-        const chat = this.chat; // the chat asked about, whichever is open when the name comes back
-        if (chat.title === "New chat" && !chat.messages.length) return;
-        const title = await vscode.window.showInputBox({ title: "Rename this chat", value: chat.title,
-          validateInput: (value) => value.trim() ? null : "A chat needs a name." });
-        if (!title?.trim()) return;
-        chat.title = title.trim().slice(0, 120);
-        chat.titleSource = "user"; // never renamed automatically again
-        this.post();
-        await this.store.save(chat);
-        return;
+        if (this.chat.title === "New chat" && !this.chat.messages.length) return;
+        return this.renameChat(this.chat.id, this.chat.title);
       }
       case "knowledge": if (message.chatId === this.chat.id) return this.knowledge.open(); return;
       case "projects": return this.openProjects(String(message.path || ""));
@@ -3610,6 +3602,21 @@ class SolderPanel {
     }
   }
 
+  /** Admission can replace the chat while the input box is open. Keep only
+   * the requested ID and the dialog's initial text. @param {string} id @param {string} value */
+  async renameChat(id, value) {
+    const title = await vscode.window.showInputBox({ title: "Rename this chat", value,
+      validateInput: (input) => input.trim() ? null : "A chat needs a name." });
+    if (!title?.trim()) return;
+    if (this.chat.id === id && this.syncChat() === "gone") { this.post(); return; }
+    const target = this.chatById(id);
+    if (!target) return;
+    target.title = title.trim().slice(0, 120);
+    target.titleSource = "user";
+    await this.store.save(target);
+    this.post();
+  }
+
   /**
    * From the chats dropdown's right-click menu, on any chat (not only the open one).
    * @param {string} action pin, unpin, rename, fork, archive, unarchive or delete @param {string} id
@@ -3638,14 +3645,7 @@ class SolderPanel {
         if (!pick) return;
         return this.moveChatToProject(id, pick.folder);
       }
-      case "rename": {
-        const title = await vscode.window.showInputBox({ title: "Rename this chat", value: chat.title,
-          validateInput: (value) => value.trim() ? null : "A chat needs a name." });
-        if (!title?.trim()) return;
-        chat.title = title.trim().slice(0, 120);
-        chat.titleSource = "user";
-        break;
-      }
+      case "rename": return this.renameChat(id, chat.title);
       case "fork": {
         if (this.isChatBusy(chat.id)) return busy();
         if (!chat.messages.length) return;
