@@ -203,8 +203,10 @@ class Engine {
    * @param {Chat} chat
    */
   static fork(chat) {
+    if (batchAlive(chat.batchOwner)) throw new Error("Wait for the active batch to finish before forking.");
     const fresh = Engine.newChat();
     const copy = JSON.parse(JSON.stringify(chat));
+    delete copy.batchOwner;
     const base = String(chat.title || "New chat").replace(/ \(fork\)$/, "");
     if (copy.assist) copy.assist = { lost: true, why: "fork", since: Date.now() };
     return { ...copy, id: fresh.id, created: fresh.created, updated: fresh.updated, usage: { tokens: 0 },
@@ -413,7 +415,9 @@ class Engine {
           resumable: chat.messages.length > 0, exhausted, credits: /** @type {any} */ (error)?.credits || null });
       }
     } finally {
-      if (loop) await this._worked(chat, Date.now() - began - this.waited);
+      const hadBatch = !!chat.batchOwner;
+      endBatch(chat);
+      if (loop) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
       this.busy = false;
       this.controller = null;
       this.approvals.clear();
@@ -888,7 +892,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             ...(hasChanges ? { changes: result.changes } : {}) } };
         chat.messages.push(message);
         added.push(message);
-        if (added.length === calls.length) endBatch(chat);
         // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
         if (result.change || hasChanges || signal.aborted) { await this._save(chat); batchDirty = false; }
         else batchDirty = true;
@@ -1434,7 +1437,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
 
   /** Answer every call still owed one (a reply that stopped mid-batch). @param {Chat} chat @param {string} why */
   _settle(chat, why) {
-    endBatch(chat);
     const answered = new Set();
     for (let index = chat.messages.length - 1; index >= 0; index--) {
       const message = chat.messages[index];

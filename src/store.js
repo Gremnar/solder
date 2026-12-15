@@ -18,32 +18,81 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
+/** @type {Map<string, {chat: any, close?: () => void}>} */
 const batches = new Map();
-
-/** A batch is owned by one engine until it settles, even while other windows save metadata.
- * @param {any} chat */
-function beginBatch(chat) {
-  const id = crypto.randomBytes(16).toString("hex");
-  chat.batchOwner = { pid: process.pid, id };
-  batches.set(id, chat);
-}
 
 /** @param {any} chat */
 function ownsBatch(chat) {
-  return !!chat?.batchOwner && batches.get(chat.batchOwner.id) === chat;
+  return !!chat?.batchOwner && batches.get(chat.batchOwner.id)?.chat === chat;
+}
+
+/** Publish the owner before dispatching the first call and keep it through
+ * the final settlement, including silent model waits. @param {any} chat */
+function beginBatch(chat) {
+  if (ownsBatch(chat)) return;
+  const id = crypto.randomBytes(16).toString("hex");
+  chat.batchOwner = { pid: process.pid, id };
+  batches.set(id, { chat });
 }
 
 /** @param {any} chat */
 function endBatch(chat) {
-  if (ownsBatch(chat)) batches.delete(chat.batchOwner.id);
+  const id = chat.batchOwner?.id;
+  const batch = ownsBatch(chat) ? batches.get(id) : null;
   delete chat.batchOwner;
+  if (batch) {
+    batches.delete(id);
+    batch.close?.();
+  }
 }
 
-/** Only a dead process proves abandonment across windows. A slow worker or
- * permission error is not evidence of a crash. @param {any} owner */
-function batchAlive(owner) {
-  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid > 0x7fffffff) return false;
-  if (owner.pid === process.pid) return batches.has(owner.id);
+/** A local, empty SQLite file gives us a kernel-held lock that vanishes on
+ * process exit. No heartbeat, PID lifetime or wall clock determines ownership.
+ * The random filename belongs only to this run. Never reuse another run's lock.
+ * @param {any} chat @param {string} folder */
+function holdBatch(chat, folder) {
+  const owner = chat.batchOwner;
+  const batch = batches.get(owner?.id);
+  if (!batch || batch.chat !== chat || batch.close) return;
+  let DatabaseSync;
+  try { ({ DatabaseSync } = require("node:sqlite")); }
+  catch {
+    // Older extension hosts without SQLite retain the previous process guard.
+    owner.guard = "process";
+    batch.close = () => {};
+    return;
+  }
+  const file = path.join(folder, owner.id + ".batch");
+  const db = new DatabaseSync(file);
+  try { db.exec("BEGIN EXCLUSIVE"); }
+  catch (error) { db.close(); throw error; }
+  owner.guard = "lock";
+  batch.close = () => {
+    try { db.close(); } catch { /* process exit releases the lock */ }
+    try { fs.unlinkSync(file); } catch { /* an unlocked empty file is harmless */ }
+  };
+}
+
+/** @param {any} owner @param {string} [folder] */
+function batchAlive(owner, folder) {
+  if (!owner || !/^[a-f0-9]{32}$/.test(owner.id)) return false;
+  if (batches.has(owner.id)) return true;
+  if (owner.guard === "lock") {
+    // Only a store can resolve this marker. A raw snapshot never grants a run.
+    if (!folder) return true;
+    const file = path.join(folder, owner.id + ".batch");
+    try { fs.statSync(file); }
+    catch (error) { return /** @type {any} */ (error).code !== "ENOENT"; }
+    let db;
+    try {
+      const { DatabaseSync } = require("node:sqlite");
+      db = new DatabaseSync(file, { readOnly: true });
+      db.prepare("PRAGMA schema_version").get();
+      return false;
+    } catch { return true; } // busy or unreadable, so no evidence of abandonment
+    finally { db?.close(); }
+  }
+  if (owner.guard !== "process" || owner.pid === process.pid || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid > 0x7fffffff) return false;
   try { process.kill(owner.pid, 0); return true; }
   catch (error) { return /** @type {any} */ (error).code !== "ESRCH"; }
 }
@@ -102,7 +151,7 @@ class ChatStore {
    */
   constructor(folder, scope = {}) {
     this.folder = path.join(folder, "chats");
-    this.batchAlive = batchAlive;
+    this.batchAlive = (/** @type {any} */ owner) => batchAlive(owner, this.folder);
     fs.mkdirSync(this.folder, { recursive: true });
     this.homes = scope.homes || (() => []);
     this.homeOf = scope.homeOf || (() => "");
@@ -489,7 +538,12 @@ class ChatStore {
   /** Written to a temporary file first, so a crash mid-save never leaves half a chat. @param {any} chat */
   async save(chat) {
     // Deleted in this window: a late save (a title arriving afterwards) doesn't bring it back, here or on disk.
-    if (this.removed.has(chat.id)) return;
+    const skipped = () => {
+      if (!this.removed.has(chat.id)) return false;
+      if (ownsBatch(chat)) throw new Error("The active chat was deleted before its changes were saved.");
+      return true;
+    };
+    if (skipped()) return;
     this._cacheSet(chat.id, chat);
     if (!chat.messages.length) {
       // An empty chat isn't worth a file; one that had turns and lost them all (deleted, or its first message being
@@ -524,12 +578,16 @@ class ChatStore {
     // each writes the chat as it is when its turn comes, so the newest state is what lands.
     const prior = this.saving.get(chat.id) || Promise.resolve();
     const mine = prior.catch(() => {}).then(async () => {
-      if (this.removed.has(chat.id)) return; // deleted while this save waited: it doesn't come back
+      if (skipped()) return; // deleted while this save waited: it doesn't come back
       const release = await acquireFileLock(this.file(chat.id));
       try {
-        if (this.removed.has(chat.id)) return;
+        if (skipped()) return;
         // What another window did to this chat since this one read or wrote it, settled first.
-        if (!(await this.settle(chat))) return;
+        if (!(await this.settle(chat))) {
+          if (ownsBatch(chat)) throw new Error("The active chat could not be saved.");
+          return;
+        }
+        holdBatch(chat, this.folder);
         await this.write(chat);
       } finally { release(); }
     });
@@ -573,7 +631,11 @@ class ChatStore {
     const set = settable(chat);
     try {
       await fs.promises.writeFile(temporary, text, "utf8");
-      if (this.removed.has(chat.id)) { await fs.promises.rm(temporary, { force: true }); return; }
+      if (this.removed.has(chat.id)) {
+        if (ownsBatch(chat)) throw new Error("The active chat was deleted during a save.");
+        await fs.promises.rm(temporary, { force: true });
+        return;
+      }
       await renameWithRetry(temporary, target);
     } catch (error) {
       await fs.promises.rm(temporary, { force: true }).catch(() => {});
@@ -605,7 +667,7 @@ class ChatStore {
       /** @type {any} */ (err).code = "EIO";
       throw err;
     }
-    const mineAdded = bodyOf(chat) !== known.body;
+    const mineAdded = bodyOf(chat) !== known.body || ownsBatch(chat);
     if (stamp === "") {
       if (mineAdded || !known.stamp) return true;
       // Deleted there, and nothing new here: deleted here too, as if it had been done in this window.
@@ -630,6 +692,9 @@ class ChatStore {
     if (sha(text) === known.hash) { known.stamp = stamp; return true; }
     const theirs = parse(text);
     if (!theirs) return true;
+    if (mineAdded && this.batchAlive(theirs.batchOwner) && theirs.batchOwner.id !== chat.batchOwner?.id) {
+      throw new Error("Another window is still working on this batch.");
+    }
     if (bodyOf(theirs) === known.body) {
       // Only something set there (a pin, a name): kept, where this window didn't set the same thing itself.
       for (const name of SETTABLE) {
@@ -690,6 +755,23 @@ class ChatStore {
 
   /** @param {string} id */
   remove(id) {
+    // Share the writer's lock. Decline a busy delete instead of cleaning up a
+    // live chat or deleting a new checkpoint between inspection and unlink.
+    const target = this.file(id);
+    const lock = target + ".lock";
+    let fd;
+    try { fd = fs.openSync(lock, "wx"); }
+    catch (error) {
+      if (/** @type {any} */ (error).code === "EEXIST") return false;
+      throw error;
+    }
+    try {
+      let current;
+      try { current = parse(fs.readFileSync(target, "utf8")); }
+      catch (error) { if (/** @type {any} */ (error).code !== "ENOENT") throw error; }
+      if (this.batchAlive(current?.batchOwner) || ownsBatch(this.cache.get(id))) return false;
+      fs.rmSync(target, { force: true });
+    } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
     this.removed.add(id);
     this.listed = null;
     this._cacheDelete(id);
@@ -700,7 +782,7 @@ class ChatStore {
       this.searchIndex.delete(id);
       this._searchIndexChars = Math.max(0, this._searchIndexChars - prevSearch.chars);
     }
-    fs.rmSync(this.file(id), { force: true });
+    return true;
   }
 
   /** @param {string} id */

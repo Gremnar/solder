@@ -97,3 +97,96 @@ test("deleting the last turn keeps turns another window added meanwhile; with no
     assert.equal(cc.messages.length, 2, "C's chat now has them");
   } finally { fs.rmSync(top, { recursive: true, force: true }); }
 });
+
+test("a silent foreign owner's lock survives an old timestamp and releases recovery exactly once despite PID reuse", async () => {
+  const { Engine } = require("../src/engine.js");
+  const { DatabaseSync } = require("node:sqlite");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "batch-lock-"));
+  const store = new ChatStore(top), id = "a".repeat(32);
+  const file = path.join(store.folder, id + ".batch");
+  const db = new DatabaseSync(file);
+  const original = process.kill;
+  let closed = false;
+  try {
+    db.exec("BEGIN EXCLUSIVE");
+    fs.utimesSync(file, new Date(0), new Date(0));
+    const owner = { pid: process.ppid, id, at: 1, guard: "lock" };
+    const assistant = { role: "assistant", content: "", tool_calls: [
+      { id: "a", function: { name: "write_file", arguments: "{}" } }
+    ], meta: { pendingChanges: { 0: [{ path: "a" }] } } };
+    const sample = chat("batch", { batchOwner: owner, messages: [{ role: "user", content: "edit" }, assistant] });
+    fs.writeFileSync(store.file(sample.id), JSON.stringify(sample));
+    const live = store.load(sample.id);
+    assert.equal(live.messages.length, 2);
+    assert.equal(store.remove(sample.id), false);
+    assert.throws(() => Engine.fork(live), /active batch/);
+    process.kill = () => { throw Object.assign(new Error("denied"), { code: "EPERM" }); };
+    assert.equal(store.refresh(live), "same");
+    db.close();
+    closed = true;
+    assert.equal(store.refresh(live), "changed");
+    assert.equal(live.batchOwner, undefined);
+    assert.equal(live.messages.length, 3);
+    assert.equal(live.messages[2].meta.change.path, "a");
+    assert.equal(store.refresh(live), "same");
+    await store.save(live);
+    const fresh = new ChatStore(top).load(sample.id);
+    assert.equal(fresh.messages.length, 3);
+    assert.equal(Engine.fork(fresh).batchOwner, undefined);
+    let calls = 0;
+    const engine = new Engine({ settings: () => ({ model: "model-a", maxRounds: 1, compactAt: 100000 }),
+      client: { reply: async () => { calls++; return { content: "OK", calls: [] }; } },
+      host: { systemPrompt: async () => "test", save: async () => {}, needsApproval: () => null }, onEvent() {} });
+    fresh.titleSource = "user";
+    await engine.resume(fresh);
+    assert.equal(calls, 1);
+    // Pre-release markers with no guard are not evidence that a reused process owns this chat.
+    delete owner.guard;
+    fs.writeFileSync(store.file(sample.id), JSON.stringify(sample));
+    assert.equal(new ChatStore(top).load(sample.id).messages.length, 3);
+  } finally {
+    process.kill = original;
+    if (!closed) db.close();
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
+test("a foreign delete and an owner pin during diagnostics cannot silently lose later checkpoints", async () => {
+  const { Engine } = require("../src/engine.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "batch-pin-"));
+  const owner = new ChatStore(top), other = new ChatStore(top);
+  const item = Engine.newChat();
+  item.titleSource = "user";
+  let calls = 0, deletion, forkBlocked = false;
+  const writes = [], errors = [];
+  const engine = new Engine({ settings: () => ({ model: "model-a", maxRounds: 2, compactAt: 100000 }),
+    client: { reply: async () => calls++ ? { content: "done", calls: [] } : { content: "", calls: ["one", "two"].map(file => ({
+      name: "write_file", id: file, arguments: JSON.stringify({ path: file, content: "new" }) })) } },
+    host: { systemPrompt: async () => "test", save: c => owner.save(c), needsApproval: () => null,
+      runTool: async (_name, args, ctx) => {
+        const change = { path: args.path };
+        writes.push(args.path);
+        await ctx.onChange(change);
+        if (writes.length === 1) {
+          deletion = other.remove(item.id);
+          try { Engine.fork(other.load(item.id)); } catch { forkBlocked = true; }
+          // An older reader ignoring the lock may still unlink the file.
+          fs.unlinkSync(owner.file(item.id));
+          item.pinned = true;
+          await owner.save(item);
+        }
+        return { output: "saved", summary: "saved", change };
+      } }, onEvent: e => { if (e.type === "error") errors.push(e.message); } });
+  try {
+    await engine.ask(item, "write");
+    assert.equal(deletion, false);
+    assert.ok(forkBlocked);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(writes, ["one", "two"]);
+    const durable = new ChatStore(top).load(item.id);
+    assert.equal(durable.batchOwner, undefined);
+    assert.ok(durable.pinned);
+    assert.deepEqual(durable.messages.filter(m => m.role === "tool").map(m => m.meta.change.path), writes);
+    assert.equal(Engine.fork(durable).batchOwner, undefined);
+  } finally { fs.rmSync(top, { recursive: true, force: true }); }
+});

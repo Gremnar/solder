@@ -440,7 +440,9 @@ class SolderPanel {
 
   /** Whether `chatId` (defaulting to the displayed chat) currently has an active run. @param {string} [chatId] */
   isChatBusy(chatId = this.chat?.id) {
-    return this.runs.has(chatId);
+    if (this.runs.has(chatId)) return true;
+    const chat = this.chat?.id === chatId ? this.chat : this.store?.held?.(chatId);
+    return !!chat?.batchOwner && this.store.batchAlive(chat.batchOwner);
   }
 
   /** Resolve a chat by id, preferring the open copy or any live running instance over a stale disk snapshot. @param {string} id */
@@ -2535,7 +2537,7 @@ class SolderPanel {
    * @returns {"same" | "changed" | "gone"}
    */
   syncChat() {
-    if (this.isChatBusy(this.chat.id)) return "same";
+    if (this.runs.has(this.chat.id)) return "same";
     let how;
     try { how = this.store.refresh(this.chat); } catch { return "same"; }
     if (how === "same") return how;
@@ -2807,7 +2809,10 @@ class SolderPanel {
         if (this.isChatBusy(chat.id)) return;
         const pick = await vscode.window.showWarningMessage(`Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
         if (pick !== "Delete" || this.isChatBusy(chat.id)) return;
-        this.store.remove(chat.id);
+        if (this.store.remove(chat.id) === false) {
+          vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
+          return;
+        }
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
         this.drafts.delete(chat.id);
@@ -3158,7 +3163,10 @@ class SolderPanel {
         if (this.isChatBusy(chat.id)) return busy();
         const pick = await vscode.window.showWarningMessage(`Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
         if (pick !== "Delete" || this.isChatBusy(chat.id)) return;
-        this.store.remove(chat.id);
+        if (this.store.remove(chat.id) === false) {
+          vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
+          return;
+        }
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
         this.drafts.delete(chat.id);
