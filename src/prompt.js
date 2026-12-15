@@ -227,6 +227,9 @@ go on.`,
   resumeStopped: "Please carry on from where you stopped. I stopped it, but I didn't mean to cancel anything: run \
 again whatever was stopped or not run, then go on.",
   stoppedRunning: "Stopped: the user stopped the reply while this was running, so there's no result.",
+  targetChanged: "Not run: the target or its approval requirements changed. Check it again before retrying.",
+  diagnosticsFailed: "Saved the file, but the diagnostics check failed. Check problems before reporting success.",
+  recovered: "Interrupted after a file operation. Check the file before continuing.",
   notRunFailed: "Not run: the reply failed (a connection or gateway problem) before this call.",
   notRunLimit: "Not run: the step limit for one message was reached.",
   notRunBatch: (/** @type {number} */ calls) =>

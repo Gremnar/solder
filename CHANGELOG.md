@@ -4,6 +4,7 @@
 
 *Delegated subagents (`delegate`): Assist-first read-only scouts and scoped Tool-lane edit workers (`SIM-029`).*
 
+- **Stop, Review and Undo.** Launched workers finish recording changes before a chat goes idle. Changes are checkpointed during the run and recovered on reload. Disjoint scopes use the working folder and resolved paths. Queued writes recheck permission, cancellation and file state. New files are created exclusively. Undo checks for newer typing, and deleting a chat preserves backups referenced by saved copies within the storage limit.
 - **Read-only research & audit scouts (Phase A, `mode: "read"`).**
   - Tool-lane chats can now dispatch isolated `delegate` subagents for broad exploration, security/bug sweeps, and 4+-file multi-folder reads — keeping bulk raw file contents out of the main chat context and returning concise `path:line`-cited summaries.
   - Automatically offloads read scouts to the chat's **Assist twin** when configured (falling back to the Tool model when no twin is available or when `solder.model` is locked by organization policy), leaving the Tool lane's per-minute rate limit and allowance untouched. Up to 4 Assist scouts run concurrently with FIFO queuing for larger fan-outs.

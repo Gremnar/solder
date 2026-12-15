@@ -504,3 +504,74 @@ test("solder:help virtual reference: resolves read-only without approval, search
     done();
   }
 });
+
+test("Undo protects typing during edit and write saves, during document open and during failed or successful restores", async () => {
+  for (const kind of ["edit", "write"]) {
+    const { top, tools, done } = workspace("during");
+    const open = vscodeStub.workspace.openTextDocument;
+    try {
+      const file = path.join(top, "a.txt");
+      fs.writeFileSync(file, "before");
+      const doc = openDoc(file);
+      const type = () => { doc.text += " USER"; doc.isDirty = true; };
+      doc.save = async () => { fs.writeFileSync(file, doc.text); type(); return true; };
+      tools.problemsAfter = async () => ({ text: "", summary: "" });
+      const { change } = kind === "edit"
+        ? await tools.editFile({ path: file, old_text: "before", new_text: "after" }, chat)
+        : await tools.writeFile({ path: file, content: "after" }, chat);
+      assert.equal(tools.undoStatus(change), "changed");
+      const confirmed = tools.undoStamp(change);
+      type();
+      await assert.rejects(tools.undo(change, { force: true, confirmed }), /changed while waiting/);
+      doc.text = "after"; doc.isDirty = false;
+      vscodeStub.workspace.openTextDocument = async () => { type(); return doc; };
+      await assert.rejects(tools.undo(change), /changed while waiting/);
+      assert.equal(doc.text, "after USER");
+      vscodeStub.workspace.openTextDocument = open;
+      const save = doc.save;
+      doc.save = async () => { type(); return false; };
+      await assert.rejects(tools.undo(change, { force: true }));
+      assert.equal(doc.text, "before USER");
+      doc.save = save;
+      await tools.undo(change, { force: true });
+      assert.equal(doc.text, "before USER");
+      assert.equal(fs.readFileSync(file, "utf8"), "before");
+    } finally { vscodeStub.workspace.openTextDocument = open; done(); }
+  }
+});
+
+test("exclusive create, provider rejection, diagnostics failure and shared fork backups", async () => {
+  const { top, tools, done } = workspace("recovery");
+  const api = vscodeStub.workspace.fs;
+  const mkdir = api.createDirectory, put = api.writeFile;
+  try {
+    const file = path.join(top, "a.txt");
+    const args = { path: file, content: "replacement" };
+    api.createDirectory = async () => { fs.writeFileSync(file, "competitor"); };
+    await assert.rejects(tools.writeFile(args, chat));
+    assert.equal(fs.readFileSync(file, "utf8"), "competitor");
+    api.createDirectory = mkdir;
+    api.writeFile = async () => { fs.writeFileSync(file, "rep"); throw new Error("partial"); };
+    const records = [];
+    const ctx = { chat, onChange: async (c) => { records.push(c); } };
+    const first = await tools.run("write_file", args, ctx);
+    assert.equal(first.failed, true);
+    assert.equal(tools.undoStatus(first.change), "changed");
+    assert.equal(fs.readFileSync(records[0].backup, "utf8"), "competitor");
+    api.writeFile = put;
+    tools.problemsAfter = async () => { throw new Error("diagnostics"); };
+    const second = await tools.run("write_file", args, ctx);
+    assert.equal(second.failed, true);
+    assert.equal(second.change, records[1]);
+    const { ChatStore } = require("../src/store.js");
+    const { Engine } = require("../src/engine.js");
+    const store = new ChatStore(path.join(top, ".store"));
+    const fork = Engine.fork({ ...Engine.newChat(), messages: [{ role: "tool", meta: { changes: records } }] });
+    await store.save(fork);
+    tools.removeBackups(chat.id);
+    const retained = store.read(fork.id).messages[0].meta.changes;
+    assert.equal(fs.readFileSync(retained[0].backup, "utf8"), "competitor");
+    await tools.undo(retained[1]);
+    assert.equal(fs.readFileSync(file, "utf8"), "rep");
+  } finally { api.createDirectory = mkdir; api.writeFile = put; done(); }
+});

@@ -320,7 +320,7 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
         if (turn === 2) {
           phase = "overlap";
           return toolCalls([
-            { role: "C", task: "Edit a1", mode: "edit", paths: ["src/a.js"] },
+            { role: "C", task: "Edit a1", mode: " EDIT ", paths: [path.join(ROOT, "src/a.js")] },
             { role: "D", task: "Edit a2", mode: "edit", paths: ["src"] },
           ]);
         }
@@ -330,6 +330,7 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
     host: {
       systemPrompt: async () => systemPrompt({ workspace: ROOT }),
       needsApproval: () => null,
+      resolveScope: (paths) => paths.map((p) => path.resolve(ROOT, p)),
       save: async () => { saves++; },
       async runTool(_name, args) {
         inflight++;
@@ -385,4 +386,82 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
   assert.equal(assistParsed.unknown, "delegate");
   assert.equal(toolDefinitions(true, true, true, true).find((t) => t.function.name === "delegate")?.function.parameters.properties.mode, undefined);
   assert.equal(toolDefinitions(false, true, true, false).some((t) => t.function.name === "delegate"), false);
+});
+
+test("Stop, policy changes and save errors drain launched delegates and recover each edit once in request order", async () => {
+  const fs = require("node:fs");
+  const { ChatStore } = require("../src/store.js");
+  for (const fault of ["stop", "policy", "save"]) {
+    const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "drain-"));
+    try {
+      const store = new ChatStore(dir);
+      const chat = Engine.newChat();
+      chat.titleSource = "user";
+      const gates = [Promise.withResolvers(), Promise.withResolvers()];
+      const committed = Promise.withResolvers();
+      const firstStored = Promise.withResolvers();
+      let readOnly = false, threw = false, issued = false;
+      const engine = new Engine({
+        settings: () => ({ model: "model-a", compactAt: 100000, maxRounds: 4, readOnly }),
+        onEvent() {},
+        client: { async reply() {
+          if (issued) return { content: "Done", calls: [], finishReason: "stop" };
+          issued = true;
+          return { content: "", calls: ["a", "b"].map((p) => ({ id: p, name: "delegate",
+            arguments: JSON.stringify({ role: p, task: "Change " + p, paths: [p], mode: " EDIT " }) })) };
+        } },
+        host: {
+          systemPrompt: async () => "test", needsApproval: () => null,
+          async save(c) {
+            if (c.messages.at(-1)?.tool_call_id === "a") {
+              firstStored.resolve();
+              if (fault === "save" && !threw) { threw = true; throw new Error("disk busy"); }
+            }
+            await store.save(c);
+          },
+          async runTool(name, args, ctx) {
+            const change = { path: args.role };
+            await ctx.onChange(change);
+            if (args.role === "b") committed.resolve();
+            await gates[args.role === "a" ? 0 : 1].promise;
+            return { output: "saved", summary: "saved", changes: [change] };
+          },
+        },
+      });
+      const asking = engine.ask(chat, "Go");
+      await committed.promise;
+      const reload = () => new ChatStore(dir).read(chat.id).messages.filter((m) => m.role === "tool");
+      assert.equal(reload()[1].meta.changes[0].path, "b");
+      if (fault === "stop") engine.stop();
+      if (fault === "policy") readOnly = true;
+      gates[0].resolve();
+      await firstStored.promise;
+      assert.equal(engine.busy, true);
+      gates[1].resolve();
+      await asking;
+      assert.equal(threw, fault === "save");
+      assert.deepEqual(reload().map((m) => [m.tool_call_id, m.meta.changes.map((c) => c.path)]), [["a", ["a"]], ["b", ["b"]]]);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("a queued edit checks cancellation, approval and scope after acquiring the lock", async () => {
+  for (const cause of ["cancel", "dirty", "link"]) {
+    const ac = new AbortController();
+    let changed = false;
+    const tools = makeFakeTools({
+      needsApproval: () => changed && cause === "dirty" ? "dirty" : null,
+      run() { assert.fail("must not start"); },
+    });
+    tools.canonical = (full) => changed && cause === "link" ? path.join(ROOT, "other") : full;
+    const sub = createSubagentTools(tools, {
+      mode: "edit", normalizedScope: resolveSubagentScope(["src"], tools).normalized,
+      pathLock: { async withPaths(paths, fn) {
+        changed = true;
+        if (cause === "cancel") ac.abort();
+        return fn();
+      } },
+    });
+    assert.equal((await sub.run("write_file", { path: "src/x" }, { signal: ac.signal })).failed, true);
+  }
 });

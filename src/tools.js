@@ -202,11 +202,51 @@ class WorkspaceTools {
       if (typeof item !== "string" || !item.trim()) continue;
       try {
         const resolved = this.resolve(item);
-        if (resolved?.full && !resolved.builtin) out.push(resolved.full);
+        if (resolved?.full && !resolved.builtin) {
+          out.push(resolved.full);
+          const real = realPath(resolved.full);
+          if (real !== resolved.full) out.push(real);
+        }
       } catch { /* let run() report the invalid path directly */ }
     }
     return out;
   }
+
+  /** @param {string} full */
+  canonical(full) { return realPath(full); }
+
+  /** Bind a decision to the resolved disk targets and unsaved editor versions.
+   * @param {string[]} paths @param {boolean} [trees] */
+  targetStamp(paths, trees = false) {
+    return JSON.stringify(paths.map((full) => {
+      const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === "file" && within(d.uri.fsPath, full))
+        .map((d) => [d.uri.fsPath, d.version, hash(d.getText())]);
+      let disk;
+      try {
+        const st = fs.statSync(full);
+        disk = st.isFile() && st.size <= 5 * 1024 * 1024
+          ? [st.dev, st.ino, stampOf(full)]
+          : [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, trees && st.isDirectory() ? treeStamp(full) : ""];
+      } catch (error) { disk = /** @type {any} */ (error).code; }
+      return [full, realPath(full), disk, dirty];
+    }));
+  }
+
+  /** @param {string} name @param {any} args */
+  approvalStamp(name, args) {
+    if (name === "move_item") {
+      try {
+        const from = this.resolve(args.from).full;
+        const to = this.resolve(args.to).full;
+        const into = /[\\/]$/.test(args.to) || (fs.existsSync(to) && fs.statSync(to).isDirectory());
+        return this.targetStamp([from, into ? path.join(to, path.basename(from)) : to]);
+      } catch { /* invalid paths fail in moveItem */ }
+    }
+    return this.targetStamp(this.lockPaths(name, args), name === "remove_item");
+  }
+
+  /** @param {any} change */
+  undoStamp(change) { return this.targetStamp([change.path, change.from].filter(Boolean), true); }
 
   /** The first workspace folder ("" when none is open). */
   root() {
@@ -351,12 +391,15 @@ class WorkspaceTools {
    * that can make programs run (git's and VS Code's), or to what the model follows in later chats (the rules files
    * and a project's .solder folder); reading outside the workspace and your docs folders.
    */
-  needsApproval(/** @type {string} */ name, /** @type {any} */ args) {
+  needsApproval(/** @type {string} */ name, /** @type {any} */ args, scope = false) {
     if (name === "move_item") {
       // Anything that leaves the workspace (and isn't in this chat's scratch folder), or lands outside both, is asked about.
       let from, to;
       try { from = this.resolve(args.from); to = this.resolve(args.to); } catch { return null; }
       if (from.builtin || to.builtin) return null; // moveItem refuses builtin read-only reference directly
+      try {
+        if (/[\\/]$/.test(args.to) || fs.statSync(to.full).isDirectory()) to = this.resolve(path.join(to.full, path.basename(from.full)));
+      } catch { /* destination not present */ }
       const risky = programRisk(from.full) || programRisk(to.full);
       if (risky) return RUNS_PROGRAMS(risky);
       const fromOk = from.inside || this.inScratch(from.full);
@@ -389,7 +432,7 @@ class WorkspaceTools {
           const { files } = measure(target.full);
           what = `It deletes this folder and the ${files.toLocaleString()} file${files === 1 ? "" : "s"} in it`;
         }
-      } catch { return null; } // not there: the tool says so, nothing to ask about
+      } catch { return null; } // removeItem refuses a missing target
       const unsaved = this.dirty(target.full) ? " Its unsaved changes in the editor will be lost." : "";
       const place = target.inside ? "." : this.inScratch(target.full) ? ", in this chat's scratch folder." : ", outside the workspace folder.";
       return what + place + unsaved;
@@ -401,6 +444,9 @@ class WorkspaceTools {
     const followed = this.followed(target.full);
     if (followed) return followed;
     // Solder saves what it changes: unsaved typing in that file would be saved along with it.
+    if (scope) {
+      try { if (fs.statSync(target.full).isDirectory()) return null; } catch { /* new target */ }
+    }
     if (this.dirty(target.full)) return "This file has unsaved changes in the editor: they'll be saved along with Solder's change.";
     return null;
   }
@@ -421,7 +467,7 @@ class WorkspaceTools {
     return vscode.workspace.textDocuments.some((doc) => doc.isDirty && doc.uri.scheme === "file" && within(doc.uri.fsPath, full));
   }
 
-  /** @param {string} name @param {any} args @param {{chat: any, signal: AbortSignal}} ctx */
+  /** @param {string} name @param {any} args @param {any} ctx */
   async run(name, args, ctx) {
     try {
       switch (name) {
@@ -431,10 +477,10 @@ class WorkspaceTools {
         case "changes": return await this.changes(args, ctx.signal);
         case "search": return args.docs ? await this.search(args, ctx.signal) : this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
         case "find_files": return await this.findFiles(args);
-        case "edit_file": return await this.editFile(args, ctx.chat, ctx.edit);
-        case "write_file": return await this.writeFile(args, ctx.chat, ctx.edit);
-        case "remove_item": return await this.removeItem(args, ctx.chat);
-        case "move_item": return await this.moveItem(args, ctx.chat);
+        case "edit_file": return await this.editFile(args, ctx.chat, ctx.edit, ctx);
+        case "write_file": return await this.writeFile(args, ctx.chat, ctx.edit, ctx);
+        case "remove_item": return await this.removeItem(args, ctx.chat, ctx);
+        case "move_item": return await this.moveItem(args, ctx.chat, ctx);
         case "problems": return await this.problems(args);
         default: throw new ToolError(RESULTS.noTool(name));
       }
@@ -1968,6 +2014,28 @@ class WorkspaceTools {
       summary: `Found ${more ? MAX_FOUND + "+" : shown.length} file${shown.length === 1 ? "" : "s"} · ${args.glob}` };
   }
 
+  // File operations are recorded before optional diagnostics. A provider may reject after
+  // changing the file. Retain the backup in that case and require confirmation to restore.
+  /** @param {any} ctx @param {any} change @param {string} stamp @param {() => Promise<string>} apply */
+  async commitText(ctx, change, stamp, apply) {
+    const blocked = ctx.guard?.();
+    if (blocked) throw new ToolError(blocked.output);
+    if (this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
+    try {
+      const saved = await apply();
+      change.after = hash(saved);
+      change.afterCode = hash(stripSignatureBlock(saved));
+    } catch (error) {
+      if (change.created && /** @type {any} */ (error)?.code === "EEXIST") throw new ToolError(TEXTS.targetChanged);
+      if (this.targetStamp([change.path]) === stamp) throw error;
+      change.uncertain = true;
+      await ctx.onChange?.(change);
+      return { failed: true, change, output: TEXTS.recovered, summary: "Check file: " + change.shown };
+    }
+    await ctx.onChange?.(change);
+    return null;
+  }
+
   // ------------------------------------------------------------------ edit_file --
 
   /**
@@ -1975,7 +2043,8 @@ class WorkspaceTools {
    * @param {{group: string, more: boolean}} [hint] the reply this edit is in, and whether it edits this file again later
    * (then the problems check waits for that last edit, against the file as it was before the first)
    */
-  async editFile(args, chat, hint) {
+  async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
+    const stamp = this.targetStamp([this.resolve(args.path).full]);
     const { file, document, text, old, found } = await this.plannedEdit(args);
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = this.rulesFirst(file, chat);
@@ -1984,18 +2053,23 @@ class WorkspaceTools {
     const shiftNote = found.note;
     const before = this.baseline(file, hint);
     const backup = await this.backup(chat, file, text);
-    const edit = new vscode.WorkspaceEdit();
-    edit.replace(file.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
-    if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
-    await saveOrRevert(document, file, text);
-    // Solder's version is what was saved (a format-on-save included), taken now: typing while the problems check
-    // waits below is yours, and Undo then asks rather than throwing it away.
-    const saved = document.getText();
-    const after = hash(saved);
-    const afterCode = hash(stripSignatureBlock(saved));
+    const change = { path: file.full, shown: file.shown, backup, created: false, after: "", afterCode: "" };
+    const uncertain = await this.commitText(ctx, change, stamp, async () => {
+      if (document.getText() !== text || document.isClosed) throw new ToolError(TEXTS.targetChanged);
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(file.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
+      if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
+      return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length));
+    });
+    if (uncertain) return uncertain;
+    const { after, afterCode } = change;
     const removed = lineCount(old);
     const added = lineCount(replaced);
-    const problems = await this.problemsAfter(file, before, hint, chat, String(args.path));
+    const problems = await this.problemsAfter(file, before, hint, chat, String(args.path)).catch((error) => {
+      if (!ctx.onChange) throw error;
+      return null;
+    });
+    if (!problems) return { failed: true, change, output: TEXTS.diagnosticsFailed, summary: "Saved without diagnostics: " + file.shown };
     const result = this._edited(file, after, afterCode, text, backup, removed, added, start, shiftNote, problems);
     // Every place at once (replace_all): how many, and where, in place of the one range.
     if (found.places) {
@@ -2033,7 +2107,8 @@ class WorkspaceTools {
   // ----------------------------------------------------------------- write_file --
 
   /** @param {any} args @param {any} chat @param {{group: string, more: boolean}} [hint] as editFile's */
-  async writeFile(args, chat, hint) {
+  async writeFile(args, chat, hint, /** @type {any} */ ctx = {}) {
+    const stamp = this.targetStamp([this.resolve(args.path).full]);
     const file = this.resolve(args.path);
     this.assertNotBuiltin(file);
     const content = String(args.content);
@@ -2062,36 +2137,39 @@ class WorkspaceTools {
     // A new file had no problems before: every one it has is this change's.
     const before = this.baseline(file, hint, !exists);
     const madeFolder = exists ? "" : firstMissing(path.dirname(file.full));
-    /** @type {Buffer | null} what went to disk, for a file that wasn't open */
-    let written = null;
-    /** @type {string} Solder's version, taken as soon as it's saved (typing during the problems check is yours) */
-    let after;
-    let afterCode;
-    if (open) {
-      const edit = new vscode.WorkspaceEdit();
-      edit.replace(file.uri, new vscode.Range(open.positionAt(0), open.positionAt(open.getText().length)), toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n"));
-      if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
-      await saveOrRevert(open, file, previous);
-      const saved = open.getText();
-      after = hash(saved);
-      afterCode = hash(stripSignatureBlock(saved));
-    } else {
-      await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(file.full)));
-      // A file that's there keeps its encoding (a UTF-8 BOM, which Windows PowerShell 5.1 needs for non-ASCII text, or
-      // UTF-16) and its line endings; a new one is UTF-8 as written.
-      written = raw ? encodedLike(raw, previous, content) : Buffer.from(content, "utf8");
-      try { await vscode.workspace.fs.writeFile(file.uri, written); }
-      catch { throw new ToolError(RESULTS.notWritable(file.shown)); }
-      const saved = String(decodeText(written));
-      after = hash(saved);
-      afterCode = hash(stripSignatureBlock(saved));
-      await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
-    }
+    if (!exists && open) throw new ToolError(TEXTS.targetChanged);
+    if (!open) await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(file.full)));
+    const change = { path: file.full, shown: file.shown, backup, created: !exists, madeFolder, after: "", afterCode: "" };
+    const uncertain = await this.commitText(ctx, change, stamp, async () => {
+      if (open) {
+        if (open.isClosed || open.getText() !== previous) throw new ToolError(TEXTS.targetChanged);
+        const edit = new vscode.WorkspaceEdit();
+        const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
+        edit.replace(file.uri, new vscode.Range(open.positionAt(0), open.positionAt(previous.length)), next);
+        if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
+        return saveOrRevert(open, file, previous, next);
+      }
+      const written = raw ? encodedLike(raw, previous, content) : Buffer.from(content, "utf8");
+      if (raw) {
+        if (!fs.readFileSync(file.full).equals(raw)) throw new ToolError(TEXTS.targetChanged);
+        try { await vscode.workspace.fs.writeFile(file.uri, written); }
+        catch { throw new ToolError(RESULTS.notWritable(file.shown)); }
+      } else {
+        fs.writeFileSync(file.full, written, { flag: "wx" });
+      }
+      return String(decodeText(written));
+    });
+    if (uncertain) return uncertain;
+    if (!open) await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
     const lines = lineCount(content);
-    const problems = await this.problemsAfter(file, before, hint, chat, String(args.path));
+    const problems = await this.problemsAfter(file, before, hint, chat, String(args.path)).catch((error) => {
+      if (!ctx.onChange) throw error;
+      return null;
+    });
+    if (!problems) return { failed: true, change, output: TEXTS.diagnosticsFailed, summary: "Saved without diagnostics: " + file.shown };
     return { output: RESULTS.written(exists, file.shown, lines) + problems.text + (exists && SIGNED.test(previous) ? "\n" + RESULTS.signatureBroken : ""),
       summary: `${exists ? "Wrote" : "Created"} ${file.shown} · ${lines} lines` + problems.summary,
-      change: { path: file.full, shown: file.shown, backup, created: !exists, madeFolder, after, afterCode } };
+      change };
   }
 
   // ------------------------------------------------------------------- problems --
@@ -2295,7 +2373,7 @@ class WorkspaceTools {
   // ------------------------------------------------------------------ move_item --
 
   /** Move, rename or copy a file or folder; never overwrites. Undo moves it back, or removes the copy. */
-  async moveItem(/** @type {any} */ args, /** @type {any} */ chat) {
+  async moveItem(/** @type {any} */ args, /** @type {any} */ chat, /** @type {any} */ ctx = {}) {
     const source = this.resolve(args.from);
     this.assertNotBuiltin(source);
     const root = this.root();
@@ -2326,8 +2404,26 @@ class WorkspaceTools {
     const madeFolder = firstMissing(path.dirname(target.full));
     await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.full)));
     // Plain file operations, not a rename with import updates: those could change other files Undo doesn't know about.
-    if (copy) await vscode.workspace.fs.copy(source.uri, target.uri, { overwrite: false });
-    else await vscode.workspace.fs.rename(source.uri, target.uri, { overwrite: false });
+    const blocked = ctx.guard?.();
+    if (blocked) return blocked;
+    if (this.dirty(source.full) || this.dirty(target.full)) throw new ToolError(TEXTS.targetChanged);
+    try {
+      if (copy) await vscode.workspace.fs.copy(source.uri, target.uri, { overwrite: false });
+      else await vscode.workspace.fs.rename(source.uri, target.uri, { overwrite: false });
+    } catch (error) {
+      // A rejected copy with an existing destination may belong to another writer.
+      // Never manufacture an Undo that could remove their file.
+      if (!copy && !fs.existsSync(source.full) && fs.existsSync(target.full)) {
+        const change = { path: target.full, shown: target.shown, from: source.full, fromShown: source.shown,
+          moved: true, folder, madeFolder, uncertain: true };
+        await ctx.onChange?.(change);
+        return { change, failed: true, output: TEXTS.recovered, summary: "Check move: " + target.shown };
+      }
+      throw error;
+    }
+    const change = { path: target.full, shown: target.shown, from: source.full, fromShown: source.shown, moved: !copy, copied: copy, folder,
+        madeFolder, stamp: folder ? (copy ? treeStamp(target.full) : "") : stampOf(target.full) };
+    await ctx.onChange?.(change);
     const files = folder ? measure(target.full).files : null;
     // A move breaks whatever used the old path: show the model those lines now, so it fixes them
     // (in live tests a note alone was ignored three times in four).
@@ -2350,13 +2446,12 @@ class WorkspaceTools {
     }
     return { output: RESULTS.moved(copy, source.shown, target.shown, files) + mentions,
       summary: `${copy ? "Copied" : "Moved"} ${source.shown} → ${target.shown}` + (folder ? ` · ${files} file${files === 1 ? "" : "s"}` : ""),
-      change: { path: target.full, shown: target.shown, from: source.full, fromShown: source.shown, moved: !copy, copied: copy, folder,
-        madeFolder, stamp: folder ? (copy ? treeStamp(target.full) : "") : stampOf(target.full) } };
+      change };
   }
 
   // ---------------------------------------------------------------- remove_item --
 
-  async removeItem(/** @type {any} */ args, /** @type {any} */ chat) {
+  async removeItem(/** @type {any} */ args, /** @type {any} */ chat, /** @type {any} */ ctx = {}) {
     const target = this.resolve(args.path);
     this.assertNotBuiltin(target);
     const root = this.root();
@@ -2380,12 +2475,17 @@ class WorkspaceTools {
       do backup = backupPath(store, target.full); while (fs.existsSync(backup));
       fs.cpSync(target.full, backup, { recursive: true, errorOnExist: true, force: false });
     }
+    const blocked = ctx.guard?.();
+    if (blocked) return blocked;
     try {
       await vscode.workspace.fs.delete(target.uri, { recursive: true, useTrash: true });
     } catch {
       if (!backup) throw new ToolError(RESULTS.removeNoTrash(target.shown));
+      const retryBlocked = ctx.guard?.();
+      if (retryBlocked) return retryBlocked;
       await vscode.workspace.fs.delete(target.uri, { recursive: true, useTrash: false });
     }
+    await ctx.onChange?.({ path: target.full, shown: target.shown, backup, removed: true, folder });
     return { output: RESULTS.removed(target.shown, folder ? files : null), summary: `Removed ${target.shown}` + (folder ? ` · ${files} file${files === 1 ? "" : "s"}` : ""),
       change: { path: target.full, shown: target.shown, backup, removed: true, folder } };
   }
@@ -2398,6 +2498,7 @@ class WorkspaceTools {
    */
   undoStatus(change) {
     if (!change) return "";
+    if (change.uncertain) return "changed";
     if (change.moved && !change.copied) {
       return fs.existsSync(change.from) ? "exists" : "";
     }
@@ -2445,9 +2546,14 @@ class WorkspaceTools {
   /**
    * Put a changed file back as it was before the step (or remove one the step created).
    * Without `force: true`, refuses if the file has changed since the step so later work isn't lost silently.
-   * @param {any} change @param {{force?: boolean}} [options]
+   * @param {any} change @param {{force?: boolean, confirmed?: string}} [options]
    */
-  async undo(change, { force = false } = {}) {
+  async undo(change, { force = false, confirmed } = {}) {
+    const stamp = confirmed ?? this.undoStamp(change);
+    const verify = () => {
+      if (stamp !== this.undoStamp(change)) throw new Error(change.shown + " changed while waiting for Undo. Check it again.");
+    };
+    verify();
     const uri = vscode.Uri.file(change.path);
     const status = this.undoStatus(change);
     if (!force && (status === "changed" || status === "signed")) {
@@ -2491,7 +2597,7 @@ class WorkspaceTools {
         await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
       }
       fs.mkdirSync(path.dirname(change.path), { recursive: true });
-      fs.cpSync(change.backup, change.path, { recursive: true });
+      fs.cpSync(change.backup, change.path, { recursive: true, force: false, errorOnExist: true });
       return;
     }
     if (change.created) {
@@ -2503,21 +2609,18 @@ class WorkspaceTools {
     const text = fs.readFileSync(change.backup, "utf8");
     if (!fs.existsSync(change.path)) {
       await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(change.path)));
-      await vscode.workspace.fs.writeFile(uri, Buffer.from(text, "utf8"));
+      verify();
+      fs.writeFileSync(change.path, text, { flag: "wx" });
       return;
     }
     const document = await vscode.workspace.openTextDocument(uri);
-    if (!document.isDirty) await freshen(document, { full: change.path, uri, shown: change.shown }).catch(() => {});
+    if (!document.isDirty) await freshen(document, { full: change.path, uri, shown: change.shown });
+    verify();
     const now = document.getText();
     const edit = new vscode.WorkspaceEdit();
     edit.replace(uri, new vscode.Range(document.positionAt(0), document.positionAt(now.length)), text);
     if (!await vscode.workspace.applyEdit(edit)) throw new Error("VS Code didn't apply the undo.");
-    if (!await document.save() || document.isDirty) {
-      const back = new vscode.WorkspaceEdit();
-      back.replace(uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), now);
-      await vscode.workspace.applyEdit(back);
-      throw new Error(`VS Code couldn't save ${change.shown}, so it wasn't undone. Save or reload the file, then try again.`);
-    }
+    await saveOrRevert(document, { full: change.path, shown: change.shown }, now, text);
   }
 
   /** Where every chat's backups live (one folder per chat). */
@@ -2528,7 +2631,19 @@ class WorkspaceTools {
   /** A chat was deleted: its backups go too (its steps can't be undone any more). @param {string} chatId */
   removeBackups(chatId) {
     if (!/^[\w-]+$/.test(chatId)) return;
-    fs.rmSync(path.join(this.backupsRoot(), chatId), { recursive: true, force: true });
+    const folder = path.join(this.backupsRoot(), chatId);
+    // Forks and conflict copies can still point here. Keep shared backups under
+    // normal size-based pruning, also when a retained chat cannot be checked.
+    const chats = path.join(this.context.globalStorageUri.fsPath, "chats");
+    if (fs.existsSync(chats)) {
+      const prefix = JSON.stringify(folder + path.sep).slice(1, -1);
+      try {
+        for (const name of fs.readdirSync(chats)) {
+          if (/\.(json|tmp)$/.test(name) && fs.readFileSync(path.join(chats, name), "utf8").includes(prefix)) return;
+        }
+      } catch { return; }
+    }
+    fs.rmSync(folder, { recursive: true, force: true });
   }
 
   /** Prune soon, but not on every backup: at most once a minute, after the step. */
@@ -3034,15 +3149,22 @@ function notFoundError(error) {
 }
 
 /** Save, or put the editor back as it was and say so: never revert over concurrent user typing after applyEdit. */
-async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @type {any} */ file, /** @type {string} */ was) {
-  const appliedVersion = typeof document.version === "number" ? document.version : -1;
-  const saved = await document.save();
-  if (saved && !document.isDirty) return;
-  const userTyped = appliedVersion >= 0 && typeof document.version === "number" && document.version !== appliedVersion;
-  if (saved && userTyped) return; // Solder's edit reached disk; leave the user's newer unsaved keystrokes intact
-  if (!userTyped) {
+async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @type {any} */ file,
+  /** @type {string} */ was, /** @type {string} */ expected) {
+  const appliedVersion = document.version;
+  const applied = document.getText();
+  if (hash(applied) !== hash(expected)) throw new ToolError(TEXTS.targetChanged);
+  const saved = await document.save().then((ok) => ok, () => false);
+  const changed = document.version !== appliedVersion || document.getText() !== applied;
+  if (saved && !document.isDirty) return document.getText(); // includes format-on-save
+  if (saved && changed) {
+    // Hash the committed bytes, never the newer dirty buffer.
+    const disk = decodeText(fs.readFileSync(file.full));
+    if (disk !== null) return disk;
+  }
+  if (!changed && !document.isClosed) {
     const back = new vscode.WorkspaceEdit();
-    back.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), was);
+    back.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(applied.length)), was);
     await vscode.workspace.applyEdit(back);
   }
   throw new ToolError(RESULTS.notSaved(file.shown));

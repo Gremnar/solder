@@ -13,6 +13,7 @@
  * - a copy that's only behind doesn't bring back a chat the other window deleted;
  * - when both windows added turns, both are kept: this window's under the chat's name, the other's as a copy.
  */
+const { TEXTS } = require("./prompt.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -776,6 +777,24 @@ function parse(text) {
   try {
     const chat = JSON.parse(text);
     if (!chat || !Array.isArray(chat.messages)) return null;
+    // The live batch replaces each checkpoint with its ordered tool result atomically.
+    // On restart fill every outstanding slot, including earlier, still-running siblings.
+    const last = chat.messages.findLastIndex((/** @type {any} */ m) => m.role === "assistant");
+    const reply = chat.messages[last];
+    const pending = reply?.meta?.pendingChanges;
+    if (pending && Array.isArray(reply.tool_calls)) {
+      for (let at = chat.messages.length - last - 1; at < reply.tool_calls.length; at++) {
+        const call = reply.tool_calls[at];
+        const name = call.function.name;
+        const changes = pending[at];
+        const summary = changes ? "Recovered changes: " + name : "Interrupted: " + name;
+        chat.messages.push({ role: "tool", tool_call_id: call.id,
+          content: changes ? TEXTS.recovered : TEXTS.notRunStopped,
+          meta: { name, label: name, summary, failed: true,
+            ...(changes ? (name === "delegate" ? { changes } : { change: changes[0] }) : {}) } });
+      }
+      delete reply.meta.pendingChanges;
+    }
     chat.usage = chat.usage || { tokens: 0 };
     chat.compaction = chat.compaction || null;
     return chat;

@@ -11,6 +11,11 @@ const path = require("node:path");
 const { READ_ONLY, SUBAGENT, TEXTS, assistText } = require("./prompt.js");
 const { normalizeLockPath, pathsOverlap } = require("./runs.js");
 
+/** One classification for scheduling, authorization and execution. @param {any} args */
+function delegateMode(args) {
+  return args?.mode === undefined || args.mode === "" ? "read" : String(args.mode).trim().toLowerCase();
+}
+
 const MAX_READ_STEPS = 12;
 const MAX_EDIT_STEPS = 18;
 const MAX_REPORT_CHARS = 14_000;
@@ -119,9 +124,13 @@ function resolveSubagentScope(rawPaths, tools) {
     if (!resolved?.full || resolved.builtin) return { ok: false, error: SUBAGENT.invalidScope(raw) };
     const allowedArea = !!resolved.inside || (typeof tools.inScratch === "function" && !!tools.inScratch(resolved.full));
     if (!allowedArea) return { ok: false, error: SUBAGENT.invalidScope(raw) };
-    const approval = tools.needsApproval?.("write_file", { path: raw });
+    const roots = tools.roots?.() || [];
+    if (roots.some((/** @type {string} */ root) => normalizeLockPath(root) === normalizeLockPath(resolved.full))) {
+      return { ok: false, error: SUBAGENT.invalidScope(raw) };
+    }
+    const approval = tools.needsApproval?.("write_file", { path: raw }, true);
     if (approval) return { ok: false, error: SUBAGENT.needsParentApproval(resolved.shown || raw, approval) };
-    const key = normalizeLockPath(resolved.full);
+    const key = normalizeLockPath(tools.canonical?.(resolved.full) || resolved.full);
     if (seen.has(key)) continue;
     seen.add(key);
     normalized.push(key);
@@ -139,6 +148,7 @@ function resolveSubagentScope(rawPaths, tools) {
  * @param {any} baseTools
  * @param {{mode: "read" | "edit", assist?: boolean, normalizedScope?: string[], shownScope?: string[],
  *          pathLock?: {withPaths: <T>(paths: string[], fn: () => Promise<T> | T) => Promise<T>},
+ *          onChange?: (change: any) => Promise<void>, readOnlyNow?: () => boolean,
  *          changes?: any[], onFileChanged?: (fullPath: string, shown: string) => void}} opts
  */
 function createSubagentTools(baseTools, opts) {
@@ -155,7 +165,7 @@ function createSubagentTools(baseTools, opts) {
     let resolved;
     try { resolved = baseTools.resolve(raw); } catch { return { ok: false, target: String(raw || ""), shown: String(raw || "") }; }
     if (!resolved?.full || resolved.builtin) return { ok: false, target: resolved?.full || "", shown: resolved?.shown || String(raw || "") };
-    return { ok: isWithinScope(resolved.full, normalizedScope), target: resolved.full, shown: resolved.shown || String(raw || "") };
+    return { ok: isWithinScope(baseTools.canonical?.(resolved.full) || resolved.full, normalizedScope), target: resolved.full, shown: resolved.shown || String(raw || "") };
   };
 
   return {
@@ -166,29 +176,43 @@ function createSubagentTools(baseTools, opts) {
       if (name === "delegate") return deny(SUBAGENT.noRecursion, "Blocked: nested subagent");
       if (mode === "read" && !READ_ONLY.has(name)) return deny(TEXTS.readOnly, `Blocked (read-only): ${name}`);
       if (name === "remove_item") return deny(SUBAGENT.noRemove, `Blocked (delete): ${args?.path || ""}`.trim());
-      if (mode === "edit") {
-        if (name === "edit_file" || name === "write_file") {
-          const check = checkWriteTarget(args?.path);
-          if (check.target && !check.ok) return deny(SUBAGENT.outsideScope(check.shown, shownScope), `Outside scope: ${check.shown}`);
-        } else if (name === "move_item") {
-          const toCheck = checkWriteTarget(args?.to);
-          if (toCheck.target && !toCheck.ok) return deny(SUBAGENT.outsideScope(toCheck.shown, shownScope), `Outside scope: ${toCheck.shown}`);
-          if (!args?.copy) {
-            const fromCheck = checkWriteTarget(args?.from);
-            if (fromCheck.target && !fromCheck.ok) return deny(SUBAGENT.outsideScope(fromCheck.shown, shownScope), `Outside scope: ${fromCheck.shown}`);
+      const stamp = baseTools.approvalStamp?.(name, args);
+      const guard = () => {
+        if (ctx?.signal?.aborted) return deny(TEXTS.notRunStopped, "Stopped");
+        if (!READ_ONLY.has(name) && opts.readOnlyNow?.()) return deny(TEXTS.readOnly, "Read-only");
+        if (mode === "edit") {
+          if (name === "edit_file" || name === "write_file") {
+            const check = checkWriteTarget(args?.path);
+            if (!check.ok) return deny(SUBAGENT.outsideScope(check.shown, shownScope), `Outside scope: ${check.shown}`);
+          } else if (name === "move_item") {
+            const toCheck = checkWriteTarget(args?.to);
+            if (!toCheck.ok) return deny(SUBAGENT.outsideScope(toCheck.shown, shownScope), `Outside scope: ${toCheck.shown}`);
+            if (!args?.copy) {
+              const fromCheck = checkWriteTarget(args?.from);
+              if (!fromCheck.ok) return deny(SUBAGENT.outsideScope(fromCheck.shown, shownScope), `Outside scope: ${fromCheck.shown}`);
+            }
           }
         }
-      }
-      const approval = baseTools.needsApproval?.(name, args);
-      if (approval) {
-        const label = args?.from && args?.to ? `${args.from} → ${args.to}` : (args?.path || name);
-        return deny(SUBAGENT.needsParentApproval(label, approval), `Needs approval: ${label}`);
-      }
+        const approval = baseTools.needsApproval?.(name, args);
+        if (approval) {
+          const label = args?.from && args?.to ? `${args.from} → ${args.to}` : (args?.path || name);
+          return deny(SUBAGENT.needsParentApproval(label, approval), `Needs approval: ${label}`);
+        }
+        if (stamp !== baseTools.approvalStamp?.(name, args)) return deny(TEXTS.targetChanged, "Target changed");
+        return null;
+      };
       const locks = typeof baseTools.lockPaths === "function" ? baseTools.lockPaths(name, args) : [];
-      const exec = () => baseTools.run(name, args, ctx);
+      let recorded = false;
+      const onChange = async (/** @type {any} */ change) => {
+        recorded = true;
+        changes.push(change);
+        await opts.onChange?.(change);
+      };
+      const exec = () => guard() || baseTools.run(name, args, { ...ctx, guard, onChange });
       const res = opts.pathLock && locks.length ? await opts.pathLock.withPaths(locks, exec) : await exec();
-      if (mode === "edit" && res && !res.failed && res.change?.path) {
-        changes.push({ ...res.change, summary: res.summary || res.change.shown });
+      if (mode === "edit" && res?.change?.path) {
+        res.change.summary = res.summary || res.change.shown;
+        if (!recorded) await onChange(res.change);
         try { opts.onFileChanged?.(res.change.path, res.change.shown || path.basename(res.change.path)); } catch { /* best effort */ }
       }
       return res;
@@ -246,6 +270,7 @@ class SubagentPool {
  *   parentSignal?: AbortSignal,
  *   baseTools: any,
  *   pathLock?: any,
+ *   onChange?: (change: any) => Promise<void>, readOnlyNow?: () => boolean,
  *   pool: SubagentPool,
  *   readOnly?: boolean,
  *   turnReadOnly?: boolean,
@@ -264,7 +289,7 @@ class SubagentPool {
 async function runSubagent(opts) {
   const role = String(opts.args?.role || "").replace(/\s+/g, " ").trim().slice(0, 60) || "Subagent";
   const task = String(opts.args?.task || "").trim();
-  const rawMode = opts.args?.mode === undefined || opts.args?.mode === "" ? "read" : String(opts.args.mode).trim().toLowerCase();
+  const rawMode = delegateMode(opts.args);
   if (rawMode !== "read" && rawMode !== "edit") {
     return { output: SUBAGENT.badMode, summary: `delegate ${role} failed`, failed: true };
   }
@@ -333,6 +358,7 @@ async function runSubagent(opts) {
     normalizedScope,
     shownScope,
     pathLock: opts.pathLock,
+    onChange: opts.onChange, readOnlyNow: opts.readOnlyNow,
     changes,
     onFileChanged: opts.onFileChanged,
   });
@@ -428,6 +454,7 @@ async function runSubagent(opts) {
 }
 
 module.exports = {
+  delegateMode,
   Semaphore,
   SubagentPool,
   isWithinScope,

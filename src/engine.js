@@ -16,11 +16,11 @@
 const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { READ_ONLY, SUBAGENT, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
-const { scopesOverlap } = require("./subagents.js");
+const { scopesOverlap, delegateMode } = require("./subagents.js");
 
 /** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"). @param {string} name @param {any} args */
 function isReadOnlyCall(name, args) {
-  return name === "delegate" ? args?.mode !== "edit" : READ_ONLY.has(name);
+  return name === "delegate" ? delegateMode(args) !== "edit" : READ_ONLY.has(name);
 }
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
@@ -118,11 +118,13 @@ function estimate(text) {
  *            usage: {tokens: number, assistTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
  *            effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
  *            titleSource?: "auto" | "user", titledAt?: number}} Chat
- * @typedef {{output: string, summary: string, failed?: boolean, change?: any, keep?: string, ms?: number}} ToolResult
+ * @typedef {{output: string, summary: string, failed?: boolean, change?: any, changes?: any[], keep?: string, ms?: number}} ToolResult
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
- *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
+ *   resolveScope?(paths: string[]): string[],
+ *   approvalStamp?(name: string, args: any): string,
+ *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, onChange?: (change: any) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   save(chat: Chat): Promise<void>,
@@ -699,7 +701,30 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // Reads started ahead of their turn (see READS_AT_ONCE): the call's place in the reply, and its result on the way.
     /** @type {Map<number, Promise<ToolResult>>} */
     const ahead = new Map();
-    const isEditDelegate = (/** @type {number} */ at) => calls[at].function.name === "delegate" && parsedAll[at].args?.mode === "edit";
+    const isEditDelegate = (/** @type {number} */ at) => calls[at].function.name === "delegate" && delegateMode(parsedAll[at].args) === "edit";
+    const scopeAt = (/** @type {number} */ at) => {
+      const paths = parsedAll[at].args?.paths;
+      if (!Array.isArray(paths)) return [];
+      try { return this.host.resolveScope ? this.host.resolveScope(paths) : paths; }
+      catch { return []; } // unresolved scopes conflict with everything
+    };
+    // Persist a change before waiting on another model request or an earlier sibling.
+    // The store serializes concurrent saves and recovers unfinished batches on reload.
+    const checkpoint = (/** @type {number} */ at) => async (/** @type {any} */ change) => {
+      assistant.meta ??= {};
+      const pending = assistant.meta.pendingChanges ??= {};
+      (pending[at] ??= []).push(change);
+      await this._save(chat);
+    };
+    const reconcile = (/** @type {number} */ at, /** @type {ToolResult} */ result) => {
+      const pending = assistant.meta?.pendingChanges;
+      if (!pending?.[at]) return result;
+      if (calls[at].function.name === "delegate") result.changes = pending[at];
+      else result.change = pending[at][0];
+      delete pending[at];
+      if (!Object.keys(pending).length) delete assistant.meta.pendingChanges;
+      return result;
+    };
     /** Whether the call at `at` can launch concurrently beside `from` (parallel reads/scouts, or disjoint edit subagents). */
     const together = (/** @type {number} */ at) => {
       const name = calls[at].function.name;
@@ -707,7 +732,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (!within[at] || parsed.problem) return false;
       if (name === "delegate") {
         if (!this._allowDelegate()) return false;
-        if (parsed.args?.mode === "edit") return !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
+        if (delegateMode(parsed.args) === "edit") return !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
         return true;
       }
       return TOGETHER.has(name) && !this.host.needsApproval(name, parsed.args);
@@ -717,7 +742,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (signal.aborted || batchChars >= batchLimit) return; // stopped, or the reply's results are already as much as one may bring back
       const fromEditDelegate = isEditDelegate(from);
       /** @type {string[][]} */
-      const editScopes = fromEditDelegate ? [parsedAll[from].args?.paths || []] : [];
+      const editScopes = fromEditDelegate ? [scopeAt(from)] : [];
       const prints = new Set([...seen, fingerprint(calls[from].function.name, parsedAll[from].args)]);
       let running = [...ahead.keys()].filter((at) => at > from).length + 1;
       for (let at = from + 1; at < calls.length && running < READS_AT_ONCE; at++) {
@@ -725,112 +750,135 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (atEditDelegate !== fromEditDelegate) break; // keep disjoint edit subagents grouped apart from read batches
         if (ahead.has(at)) {
           prints.add(fingerprint(calls[at].function.name, parsedAll[at].args));
-          if (atEditDelegate) editScopes.push(parsedAll[at].args?.paths || []);
+          if (atEditDelegate) editScopes.push(scopeAt(at));
           continue;
         }
         const print = together(at) ? fingerprint(calls[at].function.name, parsedAll[at].args) : "";
         if (!print || prints.has(print)) break; // a change, a call to ask about, or a repeat: in its own turn
         if (atEditDelegate) {
-          const curPaths = parsedAll[at].args?.paths || [];
+          const curPaths = scopeAt(at);
           if (editScopes.some((prev) => scopesOverlap(prev, curPaths))) break;
           editScopes.push(curPaths);
         }
         prints.add(print);
-        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal);
+        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at));
         work.catch(() => {}); // awaited in its turn; never an unhandled rejection if that turn doesn't come
         ahead.set(at, work);
         running++;
       }
     };
-    for (let index = 0; index < calls.length; index++) {
-      const call = calls[index];
-      const name = call.function.name;
-      const parsed = parsedAll[index];
-      const label = labelOf(name, parsed.args);
-      /** @type {ToolResult} */
-      let result;
-      // Refused before it ran (its arguments, a stand-in for text): a change refused so is a change that failed.
-      let refused = false;
-      if (signal.aborted) skip = TEXTS.notRunStopped;
-      if (skip) {
-        // Harvest `keep` (e.g. nested folder rules) if an ahead-started read already settled right before Stop.
-        const kept = ahead.has(index) ? (await Promise.race([ahead.get(index).catch(() => null), Promise.resolve(null)]))?.keep : "";
-        result = { output: skip, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
-      } else if (!within[index]) {
-        result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
-      } else if (name === "delegate" && !this._allowDelegate()) {
-        result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
-      } else if (isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
-        // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
-        // keep (a folder's instructions, given once) still is.
-        const kept = ahead.has(index) ? (await ahead.get(index))?.keep : "";
-        result = { output: TEXTS.notRunFull, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
-      } else if (!isReadOnlyCall(name, parsed.args) && name !== "delegate" && standInArgument(parsed.args)) {
-        // A note Solder once put in old calls, sent back as the text of a change: never run (it went into a file once).
-        result = { output: TEXTS.standInArgument, summary: "Not run: " + label, failed: true };
-        refused = true;
-      } else if (this._readOnlyNow(name, parsed.args)) {
-        // Read-only mode: a change isn't run, even if the model asks for one it wasn't offered. Looked at now, for
-        // each call: your organization can turn it on while an earlier call of this reply is still running.
-        result = { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
-      } else if (this._turnReadOnlyNow(name, chat, parsed.args)) {
-        // Turn-scoped read-only (/plan, /review): blocks mutations without touching systemPrompt/tools or busting cache.
-        result = { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
-      } else if (parsed.problem) {
-        result = { output: parsed.problem, summary: "Not run: " + label, failed: true };
-        refused = true;
-      } else if (seen.has(fingerprint(name, parsed.args))) {
-        result = { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true };
-      } else if (failedFiles.size && (name === "move_item" || name === "remove_item")) {
-        result = { output: TEXTS.notRun, summary: "Not run: " + label, failed: true };
-      } else if ((name === "edit_file" || name === "write_file") && failedFiles.has(ANY_FILE)) {
-        result = { output: TEXTS.notRun, summary: "Not run: " + label, failed: true };
-      } else if ((name === "edit_file" || name === "write_file") && failedFiles.has(pathKey(parsed.args.path))) {
-        result = { output: TEXTS.notRunSameFile, summary: "Not run: " + label, failed: true };
-      } else {
-        seen.add(fingerprint(name, parsed.args));
-        const more = !!editsTo[index] && editsTo.filter((other, at) => other && within[at]).length > 1;
-        // This one first (they start in the order asked), then the looks that follow it, to run beside it.
-        const started = ahead.get(index);
-        const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined);
-        if (started || together(index)) startAhead(index);
-        if (started) this.emit({ type: "running", chat: chat.id, id: call.id, label }); // the one now waited for
-        result = await work;
-        // Arguments the tool doesn't take were left out: said once, so the next call can drop or rename them.
-        if (parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
-        if (/** @type {any} */ (result).declined && !signal.aborted) {
-          // A no from you stops everything after it, a read you declined as much as a change.
-          skip = TEXTS.notRun;
-        } else if (result.failed && !isReadOnlyCall(name, parsed.args) && name !== "delegate" && !signal.aborted) {
-          // A move or removal that failed stops everything after it. An edit or a write that failed stops only what
-          // was built on it.
-          if (name !== "edit_file" && name !== "write_file") skip = TEXTS.notRun;
-          else failedFiles.add(pathKey(parsed.args.path));
-        }
+    try {
+      for (let index = 0; index < calls.length; index++) {
+        const call = calls[index];
+        const name = call.function.name;
+        const parsed = parsedAll[index];
+        const label = labelOf(name, parsed.args);
+        /** @type {ToolResult} */
+        let result;
+        // Refused before it ran (its arguments, a stand-in for text): a change refused so is a change that failed.
+        let refused = false;
         if (signal.aborted) skip = TEXTS.notRunStopped;
+        if (ahead.has(index) && (skip || name === "delegate")) {
+          // A launched worker owns a real result even if Stop, policy or the budget changed.
+          seen.add(fingerprint(name, parsed.args));
+          result = await /** @type {Promise<ToolResult>} */ (ahead.get(index));
+        } else if (skip) {
+          result = { output: skip, summary: "Not run: " + label, failed: true };
+        } else if (!within[index]) {
+          result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
+        } else if (name === "delegate" && !this._allowDelegate()) {
+          result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
+        } else if (isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
+          // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
+          // keep (a folder's instructions, given once) still is.
+          const kept = ahead.has(index) ? (await ahead.get(index))?.keep : "";
+          result = { output: TEXTS.notRunFull, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
+        } else if (!isReadOnlyCall(name, parsed.args) && name !== "delegate" && standInArgument(parsed.args)) {
+          // A note Solder once put in old calls, sent back as the text of a change: never run (it went into a file once).
+          result = { output: TEXTS.standInArgument, summary: "Not run: " + label, failed: true };
+          refused = true;
+        } else if (this._readOnlyNow(name, parsed.args)) {
+          // Read-only mode: a change isn't run, even if the model asks for one it wasn't offered. Looked at now, for
+          // each call: your organization can turn it on while an earlier call of this reply is still running.
+          result = { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
+        } else if (this._turnReadOnlyNow(name, chat, parsed.args)) {
+          // Turn-scoped read-only (/plan, /review): blocks mutations without touching systemPrompt/tools or busting cache.
+          result = { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
+        } else if (parsed.problem) {
+          result = { output: parsed.problem, summary: "Not run: " + label, failed: true };
+          refused = true;
+        } else if (seen.has(fingerprint(name, parsed.args))) {
+          result = { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true };
+        } else if (failedFiles.size && (name === "move_item" || name === "remove_item")) {
+          result = { output: TEXTS.notRun, summary: "Not run: " + label, failed: true };
+        } else if ((name === "edit_file" || name === "write_file") && failedFiles.has(ANY_FILE)) {
+          result = { output: TEXTS.notRun, summary: "Not run: " + label, failed: true };
+        } else if ((name === "edit_file" || name === "write_file") && failedFiles.has(pathKey(parsed.args.path))) {
+          result = { output: TEXTS.notRunSameFile, summary: "Not run: " + label, failed: true };
+        } else {
+          seen.add(fingerprint(name, parsed.args));
+          const more = !!editsTo[index] && editsTo.filter((other, at) => other && within[at]).length > 1;
+          // This one first (they start in the order asked), then the looks that follow it, to run beside it.
+          const started = ahead.get(index);
+          const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index));
+          ahead.set(index, work);
+          work.catch(() => {});
+          if (started || together(index)) startAhead(index);
+          if (started) this.emit({ type: "running", chat: chat.id, id: call.id, label }); // the one now waited for
+          result = await work;
+          // Arguments the tool doesn't take were left out: said once, so the next call can drop or rename them.
+          if (parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
+          if (/** @type {any} */ (result).declined && !signal.aborted) {
+            // A no from you stops everything after it, a read you declined as much as a change.
+            skip = TEXTS.notRun;
+          } else if (result.failed && !isReadOnlyCall(name, parsed.args) && name !== "delegate" && !signal.aborted) {
+            // A move or removal that failed stops everything after it. An edit or a write that failed stops only what
+            // was built on it.
+            if (name !== "edit_file" && name !== "write_file") skip = TEXTS.notRun;
+            else failedFiles.add(pathKey(parsed.args.path));
+          }
+          if (signal.aborted) skip = TEXTS.notRunStopped;
+        }
+        if (refused && Object.hasOwn(TOOLS, name) && !READ_ONLY.has(name) && !signal.aborted) {
+          // As if it had run and failed: what was built on it is skipped (a reviewer found it went ahead). An edit or write
+          // whose file can't be told (arguments that aren't JSON) stops every later change, as any file may be its.
+          if (name === "edit_file" || name === "write_file") failedFiles.add(pathKey(parsed.args.path) || ANY_FILE);
+          else skip = TEXTS.notRun;
+        }
+        // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
+        reconcile(index, result);
+        const output = capped(result.output, resultCap);
+        batchChars += output.length;
+        /** @type {Stored} */
+        const hasChanges = Array.isArray(/** @type {any} */ (result).changes) && /** @type {any} */ (result).changes.length > 0;
+        const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
+          meta: { name, label, summary: result.summary, failed: !!result.failed, ...(result.keep ? { keep: result.keep } : {}),
+            ...(result.ms !== undefined ? { ms: result.ms } : {}),
+            ...(result.change ? { change: result.change } : {}),
+            ...(hasChanges ? { changes: /** @type {any} */ (result).changes } : {}) } };
+        chat.messages.push(message);
+        added.push(message);
+        // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
+        if (result.change || hasChanges || signal.aborted) { await this._save(chat); batchDirty = false; }
+        else batchDirty = true;
+        this.emit({ type: "message", chat: chat.id });
       }
-      if (refused && Object.hasOwn(TOOLS, name) && !READ_ONLY.has(name) && !signal.aborted) {
-        // As if it had run and failed: what was built on it is skipped (a reviewer found it went ahead). An edit or write
-        // whose file can't be told (arguments that aren't JSON) stops every later change, as any file may be its.
-        if (name === "edit_file" || name === "write_file") failedFiles.add(pathKey(parsed.args.path) || ANY_FILE);
-        else skip = TEXTS.notRun;
+    } catch (error) {
+      // Even saving/emitting can fail mid-batch. Drain before _settle, keeping wire order.
+      for (let at = added.length; at < calls.length; at++) {
+        const call = calls[at];
+        const name = call.function.name;
+        const label = labelOf(name, parsedAll[at].args);
+        const work = ahead.get(at);
+        const result = reconcile(at, (await work?.catch(() => null)) || {
+          output: TEXTS.notRunFailed, summary: "Interrupted: " + label, failed: true,
+        });
+        chat.messages.push({ role: "tool", tool_call_id: call.id,
+          content: result.output + (result.keep ? "\n\n" + result.keep : ""),
+          meta: { name, label, summary: result.summary, failed: !!result.failed,
+            change: result.change, changes: result.changes, keep: result.keep, ms: result.ms } });
       }
-      // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
-      const output = capped(result.output, resultCap);
-      batchChars += output.length;
-      /** @type {Stored} */
-      const hasChanges = Array.isArray(/** @type {any} */ (result).changes) && /** @type {any} */ (result).changes.length > 0;
-      const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
-        meta: { name, label, summary: result.summary, failed: !!result.failed, ...(result.keep ? { keep: result.keep } : {}),
-          ...(result.ms !== undefined ? { ms: result.ms } : {}),
-          ...(result.change ? { change: result.change } : {}),
-          ...(hasChanges ? { changes: /** @type {any} */ (result).changes } : {}) } };
-      chat.messages.push(message);
-      added.push(message);
-      // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
-      if (result.change || hasChanges || signal.aborted) { await this._save(chat); batchDirty = false; }
-      else batchDirty = true;
-      this.emit({ type: "message", chat: chat.id });
+      throw error;
     }
     // A file's problems still waiting (its later change failed or didn't run) go with its last edit or write that ran.
     let settled = false;
@@ -934,7 +982,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
 
   /** One call: asked about first when it must be, then run. @returns {Promise<ToolResult>} */
   async _runOne(/** @type {Chat} */ chat, /** @type {string} */ id, /** @type {string} */ name, /** @type {any} */ args,
-    /** @type {string} */ label, /** @type {AbortSignal} */ signal, /** @type {{group: string, more: boolean} | undefined} */ edit) {
+    /** @type {string} */ label, /** @type {AbortSignal} */ signal, /** @type {{group: string, more: boolean} | undefined} */ edit,
+    /** @type {(change: any) => Promise<void>} */ onChange) {
+    const stamp = this.host.approvalStamp?.(name, args);
     const reason = this.host.needsApproval(name, args);
     let note = "";
     if (reason) {
@@ -960,9 +1010,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const began = Date.now();
     let result;
     try {
-      const work = this.host.runTool(name, args, edit ? { chat, signal, callId: id, edit } : { chat, signal, callId: id });
+      const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, onChange });
       // Stop ends the wait for a read-only call at once; mutating calls (including edit subagents) finish unwinding so Undo keeps every backup.
-      result = isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;
+      result = name !== "delegate" && isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;
       if (result === STOPPED) result = { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
     } catch (error) {
       result = { output: "Error: " + (error instanceof Error ? error.message : String(error)), summary: label + " failed", failed: true };
@@ -2286,7 +2336,7 @@ function fingerprint(name, args) {
 /** A short label for a step line: "read_file src/a.js". */
 function labelOf(/** @type {string} */ name, /** @type {any} */ args) {
   if (name === "delegate") {
-    const tag = args.mode === "edit" ? "[edit] " : "";
+    const tag = delegateMode(args) === "edit" ? "[edit] " : "";
     const role = String(args.role || "").replace(/\s+/g, " ").trim();
     return role ? `delegate ${tag}${role.length > 72 ? role.slice(0, 71) + "…" : role}` : "delegate";
   }

@@ -56,6 +56,28 @@ async function main() {
   const ctx = () => ({ chat: panel.chat, call: { id: "pcall-" + (++callN) } });
 
   try {
+    // Block the real host at its write lock, then change the conditions it saw.
+    const target = path.join(ws, "queued.txt");
+    fs.writeFileSync(target, "original");
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target));
+    for (const reason of ["stop", "typing"]) {
+      const controller = new AbortController();
+      let pending;
+      await panel.pathLock.withPaths([target], async () => {
+        pending = host.runTool("write_file", { path: target, content: "replacement" }, { ...ctx(), signal: controller.signal });
+        if (reason === "stop") controller.abort();
+        else {
+          const edit = new vscode.WorkspaceEdit();
+          edit.insert(doc.uri, doc.positionAt(0), "typed ");
+          await vscode.workspace.applyEdit(edit);
+        }
+      });
+      const result = await pending;
+      check("Queued write refused after " + reason, result.failed && !result.change &&
+        fs.readFileSync(target, "utf8") === "original" && doc.getText() === (reason === "stop" ? "original" : "typed original"), result);
+    }
+    await doc.save();
+
     // 0. Open an existing text file in Group 1 so we can verify Live Preview opens in the SAME group without splitting.
     const existingPath = path.join(ws, "existing.txt");
     fs.writeFileSync(existingPath, "hello\n");
@@ -152,7 +174,9 @@ async function main() {
       /Solder opened report\.md rendered in Live Preview/.test(eMd.output),
       eMd.output);
 
-    const wAgents = await host.runTool("write_file", { path: "AGENTS.md", content: "# Project rules\n" }, ctx());
+    const rulesArgs = { path: "AGENTS.md", content: "# Project rules\n" };
+    const wAgents = await host.runTool("write_file", rulesArgs, { ...ctx(), reason: host.needsApproval("write_file", rulesArgs) });
+    check("An approved rules write succeeds", !wAgents.failed, wAgents.output);
     await sleep(400);
     check("internal AGENTS.md does not auto-open or hijack Live Preview",
       panel.preview.currentFile().toLowerCase().endsWith("report.md") && !/Solder opened .*Live Preview/.test(wAgents.output),

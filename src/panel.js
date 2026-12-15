@@ -568,6 +568,7 @@ class SolderPanel {
         parentSignal: ctx?.signal,
         baseTools,
         pathLock: this.pathLock,
+        onChange: ctx.onChange, readOnlyNow: readOnly,
         pool: this.subagents,
         readOnly: readOnly(),
         turnReadOnly,
@@ -648,10 +649,21 @@ class SolderPanel {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       // The same facts, for an Assist model's introduction (which says them in its own words).
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
+      resolveScope: (/** @type {string[]} */ paths) => paths.map((p) => realPath(tools.resolve(p).full)),
+      approvalStamp: (/** @type {string} */ name, /** @type {any} */ args) => tools.approvalStamp(name, args),
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
         if (name === "delegate") return await this.runSubagentFor(run, args, ctx);
         const locks = tools.lockPaths(name, args);
-        const res = await this.pathLock.withPaths(locks, () => tools.run(name, args, ctx));
+        const stamp = ctx.stamp ?? tools.approvalStamp(name, args);
+        const guard = () => {
+          if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
+          if (locks.length && readOnly()) return { failed: true, output: TEXTS.readOnly, summary: "Read-only" };
+          if (tools.needsApproval(name, args) !== (ctx.reason ?? null) || tools.approvalStamp(name, args) !== stamp || (name === "remove_item" && !ctx.reason)) {
+            return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
+          }
+          return null;
+        };
+        const res = await this.pathLock.withPaths(locks, () => guard() || tools.run(name, args, { ...ctx, guard }));
         if ((name === "write_file" || name === "edit_file") && res && !res.failed && res.change?.path) {
           const shown = res.change.shown || path.basename(res.change.path);
           const isFocused = !run || (run.interactive !== false && run.id === this.chat?.id);
@@ -3627,6 +3639,7 @@ class SolderPanel {
     const change = message.meta?.change;
     if (!change) return;
     const status = this.tools.undoStatus(change);
+    const confirmed = status ? this.tools.undoStamp(change) : undefined;
     let force = false;
     if (status) {
       const reviewable = !change.folder && !change.moved && !change.copied && !change.removed;
@@ -3642,7 +3655,7 @@ class SolderPanel {
       force = true;
     }
     const locks = [change.path, change.from].filter(Boolean);
-    await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force }));
+    await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force, confirmed }));
     if (change.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
     message.meta.undone = true;
     this._itemsGen++;
@@ -3682,10 +3695,15 @@ class SolderPanel {
     // Check only the newest change per file: earlier edits to the same file unwind in order after it.
     /** @type {Map<string, {shown: string, status: "" | "signed" | "changed" | "exists"}>} */
     const perFile = new Map();
+    const conflicts = new Map();
     for (const item of changed) {
       const c = item.change;
       const key = path.resolve(c.path).toLowerCase();
-      if (!perFile.has(key)) perFile.set(key, { shown: c.shown, status: this.tools.undoStatus(c) });
+      if (!perFile.has(key)) {
+        const status = this.tools.undoStatus(c);
+        perFile.set(key, { shown: c.shown, status });
+        if (status) conflicts.set(c, this.tools.undoStamp(c));
+      }
     }
     const entries = [...perFile.entries()];
     const altered = entries.filter(([, info]) => info.status !== "");
@@ -3719,7 +3737,8 @@ class SolderPanel {
     for (const item of queue) {
       const change = item.change;
       const locks = [change?.path, change?.from].filter(Boolean);
-      try { await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force })); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
+      const confirmed = force ? conflicts.get(change) : undefined;
+      try { await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force: confirmed !== undefined, confirmed })); } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
       if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
       item.markUndone();
       // The model is told with your next message, so it doesn't build on changes that are gone.
