@@ -241,6 +241,16 @@ class WorkspaceTools {
   /** @param {string} full */
   canonical(full) { return realPath(full); }
 
+  /** Exact assignments may create a file, never a link or directory.
+   * Two hard links would give different path locks to the same data.
+   * @param {string} full */
+  singleFile(full) {
+    try {
+      const st = fs.lstatSync(full, { bigint: true });
+      return st.isFile() && st.nlink === 1n;
+    } catch (error) { return /** @type {any} */ (error)?.code === "ENOENT"; }
+  }
+
   /** @param {string} full */
   linkEntry(full) {
     try { return fs.lstatSync(full).isSymbolicLink(); } catch { return true; }
@@ -2168,7 +2178,7 @@ class WorkspaceTools {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
       await applyTextEdit(edit, file);
-      return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change);
+      return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change, ctx.checkAdmission);
     }, text);
     if (uncertain) return uncertain;
     const removed = lineCount(old);
@@ -2285,7 +2295,7 @@ class WorkspaceTools {
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
         edit.replace(open.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
         await applyTextEdit(edit, file);
-        return saveOrRevert(open, file, current, next, change);
+        return saveOrRevert(open, file, current, next, change, ctx.checkAdmission);
       }
       fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
       return content;
@@ -3374,11 +3384,13 @@ async function applyTextEdit(edit, file) {
 
 /** Save, or put the editor back as it was and say so: never revert over concurrent user typing after applyEdit. */
 async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @type {any} */ file,
-  /** @type {string} */ was, /** @type {string} */ expected, /** @type {any} */ change = null) {
+  /** @type {string} */ was, /** @type {string} */ expected, /** @type {any} */ change = null,
+  /** @type {(() => boolean) | undefined} */ checkAdmission = undefined) {
   const appliedVersion = document.version;
   const applied = document.getText();
   if (hash(applied) !== hash(expected)) throw new ToolError(TEXTS.targetChanged);
-  const saved = (!file.scopeCurrent || file.scopeCurrent()) && await document.save().then((ok) => ok, () => false);
+  const saved = (!file.scopeCurrent || file.scopeCurrent()) && (!checkAdmission || checkAdmission())
+    && await document.save().then((ok) => ok, () => false);
   const changed = document.version !== appliedVersion || document.getText() !== applied;
   if (saved && !document.isDirty) {
     // A formatter and a second user save are indistinguishable here. Record

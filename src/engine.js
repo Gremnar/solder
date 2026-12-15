@@ -128,7 +128,7 @@ function estimate(text) {
  *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
  *   resolveScope?(paths: string[]): string[],
  *   approvalStamp?(name: string, args: any): string,
- *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
+ *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   save(chat: Chat): Promise<void>,
@@ -164,6 +164,9 @@ class Engine {
     this.answerTokens = 0;
     /** @type {import("./coordination.js").Grant | null} */
     this.coordinationGrant = null;
+    this.refusedGroups = 0;
+    /** @type {string[] | null} */
+    this.planChips = null;
   }
 
   /** Count a reply's tokens (a failed one that was billed too) and show them. @param {Chat} chat @param {any} usage @param {any} credits */
@@ -243,14 +246,25 @@ class Engine {
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
    */
   async ask(chat, text, extra = {}) {
+    if (extra.coordinate && !coordination.fits(text, extra.context || "")) {
+      this.emit({ type: "error", chat: chat.id, message: coordination.tooLarge, resumable: false });
+      return;
+    }
     await this._run(chat, async (signal) => {
       // Saved first, so nothing that fails after this (compaction included) can lose what you typed.
-      if (extra.coordinate && !extra.readOnlyTurn && this._allowDelegate() && !extra.images?.length) {
-        this.coordinationGrant = { task: text, context: extra.context || "", model: modelOf(chat, this.settings()), review: extra.coordinate === "review" };
+      const chips = [...(extra.chips || [])];
+      if (extra.coordinate) {
+        const s = this.settings(), model = modelOf(chat, s);
+        if (model && laneOf(model, s) === "tool" && !extra.readOnlyTurn && !s.readOnly && this.host.editScope
+          && this._allowDelegate() && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
+          this.coordinationGrant = { task: text, context: extra.context || "", model, review: extra.coordinate === "review" };
+          chips.unshift(extra.coordinate === "review" ? "Coordinate · review requested" : "Coordinate · plan only");
+          this.planChips = chips;
+        } else chips.unshift("Direct · coordination unavailable");
       }
       const content = `${timeNote(this.now())}\n\n${this.coordinationGrant ? COORDINATION.task(text) : text}` + (extra.context ? `\n\n${extra.context}` : "");
       // What was attached is kept with the message too (its text is in the content): Edit puts it back above the box.
-      chat.messages.push({ role: "user", content, meta: { typed: extra.typed ?? text, chips: extra.chips || [],
+      chat.messages.push({ role: "user", content, meta: { typed: extra.typed ?? text, chips,
         ...(extra.attachments?.length ? { attachments: extra.attachments } : {}),
         ...(extra.images?.length ? { images: extra.images } : {}),
         ...(extra.scratch ? { scratch: extra.scratch } : {}),
@@ -402,6 +416,7 @@ class Engine {
     this.answerTokens = 0;
     this.workerPromptTokens = 0;
     // How long this run works for, less the time it waits on you (an approval card): added to the turn's own record.
+    this.refusedGroups = 0;
     const began = Date.now();
     this.waited = 0;
     let stopped = false;
@@ -425,6 +440,8 @@ class Engine {
       }
     } finally {
       this.coordinationGrant = null;
+      if (this.planChips) this.planChips[0] = "Direct · no coordinated batch";
+      this.planChips = null;
       const hadBatch = !!chat.batchOwner;
       endBatch(chat);
       if (loop) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
@@ -737,10 +754,20 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       && modelOf(chat, settings) === grant.model && (!settings.modelAllowed || settings.modelAllowed(grant.model))
       && calls.every((_, i) => isEditDelegate(i))
       ? coordination.prepare(grant, assistant.content || "", parsedAll, batchLimit, this.host.editScope) : null;
+    if (coordinated) this.coordinationGrant = null; // one proposal, including a refused batch
+    if (coordinated && !groupPlan) {
+      this.refusedGroups++;
+      if (this.planChips) this.planChips[0] = "Direct · coordination unavailable";
+      this.planChips = null;
+    }
+    const groupChips = groupPlan ? this.planChips : null;
     if (groupPlan) {
-      this.coordinationGrant = null; // consumed before dispatch, even on Stop or failure
+      if (groupChips) groupChips[0] = "Coordinate · batch incomplete";
+      this.planChips = null;
       parsedAll.forEach(({ args }, i) => { args.task = COORDINATION.editor(i + 1, groupPlan.plan); });
     }
+    const assignment = (/** @type {number} */ i) => groupPlan
+      ? { ...groupPlan.scopes[i], model: groupPlan.grant.model } : undefined;
     const scopeAt = (/** @type {number} */ at) => {
       const paths = parsedAll[at].args?.paths;
       if (!Array.isArray(paths)) return [];
@@ -815,7 +842,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           editScopes.push(curPaths);
         }
         prints.add(print);
-        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at));
+        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at));
         work.catch(() => {}); // awaited in its turn; never an unhandled rejection if that turn doesn't come
         ahead.set(at, work);
         running++;
@@ -880,7 +907,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const more = !!editsTo[index] && editsTo.filter((other, at) => other && within[at]).length > 1;
           // This one first (they start in the order asked), then the looks that follow it, to run beside it.
           const started = ahead.get(index);
-          const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index));
+          const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index));
           ahead.set(index, work);
           work.catch(() => {});
           if (started || together(index)) startAhead(index);
@@ -924,14 +951,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           // Save even a failed last sibling before waiting for the optional review.
           const evidence = groupPlan.evidence(added);
           const recorded = message.content + "\n\n" + evidence.summary + "\n\n";
-          message.content = recorded + COORDINATION.pending;
-          message.meta.summary = result.summary + " · combined check outstanding";
-          await this._save(chat);
-          this.emit({ type: "message", chat: chat.id });
+          if (groupPlan.grant.review && evidence.samples.length && !signal.aborted) {
+            message.content = recorded + COORDINATION.pending;
+            message.meta.summary = result.summary + " · combined check outstanding";
+            await this._save(chat);
+            this.emit({ type: "message", chat: chat.id });
+          }
           const check = await coordination.review(groupPlan, evidence, signal,
             () => this.host.reviewSystem ? this.host.reviewSystem(chat) : this.host.systemPrompt(chat),
-            (request) => this._reviewOnce(chat, request));
+            (request) => this._reviewOnce(chat, request, groupPlan));
           message.content = recorded + check.body;
+          if (groupChips) groupChips[0] = "Coordinate · " + check.status + (evidence.incomplete ? " · evidence gaps" : "");
           message.meta.summary = check.status + (evidence.incomplete ? " · evidence gaps" : "") + " · " + result.summary;
           this.emit({ type: "combined", chat: chat.id, id: call.id });
         }
@@ -1012,6 +1042,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
     }
     if (batchDirty) await this._save(chat);
+    if (this.refusedGroups >= 2) throw new Error("The model repeated a refused coordination request. Inspect any changes and continue directly without /coordinate.");
   }
 
   /**
@@ -1032,16 +1063,24 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   }
 
   /** One optional request while the parent holds its slot. Do not enter _patient or
-   * disturb the parent's context and cache gauges. @param {Chat} chat @param {any} request */
-  async _reviewOnce(chat, request) {
-    const s = this.settings();
-    if (request.signal.aborted || this.steers.length || !this._allowDelegate() || s.readOnly || this._turnReadOnly(chat)
-      || !request.model || modelOf(chat, s) !== request.model || laneOf(request.model, s) !== "tool"
-      || (s.modelAllowed && !s.modelAllowed(request.model))) return null;
+   * disturb the parent's context and cache gauges. @param {Chat} chat @param {any} request
+   * @param {NonNullable<ReturnType<typeof coordination.prepare>>} group */
+  async _reviewOnce(chat, request, group) {
+    const effort = this._turnEffort(chat, this.settings());
+    const valid = () => {
+      const s = this.settings();
+      return !request.signal.aborted && !this.steers.length && this._allowDelegate() && !s.readOnly && !this._turnReadOnly(chat)
+        && request.model && modelOf(chat, s) === request.model && laneOf(request.model, s) === "tool"
+        && (!s.modelAllowed || s.modelAllowed(request.model)) && this._turnEffort(chat, s) === effort
+        && group.current(this.host.editScope);
+    };
+    if (!valid()) return null;
     this.emit({ type: "reviewing", chat: chat.id });
     let billed;
     try {
-      billed = await this.client.reply({ ...request, effort: this._turnEffort(chat, s) });
+      billed = await this.client.reply({ ...request, effort, beforeSend: () => {
+        if (!valid()) throw new Error(TEXTS.targetChanged);
+      } });
       return billed;
     } catch (error) {
       billed = /** @type {any} */ (error);
@@ -1088,7 +1127,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   /** One call: asked about first when it must be, then run. @returns {Promise<ToolResult>} */
   async _runOne(/** @type {Chat} */ chat, /** @type {string} */ id, /** @type {string} */ name, /** @type {any} */ args,
     /** @type {string} */ label, /** @type {AbortSignal} */ signal, /** @type {{group: string, more: boolean} | undefined} */ edit,
-    /** @type {(change: any, snapshot?: {before:string, after:string}) => Promise<void>} */ onChange) {
+    /** @type {(change: any, snapshot?: {before:string, after:string}) => Promise<void>} */ onChange,
+    /** @type {(import("./coordination.js").Scope & {model:string}) | undefined} */ exactScope = undefined) {
     const stamp = this.host.approvalStamp?.(name, args);
     const reason = this.host.needsApproval(name, args);
     let note = "";
@@ -1115,7 +1155,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const began = Date.now();
     let result;
     try {
-      const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, onChange });
+      const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, onChange, exactScope });
       // Stop ends the wait for a read-only call at once; mutating calls (including edit subagents) finish unwinding so Undo keeps every backup.
       result = name !== "delegate" && isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;
       if (result === STOPPED) result = { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };

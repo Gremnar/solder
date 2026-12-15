@@ -19,6 +19,7 @@ const { PreviewHost } = require("./preview-host.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { PathLock, RunRegistry } = require("./runs.js");
 const { SubagentPool, runSubagent, resolveSubagentScope } = require("./subagents.js");
+const coordination = require("./coordination.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
@@ -311,7 +312,7 @@ class SolderPanel {
     this.statusBar.command = "solder.focus";
     context.subscriptions.push(this.statusBar);
     // Idle Engine helper used for read-only calculations such as switchAdvice(); active turns run on per-chat Engines.
-    this.engine = new Engine({ client: { reply: (/** @type {any} */ request) => this.client().reply(request) },
+    this.engine = new Engine({ client: { reply: (/** @type {any} */ request) => this.replyFor(null, request) },
       host: this.host(), settings: () => this.settings(), onEvent: (event) => this.onEvent(event) });
     if (!this.consumePendingChat()) {
       const last = this.store.list().find((c) => !c.archived);
@@ -479,10 +480,34 @@ class SolderPanel {
     });
   }
 
+  /** Bind a run's requests to the client that started it. The gateway repeats
+   * the checks after cooldown and backoff, including for whole replies.
+   * @param {any} run @param {any} request */
+  replyFor(run, request) {
+    const client = this.client();
+    if (run && client === this._client) run.route ??= client;
+    const check = () => {
+      const s = this.settings();
+      if (request.signal?.aborted || (run?.route && run.route !== client)
+        || (run?.tools?.location && !run.tools.location.current())
+        || (s.modelAllowed && !s.modelAllowed(request.model)) || (s.modelLocked && request.model !== s.model)
+        || laneOf(request.model, s) !== (request.assist ? "assist" : "tool")
+        || (s.readOnly && request.tools?.some((/** @type {any} */ t) => t.function?.name === "write_file"))) {
+        throw new Error(TEXTS.targetChanged);
+      }
+      request.beforeSend?.();
+    };
+    check();
+    return client.reply({ ...request, beforeSend: () => {
+      if (this.client() !== client) throw new Error(TEXTS.targetChanged);
+      check();
+    } });
+  }
+
   /** Build an isolated `Engine` instance bound to `run`'s scoped host and event handler. @param {any} run */
   createEngine(run) {
     return new Engine({
-      client: { reply: (/** @type {any} */ request) => this.client().reply(request) },
+      client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
       host: this.host(run),
       settings: () => this.settings(),
       onEvent: (event) => this.onEvent(event, run),
@@ -573,18 +598,29 @@ class SolderPanel {
       result = await runSubagent({
         args,
         parentChat,
+        exactScope: ctx.exactScope,
+        eligible: (model, lane) => {
+          const s = this.settings();
+          return s.allowDelegate !== false && !s.isSubagent && (!run?.route || run.route === this._client)
+            && (!ctx.exactScope || (model === ctx.exactScope.model && model === (s.modelLocked ? s.model : parentChat.model || s.model)))
+            && (!s.modelAllowed || s.modelAllowed(model))
+            && (!s.modelLocked || model === s.model) && laneOf(model, s) === lane;
+        },
         parentSignal: ctx?.signal,
         baseTools,
         pathLock: this.pathLock,
-        onChange: ctx.onChange, readOnlyNow: readOnly,
+        onChange: ctx.onChange, readOnlyNow: () => readOnly() || !!this.settings().readOnly,
         pool: this.subagents,
         readOnly: readOnly(),
         turnReadOnly,
         assistModel,
         toolModel,
         newChat: () => Engine.newChat(),
-        createEngine: ({ lane, mode, shownScope, subTools, maxRounds, onEvent }) => new Engine({
-          client: { reply: (/** @type {any} */ request) => this.client().reply(request) },
+        createEngine: ({ lane, mode, shownScope, subTools, maxRounds, onEvent, checkAdmission }) => new Engine({
+          client: { reply: (/** @type {any} */ request) => this.replyFor(run, { ...request, beforeSend: () => {
+            if (!checkAdmission() || request.model !== (lane === "tool" ? toolModel : assistModel)
+              || !!request.assist !== (lane === "assist")) throw new Error(TEXTS.targetChanged);
+          } }) },
           host: {
             systemPrompt: async (/** @type {any} */ c) => systemPrompt({
               ...this.promptContext(c),
@@ -661,13 +697,16 @@ class SolderPanel {
     const tools = run?.tools || this.tools;
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
-      reviewSystem: async (/** @type {any} */ chat) => systemPrompt({ ...this.promptContext(chat), readOnly: true, allowDelegate: false }),
+      reviewSystem: async (/** @type {any} */ chat) => {
+        const { workspace, folders, instructions, rules } = this.promptContext(chat, true);
+        return systemPrompt({ workspace, folders, instructions, rules, readOnly: true, allowDelegate: false });
+      },
       editScope: (/** @type {string[]} */ paths) => {
         const scope = resolveSubagentScope(paths, tools);
         if (!scope.ok) return null;
         // A coordination plan enumerates files. Do not count folders as files
         // or admit a broad directory grant disguised as one target.
-        return scope.logical.some(p => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory()) ? null : scope;
+        return scope.logical.every(p => tools.singleFile(p)) ? scope : null;
       },
       // The same facts, for an Assist model's introduction (which says them in its own words).
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
@@ -747,7 +786,7 @@ class SolderPanel {
   }
 
   /** What the model is told about the workspace, for either lane: folders, instruction files, rules, docs, skills. */
-  promptContext(/** @type {any} */ chat = this.chat) {
+  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false) {
     const location = this.runs.get(chat.id)?.tools?.location || this.childRuns.get(chat.id)?.location;
     if (location && !location.current()) throw new Error(TEXTS.targetChanged);
     const instructions = this.instructions();
@@ -764,9 +803,11 @@ class SolderPanel {
         if (!chat.agentsSeen.includes(file.toLowerCase())) chat.agentsSeen.push(file.toLowerCase());
       }
     }
-    return { workspace: this.tools.root(), folders: this.tools.roots(), instructions,
+    const context = { workspace: this.tools.root(), folders: this.tools.roots(), instructions,
       // The organisation's rules go after the user's, so they read as the more recent instruction.
-      rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n"), docs: this.tools.docsFolders(),
+      rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
+    if (instructionsOnly) return context;
+    return { ...context, docs: this.tools.docsFolders(),
       skills: this.skillsOffered(project ? project.path : "").map(({ name, path: file, when }) => ({ name, path: file, when })),
       skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: this.tools.hasGit(),
       scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
@@ -2328,7 +2369,13 @@ class SolderPanel {
     if (!this._client) {
       const endpoint = solderSettings().get("endpoint", "");
       // The key that's loaded is one gateway's: an address changed since (the key not yet loaded again) is sent none.
-      this._client = new GatewayClient({ endpoint, apiKey: this._keyGateway && this._keyGateway === gatewayOf(endpoint) ? this._key ?? "" : "" });
+      /** @type {GatewayClient} */
+      const client = new GatewayClient({ endpoint, apiKey: this._keyGateway && this._keyGateway === gatewayOf(endpoint) ? this._key ?? "" : "",
+        checkRoute: () => {
+          policy.gate();
+          if (this._client !== client || solderSettings().get("endpoint", "") !== endpoint) throw new Error(TEXTS.targetChanged);
+        } });
+      this._client = client;
     }
     return this._client;
   }
@@ -2339,9 +2386,12 @@ class SolderPanel {
   _keyGateway = "";
   async loadKey() {
     const endpoint = String(solderSettings().get("endpoint", "") || "");
-    this._key = await this.savedKey.get(endpoint);
-    this._keyGateway = gatewayOf(endpoint);
-    this._client = null;
+    const key = await this.savedKey.get(endpoint);
+    const gateway = gatewayOf(endpoint);
+    // Refreshing an unchanged model list should not interrupt a live client.
+    if (this._key !== key || this._keyGateway !== gateway) this._client = null;
+    this._key = key;
+    this._keyGateway = gateway;
   }
 
   /**
@@ -3062,12 +3112,12 @@ class SolderPanel {
           restore();
           return info("Use /coordinate <task> for shared edits. /coordinate --review <task> allows one additional billed Tool request.");
         }
-        if (readOnly() || this.onAssistModel() || this.attachments.some((a) => a.kind === "image")) {
+        const s = this.settings();
+        if (readOnly() || s.readOnly || s.allowDelegate === false || s.isSubagent || this.onAssistModel() || this.attachments.some((a) => a.kind === "image")) {
           restore();
-          return info("Coordinated edits need a writable Tool chat and a text request without images.");
+          return info("Coordinated edits need a writable Tool chat with delegation enabled and a text request without images.");
         }
-        const extraChips = [review ? "Coordinate · one extra billed review allowed" : "Coordinate · no extra review"];
-        return this.send({ text, typed, selection: !!message.selection, file: !!message.file, extraChips }, review ? "review" : "plan");
+        return this.send({ text, typed, selection: !!message.selection, file: !!message.file }, review ? "review" : "plan");
       }
       case "plan": {
         if (this.isChatBusy(this.chat.id)) return busy();
@@ -3398,7 +3448,7 @@ class SolderPanel {
             return;
           }
           const prompt = TEXTS.commitMessageRequest(diff, staged);
-          const ask = (/** @type {string} */ model, /** @type {boolean} */ assist) => this.client().reply({
+          const ask = (/** @type {string} */ model, /** @type {boolean} */ assist) => this.replyFor(null, {
             model, signal: controller.signal,
             ...(assist
               ? { assist: true, stream: false, messages: [{ role: "user", content: prompt }] }
@@ -3500,7 +3550,7 @@ class SolderPanel {
     if (!text) return;
     // Sent by its path: from here this chat's task may read it without asking.
     const extraAttached = this.attachments.filter((a) => a.kind === "path" && a.full).map((a) => String(a.full).toLowerCase());
-    for (const full of extraAttached) this.tools.attached.add(full);
+    if (!coordinate) for (const full of extraAttached) this.tools.attached.add(full);
     if (active) {
       for (const full of extraAttached) active.tools.attached.add(full);
       // Busy: it goes with the next step, with what the box's chips hold (the selection, or the open file), as it
@@ -3529,12 +3579,6 @@ class SolderPanel {
       vscode.window.showInformationMessage("Select a Tool model before coordinating edits.");
       return;
     }
-    const run = this.beginRun(chat, { readOnly: !!message.readOnlyTurn, extraAttached });
-    if (!run) {
-      const typed = restoreText();
-      if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
-      return;
-    }
     const parts = [];
     const chips = Array.isArray(message.extraChips) ? [...message.extraChips] : [];
     for (const note of chat.notes || []) parts.push(note);
@@ -3544,7 +3588,6 @@ class SolderPanel {
     }
     const scratch = this.scratchNoteFor(chat);
     if (scratch) parts.push(CONTEXT.scratch(scratch));
-    chat.notes = [];
     const editor = message.editor ?? vscode.window.activeTextEditor;
     const fileEditor = editor && editor.document.uri.scheme === "file" ? editor : null;
     const picked = message.picked ?? (fileEditor && message.selection ? this.selectionBlock(fileEditor) : null);
@@ -3557,10 +3600,24 @@ class SolderPanel {
       chips.push(path.basename(shown));
     }
     for (const part of attached) { parts.push(part.block); chips.push(part.chip); }
+    const context = parts.join("\n\n");
+    if (coordinate && !coordination.fits(text, context)) {
+      this.view?.webview.postMessage({ type: "restore", text: restoreText() });
+      vscode.window.showInformationMessage(coordination.tooLarge);
+      return;
+    }
+    const run = this.beginRun(chat, { readOnly: !!message.readOnlyTurn, extraAttached });
+    if (!run) {
+      const typed = restoreText();
+      if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
+      return;
+    }
+    if (coordinate) for (const full of extraAttached) this.tools.attached.add(full);
+    chat.notes = [];
     const kept = this.attachments;
     this.attachments = [];
     this.errors.delete(chat.id);
-    this.executeRun(run, () => run.engine.ask(chat, text, { context: parts.join("\n\n"), chips, attachments: kept,
+    this.executeRun(run, () => run.engine.ask(chat, text, { context, chips, attachments: kept,
       ...(coordinate ? { coordinate } : {}),
       ...(scratch ? { scratch } : {}),
       ...(message.typed ? { typed: String(message.typed) } : {}),

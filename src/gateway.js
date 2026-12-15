@@ -80,7 +80,7 @@ class Cancelled extends GatewayError {
  * @typedef {{content: string, calls: ToolCall[], finishReason: string, usage: any,
  *            credits: Credits | null, ms: number}} Reply
  * @typedef {{endpoint: string, apiKey: string, modelsEndpoint?: string, embeddingsEndpoint?: string, quietMs?: number,
- *            maxRetries?: number, maxResponseBytes?: number, maxOutputTokens?: number}} Settings
+ *            maxRetries?: number, maxResponseBytes?: number, maxOutputTokens?: number, checkRoute?: () => void}} Settings
  */
 
 /**
@@ -222,6 +222,7 @@ class GatewayClient {
   /** @param {Settings} settings */
   constructor(settings) {
     this.endpoint = checkedUrl(settings.endpoint, "Endpoint");
+    this.checkRoute = settings.checkRoute;
     this.modelsEndpoint = settings.modelsEndpoint ? checkedUrl(settings.modelsEndpoint, "Models endpoint") : "";
     this.embeddingsEndpoint = settings.embeddingsEndpoint ? checkedUrl(settings.embeddingsEndpoint, "Embeddings endpoint") : "";
     const key = String(settings.apiKey ?? "").trim();
@@ -269,11 +270,12 @@ class GatewayClient {
    * @param {{model: string, messages: Message[], tools?: object[], effort?: "low"|"medium"|"high"|"xhigh",
    *          assist?: boolean, session?: {block: string, fields: Record<string, string>} | null, sessionBlock?: string,
    *          fastFail502?: boolean, stream?: boolean, onText?: (text: string) => void, onCalls?: (calls: any[]) => void,
-   *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal}} request
+   *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal,
+   *          beforeSend?: () => void}} request
    * @returns {Promise<Reply>}
    */
   async reply({ model, messages, tools, effort, assist = false, session = null, sessionBlock = "", fastFail502 = false, stream = true,
-    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal }) {
+    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal, beforeSend }) {
     if (typeof model !== "string" || !model.trim() || model.length > 500) {
       throw new GatewayError("Choose a model before sending a message.");
     }
@@ -312,6 +314,11 @@ class GatewayClient {
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw new Cancelled();
       await this._waitCooldown(model, onRetry, signal);
+      // Last synchronous gate for both transports on EVERY attempt. A queued
+      // request may have outlived the policy, client or scope that admitted it.
+      if (signal?.aborted) throw new Cancelled();
+      this.checkRoute?.();
+      beforeSend?.();
       try {
         const result = stream ? await this._streamOnce(body, (text) => { streamed = true; onText(text); }, signal, onCalls, block)
           : await this._wholeOnce(body, signal, block);
@@ -355,6 +362,7 @@ class GatewayClient {
     const body = Buffer.from(JSON.stringify({ model, input }), "utf8");
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw new Cancelled();
+      this.checkRoute?.();
       let failure;
       try {
         const { status, headers, text } = await this._request(endpoint, body, signal, 120_000);
@@ -392,6 +400,7 @@ class GatewayClient {
   /** The model ids the gateway offers (its /models next to /chat/completions). @param {AbortSignal} [signal] */
   async models(signal) {
     const endpoint = this.modelsEndpoint || this.sibling("models", "a models endpoint");
+    this.checkRoute?.();
     const { status, headers, text } = await this._request(endpoint, null, signal, 60_000);
     if (status !== 200) throw this._httpFailure(status, headers, text);
     const value = parseJson(text);

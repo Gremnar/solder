@@ -880,3 +880,15 @@ test("bounded worker evidence gives late failures and clipped results priority o
   assert.match(result.output, /4 results omitted/);
   assert.ok(result.output.length <= MAX_REPORT_CHARS);
 });
+
+test("omitting routine observation rows does not turn a complete worker into partial evidence", async () => {
+  const result = await scriptedChild(() => {}, {
+    createEngine: () => ({ ask: async chat => {
+      for (let i = 0; i < 26; i++) chat.messages.push({ role: "tool", meta: { name: "read_file", summary: "ok" } });
+      chat.messages.push({ role: "assistant", content: "Checked." });
+    } }),
+  });
+  assert.equal(result.failed, false);
+  assert.equal(result.partial, false);
+  assert.match(result.output, /2 results omitted/);
+});

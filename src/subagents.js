@@ -160,6 +160,7 @@ function resolveSubagentScope(rawPaths, tools) {
  * @param {{mode: "read" | "edit", assist?: boolean, normalizedScope?: string[], logicalScope?: string[], shownScope?: string[],
  *          pathLock?: {withPaths: <T>(paths: string[], fn: () => Promise<T> | T, signal?: AbortSignal) => Promise<T>},
  *          onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, readOnlyNow?: () => boolean,
+ *          exact?: boolean, checkAdmission?: () => boolean, eligible?: () => boolean,
  *          changes?: any[], onFileChanged?: (fullPath: string, shown: string) => void}} opts
  */
 function createSubagentTools(baseTools, opts) {
@@ -179,7 +180,9 @@ function createSubagentTools(baseTools, opts) {
     const real = baseTools.canonical?.(resolved.full) || resolved.full;
     const logical = opts.logicalScope || normalizedScope;
     // A rename changes the directory entry. The two names must belong to the same grant.
-    const ok = normalizedScope.some((root, i) => isWithinScope(real, [root]) && isWithinScope(resolved.full, [logical[i]]));
+    const ok = normalizedScope.some((root, i) => opts.exact
+      ? normalizeLockPath(real) === root && normalizeLockPath(resolved.full) === logical[i] && baseTools.singleFile(resolved.full)
+      : isWithinScope(real, [root]) && isWithinScope(resolved.full, [logical[i]]));
     return { ok, target: resolved.full, shown: resolved.shown || String(raw || "") };
   };
 
@@ -196,11 +199,15 @@ function createSubagentTools(baseTools, opts) {
         if (ctx?.signal?.aborted) return deny(TEXTS.notRunStopped, "Stopped");
         if (baseTools.location && !baseTools.location.current()) return deny(TEXTS.targetChanged, "Workspace changed");
         if (!READ_ONLY.has(name) && opts.readOnlyNow?.()) return deny(TEXTS.readOnly, "Read-only");
+        if (opts.checkAdmission && !opts.checkAdmission()) return deny(TEXTS.targetChanged, "Worker scope changed");
         if (mode === "edit") {
           if (name === "edit_file" || name === "write_file") {
             const check = checkWriteTarget(args?.path);
             if (!check.ok) return deny(SUBAGENT.outsideScope(check.shown, shownScope), `Outside scope: ${check.shown}`);
           } else if (name === "move_item") {
+            if (opts.exact && !baseTools.singleFile(baseTools.resolve(args?.from).full)) {
+              return deny(TEXTS.targetChanged, "Only single files may be moved or copied");
+            }
             const toCheck = checkWriteTarget(baseTools.moveDestination?.(args) || args?.to);
             if (!toCheck.ok) return deny(SUBAGENT.outsideScope(toCheck.shown, shownScope), `Outside scope: ${toCheck.shown}`);
             if (!args?.copy) {
@@ -224,7 +231,10 @@ function createSubagentTools(baseTools, opts) {
         changes.push(change);
         await opts.onChange?.(change, snapshot);
       };
-      const exec = () => guard() || baseTools.run(name, args, { ...ctx, guard, onChange });
+      // applyEdit made our own document dirty. At save time recheck the live
+      // route and target pair without treating that edit as unsaved user input.
+      const checkAdmission = () => (!opts.eligible || opts.eligible()) && checkWriteTarget(args?.path).ok;
+      const exec = () => guard() || baseTools.run(name, args, { ...ctx, guard, onChange, checkAdmission });
       const res = opts.pathLock && locks.length ? await opts.pathLock.withPaths(locks, exec, ctx?.signal).catch((error) => {
         if (ctx?.signal?.aborted && error === ctx.signal.reason) return deny(TEXTS.notRunStopped, "Stopped");
         throw error;
@@ -295,6 +305,8 @@ class SubagentPool {
  *   parentChat: any,
  *   parentSignal?: AbortSignal,
  *   baseTools: any,
+ *   exactScope?: {logical: string[], normalized: string[]},
+ *   eligible?: (model:string, lane:"tool" | "assist") => boolean,
  *   pathLock?: any,
  *   onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, readOnlyNow?: () => boolean,
  *   pool: SubagentPool,
@@ -303,7 +315,7 @@ class SubagentPool {
  *   assistModel?: string,
  *   toolModel?: string,
  *   newChat: () => any,
- *   createEngine: (opts: {childChat: any, lane: "assist" | "tool", mode: "read" | "edit", shownScope: string[], subTools: any, maxRounds: number, onEvent: (ev: any) => void}) => any,
+ *   createEngine: (opts: {childChat: any, lane: "assist" | "tool", mode: "read" | "edit", shownScope: string[], subTools: any, maxRounds: number, onEvent: (ev: any) => void, checkAdmission: () => boolean}) => any,
  *   onRegister?: (entry: {id: string, chat: any, engine: any, counted: boolean}) => () => void,
  *   onProgress?: (info: {role: string, mode: "read" | "edit", lane: "assist" | "tool", steps: number, detail: string, since: number}) => void,
  *   onFileChanged?: (fullPath: string, shown: string) => void,
@@ -342,11 +354,25 @@ async function runSubagent(opts) {
   if (mode === "edit") {
     const scope = resolveSubagentScope(opts.args?.paths, opts.baseTools);
     if (!scope.ok) return { output: scope.error, summary: `Subagent ${role}: invalid scope`, failed: true };
-    normalizedScope = scope.normalized;
-    logicalScope = scope.logical;
+    normalizedScope = opts.exactScope?.normalized || scope.normalized;
+    logicalScope = opts.exactScope?.logical || scope.logical;
     shownScope = scope.shown;
   }
 
+  const changed = { output: TEXTS.targetChanged, summary: "Worker scope changed", failed: true };
+  const eligible = () => {
+    if (opts.baseTools.location && !opts.baseTools.location.current()) return false;
+    if (opts.eligible && !opts.eligible(model, lane)) return false;
+    return mode === "read" || !opts.readOnlyNow?.();
+  };
+  const checkAdmission = () => {
+    if (!eligible()) return false;
+    if (mode === "read") return true;
+    const now = resolveSubagentScope(opts.args.paths, opts.baseTools);
+    return now.ok && now.logical.length === logicalScope.length && now.logical.every((p, i) =>
+      p === logicalScope[i] && now.normalized[i] === normalizedScope[i] && (!opts.exactScope || opts.baseTools.singleFile?.(p)));
+  };
+  if (!checkAdmission()) return changed;
   const since = Date.now();
   let steps = 0;
   const reportProgress = (/** @type {string} */ detail) => {
@@ -373,13 +399,7 @@ async function runSubagent(opts) {
   // Setup may throw too (including registration). Always return the slot.
   try {
     if (signal?.aborted || tooLate()) return cancelled();
-    const changed = { output: TEXTS.targetChanged, summary: "Worker scope changed", failed: true };
-    if (opts.baseTools.location && !opts.baseTools.location.current()) return changed;
-    if (mode === "edit") {
-      const now = resolveSubagentScope(opts.args.paths, opts.baseTools);
-      if (!now.ok || now.logical.length !== logicalScope.length ||
-        now.logical.some((p, i) => p !== logicalScope[i] || now.normalized[i] !== normalizedScope[i])) return changed;
-    }
+    if (!checkAdmission()) return changed;
     /** @type {any[]} */
     const changes = [];
     let hitLimit = 0;
@@ -399,6 +419,7 @@ async function runSubagent(opts) {
 
     const subTools = createSubagentTools(opts.baseTools, {
       mode,
+      exact: !!opts.exactScope, checkAdmission, eligible,
       assist: lane === "assist",
       normalizedScope,
       logicalScope,
@@ -434,13 +455,14 @@ async function runSubagent(opts) {
       }
     };
 
-    childEngine = opts.createEngine({ childChat, lane, mode, shownScope, subTools, maxRounds, onEvent });
+    childEngine = opts.createEngine({ childChat, lane, mode, shownScope, subTools, maxRounds, onEvent, checkAdmission });
     const unregister = opts.onRegister?.({ id: childChat.id, chat: childChat, engine: childEngine, counted: lane === "tool" }) || (() => {});
 
     const stopChild = () => { try { childEngine?.stop?.(); } catch { /* ignore */ } };
     signal?.addEventListener("abort", stopChild, { once: true });
     try {
       if (signal?.aborted || tooLate()) return cancelled();
+      if (!checkAdmission()) return changed;
       reportProgress("starting…");
       const prompt = lane === "assist" ? SUBAGENT.readAssist(role, task) : task;
       await childEngine.ask(childChat, prompt);
@@ -488,7 +510,7 @@ async function runSubagent(opts) {
         + changeTag + (outcome ? " · " + outcome : "") + (evidence.limited ? " · partial results" : "")
         + (truncated ? " · report shortened" : ""),
       failed: !!reason,
-      partial: !!(evidence.limited || truncated || evidence.rows.length < evidence.total),
+      partial: !!(evidence.limited || truncated),
       workerTokens: Number(childChat.usage?.tokens) || 0,
       ...(changes.length ? { changes } : {}),
     };

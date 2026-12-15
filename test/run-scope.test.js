@@ -10,12 +10,14 @@ const Module = /** @type {any} */ (require("node:module"));
 const uri = (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file" });
 const api = {
   Uri: { file: uri }, FileType: { File: 1, Directory: 2 },
+  window: { showInformationMessage: (/** @type {string} */ _text) => {} },
   workspace: {
     textDocuments: [], workspaceFolders: /** @type {any[]} */ ([]),
     getConfiguration: () => ({ get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? false : d }),
     fs: {
       stat: async (/** @type {any} */ u) => ({ type: fs.statSync(u.fsPath).isDirectory() ? 2 : 1 }),
       createDirectory: async (/** @type {any} */ u) => fs.mkdirSync(u.fsPath, { recursive: true }),
+      copy: async (/** @type {any} */ from, /** @type {any} */ to) => fs.cpSync(from.fsPath, to.fsPath, { recursive: true }),
     },
     openTextDocument: async (/** @type {any} */ u) => ({ uri: u, getText: () => fs.readFileSync(u.fsPath, "utf8") }),
   },
@@ -28,6 +30,7 @@ const { Engine } = require("../src/engine.js");
 const { ChatStore } = require("../src/store.js");
 const { SubagentPool } = require("../src/subagents.js");
 const { PathLock } = require("../src/runs.js");
+const { GatewayClient, GatewayError } = require("../src/gateway.js");
 Module._load = load;
 
 /** @param {any} t */
@@ -120,4 +123,210 @@ test("worker slot admission checks the workspace, including the original root or
   release();
   assert.equal((await work).failed, true);
   assert.equal(requests.length, 0);
+});
+
+test("a real coordinated batch uses exact file grants at both dispatch sites, including after setFolder", async t => {
+  const { a, b, panel, host, chat } = fixture(t);
+  const source = path.join(a, "source");
+  fs.mkdirSync(source);
+  for (let i = 0; i < 13; i++) fs.writeFileSync(path.join(source, i + ".txt"), "copy");
+  const paths = ["one.txt", "two.txt", "three.txt", "four.txt"];
+  assert.equal(host.editScope(["source"]), null);
+  const call = (/** @type {string} */ name, /** @type {any} */ args) => ({ name, arguments: JSON.stringify(args), id: args.path || args.role || "copy" });
+  let workers = 0, reviews = 0;
+  panel.client = () => ({ reply: async (/** @type {any} */ req) => {
+    if (req.messages.at(-1).role === "tool") return reply([]);
+    workers++;
+    return reply([call("write_file", { path: /assignment 1/.test(req.messages.at(-1).content) ? "one.txt/extra" : "three.txt/extra", content: "extra" }),
+      call("move_item", { from: "source", to: "two.txt", copy: true })]);
+  } });
+  const engine = new Engine({ host, settings: panel.settings, onEvent() {}, client: { async reply(/** @type {any} */ req) {
+    if (!req.tools) { reviews++; return reply([]); }
+    if (req.messages.at(-1).role === "tool") return reply([]);
+    await panel.setFolder(b);
+    return { ...reply([0, 2].map(i => call("delegate", { ...job, role: String(i), paths: paths.slice(i, i + 2) }))),
+      content: "Contract: Keep one record per file. Check: Count the records." };
+  } } });
+  await engine.ask(chat, "Update all records", { coordinate: "review" });
+  assert.equal(workers, 2);
+  assert.equal(reviews, 0);
+  assert.deepEqual(fs.readdirSync(a), ["source"]);
+  assert.deepEqual(fs.readdirSync(b), []);
+  assert.match(chat.messages.findLast((/** @type {any} */ m) => m.role === "tool").content, /Incomplete evidence/);
+});
+
+test("exact grants deny directory copies before calling the provider and ordinary folders still allow descendants", async t => {
+  const { a, panel, host, ctx } = fixture(t);
+  fs.mkdirSync(path.join(a, "source"));
+  const exactScope = { ...host.editScope(job.paths), model: "model-a" };
+  let called = false;
+  t.mock.method(api.workspace.fs, "copy", async () => { called = true; });
+  let action = { name: "move_item", id: "copy", arguments: JSON.stringify({ from: "source", to: "result.txt", copy: true }) };
+  panel.client = () => ({ reply: async (/** @type {any} */ req) => reply(req.messages.at(-1).role === "tool" ? [] : [action]) });
+  const result = await host.runTool("delegate", job, { ...ctx, exactScope });
+  assert.equal(result.failed, true);
+  assert.equal(called, false);
+  action = { ...write, arguments: JSON.stringify({ path: "source/extra.txt", content: "ok" }) };
+  assert.equal((await host.runTool("delegate", { ...job, paths: ["source"] }, ctx)).failed, false);
+  assert.equal(fs.readFileSync(path.join(a, "source", "extra.txt"), "utf8"), "ok");
+});
+
+test("hard links reject both nominal owners and cannot appear during a path lock wait", async t => {
+  const { a, panel, host, ctx } = fixture(t);
+  const file = path.join(a, "result.txt"), other = path.join(a, "other.txt");
+  fs.writeFileSync(file, "original");
+  const exactScope = { ...host.editScope(job.paths), model: "model-a" };
+  const release = Promise.withResolvers(), entered = Promise.withResolvers();
+  const held = panel.pathLock.withPaths([file], () => release.promise);
+  const acquire = panel.pathLock.withPaths.bind(panel.pathLock);
+  panel.pathLock.withPaths = (.../** @type {any[]} */ args) => { entered.resolve(); return acquire(...args); };
+  const work = host.runTool("delegate", job, { ...ctx, exactScope });
+  await entered.promise;
+  try {
+    fs.linkSync(file, other);
+    assert.equal(host.editScope(job.paths), null);
+    assert.equal(host.editScope(["other.txt"]), null);
+  } finally { release.resolve(); await held; }
+  assert.equal((await work).failed, true);
+  assert.equal(fs.readFileSync(other, "utf8"), "original");
+});
+
+test("a different resolved path after directory creation stops the exact write at commit", async t => {
+  const { a, panel, host, ctx, requests } = fixture(t);
+  const exactScope = { ...host.editScope(job.paths), model: "model-a" };
+  let changed = false;
+  t.mock.method(api.workspace.fs, "createDirectory", async () => {
+    changed = true;
+    panel.tools.canonical = (/** @type {string} */ p) => p === path.join(a, job.paths[0]) ? path.join(a, "other.txt") : p;
+  });
+  const result = await host.runTool("delegate", job, { ...ctx, exactScope });
+  assert.ok(changed);
+  assert.equal(result.failed, true);
+  assert.deepEqual(fs.readdirSync(a), []);
+  assert.equal(requests.length, 1);
+});
+
+for (const fault of ["readOnly", "lane", "scope", "model", "route"]) {
+  test("a queued editor spends nothing after a change to " + fault, async t => {
+    const { panel, host, ctx, run, requests } = fixture(t);
+    const exactScope = { ...host.editScope(job.paths), model: "model-a" };
+    const settings = panel.settings();
+    panel.settings = () => settings;
+    panel._client = panel.client();
+    Object.assign(run, { route: panel._client });
+    panel.subagents = new SubagentPool({ toolLimit: 1 });
+    const release = await panel.subagents.acquire("tool");
+    const work = host.runTool("delegate", job, { ...ctx, exactScope });
+    if (fault === "readOnly") settings.readOnly = true;
+    if (fault === "lane") settings.assistModels = ["model-a"];
+    if (fault === "model") settings.modelAllowed = () => false;
+    if (fault === "route") panel._client = null;
+    if (fault === "scope") panel.tools.canonical = () => "different";
+    release();
+    assert.equal((await work).failed, true);
+    assert.equal(requests.length, 0);
+    assert.equal(panel.subagents.tool.active, 0);
+  });
+}
+
+test("policy changed after a worker's save stops the follow-up request and retains Undo", async t => {
+  const { panel, host, ctx, requests, a } = fixture(t);
+  const settings = panel.settings();
+  panel.settings = () => settings;
+  const result = await host.runTool("delegate", job, { ...ctx, onChange: async () => { settings.readOnly = true; } });
+  assert.equal(requests.length, 1);
+  assert.equal(result.failed, true);
+  assert.equal(result.changes[0].path, path.join(a, "result.txt"));
+});
+
+for (const stream of [true, false]) for (const phase of ["cooldown", "backoff"]) {
+  test("policy and client identity checked after " + phase + " before " + (stream ? "stream" : "whole") + " send", async t => {
+    for (const fault of ["model", "route", "lane"]) {
+      const { panel, run } = fixture(t);
+      const client = /** @type {any} */ (new GatewayClient({ endpoint: "https://example.invalid", apiKey: "", maxRetries: 1 }));
+      panel._client = client;
+      panel.client = () => panel._client;
+      const settings = panel.settings();
+      panel.settings = () => settings;
+      const revoke = () => {
+        if (fault === "model") settings.modelAllowed = () => false;
+        if (fault === "route") panel._client = {};
+        if (fault === "lane") settings.assistModels = ["model-a"];
+      };
+      let calls = 0;
+      client._streamOnce = client._wholeOnce = async (/** @type {Buffer} */ body) => {
+        calls++;
+        assert.doesNotMatch(body.toString(), /beforeSend/);
+        throw Object.assign(new GatewayError("busy", { transient: true, status: 503 }), { retryAfterMs: 0 });
+      };
+      if (phase === "cooldown") client._waitCooldown = async () => revoke();
+      await assert.rejects(panel.replyFor(run, { stream, messages: [{ role: "user", content: "review" }], model: "model-a", onRetry: revoke }), e => !(e instanceof GatewayError));
+      assert.equal(calls, phase === "cooldown" ? 0 : 1);
+    }
+  });
+}
+
+test("reviewer keeps workspace instructions and rules without unrelated skills, scratch or docs metadata", async t => {
+  const { panel, host, chat } = fixture(t);
+  const unrelated = "unrelated " + "x".repeat(60000);
+  panel.promptContext = () => ({ workspace: "workspace", instructions: [{ path: "AGENTS.md", text: "required instruction" }],
+    rules: "required rule", docs: [{ path: "unrelated", about: unrelated }], skills: [{ name: "unused", path: unrelated, when: unrelated }],
+    skillsFolder: unrelated, scratchFolder: unrelated });
+  const system = await host.reviewSystem(chat);
+  assert.match(system, /required instruction/);
+  assert.match(system, /required rule/);
+  assert.doesNotMatch(system, /unrelated/);
+  assert.ok(system.length < 60000);
+});
+
+test("superseded panel clients stop before any transport, including a retry of an embedding request", async t => {
+  const { panel } = fixture(t);
+  const endpoint = "https://example.invalid/v1/chat/completions";
+  t.mock.method(api.workspace, "getConfiguration", () => ({
+    get: (/** @type {string} */ k, /** @type {any} */ fallback) => k === "endpoint" ? endpoint : fallback,
+  }));
+  delete panel.client;
+  panel.savedKey = { get: async () => "" };
+  await panel.loadKey();
+  const client = panel.client();
+  await panel.loadKey();
+  assert.equal(panel.client(), client);
+  let calls = 0;
+  client._request = client._streamOnce = async () => {
+    calls++;
+    panel._client = null;
+    throw Object.assign(new GatewayError("busy", { transient: true, status: 503 }), { retryAfterMs: 0 });
+  };
+  await assert.rejects(client.embed({ model: "model-a", input: ["sample"] }));
+  assert.equal(calls, 1);
+  await assert.rejects(client.models());
+  for (const stream of [true, false]) {
+    await assert.rejects(client.reply({ stream, model: "model-a", messages: [{ role: "user", content: "sample" }] }));
+  }
+  assert.equal(calls, 1);
+});
+
+test("oversized selection and attachment restore the exact command, notes and attachments with no run", async t => {
+  const { panel, chat, requests } = fixture(t);
+  panel.runs.clear();
+  panel.drafts = new Map();
+  panel.useChat = () => {};
+  panel.syncChat = () => {};
+  panel.folderMissing = () => false;
+  panel.scratchNoteFor = () => "";
+  const posted = [];
+  panel.view = { webview: { postMessage: (/** @type {any} */ m) => posted.push(m) } };
+  const info = t.mock.method(api.window, "showInformationMessage");
+  const typed = "/coordinate --review align examples";
+  chat.notes = ["note"];
+  for (const selection of [true, false]) {
+    const attachments = selection ? [] : [{ kind: "paste", lines: 1, text: "x".repeat(9800) }];
+    panel.attachments = attachments;
+    await panel.send({ text: "align examples", typed, picked: selection ? { chip: "selected", block: "x".repeat(9800) } : null }, "review");
+    assert.deepEqual(posted.at(-1), { type: "restore", text: typed });
+    assert.match(info.mock.calls.at(-1).arguments[0], /shorten the selection or remove attachments/i);
+    assert.deepEqual(chat.notes, ["note"]);
+    assert.deepEqual(panel.attachments, attachments);
+    assert.equal(panel.runs.size + requests.length + chat.messages.length, 0);
+  }
 });

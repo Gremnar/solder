@@ -7,7 +7,15 @@ const { MAX_REPORT_CHARS } = require("./subagents.js");
 
 // Extra space reserved BEFORE any worker starts, including when the token ratio is high.
 const REPORT_CHARS = 9000;
-const MAX_SAMPLES = 12;
+const MAX_PAIR = 500000;
+const MAX_RETAINED = 1000000;
+const tooLarge = "Coordination needs a shorter request and context (6,000 encoded characters including notes). Shorten the selection or remove attachments, or send directly without /coordinate.";
+
+/** Leave room for the contract and assignments before making even a parent request.
+ * @param {string} task @param {string} context */
+function fits(task, context) {
+  return JSON.stringify({ request: task, context }).length <= 6000;
+}
 
 /**
  * One explicit turn. Only the live Engine holds the grant, never a chat, fork or Resume.
@@ -18,8 +26,12 @@ const MAX_SAMPLES = 12;
 /** @param {Grant} grant @param {string} contract @param {any[]} parsed @param {number} room
  * @param {(paths: string[]) => Scope | null} resolve */
 function prepare(grant, contract, parsed, room, resolve) {
-  if (parsed.length < 2 || parsed.length > 3 || !contract.trim() || !grant.task.trim()
+  // Require an explicit agreement and a check, without pretending to grade either.
+  if (parsed.length < 2 || parsed.length > 3 || !grant.task.trim() || !fits(grant.task, grant.context) || contract.length > 10000
     || parsed.length * MAX_REPORT_CHARS + REPORT_CHARS > room) return null;
+  const body = contract.split(/\bcontract\s*:/i, 2)[1];
+  const [agreement, check] = body?.split(/\b(?:must\s+|checks?\s*:)/i, 2) || [];
+  if (!agreement || agreement.trim().length < 10 || !check || check.trim().length < 5) return null;
   const assignments = [];
   /** @type {Scope[]} */
   const scopes = [];
@@ -51,7 +63,6 @@ function prepare(grant, contract, parsed, room, resolve) {
 /** A short changed span from the saved text, including line numbers even in a large file.
  * @param {string} before @param {string} after */
 function excerpt(before, after) {
-  if (before.length + after.length > 500000) return null;
   const a = before.split(/\r\n?|\n/), b = after.split(/\r\n?|\n/);
   let start = 0, end = 0;
   while (start < a.length && a[start] === b[start]) start++;
@@ -60,7 +71,10 @@ function excerpt(before, after) {
   end = Math.max(0, end - 2);
   const old = a.slice(start, a.length - end).join("\n");
   const saved = b.slice(start, b.length - end).join("\n");
-  return { startLine: start + 1, before: old.slice(0, 700), after: saved.slice(0, 1500),
+  return { startLine: start + 1, before: old.slice(0, old.length > 700 ? 350 : 700),
+    after: saved.slice(0, saved.length > 1500 ? 750 : 1500),
+    ...(old.length > 700 ? { beforeTail: old.slice(-350), beforeEndLine: a.length - end } : {}),
+    ...(saved.length > 1500 ? { afterTail: saved.slice(-750), afterEndLine: b.length - end } : {}),
     clipped: old.length > 700 || saved.length > 1500 };
 }
 
@@ -73,22 +87,44 @@ class Group {
     this.grant = grant;
     /** Transient only. Never put file contents on a persisted change or read a backup from history. */
     this.samples = new Map();
-    this.attempts = 0;
+    this.retained = 0;
+  }
+
+  /** @param {((paths:string[]) => Scope | null) | undefined} resolve */
+  current(resolve) {
+    if (!resolve) return false;
+    return this.assignments.every(({ paths }, i) => {
+      const now = resolve(paths);
+      return now && now.logical.length === paths.length && this.scopes[i].logical.every((p, j) =>
+        now.logical[j] === p && now.normalized[j] === this.scopes[i].normalized[j]);
+    });
+  }
+
+  /** @param {string} key */
+  forget(key) {
+    const previous = this.samples.get(key);
+    if (previous) this.retained -= previous.before.length + previous.after.length;
+    this.samples.delete(key);
+    return previous;
   }
 
   /** @param {any} change @param {{before:string, after:string}} [snapshot] */
   record(change, snapshot) {
     if (!this.grant.review || !change.path) return;
     const key = normalizeLockPath(change.path);
-    // When a file was saved repeatedly, never present a superseded sample as
-    // the final state. Missing earlier spans still count as an evidence gap.
-    for (const previous of this.samples.keys()) {
-      if (normalizeLockPath(previous.path) === key) this.samples.delete(previous);
-    }
-    if (!snapshot || this.attempts >= MAX_SAMPLES) return;
-    this.attempts++;
-    const sample = excerpt(snapshot.before, snapshot.after);
-    if (sample) this.samples.set(change, sample);
+    if (change.moved && change.from) this.forget(normalizeLockPath(change.from));
+    const previous = this.forget(key);
+    if (!snapshot || change.moved || change.copied || (change.uncertain && !change.after) || !change.targets?.[0]
+      || !this.scopes.some(s => s.normalized[s.logical.indexOf(key)] === normalizeLockPath(change.targets[0]))) return;
+    // Collapse only a continuous chain of observed saves. Keep a bounded pair
+    // in memory per target, never intermediate file bodies on the Undo record.
+    const continuous = previous && previous.after === snapshot.before;
+    const before = continuous ? previous.before : snapshot.before;
+    const size = before.length + snapshot.after.length;
+    if (size > MAX_PAIR || this.retained + size > MAX_RETAINED) return;
+    this.retained += size;
+    this.samples.set(key, { before, after: snapshot.after, change,
+      count: continuous ? previous.count + 1 : 1, uncertain: !!(change.uncertain || previous?.uncertain) });
   }
 
   /** Match recorded changes to original grants. Moves, retargeting, extra descendants and
@@ -101,24 +137,34 @@ class Group {
     const workers = messages.map(({ meta }, index) => {
       const scope = this.scopes[index];
       const paths = this.assignments[index].paths;
-      const changed = new Set();
+      const latest = new Map();
       const changes = meta.changes || [];
-      let unavailable = 0, clipped = 0;
+      let unavailable = 0, clipped = 0, uncertain = 0;
       for (const change of changes) {
+        if (change.moved && change.from) latest.delete(scope.logical.indexOf(normalizeLockPath(change.from)));
         const i = change.path ? scope.logical.indexOf(normalizeLockPath(change.path)) : -1;
-        if (i < 0 || change.uncertain || change.moved || !change.targets?.[0]
-          || scope.normalized[i] !== normalizeLockPath(change.targets[0])) { unavailable++; continue; }
-        changed.add(paths[i]);
-        if (!this.grant.review) continue;
-        const sample = this.samples.get(change);
-        if (!sample) { unavailable++; continue; }
-        if (sample.clipped) clipped++;
-        samples.push({ path: paths[i], ...sample });
+        if (i < 0 || change.moved || change.copied || (change.uncertain && !change.after) || !change.targets?.[0]
+          || scope.normalized[i] !== normalizeLockPath(change.targets[0])) {
+          latest.delete(i);
+          unavailable++;
+          continue;
+        }
+        latest.set(i, { change, count: (latest.get(i)?.count || 0) + 1 });
+        if (change.uncertain) uncertain++;
       }
-      const missing = paths.filter((p) => !changed.has(p));
-      if (meta.failed || meta.partial || missing.length || unavailable || clipped) incomplete = true;
+      for (const [i, { change, count }] of latest) {
+        if (!this.grant.review) continue;
+        const pair = this.samples.get(scope.logical[i]);
+        if (!pair || pair.change !== change) { unavailable++; continue; }
+        if (pair.count !== count) unavailable++;
+        const sample = excerpt(pair.before, pair.after);
+        if (sample.clipped) clipped++;
+        samples.push({ path: paths[i], ...sample, ...(pair.uncertain ? { uncertain: true } : {}) });
+      }
+      const missing = paths.filter((_, i) => !latest.has(i));
+      if (meta.failed || meta.partial || missing.length || unavailable || clipped || uncertain) incomplete = true;
       return { assignment: index + 1, role: this.assignments[index].role, failed: !!meta.failed, partial: !!meta.partial,
-        recorded: changes.length, missing, unavailable, clipped };
+        recorded: changes.length, missing, unavailable, clipped, uncertain };
     });
     const summary = text.evidence(workers, incomplete);
     return { summary, samples, incomplete };
@@ -135,26 +181,31 @@ class Group {
 async function review(group, evidence, signal, system, send) {
   if (!group.grant.review) return { status: "plan only", body: text.skipped };
   const blocked = { status: "review incomplete", body: text.blocked };
-  if (signal.aborted || !evidence.samples.length) return blocked;
+  const stopped = { status: "review incomplete (stopped)", body: text.stopped };
+  if (signal.aborted) return stopped;
+  if (!evidence.samples.length) return blocked;
   try {
     const messages = [
       { role: "system", content: (await system()) + "\n\n" + text.reviewer },
       { role: "user", content: [group.plan, evidence.summary, JSON.stringify(evidence.samples)].join("\n\n") },
     ];
-    if (signal.aborted || JSON.stringify(messages).length > 60000) return blocked;
+    if (signal.aborted) return stopped;
+    if (JSON.stringify(messages).length > 60000) return blocked;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(90000)]);
     const reply = await send({ model: group.grant.model, messages, signal: deadline });
+    if (signal.aborted) return stopped;
     if (!reply || deadline.aborted) return blocked;
-    const answer = String(reply.content || "").trim();
-    const verdict = /^(?:\*\*)?(FINDINGS|INCOMPLETE|CLEAR)\b/.exec(answer)?.[1];
-    if (!reply.calls?.length && reply.finishReason === "stop" && answer) {
+    const answer = typeof reply.content === "string" ? reply.content.trim() : "";
+    const verdict = /^[#> *\t]*(?:Verdict:[ *\t]*)?(FINDINGS|INCOMPLETE|CLEAR)\b/i.exec(answer)?.[1].toUpperCase();
+    const reason = String(reply.finishReason || "").trim().toLowerCase();
+    if (!reply.calls?.length && !/length|filter|truncat|limit|max_(output_)?tokens|tool_call|tool_use|function_call|incomplete|error|cancel|safety|blocked/.test(reason) && answer) {
       const clipped = answer.length > 4000;
       return { status: verdict === "FINDINGS" ? "review findings" :
         clipped || evidence.incomplete || verdict !== "CLEAR" ? "review incomplete" : "review returned",
         body: (clipped ? text.clipped + "\n" : "") + text.result(answer.slice(0, 4000)) };
     }
-  } catch { /* Never ask again on an ambiguous failure. */ }
+  } catch { if (signal.aborted) return stopped; /* Never ask again on an ambiguous failure. */ }
   return { status: "review incomplete", body: text.failed };
 }
 
-module.exports = { prepare, review };
+module.exports = { fits, tooLarge, prepare, review };

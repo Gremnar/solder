@@ -85,7 +85,7 @@ function everything() {
     noDelegateSystem: systemPrompt({ workspace: "C:\\work", allowDelegate: false, subagentPrompt: SUBAGENT.readSystem }),
     subagent: filled(SUBAGENT, SUBAGENT_SAMPLES, "SUBAGENT"),
     coordination: filled(COORDINATION, { task: [["TASK"]], editor: [[1, "PLAN"]],
-      evidence: [[[{ assignment: 1, role: "Output", recorded: 2, failed: true, partial: true, missing: ["a.js"], unavailable: 1, clipped: 1 }], true], [[], false]],
+      evidence: [[[{ assignment: 1, role: "Output", recorded: 2, failed: true, partial: true, missing: ["a.js"], unavailable: 1, clipped: 1, uncertain: 1 }], true], [[], false]],
       result: [["ANSWER"]] }, "COORDINATION"),
     starters: STARTERS,
     workflows: [WORKFLOWS.planTask("TASK"), WORKFLOWS.planChat, WORKFLOWS.reviewBase("main"), WORKFLOWS.reviewFork(""), WORKFLOWS.reviewFork("main")],

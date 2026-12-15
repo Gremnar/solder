@@ -19,7 +19,9 @@ exports.run = async function () {
     const root = path.join(dir, "ws");
     assert.equal(vscode.workspace.workspaceFolders?.[0].uri.fsPath.toLowerCase(), root.toLowerCase());
     const names = ["producer.txt", "source.txt", "consumer.txt", "example.txt"];
-    for (const file of names) fs.writeFileSync(path.join(root, file), "original", { flag: "wx" });
+    const start = path.join(root, "start"), next = path.join(root, "next");
+    for (const folder of [start, next]) fs.mkdirSync(folder);
+    for (const file of names) fs.writeFileSync(path.join(start, file), "original", { flag: "wx" });
     own.window.showWarningMessage = async () => "Undo all";
     own.window.showInformationMessage = async () => undefined;
     policy.apply(new Map([["readonly", 1]]), "");
@@ -30,6 +32,7 @@ exports.run = async function () {
     panel.refreshModels = async () => {};
     panel.chat.model = "model-a";
     panel.chat.titleSource = "user";
+    panel.chat.folder = "start";
     const posted = [];
     panel.view = { webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); } }, visible: true };
     const command = { type: "command", name: "coordinate", arg: "--review Align examples" };
@@ -44,8 +47,9 @@ exports.run = async function () {
       }
       if (last.role === "tool") return { content: "Done", calls: [], finishReason: "stop" };
       const worker = /Carry out only assignment (\d)/.exec(last.content);
+      if (!worker) await panel.setFolder(next);
       const i = worker ? (Number(worker[1]) - 1) * 2 : 0;
-      return { content: "Use the same format", finishReason: "tool_calls",
+      return { content: "Contract: Both examples use the saved prefix. Check: Compare both examples.", finishReason: "tool_calls",
         calls: worker ? names.slice(i, i + 2).map((file, j) => ({ id: file, name: j ? "write_file" : "edit_file",
           arguments: JSON.stringify(j ? { path: file, content: "saved " + file }
             : { path: file, old_text: "original", new_text: "saved " + file }) }))
@@ -57,16 +61,27 @@ exports.run = async function () {
     assert.ok(posted.some(m => m.type === "restore" && m.text === "/coordinate " + command.arg));
     log("PASS read-only command restores the draft");
     policy.apply(new Map([["readonly", 0]]), "");
+    panel.attachments = [{ kind: "paste", text: "a".repeat(9800), lines: 1 }];
+    await panel.onMessage(command);
+    assert.equal(panel.chat.messages.length, 0);
+    assert.equal(panel.attachments.length, 1);
+    assert.equal(panel.runs.size, 0);
+    log("PASS oversized context retains attachments and costs no request");
+    panel.attachments = [];
     await panel.onMessage(command);
     for (let i = 0; i < 600 && panel.runs.get(panel.chat.id); i++) await new Promise(r => setTimeout(r, 50));
     assert.equal(reviews, 1);
+    assert.equal(panel.chat.folder, "next");
+    assert.deepEqual(fs.readdirSync(next), []);
+    assert.ok(names.every(file => fs.readFileSync(path.join(start, file), "utf8").includes("saved " + file)));
+    log("PASS switching the working folder during the parent reply leaves all four writes in the original folder");
     assert.ok(posted.some(m => m.type === "stepOutput" && m.output.includes("FINDINGS Check both formats")));
     log("PASS one tool-free check saw actual edit and write results and refreshed the report");
     const entries = panel.chat.messages.flatMap((/** @type {any} */ m) => panel.messageChanges(m));
     assert.equal(entries.length, 4);
     assert.ok(entries.every((/** @type {any} */ e) => path.basename(path.dirname(e.change.backup)) === panel.chat.id));
     await panel.undoTask(0);
-    assert.ok(names.every(file => fs.readFileSync(path.join(root, file), "utf8") === "original"));
+    assert.ok(names.every(file => fs.readFileSync(path.join(start, file), "utf8") === "original"));
     log("PASS parent Undo all restored all four originals");
   } catch (error) { log("!!! " + String(error instanceof Error ? error.stack : error)); }
   finally {

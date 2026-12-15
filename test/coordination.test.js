@@ -11,7 +11,8 @@ const { PathLock, normalizeLockPath } = require("../src/runs.js");
 const { runSubagent, SubagentPool, resolveSubagentScope } = require("../src/subagents.js");
 const { ChatStore } = require("../src/store.js");
 const { COORDINATION } = require("../src/prompt.js");
-const { prepare } = require("../src/coordination.js");
+const { prepare, review } = require("../src/coordination.js");
+const { GatewayClient } = require("../src/gateway.js");
 
 const task = "Return total cents and display the amount. Update both examples.";
 const contract = "Contract: totalCents is an integer. Both examples must round trip.";
@@ -41,9 +42,9 @@ async function scenario(opt) {
   chat.titleSource = "user";
   chat.messages.push({ role: "user", content: "old private conversation" }, { role: "assistant", content: "old reply" });
   const events = [], writes = [], children = [], reviews = [], parents = [];
-  let pending, readOnly = !!opt.readOnly, allowed = true;
-  const settings = () => ({ model: "model-a", effort: "low", maxRounds: 4, compactAt: 100000, cacheDiscount: "on",
-    readOnly, modelAllowed: () => allowed });
+  let pending, readOnly = !!opt.readOnly, allowed = true, savedPending = false, switched = false, cooldowns = 0;
+  const settings = () => ({ model: switched ? "model-b" : "model-a", effort: "low", maxRounds: 4, compactAt: 100000, cacheDiscount: "on",
+    readOnly, modelAllowed: () => allowed, allowDelegate: !opt.disabled, isSubagent: !!opt.nested });
   const full = (/** @type {string} */ p) => path.resolve(root, p);
   const pool = new SubagentPool(), pathLock = new PathLock();
   const reload = () => {
@@ -53,6 +54,7 @@ async function scenario(opt) {
   };
   const tools = {
     roots: () => [root],
+    singleFile: () => true,
     resolve: (/** @type {string} */ p) => ({ full: full(p), shown: p, inside: !p.startsWith("..") }),
     needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => args.path === opt.protected ? "protected" : null,
     lockPaths: (/** @type {string} */ name, /** @type {any} */ args) => [full(args.path)],
@@ -69,16 +71,29 @@ async function scenario(opt) {
     },
   };
   const base = { systemPrompt: async () => "workspace rules", needsApproval: () => null };
-  const batch = () => answer(opt.noContract ? "" : contract,
+  const batch = () => answer(opt.noContract ? "" : opt.contract || contract,
     (opt.jobs || assignments).map((/** @type {any} */ a) => call("delegate", a, a.role)));
   const engine = new Engine({
     settings, onEvent: e => events.push(e),
     client: { async reply(/** @type {any} */ request) {
       if (!request.tools) {
+        if (opt.cooldown) {
+          const gateway = new GatewayClient({ endpoint: "https://example.invalid", apiKey: "" });
+          gateway._waitCooldown = async () => {
+            cooldowns++;
+            if (opt.cooldown === "policy") readOnly = true;
+            if (opt.cooldown === "model") allowed = false;
+            if (opt.cooldown === "steer") engine.steer("Change units.");
+          };
+          gateway._streamOnce = async () => { reviews.push(request); throw new Error("unexpected send"); };
+          return gateway.reply(request);
+        }
         reviews.push(request);
         pending = reload();
         if (opt.error) throw Object.assign(new Error("uncertain"), { uncertain: true, usage: answer("").usage });
         if (opt.stopReview) engine.stop();
+        if (opt.stopThrow) { engine.stop(); throw new Error("cancelled"); }
+        if (opt.echo) return answer("FINDINGS original in.js");
         if (opt.inject) return answer("CLEAR", [write("other"), call("delegate", assignments[0], "nested")]);
         if (opt.cut) return { ...answer("CLEAR"), finishReason: "length" };
         return { ...answer(request.messages.at(-1).content.includes(saved["out.js"]) &&
@@ -86,13 +101,17 @@ async function scenario(opt) {
           usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 } };
       }
       parents.push(request);
+      if (opt.switch) switched = true;
       if (parents.length === 1 && (opt.small || opt.direct)) return answer("", (opt.small ? ["out.js"] : Object.keys(saved)).map(write));
       if (parents.length === 1 || (parents.length === 2 && opt.repeat)) return batch();
       if (parents.length === 2 && opt.repair) return answer("", assignments[1].paths.map(write));
       return answer("Finished");
     } },
     host: {
-      ...base, save: async c => store.save(c),
+      ...base, save: async c => {
+        if (c.messages.some(m => m.content?.includes(COORDINATION.pending) || m.meta?.summary?.includes("check outstanding"))) savedPending = true;
+        return store.save(c);
+      },
       editScope: paths => {
         const scope = resolveSubagentScope(paths, tools);
         return scope.ok ? scope : null;
@@ -103,7 +122,7 @@ async function scenario(opt) {
         if (name !== "delegate") return tools.run(name, args, ctx);
         let count = 0;
         return runSubagent({
-          args, baseTools: tools, parentChat: chat, parentSignal: ctx.signal, pathLock, pool, onChange: ctx.onChange,
+          args, exactScope: ctx.exactScope, baseTools: tools, parentChat: chat, parentSignal: ctx.signal, pathLock, pool, onChange: ctx.onChange,
           readOnlyNow: () => readOnly, newChat: () => Engine.newChat(), toolModel: "model-a",
           createEngine: ({ subTools, onEvent }) => new Engine({
             settings: () => ({ ...settings(), isSubagent: true }), onEvent,
@@ -123,11 +142,11 @@ async function scenario(opt) {
     },
   });
   try {
-    await engine.ask(chat, opt.small ? "Fix one typo." : task, { coordinate: opt.coordinate, readOnlyTurn: opt.plan,
+    await engine.ask(chat, opt.small ? "Fix one typo." : task, { coordinate: opt.coordinate, readOnlyTurn: opt.plan, context: opt.context,
       typed: opt.forged ? "/coordinate --review " + task : task });
     if (opt.resume) await engine.resume(chat);
-    const again = reload();
-    return { parents, children, reviews, writes, events, chat: again, pending,
+    const again = parents.length ? reload() : chat;
+    return { parents, children, reviews, writes, events, chat: again, pending, savedPending, cooldowns,
       results: again.messages.filter((/** @type {any} */ m) => m.role === "tool") };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
@@ -283,5 +302,137 @@ test("resolved aliases, nested targets, oversized plans and insufficient batch s
   for (const target of ["out.js", "out.js/file"]) {
     assert.equal(prepare(grant, contract, parsed, 55000, paths => ({ ...resolve(paths),
       normalized: paths.map(p => normalizeLockPath(p === "in.js" ? target : p)) })), null);
+  }
+});
+
+test("large selections and escaped attachments refuse before any request, a short context reaches each worker", async () => {
+  for (const context of ["a".repeat(9800), "\n".repeat(4000)]) {
+    const s = await scenario({ coordinate: "review", context });
+    assert.equal(s.parents.length + s.children.length + s.reviews.length, 0);
+    assert.match(s.events.find(e => e.type === "error").message, /shorten the selection or remove attachments/i);
+  }
+  const context = "reference " + "x".repeat(5000);
+  const s = await scenario({ coordinate: "review", context });
+  assert.equal(s.reviews.length, 1);
+  assert.ok(s.children.every(r => r.messages[1].content.includes(context)));
+});
+
+test("invalid contract, missing check and scout proposals are consumed once and repeated refusals end the loop", async () => {
+  for (const opt of [{ contract: "ok" }, { contract: "Contract: return cents as an integer." },
+    { jobs: [{ ...assignments[0], mode: "read" }, assignments[1]] }]) {
+    const s = await scenario({ ...opt, coordinate: "review", repeat: true });
+    assert.equal(s.parents.length, 2);
+    assert.equal(s.children.length + s.reviews.length, 0);
+    assert.match(s.parents[0].messages.at(-1).content, /No scouts/);
+    assert.match(s.results[0].content, /Contract: and Check:/);
+    assert.match(s.events.find(e => e.type === "error").message, /repeated a refused/);
+  }
+});
+
+test("chips reflect actual grant and outcome, plan-only saves never promise a review", async () => {
+  for (const opt of [{ readOnly: true }, { disabled: true }, { nested: true }, { switch: true }, { small: true }]) {
+    const s = await scenario({ ...opt, coordinate: "review" });
+    assert.equal(s.children.length + s.reviews.length, 0);
+    assert.match(s.chat.messages[2].meta.chips[0], /^Direct/);
+  }
+  const plan = await scenario({ coordinate: "plan" });
+  assert.equal(plan.savedPending, false);
+  assert.match(plan.chat.messages[2].meta.chips[0], /plan only/);
+  assert.match(plan.results.at(-1).content, /No extra review requested/);
+  const echoed = await scenario({ coordinate: "review", echo: true });
+  assert.equal(echoed.savedPending, true);
+  assert.match(echoed.chat.messages[2].meta.chips[0], /review findings/);
+  assert.match(echoed.results.at(-1).content, /original in.js/); // reviewer prose is saved
+  assert.doesNotMatch(JSON.stringify(echoed.chat), /original out.js/); // transient snapshot is not
+});
+
+test("review admission is checked after cooldown, and Stop while waiting for a response stays visible", async () => {
+  for (const cooldown of ["policy", "model", "steer"]) {
+    const denied = await scenario({ coordinate: "review", cooldown });
+    assert.equal(denied.cooldowns, 1);
+    assert.equal(denied.reviews.length, 0);
+    assert.match(denied.results.at(-1).meta.summary, /review incomplete/);
+  }
+  for (const opt of [{ stopThrow: true }, { stopReview: true }]) {
+    const s = await scenario({ ...opt, coordinate: "review" });
+    assert.equal(s.reviews.length, 1);
+    assert.match(s.results.at(-1).content, /Review stopped/);
+    assert.match(s.chat.messages[2].meta.chips[0], /stopped/);
+    assert.equal(s.chat.usage.subagentTokens, 4 * 110 + (opt.stopReview ? 520 : 0));
+  }
+});
+
+function planGroup() {
+  const group = prepare({ task, context: "", model: "model-a", review: true }, contract, assignments.map(args => ({ args })),
+    55000, paths => ({ logical: paths.map(normalizeLockPath), normalized: paths.map(normalizeLockPath) }));
+  assert.ok(group);
+  return group;
+}
+const event = (/** @type {string} */ file) => ({ path: file, targets: [file] });
+const worker = (/** @type {any[]} */ changes) => ({ meta: { changes } });
+
+test("moves invalidate both names including uncertain moves, without consuming a review", async () => {
+  for (const uncertain of [true, false]) {
+    const group = planGroup(), a = event("out.js"), b = event("out.txt");
+    const move = { ...b, from: a.path, moved: true, uncertain };
+    const changes = [a, b, move];
+    for (const c of changes) group.record(c, c === move ? undefined : { before: "before", after: "stale" });
+    const ev = group.evidence([worker(changes), worker([])]);
+    assert.deepEqual(ev.samples, []);
+    assert.match(ev.summary, /no recorded edit: "out.js", "out.txt"/);
+    assert.equal(changes.length, 3);
+    let sent = 0;
+    await review(group, ev, new AbortController().signal, async () => "", async () => sent++);
+    assert.equal(sent, 0);
+  }
+});
+
+test("continuous saves span first before to final after, with uncertain saved text marked explicitly", () => {
+  for (const uncertain of [false, true]) {
+    const group = planGroup();
+    const messages = assignments.map(({ paths }) => worker(paths.flatMap(p => {
+      const changes = Array.from({ length: 8 }, (_, i) => ({ ...event(p), uncertain: uncertain && i === 3, after: "hash" }));
+      changes.forEach((c, i) => group.record(c, { before: p + i, after: p + (i + 1) }));
+      return changes;
+    })));
+    const ev = group.evidence(messages);
+    assert.equal(ev.samples.length, 4);
+    assert.equal(ev.incomplete, uncertain);
+    if (uncertain) assert.match(ev.summary, /formatting or concurrent save/);
+    for (const sample of ev.samples) {
+      assert.equal(sample.before, sample.path + "0");
+      assert.equal(sample.after, sample.path + "8");
+      assert.equal(!!sample.uncertain, uncertain);
+    }
+  }
+});
+
+test("widely separated edits include the top and bottom and never hide clipping", () => {
+  const group = planGroup(), change = event("out.js");
+  const body = "\nline".repeat(1000);
+  group.record(change, { before: "a" + body + "b", after: "first" + body + "last" });
+  const ev = group.evidence([worker([change]), worker([])]);
+  assert.match(ev.samples[0].after, /^first/);
+  assert.match(ev.samples[0].afterTail, /last$/);
+  assert.equal(ev.samples[0].afterEndLine, 1001);
+  assert.match(ev.summary, /clipped/);
+});
+
+test("gateway completion variants and formatted verdicts are accepted, blocked and truncated answers never are", async () => {
+  const group = planGroup();
+  const check = (/** @type {string} */ finishReason, /** @type {string} */ content) =>
+    review(group, { summary: "", samples: [{}], incomplete: false }, new AbortController().signal, async () => "",
+      async () => ({ ...answer(content), finishReason }));
+  for (const reason of ["stop", "eos", "end_turn", ""]) {
+    for (const verdict of ["## FINDINGS", "Verdict: FINDINGS", "> **FINDINGS**"]) {
+      assert.equal((await check(reason, verdict)).status, "review findings");
+    }
+    assert.equal((await check(reason, "CLEAR")).status, "review returned");
+    assert.equal((await check(reason, "I think it is CLEAR")).status, "review incomplete");
+  }
+  for (const reason of ["length", "content_filter", "tool_calls", "function_call", "truncated", "max_tokens"]) {
+    const r = await check(reason, "CLEAR");
+    assert.equal(r.status, "review incomplete");
+    assert.doesNotMatch(r.body, /CLEAR/);
   }
 });
