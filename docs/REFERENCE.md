@@ -56,6 +56,14 @@ Expand a worker step to see its report and a bounded list of observed results. A
 
 The panel counts tool calls. One reply can request many calls. Read scouts may use 12 rounds of calls, edit workers 18, with a final answer allowed after the last round. The 240-second timeout includes queue time. Stop cancels queued writes and waits for launched workers to settle. A save already in progress can finish. The Tool worker budget estimates the next prompt against 250,000 cumulative input tokens. Reported usage replaces estimates when available, so the last request can exceed the estimate. Paid workers can cost more than direct reads.
 
+### Coordinating edits
+
+Use `/coordinate <task>` in a writable Tool chat with delegation enabled. Describe the shared requirement and how to check it. For example, ask for the same field rename in a producer, consumer and both sets of tests. The parent can assign one group of 2–3 billed editors to 4–12 distinct files. Small changes can stay direct. A folder change applies to the next turn.
+
+Keep the request and context within 6,000 characters including JSON escaping, selection and attachments. Remove images first. Editors share the plan, so include all requirements in the command. A rejected proposal uses the one opportunity to coordinate. Resume continues directly.
+
+Use `/coordinate --review <task>` to allow **one extra billed Tool request** on the parent model. It checks the shared plan against bounded excerpts from observed saves, with workspace instructions and rules but no tools or chat history. Expand the last editor step for findings and gaps. Verify clipped, missing or later changes separately.
+
 ## Per-Chat Scratch Folder
 
 - Each chat gets a private, lazily created scratch folder (`globalStorageUri/scratch/<chatId>/`, or under `solder.scratchFolder` / Group Policy `ScratchFolder` for AppLocker PCs).
@@ -100,6 +108,7 @@ The panel counts tool calls. One reply can request many calls. Read scouts may u
 | `/effort [low\|medium\|high\|xhigh]` | Set thinking effort for the current chat |
 | `/plan [task]` | Turn-scoped read-only planning pass (keeps Tool prompt cache warm) |
 | `/review [fork] [base]` | Read-only change review (optional `fork` and git `base` ref such as `main`) |
+| `/coordinate [--review] <task>` | Share one edit plan across distinct files. Only `--review` permits an additional billed check. |
 | `/skill [topic]` | Save a reusable skill from the chat or open the new-skill form |
 | `/settings [tab]` | Open Settings (`connection`, `docs`, `skills`, `rules`, `advanced`) |
 | `/projects` | Open the Projects view |
