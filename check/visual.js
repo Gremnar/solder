@@ -39,6 +39,8 @@ function pixel(bytes, x = 0, y = 0) {
 exports.run = async () => {
   log("=== visual");
   let panel;
+  const cfg = vscode.workspace.getConfiguration("solder");
+  const prior = ["readOnly", "promptCaching"].map(key => [key, cfg.inspect(key)?.globalValue]);
   try {
     const ext = vscode.extensions.getExtension("gremnar.solder");
     await ext.activate();
@@ -46,7 +48,6 @@ exports.run = async () => {
     const root = ext.extensionPath;
     const { SolderPanel } = require(path.join(root, "src/panel.js"));
     const { routeKey } = require(path.join(root, "src/visual.js"));
-    const cfg = vscode.workspace.getConfiguration("solder");
     await cfg.update("readOnly", false, vscode.ConfigurationTarget.Global);
     await cfg.update("promptCaching", "on", vscode.ConfigurationTarget.Global);
     panel = new SolderPanel({
@@ -299,6 +300,7 @@ exports.run = async () => {
   } catch (error) { log("!!! " + error.stack); }
   finally {
     panel?.preview.dispose();
+    for (const [key, value] of prior) await cfg.update(key, value, vscode.ConfigurationTarget.Global);
     log("=== end");
   }
 };

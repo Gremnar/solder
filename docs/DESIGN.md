@@ -158,6 +158,14 @@ The prompt is in `src/prompt.js` (`RULES`). It's about 450 tokens before `AGENTS
 
 `src/export-guard.js` protects both project export modes. A listed project may contain the extension's storage even when the current workspace doesn't. Before walking the project, resolve the global storage, workspace storage and scratch folders. Prune those directories by filesystem identity. Reject projects or ZIP destinations inside them and skip links, including hard-linked files. Check open file identity before reading and revalidate the roots before publishing the ZIP. This protects sent history independently of whether a saved note still exists.
 
+## Static Preview and composer admission
+
+Live Preview can stage selected text. Static Preview renders one saved local HTML or SVG source on an isolated 1024 × 768 canvas with page scripts and network access disabled. A selection adds a removable text chip. Only explicit inspection consent and a matching composer submission authorize the full frame. A writable parent can recheck the same saved file after an edit batch, up to four frames total. The run owns the in-memory image map. Only labels remain in history, and historical estimates account for missing-image text. Ordinary images keep their file-backed behavior.
+
+The composer identifies the source chat, submission and visible Preview chips. The host checks route and policy after waits, including retries. Coordinated editing accepts text selections and excludes images. The shared plan omits parent Undo notices and scratch metadata. A pending personal note remains separate from commands and steering. For an explicit Send combining a note and inspection, the note receipt alone settles the draft. Dispatch moves ownership of the prepared chat to both the run and the inspection. A failed admission retires the spent image grant and preserves the text.
+
+Edit returns text and ordinary attachments to the source chat even across navigation. An acknowledged handoff prevents replay after a webview reload. A short receipt history handles delayed composer outcomes. When the extension host restarts without an outcome, the user must check history before resending a recovered draft.
+
 ## Personal project knowledge
 
 Saved decisions and findings belong to the user, like chats. They never become project rules or skills. `src/knowledge.js` keeps them in `knowledge.sqlite` under extension global storage. The database requires Node's built-in SQLite and opens only on a knowledge action. A single conditional statement checks the previous revision on edit or forget. A revision includes a random component and a content hash. A conflict requires reopening the picker. SQLite secure deletion is enabled, with no guarantee about filesystem snapshots or backups.
