@@ -127,8 +127,9 @@ const PASTE_UNASKED = "Paste, and don't ask again in this chat";
 /** Messages from the panel that act on the open chat: it's brought up to date first (see syncChat). */
 const ON_THE_CHAT = new Set(["send", "starter", "command", "chatAction", "moveChatProject", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
   "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "attachTerminal", "terminalAction", "previewAction", "folder", "clearFolder"]);
+const CHANGE_ACTION = new Set(["undo", "undoTask", "review", "reviewTask"]);
 /** Of those, the ones that name a message or a step by its place in the chat. */
-const BY_PLACE = new Set(["editMessage", "deleteMessage", "undo", "undoTask", "review", "reviewTask"]);
+const BY_PLACE = new Set(["editMessage", "deleteMessage", ...CHANGE_ACTION]);
 const MAX_SELECTION_CHARS = 12_000;
 const SHOWN_OUTPUT_CHARS = 6_000;
 /** Cached display label/path per immutable tool-call object so rebuilding `items()` skips repeated JSON.parse calls. @type {WeakMap<any, {label: string, path: string}>} */
@@ -2857,6 +2858,16 @@ class SolderPanel {
       }
       // Something picked by its place in a chat that has just changed under it: shown as it is now, to pick again.
       if (synced === "changed" && BY_PLACE.has(message.type)) { this.post(); return; }
+      if (CHANGE_ACTION.has(message.type)) {
+        // A click may arrive after navigation or a focus refresh. Call IDs are local
+        // to a provider response and can be reused, even within one chat.
+        if (message.chatId !== this.chat.id || message.itemsKey !== this.itemsKey() ||
+            !Number.isSafeInteger(message.at) || message.at < 0) { this.post(); return; }
+        const target = this.chat.messages[message.at];
+        if (message.type.endsWith("Task")) {
+          if (target?.role !== "user" || target.meta?.resume) return;
+        } else if (target?.role !== "tool" || !message.id || target.tool_call_id !== message.id) return;
+      }
     }
     switch (message.type) {
       case "ready":
@@ -2873,6 +2884,10 @@ class SolderPanel {
       case "draftReceived":
         if (message.chatId && this.draftReplies?.get(message.receipt)?.chatId === message.chatId)
           this.draftReplies.delete(message.receipt);
+        return;
+      case "refreshTranscript":
+        this._postedItems = null;
+        this.post();
         return;
       case "loadEarlier":
         this._itemsExtra = message.all ? Infinity : (this._itemsExtra === Infinity ? Infinity : this._itemsExtra + TRANSCRIPT_STEP);
@@ -3109,11 +3124,11 @@ class SolderPanel {
       case "effort":
         if (policy.locked("effort")) { vscode.window.showInformationMessage("Your organization sets the effort Solder uses."); return; }
         this.chat.effort = effortOf(message.level); this.post(); await this.store.save(this.chat); return;
-      case "undo": return this.undo(message.id);
-      case "undoTask": return this.undoTask(Number(message.at));
-      case "reviewTask": return this.reviewTask(Number(message.at));
+      case "undo": return this.undo(message.id, message.at, this.undoGuard(message));
+      case "undoTask": return this.undoTask(message.at, this.undoGuard(message));
+      case "reviewTask": return this.reviewTask(message.at);
       case "review": {
-        const toolMsg = this.chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === message.id);
+        const toolMsg = this.chat.messages[message.at];
         const list = this.messageChanges(toolMsg);
         if (Array.isArray(toolMsg?.meta?.changes)) {
           const entries = netChanges(list.map((entry) => entry.change));
@@ -3952,22 +3967,33 @@ class SolderPanel {
     return [];
   }
 
-  /** @param {string} id */
-  async undo(id) {
+  /** Recheck after confirmation and any wait for the first file lock. @param {any} message */
+  undoGuard(message) {
+    const chat = this.chat;
+    return () => {
+      if (this.chat === chat && !this.isChatBusy(chat.id) && this.syncChat() === "same" &&
+          this.itemsKey() === message.itemsKey) return true;
+      this.post();
+      return false;
+    };
+  }
+
+  /** @param {string} id @param {number} [at] @param {() => boolean} [current] */
+  async undo(id, at, current = () => true) {
     const chat = this.chat;
     if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat: undo this once it's done, or press Stop first."); return; }
-    const message = chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id);
-    if (!message || message.meta?.undone) return;
+    const message = at === undefined ? chat.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === id) : chat.messages[at];
+    if (message?.role !== "tool" || message.tool_call_id !== id || message.meta?.undone) return;
     if (Array.isArray(message.meta?.changes)) {
       const items = this.messageChanges(message).reverse();
-      if (items.length) await this.undoEntries(chat, items, "this subagent");
+      if (items.length) await this.undoEntries(chat, items, "this subagent", current);
       return;
     }
     const change = message.meta?.change;
     if (!change) return;
     if (change.removed && change.uncertain && change.backup && fs.existsSync(change.path)) {
       const pick = await vscode.window.showWarningMessage("Removal was interrupted. Restore missing items from the backup to keep surviving files.", "Show backup");
-      if (pick) await this.tools.review(change);
+      if (pick && current()) await this.tools.review(change);
       return;
     }
     const status = this.tools.undoStatus(change);
@@ -3982,12 +4008,17 @@ class SolderPanel {
           : `${change.shown} has changed since this step (later edits or turns will be overwritten). ${change.created || change.copied ? "Undoing will move it to the Recycle Bin." : "You can press Ctrl+Z in the editor afterwards if you change your mind."}`;
       const buttons = reviewable ? ["Undo anyway", "Review diff"] : ["Undo anyway"];
       const pick = await vscode.window.showWarningMessage(`Undo ${change.shown}?`, { modal: true, detail }, ...buttons);
-      if (pick === "Review diff") { await this.tools.review(change); return; }
+      if (pick === "Review diff") { if (current()) await this.tools.review(change); return; }
       if (pick !== "Undo anyway" || this.isChatBusy(chat.id)) return;
       force = true;
     }
     const locks = this.tools.undoLocks(change);
-    await this.pathLock.withPaths(locks, () => this.tools.undo(change, { force, confirmed }));
+    const applied = await this.pathLock.withPaths(locks, async () => {
+      if (!current()) return false;
+      await this.tools.undo(change, { force, confirmed });
+      return true;
+    });
+    if (applied === false) return;
     if (change.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
     message.meta.undone = true;
     this._itemsGen++;
@@ -4010,20 +4041,22 @@ class SolderPanel {
    * asking. Files changed since the task (signed, edited by hand, or edited in later turns) are called out in the
    * warning so you can choose to overwrite them anyway or undo only the unchanged files.
    * @param {number} start the index of the message that began the task
+   * @param {() => boolean} [current]
    */
-  async undoTask(start) {
+  async undoTask(start, current = () => true) {
     const chat = this.chat;
     if (this.isChatBusy(chat.id)) { vscode.window.showInformationMessage("Solder is working in this chat: undo a task's changes once it's done, or press Stop first."); return; }
     const first = chat.messages[start];
     if (!first || first.role !== "user") return;
     const changed = this.taskMessages(start).flatMap((/** @type {any} */ m) => this.messageChanges(m)).reverse();
     if (!changed.length) return;
-    await this.undoEntries(chat, changed, "this task");
+    await this.undoEntries(chat, changed, "this task", current);
   }
 
   /** Prompt once for a newest-first batch of change entries (a task or a multi-file edit subagent) and unwind under `pathLock`.
-   *  @param {any} chat @param {Array<{change: any, summary: string, markUndone: () => void}>} changed @param {string} scopeLabel */
-  async undoEntries(chat, changed, scopeLabel) {
+   *  @param {any} chat @param {Array<{change: any, summary: string, markUndone: () => void}>} changed @param {string} scopeLabel
+   *  @param {() => boolean} [current] */
+  async undoEntries(chat, changed, scopeLabel, current = () => true) {
     // Include earlier uncertain saves in the decision even when a newer edit is clean.
     /** @type {Map<string, {shown: string, status: "" | "signed" | "changed" | "exists"}>} */
     const perFile = new Map();
@@ -4072,7 +4105,9 @@ class SolderPanel {
       const locks = this.tools.undoLocks(change);
       const touched = locks.some((p) => unwound.has(path.resolve(p).toLowerCase()));
       try {
-        await this.pathLock.withPaths(locks, async () => {
+        const applied = await this.pathLock.withPaths(locks, async () => {
+          // Once this batch has started, finish recording its changes on the source chat.
+          if (!done && !current()) return false;
           // A later move or create may just have restored this path. In that
           // case recheck the recorded result, never force a new mismatch.
           let confirmed = force && !touched ? conflicts.get(change) : undefined;
@@ -4080,7 +4115,9 @@ class SolderPanel {
             confirmed = this.tools.undoStamp(change);
           }
           await this.tools.undo(change, { force: confirmed !== undefined, confirmed });
+          return true;
         });
+        if (applied === false) return;
       } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
       for (const p of locks) unwound.add(path.resolve(p).toLowerCase());
       if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});
@@ -4317,6 +4354,12 @@ class SolderPanel {
   /** Lightweight fingerprint for `this.items()` so unchanged composer/menu updates skip rebuilding and IPC-sending the transcript. */
   itemsKey(chat = this.chat) {
     const msgs = chat.messages;
+    // A title-only save can adopt a peer's same-size transcript in place.
+    // Track the actual array without retaining a deleted chat's full history.
+    if (this._itemsSource?.deref() !== msgs) {
+      this._itemsSource = new WeakRef(msgs);
+      this._itemsGen = (this._itemsGen || 0) + 1;
+    }
     const last = msgs.length ? msgs[msgs.length - 1] : null;
     const run = this.runs.get(chat.id);
     const lastLen = typeof last?.content === "string" ? last.content.length : 0;
@@ -4519,7 +4562,7 @@ class SolderPanel {
         const meta = message.meta || {};
         const subChanges = Array.isArray(meta.changes) ? meta.changes : null;
         const subRemaining = subChanges ? subChanges.filter((/** @type {any} */ c) => c?.path && !c.undone).length : 0;
-        Object.assign(step, { pending: false, summary: meta.summary, failed: !!meta.failed,
+        Object.assign(step, { at: index, pending: false, summary: meta.summary, failed: !!meta.failed,
           hasOutput: !!message.content,
           change: !!(meta.change || (subChanges && subChanges.length)),
           changeCount: subChanges ? subRemaining : (meta.change && !meta.undone ? 1 : 0),
