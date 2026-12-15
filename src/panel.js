@@ -2701,8 +2701,35 @@ class SolderPanel {
     return false;
   }
 
+  /** @param {vscode.WebviewView} view @param {any} payload */
+  async tryPost(view, payload) {
+    try { if (await view.webview.postMessage(payload) !== false) return true; }
+    catch { /* disposed view or failed delivery */ }
+    if (payload.type === "state" && this.view === view) this._postedItems = null;
+    return false;
+  }
+
+  /** Retry only delivery, never the submission. Rebuild state so the cached
+   * outcome travels with the current chips, chat and transcript.
+   * @param {any} receipt */
+  async postReceipt(receipt) {
+    const view = this.view;
+    if (!view || await this.tryPost(view, receipt)) return;
+    for (const delay of [10, 80]) {
+      await new Promise(resolve => setTimeout(resolve, delay));
+      if (view !== this.view || view.visible === false) return; // ready or visibility replays state
+      try { if (await this.post() !== false) return; }
+      catch { /* leave the result for the next refresh */ }
+    }
+  }
+
   /** @param {any} message */
   async onMessage(message) {
+    if (message.type === "send" && message.knowledge) {
+      const existing = this.noteReceipts.get(message.knowledge);
+      if (existing) return this.postReceipt({ type: "noteResult", ...existing });
+      if (this.runs.get(message.chatId)?.note?.handle === message.knowledge) return;
+    }
     if (ON_THE_CHAT.has(message.type)) {
       // What another window did to this chat since, before anything is done to it here.
       const synced = this.syncChat();
@@ -3564,7 +3591,7 @@ class SolderPanel {
     const result = { chatId, handle, sent, target };
     this.noteReceipts.set(handle, result);
     if (this.noteReceipts.size > 32) this.noteReceipts.delete([...this.noteReceipts.keys()][0]);
-    this.view?.webview.postMessage({ type: "noteResult", ...result });
+    void this.postReceipt({ type: "noteResult", ...result });
   }
 
   /** @param {any} message @param {string} reason */
@@ -4292,7 +4319,7 @@ class SolderPanel {
     const run = this.runs.get(chat.id) ?? null;
     const itemsHidden = itemsPayload ? itemsPayload.hidden : (this._postedItems?.hidden ?? 0);
     const noteChip = this.knowledge.pending.get(chat.id)?.chip;
-    this.view.webview.postMessage({
+    return this.tryPost(this.view, {
       type: "state",
       chat: { id: chat.id, title: chat.title, ...(itemsPayload ? { items: itemsPayload.slice } : {}), itemsHidden, itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
         context: u.context || 0, compactAt: settings.compactAt, cachedPct, cachedTokens: u.cached || 0, cacheSaved },

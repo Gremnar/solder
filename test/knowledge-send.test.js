@@ -36,6 +36,55 @@ const { SolderPanel } = require("../src/panel.js");
 /** @type {any} */ (Module)._load = load;
 
 const marker = "private-finding-725";
+
+/** Real state construction, no transport. */
+function receiptPanel() {
+  const chat = { ...Engine.newChat(), model: "model-a" };
+  const posted = /** @type {any[]} */ ([]);
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    chat, runs: new Map(), noteReceipts: new Map(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(),
+    view: { visible: true, webview: { postMessage(/** @type {any} */ m) { posted.push(m); return false; } } },
+    knowledge: { pending: new Map() }, setup: {}, settingsScreen: {}, projects: { paths: () => [] },
+    tools: { root: () => "synthetic" }, models: [], _itemsCache: {}, settings: () => ({ model: "model-a", compactAt: 100000 }),
+    updateStatusBar() {}, itemsKey: () => "1", items: () => ({ items: [] }), scopedChats: () => [],
+    projectsState: () => null, elsewhere: () => null, pet: () => null,
+    send() { assert.fail("delivery must never resend"); },
+  });
+  return { panel, chatId: chat.id, posted };
+}
+
+for (const sent of [false, true]) test("lost note result replays the current state without a second Send, sent " + sent, async t => {
+  const { panel, chatId, posted } = receiptPanel();
+  const delivery = t.mock.method(panel, "postReceipt");
+  const handle = "note";
+  panel.view.webview.postMessage = (/** @type {any} */ m) => {
+    posted.push(m);
+    if (posted.length === 1) return Promise.reject(new Error("lost result"));
+    return Promise.resolve(posted.length > 2);
+  };
+  panel.noteResult(chatId, handle, sent);
+  panel.knowledge.pending.set(chatId, { chip: { id: "new" } });
+  await delivery.mock.calls[0].result;
+  assert.deepEqual(posted.map(m => m.type), ["noteResult", "state", "state"]);
+  assert.deepEqual(posted[2].noteReceipts, [{ chatId, handle, sent, target: chatId }]);
+  assert.equal(posted[2].attachments[0].id, "new");
+  assert.deepEqual(posted[2].chat.items, [], "retry includes items lost with the first state");
+  await panel.onMessage({ type: "send", knowledge: handle, chatId });
+  assert.equal(posted.length, 4);
+  assert.deepEqual(posted[3], posted[0]);
+});
+
+test("receipt recovery stops after two failed state posts or a view change", async () => {
+  for (const mode of ["offline", "hidden", "replaced"]) {
+    const { panel, posted } = receiptPanel();
+    const result = panel.postReceipt({ type: "noteResult" });
+    if (mode === "hidden") panel.view.visible = false;
+    if (mode === "replaced") panel.view = { ...panel.view };
+    await result;
+    assert.equal(posted.length, mode === "offline" ? 3 : 1);
+  }
+});
+
 /** @param {import("node:test").TestContext} t @param {boolean} assist */
 async function setup(t, assist, inProject = false, profile = "store") {
   endpoint = base;
