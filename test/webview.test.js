@@ -724,6 +724,19 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   onMessage({ data: { type: "restore", chatId: "c10", text: "earlier" } });
   assert.equal(box.value, "new input");
   assert.equal(compose.saved.drafts.c10, "earlier\n\nother chat");
+  const edit = { type: "editText", chatId: "c10", receipt: "edit1", text: "previous question" };
+  onMessage({ data: edit });
+  onMessage({ data: edit });
+  assert.equal(posted.at(-1).type, "draftReceived");
+  assert.equal(posted.at(-1).receipt, edit.receipt);
+  assert.equal(box.value, "new input");
+  onMessage({ data: other });
+  assert.equal(box.value, "previous question\n\nearlier\n\nother chat");
+  box.value = "typed during save";
+  compose.change();
+  onMessage({ data: { ...edit, receipt: "edit2", text: "edited" } });
+  assert.equal(box.value, "edited\n\ntyped during save");
+  assert.equal(compose.saved.draft, box.value);
 });
 
 test("live preview UX: HTML/SVG code blocks get Preview, localhost links route to Integrated Browser, composerBarHtml shows Preview errors & Open localhost", () => {
