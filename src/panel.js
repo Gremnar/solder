@@ -634,6 +634,9 @@ class SolderPanel {
       if (run.chat?.messages.length) this.draftChats?.delete(run.id);
       this.runs.delete(run.id, run);
       if (this.chat?.id === run.id) this._clearLiveTimer();
+      // Wait for Send's rejection handler to recover drafts and reconcile
+      // peer deletion before a deferred title can start a save.
+      if (run.note && !run.note.sent) Promise.resolve(run.completion).then(run.note.releaseTitles, run.note.releaseTitles);
       this.post();
     }
   }
@@ -774,9 +777,13 @@ class SolderPanel {
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       updateTitle: async (/** @type {string} */ id, /** @type {(chat: any, current: () => boolean) => Promise<void>} */ apply) => {
+        let note = this.runs.get(id)?.note;
+        while (note && !note.sent) {
+          await note.outcome;
+          note = this.runs.get(id)?.note;
+        }
         const target = this.chatById(id);
         if (!target) return;
-        const note = this.runs.get(id)?.note;
         const saved = apply(target, () => this.store.held(id) === target);
         if (note?.chat === target) note.titleSave = saved;
         await saved;
@@ -4202,7 +4209,7 @@ class SolderPanel {
     if (knowledge) run.note = new KnowledgeSend(this, run, message, knowledge);
     else this.attachments = [];
     this.errors.delete(chat.id);
-    this.executeRun(run, () => run.engine.ask(run.note?.chat || chat, text, { context, chips, attachments: kept,
+    run.completion = this.executeRun(run, () => run.engine.ask(run.note?.chat || chat, text, { context, chips, attachments: kept,
       ...(coordinate ? { coordinate, coordinationContext } : {}),
       ...(knowledge ? { personalNote: true } : {}),
       ...(scratch ? { scratch } : {}),

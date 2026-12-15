@@ -29,6 +29,11 @@ class KnowledgeSend {
     this.recipient = note.recipient;
     this.binding = note.binding;
     this.sent = false;
+    // An earlier naming reply must not mutate the original during preflight.
+    // Resume on dispatch, or after the rejected draft has been recovered.
+    /** @type {() => void} */
+    this.releaseTitles = () => {};
+    this.outcome = new Promise(resolve => { this.releaseTitles = () => resolve(undefined); });
     /** @type {Promise<void> | undefined} */
     this.titleSave = undefined;
     this.prepared = false;
@@ -81,6 +86,7 @@ class KnowledgeSend {
     panel._itemsGen++;
     this.dispatchSave = panel.store.save(chat);
     this.dispatchSave.catch(() => {}); // Engine also checkpoints every result or error.
+    this.releaseTitles();
     panel.noteResult(chat.id, this.handle, true);
     panel.post();
   }
