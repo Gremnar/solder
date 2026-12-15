@@ -494,7 +494,7 @@ for (const earlier of [false, true]) {
     assert.equal(writes.at(-1).accepted, false);
     await f.send();
     assert.deepEqual(images(f.requests.at(-1)), [url(green)]);
-    assert.ok(!panel.emptyEdits?.has(chat.id));
+    assert.ok(!panel.draftChats?.has(chat.id));
   });
 
   test("Edit save failure leaves the source turn intact and active tools alone, earlier history " + earlier, async t => {

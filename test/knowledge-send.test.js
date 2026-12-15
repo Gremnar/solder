@@ -552,3 +552,171 @@ test("the panel refuses a project or destination inside storage without replacin
   assert.match(panel.projectsView.notice, /outside Solder's private storage/);
   assert.equal(store.text(chat.id), history);
 });
+
+// The composer sends presence only. The real bridge handles switches and restores.
+const { composer } = require("./composer.js");
+
+/** @param {import("node:test").TestContext} t */
+async function navigation(t) {
+  const f = await setup(t, false);
+  f.store.homes = () => [f.chat.home];
+  f.store.homeOf = () => f.chat.home;
+  const other = Engine.newChat();
+  other.messages.push({ role: "user", content: "neighbor" });
+  await f.store.save(other);
+  const c = composer(f.panel);
+  const listed = (/** @type {string} */ id) => f.panel.scopedChats().find((/** @type {any} */ item) => item.id === id);
+  return { ...f, c, listed, neighbor: other.id };
+}
+
+test("draft navigation keeps text and chip-only chats reachable without writing history", async t => {
+  const { panel, c, listed, neighbor, store, sent } = await navigation(t);
+  await c.open();
+  const fresh = panel.chat.id;
+  await c.type("unsent text");
+  await c.open(neighbor);
+  assert.equal(c.input.value, "");
+  assert.match(listed(fresh).title, /Draft/);
+  assert.doesNotMatch(JSON.stringify([c.posted, listed(fresh)]), /unsent text/);
+  await c.type("separate");
+  await c.open(fresh);
+  assert.equal(c.input.value, "unsent text");
+  await c.type("");
+  panel.attachPaste("only chip");
+  await c.open(neighbor);
+  assert.equal(c.input.value, "separate");
+  assert.ok(listed(fresh));
+  await c.open(fresh);
+  panel.removeAttachment(panel.attachments[0].id);
+  for (let i = 0; i < 6; i++) await c.open();
+  assert.ok(!listed(fresh) && !store.text(fresh));
+  assert.equal(panel.draftChats.size, 0);
+  assert.ok(panel.drafts.size <= 1);
+  assert.equal(sent.length, 0);
+});
+
+test("draft navigation preserves a Delete of the last turn, then retires an empty draft", async t => {
+  const { panel, chat, c, listed, neighbor, store, sent } = await navigation(t);
+  t.mock.method(api.window, "showWarningMessage", async () => "Delete");
+  await c.type("remaining");
+  panel.attachPaste("keep this");
+  await panel.onMessage({ type: "deleteMessage", chatId: chat.id, index: 0 });
+  await c.open(neighbor);
+  assert.ok(listed(chat.id) && !store.text(chat.id));
+  assert.equal(c.input.value, "");
+  await c.open(chat.id);
+  assert.equal(c.input.value, "remaining");
+  assert.equal(panel.attachments[0].text, "keep this");
+  await c.type("");
+  panel.removeAttachment(panel.attachments[0].id);
+  assert.ok(listed(chat.id), "the pending note alone keeps it listed");
+  panel.removeAttachment(panel.knowledge.pending.get(chat.id).chip.id);
+  await c.open(neighbor);
+  assert.ok(!listed(chat.id));
+  assert.equal(sent.length, 0);
+});
+
+for (const note of [true, false]) for (const sending of [true, false]) {
+  test("draft navigation after peer deletion, note " + note + ", sending " + sending, async t => {
+    const { panel, c, handle, chat, other, neighbor, listed, store, sent } = await navigation(t);
+    if (!note) panel.removeAttachment(handle);
+    panel.attachPaste("my chip");
+    await c.type("recover me");
+    const submit = sending ? c.click() : null;
+    if (sending) await c.type("later typing");
+    assert.ok(other.remove(chat.id));
+    if (sending) await panel.onMessage(submit);
+    else { assert.equal(panel.syncChat(), "gone"); c.sync(); }
+    await c.flush();
+    const id = panel.chat.id;
+    assert.notEqual(id, neighbor);
+    assert.notEqual(id, chat.id);
+    await c.open(neighbor);
+    assert.equal(c.input.value, "");
+    assert.equal(panel.attachments.length, 0);
+    assert.ok(listed(id) && !listed(chat.id));
+    assert.ok(!store.text(chat.id) && !store.text(id));
+    await c.open(id);
+    assert.match(c.input.value, sending ? /^recover me\n+later typing$/ : /^recover me$/);
+    assert.equal(panel.attachments.length, 1);
+    assert.equal(panel.attachments[0].text, "my chip");
+    assert.equal(panel.knowledge.pending.size, 0);
+    assert.equal(sent.length, 0);
+  });
+}
+
+test("draft navigation recovers a rejected first note Send and type-ahead after switching", async t => {
+  const { c, panel, gateway, ui, note, run, neighbor, listed, store, sent } = await navigation(t);
+  await c.open();
+  const id = panel.chat.id;
+  await ui.actions(ui.choices()[0], note);
+  c.sync();
+  await c.type("question");
+  const paused = Promise.withResolvers(), gate = Promise.withResolvers();
+  gateway._waitCooldown = async () => { paused.resolve(); await gate.promise; };
+  const pending = run(c.click());
+  await paused.promise;
+  await c.type("type-ahead");
+  await c.open(neighbor);
+  const during = listed(id);
+  gate.resolve();
+  await pending;
+  assert.ok(during);
+  await c.flush();
+  assert.equal(c.input.value, "");
+  assert.ok(listed(id) && !store.text(id));
+  await c.open(id);
+  assert.equal(c.input.value, "question\ntype-ahead");
+  assert.ok(!panel.knowledge.pending.has(id));
+  assert.equal(sent.length, 0);
+});
+
+test("draft navigation keeps a late picker on the empty source and drops a cancelled picker", async t => {
+  const { panel, c, chat, listed, neighbor, sent } = await navigation(t);
+  const full = path.join(chat.home, "note.txt");
+  panel.tools.root = () => "";
+  fs.writeFileSync(full, "file content");
+  for (const cancel of [true, false]) {
+    await c.open();
+    const source = panel.chat.id;
+    const picker = Promise.withResolvers();
+    api.window.showOpenDialog = () => picker.promise;
+    t.after(() => { delete api.window.showOpenDialog; });
+    const pending = panel.attachFiles();
+    await c.open(neighbor);
+    picker.resolve(cancel ? undefined : [{ fsPath: full }]);
+    await pending;
+    assert.equal(!!listed(source), !cancel);
+    assert.equal(panel.attachments.length, 0);
+    if (!cancel) {
+      await c.open(source);
+      assert.equal(panel.attachments[0].text, "file content");
+    }
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("draft navigation replays a focus redirect for text alone, exactly once", async t => {
+  const { panel, c, chat, handle, other, neighbor, listed, sent } = await navigation(t);
+  panel.removeAttachment(handle);
+  await c.type("only text");
+  const post = panel.view.webview.postMessage;
+  panel.view.webview.postMessage = () => false;
+  assert.ok(other.remove(chat.id));
+  assert.equal(panel.syncChat(), "gone");
+  const target = panel.chat.id;
+  assert.notEqual(target, neighbor);
+  panel.view.webview.postMessage = post;
+  c.sync();
+  panel.replayDraftReplies();
+  panel.replayDraftReplies();
+  await c.flush();
+  assert.equal(c.input.value, "only text");
+  await c.open(neighbor);
+  assert.ok(listed(target));
+  assert.equal(c.input.value, "");
+  await c.open(target);
+  await c.type("");
+  assert.ok(!listed(target));
+  assert.equal(sent.length, 0);
+});
