@@ -4,6 +4,8 @@
 the Settings screen's actions, editors and tabs, the language services, and the organization policy as the extension
 reads it.
 
+`node check/run.js visual preview` checks Static Preview and Live Preview. The visual check inspects real rendered PNG pixels with a scripted client and runs a parent edit and Undo. It makes no provider requests.
+
 ```
 node check/run.js              every check
 node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, fixes)

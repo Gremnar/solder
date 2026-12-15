@@ -2937,7 +2937,8 @@
       runCommand(typed[1].toLowerCase(), (typed[2] || "").trim());
       return;
     }
-    vscode.postMessage({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
+    vscode.postMessage({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file,
+      ...(state.visualIds?.length ? { chatId: state.chat.id, visualIds: state.visualIds } : {}) });
     replay($("send"), "launch");
     input.value = "";
     stickToBottom = true;

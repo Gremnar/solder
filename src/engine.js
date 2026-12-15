@@ -129,6 +129,7 @@ function estimate(text) {
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   save(chat: Chat): Promise<void>,
+ *   inspectChanges?(changes: any[], signal: AbortSignal): Promise<{content: string, image: any} | null>,
  *   imageUrl?(image: {file: string, name: string}): string | null,
  * }} Host
  *   imageUrl: an image attached to a message (meta.images) as a data URL, or null when it's gone
@@ -587,8 +588,22 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.emit({ type: "done", chat: chat.id, limit: maxRounds, refusedBatch: true });
         return;
       }
+      const firstResult = chat.messages.length;
       await this._batch(chat, assistant, reply.finishReason === "length", maxRounds - rounds, signal, unread);
       if (signal.aborted) throw new Cancelled();
+      if (!assistLane && !settings.isSubagent && this.host.inspectChanges) {
+        const changes = chat.messages.slice(firstResult).flatMap(m => m.meta?.changes ?? (m.meta?.change ? [m.meta.change] : []));
+        const frame = await this.host.inspectChanges(changes, signal);
+        if (signal.aborted) throw new Cancelled();
+        if (frame) {
+          // Only after ALL tool results. An automatic continuation keeps the original turn's
+          // Review, Undo, read-only policy, step limit and compaction boundary.
+          chat.messages.push({ role: "user", content: frame.content,
+            meta: { resume: true, auto: true, typed: frame.image.name, images: [frame.image] } });
+          await this._save(chat);
+          this.emit({ type: "message", chat: chat.id });
+        }
+      }
     }
   }
 
@@ -1100,7 +1115,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let recentTail = "";
       let cutFound = false;
       try {
-        const reply = await this.client.reply({ ...request, onText: (/** @type {string} */ text) => {
+        const reply = await this.client.reply({ ...request, ...(this.host.inspectChanges && !side ? { visualTurn: true } : {}), onText: (/** @type {string} */ text) => {
           shownChunks.push(text);
           shownLen += text.length;
           if (side) return;

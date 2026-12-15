@@ -269,11 +269,11 @@ class GatewayClient {
    * @param {{model: string, messages: Message[], tools?: object[], effort?: "low"|"medium"|"high"|"xhigh",
    *          assist?: boolean, session?: {block: string, fields: Record<string, string>} | null, sessionBlock?: string,
    *          fastFail502?: boolean, stream?: boolean, onText?: (text: string) => void, onCalls?: (calls: any[]) => void,
-   *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal}} request
+   *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal, beforeSend?: () => void}} request
    * @returns {Promise<Reply>}
    */
   async reply({ model, messages, tools, effort, assist = false, session = null, sessionBlock = "", fastFail502 = false, stream = true,
-    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal }) {
+    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal, beforeSend }) {
     if (typeof model !== "string" || !model.trim() || model.length > 500) {
       throw new GatewayError("Choose a model before sending a message.");
     }
@@ -312,6 +312,7 @@ class GatewayClient {
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw new Cancelled();
       await this._waitCooldown(model, onRetry, signal);
+      beforeSend?.();
       try {
         const result = stream ? await this._streamOnce(body, (text) => { streamed = true; onText(text); }, signal, onCalls, block)
           : await this._wholeOnce(body, signal, block);
@@ -389,13 +390,17 @@ class GatewayClient {
     }
   }
 
-  /** The model ids the gateway offers (its /models next to /chat/completions). @param {AbortSignal} [signal] */
-  async models(signal) {
+  /** The model ids the gateway offers (its /models next to /chat/completions).
+   * @param {AbortSignal} [signal] @param {(id: string, record: any) => void} [observe] */
+  async models(signal, observe) {
     const endpoint = this.modelsEndpoint || this.sibling("models", "a models endpoint");
     const { status, headers, text } = await this._request(endpoint, null, signal, 60_000);
     if (status !== 200) throw this._httpFailure(status, headers, text);
     const value = parseJson(text);
     if (!Array.isArray(value.data)) throw new GatewayError("The models list didn't come back as a list.");
+    if (observe) for (const item of value.data) {
+      if (typeof item?.id === "string" && item.id.trim()) observe(item.id.trim(), item);
+    }
     return [...new Set(value.data.map((item) => item && typeof item.id === "string" ? item.id.trim() : "")
       .filter(Boolean))].sort((a, b) => a.localeCompare(b));
   }

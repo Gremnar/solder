@@ -16,6 +16,8 @@ const { bracesBalance } = require("./paste.js");
 const { stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
 const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel, previewChipLabel, formatPreviewErrors } = require("./preview.js");
 const { PreviewHost } = require("./preview-host.js");
+const { VisualPreview, destination, visualRequest, selectionChip } = require("./visual-preview.js");
+const { routeKey, imageSupport, selected, STALE } = require("./visual.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { PathLock, RunRegistry } = require("./runs.js");
 const { SubagentPool, runSubagent } = require("./subagents.js");
@@ -185,7 +187,7 @@ class SolderPanel {
     this.view = null;
     /** @type {any} */
     this.chat = Engine.newChat();
-    /** @type {{id: string, name: string}[]} */
+    /** @type {{id: string, name: string, route?: string, vision?: boolean}[]} */
     this.models = [];
     this.modelsProblem = "";
     /** @type {{ on: boolean, pet: string, corner: boolean } | null} the pet as last set in this window (see pet()) */
@@ -481,7 +483,10 @@ class SolderPanel {
   /** Build an isolated `Engine` instance bound to `run`'s scoped host and event handler. @param {any} run */
   createEngine(run) {
     return new Engine({
-      client: { reply: (/** @type {any} */ request) => this.client().reply(request) },
+      client: { reply: (/** @type {any} */ request) => {
+        const client = this.client();
+        return client.reply(run.visual || run.visualRoute ? visualRequest(this, run, client, request) : request);
+      } },
       host: this.host(run),
       settings: () => this.settings(),
       onEvent: (event) => this.onEvent(event, run),
@@ -529,6 +534,7 @@ class SolderPanel {
     try {
       return await fn(run);
     } finally {
+      if (run.visual) run.visual.running = null;
       this.runs.delete(run.id, run);
       if (this.chat?.id === run.id) this._clearLiveTimer();
       this.post();
@@ -702,7 +708,7 @@ class SolderPanel {
                 bySolder: true,
                 shown,
                 roots: this.previewRootsFor(res.change.path, run?.id),
-                autoOpen: autoPreview() && isFocused,
+                autoOpen: autoPreview() && isFocused && !run?.visual,
               }).catch(() => false),
               new Promise((resolve) => { timer = setTimeout(() => resolve(false), 1500); timer.unref?.(); }),
             ]);
@@ -731,7 +737,15 @@ class SolderPanel {
       settleEdits: (/** @type {string} */ group) => tools.settleEdits(group),
       needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args),
       save: (/** @type {any} */ chat) => this.store.save(chat),
-      imageUrl: (/** @type {any} */ image) => imageUrl(this.imagesFolder(), image?.file),
+      get inspectChanges() { return run?.visual?.inspectChanges.bind(run.visual); },
+      imageUrl: (/** @type {any} */ image) => {
+        if (image?.route) {
+          if (!run || !vscode.workspace.isTrusted) return null;
+          try { if (destination(this, run.chat).route !== image.route) return null; } catch { return null; }
+          run.visualRoute = image.route;
+        }
+        return imageUrl(this.imagesFolder(), image?.file);
+      },
     };
   }
 
@@ -1178,6 +1192,33 @@ class SolderPanel {
     });
   }
 
+  /** @param {string} full */
+  openVisualPreview(full) {
+    try {
+      if (!full || this.isChatBusy()) throw new Error("Open a saved HTML or SVG file with an idle chat first.");
+      this.preview.openVisual(new VisualPreview(this, full, attachmentId, MAX_ATTACHMENTS));
+    } catch (error) { vscode.window.showWarningMessage(/** @type {Error} */ (error).message); }
+  }
+
+  /** Live Preview text only. No image capability or capture permission is conferred. */
+  async addPreviewSelection() {
+    try {
+      const full = this.preview.currentFile();
+      if (!full || this.isChatBusy()) throw new Error("Select text in a local HTML or SVG preview with an idle chat.");
+      const local = new VisualPreview(this, full, attachmentId, MAX_ATTACHMENTS);
+      const { hash } = local.source();
+      const result = await this.preview.selection();
+      const text = selected(result);
+      if (!result || !text) throw new Error("Select text in Live Preview first.");
+      await vscode.commands.executeCommand("solder.chat.focus");
+      if (!result.current() || local.source().hash !== hash || this.isChatBusy()) throw new Error(STALE);
+      if (this.attachments.length >= MAX_ATTACHMENTS) throw new Error("Remove an attachment first.");
+      this.attachments.push(selectionChip(attachmentId(), local.shown, text));
+      this.post();
+      this.focusInput();
+    } catch (error) { vscode.window.showWarningMessage(/** @type {Error} */ (error).message); }
+  }
+
   /**
    * Attach captured Live Preview JS/console errors as a removable chip above the composer (at most one preview chip).
    * @param {{full: string, shown: string, errors: any[]}} info @param {{auto?: boolean}} [options]
@@ -1315,7 +1356,7 @@ class SolderPanel {
     if (edit) {
       // What the message had attached comes back above the box with its words (skipping images on an Assist model).
       const back = (Array.isArray(message.meta?.attachments) ? message.meta.attachments : [])
-        .filter((/** @type {any} */ a) => !(a.kind === "image" && this.onAssistModel()));
+        .filter((/** @type {any} */ a) => !a.visual && !(a.kind === "image" && this.onAssistModel()));
       if (back.length) {
         this.attachments = back.map((/** @type {any} */ a) => ({ ...a, id: attachmentId() }));
         this.post();
@@ -1365,6 +1406,7 @@ class SolderPanel {
    * shown, when nothing runs). An organization that sets the skills leaves no room for a project's. @param {any} chat
    */
   useChat(chat) {
+    if (this.preview?.visual && this.preview.visual.chat !== this.chat) this.preview.close();
     // Active tasks hold their own isolated `WorkspaceTools` clone created by `toolsFor(chat)`, so the root `this.tools`
     // can safely follow whichever chat is open in the panel without moving files out from under a running task.
     this.tools.useFolder(this.folderOf(chat));
@@ -2353,7 +2395,11 @@ class SolderPanel {
       const config = solderSettings();
       // No gateway, or no key for one that needs it: that's setup to do, not a connection problem (a 401).
       if (!config.get("endpoint", "") || await this.setup.needed()) { if (!latest()) return this._modelsListing; this.models = []; this.modelsProblem = "setup"; this.post(); return; }
-      let ids = await this.client().models();
+      const client = this.client();
+      const support = new Map();
+      let ids = await client.models(undefined, (id, record) => {
+        if (support.get(id) !== false) support.set(id, imageSupport(record));
+      });
       if (!latest()) return this._modelsListing;
       const filter = config.get("modelFilter", "");
       if (filter) {
@@ -2365,7 +2411,7 @@ class SolderPanel {
       }
       /** @type {Record<string, string>} */
       const names = config.get("modelNames", {});
-      this.models = ids.map((id) => ({ id, name: names[id] || id }));
+      this.models = ids.map((id) => ({ id, name: names[id] || id, vision: support.get(id), route: routeKey(client.endpoint, id) }));
     } catch (error) {
       if (!latest()) return this._modelsListing;
       this.models = [];
@@ -3438,6 +3484,26 @@ class SolderPanel {
     const chat = this.chat;
     const active = this.runs.get(chat.id) ?? null;
     const restoreText = () => String(message.typed || message.text || "").trim();
+    const marked = this.attachments.filter(a => a.visual);
+    const inspection = marked.find(a => a.kind === "image");
+    const visual = this.preview.visual;
+    if (marked.length || message.visualIds?.length) {
+      try {
+        if (active || message.chatId !== chat.id || !vscode.workspace.isTrusted ||
+            JSON.stringify(message.visualIds) !== JSON.stringify(marked.map(a => a.id))) throw new Error(STALE);
+        const whole = this.inlineAttachments();
+        if (marked.some(a => a.kind !== "image" && !whole.has(a))) throw new Error("Remove a large attachment to include the preview selection.");
+        if (inspection) {
+          if (!visual || this.attachments.filter(a => a.kind === "image").length !== 1) throw new Error(STALE);
+          visual.validate(inspection);
+        }
+      } catch (error) {
+        vscode.window.showWarningMessage(/** @type {Error} */ (error).message);
+        if (message.visualIds?.length && message.chatId === chat.id && restoreText())
+          this.view?.webview.postMessage({ type: "restore", text: restoreText() });
+        return;
+      }
+    }
     if (this.folderMissing(chat)) {
       const typed = restoreText();
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
@@ -3518,6 +3584,7 @@ class SolderPanel {
     }
     for (const part of attached) { parts.push(part.block); chips.push(part.chip); }
     const kept = this.attachments;
+    if (inspection) visual?.start(run);
     this.attachments = [];
     this.errors.delete(chat.id);
     this.executeRun(run, () => run.engine.ask(chat, text, { context: parts.join("\n\n"), chips, attachments: kept,
@@ -3525,7 +3592,8 @@ class SolderPanel {
       ...(message.typed ? { typed: String(message.typed) } : {}),
       ...(message.readOnlyTurn ? { readOnlyTurn: true } : {}),
       ...(message.turnEffort ? { effort: String(message.turnEffort) } : {}),
-      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) })).catch(() => {});
+      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height,
+        ...(a.route ? { route: a.route } : {}) })) })).catch(() => {});
   }
 
   /** The selected text as context for the model, and its chip ("cart.js:12–18"), or null with nothing selected. @param {vscode.TextEditor} editor */
@@ -4123,6 +4191,7 @@ class SolderPanel {
       readOnly: readOnly(), readOnlyLocked: policy.locked("readOnly"),
       // Each chip says what it will cost: about how many tokens when it goes whole (sent again with every step of
       // the task), or that it goes by its path, for the model to read the lines it needs.
+      visualIds: this.attachments.filter(a => a.visual).map(a => a.id),
       attachments: ((whole) => this.attachments.map((a) => a.kind === "image"
         ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, later: IMAGE_TOKENS_LOW, byPath: false }
         : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", preview: a.kind === "preview", failed: !!a.failed,
