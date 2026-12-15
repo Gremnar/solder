@@ -393,6 +393,34 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.equal(elements.get("input").value, "");
   onMessage({ data: baseState({ busy: false }) });
   assert.equal(elements.get("input").value, "/review fork\n\ntype ahead");
+  for (const early of [true, false]) for (const reload of [true, false]) for (const accepted of [false, true]) {
+    const sourceId = "source-" + [early, reload, accepted].join("-");
+    const target = "destination-" + sourceId;
+    onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: sourceId } }) });
+    elements.get("input").value = "  submitted  ";
+    clickSend();
+    const sent = posted.at(-1);
+    const count = posted.filter(m => m.type === "send").length;
+    elements.get("input").value = "new typing";
+    const receipt = { type: "draftResult", chatId: sourceId, draftId: sent.draftId, accepted };
+    const move = { type: "moveDraft", chatId: sourceId, target, receipt: sourceId };
+    const next = baseState({ busy: false, chat: { ...baseState().chat, id: target },
+      submitting: [JSON.stringify([sourceId, sent.draftId])] });
+    onMessage({ data: early ? move : receipt });
+    onMessage({ data: next });
+    if (reload) {
+      vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+      onMessage({ data: next });
+    }
+    onMessage({ data: early ? receipt : move });
+    assert.equal(elements.get("input").value, accepted ? "new typing" : "  submitted  \n\nnew typing");
+    onMessage({ data: move });
+    onMessage({ data: receipt });
+    assert.equal(elements.get("input").value, accepted ? "new typing" : "  submitted  \n\nnew typing");
+    assert.ok(!savedDraft.drafts[sourceId]);
+    assert.equal(posted.filter(m => m.type === "send").length, count);
+  }
+  onMessage({ data: baseState({ busy: false }) });
   elements.get("input").value = "";
   posted.length = 0;
 });
