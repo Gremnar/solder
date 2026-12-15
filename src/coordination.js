@@ -29,9 +29,13 @@ function prepare(grant, contract, parsed, room, resolve) {
   // Require an explicit agreement and a check, without pretending to grade either.
   if (parsed.length < 2 || parsed.length > 3 || !grant.task.trim() || !fits(grant.task, grant.context) || contract.length > 10000
     || parsed.length * MAX_REPORT_CHARS + REPORT_CHARS > room) return null;
-  const body = contract.split(/\bcontract\s*:/i, 2)[1];
-  const [agreement, check] = body?.split(/\b(?:must\s+|checks?\s*:)/i, 2) || [];
-  if (!agreement || agreement.trim().length < 10 || !check || check.trim().length < 5) return null;
+  const body = contract.split(/\bcontract[ \t]*:(?:\*\*)?/i, 2)[1];
+  if (!body) return null;
+  // A labelled check takes precedence. Without one, an inline "must"
+  // clause can state the testable requirement without shortening its subject.
+  const [agreement, check] = body.split(/(?:\*\*)?\bchecks?[ \t]*:(?:\*\*)?/i, 2);
+  const requirement = check ?? /\bmust[ \t]+(.+)/i.exec(agreement)?.[1];
+  if (agreement.trim().length < 10 || !requirement || requirement.trim().length < 5) return null;
   const assignments = [];
   /** @type {Scope[]} */
   const scopes = [];
@@ -196,12 +200,16 @@ async function review(group, evidence, signal, system, send) {
     if (signal.aborted) return stopped;
     if (!reply || deadline.aborted) return blocked;
     const answer = typeof reply.content === "string" ? reply.content.trim() : "";
-    const verdict = /^[#> *\t]*(?:Verdict:[ *\t]*)?(FINDINGS|INCOMPLETE|CLEAR)\b/i.exec(answer)?.[1].toUpperCase();
     const reason = String(reply.finishReason || "").trim().toLowerCase();
     if (!reply.calls?.length && !/length|filter|truncat|limit|max_(output_)?tokens|tool_call|tool_use|function_call|incomplete|error|cancel|safety|blocked/.test(reason) && answer) {
       const clipped = answer.length > 4000;
-      return { status: verdict === "FINDINGS" ? "review findings" :
-        clipped || evidence.incomplete || verdict !== "CLEAR" ? "review incomplete" : "review returned",
+      // Check the entire original reply before clipping. A heading followed
+      // by a caveat or contradictory verdict cannot certify a clean result.
+      const label = answer.replace(/^#{1,6}[ \t]+/, "").replace(/^(?:Verdict:|\*\*Verdict:\*\*)[ \t]+/, "");
+      const clear = /^(?:CLEAR|\*\*CLEAR\*\*)\.?$/.test(label);
+      const findings = /^(?:>[ \t]*)?(?:\*\*)?FINDINGS\b/.test(label);
+      return { status: findings ? "review findings" :
+        !clear || clipped || evidence.incomplete ? "review incomplete" : "review returned",
         body: (clipped ? text.clipped + "\n" : "") + text.result(answer.slice(0, 4000)) };
     }
   } catch { if (signal.aborted) return stopped; /* Never ask again on an ambiguous failure. */ }

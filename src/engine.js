@@ -1042,7 +1042,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
     }
     if (batchDirty) await this._save(chat);
-    if (this.refusedGroups >= 2) throw new Error("The model repeated a refused coordination request. Inspect any changes and continue directly without /coordinate.");
+    if (this.refusedGroups >= 2) throw new Error("Two delegate batches could not run. This turn allows one coordination proposal. Inspect any changes and continue directly without /coordinate.");
   }
 
   /**

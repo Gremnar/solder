@@ -94,6 +94,7 @@ async function scenario(opt) {
         if (opt.stopReview) engine.stop();
         if (opt.stopThrow) { engine.stop(); throw new Error("cancelled"); }
         if (opt.echo) return answer("FINDINGS original in.js");
+        if (opt.verdict) return answer(opt.verdict);
         if (opt.inject) return answer("CLEAR", [write("other"), call("delegate", assignments[0], "nested")]);
         if (opt.cut) return { ...answer("CLEAR"), finishReason: "length" };
         return { ...answer(request.messages.at(-1).content.includes(saved["out.js"]) &&
@@ -103,7 +104,7 @@ async function scenario(opt) {
       parents.push(request);
       if (opt.switch) switched = true;
       if (parents.length === 1 && (opt.small || opt.direct)) return answer("", (opt.small ? ["out.js"] : Object.keys(saved)).map(write));
-      if (parents.length === 1 || (parents.length === 2 && opt.repeat)) return batch();
+      if (parents.length === 1 || (parents.length === 2 && opt.repeat) || opt.alwaysDelegate) return batch();
       if (parents.length === 2 && opt.repair) return answer("", assignments[1].paths.map(write));
       return answer("Finished");
     } },
@@ -319,14 +320,37 @@ test("large selections and escaped attachments refuse before any request, a shor
 
 test("invalid contract, missing check and scout proposals are consumed once and repeated refusals end the loop", async () => {
   for (const opt of [{ contract: "ok" }, { contract: "Contract: return cents as an integer." },
+    { contract: "Contract:   \nCheck: the API must return integer cents." },
+    { contract: "Contract: the API must return integer cents.\nCheck:  " },
     { jobs: [{ ...assignments[0], mode: "read" }, assignments[1]] }]) {
     const s = await scenario({ ...opt, coordinate: "review", repeat: true });
     assert.equal(s.parents.length, 2);
     assert.equal(s.children.length + s.reviews.length, 0);
     assert.match(s.parents[0].messages.at(-1).content, /No scouts/);
     assert.match(s.results[0].content, /Contract: and Check:/);
-    assert.match(s.events.find(e => e.type === "error").message, /repeated a refused/);
+    assert.match(s.events.find(e => e.type === "error").message, /Two delegate batches could not run/);
   }
+});
+
+test("must stays in the contract and two extra batches after success stop without a second group", async () => {
+  const terms = "Contract: the API must return integer cents";
+  for (const proposal of [terms, terms + "\nCheck: examples round trip.", terms + "\r\nChecks: amounts must match."]) {
+    const s = await scenario({ coordinate: "review", contract: proposal, alwaysDelegate: true });
+    assert.deepEqual([s.parents.length, s.children.length, s.reviews.length, s.writes.length], [3, 4, 1, 4]);
+    assert.ok(s.reviews[0].messages[1].content.includes(JSON.stringify(proposal)));
+    assert.match(s.events.find(e => e.type === "error").message, /Two delegate batches could not run/);
+    assert.match(s.chat.messages[2].meta.chips[0], /review findings/);
+  }
+});
+
+test("a clear mismatch stays visible to the parent and in saved history without a clean chip", async () => {
+  const verdict = "Clear mismatch: out.js:1 returns cents but in.js:1 reads totalCents.";
+  const s = await scenario({ coordinate: "review", verdict });
+  assert.equal(s.reviews.length, 1);
+  assert.ok(s.results.at(-1).content.includes(verdict));
+  assert.ok(s.parents[1].messages.at(-1).content.includes(verdict));
+  assert.match(s.results.at(-1).meta.summary, /review incomplete/);
+  assert.match(s.chat.messages[2].meta.chips[0], /review incomplete/);
 });
 
 test("chips reflect actual grant and outcome, plan-only saves never promise a review", async () => {
@@ -420,16 +444,28 @@ test("widely separated edits include the top and bottom and never hide clipping"
 
 test("gateway completion variants and formatted verdicts are accepted, blocked and truncated answers never are", async () => {
   const group = planGroup();
-  const check = (/** @type {string} */ finishReason, /** @type {string} */ content) =>
-    review(group, { summary: "", samples: [{}], incomplete: false }, new AbortController().signal, async () => "",
+  const check = (/** @type {string} */ finishReason, /** @type {string} */ content, incomplete = false) =>
+    review(group, { summary: "", samples: [{}], incomplete }, new AbortController().signal, async () => "",
       async () => ({ ...answer(content), finishReason }));
   for (const reason of ["stop", "eos", "end_turn", ""]) {
     for (const verdict of ["## FINDINGS", "Verdict: FINDINGS", "> **FINDINGS**"]) {
       assert.equal((await check(reason, verdict)).status, "review findings");
     }
-    assert.equal((await check(reason, "CLEAR")).status, "review returned");
-    assert.equal((await check(reason, "I think it is CLEAR")).status, "review incomplete");
+    for (const verdict of ["CLEAR", "CLEAR.", "Verdict: CLEAR", "**Verdict:** CLEAR", "## **CLEAR**"]) {
+      assert.equal((await check(reason, verdict)).status, "review returned", verdict);
+    }
+    for (const verdict of ["clear", "Clear", "Clear mismatch: wrong units", "CLEAR mismatch", "CLEAR but INCOMPLETE",
+      "CLEAR\nFINDINGS: mismatched fields", "Verdict: CLEAR.\r\nINCOMPLETE", "**CLEAR**: missing test",
+      "CLEAR\nThe consumer reads the wrong field.", "INCOMPLETE: missing evidence", "I think it is CLEAR"]) {
+      const r = await check(reason, verdict);
+      assert.equal(r.status, "review incomplete", verdict);
+      assert.ok(r.body.includes(verdict));
+    }
   }
+  assert.equal((await check("stop", "CLEAR", true)).status, "review incomplete");
+  const long = await check("stop", "CLEAR\n" + "x".repeat(4100) + "INCOMPLETE");
+  assert.equal(long.status, "review incomplete");
+  assert.match(long.body, /Answer clipped/);
   for (const reason of ["length", "content_filter", "tool_calls", "function_call", "truncated", "max_tokens"]) {
     const r = await check(reason, "CLEAR");
     assert.equal(r.status, "review incomplete");
