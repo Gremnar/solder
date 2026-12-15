@@ -287,8 +287,12 @@ class WorkspaceTools {
     return change.targets && this.undoPaths(change).some((full, i) => realPath(full) !== change.targets[i]);
   }
 
-  /** @param {any} change */
-  undoStamp(change) { return this.targetStamp(this.undoPaths(change), true, true); }
+  /** Bind a forced move to the displaced entry before the confirmation dialog.
+   * @param {any} change @param {string} [collision] */
+  undoStamp(change, collision = change.moved && !this.redirected(change) ? collisionStamp(change.from) : "") {
+    const stamp = this.targetStamp(this.undoPaths(change), true, true);
+    return change.moved ? JSON.stringify([stamp, collision]) : stamp;
+  }
 
   /** The first workspace folder ("" when none is open). */
   root() {
@@ -2678,11 +2682,12 @@ class WorkspaceTools {
       throw new Error("Removal was interrupted. Existing items were left in place." + note);
     }
     if (this.redirected(change)) throw new Error("The path now points somewhere else. Check the original target before undoing.");
-    const stamp = confirmed ?? this.undoStamp(change);
-    const verify = () => {
-      if (this.redirected(change) || stamp !== this.undoStamp(change)) throw new Error(change.shown + " changed while waiting for Undo. Check it again.");
+    const approved = change.moved ? collisionStamp(change.from) : "";
+    const stamp = confirmed ?? this.undoStamp(change, approved);
+    const verify = (collision = "") => {
+      if (this.redirected(change) || stamp !== this.undoStamp(change, collision)) throw new Error(change.shown + " changed while waiting for Undo. Check it again.");
     };
-    verify();
+    verify(approved);
     const uri = vscode.Uri.file(change.path);
     const status = this.undoStatus(change);
     if (!force && (status === "changed" || status === "signed")) {
@@ -2697,11 +2702,19 @@ class WorkspaceTools {
       const source = realPath(change.path), dest = realPath(change.from);
       const sourceStamp = this.targetStamp([source], true, true);
       let staged = "", stagedStamp = "";
-      const stagedIntact = () => staged && fs.existsSync(staged) && realPath(staged) === staged
-        && (!stagedStamp || this.targetStamp([staged], true, true) === stagedStamp);
+      const stagedIntact = () => staged && approved && realPath(staged) === staged && !this.dirty(staged)
+        && (!stagedStamp || this.targetStamp([staged], true, true) === stagedStamp)
+        && collisionStamp(staged) === approved;
+      // Only the local Undo UI receives this error. No recovery path is added
+      // to chat notes or sent with the next model request.
+      const retained = () => {
+        const shown = this.shown(staged);
+        const where = path.isAbsolute(shown) ? path.basename(staged) + " in the original folder" : shown;
+        return new Error("The files changed while waiting for Undo. Check the displaced item at " + where + " before continuing.");
+      };
       const verifyMove = () => {
         if (realPath(change.path) !== source || realPath(change.from) !== dest || this.redirected(change)
-          || this.targetStamp([source], true, true) !== sourceStamp || fs.existsSync(dest) || this.dirty(dest)
+          || this.targetStamp([source], true, true) !== sourceStamp || !vacant(dest) || this.dirty(dest)
           || (staged && !stagedIntact())) {
           throw new Error(change.shown + " changed while waiting for Undo. Check it again.");
         }
@@ -2709,22 +2722,28 @@ class WorkspaceTools {
       try {
         if (fs.existsSync(dest)) {
           if (!force) throw new Error("Something is already at " + change.fromShown + ". Move it first.");
+          if (!approved || this.dirty(dest)) throw new Error("Cannot verify the item in the way of this move. Move it aside before undoing.");
           staged = dest + ".solder-undo-" + crypto.randomBytes(6).toString("hex");
           await vscode.workspace.fs.rename(vscode.Uri.file(dest), vscode.Uri.file(staged), { overwrite: false });
-          stagedStamp = this.targetStamp([staged], true, true);
+          // Rename changes the path and can change ctime. Check the original
+          // identity and contents before trusting any post-rename metadata.
           verifyMove();
+          stagedStamp = this.targetStamp([staged], true, true);
         }
         await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(dest)));
         verifyMove();
         await vscode.workspace.fs.rename(vscode.Uri.file(source), vscode.Uri.file(dest), { overwrite: false });
       } catch (error) {
-        if (stagedIntact() && !fs.existsSync(dest) && realPath(dest) === dest) {
+        if (stagedIntact() && vacant(dest) && !this.dirty(dest) && realPath(dest) === dest) {
           await vscode.workspace.fs.rename(vscode.Uri.file(staged), vscode.Uri.file(dest), { overwrite: false }).catch(() => {});
         }
+        if (staged && !vacant(staged)) throw retained();
         throw error;
       }
-      if (stagedIntact()) {
-        await vscode.workspace.fs.delete(vscode.Uri.file(staged), { recursive: true, useTrash: true }).catch(() => {});
+      if (staged) {
+        if (!stagedIntact()) throw retained();
+        try { await vscode.workspace.fs.delete(vscode.Uri.file(staged), { recursive: true, useTrash: true }); }
+        catch { throw retained(); }
       }
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
@@ -3444,7 +3463,41 @@ function shownInEditor(full) {
   }));
 }
 
-/** A file's time and size, to tell later whether it changed. @param {string} full */
+/** A dangling link or an unreadable entry is not a safe rollback destination. @param {string} full */
+function vacant(full) {
+  try { fs.lstatSync(full); return false; }
+  catch (error) { return /** @type {any} */ (error).code === "ENOENT"; }
+}
+
+/** A bounded fingerprint that survives a rename but not an atomic replacement
+ * or a write through an open handle. An empty result never authorizes Trash.
+ * @param {string} full */
+function collisionStamp(full) {
+  const digest = crypto.createHash("sha256");
+  let remaining = 5 * 1024 * 1024, entries = 0;
+  /** @param {string} at @param {string} relative @returns {boolean} */
+  const visit = (at, relative) => {
+    if (++entries > 1024) return false;
+    const st = fs.lstatSync(at, { bigint: true });
+    if (!st.ino || (!st.isFile() && !st.isDirectory())) return false;
+    const id = [relative, String(st.dev), String(st.ino)];
+    if (st.isDirectory()) {
+      digest.update(JSON.stringify([...id, "directory"]));
+      for (const name of fs.readdirSync(at).sort()) {
+        if (!visit(path.join(at, name), path.join(relative, name))) return false;
+      }
+    } else {
+      remaining -= Number(st.size);
+      if (remaining < 0) return false;
+      digest.update(JSON.stringify([...id, hashBytes(fs.readFileSync(at))]));
+    }
+    const after = fs.lstatSync(at, { bigint: true });
+    return st.dev === after.dev && st.ino === after.ino && st.ctimeNs === after.ctimeNs && st.size === after.size;
+  };
+  try { return visit(full, "") ? digest.digest("hex") : ""; }
+  catch { return ""; }
+}
+
 /** A folder's whole tree as one stamp: every file's path, size and time, so any change in it shows. @param {string} full */
 function treeStamp(full, metadataOnly = false) {
   const parts = [];

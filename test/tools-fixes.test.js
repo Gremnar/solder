@@ -1222,3 +1222,126 @@ test("move refuses a destination junction redirected while preparing the parent"
     assert.equal(fs.readFileSync(path.join(top, "x"), "utf8"), "original");
   } finally { api.createDirectory = createDirectory; done(); }
 });
+
+test("forced move Undo only trashes the exact collision confirmed in the panel", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { ChatStore } = require("../src/store.js");
+  for (const race of ["normal", "replace", "same-bytes", "open-handle", "late", "arrival", "during-return", "unverified"]) {
+    const { top, tools, done } = workspace("forced");
+    const api = vscodeStub.workspace.fs, { createDirectory, rename, delete: remove } = api, window = vscodeStub.window;
+    let fd, staged = "", prompts = 0;
+    try {
+      const x = path.join(top, "x"), y = path.join(top, "y");
+      fs.writeFileSync(x, "original");
+      const { change } = await tools.moveItem({ from: "x", to: "y" }, chat);
+      const item = { role: "tool", tool_call_id: "t", content: "moved", meta: { change, summary: "moved", undone: false } };
+      const store = new ChatStore(path.join(top, ".store"));
+      const current = { ...chat, messages: [{ role: "user", content: "move" }, item], notes: undefined };
+      await store.save(current);
+      const panel = Object.assign(Object.create(SolderPanel.prototype), {
+        chat: current, tools, store, pathLock: new PathLock(), isChatBusy: () => false, post() {},
+        preview: { onFileChanged: async () => {} },
+      });
+      const approved = "approved", edit = "new text";
+      fs.writeFileSync(x, approved);
+      if (race === "unverified") fs.truncateSync(x, 5 * 1024 * 1024 + 1);
+      if (race === "open-handle") fd = fs.openSync(x, "r+");
+      const originalId = fs.statSync(x, { bigint: true }).ino;
+      const trash = [];
+      vscodeStub.window = { showWarningMessage: async (_msg, options) => {
+        prompts++;
+        assert.match(options.detail, /Recycle Bin/);
+        return "Undo anyway";
+      } };
+      api.rename = async (from, to) => {
+        if (from.fsPath === x && (race === "replace" || race === "same-bytes")) {
+          const tmp = path.join(top, "save");
+          fs.writeFileSync(tmp, race === "replace" ? edit : approved);
+          fs.renameSync(tmp, x);
+          assert.notEqual(fs.statSync(x, { bigint: true }).ino, originalId);
+        }
+        assert.ok(!fs.existsSync(to.fsPath), "a later arrival must not be overwritten");
+        await rename(from, to);
+        if (from.fsPath === x) {
+          staged = to.fsPath;
+          if (fd !== undefined) fs.writeSync(fd, edit, 0, "utf8");
+          if (race === "arrival") fs.writeFileSync(x, "unrelated");
+        } else if (from.fsPath === y && race === "during-return") fs.writeFileSync(staged, edit);
+      };
+      api.createDirectory = async (uri) => {
+        await createDirectory(uri);
+        if (race === "late") fs.writeFileSync(staged, edit);
+      };
+      api.delete = async (uri, options) => {
+        assert.equal(options.useTrash, true);
+        trash.push(fs.readFileSync(uri.fsPath, "utf8"));
+        fs.renameSync(uri.fsPath, path.join(top, "bin"));
+      };
+      if (race === "normal") {
+        await panel.undo("t");
+        assert.equal(fs.readFileSync(x, "utf8"), "original");
+        assert.deepEqual(trash, [approved]);
+      } else {
+        await assert.rejects(panel.undo("t"), (error) => {
+          const message = String(error);
+          assert.ok(!message.includes(top), message);
+          if (race === "unverified") assert.match(message, /Cannot verify/);
+          else assert.ok(staged && message.includes(path.basename(staged)), message);
+          return true;
+        });
+        assert.deepEqual(trash, []);
+        assert.equal(fs.readFileSync(race === "during-return" ? x : y, "utf8"), "original");
+        if (race === "arrival") assert.equal(fs.readFileSync(x, "utf8"), "unrelated");
+        if (race === "unverified") {
+          assert.equal(staged, "");
+          assert.equal(fs.statSync(x).size, 5 * 1024 * 1024 + 1);
+        } else {
+          assert.equal(fs.readFileSync(staged, "utf8"), ["arrival", "same-bytes"].includes(race) ? approved : edit);
+        }
+        assert.equal(current.notes, undefined, "recovery locations stay out of the next model request");
+      }
+      assert.equal(prompts, 1);
+      assert.equal(!!item.meta.undone, race === "normal");
+      assert.equal(!!new ChatStore(path.join(top, ".store")).load(chat.id).messages[1].meta.undone, race === "normal");
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+      Object.assign(api, { createDirectory, rename, delete: remove });
+      vscodeStub.window = window;
+      done();
+    }
+  }
+});
+
+test("forced directory collision tolerates a rename but detects a nested edit", async () => {
+  for (const edit of [false, true]) {
+    const { top, tools, done } = workspace("staged-folder");
+    const api = vscodeStub.workspace.fs, { rename } = api;
+    try {
+      const x = path.join(top, "x"), y = path.join(top, "y");
+      fs.writeFileSync(x, "moved");
+      const { change } = await tools.moveItem({ from: "x", to: "y" }, chat);
+      fs.mkdirSync(x);
+      fs.writeFileSync(path.join(x, "child"), "before");
+      const confirmed = tools.undoStamp(change);
+      let staged = "";
+      api.rename = async (from, to) => {
+        await rename(from, to);
+        if (from.fsPath === x) {
+          staged = to.fsPath;
+          if (edit) fs.writeFileSync(path.join(staged, "child"), "edited");
+        }
+      };
+      const work = tools.undo(change, { force: true, confirmed });
+      if (edit) {
+        await assert.rejects(work, /solder-undo/);
+        assert.equal(fs.readFileSync(path.join(staged, "child"), "utf8"), "edited");
+        assert.equal(fs.readFileSync(y, "utf8"), "moved");
+      } else {
+        await work;
+        assert.ok(!fs.existsSync(staged));
+        assert.equal(fs.readFileSync(x, "utf8"), "moved");
+      }
+    } finally { api.rename = rename; done(); }
+  }
+});
