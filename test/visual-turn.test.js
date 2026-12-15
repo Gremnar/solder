@@ -85,7 +85,8 @@ async function fixture(t) {
       host.systemPrompt = async () => "system";
       host.needsApproval = () => null;
       host.approvalStamp = () => "";
-      host.runTool = async () => {
+      host.runTool = async (/** @type {string} */ name) => {
+        if (name === "read_file") return { output: "card", summary: "read" };
         fs.writeFileSync(full, "green");
         return { output: "ok", summary: "saved", change: { path: full, after: current.savedTextHash("green") } };
       };
@@ -530,3 +531,37 @@ test("a visual label costs exactly its missing notice unless its own marker reso
     assert.equal(report.user, text.length);
   }
 });
+
+for (const visual of [true, false]) {
+  for (const ending of ["length", "partial", "complete"]) {
+    test((visual ? "mixed" : "ordinary") + " signed calls followed by " + ending, async t => {
+      const f = await fixture(t);
+      f.panel.settings = () => ({ model: "model-a", promptCaching: "off", cacheDiscount: "off", compactAt: 100000, maxRounds: 5 });
+      if (visual) await f.stage();
+      f.panel.response = async (/** @type {number} */ n) => {
+        if (n <= 2) {
+          const tool = n === 1 && visual ? edit.calls[0] : { name: "read_file", arguments: '{"path":"card.html"}' };
+          return { content: "", calls: [{ ...tool, id: "call" + n, extra: { signature: "sig" + n } }] };
+        }
+        if (n === 3 && ending === "length") return { ...answer, content: "not finished", finishReason: "length" };
+        if (n === 3 && ending === "partial") throw new GatewayError("interrupted", { partial: "part of the answer", uncertain: true });
+        return answer;
+      };
+      await f.send();
+      const signatures = (/** @type {any[]} */ messages) => messages.flatMap(m => m.tool_calls || []).map(c => c.extra_content?.signature);
+      assert.equal(f.requests.length, 3);
+      assert.deepEqual(signatures(f.requests[2].messages), ["sig1","sig2"]);
+      assert.equal(images(f.requests[2]).length, visual ? 2 : 0);
+      assert.equal(!!f.chat.messages.at(-1).meta?.incomplete, ending !== "complete");
+      await f.send();
+      assert.deepEqual(signatures(f.requests[3].messages), ending === "complete" ? [undefined,undefined] : ["sig1","sig2"]);
+      for (const cacheDiscount of ["on","off"]) {
+        const keep = cacheDiscount === "on" || ending !== "complete";
+        const saved = f.open().chat;
+        const history = outbound(saved, "s", () => null, { cacheDiscount });
+        assert.deepEqual(signatures(history), keep ? ["sig1","sig2"] : [undefined,undefined]);
+        assert.equal(breakdown(saved, "s", [], { cacheDiscount }).signatures, keep ? 2 * JSON.stringify({ signature: "sig1" }).length : 0);
+      }
+    });
+  }
+}

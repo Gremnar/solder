@@ -1516,13 +1516,14 @@ function isVisualContinuation(messages, index) {
  * @param {Stored[]} sliced @param {number} offset
  */
 function isClosedCallTurn(sliced, offset) {
-  let inspected = false;
   for (let j = offset + 1; j < sliced.length; j++) {
     const m = sliced[j];
-    if (isVisualContinuation(sliced, j)) { inspected = true; continue; }
+    if (isVisualContinuation(sliced, j)) continue;
     if (m.role === "user") return false;
     if (m.role === "assistant") {
-      if (inspected && m.meta?.incomplete) return false;
+      // A partial stream or length cutoff closes none of this turn's calls,
+      // including reads after the last inspection and calls in text-only turns.
+      if (m.meta?.incomplete) return false;
       const hasCalls = m.tool_calls?.some((/** @type {any} */ c) => c.function?.name !== "plan");
       if (!hasCalls && String(m.content || "").trim()) return true;
     }
