@@ -29,6 +29,8 @@ class KnowledgeSend {
     this.recipient = note.recipient;
     this.binding = note.binding;
     this.sent = false;
+    /** @type {Promise<void> | undefined} */
+    this.titleSave = undefined;
     this.prepared = false;
     this.view = panel.view;
     this.generation = panel.noteView;
@@ -82,12 +84,15 @@ class KnowledgeSend {
     panel.post();
   }
 
-  /** Wait only for this request's handoff. Stop leaves the save running,
-   * and a failed checkpoint must not unblock a retry. @param {AbortSignal} [signal] */
+  /** Stop leaves the save running. A failed checkpoint must not unblock a
+   * retry. @param {AbortSignal} [signal] */
   async beforeRetry(signal) {
-    const save = this.dispatchSave;
-    if (!save || !signal) return save;
-    signal.throwIfAborted();
+    if (!this.dispatchSave) return;
+    signal?.throwIfAborted();
+    // Naming may have queued a checkpoint for this same admitted turn
+    // during the handoff. Leave all other writes to the normal disk guard.
+    const save = this.dispatchSave.then(() => this.titleSave);
+    if (!signal) return save;
     await new Promise((resolve, reject) => {
       const stop = () => reject(signal.reason);
       signal.addEventListener("abort", stop, { once: true });

@@ -707,7 +707,14 @@ class SolderPanel {
     const tools = run?.tools || this.tools;
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
-      titleTarget: (/** @type {string} */ id) => this.chatById(id),
+      updateTitle: async (/** @type {string} */ id, /** @type {(chat: any) => Promise<void>} */ apply) => {
+        const target = this.chatById(id);
+        if (!target) return;
+        const note = this.runs.get(id)?.note;
+        const saved = apply(target);
+        if (note?.chat === target) note.titleSave = saved;
+        await saved;
+      },
       reviewSystem: async (/** @type {any} */ chat) => {
         const { workspace, folders, instructions, rules } = this.promptContext(chat, true);
         return systemPrompt({ workspace, folders, instructions, rules, readOnly: true, allowDelegate: false });

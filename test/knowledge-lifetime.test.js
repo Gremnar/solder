@@ -115,15 +115,30 @@ for (const assist of [false, true]) {
     });
   }
 
-  for (const outcome of ["retry", "stop", "denied", "write failure", "changed file"]) {
+  for (const outcome of ["retry", "late title", "other save", "stop", "denied", "write failure", "changed file"]) {
     test(lane + " 503 while saving an admitted turn: " + outcome, { timeout: 15000 }, async t => {
       const { panel, store, chat, gateway, settings, ask, reload, events, receipts } = setup(t, assist);
+      const title = Promise.withResolvers();
+      if (outcome === "late title") {
+        const previous = gateway.reply;
+        const started = Promise.withResolvers();
+        gateway.reply = async () => { started.resolve(); return title.promise; };
+        chat.messages.push({ role: "user", content: "first" }, { role: "assistant", content: "Done." });
+        panel.createEngine(null)._title(chat);
+        await started.promise;
+        gateway.reply = previous;
+        await store.save(chat);
+      }
       const writing = Promise.withResolvers(), release = Promise.withResolvers();
       const waiting = Promise.withResolvers(), finished = Promise.withResolvers();
       const write = store.write.bind(store);
       let first = true;
       t.mock.method(store, "write", async (/** @type {any} */ c) => {
-        if (!first) return write(c);
+        if (c === chat) return write(c);
+        if (!first) {
+          if (outcome === "other save") await finished.promise;
+          return write(c);
+        }
         first = false;
         writing.resolve();
         await release.promise;
@@ -157,12 +172,21 @@ for (const assist of [false, true]) {
         return req;
       });
       const job = ask(true);
+      let other;
       try {
         await writing.promise;
         assert.equal(await Promise.race([waiting.promise.then(() => true), finished.promise.then(() => false)]), true,
           "gateway reached the retry barrier before returning");
         assert.ok(store.saving.has(chat.id));
         assert.equal(bodies.length, 1);
+        if (outcome === "other save") other = store.save(panel.chat);
+        if (outcome === "late title") {
+          const queued = Promise.withResolvers();
+          const save = store.save.bind(store);
+          t.mock.method(store, "save", (/** @type {any} */ c) => { queued.resolve(); return save(c); });
+          title.resolve({ content: "Late name", usage: { total_tokens: 17 } });
+          await queued.promise;
+        }
         if (outcome === "denied") settings.modelAllowed = () => false;
         if (outcome === "stop") {
           panel.runs.get(chat.id).engine.stop();
@@ -170,16 +194,19 @@ for (const assist of [false, true]) {
         }
       } finally {
         release.resolve();
-        await job;
+        await Promise.all([job, other]);
       }
       assert.equal(events.filter(e => e.type === "retrying").length, 1);
       assert.deepEqual(receipts, [[chat.id, "chip", true]]);
-      assert.equal(bodies.length, outcome === "retry" ? 2 : 1);
+      const retried = outcome === "retry" || outcome === "late title";
+      assert.equal(bodies.length, retried ? 2 : 1);
       assert.match(bodies[0], /note-content/);
-      assert.match(reload().load(chat.id).messages[0].content, /note-content/);
-      if (outcome === "retry") {
+      const after = reload().load(chat.id);
+      assert.match(after.messages.find((/** @type {any} */ m) => m.meta?.personalNote).content, /note-content/);
+      if (retried) {
         assert.equal(bodies[1], bodies[0]);
-        assert.equal(events.filter(e => e.type === "usage").length, 1);
+        assert.equal(events.filter(e => e.type === "usage").length, outcome === "late title" ? 2 : 1);
+        if (outcome === "late title") assert.equal(after.title, "Late name");
         assert.equal(panel.chat.messages.at(-1).content, "Done.");
       } else {
         assert.ok(events.some(e => e.type === (outcome === "stop" ? "stopped" : "error")));

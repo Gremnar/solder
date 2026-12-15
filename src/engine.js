@@ -124,7 +124,7 @@ function estimate(text) {
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
- *   titleTarget?(id: string): Chat | null,
+ *   updateTitle?(id: string, apply: (target: Chat) => Promise<void>): Promise<void>,
  *   reviewSystem?(chat: Chat): Promise<string>,
  *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
  *   resolveScope?(paths: string[]): string[],
@@ -1537,14 +1537,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       .then(async (/** @type {any} */ { reply, free }) => {
         // A personal turn may have replaced the chat while naming was in
         // flight. Apply both updates to its current owner in one checkpoint.
-        const target = this.host.titleTarget ? this.host.titleTarget(chat.id) : chat;
-        if (!target) return;
-        if (reply.usage) this._spend(target, reply.usage, reply.credits, free, true);
-        const title = cleanTitle(reply.content || "");
-        const rename = title && target.titleSource !== "user" && title !== target.title;
-        if (rename) { target.title = title; target.titleSource = "auto"; }
-        if (reply.usage || rename) await this._save(target);
-        if (rename) this.emit({ type: "titled", chat: target.id, title });
+        const apply = async (/** @type {Chat} */ target) => {
+          if (reply.usage) this._spend(target, reply.usage, reply.credits, free, true);
+          const title = cleanTitle(reply.content || "");
+          const rename = title && target.titleSource !== "user" && title !== target.title;
+          if (rename) { target.title = title; target.titleSource = "auto"; }
+          if (reply.usage || rename) await this._save(target);
+          if (rename) this.emit({ type: "titled", chat: target.id, title });
+        };
+        return this.host.updateTitle ? this.host.updateTitle(chat.id, apply) : apply(chat);
       })
       .catch(() => {}) // a name isn't worth an error
       .finally(() => clearTimeout(timer));
