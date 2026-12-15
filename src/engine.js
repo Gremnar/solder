@@ -248,7 +248,10 @@ class Engine {
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
    */
   async ask(chat, text, extra = {}) {
-    if (extra.coordinate && !coordination.fits(text, extra.context || "")) {
+    // An explicit empty context means the parent alone has notices. Older
+    // callers supply only context, which must still fit before the first call.
+    const shared = extra.coordinationContext ?? extra.context ?? "";
+    if (extra.coordinate && !coordination.fits(text, shared)) {
       this.emit({ type: "error", chat: chat.id, message: coordination.tooLarge, resumable: false });
       return;
     }
@@ -259,7 +262,7 @@ class Engine {
         const s = this.settings(), model = modelOf(chat, s);
         if (model && laneOf(model, s) === "tool" && !extra.readOnlyTurn && !s.readOnly && this.host.editScope
           && this._allowDelegate() && !extra.personalNote && !extra.visualFrame && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
-          this.coordinationGrant = { task: text, context: extra.coordinationContext ?? extra.context ?? "", model, review: extra.coordinate === "review" };
+          this.coordinationGrant = { task: text, context: shared, model, review: extra.coordinate === "review" };
           chips.unshift(extra.coordinate === "review" ? "Coordinate · review requested" : "Coordinate · plan only");
           this.planChips = chips;
         } else chips.unshift("Direct · coordination unavailable");

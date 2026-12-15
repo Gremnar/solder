@@ -75,7 +75,7 @@ The panel counts tool calls. One reply can request many calls. Read scouts may u
 
 Use `/coordinate <task>` in a writable Tool chat with delegation enabled. Describe the shared requirement and how to check it. For example, ask for the same field rename in a producer, consumer and both sets of tests. The parent can assign one group of 2–3 billed editors to 4–12 distinct files. Small changes can stay direct. A folder change applies to the next turn.
 
-Keep the request and context within 6,000 characters including JSON escaping, selection and attachments. Remove images first. Editors share the plan, so include all requirements in the command. A rejected proposal uses the one opportunity to coordinate. Resume continues directly.
+Keep the request, selection and attachments within 6,000 characters including JSON escaping. Automatic Undo notices, the working folder reminder and scratch details stay with the parent and use none of that allowance. Remove images first. Editors share the plan, so include all requirements in the command. A rejected proposal uses the one opportunity to coordinate. Resume continues directly.
 
 Use `/coordinate --review <task>` to allow **one extra billed Tool request** on the parent model. It checks the shared plan against bounded excerpts from observed saves, with workspace instructions and rules but no tools or chat history. Expand the last editor step for findings and gaps. Verify clipped, missing or later changes separately.
 

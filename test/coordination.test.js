@@ -10,7 +10,7 @@ const { Engine } = require("../src/engine.js");
 const { PathLock, normalizeLockPath } = require("../src/runs.js");
 const { runSubagent, SubagentPool, resolveSubagentScope } = require("../src/subagents.js");
 const { ChatStore } = require("../src/store.js");
-const { COORDINATION } = require("../src/prompt.js");
+const { CONTEXT, COORDINATION } = require("../src/prompt.js");
 const { prepare, review } = require("../src/coordination.js");
 const { GatewayClient } = require("../src/gateway.js");
 
@@ -326,6 +326,40 @@ test("resolved aliases, nested targets, oversized plans and insufficient batch s
     assert.equal(prepare(grant, contract, parsed, 55000, paths => ({ ...resolve(paths),
       normalized: paths.map(p => normalizeLockPath(p === "in.js" ? target : p)) })), null);
   }
+});
+
+test("automatic Undo notices reach only the parent and take no space from the shared request", async () => {
+  const notices = Array.from({ length: 65 }, (_, i) => CONTEXT.undid(
+    "fixtures/synthetic/component-" + i + "/calculation/producer" + i + ".js", "Edited a placeholder variable")).join("\n\n");
+  assert.ok(notices.length > 6000);
+  const selected = "selected " + "x".repeat(6000 - JSON.stringify({ request: task, context: "selected " }).length);
+  for (const shared of ["", selected]) {
+    const context = shared ? notices + "\n\n" + shared : notices;
+    const s = await scenario({ coordinate: "review", context, coordinationContext: shared });
+    assert.ok(s.parents[0].messages.some(m => m.content?.endsWith(context)));
+    assert.equal(s.children.length, 4);
+    assert.equal(s.reviews.length, 1);
+    for (const request of [...s.children, ...s.reviews]) {
+      const body = JSON.stringify(request.messages);
+      assert.doesNotMatch(body, /placeholder variable|synthetic\/component-/);
+      if (shared) assert.ok(body.includes(shared));
+    }
+  }
+  // The explicit shared field is authoritative even for a caller with a short parent context.
+  const over = await scenario({ coordinate: "review", context: "short", coordinationContext: selected + "!" });
+  assert.equal(over.parents.length + over.children.length + over.reviews.length, 0);
+  assert.match(over.events.find(e => e.type === "error").message, /6,000/);
+});
+
+test("the complete shared plan still has a 10,000 encoded character cap", () => {
+  const grant = { task, context: "x".repeat(5000), model: "model-a", review: true };
+  const parsed = assignments.map(args => ({ args }));
+  const resolve = (/** @type {string[]} */ paths) => ({ logical: paths.map(normalizeLockPath), normalized: paths.map(normalizeLockPath) });
+  const group = prepare(grant, contract, parsed, 55000, resolve);
+  assert.ok(group);
+  const exact = contract + "a".repeat(10000 - group.plan.length);
+  assert.equal(prepare(grant, exact, parsed, 55000, resolve)?.plan.length, 10000);
+  assert.equal(prepare(grant, exact + "a", parsed, 55000, resolve), null);
 });
 
 test("large selections and escaped attachments refuse before any request, a short context reaches each worker", async () => {

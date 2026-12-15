@@ -441,6 +441,25 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   onMessage({ data: redirected });
   assert.equal(elements.get("input").value, "/coordinate align\n\ntyping");
   assert.ok(!savedDraft.drafts.c1);
+  for (const accepted of [false, true]) {
+    elements.get("input").value = "  inspect  ";
+    clickSend();
+    const pending = posted.at(-1);
+    const count = posted.filter(m => m.type === "send").length;
+    elements.get("input").value = "new typing";
+    const outcome = { chatId: pending.chatId, draftId: pending.draftId, accepted };
+    const replay = baseState({ busy: false, chat: { ...baseState().chat, id: pending.chatId }, draftReceipts: [outcome] });
+    onMessage({ data: replay });
+    onMessage({ data: { type: "draftResult", ...outcome } });
+    assert.equal(elements.get("input").value, accepted ? "new typing" : "  inspect  \n\nnew typing");
+    assert.equal(posted.filter(m => m.type === "send").length, count, "replay never resends");
+    clickSend();
+    assert.equal(posted.filter(m => m.type === "send").length, count + 1);
+    const next = posted.at(-1);
+    onMessage({ data: replay });
+    assert.equal(elements.get("input").value, "", "late replay cannot settle a different Send");
+    onMessage({ data: { type: "draftResult", chatId: next.chatId, draftId: next.draftId, accepted: true } });
+  }
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {
