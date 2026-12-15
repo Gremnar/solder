@@ -303,6 +303,44 @@ test("joint note and Preview retry rechecks support and never repeats the receip
   }
 });
 
+test("Edit through a chat switch keeps the pending note, selection and both ordinary attachments on the source", async t => {
+  const { panel, ui, chat, view, message, posted, store, sent, handle } = await combined(t);
+  chat.messages[0].meta = { typed: "original question", attachments: [{ kind: "paste", text: "earlier paste", lines: 1 }] };
+  await store.save(chat);
+  const save = store.save.bind(store);
+  const barrier = Promise.withResolvers();
+  t.mock.method(store, "save", async (...args) => { await barrier.promise; return save(...args); });
+  const edit = panel.changeMessage(true, 0);
+  assert.ok(panel.editing.has(chat.id));
+  await panel.onMessage({ type: "new" });
+  const other = panel.chat;
+  panel.attachPaste("other draft");
+  barrier.resolve();
+  await edit;
+  assert.equal(panel.chat, other);
+  assert.equal(panel.attachments.length, 1);
+  assert.equal(panel.attachments[0].text, "other draft");
+  assert.ok(!ui.pending.has(other.id));
+  assert.equal(view.grant, null);
+  const reply = posted.find(m => m.type === "editText");
+  assert.equal(reply.chatId, chat.id);
+  assert.equal(reply.text, "original question");
+  assert.ok(!JSON.stringify(posted).includes(marker));
+  await panel.onMessage({ type: "draftReceived", receipt: reply.receipt, chatId: other.id });
+  assert.ok(panel.draftReplies.has(reply.receipt));
+  await panel.onMessage({ type: "open", id: chat.id });
+  assert.equal(panel.chat.id, chat.id);
+  assert.deepEqual(panel.attachments.map((/** @type {any} */ a) => a.text),
+    ["earlier paste", "ordinary attachment", "card.html\nmarked passage"]);
+  assert.equal(ui.pending.get(chat.id).chip.id, handle);
+  await panel.onMessage({ type: "draftReceived", receipt: reply.receipt, chatId: chat.id });
+  assert.equal(panel.draftReplies.size, 0);
+  await panel.onMessage(message); // queued Send still names the revoked inspection
+  assert.equal(panel.noteReceipts.get(handle).sent, false);
+  assert.equal(sent.length, 0);
+  assert.equal(panel.attachments.length, 3);
+});
+
 test("summarising earlier turns neither exposes nor admits the staged turn", async (t) => {
   const s = await setup(t, false);
   s.settings.compactAt = 8000;

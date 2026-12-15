@@ -60,6 +60,7 @@
     else drafts.delete(key);
   }
   let draftSequence = saved.draftSequence || 0;
+  const receivedEdits = new Set(saved.receivedEdits || []);
   /** @param {string} first @param {string} rest */
   function joinDraft(first, rest) { return first && rest ? first + "\n\n" + rest : first || rest; }
   function saveDraft() {
@@ -69,7 +70,7 @@
     const stored = new Map(drafts);
     for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
     vscode.setState({ noteWaiting: [...waiting], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
-      draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
+      receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
   }
   /** @param {any} fields */
   function submitDraft(fields) {
@@ -2865,12 +2866,27 @@
     } else if (message.type === "draftResult") {
       settleDraft(message);
     } else if (message.type === "editText") {
-      // Edit: your message back in the box, the cursor at its end.
-      input.value = message.text;
-      saveDraft();
-      autosize();
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
+      if (!state) return; // ready replays unsettled edits after the initial state
+      const { receipt, chatId, text } = message;
+      if (!receipt || !receivedEdits.has(receipt)) {
+        if (receipt) {
+          receivedEdits.add(receipt);
+          if (receivedEdits.size > 128) receivedEdits.delete(receivedEdits.values().next().value);
+        }
+        if (chatId && chatId !== state.chat.id) {
+          drafts.set(chatId, joinDraft(text, drafts.get(chatId) || ""));
+        } else {
+          const prior = input.value;
+          input.value = joinDraft(text, prior);
+          autosize();
+          if (!prior) {
+            input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
+          }
+        }
+        saveDraft();
+      }
+      if (receipt) vscode.postMessage({ type: "draftReceived", chatId, receipt });
     } else if (message.type === "noteResult") {
       noteResult(message);
     } else if (message.type === "restore") {
@@ -3233,8 +3249,11 @@
     if (d.previewAct && d.previewId) { stickToBottom = true; vscode.postMessage({ type: "previewAction", id: d.previewId, action: d.previewAct }); return; }
     if (d.previewFile) { vscode.postMessage({ type: "previewFile", path: d.previewFile }); return; }
     if (d.localUrl) { event.preventDefault(); vscode.postMessage({ type: "openUrl", url: d.localUrl }); return; }
-    if (d.editMsg !== undefined) { vscode.postMessage({ type: "editMessage", index: Number(d.editMsg) }); return; }
-    if (d.deleteMsg !== undefined) { vscode.postMessage({ type: "deleteMessage", index: Number(d.deleteMsg) }); return; }
+    if (d.editMsg !== undefined || d.deleteMsg !== undefined) {
+      vscode.postMessage({ type: d.editMsg !== undefined ? "editMessage" : "deleteMessage", index: Number(d.editMsg ?? d.deleteMsg),
+        chatId: state.chat.id, itemsKey: state.chat.itemsKey });
+      return;
+    }
     if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "knowledge" ? { chatId: state?.chat.id } : {}) }); }
     else if (d.switch) { closeMenus(); vscode.postMessage({ type: "switch-and-resume", model: d.switch }); }
     else if (d.starter) { stickToBottom = true; vscode.postMessage({ type: "starter", id: d.starter }); }

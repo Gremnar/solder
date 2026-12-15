@@ -406,3 +406,90 @@ test("only ordinary available history competes with active frames for the image 
   for (const item of history) delete /** @type {any} */ (item).route;
   assert.throws(() => f.view.budget(red.length), /Too many/);
 });
+
+for (const earlier of [false, true]) {
+  test("Edit during navigation restores only the source chat, earlier history " + earlier, async t => {
+    const f = await fixture(t);
+    const { panel, chat, writes } = f;
+    if (earlier) await f.send();
+    panel.attachImage(url(green));
+    await f.send({ ...f.fields(), text: "original question" });
+    const index = earlier ? 2 : 0;
+    assert.equal(chat.messages[index].meta.attachments.length, 1);
+    panel.attachPaste("draft already here");
+    await f.stage();
+    const stale = f.fields();
+    const saving = panel.changeMessage(true, index);
+    await panel.onMessage({ type: "new" });
+    const other = panel.chat, folder = panel.tools.folder;
+    panel.attachPaste("new chat");
+    await saving;
+    assert.equal(panel.chat, other);
+    assert.equal(panel.tools.folder, folder);
+    assert.notEqual(folder, chat.folder);
+    assert.equal(panel.attachments.length, 1);
+    assert.equal(panel.attachments[0].text, "new chat");
+    assert.equal(chat.messages.length, index);
+    assert.ok(panel.allScopedChats().some((/** @type {any} */ entry) => entry.id === chat.id));
+    assert.deepEqual(panel.drafts.get(chat.id).map((/** @type {any} */ a) => a.kind), ["image", "paste"]);
+    assert.ok(!f.view.grant && !f.view.urls.size);
+    const handoff = writes.find(m => m.type === "editText");
+    assert.equal(handoff.chatId, chat.id);
+    assert.equal(handoff.text, "original question");
+    assert.ok(handoff.receipt);
+    panel.replayDraftReplies();
+    assert.deepEqual(writes.at(-1), handoff);
+    await panel.onMessage({ type: "draftReceived", receipt: handoff.receipt, chatId: other.id });
+    assert.equal(panel.draftReplies.size, 1);
+    await panel.onMessage({ type: "draftReceived", receipt: handoff.receipt, chatId: chat.id });
+    assert.equal(panel.draftReplies.size, 0);
+    if (!earlier) panel.store._cacheDelete(chat.id);
+    await panel.onMessage({ type: "open", id: chat.id });
+    assert.equal(panel.chat.id, chat.id);
+    assert.equal(panel.attachments[1].text, "draft already here");
+    assert.equal(imageUrl(panel.imagesFolder(), panel.attachments[0].file), url(green));
+    await f.send(stale);
+    assert.equal(writes.at(-1).accepted, false);
+    await f.send();
+    assert.deepEqual(images(f.requests.at(-1)), [url(green)]);
+    assert.ok(!panel.emptyEdits?.has(chat.id));
+  });
+
+  test("Edit save failure leaves the source turn intact and active tools alone, earlier history " + earlier, async t => {
+    const f = await fixture(t);
+    const { panel, chat, writes } = f;
+    if (earlier) await f.send();
+    panel.attachImage(url(green));
+    await f.send();
+    await f.stage();
+    const previous = JSON.stringify(chat);
+    const save = panel.store.settle;
+    panel.store.settle = async () => { throw new Error("simulated save failure"); };
+    const saving = panel.changeMessage(true, earlier ? 2 : 0);
+    await panel.onMessage({ type: "new" });
+    const folder = panel.tools.folder;
+    await assert.rejects(saving, /simulated save failure/);
+    panel.store.settle = save;
+    assert.equal(panel.tools.folder, folder);
+    assert.equal(JSON.stringify(chat), previous);
+    assert.equal(panel.store.load(chat.id).messages.length, earlier ? 4 : 2);
+    assert.equal(f.open().chat.messages.at(-2).meta.attachments[0].kind, "image");
+    assert.ok(!writes.some(m => m.type === "editText"));
+    assert.ok(!f.view.grant && !f.view.urls.size);
+    assert.equal(panel.attachments.length, 0);
+  });
+}
+
+test("stale Edit indices and switching during confirmation leave both chats untouched", async t => {
+  const f = await fixture(t);
+  await f.send();
+  await f.send();
+  await f.panel.onMessage({ type: "editMessage", index: 0, chatId: "different" });
+  await f.panel.onMessage({ type: "editMessage", index: 0, chatId: f.chat.id, itemsKey: "obsolete" });
+  assert.equal(f.chat.messages.length, 4);
+  const edit = f.panel.changeMessage(true, 0);
+  await f.panel.onMessage({ type: "new" });
+  await edit;
+  assert.equal(f.chat.messages.length, 4);
+  assert.ok(!f.writes.some(m => m.type === "editText"));
+});

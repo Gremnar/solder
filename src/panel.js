@@ -274,6 +274,13 @@ class SolderPanel {
     this.foundLast = [];
     /** @type {Map<string, any[]>} by chat: a chat's unsent attachments are its own, and go nowhere else */
     this.drafts = new Map();
+    /** @type {Set<string>} A source chat is changing until its save settles. */
+    this.editing = new Set();
+    /** Empty chats normally leave the chat list. An edited first turn still has a draft in this window.
+     * @type {Map<string, any>} */
+    this.emptyEdits = new Map();
+    /** @type {Map<string, any>} Source-scoped handoffs awaiting a webview receipt. */
+    this.draftReplies = new Map();
     /** Your key, which goes only to the gateway it was saved for (your organization's address takes it along). */
     this.savedKey = new SavedKey(context.secrets, KEY, () => ({ endpoint: String(solderSettings().get("endpoint", "") || ""), trusted: policy.locked("endpoint") }));
     this.setup = new SetupWizard(context, this.savedKey, () => this.post(), { skills: () => this.skillsOffered().length,
@@ -421,6 +428,7 @@ class SolderPanel {
         this._lastEditorKey = "";
         this.postEditor();
         this.post();
+        this.replayDraftReplies();
         if (this.runs.get(this.chat.id)?.live) this.postLive(true);
       }
     });
@@ -456,7 +464,7 @@ class SolderPanel {
 
   /** Whether `chatId` (defaulting to the displayed chat) currently has an active run. @param {string} [chatId] */
   isChatBusy(chatId = this.chat?.id) {
-    if (this.runs.has(chatId)) return true;
+    if (this.runs.has(chatId) || this.editing?.has(chatId)) return true;
     const chat = this.chat?.id === chatId ? this.chat : this.store?.held?.(chatId);
     return !!chat?.batchOwner && this.store.batchAlive(chat.batchOwner);
   }
@@ -465,7 +473,7 @@ class SolderPanel {
   chatById(id) {
     if (!id) return null;
     if (this.chat?.id === id) return this.chat;
-    return this.runs.get(id)?.chat || this.store.load(id);
+    return this.runs.get(id)?.chat || this.store.load(id) || this.emptyEdits?.get(id) || null;
   }
 
   /** Whether a run for `chat` (or `overrideModel`) counts toward `MAX_CONCURRENT_RUNS` (Assist-lane runs do not). @param {any} chat @param {string} [overrideModel] */
@@ -537,7 +545,7 @@ class SolderPanel {
    * @param {any} chat @param {{model?: string, counted?: boolean, interactive?: boolean, readOnly?: boolean, tools?: WorkspaceTools, extraAttached?: Iterable<string>}} [opts]
    */
   beginRun(chat, opts = {}) {
-    if (!chat?.id || this.runs.has(chat.id)) return null;
+    if (!chat?.id || this.runs.has(chat.id) || this.editing?.has(chat.id)) return null;
     if (chat.batchOwner && this.store.batchAlive(chat.batchOwner)) {
       vscode.window.showInformationMessage("Another window is still working on this batch.");
       return null;
@@ -574,6 +582,7 @@ class SolderPanel {
       return await fn(run);
     } finally {
       run.visual?.finish();
+      if (run.chat?.messages.length) this.emptyEdits?.delete(run.id);
       this.runs.delete(run.id, run);
       if (this.chat?.id === run.id) this._clearLiveTimer();
       this.post();
@@ -1410,25 +1419,68 @@ class SolderPanel {
     if (ask) {
       const button = edit ? "Edit" : "Delete";
       if ((await vscode.window.showWarningMessage(ask, { modal: true }, button)) !== button) return;
+      if (this.chat !== chat || this.isChatBusy(chat.id) || this.syncChat() !== "same" || chat.messages[index] !== message) {
+        this.post();
+        return;
+      }
     }
+    // Prepare both the handoff and a rollback before removing anything. Never copy
+    // inspection chips, grants, or the retired prototype's image references.
+    const back = (edit && Array.isArray(message.meta?.attachments) ? message.meta.attachments : [])
+      .filter((/** @type {any} */ a) => a && !a.visual && !(a.kind === "image" && (Object.hasOwn(a, "route") || this.onAssistModel(chat))))
+      .map((/** @type {any} */ a) => ({ ...a, id: attachmentId() }));
+    if (edit && this.attachments.filter(a => !(a.visual && a.kind === "image")).length + back.length > MAX_ATTACHMENTS) {
+      vscode.window.showInformationMessage("Remove some draft attachments before editing this message.");
+      return;
+    }
+    const before = { ...chat, messages: chat.messages.slice() };
+    if (chat.usage) before.usage = { ...chat.usage };
+    if (chat.cachePrefix) before.cachePrefix = { ...chat.cachePrefix };
     const typed = removeTurn(chat, index, edit);
     if (typed === null) return;
+    (this.editing ??= new Set()).add(chat.id);
+    this.preview.visual?.revoke();
     this._itemsGen++;
     if (!chat.messages.length && chat.usage) { chat.usage.context = 0; chat.usage.assistContext = 0; }
+    try {
+      await this.store.save(chat, { strict: true });
+    } catch (error) {
+      Object.assign(chat, before);
+      this._itemsGen++;
+      this.post();
+      throw error;
+    } finally {
+      this.editing.delete(chat.id);
+      if (this.chat === chat) this.useChat(chat);
+    }
     this.errors.delete(chat.id);
-    await this.store.save(chat);
-    this.useChat(chat); // what the removed turns had attached is no longer read without asking
+    if (edit) {
+      if (!chat.messages.length) (this.emptyEdits ??= new Map()).set(chat.id, chat);
+      if (back.length) this.drafts.set(chat.id, [...back, ...(this.drafts.get(chat.id) || [])]);
+      this.deliverDraftReply({ type: "editText", chatId: chat.id, text: typed === CONTEXT.attachedOnly ? "" : typed });
+    }
     this.post();
-    if (edit && chat === this.chat) {
-      this.preview.visual?.revoke();
-      // What the message had attached comes back above the box with its words (skipping images on an Assist model).
-      const back = (Array.isArray(message.meta?.attachments) ? message.meta.attachments : [])
-        .filter((/** @type {any} */ a) => !a.visual && !(a.kind === "image" && this.onAssistModel()));
-      if (back.length) {
-        this.attachments = back.map((/** @type {any} */ a) => ({ ...a, id: attachmentId() }));
-        this.post();
-      }
-      this.view?.webview.postMessage({ type: "editText", text: typed === CONTEXT.attachedOnly ? "" : typed });
+  }
+
+  /** @param {any} payload */
+  deliverDraftReply(payload) {
+    const receipt = crypto.randomBytes(16).toString("hex");
+    const reply = { ...payload, receipt };
+    (this.draftReplies ??= new Map()).set(receipt, reply);
+    this.view?.webview.postMessage(reply);
+  }
+
+  replayDraftReplies() {
+    for (const reply of this.draftReplies?.values() || []) this.view?.webview.postMessage(reply);
+  }
+
+  /** @param {string} id */
+  forgetDraft(id) {
+    this.knowledge.pending.delete(id);
+    this.drafts.delete(id);
+    this.emptyEdits?.delete(id);
+    for (const [receipt, reply] of this.draftReplies || []) {
+      if (reply.chatId === id) this.draftReplies.delete(receipt);
     }
   }
 
@@ -2788,6 +2840,10 @@ class SolderPanel {
   /** @param {any} message */
   async handleMessage(message) {
     if (ON_THE_CHAT.has(message.type)) {
+      if (this.editing?.has(this.chat.id)) {
+        vscode.window.showInformationMessage("Wait for the message edit to finish first.");
+        return;
+      }
       // What another window did to this chat since, before anything is done to it here.
       const synced = this.syncChat();
       if (synced === "gone") {
@@ -2808,6 +2864,11 @@ class SolderPanel {
         this.post();
         if (this.runs.get(this.chat.id)?.live) this.postLive(true);
         this.postEditor();
+        this.replayDraftReplies();
+        return;
+      case "draftReceived":
+        if (message.chatId && this.draftReplies?.get(message.receipt)?.chatId === message.chatId)
+          this.draftReplies.delete(message.receipt);
         return;
       case "loadEarlier":
         this._itemsExtra = message.all ? Infinity : (this._itemsExtra === Infinity ? Infinity : this._itemsExtra + TRANSCRIPT_STEP);
@@ -2951,7 +3012,9 @@ class SolderPanel {
         this.view?.webview.postMessage({ type: "chatSearch", query, matches });
         return;
       }
-      case "editMessage": case "deleteMessage": return this.changeMessage(message.type === "editMessage", Number(message.index));
+      case "editMessage": case "deleteMessage":
+        if ((message.chatId && message.chatId !== this.chat.id) || (message.itemsKey && message.itemsKey !== this.itemsKey(this.chat))) return;
+        return this.changeMessage(message.type === "editMessage", Number(message.index));
       case "new": {
         // A new chat is in no project (a project's are started from the New chat menu, or the Projects screen). It
         // keeps working where you were, unless that was a project's folder.
@@ -2999,8 +3062,7 @@ class SolderPanel {
         }
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
-        this.drafts.delete(chat.id);
-        this.knowledge.pending.delete(chat.id);
+        this.forgetDraft(chat.id);
         this._removeAwayDone(chat.id);
         this.unreadChats.delete(chat.id);
         this.errors.delete(chat.id);
@@ -3384,8 +3446,7 @@ class SolderPanel {
         }
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
-        this.drafts.delete(chat.id);
-        this.knowledge.pending.delete(chat.id);
+        this.forgetDraft(chat.id);
         this._removeAwayDone(chat.id);
         this.unreadChats.delete(chat.id);
         this.errors.delete(chat.id);
@@ -3676,6 +3737,10 @@ class SolderPanel {
   }
 
   async send(message, /** @type {"plan" | "review" | undefined} */ coordinate = undefined) {
+    if (this.editing?.has(this.chat.id)) {
+      if (message.knowledge) this.rejectNote(message, "Wait for the message edit to finish first.");
+      return;
+    }
     // Both composer and editor commands arrive here. On cross-window deletion
     // keep unsent work in a fresh draft, away from any neighboring conversation.
     const pending = this.knowledge.pending.has(this.chat.id);
@@ -4329,10 +4394,16 @@ class SolderPanel {
 
   /** Every scoped chat in this window (projects + this window's own), newest first, uncapped (for search). */
   allScopedChats() {
-    return [
+    const chats = [
       ...this.store.all().filter((item) => item.project && this.projects.has(item.project)).map((item) => ({ ...item, project: projectKey(item.project) })),
       ...this.store.list().filter((item) => !(item.project && this.projects.has(item.project))).map((item) => ({ ...item, project: "" })),
-    ].sort((a, b) => b.updated - a.updated);
+    ];
+    for (const chat of this.emptyEdits?.values() || []) {
+      if (chat.messages.length || chats.some(item => item.id === chat.id)) continue;
+      chats.push({ id: chat.id, updated: chat.updated, title: chat.title, pinned: !!chat.pinned, archived: !!chat.archived,
+        project: chat.project && this.projects.has(chat.project) ? projectKey(chat.project) : "" });
+    }
+    return chats.sort((a, b) => b.updated - a.updated);
   }
 
   /** All chats visible in this window's chat menu (projects + this window's own), newest first, capped for the dropdown. */

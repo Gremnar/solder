@@ -267,6 +267,35 @@ exports.run = async () => {
     check(aborted && attempts === 5 && panel.error?.stopped && panel.change("last")?.backup
       && cap.frame.token !== aborted && pixel(cap.frame.bytes) === "103090" && !cap.urls.size,
       "Stop during rendering keeps Undo, refreshes local controls, sends no follow-up");
+
+    // Edit a single ordinary message, then switch while the real save is pending.
+    await panel.onMessage({ type: "new" });
+    const source = panel.chat;
+    source.model = "model-a";
+    source.folder = "source";
+    fs.mkdirSync(path.join(ws, "source"), { recursive: true });
+    panel.useChat(source);
+    panel.attachPaste("ordinary attachment");
+    const ordinary = panel.attachments;
+    panel.attachments = [];
+    source.messages = [{ role: "user", content: "original", meta: { typed: "original", attachments: ordinary } },
+      { role: "assistant", content: "done" }];
+    await panel.store.save(source);
+    const posted = [];
+    panel.view = { visible: true, webview: { postMessage: msg => { posted.push(msg); return Promise.resolve(true); } } };
+    const edit = panel.onMessage({ type: "editMessage", chatId: source.id, index: 0 });
+    await panel.onMessage({ type: "new" });
+    panel.chat.folder = "";
+    panel.useChat(panel.chat);
+    const current = panel.chat, activeBase = panel.tools.base();
+    await edit;
+    check(panel.chat === current && panel.tools.base() === activeBase && !panel.attachments.length
+      && panel.scopedChats().some(c => c.id === source.id)
+      && posted.some(msg => msg.type === "editText" && msg.chatId === source.id && msg.text === "original"),
+      "Edit during navigation keeps the original draft reachable and leaves new chat tools alone");
+    await panel.onMessage({ type: "open", id: source.id });
+    check(panel.chat.id === source.id && !panel.chat.messages.length && panel.attachments[0]?.text === "ordinary attachment",
+      "reopening an edited first turn restores its ordinary attachment in the source chat");
   } catch (error) { log("!!! " + error.stack); }
   finally {
     panel?.preview.dispose();
