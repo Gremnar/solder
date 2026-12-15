@@ -68,6 +68,7 @@ async function fixture(t) {
     const panel = Object.assign(Object.create(version.SolderPanel.prototype), {
       chat, store, tools, context: { globalStorageUri: { fsPath: dir } },
       knowledge: { pending: new Map() }, childRuns: new Map(),
+      draftReceipts: new Map(), submitting: new Set(),
       models: [{ id: model, route: routeKey(endpoint, model), vision: true }],
       projects: { has: (/** @type {string} */ f) => [p1,p2].includes(f) },
       runs: new version.RunRegistry({ maxRuns: 2 }), drafts: new Map(), errors: new Map(), unreadChats: new Map(), awayDone: [],
@@ -95,7 +96,8 @@ async function fixture(t) {
     panel.executeRun = (/** @type {any} */ run, /** @type {any} */ cb) =>
       panel.pending = version.SolderPanel.prototype.executeRun.call(panel, run, cb);
     panel.useChat(chat);
-    const fields = () => ({ type: "send", text: "check", chatId: chat.id, draftId: "d",
+    let sequence = 0;
+    const fields = () => ({ type: "send", text: "check", chatId: chat.id, draftId: "d" + ++sequence,
       visualIds: panel.attachments.filter((/** @type {any} */ a) => a.visual).map((/** @type {any} */ a) => a.id) });
     const send = async (/** @type {any} */ msg = fields()) => { await panel.onMessage(msg); await panel.pending; };
     return { panel, chat, client, requests, writes, events, fields, send };
@@ -234,6 +236,8 @@ test("known support lost after consent or before Send needs an explicit unknown 
   assert.deepEqual(f.consents, [true, false]);
   assert.equal(f.panel.attachments.length, 1);
   await f.send(stale);
+  assert.equal(f.requests.length, 0);
+  await f.send({ ...stale, draftId: "stale-again" });
   assert.equal(f.requests.length, 0);
   await f.send();
   assert.deepEqual(images(f.requests[0]), [url(red)]);

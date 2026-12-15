@@ -417,6 +417,20 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   onMessage({ data: { type: "noteResult", ...receipt, handle: "fourth", target: "fresh" } });
   onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "fresh" } }) });
   assert.equal(elements.get("input").value, "Reload me\nAnd this", "deletion redirects the rejected draft and type-ahead");
+  onMessage({ data: baseState({ busy: false, attachments: attached, visualIds: ["selection"] }) });
+  elements.get("input").value = " /coordinate --review labels ";
+  clickSend();
+  const command = posted.at(-1);
+  assert.equal(command.name, "coordinate");
+  assert.equal(command.knowledge, undefined);
+  assert.ok(command.draftId);
+  assert.deepEqual([...command.visualIds], ["selection"]);
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+  const result = { chatId: "c1", draftId: command.draftId, accepted: true };
+  onMessage({ data: baseState({ busy: false, draftReceipts: [result] }) });
+  assert.equal(elements.get("input").value, "", "accepted command stays settled across reload");
+  onMessage({ data: { type: "draftResult", ...result, accepted: false } });
+  assert.equal(elements.get("input").value, "");
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {

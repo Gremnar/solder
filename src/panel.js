@@ -257,6 +257,10 @@ class SolderPanel {
     this.knowledge = new KnowledgeUI(vscode, this, () => policy.gate());
     /** Outcome handles only. A reloaded webview can reconcile its unsent draft. @type {Map<string, any>} */
     this.noteReceipts = new Map();
+    /** @type {Map<string, any>} */
+    this.draftReceipts = new Map();
+    /** @type {Set<string>} */
+    this.submitting = new Set();
     this.noteView = 0;
     /** @type {{page: string, skillForm: boolean, notice: string, noticeKind: string} | null} the Projects screen, when it's open */
     this.projectsView = null;
@@ -2754,18 +2758,30 @@ class SolderPanel {
   async onMessage(message) {
     if (message.type === "send" && message.knowledge) {
       // Only the transport receipt can settle a private note, including a combined Preview turn.
+      const existing = this.noteReceipts.get(message.knowledge);
+      if (existing) return this.view?.webview.postMessage({ type: "noteResult", ...existing });
+      if (this.runs.get(message.chatId)?.note?.handle === message.knowledge) return;
       try { return await this.handleMessage(message); }
       catch (error) { this.rejectNote(message, knowledgeWarning(error)); return; }
     }
     if (!message.draftId || (message.type !== "send" && message.type !== "command")) return this.handleMessage(message);
     const { draftId, chatId } = message;
     const view = this.view;
+    const key = JSON.stringify([chatId, draftId]);
+    const previous = this.draftReceipts.get(key);
+    if (previous) return view?.webview.postMessage(previous);
+    if (this.submitting.has(key)) return;
+    this.submitting.add(key);
     let accepted = false;
     try {
       if (chatId !== this.chat.id) return;
       accepted = await this.handleMessage(message) === true;
     } finally {
-      if (view === this.view) view?.webview.postMessage({ type: "draftResult", draftId, chatId, accepted, ...(message.restoreTarget ? { target: message.restoreTarget } : {}) });
+      this.submitting.delete(key);
+      const receipt = { type: "draftResult", draftId, chatId, accepted, ...(message.restoreTarget ? { target: message.restoreTarget } : {}) };
+      this.draftReceipts.set(key, receipt);
+      if (this.draftReceipts.size > 32) this.draftReceipts.delete([...this.draftReceipts.keys()][0]);
+      this.view?.webview.postMessage(receipt);
     }
   }
 
@@ -3837,6 +3853,13 @@ class SolderPanel {
       visualFrame,
       images: images.filter(a => !a.visual).map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) })).catch(() => {}).finally(() => {
         if (!run.note || run.note.sent) return;
+        // A started inspection spent its grant. Preserve text and any replacement
+        // attachments, but don't strand a dead image chip in the recovered draft.
+        if (inspection) {
+          const list = this.drafts.get(chat.id);
+          const index = list?.indexOf(inspection) ?? -1;
+          if (index >= 0) list?.splice(index, 1);
+        }
         this.errors.delete(chat.id);
         if (this.chat === chat && this.syncChat(true) === "gone") {
           this.noteResult(chat.id, message.knowledge, false, this.chat.id);
@@ -4425,6 +4448,8 @@ class SolderPanel {
       busy: !!run,
       noteRun: noteChip && run ? run.noteSteerId : "",
       noteReceipts: [...this.noteReceipts.values()],
+      draftReceipts: [...this.draftReceipts.values()],
+      submitting: [...this.submitting],
       elsewhere: this.elsewhere(),
       folder: this.chat.folder || "",
       workspaceName: (vscode.workspace.workspaceFolders || []).map((folder) => folder.name).join(" + "),

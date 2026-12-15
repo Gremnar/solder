@@ -52,9 +52,14 @@
     }
     saveDraft();
   }
-  /** @type {Map<string, {id: string, text: string}>} */
-  const pendingDrafts = new Map();
-  let draftSequence = 0;
+  /** @type {Map<string, {id: string, text: string, later?: string}>} */
+  const pendingDrafts = new Map(saved.pendingDrafts || []);
+  const inherited = new Set(pendingDrafts.keys());
+  for (const [key, pending] of pendingDrafts) {
+    if (pending.later) drafts.set(key, pending.later);
+    else drafts.delete(key);
+  }
+  let draftSequence = saved.draftSequence || 0;
   /** @param {string} first @param {string} rest */
   function joinDraft(first, rest) { return first && rest ? first + "\n\n" + rest : first || rest; }
   function saveDraft() {
@@ -63,7 +68,8 @@
     if (input.value) drafts.set(chat, input.value); else drafts.delete(chat);
     const stored = new Map(drafts);
     for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
-    vscode.setState({ noteWaiting: [...waiting], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "" });
+    vscode.setState({ noteWaiting: [...waiting], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
+      draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
   }
   /** @param {any} fields */
   function submitDraft(fields) {
@@ -79,9 +85,10 @@
     const pending = pendingDrafts.get(result.chatId);
     if (!pending || result.draftId !== pending.id) return;
     pendingDrafts.delete(result.chatId);
+    inherited.delete(result.chatId);
     if (!result.accepted) {
       const target = result.target || result.chatId;
-      if (state.chat.id === target) {
+      if (state?.chat.id === target) {
         input.value = joinDraft(pending.text, input.value);
         autosize();
       } else drafts.set(target, joinDraft(pending.text, drafts.get(target) || ""));
@@ -2654,6 +2661,15 @@
       hideSlash();
     }
     state = message;
+    for (const receipt of message.draftReceipts || []) settleDraft(receipt);
+    if (inherited.has(state.chat.id)) {
+      const key = state.chat.id;
+      const draftId = pendingDrafts.get(key)?.id;
+      if (!message.submitting?.includes(JSON.stringify([key, draftId]))) {
+        settleDraft({ chatId: key, draftId, accepted: false });
+        announce("Draft recovered. Check chat history before sending again.");
+      }
+    }
     if (!was || waiting.size) {
       for (const receipt of message.noteReceipts || []) if (!was || waiting.has(receipt.handle)) noteResult(receipt);
     }

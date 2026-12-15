@@ -15,6 +15,8 @@ const { ProjectList, createProject } = require("../src/projects.js");
 const { GatewayClient, GatewayError } = require("../src/gateway.js");
 const { RunRegistry } = require("../src/runs.js");
 const { unzip } = require("../src/docs.js");
+const { png } = require("./png.js");
+const { routeKey } = require("../src/visual.js");
 
 const load = /** @type {any} */ (Module)._load;
 const base = "http://localhost/";
@@ -33,6 +35,7 @@ const api = /** @type {any} */ ({
   return request === "vscode" ? api : load.call(this, request, ...rest);
 };
 const { SolderPanel } = require("../src/panel.js");
+const { VisualPreview } = require("../src/visual-preview.js");
 /** @type {any} */ (Module)._load = load;
 
 const marker = "private-finding-725";
@@ -76,7 +79,7 @@ async function setup(t, assist, inProject = false) {
     compactAt: 100000, cacheDiscount: "on", assistModels: assist ? ["model-a", "model-b"] : [] };
   const panel = Object.assign(Object.create(SolderPanel.prototype), {
     store, projects, chat, context: { globalStorageUri: { scheme: "file", fsPath: storage } },
-    preview: {},
+    preview: {}, draftReceipts: new Map(), submitting: new Set(),
     tools: { roots: () => [root], attached: new Set() }, toolsFor: () => ({}), useChat() {},
     folderMissing: () => false, settings: () => settings, scratchNoteFor: () => "", client: () => gateway,
     view: { webview: { postMessage(/** @type {any} */ m) {
@@ -226,6 +229,79 @@ for (const assist of [false, true]) {
     assert.ok(JSON.stringify(s.sent[1]).includes(marker));
   });
 }
+
+/** A real note and Preview grant. Only the canvas and consent are synthetic.
+ * @param {import("node:test").TestContext} t */
+async function combined(t) {
+  const s = await setup(t, false);
+  const { panel, chat, gateway } = s;
+  const file = path.join(chat.home, "card.html");
+  fs.writeFileSync(file, "<p>card</p>");
+  panel.models = [{ id: chat.model, vision: true, route: routeKey(gateway.endpoint, chat.model) }];
+  Object.assign(panel.tools, { shown: () => "card.html", scratchPath: () => "", base: () => chat.home });
+  panel.focusInput = () => {};
+  api.commands = { executeCommand() {} };
+  let id = 0;
+  const view = panel.preview.visual = new VisualPreview(panel, file, () => "chip-" + ++id, 10);
+  view.consent = async () => true;
+  const frame = { token: "frame", hash: view.source().hash, bytes: png(1024, 768, () => [25, 50, 75]), finish() {} };
+  view.frame = frame;
+  panel.attachPaste("ordinary attachment");
+  await view.stage(frame, { type: "inspect", text: "marked passage" });
+  const visualIds = panel.attachments.filter((/** @type {any} */ a) => a.visual).map((/** @type {any} */ a) => a.id);
+  assert.equal(visualIds.length, 2);
+  return { ...s, view, message: { ...s.request, visualIds } };
+}
+
+for (const fail of ["none", "route", "note", "visual", "model", "policy", "stale chip"]) {
+  test("joint note and Preview admission, " + fail, async t => {
+    const { gateway, panel, ui, note, scope, chat, view, message, run, sent, posted, store, settings } = await combined(t);
+    if (fail === "stale chip") message.visualIds.pop();
+    gateway._waitCooldown = async () => {
+      if (fail === "route") panel.client = () => ({ endpoint: gateway.endpoint });
+      if (fail === "note") ui.store.forget(scope, note);
+      if (fail === "visual") panel.models[0].vision = false;
+      if (fail === "model") chat.model = "model-b";
+      if (fail === "policy") settings.modelAllowed = () => false;
+    };
+    await run(message);
+    const ok = fail === "none";
+    assert.equal(sent.length, Number(ok), JSON.stringify(posted));
+    assert.deepEqual(posted.filter(m => m.type === "noteResult").map(m => m.sent), [ok]);
+    assert.ok(!posted.some(m => m.type === "draftResult" || m.type === "restore"));
+    assert.equal(view.urls.size, 0);
+    assert.equal(String(store.text(chat.id)).includes(marker), ok);
+    assert.doesNotMatch(String(store.text(chat.id)), /data:image/);
+    assert.ok(!fs.existsSync(panel.imagesFolder()));
+    if (ok) {
+      for (const text of [marker, "data:image/png", "ordinary attachment", "marked passage"])
+        assert.ok(JSON.stringify(sent).includes(text), text);
+      assert.equal(panel.attachments.length, 0);
+      assert.equal(view.chat, panel.chat);
+    } else {
+      assert.equal(panel.attachments[0].text, "ordinary attachment");
+      assert.ok(panel.attachments.some((/** @type {any} */ a) => a.text?.includes("marked passage")));
+      if (!view.grant) assert.ok(!panel.attachments.some((/** @type {any} */ a) => a.kind === "image"));
+    }
+  });
+}
+
+test("joint note and Preview retry rechecks support and never repeats the receipt", async t => {
+  for (const revoke of [false, true]) {
+    const { gateway, panel, message, sent, posted, run, chat, store } = await combined(t);
+    const stream = gateway._streamOnce;
+    gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+      const result = await stream(...args);
+      if (sent.length > 1) return result;
+      await store.saving.get(chat.id);
+      if (revoke) panel.models[0].vision = false;
+      throw Object.assign(new GatewayError("busy", { status: 503, transient: true }), { retryAfterMs: 1 });
+    };
+    await run(message);
+    assert.equal(sent.length, revoke ? 1 : 2);
+    assert.deepEqual(posted.filter(m => m.type === "noteResult").map(m => m.sent), [true]);
+  }
+});
 
 test("summarising earlier turns neither exposes nor admits the staged turn", async (t) => {
   const s = await setup(t, false);
