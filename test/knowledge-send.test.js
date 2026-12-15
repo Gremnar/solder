@@ -3,6 +3,7 @@
 // Real panel Send, Engine, gateway validation and ChatStore. No socket or editor.
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { EventEmitter, once } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -13,6 +14,7 @@ const { ChatStore } = require("../src/store.js");
 const { ProjectList, createProject } = require("../src/projects.js");
 const { GatewayClient, GatewayError } = require("../src/gateway.js");
 const { RunRegistry } = require("../src/runs.js");
+const { unzip } = require("../src/docs.js");
 
 const load = /** @type {any} */ (Module)._load;
 const base = "http://localhost/";
@@ -21,7 +23,11 @@ const api = /** @type {any} */ ({
   env: {}, workspace: { isTrusted: true, textDocuments: [], getConfiguration: () => ({
     get: (/** @type {string} */ key, /** @type {any} */ fallback) => key === "endpoint" ? endpoint : fallback,
   }) },
-  window: { showInformationMessage() {}, showWarningMessage: async () => "Attach", showQuickPick: async (/** @type {any[]} */ rows) => rows[1] },
+  ProgressLocation: { Notification: 1 },
+  window: {
+    showInformationMessage() {}, showWarningMessage: async () => "Attach", showQuickPick: async (/** @type {any[]} */ rows) => rows[1],
+    withProgress: (/** @type {any} */ _options, /** @type {any} */ task) => task({ report() {} }, { onCancellationRequested() {} }),
+  },
 });
 /** @type {any} */ (Module)._load = function (/** @type {string} */ request, /** @type {any[]} */ ...rest) {
   return request === "vscode" ? api : load.call(this, request, ...rest);
@@ -30,9 +36,8 @@ const { SolderPanel } = require("../src/panel.js");
 /** @type {any} */ (Module)._load = load;
 
 const marker = "private-finding-725";
-const tick = () => new Promise((resolve) => setImmediate(resolve));
 /** @param {import("node:test").TestContext} t @param {boolean} assist */
-async function setup(t, assist) {
+async function setup(t, assist, inProject = false) {
   endpoint = base;
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "kn-"));
   t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 3 }));
@@ -44,12 +49,20 @@ async function setup(t, assist) {
   chat.model = "model-a";
   chat.home = root;
   chat.messages.push({ role: "user", content: "first" }, { role: "assistant", content: "answer" });
-  await store.save(chat);
   const projects = new ProjectList(path.join(storage, "projects.json"));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   createProject(project);
   projects.add(project);
+  if (inProject) {
+    chat.folder = "origin";
+    chat.project = path.join(root, chat.folder);
+    fs.mkdirSync(chat.project);
+    createProject(chat.project);
+    projects.add(chat.project);
+  }
+  await store.save(chat);
+  const receipts = new EventEmitter();
   /** @type {any[]} */
   const sent = [], posted = [], events = [];
   const gateway = /** @type {any} */ (new GatewayClient({ endpoint, apiKey: "" }));
@@ -65,7 +78,10 @@ async function setup(t, assist) {
     store, projects, chat, context: { globalStorageUri: { scheme: "file", fsPath: storage } },
     tools: { roots: () => [root], attached: new Set() }, toolsFor: () => ({}), useChat() {},
     folderMissing: () => false, settings: () => settings, scratchNoteFor: () => "", client: () => gateway,
-    view: { webview: { postMessage: (/** @type {any} */ m) => posted.push(m) } },
+    view: { webview: { postMessage(/** @type {any} */ m) {
+      posted.push(m);
+      if (m.type === "noteResult") receipts.emit(m.handle, m);
+    } } },
     promptContext: () => ({ workspace: root }), errors: new Map(), awayDone: [], unreadChats: new Map(),
     noteReceipts: new Map(), runs: new RunRegistry(), drafts: new Map(), _itemsGen: 0, post() {},
     onEvent: (/** @type {any} */ e) => events.push(e),
@@ -77,22 +93,40 @@ async function setup(t, assist) {
   const handle = ui.pending.get(chat.id)?.chip.id;
   assert.ok(handle);
   const request = { type: "send", chatId: chat.id, text: "rejected-draft-17", knowledge: handle };
+  const execute = t.mock.method(panel, "executeRun");
   const run = async (message = request) => {
-    await panel.onMessage(message);
-    for (let i = 0; panel.runs.size && i < 5000; i++) await tick();
-    assert.equal(panel.runs.size, 0);
-    await tick();
-    await store.saving.get(chat.id);
+    // A synchronous rejection has no run. A dispatch can post its receipt
+    // before completion, while a late rejection posts it after the run ends.
+    const id = message.chatId || panel.chat.id;
+    const send = async () => {
+      const receipt = message.knowledge ? once(receipts, message.knowledge) : null;
+      const before = execute.mock.callCount();
+      await panel.onMessage(message);
+      for (const call of execute.mock.calls.slice(before)) await call.result;
+      if (receipt) assert.equal((await receipt)[0].chatId, id);
+      assert.equal(panel.runs.size, 0);
+      await store.saving.get(id);
+    };
+    const deadline = Promise.withResolvers();
+    const timer = setTimeout(() => deadline.reject(new Error("Timed out waiting for Send completion and receipt")), 30_000);
+    try { await Promise.race([send(), deadline.promise]); }
+    finally { clearTimeout(timer); }
   };
   return { panel, scope, note, project, chat, ui, gateway, sent, posted, settings, store, other, handle, request, run, events };
 }
 
 for (const assist of [false, true]) {
   const lane = assist ? "Assist" : "Tool";
-  for (const change of ["project", "model", "policy", "endpoint", "forget", "switch", "reload", "stop", "deletion", "history"]) {
+  for (const change of ["project", "listed project move", "model", "policy", "endpoint", "forget", "switch", "reload", "stop", "deletion", "history"]) {
     test(lane + " never saves or sends a rejected personal turn after " + change, async (t) => {
-      const s = await setup(t, assist);
+      const move = change === "listed project move";
+      const s = await setup(t, assist, move);
       const { chat, store, other, project, panel, gateway, settings, scope, note, ui, handle, sent } = s;
+      if (move) {
+        assert.ok(panel.projects.has(chat.project) && panel.projects.has(project));
+        assert.notEqual(chat.project, project);
+        assert.equal(scope.root, fs.realpathSync.native(chat.project));
+      }
       const attachment = { id: "kept", kind: "paste", text: "valid", lines: 1 };
       panel.attachments.push(attachment);
       const save = store.save.bind(store);
@@ -104,6 +138,13 @@ for (const assist of [false, true]) {
         assert.doesNotMatch(String(store.text(chat.id)), /private-finding|rejected-draft-17/);
         const foreign = other.load(chat.id);
         if (change === "project") { foreign.project = project; await other.save(foreign); }
+        if (move) {
+          const peer = Object.assign(Object.create(SolderPanel.prototype), {
+            store: other, chat: foreign, projects: new ProjectList(panel.projects.file), runs: new RunRegistry(),
+            tools: { roots: () => [chat.home], root: () => chat.home, rootOf: () => chat.home }, useChat() {}, post() {},
+          });
+          await peer.moveChatToProject(chat.id, project);
+        }
         if (change === "model") { foreign.model = "model-b"; await other.save(foreign); }
         if (change === "policy") settings.modelAllowed = () => false;
         if (change === "switch") panel.chat = Engine.newChat();
@@ -127,6 +168,14 @@ for (const assist of [false, true]) {
       if (change === "deletion") assert.equal(store.text(chat.id), null);
       assert.doesNotMatch(String(store.text(chat.id)), /private-finding|rejected-draft-17/);
       assert.doesNotMatch(JSON.stringify(chat), /private-finding|rejected-draft-17/);
+      if (move) {
+        assert.equal(JSON.parse(String(store.text(chat.id))).project, project);
+        assert.equal(panel.chat.project, project);
+        const [destination] = ui.choices();
+        assert.notEqual(destination.key, scope.key);
+        assert.deepEqual(ui.store.list(destination), []);
+        assert.deepEqual(ui.store.list(scope), [note]);
+      }
       if (change === "policy") {
         settings.modelAllowed = () => true;
         ui.store.forget(scope, note);
@@ -268,4 +317,35 @@ test("a stale handle cannot send a replacement note or drop other attachments", 
   assert.equal(ui.pending.get(chat.id)?.chip.id, "replacement");
   assert.equal(panel.noteReceipts.get(handle).sent, false);
   assert.equal(panel.attachments[0].id, "keep");
+});
+
+test("whole project ZIP skips the overlapping profile's note database and sidecars, preserving namesakes", async (t) => {
+  const { panel, ui, sent } = await setup(t, false);
+  // A listed project can contain the profile while the open workspace does not.
+  const profile = path.dirname(ui.store.file);
+  const folder = path.dirname(profile);
+  createProject(folder);
+  panel.projects.add(folder);
+  panel.projectNames = new Map();
+  panel.projectsView = {};
+  assert.ok(fs.readFileSync(ui.store.file).includes(marker));
+  const names = ["knowledge.sqlite", "knowledge.sqlite-wal", "knowledge.sqlite-shm", "knowledge.sqlite-journal"];
+  for (const name of names) {
+    if (name !== "knowledge.sqlite") fs.writeFileSync(path.join(profile, name), marker);
+    fs.writeFileSync(path.join(folder, name), "project " + name);
+  }
+
+  const target = path.join(folder, "export.zip");
+  const result = await panel.exportProject(folder, "all", target);
+  assert.ok(result, panel.projectsView.notice);
+  assert.deepEqual(result.skipped, []);
+  const files = unzip(fs.readFileSync(target), () => true);
+  assert.equal(files.size, result.files);
+  const prefix = path.basename(folder) + "/";
+  for (const name of names) {
+    assert.equal(files.has(prefix + path.basename(profile) + "/" + name), false, name);
+    assert.equal(files.get(prefix + name)?.toString(), "project " + name);
+  }
+  for (const [name, bytes] of files) assert.equal(bytes.includes(marker), false, name);
+  assert.equal(sent.length, 0);
 });
