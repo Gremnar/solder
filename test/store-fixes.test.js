@@ -190,3 +190,30 @@ test("a foreign delete and an owner pin during diagnostics cannot silently lose 
     assert.equal(Engine.fork(durable).batchOwner, undefined);
   } finally { fs.rmSync(top, { recursive: true, force: true }); }
 });
+
+test("a second writer cannot claim an active id without a baseline or edit a copied live snapshot", async () => {
+  const { beginBatch, endBatch } = require("../src/store.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "batch-claim-"));
+  const owner = new ChatStore(top), stranger = new ChatStore(top), reader = new ChatStore(top);
+  const first = chat("sameid"), next = chat("sameid");
+  try {
+    beginBatch(first);
+    await owner.save(first);
+    beginBatch(next);
+    await assert.rejects(stranger.save(next), /Another window/);
+    const copy = reader.load(first.id);
+    copy.pinned = true;
+    await reader.save(copy);
+    copy.messages.push({ role: "user", content: "competing turn" });
+    await assert.rejects(reader.save(copy), /Another window/);
+    const durable = JSON.parse(fs.readFileSync(owner.file(first.id), "utf8"));
+    assert.equal(durable.batchOwner.id, first.batchOwner.id);
+    assert.equal(durable.pinned, true);
+    assert.deepEqual(durable.messages, first.messages);
+    assert.deepEqual(fs.readdirSync(owner.folder).filter(f => f.endsWith(".json")), ["sameid.json"]);
+  } finally {
+    endBatch(first);
+    endBatch(next);
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});

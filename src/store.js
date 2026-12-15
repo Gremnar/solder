@@ -660,14 +660,19 @@ class ChatStore {
     const known = this.known.get(chat.id);
     const target = this.file(chat.id);
     const stamp = stampOf(target);
-    if (!known || stamp === known.stamp) return true;
+    // On first claim check the saved owner under the chat lock even when
+    // this window has no baseline yet or the file stamp happens to match.
+    const own = ownsBatch(chat);
+    const claiming = own && !batches.get(chat.batchOwner.id)?.close;
+    const foreign = !own && !!chat.batchOwner;
+    if (known && stamp === known.stamp && !claiming && !foreign) return true;
     if (stamp === null) {
-      if (!known.stamp) return true;
+      if (!known?.stamp && !claiming && !foreign) return true;
       const err = new Error(`Couldn't inspect ${path.basename(target)} before saving.`);
       /** @type {any} */ (err).code = "EIO";
       throw err;
     }
-    const mineAdded = bodyOf(chat) !== known.body || ownsBatch(chat);
+    const mineAdded = !known || own || bodyOf(chat) !== known.body;
     if (stamp === "") {
       if (mineAdded || !known.stamp) return true;
       // Deleted there, and nothing new here: deleted here too, as if it had been done in this window.
@@ -689,13 +694,21 @@ class ChatStore {
       }
       throw error;
     }
-    if (sha(text) === known.hash) { known.stamp = stamp; return true; }
+    const unchanged = known && sha(text) === known.hash;
+    if (known && unchanged && !claiming && !foreign) { known.stamp = stamp; return true; }
     const theirs = parse(text);
     if (!theirs) return true;
-    if (mineAdded && this.batchAlive(theirs.batchOwner) && theirs.batchOwner.id !== chat.batchOwner?.id) {
+    const active = this.batchAlive(theirs.batchOwner);
+    if (mineAdded && active && (!own || theirs.batchOwner.id !== chat.batchOwner.id)) {
       throw new Error("Another window is still working on this batch.");
     }
+    if (!known) return true;
+    if (unchanged) { known.stamp = stamp; return true; }
     if (bodyOf(theirs) === known.body) {
+      if (!mineAdded) {
+        if (active) chat.batchOwner = theirs.batchOwner;
+        else delete chat.batchOwner;
+      }
       // Only something set there (a pin, a name): kept, where this window didn't set the same thing itself.
       for (const name of SETTABLE) {
         if (!same(chat[name], known.set[name]) || same(theirs[name], known.set[name])) continue;
