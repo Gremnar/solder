@@ -4,6 +4,10 @@
 the Settings screen's actions, editors and tabs, the language services, and the organization policy as the extension
 reads it.
 
+`node check/run.js visual preview` checks Static Preview and Live Preview. The visual check compares model-bound PNGs with known HTML colors and SVG edges in Chromium. It also checks read-only commands, the frame limit, Stop, a parent edit and Undo. It uses a scripted client and makes no provider requests.
+
+`node --test test/visual-turn.test.js` checks authorization, retries and chat storage offline. To repeat the reopen, Edit and Resume cases with a previous build, point `SOLDER_VISUAL_BASE` at a trusted local archive containing that build's `src`, `media` and `package.json`. The test loads code from that folder. It uses temporary synthetic chats.
+
 ```
 node check/run.js              every check
 node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, knowledge)

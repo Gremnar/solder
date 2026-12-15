@@ -37,7 +37,8 @@ exports.run = async function () {
     panel.view = { webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); } }, visible: true };
     const command = { type: "command", name: "coordinate", arg: "--review Align examples" };
     let reviews = 0;
-    panel.client = () => ({ reply: async (/** @type {any} */ req) => {
+    const client1 = { reply: async (/** @type {any} */ req) => {
+      req.beforeSend?.();
       const last = req.messages.at(-1);
       if (!req.tools) {
         reviews++;
@@ -55,7 +56,8 @@ exports.run = async function () {
             : { path: file, old_text: "original", new_text: "saved " + file }) }))
           : ["producer", "consumer"].map((role, n) => ({ id: role, name: "delegate",
             arguments: JSON.stringify({ role, task: "Update " + role, mode: "edit", paths: names.slice(n * 2, n * 2 + 2) }) })) };
-    } });
+    } };
+    panel.client = () => client1;
     await panel.onMessage(command);
     assert.equal(panel.chat.messages.length, 0);
     assert.ok(posted.some(m => m.type === "restore" && m.text === "/coordinate " + command.arg));

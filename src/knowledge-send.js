@@ -72,6 +72,7 @@ class KnowledgeSend {
     this.sent = true;
     const { panel, chat, run } = this;
     run.chat = chat;
+    if (run.visual) run.visual.chat = chat;
     panel.chat = chat;
     panel.knowledge.pending.delete(chat.id);
     panel.attachments = [];

@@ -76,6 +76,7 @@ async function setup(t, assist, inProject = false) {
     compactAt: 100000, cacheDiscount: "on", assistModels: assist ? ["model-a", "model-b"] : [] };
   const panel = Object.assign(Object.create(SolderPanel.prototype), {
     store, projects, chat, context: { globalStorageUri: { scheme: "file", fsPath: storage } },
+    preview: {},
     tools: { roots: () => [root], attached: new Set() }, toolsFor: () => ({}), useChat() {},
     folderMissing: () => false, settings: () => settings, scratchNoteFor: () => "", client: () => gateway,
     view: { webview: { postMessage(/** @type {any} */ m) {
@@ -140,7 +141,7 @@ for (const assist of [false, true]) {
         if (change === "project") { foreign.project = project; await other.save(foreign); }
         if (move) {
           const peer = Object.assign(Object.create(SolderPanel.prototype), {
-            store: other, chat: foreign, projects: new ProjectList(panel.projects.file), runs: new RunRegistry(),
+            store: other, chat: foreign, projects: new ProjectList(panel.projects.file), runs: new RunRegistry(), preview: {},
             tools: { roots: () => [chat.home], root: () => chat.home, rootOf: () => chat.home }, useChat() {}, post() {},
           });
           await peer.moveChatToProject(chat.id, project);

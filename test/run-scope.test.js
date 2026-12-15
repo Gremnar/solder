@@ -311,6 +311,7 @@ test("oversized selection and attachment restore the exact command, notes and at
   panel.runs.clear();
   panel.drafts = new Map();
   panel.knowledge = { pending: new Map() };
+  panel.preview = {};
   panel.useChat = () => {};
   panel.syncChat = () => {};
   panel.folderMissing = () => false;

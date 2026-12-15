@@ -64,6 +64,8 @@
       { "command": "solder.generateCommitMessage", "title": "Generate commit message", "category": "Solder", "icon": "$(sparkle)" },
       { "command": "solder.previewFile", "title": "Preview in Solder", "category": "Solder", "icon": "$(open-preview)" },
       { "command": "solder.preview.reload", "title": "Reload preview", "category": "Solder", "icon": "$(refresh)" },
+      { "command": "solder.preview.inspect", "title": "Open Static Preview for visual inspection", "category": "Solder", "icon": "$(device-camera)" },
+      { "command": "solder.preview.selection", "title": "Add preview selection to Solder draft", "category": "Solder", "icon": "$(add)" },
       { "command": "solder.preview.openSource", "title": "Open source file", "category": "Solder", "icon": "$(go-to-file)" },
       { "command": "solder.preview.openInBrowser", "title": "Open in Integrated Browser", "category": "Solder", "icon": "$(globe)" },
       { "command": "solder.preview.sendErrors", "title": "Attach preview errors to Solder", "category": "Solder", "icon": "$(warning)" }
@@ -79,6 +81,9 @@
       ],
       "editor/title": [
         { "command": "solder.preview.sendErrors", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasErrors", "group": "navigation@1" },
+        { "command": "solder.preview.inspect", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.previewHasFile && isWorkspaceTrusted", "group": "navigation@1" },
+        { "command": "solder.preview.selection", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.previewHasFile && isWorkspaceTrusted", "group": "navigation@1" },
+        { "command": "solder.preview.inspect", "when": "resourceScheme == file && resourceExtname =~ /^\\.(html?|svg)$/i && isWorkspaceTrusted", "group": "1_solder@3" },
         { "command": "solder.preview.reload", "when": "activeWebviewPanelId == 'solder.preview'", "group": "navigation@2" },
         { "command": "solder.preview.openSource", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasFile", "group": "navigation@3" },
         { "command": "solder.preview.openInBrowser", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.hasIntegratedBrowser", "group": "navigation@4" }

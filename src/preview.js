@@ -612,6 +612,12 @@ function errorBridgeScript(reloadToken = "1") {
       `}catch(e){}}` +
       `if(typeof origErr==="function")return origErr.apply(console,arguments);` +
     `};` +
+    // Only the host can request a selection. It accepts at most one matching reply as untrusted paste text.
+    `var selection=window.getSelection.bind(window);` +
+    `window.addEventListener("message",function(ev){var d=ev.data;` +
+      `if(!d||d.type!=="readPreviewSelection"||d.token!==tok||typeof d.id!=="string")return;` +
+      `try{api.postMessage({type:"previewSelection",token:tok,id:d.id,text:String(selection()||"").slice(0,2001)});}catch(e){}` +
+    `});` +
     `function ready(){try{api.postMessage({type:"previewReady",token:tok});}catch(e){}}` +
     `if(document.readyState==="complete")ready();else window.addEventListener("load",ready,{once:true});` +
   `})();`;

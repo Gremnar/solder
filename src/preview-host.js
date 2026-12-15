@@ -13,6 +13,8 @@
 const vscode = require("vscode");
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
+const { digest, sameLocalPath } = require("./visual.js");
 const { within } = require("./tools.js");
 const {
   MAX_PREVIEW_ERRORS,
@@ -41,8 +43,11 @@ class PreviewHost {
     this.log = log || (() => {});
     /** @type {vscode.WebviewPanel | null} */
     this._panel = null;
+    /** @type {import("./visual-preview.js").VisualPreview | null} */
+    this.visual = null;
     /** @type {{full: string, shown: string, dir: string, kind: "html" | "svg" | "md", roots: string[], snippet?: string, errors: any[], token: string, cleanTimer: any} | null} */
     this._current = null;
+    this.renderedHash = "";
     /** Lowercased full paths whose preview tab the user explicitly closed (muted for auto-open this session). @type {Set<string>} */
     this._dismissed = new Set();
     /** @type {any} */
@@ -83,6 +88,28 @@ class PreviewHost {
     return this._current?.full || "";
   }
 
+  /** Read only on an explicit editor-title action. A page can influence the text, never the path or action.
+   * @returns {Promise<{text: string, current: () => boolean} | null>} */
+  async selection() {
+    const panel = this._panel, target = this._current;
+    if (!panel?.visible || !target?.full || this.visual || target.kind === "md") return null;
+    const token = target.token, id = crypto.randomBytes(24).toString("hex");
+    const current = () => panel === this._panel && this._current === target && token === target.token;
+    return new Promise(resolve => {
+      const done = (text = "") => {
+        listener.dispose();
+        clearTimeout(timer);
+        resolve(text && current() ? { text, current } : null);
+      };
+      const listener = panel.webview.onDidReceiveMessage(msg => {
+        if (msg?.type === "previewSelection" && msg.token === token && msg.id === id && typeof msg.text === "string")
+          done(msg.text.slice(0, 2001));
+      });
+      const timer = setTimeout(done, 1800);
+      panel.webview.postMessage({ type: "readPreviewSelection", token, id }).then(ok => { if (!ok) done(); }, () => done());
+    });
+  }
+
   /** Current previewed file summary, or null when closed or snippet-only. @returns {{full: string, shown: string, kind: "html" | "svg" | "md"} | null} */
   currentInfo() {
     if (!this._current?.full) return null;
@@ -112,6 +139,7 @@ class PreviewHost {
    */
   async openFile(fullPath, { shown = "", focus = false, auto = false, roots = [] } = {}) {
     if (this._disposed) return false;
+    if (this.visual && auto) return false;
     const kind = previewKind(fullPath);
     if (!kind) return false;
     const full = path.resolve(fullPath);
@@ -145,6 +173,7 @@ class PreviewHost {
     await this.browserCapabilities();
     if (this._disposed || seq !== this._openSeq) return false;
 
+    if (this.visual) this.close();
     const prev = this._current;
     clearTimeout(this._reloadTimer);
     this._reloadTimer = null;
@@ -187,6 +216,7 @@ class PreviewHost {
     const seq = ++this._openSeq;
     await this.browserCapabilities();
     if (this._disposed || seq !== this._openSeq) return false;
+    if (this.visual) this.close();
     const prev = this._current;
     clearTimeout(this._reloadTimer);
     this._reloadTimer = null;
@@ -213,6 +243,11 @@ class PreviewHost {
   async onFileChanged(fullPath, { bySolder = false, shown = "", roots = [], autoOpen = false } = {}) {
     if (this._disposed || !fullPath) return false;
     const full = path.resolve(fullPath);
+    // Static inspection stays pinned. Its parent run refreshes once per settled batch.
+    if (this.visual) {
+      if (sameLocalPath(this.visual.full, full) && !this.visual.running) this._scheduleReload();
+      return false;
+    }
     const key = full.toLowerCase();
 
     if (this._panel && this._current && this._current.full) {
@@ -224,6 +259,7 @@ class PreviewHost {
       // If Solder wrote/edited a different renderable HTML/SVG file while auto-open is enabled, switch preview to it.
       if (bySolder && autoOpen && isPreviewablePath(full)) {
         if (await this.openFile(full, { shown, focus: false, auto: true, roots })) return true;
+        if (!this._current || this.visual) return false;
       }
       // Sibling asset change inside the previewed file's folder tree: live-reload in place (narrowed to dir to avoid
       // reloading on unrelated JS/JSON saves elsewhere in a large workspace; for Markdown, only image assets reload).
@@ -246,6 +282,10 @@ class PreviewHost {
   /** Reload the active Live Preview tab in place (re-reading from live editor buffer or disk asynchronously). */
   async reload() {
     if (this._disposed || !this._panel || !this._current) return false;
+    if (this.visual) {
+      clearTimeout(this._reloadTimer);
+      return this.visual.reload();
+    }
     const target = this._current;
     const rseq = ++this._reloadReqSeq;
     let source = target.snippet ?? null;
@@ -316,6 +356,25 @@ class PreviewHost {
     return vscode.env.openExternal(vscode.Uri.parse(url, true));
   }
 
+  /** Use the same Preview tab surface, always a fresh webview isolated from any earlier page scripts.
+   * @param {import("./visual-preview.js").VisualPreview} visual */
+  openVisual(visual) {
+    if (this._disposed) return;
+    const source = visual.source();
+    if (this._current) this.onClean(this._current);
+    this.close();
+    const panel = this._ensurePanel([], true);
+    this.visual = visual;
+    const { full, shown } = visual;
+    this._current = { full, shown, dir: path.dirname(full), roots: [], kind: /\.svg$/i.test(full) ? "svg" : "html",
+      errors: [], token: String(++this._reloadSeq), cleanTimer: null };
+    this._setContext("solder.previewHasFile", true);
+    this._setContext("solder.previewCanOpenBrowser", false);
+    this._setContext("solder.previewHasErrors", false);
+    panel.title = "Static " + this._title();
+    visual.open(panel, source);
+  }
+
   /** @param {string[]} rootDirs @param {boolean} focus @param {boolean} [enableScripts] */
   _ensurePanel(rootDirs, focus, enableScripts = true) {
     const uris = rootDirs.map((d) => vscode.Uri.file(d));
@@ -333,8 +392,16 @@ class PreviewHost {
     if (this.extensionUri) {
       panel.iconPath = vscode.Uri.joinPath(this.extensionUri, "media", "solder.svg");
     }
-    panel.webview.onDidReceiveMessage((msg) => this._onMessage(msg));
+    panel.webview.onDidReceiveMessage((msg) => {
+      if (panel !== this._panel) return;
+      if (this.visual) this.visual.receive(msg);
+      else this._onMessage(msg);
+    });
     panel.onDidDispose(() => {
+      if (panel !== this._panel) return;
+      this.visual?.dispose();
+      this.visual = null;
+      this._openSeq++;
       const was = this._current;
       this._clearCleanTimer();
       clearTimeout(this._reloadTimer);
@@ -353,6 +420,7 @@ class PreviewHost {
   /** @param {vscode.WebviewPanel} panel @param {string} source */
   _render(panel, source) {
     if (!this._current) return;
+    this.renderedHash = digest(source);
     let baseHref = "";
     if (this._current.dir) {
       const rawBase = panel.webview.asWebviewUri(vscode.Uri.file(this._current.dir)).toString(true);
@@ -427,6 +495,8 @@ class PreviewHost {
   /** Close the preview tab (used by tests and user reset) without permanently disposing the host. */
   close() {
     this._openSeq++;
+    this.visual?.dispose();
+    this.visual = null;
     this._clearCleanTimer();
     clearTimeout(this._reloadTimer);
     this._reloadTimer = null;

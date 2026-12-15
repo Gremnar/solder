@@ -132,9 +132,10 @@ function estimate(text) {
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   save(chat: Chat): Promise<void>,
- *   imageUrl?(image: {file: string, name: string}): string | null,
+ *   inspectChanges?(changes: any[], signal: AbortSignal): Promise<{content: string, image: any} | null>,
+ *   imageUrl?(image: {file: string, name: string} | {visual: true, name: string}): string | null,
  * }} Host
- *   imageUrl: an image attached to a message (meta.images) as a data URL, or null when it's gone
+ *   imageUrl: a stored attachment or this run's Preview frame as a data URL, or null when it's gone
  * @typedef {{model: string, effort?: string, compactAt: number, maxRounds: number, assistMaxRounds?: number, assistCarryTokens?: number, modelAllowed?: ((id: string) => boolean) | null,
  *            isSubagent?: boolean, readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
  *   assistTwinOf: a Tool model's Assist twin on offer ("" for none): it writes summaries and titles, free of the allowance
@@ -239,7 +240,7 @@ class Engine {
   /**
    * Your message, then the loop until the model answers.
    * @param {Chat} chat @param {string} text what you typed
-   * @param {{context?: string, chips?: string[], attachments?: any[], images?: {file: string, name: string, mime?: string, width?: number, height?: number}[],
+   * @param {{context?: string, chips?: string[], attachments?: any[], visualFrame?: {visual: true, name: string}, images?: {file: string, name: string, mime?: string, width?: number, height?: number}[],
    *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, coordinate?: "plan" | "review", personalNote?: boolean}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
    *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review) without mutating systemPrompt/tools or busting the cache;
@@ -256,7 +257,7 @@ class Engine {
       if (extra.coordinate) {
         const s = this.settings(), model = modelOf(chat, s);
         if (model && laneOf(model, s) === "tool" && !extra.readOnlyTurn && !s.readOnly && this.host.editScope
-          && this._allowDelegate() && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
+          && this._allowDelegate() && !extra.personalNote && !extra.visualFrame && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
           this.coordinationGrant = { task: text, context: extra.context || "", model, review: extra.coordinate === "review" };
           chips.unshift(extra.coordinate === "review" ? "Coordinate · review requested" : "Coordinate · plan only");
           this.planChips = chips;
@@ -268,6 +269,7 @@ class Engine {
         ...(extra.personalNote ? { personalNote: true } : {}),
         ...(extra.attachments?.length ? { attachments: extra.attachments } : {}),
         ...(extra.images?.length ? { images: extra.images } : {}),
+        ...(extra.visualFrame ? { visualFrame: extra.visualFrame } : {}),
         ...(extra.scratch ? { scratch: extra.scratch } : {}),
         ...(extra.readOnlyTurn ? { readOnlyTurn: true } : {}),
         ...(extra.coordinate ? { coordinated: true } : {}),
@@ -616,8 +618,22 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.emit({ type: "done", chat: chat.id, limit: maxRounds, refusedBatch: true });
         return;
       }
+      const firstResult = chat.messages.length;
       await this._batch(chat, assistant, reply.finishReason === "length", maxRounds - rounds, signal, unread);
       if (signal.aborted) throw new Cancelled();
+      if (!assistLane && !settings.isSubagent && this.host.inspectChanges) {
+        const changes = chat.messages.slice(firstResult).flatMap(m => m.meta?.changes ?? (m.meta?.change ? [m.meta.change] : []));
+        const frame = await this.host.inspectChanges(changes, signal);
+        if (signal.aborted) throw new Cancelled();
+        if (frame) {
+          // Only after ALL tool results. An automatic continuation keeps the original turn's
+          // Review, Undo, read-only policy, step limit and compaction boundary.
+          chat.messages.push({ role: "user", content: frame.content,
+            meta: { resume: true, auto: true, typed: frame.image.name, visualFrame: frame.image } });
+          await this._save(chat);
+          this.emit({ type: "message", chat: chat.id });
+        }
+      }
     }
   }
 
@@ -1185,6 +1201,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {Chat} chat @param {any} request @param {boolean} [side]
    */
   async _patient(chat, request, side = false) {
+    // An image-bearing request may already have been billed when the connection fails.
+    if (request.messages.some((/** @type {any} */ m) => Array.isArray(m.content)
+        && m.content.some((/** @type {any} */ p) => p.type === "image_url"))) request = { ...request, noUncertainRetry: true };
     let uncertainTried = false;
     let emptyTried = false;
     const budgeted = !request.assist && this.settings().isSubagent;
@@ -1210,7 +1229,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let recentTail = "";
       let cutFound = false;
       try {
-        const reply = await this.client.reply({ ...request, ...(side ? { sideRequest: true } : {}), onText: (/** @type {string} */ text) => {
+        const reply = await this.client.reply({ ...request, ...(side ? { sideRequest: true } : this.host.inspectChanges ? { visualTurn: true } : {}), onText: (/** @type {string} */ text) => {
           shownChunks.push(text);
           shownLen += text.length;
           if (side) return;
@@ -1273,11 +1292,18 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const last = request.messages[request.messages.length - 1];
         if (e.empty) {
           // Only after results (not after your own message): on the Assist lane those are inside a user message.
-          const afterResults = request.assist ? chat.messages[chat.messages.length - 1]?.role === "tool" : last.role === "tool";
+          const afterResults = request.assist ? chat.messages.at(-1)?.role === "tool"
+            : last.role === "tool" || (isVisualContinuation(chat.messages, chat.messages.length - 1)
+              && request.messages.at(-2)?.role === "tool" && last.role === "user");
           if (!e.transient || emptyTried || !afterResults) throw error;
           emptyTried = true;
           const note = request.assist ? assistText(TEXTS.emptyReply) : TEXTS.emptyReply;
-          request = { ...request, messages: [...request.messages.slice(0, -1), { ...last, content: last.content + note }] };
+          // A confirmed empty reply after results gets the usual one corrective
+          // note. Keep image parts intact and re-run consent checks on this attempt.
+          const content = Array.isArray(last.content)
+            ? [{ ...last.content[0], text: last.content[0].text + note }, ...last.content.slice(1)]
+            : last.content + note;
+          request = { ...request, messages: [...request.messages.slice(0, -1), { ...last, content }] };
           this.emit({ type: "retrying", chat: chat.id, why: "empty" });
           continue;
         }
@@ -1586,6 +1612,14 @@ function untilStopped(work, signal) {
   return Promise.race([work, stopped]).finally(() => signal.removeEventListener("abort", onAbort));
 }
 
+/** Only our in-batch image continuation, never an ordinary Resume or new turn.
+ * @param {Stored[]} messages @param {number} index */
+function isVisualContinuation(messages, index) {
+  const m = messages[index];
+  return m?.role === "user" && m.meta?.auto && m.meta?.resume && m.meta?.visualFrame?.visual === true
+    && messages[index - 1]?.role === "tool";
+}
+
 /**
  * Whether the tool-calling loop containing `sliced[offset]` was closed by a plain assistant text reply before the
  * next user message. An interrupted turn (Stop, declined approval, step limit, error) followed by a new user message
@@ -1593,10 +1627,13 @@ function untilStopped(work, signal) {
  * @param {Stored[]} sliced @param {number} offset
  */
 function isClosedCallTurn(sliced, offset) {
+  let inspected = false;
   for (let j = offset + 1; j < sliced.length; j++) {
     const m = sliced[j];
+    if (isVisualContinuation(sliced, j)) { inspected = true; continue; }
     if (m.role === "user") return false;
     if (m.role === "assistant") {
+      if (inspected && m.meta?.incomplete) return false;
       const hasCalls = m.tool_calls?.some((/** @type {any} */ c) => c.function?.name !== "plan");
       if (!hasCalls && String(m.content || "").trim()) return true;
     }
@@ -1738,6 +1775,8 @@ function withImages(message, earlier, imageUrl) {
 
 /** The images a stored message has (pasted or attached with it). @param {Stored} message @returns {any[]} */
 function imagesOf(message) {
+  // A label only. The owning turn alone can resolve this exact object to an in-memory URL.
+  if (message.role === "user" && message.meta?.visualFrame?.visual === true) return [message.meta.visualFrame];
   return message.role === "user" && Array.isArray(message.meta?.images) ? message.meta.images : [];
 }
 

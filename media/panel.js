@@ -18,37 +18,75 @@
   let stickToBottom = true;
 
   const saved = vscode.getState() || {};
-  input.value = saved.draft || "";
-  // Preserve the user's text across the host's admission checks. No note text
-  // comes here. A rejection restores the draft ahead of anything typed since.
+  input.value = saved.drafts ? "" : saved.draft || "";
+  // Text and attachments follow the same chat. Until the host accepts Send, save
+  // the original alongside any further typing, including across a webview reload.
+  const drafts = new Map(Object.entries(saved.drafts || Object.fromEntries(saved.noteDrafts || [])));
+  if (!saved.drafts && saved.noteChat && saved.draft) {
+    drafts.set(saved.noteChat, saved.draft);
+    input.value = "";
+  }
+  // An opaque handle stays pending until the transport receipt. No private text here.
   const waiting = new Map(saved.noteWaiting || []);
   const recover = new Set(waiting.keys());
-  const parked = new Map(saved.noteDrafts || []);
-  let draftOwner = saved.noteChat || "";
-  function saveDraft() {
-    vscode.setState({ draft: input.value, noteWaiting: [...waiting], noteDrafts: [...parked], noteChat: draftOwner });
-  }
-
   /** @param {any} result */
   function noteResult(result) {
     const draft = waiting.get(result.handle);
-    if (draft && draft.chatId === result.chatId) {
-      waiting.delete(result.handle);
-      recover.delete(result.handle);
-      if (!result.sent) {
-        const here = state?.chat.id === result.target;
-        const next = here ? input.value : parked.get(result.target);
-        const text = [draft.text, next].filter(Boolean).join("\n");
-        if (here) { input.value = text; draftOwner = result.target; autosize(); }
-        else parked.set(result.target, text);
+    if (!draft || draft.chatId !== result.chatId) return;
+    waiting.delete(result.handle);
+    recover.delete(result.handle);
+    if (!result.sent) {
+      const target = result.target || draft.chatId;
+      const here = state?.chat.id === target;
+      let text = draft.text;
+      if (target !== draft.chatId) {
+        const current = state?.chat.id === draft.chatId;
+        text = [text, current ? input.value : drafts.get(draft.chatId)].filter(Boolean).join("\n");
+        if (current) input.value = "";
+        drafts.delete(draft.chatId);
       }
+      text = [text, here ? input.value : drafts.get(target)].filter(Boolean).join("\n");
+      if (here) input.value = text;
+      else drafts.set(target, text);
+      autosize();
     }
-    if (draftOwner === result.chatId && result.target !== result.chatId) {
-      parked.set(result.target, [parked.get(result.target), input.value].filter(Boolean).join("\n"));
-      input.value = "";
-      draftOwner = result.target;
+    saveDraft();
+  }
+  /** @type {Map<string, {id: string, text: string}>} */
+  const pendingDrafts = new Map();
+  let draftSequence = 0;
+  /** @param {string} first @param {string} rest */
+  function joinDraft(first, rest) { return first && rest ? first + "\n\n" + rest : first || rest; }
+  function saveDraft() {
+    if (!state) return;
+    const chat = state.chat.id;
+    if (input.value) drafts.set(chat, input.value); else drafts.delete(chat);
+    const stored = new Map(drafts);
+    for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
+    vscode.setState({ noteWaiting: [...waiting], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "" });
+  }
+  /** @param {any} fields */
+  function submitDraft(fields) {
+    const chatId = state.chat.id;
+    if (pendingDrafts.has(chatId)) return;
+    const draftId = Date.now().toString(36) + "-" + (++draftSequence);
+    pendingDrafts.set(chatId, { id: draftId, text: input.value });
+    clearBox();
+    vscode.postMessage({ ...fields, draftId, chatId, visualIds: state.visualIds || [] });
+  }
+  /** @param {any} result */
+  function settleDraft(result) {
+    const pending = pendingDrafts.get(result.chatId);
+    if (!pending || result.draftId !== pending.id) return;
+    pendingDrafts.delete(result.chatId);
+    if (!result.accepted) {
+      const target = result.target || result.chatId;
+      if (state.chat.id === target) {
+        input.value = joinDraft(pending.text, input.value);
+        autosize();
+      } else drafts.set(target, joinDraft(pending.text, drafts.get(target) || ""));
     }
-    if (draft || result.target !== result.chatId) saveDraft();
+    saveDraft();
   }
 
   // ---------------------------------------------------------------- markdown --
@@ -2610,6 +2648,11 @@
     if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
     announceChanges(was, message);
     trackStepFailures(message);
+    if (was?.chat.id !== message.chat.id) {
+      if (was) saveDraft();
+      input.value = drafts.get(message.chat.id) ?? (was ? "" : input.value);
+      hideSlash();
+    }
     state = message;
     if (!was || waiting.size) {
       for (const receipt of message.noteReceipts || []) if (!was || waiting.has(receipt.handle)) noteResult(receipt);
@@ -2623,18 +2666,7 @@
         announce("Draft recovered. Check chat history before sending again.");
       }
     }
-    if (draftOwner && draftOwner !== state.chat.id) {
-      if (input.value) parked.set(draftOwner, input.value);
-      input.value = "";
-      draftOwner = "";
-    }
-    if (parked.has(state.chat.id)) {
-      input.value = [parked.get(state.chat.id), input.value].filter(Boolean).join("\n");
-      parked.delete(state.chat.id);
-      draftOwner = state.chat.id;
-    }
-    if (parked.size || waiting.size || (state.attachments || []).some((/** @type {any} */ a) => a.knowledge)) draftOwner = state.chat.id;
-    if (draftOwner || parked.size || waiting.size) saveDraft();
+    if (waiting.size || was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
     render();
     if (pet) pet.update(state);
   }
@@ -2814,25 +2846,24 @@
       editor.file = message.file;
       editor.selection = message.selection;
       if (state) renderComposer();
+    } else if (message.type === "draftResult") {
+      settleDraft(message);
     } else if (message.type === "editText") {
       // Edit: your message back in the box, the cursor at its end.
       input.value = message.text;
+      saveDraft();
       autosize();
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
     } else if (message.type === "noteResult") {
       noteResult(message);
     } else if (message.type === "restore") {
-      if (message.prepend) {
-        if (message.chatId === state?.chat.id) {
-          input.value = [message.text, input.value].filter(Boolean).join("\n");
-          autosize();
-        } else parked.set(message.chatId, [message.text, parked.get(message.chatId)].filter(Boolean).join("\n"));
-        saveDraft();
-        return;
-      }
-      if (message.chatId && message.chatId !== state?.chat.id) return;
-      if (!input.value.trim()) { input.value = message.text; autosize(); }
+      if (message.chatId && message.chatId !== state?.chat.id && !message.prepend && !drafts.has(message.chatId) && !pendingDrafts.has(message.chatId)) return;
+      if (message.chatId && message.chatId !== state?.chat.id)
+        drafts.set(message.chatId, joinDraft(message.text, drafts.get(message.chatId) || ""));
+      else input.value = joinDraft(message.text, input.value);
+      saveDraft();
+      autosize();
     } else if (message.type === "attachSelection") {
       // "Add to chat" from the editor: the selection chip on, the cursor in the box.
       chipsOn.selection = true;
@@ -2907,14 +2938,19 @@
       input.focus();
       return;
     }
-    clearBox();
     runCommand(command.name, "");
   }
   /** @param {string} name @param {string} arg */
   function runCommand(name, arg) {
+    if (["plan", "review", "skill", "coordinate"].includes(name)) {
+      stickToBottom = true;
+      submitDraft({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
+      return;
+    }
+    clearBox();
     if (name === "help") { vscode.postMessage({ type: "guide" }); return; }
     if (name === "model" && !arg) { if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (name === "new" || name === "fork" || name === "plan" || name === "coordinate" || name === "review" || name === "skill") stickToBottom = true;
+    if (name === "new" || name === "fork") stickToBottom = true;
     vscode.postMessage({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
   }
   function clearBox() {
@@ -3001,21 +3037,21 @@
     const typed = /^\/(\w+)(?:\s+([\s\S]*))?$/.exec(text);
     if (typed && COMMANDS.some((c) => c.name === typed[1].toLowerCase())) {
       hideSlash();
-      clearBox();
       runCommand(typed[1].toLowerCase(), (typed[2] || "").trim());
       return;
     }
     const note = state.attachments?.find((/** @type {any} */ a) => a.knowledge);
     if (note && waiting.has(note.id)) return;
     if (note && state.busy && (!state.noteRun || (!text && state.attachments.length === 1))) return;
-    if (note && !state.busy) waiting.set(note.id, { chatId: state.chat.id, text: input.value });
-    vscode.postMessage({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file,
-      ...(note ? { chatId: state.chat.id, ...(state.busy ? { noteSteer: state.noteRun } : { knowledge: note.id }) } : {}) });
+    const fields = { type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file };
+    if (note && !state.busy) {
+      if (pendingDrafts.has(state.chat.id)) return;
+      waiting.set(note.id, { chatId: state.chat.id, text: input.value });
+      clearBox();
+      vscode.postMessage({ ...fields, chatId: state.chat.id, knowledge: note.id, visualIds: state.visualIds || [] });
+    } else submitDraft({ ...fields, ...(note ? { noteSteer: state.noteRun } : {}) });
     replay($("send"), "launch");
-    input.value = "";
     stickToBottom = true;
-    autosize();
-    saveDraft();
   }
 
   function autosize() {
