@@ -3700,7 +3700,8 @@ class SolderPanel {
     }
     for (const part of attached) { parts.push(part.block); chips.push(part.chip); }
     const context = parts.join("\n\n");
-    if (coordinate && !coordination.fits(text, context)) {
+    const coordinationContext = coordinate ? parts.slice(sharedStart).join("\n\n") : "";
+    if (coordinate && !coordination.fits(text, coordinationContext)) {
       this.view?.webview.postMessage({ type: "restore", text: restoreText() });
       vscode.window.showInformationMessage(coordination.tooLarge);
       return;
@@ -3719,7 +3720,7 @@ class SolderPanel {
     else this.attachments = [];
     this.errors.delete(chat.id);
     this.executeRun(run, () => run.engine.ask(run.note?.chat || chat, text, { context, chips, attachments: kept,
-      ...(coordinate ? { coordinate, coordinationContext: parts.slice(sharedStart).join("\n\n") } : {}),
+      ...(coordinate ? { coordinate, coordinationContext } : {}),
       ...(knowledge ? { personalNote: true } : {}),
       ...(scratch ? { scratch } : {}),
       ...(message.typed ? { typed: String(message.typed) } : {}),

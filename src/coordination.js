@@ -9,7 +9,7 @@ const { MAX_REPORT_CHARS } = require("./subagents.js");
 const REPORT_CHARS = 9000;
 const MAX_PAIR = 500000;
 const MAX_RETAINED = 1000000;
-const tooLarge = "Coordination needs a shorter request and context (6,000 encoded characters including notes). Shorten the selection or remove attachments, or send directly without /coordinate.";
+const tooLarge = "The request and shared context exceed 6,000 encoded characters. Shorten the selection or remove attachments, or send directly without /coordinate.";
 
 /** Leave room for the contract and assignments before making even a parent request.
  * @param {string} task @param {string} context */

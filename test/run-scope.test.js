@@ -306,6 +306,34 @@ test("superseded panel clients stop before any transport, including a retry of a
   assert.equal(calls, 1);
 });
 
+test("the panel budgets only deliberate context and hands the full Undo history to the parent", async t => {
+  const { panel, chat } = fixture(t);
+  panel.runs.clear();
+  panel.drafts = new Map();
+  panel.useChat = () => {};
+  panel.syncChat = () => {};
+  panel.folderMissing = () => false;
+  panel.scratchNoteFor = () => "parent-scratch";
+  panel.errors = new Map();
+  panel.knowledge = { pending: new Map() };
+  const ask = t.mock.fn();
+  panel.beginRun = () => ({ engine: { ask } });
+  panel.executeRun = async (/** @type {any} */ _run, /** @type {Function} */ start) => start();
+  const notices = Array.from({ length: 65 }, (_, i) => "Undo " + i + " " + "x".repeat(100));
+  for (const picked of [null, { block: "selected text", chip: "selected" }]) {
+    chat.notes = [...notices];
+    panel.attachments = [];
+    await panel.send({ text: "align examples", picked }, "review");
+    const [, text, extra] = ask.mock.calls.at(-1).arguments;
+    assert.equal(text, "align examples");
+    assert.equal(extra.coordinationContext, picked?.block ?? "");
+    assert.ok(extra.context.startsWith(notices.join("\n\n")));
+    assert.match(extra.context, /parent-scratch/);
+    assert.deepEqual(chat.notes, []);
+  }
+  assert.equal(ask.mock.callCount(), 2);
+});
+
 test("oversized selection and attachment restore the exact command, notes and attachments with no run", async t => {
   const { panel, chat, requests } = fixture(t);
   panel.runs.clear();
