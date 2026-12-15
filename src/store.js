@@ -459,6 +459,7 @@ class ChatStore {
       if (!known || known.stamp === "") return "same";
       this._cacheDelete(chat.id);
       this.known.delete(chat.id);
+      this.listed = null; // the draft may now be reachable under a fresh ID
       return "gone";
     }
     const text = this.text(chat.id);

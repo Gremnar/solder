@@ -205,7 +205,7 @@ class SolderPanel {
     /** @type {vscode.WebviewView | null} */
     this.view = null;
     /** @type {any} */
-    this.chat = Engine.newChat();
+    this._chat = Engine.newChat();
     /** @type {{id: string, name: string, route?: string, vision?: boolean}[]} */
     this.models = [];
     this.modelsProblem = "";
@@ -291,9 +291,10 @@ class SolderPanel {
     this.drafts = new Map();
     /** @type {Set<string>} A source chat is changing until its save settles. */
     this.editing = new Set();
-    /** Empty chats normally leave the chat list. An edited first turn still has a draft in this window.
-     * @type {Map<string, any>} */
-    this.emptyEdits = new Map();
+    /** Empty chats with unsent work in this window only. @type {Map<string, any>} */
+    this.draftChats = new Map();
+    /** Only presence crosses the bridge. The composer owns the words. @type {Set<string>} */
+    this.composerDrafts = new Set();
     /** @type {Map<string, any>} Source-scoped handoffs awaiting a webview receipt. */
     this.draftReplies = new Map();
     /** Your key, which goes only to the gateway it was saved for (your organization's address takes it along). */
@@ -468,6 +469,33 @@ class SolderPanel {
 
   // ------------------------------------------------------------------ the host --
 
+  get chat() { return this._chat; }
+  set chat(next) {
+    const old = this._chat;
+    if (old && old.id !== next?.id) {
+      const chips = this.drafts?.get(old.id);
+      if (chips && !chips.length && !this.picking?.has(chips)) this.drafts.delete(old.id);
+      // A final input event can be queued behind navigation.
+      this._lastEmpty = !old.messages?.length && !this.store?.removed?.has(old.id) ? old : null;
+      if (this._lastEmpty) this.trackDraft(old);
+    }
+    this._chat = next;
+  }
+
+  /** @param {string} id */
+  hasDraft(id) {
+    return this.composerDrafts?.has(id) || !!this.drafts?.get(id)?.length || this.knowledge?.pending?.has(id)
+      || [...this.draftReplies?.values() || []].some(reply => (reply.target || reply.chatId) === id);
+  }
+
+  /** Never recreate a deleted transcript or save an empty chat to make a menu entry. @param {any} chat */
+  trackDraft(chat) {
+    if (!chat?.id) return;
+    if (!chat.messages.length && this.hasDraft(chat.id) && !this.store?.removed?.has(chat.id))
+      (this.draftChats ??= new Map()).set(chat.id, chat);
+    else this.draftChats?.delete(chat.id);
+  }
+
   /** The banner error/pause/stop state for the currently displayed chat, or null. */
   get error() { return this.errors.get(this.chat?.id) ?? null; }
   set error(value) {
@@ -488,7 +516,7 @@ class SolderPanel {
   chatById(id) {
     if (!id) return null;
     if (this.chat?.id === id) return this.chat;
-    return this.runs.get(id)?.chat || this.store.load(id) || this.emptyEdits?.get(id) || null;
+    return this.runs.get(id)?.chat || this.store.load(id) || this.draftChats?.get(id) || null;
   }
 
   /** Whether a run for `chat` (or `overrideModel`) counts toward `MAX_CONCURRENT_RUNS` (Assist-lane runs do not). @param {any} chat @param {string} [overrideModel] */
@@ -597,7 +625,7 @@ class SolderPanel {
       return await fn(run);
     } finally {
       run.visual?.finish();
-      if (run.chat?.messages.length) this.emptyEdits?.delete(run.id);
+      if (run.chat?.messages.length) this.draftChats?.delete(run.id);
       this.runs.delete(run.id, run);
       if (this.chat?.id === run.id) this._clearLiveTimer();
       this.post();
@@ -1471,9 +1499,9 @@ class SolderPanel {
     }
     this.errors.delete(chat.id);
     if (edit) {
-      if (!chat.messages.length) (this.emptyEdits ??= new Map()).set(chat.id, chat);
       this.deliverDraftReply({ type: "editText", chatId: chat.id, text: typed === CONTEXT.attachedOnly ? "" : typed });
     }
+    this.trackDraft(chat);
     this.post();
   }
 
@@ -1531,9 +1559,10 @@ class SolderPanel {
   forgetDraft(id) {
     this.knowledge.pending.delete(id);
     this.drafts.delete(id);
-    this.emptyEdits?.delete(id);
+    this.draftChats?.delete(id);
+    this.composerDrafts?.delete(id);
     for (const [receipt, reply] of this.draftReplies || []) {
-      if (reply.chatId === id) this.draftReplies.delete(receipt);
+      if (reply.chatId === id || reply.target === id) this.draftReplies.delete(receipt);
     }
   }
 
@@ -2196,7 +2225,24 @@ class SolderPanel {
    * PowerPoint files go as their text, as read_file reads them. @param {vscode.Uri[]} [given] for the checks
    */
   async attachFiles(given) {
-    const into = this.attachments; // the chat it's for, should you open another while the dialog is up
+    const chat = this.chat, into = this.attachments;
+    const picking = this.picking ??= /** @type {Map<any[], number>} */ (new Map());
+    picking.set(into, (picking.get(into) || 0) + 1);
+    try { await this.pickAttachments(into, given); }
+    finally {
+      const remaining = (picking.get(into) || 1) - 1;
+      if (remaining) picking.set(into, remaining);
+      else {
+        picking.delete(into);
+        if (!into.length && this.drafts.get(chat.id) === into) this.drafts.delete(chat.id);
+      }
+      if (chat !== this.chat) this.trackDraft(chat);
+      this.post();
+    }
+  }
+
+  /** @param {any[]} into @param {vscode.Uri[]} [given] */
+  async pickAttachments(into, given) {
     const start = this.chatFolderPath(this.chat) || this.tools.root();
     const picked = given ?? await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectFolders: false, canSelectMany: true,
       openLabel: "Attach", title: "Solder: attach files", ...(start ? { defaultUri: vscode.Uri.file(start) } : {}) });
@@ -2239,7 +2285,6 @@ class SolderPanel {
       else into.push({ id: attachmentId(), kind: "path", name, lines, full });
     }
     if (refused.length) vscode.window.showInformationMessage(`Not attached: ${refused.join("; ")}.`);
-    this.post();
   }
 
   /** @param {string} id */
@@ -2799,11 +2844,17 @@ class SolderPanel {
       const gone = this.chat;
       const pending = this.knowledge.pending.get(gone.id);
       this.knowledge.pending.delete(gone.id);
-      const next = this.store.list().find((c) => !c.archived && c.id !== gone.id);
-      this.chat = (!pending && !recoverSend && next && this.chatById(next.id)) || Engine.newChat();
-      if (pending || recoverSend) {
+      const recover = pending || recoverSend || this.hasDraft(gone.id);
+      const next = !recover && this.store.list().find((c) => !c.archived && c.id !== gone.id);
+      this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+      if (recover) {
         this.attachments = this.drafts.get(gone.id) || [];
         this.drafts.delete(gone.id);
+        this.draftChats?.delete(gone.id);
+        if (this.composerDrafts?.delete(gone.id)) this.composerDrafts.add(this.chat.id);
+        for (const reply of this.draftReplies?.values() || []) if (reply.chatId === gone.id) reply.chatId = this.chat.id;
+        if (!pending && !recoverSend)
+          this.deliverDraftReply({ type: "moveDraft", chatId: gone.id, target: this.chat.id });
       }
       if (pending) {
         this.noteResult(gone.id, pending.chip.id, false, this.chat.id);
@@ -2952,6 +3003,14 @@ class SolderPanel {
         this.postEditor();
         this.replayDraftReplies();
         return;
+      case "draftPresence": {
+        if (!Array.isArray(message.ids)) return;
+        this.composerDrafts = new Set(message.ids.filter((/** @type {any} */ id) => typeof id === "string"));
+        this.trackDraft(this._lastEmpty);
+        this.trackDraft(this.chat);
+        this.post();
+        return;
+      }
       case "draftReceived":
         if (message.chatId && this.draftReplies?.get(message.receipt)?.chatId === message.chatId)
           this.draftReplies.delete(message.receipt);
@@ -4489,9 +4548,11 @@ class SolderPanel {
       ...this.store.all().filter((item) => item.project && this.projects.has(item.project)).map((item) => ({ ...item, project: projectKey(item.project) })),
       ...this.store.list().filter((item) => !(item.project && this.projects.has(item.project))).map((item) => ({ ...item, project: "" })),
     ];
-    for (const chat of this.emptyEdits?.values() || []) {
-      if (chat.messages.length || chats.some(item => item.id === chat.id)) continue;
-      chats.push({ id: chat.id, updated: chat.updated, title: chat.title, pinned: !!chat.pinned, archived: !!chat.archived,
+    this.trackDraft(this.chat);
+    for (const chat of this.draftChats?.values() || []) {
+      if (chat.messages.length || !this.hasDraft(chat.id)) { this.draftChats?.delete(chat.id); continue; }
+      if (chats.some(item => item.id === chat.id)) continue;
+      chats.push({ id: chat.id, updated: chat.updated, title: "Draft · " + chat.title, draft: true, pinned: !!chat.pinned, archived: false,
         project: chat.project && this.projects.has(chat.project) ? projectKey(chat.project) : "" });
     }
     return chats.sort((a, b) => b.updated - a.updated);
@@ -4887,7 +4948,8 @@ function clamp(value, low, high, fallback) {
 function chatList(all) {
   const live = all.filter((c) => !c.archived);
   const archived = all.filter((c) => c.archived);
-  return [...live.filter((c) => c.pinned), ...live.filter((c) => !c.pinned).slice(0, 100), ...archived.slice(0, 100)];
+  return [...live.filter((c) => c.pinned), ...live.filter((c) => !c.pinned && c.draft),
+    ...live.filter((c) => !c.pinned && !c.draft).slice(0, 100), ...archived.slice(0, 100)];
 }
 
 /** What a reply's tool calls are, while they're still being written: "Writing src/app.ps1 · 4.2 KB so far". */

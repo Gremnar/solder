@@ -85,6 +85,8 @@
       autosize();
     } else drafts.set(target, joinDraft(text, drafts.get(target) || ""));
   }
+  /** @type {Set<string>} */
+  let reportedDrafts = new Set();
   function saveDraft() {
     if (!state) return;
     const chat = state.chat.id;
@@ -93,6 +95,13 @@
     for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
     vscode.setState({ noteWaiting: [...waiting], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
       receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
+    // The host needs only IDs for draft-only navigation, including the interval
+    // between clearing the composer and receiving an admission decision.
+    const ids = new Set([...stored.keys(), ...[...waiting.values()].map(draft => draft.chatId)]);
+    if (ids.size !== reportedDrafts.size || [...ids].some(id => !reportedDrafts.has(id))) {
+      reportedDrafts = ids;
+      vscode.postMessage({ type: "draftPresence", ids: [...ids] });
+    }
   }
   /** @param {any} fields */
   function submitDraft(fields) {
@@ -2884,6 +2893,12 @@
       if (state) renderComposer();
     } else if (message.type === "draftResult") {
       settleDraft(message);
+    } else if (message.type === "moveDraft") {
+      // A peer deleted the source on focus, with no note or Send to redirect it.
+      if (!state) return;
+      const text = takeDraft(message.chatId);
+      if (text) { restoreDraft(message.target, text); saveDraft(); }
+      vscode.postMessage({ type: "draftReceived", chatId: message.chatId, receipt: message.receipt });
     } else if (message.type === "editText") {
       if (!state) return; // ready replays unsettled edits after the initial state
       const { receipt, chatId, text } = message;
