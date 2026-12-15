@@ -155,12 +155,14 @@ class WorkspaceTools {
     this._gitCache = { key: "", value: false, at: 0 };
     /** Root owner of shared caches, listeners and DocsIndex so `forChat()` clones never duplicate them. */
     this._root = this;
+    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, current:()=>boolean} | undefined} */
+    this.location = undefined;
   }
 
   /**
    * Lightweight per-chat view sharing this instance's VS Code listeners, tool caches, host callbacks and `DocsIndex`,
    * while isolating the chat's folder, scratch folder, attached allowlist, project skills and pending problem state.
-   * @param {{folder?: string, scratchDir?: string, attached?: Iterable<string>, projectSkills?: string}} [scope]
+   * @param {{folder?: string, scratchDir?: string, attached?: Iterable<string>, projectSkills?: string, project?:string, home?:string}} [scope]
    * @returns {WorkspaceTools}
    */
   forChat(scope = {}) {
@@ -171,6 +173,30 @@ class WorkspaceTools {
     child.scratchDir = String(scope.scratchDir || "");
     child.attached = new Set(scope.attached || []);
     child.projectSkills = String(scope.projectSkills || "");
+    // setFolder and another window's saves affect the next turn only. Never
+    // rebase a missing folder onto the main root, including inside a worker.
+    if (this.location) child.location = this.location;
+    else {
+      const roots = [...root.roots()];
+      const main = roots[0] || "";
+      const base = main && child.folder ? path.resolve(main, child.folder) : main;
+      const folders = [...new Set([...roots, ...(base ? [base] : [])])];
+      const scratch = child.scratchDir;
+      const stamp = () => {
+        try {
+          if (child.folder && (!base || !roots.some(r => within(base, r)))) return "";
+          return JSON.stringify([scratch && realPath(scratch), folders.map(folder => {
+            const st = fs.statSync(folder, { bigint: true });
+            if (!st.isDirectory()) throw new Error();
+            return [realPath(folder), String(st.dev), String(st.ino), String(st.birthtimeNs)];
+          })]);
+        } catch { return ""; }
+      };
+      const bound = stamp();
+      child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "",
+        current: () => !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp() === bound };
+    }
+    child.roots = () => [...child.location.roots];
     child._pendingProblems = new Map();
     child._notChecked = new Set();
     child.dispose = () => {};
@@ -336,6 +362,7 @@ class WorkspaceTools {
    * in the main folder is kept relative to it; one in another workspace folder, as its full path.
    */
   base() {
+    if (this.location) return this.location.base;
     const root = this.root();
     if (!root || !this.folder) return root;
     const full = path.isAbsolute(this.folder) ? path.resolve(this.folder) : path.resolve(root, this.folder);
@@ -429,7 +456,8 @@ class WorkspaceTools {
     if (!inside && isNetwork(full) && !this.referenceFolders().some((folder) => isNetwork(folder) && within(full, folder))) {
       throw new ToolError(RESULTS.networkPath);
     }
-    return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full), builtin: false };
+    return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full), builtin: false,
+      ...(this.location ? { scopeCurrent: this.location.current } : {}) };
   }
 
   /**
@@ -3350,7 +3378,7 @@ async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @ty
   const appliedVersion = document.version;
   const applied = document.getText();
   if (hash(applied) !== hash(expected)) throw new ToolError(TEXTS.targetChanged);
-  const saved = await document.save().then((ok) => ok, () => false);
+  const saved = (!file.scopeCurrent || file.scopeCurrent()) && await document.save().then((ok) => ok, () => false);
   const changed = document.version !== appliedVersion || document.getText() !== applied;
   if (saved && !document.isDirty) {
     // A formatter and a second user save are indistinguishable here. Record

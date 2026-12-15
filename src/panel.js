@@ -472,6 +472,7 @@ class SolderPanel {
     const projectSkills = folder && this.projects.has(folder) && !policy.locked("skillsFolders") ? skillsFolder(path.resolve(folder)) : "";
     return this.tools.forChat({
       folder: this.folderOf(chat),
+      project: folder, home: chat.home,
       scratchDir: chat?.id ? this.tools.scratchPath(chat.id) : "",
       attached,
       projectSkills,
@@ -566,7 +567,7 @@ class SolderPanel {
       this._itemsGen++;
       if (this.chat?.id === run?.id) this.post();
     };
-    const baseTools = this.toolsFor(parentChat, run?.tools?.attached || []);
+    const baseTools = run?.tools ? run.tools.forChat(run.tools) : this.toolsFor(parentChat);
     let result;
     try {
       result = await runSubagent({
@@ -616,7 +617,7 @@ class SolderPanel {
           },
         }),
         onRegister: (entry) => {
-          this.childRuns.set(entry.id, entry);
+          this.childRuns.set(entry.id, { ...entry, location: baseTools.location });
           if (entry.counted) {
             this.cacheDiscount?.resetStretch();
             for (const active of this.runs.values()) if (active.counted) active.billedOverlap = true;
@@ -673,11 +674,13 @@ class SolderPanel {
       resolveScope: (/** @type {string[]} */ paths) => paths.map((p) => realPath(tools.resolve(p).full)),
       approvalStamp: (/** @type {string} */ name, /** @type {any} */ args) => tools.approvalStamp(name, args),
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
+        if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
         if (name === "delegate") return await this.runSubagentFor(run, args, ctx);
         const locks = tools.lockPaths(name, args);
         const stamp = ctx.stamp ?? tools.approvalStamp(name, args);
         const guard = () => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
+          if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
           if (locks.length && readOnly()) return { failed: true, output: TEXTS.readOnly, summary: "Read-only" };
           if (name === "remove_item" && !ctx.reason) {
             // A missing path never reaches delete, even if it appears while we wait.
@@ -745,10 +748,12 @@ class SolderPanel {
 
   /** What the model is told about the workspace, for either lane: folders, instruction files, rules, docs, skills. */
   promptContext(/** @type {any} */ chat = this.chat) {
+    const location = this.runs.get(chat.id)?.tools?.location || this.childRuns.get(chat.id)?.location;
+    if (location && !location.current()) throw new Error(TEXTS.targetChanged);
     const instructions = this.instructions();
     // The chat's project: its rules go with the workspace's (when its folder isn't a workspace folder itself, whose
     // rules are there already), named by where they are. Its skills come with the tools' own list (useChat).
-    const project = this.projectOf(chat);
+    const project = this.projectOf(location || chat);
     if (project && !this.tools.roots().some((root) => projectKey(root) === projectKey(project.path))) {
       const root = this.tools.rootOf(project.path);
       for (const rule of project.rules) {

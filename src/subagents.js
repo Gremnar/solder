@@ -194,6 +194,7 @@ function createSubagentTools(baseTools, opts) {
       const stamp = baseTools.approvalStamp?.(name, args);
       const guard = () => {
         if (ctx?.signal?.aborted) return deny(TEXTS.notRunStopped, "Stopped");
+        if (baseTools.location && !baseTools.location.current()) return deny(TEXTS.targetChanged, "Workspace changed");
         if (!READ_ONLY.has(name) && opts.readOnlyNow?.()) return deny(TEXTS.readOnly, "Read-only");
         if (mode === "edit") {
           if (name === "edit_file" || name === "write_file") {
@@ -372,6 +373,13 @@ async function runSubagent(opts) {
   // Setup may throw too (including registration). Always return the slot.
   try {
     if (signal?.aborted || tooLate()) return cancelled();
+    const changed = { output: TEXTS.targetChanged, summary: "Worker scope changed", failed: true };
+    if (opts.baseTools.location && !opts.baseTools.location.current()) return changed;
+    if (mode === "edit") {
+      const now = resolveSubagentScope(opts.args.paths, opts.baseTools);
+      if (!now.ok || now.logical.length !== logicalScope.length ||
+        now.logical.some((p, i) => p !== logicalScope[i] || now.normalized[i] !== normalizedScope[i])) return changed;
+    }
     /** @type {any[]} */
     const changes = [];
     let hitLimit = 0;
@@ -383,9 +391,10 @@ async function runSubagent(opts) {
     childChat.model = model;
     childChat.titleSource = "user";
     childChat.title = `Subagent: ${role}`;
-    if (opts.parentChat?.folder) childChat.folder = opts.parentChat.folder;
-    if (opts.parentChat?.project) childChat.project = opts.parentChat.project;
-    if (opts.parentChat?.home) childChat.home = opts.parentChat.home;
+    const location = opts.baseTools.location || opts.parentChat;
+    if (location?.folder) childChat.folder = location.folder;
+    if (location?.project) childChat.project = location.project;
+    if (location?.home) childChat.home = location.home;
     if (lane === "tool" && opts.parentChat?.effort) childChat.effort = opts.parentChat.effort;
 
     const subTools = createSubagentTools(opts.baseTools, {
