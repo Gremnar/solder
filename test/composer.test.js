@@ -173,3 +173,24 @@ test("an empty chat with only type-ahead or attachments remains reachable withou
   await submit({ type: "open", id: chat.id });
   assert.ok(!panel.scopedChats().some(item => item.id === draft.id));
 });
+
+for (const edit of [true, false]) test((edit ? "Edit" : "Delete") + " save failure restores the turn and keeps the next Send clean", async t => {
+  const { panel, chat, peer, posted, ask, request, submit } = await open(t);
+  t.mock.method(api.window, "showWarningMessage", async () => "Delete");
+  const before = structuredClone(chat);
+  const chips = structuredClone(panel.attachments);
+  const save = t.mock.method(panel.store, "save", async () => { throw new Error("save failed"); });
+  await assert.rejects(panel.changeMessage(edit, 0), /save failed/);
+  save.mock.restore();
+  assert.deepEqual(chat, before);
+  assert.deepEqual(peer.load(chat.id).messages, before.messages);
+  assert.deepEqual(panel.attachments, chips);
+  assert.ok(!posted.some(m => m.type === "editText"));
+  panel.post();
+  await submit(request());
+  assert.equal(ask.mock.callCount(), 1);
+  const extra = ask.mock.calls[0].arguments[2];
+  assert.match(extra.context, /current attachment/);
+  assert.doesNotMatch(extra.context, /old attachment/);
+  assert.deepEqual(extra.attachments, chips);
+});

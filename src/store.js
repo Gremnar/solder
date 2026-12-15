@@ -536,12 +536,14 @@ class ChatStore {
     return chat;
   }
 
-  /** Written to a temporary file first, so a crash mid-save never leaves half a chat. @param {any} chat */
-  async save(chat) {
+  /** Written to a temporary file first, so a crash mid-save never leaves half a chat.
+   * An Edit needs to know if even an emptying save failed, so it can restore the original turn.
+   * @param {any} chat @param {{strict?: boolean}} [options] */
+  async save(chat, { strict = false } = {}) {
     // Deleted in this window: a late save (a title arriving afterwards) doesn't bring it back, here or on disk.
     const skipped = () => {
       if (!this.removed.has(chat.id)) return false;
-      if (ownsBatch(chat)) throw new Error("The active chat was deleted before its changes were saved.");
+      if (strict || ownsBatch(chat)) throw new Error("The active chat was deleted before its changes were saved.");
       return true;
     };
     if (skipped()) return;
@@ -553,25 +555,28 @@ class ChatStore {
       // turns away; as this chat's, when this window had none to lose), never deleted with it.
       const before = this.saving.get(chat.id) || Promise.resolve();
       const gone = before.catch(() => {}).then(async () => {
-        if (this.removed.has(chat.id)) return;
+        if (skipped()) return;
         const release = await acquireFileLock(this.file(chat.id));
         try {
-          if (this.removed.has(chat.id)) return;
+          if (skipped()) return;
           // Settling failed (the other window's turns couldn't be kept): the file stays as it is.
-          if (!(await this.settle(chat).catch(() => false))) return;
+          if (!(await this.settle(chat))) {
+            if (strict) throw new Error("The edited chat could not be saved.");
+            return;
+          }
           if (chat.messages.length) { // the other window's turns, now this chat's (or turns added here meanwhile)
             if (chat.home === undefined) chat.home = this.homeOf(chat);
             return await this.write(chat);
           }
-          await fs.promises.rm(this.file(chat.id), { force: true }).catch(() => {});
+          await fs.promises.rm(this.file(chat.id), { force: true });
           this.listed = null;
           this.known.set(chat.id, { stamp: "", hash: "", body: bodyOf(chat), set: settable(chat) });
         } finally { release(); }
-      }).catch(() => {});
+      }).catch(error => { if (strict) throw error; });
       this.listed = null;
       this.summaries.delete(chat.id + ".json");
       this.saving.set(chat.id, gone);
-      gone.finally(() => { if (this.saving.get(chat.id) === gone) this.saving.delete(chat.id); });
+      gone.finally(() => { if (this.saving.get(chat.id) === gone) this.saving.delete(chat.id); }).catch(() => {});
       return gone;
     }
     if (chat.home === undefined) chat.home = this.homeOf(chat);
@@ -585,7 +590,7 @@ class ChatStore {
         if (skipped()) return;
         // What another window did to this chat since this one read or wrote it, settled first.
         if (!(await this.settle(chat))) {
-          if (ownsBatch(chat)) throw new Error("The active chat could not be saved.");
+          if (strict || ownsBatch(chat)) throw new Error("The active chat could not be saved.");
           return;
         }
         holdBatch(chat, this.folder);
