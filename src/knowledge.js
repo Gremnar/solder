@@ -186,17 +186,6 @@ class Knowledge {
   /** @param {string} storage */
   constructor(storage) { this.file = path.join(storage, "knowledge.sqlite"); }
 
-  /** A project can contain the profile even if it isn't an open workspace root.
-   * @param {{file:string,name:string}[]} entries */
-  exportable(entries) {
-    const dir = path.dirname(this.file);
-    const home = fs.existsSync(dir) ? fs.realpathSync.native(dir) : dir;
-    return entries.filter(({ file }) => {
-      if (!/^knowledge\.sqlite(?:-|$)/i.test(path.basename(file))) return true;
-      return fs.realpathSync.native(path.dirname(file)) !== home;
-    });
-  }
-
   /** @template T @param {(db:import("node:sqlite").DatabaseSync)=>T} fn @returns {T} */
   withDB(fn) {
     try {

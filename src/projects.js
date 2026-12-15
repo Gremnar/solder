@@ -310,15 +310,18 @@ const EXPORT_SKIP = new Set([".git", "node_modules"]);
  * What goes in a project's export, as entries for a zip, all under the folder's own name (so unzipping gives the
  * folder back). "own": the project's own files alone, its rules (the instruction files at its top) and its .solder
  * folder. "all": everything in the folder but git's store and node_modules. Links and junctions are never followed.
- * @param {string} folder @param {"own" | "all"} what @param {string[]} [ruleNames] @param {{limit?: number, signal?: AbortSignal}} [options]
+ * @param {string} folder @param {"own" | "all"} what @param {string[]} [ruleNames]
+ * @param {{limit?: number, signal?: AbortSignal, exclude?: (at: string) => Promise<boolean>}} [options]
  * @returns {Promise<{entries: {name: string, file: string}[], tooMany: boolean, top: string}>}
  */
 async function exportEntries(folder, what, ruleNames = ["AGENTS.md"], options = {}) {
   const full = path.resolve(folder);
+  if (options.exclude && await options.exclude(path.join(full, DIR)))
+    throw new Error("The project's .solder folder is linked or private. Choose a different project.");
   if (readName(full) === null) throw new Error("That folder isn't a project any more.");
   const top = path.basename(full).replace(/[\\/:*?"<>|]/g, "_") || "project";
   if (what === "all") {
-    const listed = await filesUnder(full, top, { skip: (name) => EXPORT_SKIP.has(name.toLowerCase()), limit: options.limit, signal: options.signal });
+    const listed = await filesUnder(full, top, { ...options, skip: (name) => EXPORT_SKIP.has(name.toLowerCase()) });
     return { ...listed, top };
   }
   /** @type {{name: string, file: string}[]} */
@@ -328,7 +331,7 @@ async function exportEntries(folder, what, ruleNames = ["AGENTS.md"], options = 
     const file = path.join(full, rule);
     if (ownFile(file, full)) entries.push({ name: `${top}/${rule}`, file });
   }
-  const own = await filesUnder(path.join(full, DIR), `${top}/${DIR}`, { limit: options.limit, signal: options.signal });
+  const own = await filesUnder(path.join(full, DIR), `${top}/${DIR}`, options);
   return { entries: [...entries, ...own.entries], tooMany: own.tooMany, top };
 }
 

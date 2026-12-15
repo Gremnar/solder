@@ -156,6 +156,8 @@ The prompt is in `src/prompt.js` (`RULES`). It's about 450 tokens before `AGENTS
   - **Its own screen.** The Projects screen (in the chat's place, as Settings is) lists projects with their chats, and a project's page shows its rules and skills in full. They're read there and edited in the editor, which is better at it; the page only renames the project and makes or deletes files.
 - **Theme:** VS Code's own CSS variables (`--vscode-*`), so it matches every theme. No CDN, no web fonts.
 
+`src/export-guard.js` protects both project export modes. A listed project may contain the extension's storage even when the current workspace doesn't. Before walking the project, resolve the global storage, workspace storage and scratch folders. Prune those directories by filesystem identity. Reject projects or ZIP destinations inside them and skip links, including hard-linked files. Check open file identity before reading and revalidate the roots before publishing the ZIP. This protects sent history independently of whether a saved note still exists.
+
 ## Personal project knowledge
 
 Saved decisions and findings belong to the user, like chats. They never become project rules or skills. `src/knowledge.js` keeps them in `knowledge.sqlite` under extension global storage. The database requires Node's built-in SQLite and opens only on a knowledge action. A single conditional statement checks the previous revision on edit or forget. A revision includes a random component and a content hash. A conflict requires reopening the picker. SQLite secure deletion is enabled, with no guarantee about filesystem snapshots or backups.

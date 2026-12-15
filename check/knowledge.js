@@ -9,12 +9,14 @@ const { Engine } = require("../src/engine.js");
 const { Knowledge, scopes } = require("../src/knowledge.js");
 const { createProject } = require("../src/projects.js");
 const { ChatStore } = require("../src/store.js");
+const { unzip } = require("../src/docs.js");
 
 exports.run = async function () {
   const dir = String(process.env.SOLDER_CHECK_DIR);
   const peer = process.env.SOLDER_CHECK_PEER === "1";
   const log = path.join(dir, peer ? "peer.log" : "knowledge.log");
-  const storage = path.join(dir, "gs-knowledge");
+  const bundle = path.join(dir, "bundle");
+  const storage = path.join(bundle, ".solder", "gs-knowledge");
   // Rendezvous outside the workspace. Separate VS Code profiles, sharing only
   // the synthetic Solder store. Wait for committed operations, never a fixed delay.
   const signal = (/** @type {string} */ name, value = "") => {
@@ -158,6 +160,24 @@ exports.run = async function () {
     check("another window's forget cancels before a request", asks.length === 3 && !state().attachments.length);
     await send({ text: "Intentional retry" });
     check("an intentional Send succeeds after invalidation", asks.length === 4);
+    createProject(bundle);
+    panel.projects.add(bundle);
+    const pending = "Private unsent decision";
+    panel.knowledge.store.save(scope, { kind: "Decision", text: pending, source: null });
+    const history = panel.store.text(original.id);
+    check("sent note remains in local history after Forget", history.includes(note));
+    fs.writeFileSync(path.join(bundle, "code.txt"), "public content");
+    fs.writeFileSync(path.join(bundle, ".solder", "knowledge.sqlite"), "project file");
+    for (const mode of /** @type {const} */ (["own", "all"])) {
+      const target = path.join(dir, mode + ".zip");
+      const result = await panel.exportProject(bundle, mode, target);
+      const files = unzip(fs.readFileSync(target), () => true);
+      check(mode + " ZIP includes project files and no profile data", result && files.size === (mode === "own" ? 2 : 3) &&
+        files.has("bundle/.solder/project.json") && files.has("bundle/code.txt") === (mode === "all") &&
+        files.get("bundle/.solder/knowledge.sqlite")?.toString() === "project file" &&
+        [...files].every(([name, data]) => !name.includes("gs-knowledge") && !data.includes(note) && !data.includes(pending)));
+    }
+    check("ZIP exports preserve local chat history and do not send", history === panel.store.text(original.id) && asks.length === 4);
     const root = path.join(dir, "ws");
     createProject(root);
     panel.projects.add(root);

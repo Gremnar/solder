@@ -89,7 +89,7 @@ Use `/coordinate --review <task>` to allow **one extra billed Tool request** on 
 
 - A **Project** is any folder containing `.solder/project.json` (project name and per-project skill switches), optional `.solder/skills/*.md`, and root instruction files (`AGENTS.md`, etc.).
 - Opening a folder that contains someone else's `.solder` setup asks before trusting it and offers **Read it first** (read-only inspection).
-- Project chats automatically work in the project's folder and receive its rules and skills; chats can be dragged between project groups and **Other chats**, or exported as a `.solder.zip` (project files only or whole folder, excluding git history and `node_modules`).
+- Project chats work in the project's folder and receive its rules and skills. Drag chats between project groups and **Other chats**. Export the project's own files or the whole folder as a `.solder.zip`. Both modes exclude links and Solder's private storage. Whole-folder exports also exclude Git history and `node_modules`.
 
 ### Project knowledge
 
