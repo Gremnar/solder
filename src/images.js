@@ -134,9 +134,17 @@ function imageUrl(folder, file) {
     return cached;
   }
   let data;
-  try { data = fs.readFileSync(path.join(folder, file)); } catch { return null; }
+  try {
+    const fd = fs.openSync(path.join(folder, file), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES) return null;
+      data = Buffer.alloc(stat.size);
+      if (fs.readSync(fd, data) !== stat.size || fs.fstatSync(fd).size !== stat.size) return null;
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
   const info = imageInfo(data);
-  if (!info || data.length > MAX_IMAGE_BYTES || !file.endsWith("." + info.ext)) return null;
+  if (!info || file !== crypto.createHash("sha256").update(data).digest("hex").slice(0, 24) + "." + info.ext) return null;
   const url = `data:${info.mime};base64,${data.toString("base64")}`;
   urlCacheSet(key, url);
   return url;

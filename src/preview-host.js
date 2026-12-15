@@ -14,6 +14,7 @@ const vscode = require("vscode");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { digest, sameLocalPath } = require("./visual.js");
 const { within } = require("./tools.js");
 const {
   MAX_PREVIEW_ERRORS,
@@ -46,6 +47,7 @@ class PreviewHost {
     this.visual = null;
     /** @type {{full: string, shown: string, dir: string, kind: "html" | "svg" | "md", roots: string[], snippet?: string, errors: any[], token: string, cleanTimer: any} | null} */
     this._current = null;
+    this.renderedHash = "";
     /** Lowercased full paths whose preview tab the user explicitly closed (muted for auto-open this session). @type {Set<string>} */
     this._dismissed = new Set();
     /** @type {any} */
@@ -243,7 +245,7 @@ class PreviewHost {
     const full = path.resolve(fullPath);
     // Static inspection stays pinned. Its parent run refreshes once per settled batch.
     if (this.visual) {
-      if (this.visual.full === full && !this.visual.running) this._scheduleReload();
+      if (sameLocalPath(this.visual.full, full) && !this.visual.running) this._scheduleReload();
       return false;
     }
     const key = full.toLowerCase();
@@ -418,6 +420,7 @@ class PreviewHost {
   /** @param {vscode.WebviewPanel} panel @param {string} source */
   _render(panel, source) {
     if (!this._current) return;
+    this.renderedHash = digest(source);
     let baseHref = "";
     if (this._current.dir) {
       const rawBase = panel.webview.asWebviewUri(vscode.Uri.file(this._current.dir)).toString(true);

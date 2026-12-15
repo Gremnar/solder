@@ -18,14 +18,24 @@ function digest(text) { return crypto.createHash("sha256").update(text).digest("
 function routeKey(endpoint, model) { return digest(JSON.stringify([endpoint, model])); }
 
 /** An explicit negative wins. Many compatible endpoints return only ids.
- * @param {any} record @returns {boolean | undefined} */
-function imageSupport(record) {
-  const facts = [record?.vision, record?.supports_vision, record?.capabilities?.vision,
+ * @param {any} record @param {boolean} [previous] @returns {boolean | undefined} */
+function imageSupport(record, previous = undefined) {
+  const facts = [previous, record?.vision, record?.supports_vision, record?.capabilities?.vision,
     record?.capabilities?.image_input, record?.capabilities?.supports_vision];
   for (const list of [record?.input_modalities, record?.modalities?.input, record?.architecture?.input_modalities, record?.capabilities?.input_modalities]) {
     if (Array.isArray(list)) facts.push(list.includes("image"));
   }
   return facts.includes(false) ? false : facts.includes(true) ? true : undefined;
+}
+
+/** Use the platform's path comparison, including drive-letter case on Windows.
+ * @param {string | undefined} a @param {string} b */
+function sameLocalPath(a, b) { return !!a && path.isAbsolute(a) && path.relative(a, b) === ""; }
+
+/** @param {string} root @param {string} full */
+function below(root, full) {
+  const rel = path.relative(root, full);
+  return !!rel && !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
 }
 
 /** Reject links at every level before descending. Recheck the opened file against the same directory
@@ -35,13 +45,13 @@ function readVisual(full, roots) {
   if (!path.isAbsolute(full) || /^[\\/]{2}/.test(full) || full !== path.resolve(full) || !/\.(?:html?|svg)$/i.test(full)
       || /[\x00-\x1f:\u202a-\u202e\u2066-\u2069]/.test(full.slice(path.parse(full).root.length))
       || !roots.some((root) => root && path.isAbsolute(root) && !/^[\\/]{2}/.test(root)
-        && full.startsWith(path.resolve(root) + path.sep))) throw blocked;
+        && below(root, full))) throw blocked;
   const check = () => {
     const chain = [];
     for (let p = full; p !== path.dirname(p); p = path.dirname(p)) chain.push(p);
     for (const p of chain.reverse()) if (fs.lstatSync(p).isSymbolicLink()) throw blocked;
     const actual = fs.realpathSync.native(full);
-    if (actual !== full && !(process.platform === "win32" && actual.toLowerCase() === full.toLowerCase())) throw blocked;
+    if (!sameLocalPath(actual, full)) throw blocked;
     const stat = fs.lstatSync(full, { bigint: true });
     if (!stat.isFile() || stat.nlink !== 1n || !stat.ino) throw blocked;
     if (stat.size > MAX_SOURCE) throw new Error("Static Preview supports files up to 512 KB.");
@@ -107,4 +117,4 @@ function selected(msg) {
   return parts.join("\n");
 }
 
-module.exports = { WIDTH, HEIGHT, MAX_FRAME, MAX_FRAMES, STALE, routeKey, imageSupport, readVisual, frameBytes, selected };
+module.exports = { WIDTH, HEIGHT, MAX_FRAME, MAX_FRAMES, STALE, routeKey, imageSupport, readVisual, frameBytes, selected, digest, sameLocalPath };

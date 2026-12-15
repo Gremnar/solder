@@ -41,7 +41,8 @@ function fixture(t) {
   const owner = /** @type {any} */ ({
     chat, attachments: [], settings: () => ({}), onAssistModel: () => false, isChatBusy: () => false,
     models: [{ id: model, route }], runs: { get: () => run }, client: () => ({ endpoint }),
-    tools: { roots: () => [root], shown: () => "test.html", scratchPath: () => "" },
+    store: { atKnownRevision: () => true }, folderOf: () => "", projects: { has: () => false },
+    tools: { roots: () => [root], base: () => root, shown: () => "test.html", scratchPath: () => "" },
     imagesFolder: () => path.join(dir, "images"), post() {}, focusInput() {},
   });
   owner.drafts = new Map([[chat.id, owner.attachments]]);
@@ -185,7 +186,6 @@ test("inspection is one shot, tied to source, model and endpoint through retries
   owner.chat.model = model;
   view.start(run);
   assert.throws(() => view.validate(chip));
-  run.visualRoute = route;
   const request = { model, visualTurn: true, messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }] };
   const guarded = visualRequest(owner, run, { endpoint }, request);
   guarded.beforeSend();
@@ -201,7 +201,7 @@ test("inspection is one shot, tied to source, model and endpoint through retries
   const signal = new AbortController().signal;
   await assert.rejects(view.inspectChanges([{ path: full, after: savedTextHash("different") }], signal));
   assert.equal(await view.inspectChanges([{ path: "unrelated" }], signal), null);
-  view.count = 4;
+  for (let i = 0; i < 3; i++) view.remember(bytes);
   await assert.rejects(view.inspectChanges([{ path: full }], signal), /Four/);
   assert.throws(() => view.budget(4800001));
 });
@@ -248,4 +248,88 @@ test("Stop during reinspection retains the parent change and sends no follow-up"
   assert.equal(sends, 1);
   assert.equal(chat.messages.at(-1)?.meta.change.path, "a.html");
   assert.ok(events.includes("stopped"));
+});
+
+test("drive root and scratch containment follow platform case rules without prefix matching", t => {
+  const { owner, root, full, view } = fixture(t);
+  const mixed = process.platform === "win32" ? root.toUpperCase() : root;
+  assert.equal(readVisual(full, [path.parse(full).root]).text, view.source().text);
+  assert.equal(readVisual(full, [mixed]).text, view.source().text);
+  assert.throws(() => readVisual(full, [root.slice(0, -1)]));
+  owner.tools.roots = () => [];
+  owner.tools.scratchPath = () => mixed;
+  assert.equal(view.source().text, "<p>hello</p>");
+  owner.tools.scratchPath = () => path.join(root, "other");
+  assert.throws(() => view.source());
+});
+
+test("drive and filename case match the edited file, copying it does not spend a frame", async t => {
+  const { view, owner, run, render, full } = fixture(t);
+  view.consent = async () => true;
+  const frame = await render();
+  await view.stage(frame, { type: "inspect" });
+  view.start(run);
+  owner.attachments.length = 0;
+  const signal = new AbortController().signal;
+  assert.equal(await view.inspectChanges([{ from: full, path: full + ".copy", copied: true }], signal), null);
+  assert.equal(view.urls.size, 1);
+  assert.equal(view.frame, frame);
+  const changed = process.platform === "win32" ? full.toUpperCase() : full;
+  fs.writeFileSync(full, "<p>green</p>");
+  const pending = view.inspectChanges([{ path: changed, after: savedTextHash("<p>green</p>") }], signal);
+  view.receive({ type: "frame", token: view.frame?.token, url });
+  assert.equal((await pending)?.image.name, "test.html #2");
+  assert.equal(view.urls.size, 2);
+  assert.notEqual(view.frame, frame);
+});
+
+test("late controls warn after cancellation, then work with a fresh frame", async t => {
+  const { view, owner, render } = fixture(t);
+  const alerts = /** @type {string[]} */ ([]);
+  const warn = editor.window.showWarningMessage;
+  t.after(() => { editor.window.showWarningMessage = warn; });
+  editor.window.showWarningMessage = (/** @type {string} */ text) => alerts.push(text);
+  const controller = new AbortController();
+  const pending = view.render(view.source(), controller.signal);
+  const token = view.frame?.token;
+  controller.abort();
+  await assert.rejects(pending);
+  view.receive({ type: "frame", token, url });
+  for (const type of ["draft", "inspect"]) view.receive({ type, token, text: "stale" });
+  assert.equal(alerts.length, 2);
+  assert.equal(owner.attachments.length, 0);
+  const fresh = await render();
+  view.receive({ type: "draft", token: fresh.token, text: "fresh" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.attachments[0].text, "test.html\nfresh");
+});
+
+test("duplicate listing records combine evidence with an explicit denial taking priority", () => {
+  assert.equal(imageSupport({}, true), true);
+  assert.equal(imageSupport({ vision: true }, false), false);
+  assert.equal(imageSupport({ vision: false }, true), false);
+  assert.equal(imageSupport({}), undefined);
+});
+
+test("Preview guards compose once per attempt and no side request can borrow a frame", async t => {
+  const { view, owner, run, render } = fixture(t);
+  view.consent = async () => true;
+  await view.stage(await render(), { type: "inspect" });
+  view.start(run);
+  const client = new GatewayClient({ endpoint, apiKey: "" });
+  const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }];
+  assert.throws(() => visualRequest(owner, run, client, { model, messages }), /changed/);
+  assert.throws(() => visualRequest(owner, run, client, { model, visualTurn: true, messages: [] }), /changed/);
+  const side = { model, messages: [{ role: "user", content: "ordinary text" }] };
+  assert.equal(visualRequest(owner, run, client, side), side);
+  let checks = 0, attempts = 0;
+  const request = visualRequest(owner, run, client, { model, messages, visualTurn: true, beforeSend() {
+    checks++;
+    owner.chat.project = "changed";
+  } });
+  assert.equal(checks, 0);
+  /** @type {any} */ (client)._streamOnce = async () => { attempts++; };
+  await assert.rejects(client.reply(request), /changed/);
+  assert.equal(checks, 1);
+  assert.equal(attempts, 0);
 });

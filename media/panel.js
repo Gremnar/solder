@@ -18,7 +18,45 @@
   let stickToBottom = true;
 
   const saved = vscode.getState() || {};
-  input.value = saved.draft || "";
+  input.value = saved.drafts ? "" : saved.draft || "";
+  // Text and attachments follow the same chat. Until the host accepts Send, save
+  // the original alongside any further typing, including across a webview reload.
+  const drafts = new Map(Object.entries(saved.drafts || {}));
+  /** @type {Map<string, {id: string, text: string}>} */
+  const pendingDrafts = new Map();
+  let draftSequence = 0;
+  /** @param {string} first @param {string} rest */
+  function joinDraft(first, rest) { return first && rest ? first + "\n\n" + rest : first || rest; }
+  function saveDraft() {
+    if (!state) return;
+    const chat = state.chat.id;
+    if (input.value) drafts.set(chat, input.value); else drafts.delete(chat);
+    const stored = new Map(drafts);
+    for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
+    vscode.setState({ drafts: Object.fromEntries(stored), draft: stored.get(chat) || "" });
+  }
+  /** @param {any} fields */
+  function submitDraft(fields) {
+    const chatId = state.chat.id;
+    if (pendingDrafts.has(chatId)) return;
+    const draftId = Date.now().toString(36) + "-" + (++draftSequence);
+    pendingDrafts.set(chatId, { id: draftId, text: input.value });
+    clearBox();
+    vscode.postMessage({ ...fields, draftId, chatId, visualIds: state.visualIds || [] });
+  }
+  /** @param {any} result */
+  function settleDraft(result) {
+    const pending = pendingDrafts.get(result.chatId);
+    if (!pending || result.draftId !== pending.id) return;
+    pendingDrafts.delete(result.chatId);
+    if (!result.accepted) {
+      if (state.chat.id === result.chatId) {
+        input.value = joinDraft(pending.text, input.value);
+        autosize();
+      } else drafts.set(result.chatId, joinDraft(pending.text, drafts.get(result.chatId) || ""));
+    }
+    saveDraft();
+  }
 
   // ---------------------------------------------------------------- markdown --
 
@@ -2578,7 +2616,13 @@
     if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
     announceChanges(was, message);
     trackStepFailures(message);
+    if (was?.chat.id !== message.chat.id) {
+      if (was) saveDraft();
+      input.value = drafts.get(message.chat.id) ?? (was ? "" : input.value);
+      hideSlash();
+    }
     state = message;
+    if (was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
     render();
     if (pet) pet.update(state);
   }
@@ -2758,14 +2802,21 @@
       editor.file = message.file;
       editor.selection = message.selection;
       if (state) renderComposer();
+    } else if (message.type === "draftResult") {
+      settleDraft(message);
     } else if (message.type === "editText") {
       // Edit: your message back in the box, the cursor at its end.
       input.value = message.text;
+      saveDraft();
       autosize();
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
     } else if (message.type === "restore") {
-      if (!input.value.trim()) { input.value = message.text; autosize(); }
+      if (message.chatId && message.chatId !== state?.chat.id)
+        drafts.set(message.chatId, joinDraft(message.text, drafts.get(message.chatId) || ""));
+      else input.value = joinDraft(message.text, input.value);
+      saveDraft();
+      autosize();
     } else if (message.type === "attachSelection") {
       // "Add to chat" from the editor: the selection chip on, the cursor in the box.
       chipsOn.selection = true;
@@ -2835,24 +2886,29 @@
     if (command.hint) {
       input.value = `/${command.name} `;
       autosize();
-      vscode.setState({ draft: input.value });
+      saveDraft();
       input.focus();
       return;
     }
-    clearBox();
     runCommand(command.name, "");
   }
   /** @param {string} name @param {string} arg */
   function runCommand(name, arg) {
+    if (["plan", "review", "skill"].includes(name)) {
+      stickToBottom = true;
+      submitDraft({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
+      return;
+    }
+    clearBox();
     if (name === "help") { vscode.postMessage({ type: "guide" }); return; }
     if (name === "model" && !arg) { if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (name === "new" || name === "fork" || name === "plan" || name === "review" || name === "skill") stickToBottom = true;
+    if (name === "new" || name === "fork") stickToBottom = true;
     vscode.postMessage({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
   }
   function clearBox() {
     input.value = "";
     autosize();
-    vscode.setState({ draft: "" });
+    saveDraft();
   }
   // Clicking a command: mousedown, so the box keeps its focus.
   slash.addEventListener("mousedown", (event) => {
@@ -2933,17 +2989,12 @@
     const typed = /^\/(\w+)(?:\s+([\s\S]*))?$/.exec(text);
     if (typed && COMMANDS.some((c) => c.name === typed[1].toLowerCase())) {
       hideSlash();
-      clearBox();
       runCommand(typed[1].toLowerCase(), (typed[2] || "").trim());
       return;
     }
-    vscode.postMessage({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file,
-      ...(state.visualIds?.length ? { chatId: state.chat.id, visualIds: state.visualIds } : {}) });
+    submitDraft({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
     replay($("send"), "launch");
-    input.value = "";
     stickToBottom = true;
-    autosize();
-    vscode.setState({ draft: "" });
   }
 
   function autosize() {
@@ -2953,7 +3004,7 @@
     $("send").classList.toggle("idle", !input.value.trim());
   }
 
-  input.addEventListener("input", () => { autosize(); vscode.setState({ draft: input.value }); renderSlash(); });
+  input.addEventListener("input", () => { autosize(); saveDraft(); renderSlash(); });
   input.addEventListener("keydown", (event) => {
     const open = !slash.classList.contains("hidden");
     if (open && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); hideSlash(); return; } // not Stop

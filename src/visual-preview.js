@@ -4,8 +4,8 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const vscode = require("vscode");
-const { WIDTH, HEIGHT, MAX_FRAMES, STALE, routeKey, readVisual, frameBytes, selected } = require("./visual.js");
-const { keepImage, imageUrl } = require("./images.js");
+const { WIDTH, HEIGHT, MAX_FRAMES, STALE, routeKey, readVisual, frameBytes, selected, digest, sameLocalPath } = require("./visual.js");
+const { imageUrl } = require("./images.js");
 const { CONTEXT } = require("./prompt.js");
 const { savedTextHash } = require("./tools.js");
 
@@ -50,27 +50,32 @@ function destination(owner, chat) {
   return { model, route, known: item.vision === true };
 }
 
-/** A preview may be resent only on its original route. Check again after a gateway cooldown,
- * including inside transport retries. Text-only side requests carry no image.
+/** Check again after a gateway cooldown, including inside transport retries.
+ * The run owns the pixels. Only a main request has access to them.
  * @param {any} owner @param {any} run @param {any} client @param {any} request */
 function visualRequest(owner, run, client, request) {
-  const main = run.visual && request.visualTurn;
-  if (!main && !request.messages.some((/** @type {any} */ m) => Array.isArray(m.content))) return request;
-  const beforeSend = () => {
-    if (request.signal?.aborted || !vscode.workspace.isTrusted || !run.visualRoute
-        || routeKey(client.endpoint, request.model) !== run.visualRoute
-        || destination(owner, run.chat).route !== run.visualRoute) throw new Error(STALE);
-    if (main) {
-      const visual = run.visual;
-      visual.checkRun();
-      const bytes = visual.verify(visual.frame);
-      const latest = request.messages.findLast((/** @type {any} */ m) => m.role === "user");
-      if (!Array.isArray(latest?.content) ||
-          latest.content.at(-1)?.image_url?.url !== "data:image/png;base64," + bytes.toString("base64")) throw new Error(STALE);
-    }
+  const visual = run.visual;
+  if (!visual) return request;
+  const frames = Array.from(visual.urls.values());
+  const images = request.messages.flatMap((/** @type {any} */ m) => Array.isArray(m.content)
+    ? m.content.filter((/** @type {any} */ p) => p.type === "image_url").map((/** @type {any} */ p) => p.image_url?.url) : []);
+  if (!request.visualTurn) {
+    if (frames.some(url => images.includes(url))) throw new Error(STALE);
+    return request;
+  }
+  if (request.assist || !frames.length || frames.some((url, i) => url !== images.at(i - frames.length))) throw new Error(STALE);
+  const revision = visual.revision();
+  const route = routeKey(client.endpoint, request.model);
+  const check = () => {
+    if (request.signal?.aborted || owner !== visual.owner || run !== visual.running ||
+        route !== visual.authorization?.route || routeKey(client.endpoint, request.model) !== route
+        || revision !== visual.revision()) throw new Error(STALE);
+    visual.checkRun();
+    const bytes = visual.verify(visual.frame);
+    if (frames.at(-1) !== "data:image/png;base64," + bytes.toString("base64")) throw new Error(STALE);
   };
-  beforeSend();
-  return { ...request, beforeSend };
+  check();
+  return { ...request, beforeSend() { request.beforeSend?.(); check(); } };
 }
 
 /** Untrusted text shares the ordinary removable paste path. It can neither run slash commands
@@ -81,7 +86,8 @@ function selectionChip(id, shown, text) {
     lines: text.split("\n").length + 1, text: shown + "\n" + text };
 }
 
-/** @typedef {{text: string, hash: string}} Source
+/** @typedef {{route: string, confirmedUnknown: boolean, scope: string}} Authorization
+ * @typedef {{text: string, hash: string}} Source
  * @typedef {{token: string, hash: string, bytes?: Buffer, finish: (bytes?: Buffer) => void}} Frame */
 class VisualPreview {
   /** @param {any} owner @param {string} full @param {() => string} nextId @param {number} limit */
@@ -98,19 +104,43 @@ class VisualPreview {
     this.panel = null;
     /** @type {Frame | null} */
     this.frame = null;
-    /** @type {{frame: Frame, id: string, route: string} | null} */
+    /** @type {{frame: Frame, id: string, authorization: Authorization, revision: string} | null} */
     this.grant = null;
+    /** @type {Authorization | null} */
+    this.authorization = null;
+    /** Only the actual marker objects in this run can dereference pixels. No path or URL in the chat.
+     * @type {Map<object, string>} */
+    this.urls = new Map();
     /** @type {any} */
     this.running = null;
-    this.count = 0;
-    this.route = "";
   }
 
-  source() {
+  scope() {
+    const { owner, chat } = this;
+    return digest(JSON.stringify([chat.id, chat.project, chat.folder, owner.folderOf(chat), owner.tools.base(),
+      owner.tools.roots(), owner.tools.scratchPath(chat.id), chat.project && owner.projects.has(chat.project)]));
+  }
+
+  revision() {
+    return digest(JSON.stringify([this.chat.messages, this.chat.compaction, this.chat.notes]));
+  }
+
+  /** A positive listing may not silently become unknown. Only an actual user affirmation
+   * of unknown support covers that case. @param {Authorization} auth @param {string} [revision] */
+  checkAuthorization(auth, revision) {
+    const now = destination(this.owner, this.chat);
+    if (now.route !== auth.route || (!now.known && !auth.confirmedUnknown))
+      throw new Error("The model, endpoint or image support changed. Confirm inspection again.");
+    if (this.closed || this.chat !== this.owner.chat || this.scope() !== auth.scope ||
+        (revision !== undefined && this.revision() !== revision) || !this.owner.store.atKnownRevision(this.chat.id)) throw new Error(STALE);
+  }
+
+  source(selection = false) {
     if (this.closed || this.owner.chat !== this.chat || !vscode.workspace.isTrusted || vscode.env.remoteName
         || this.owner.tools.shown(this.full) !== this.shown) throw new Error("Static Preview requires the same chat and a trusted local workspace.");
     if (vscode.workspace.textDocuments.some(d => d.isDirty && d.uri.scheme === "file"
-        && d.uri.fsPath.toLowerCase() === this.full.toLowerCase())) throw new Error("Save the file before inspecting it.");
+        && sameLocalPath(d.uri.fsPath, this.full))) throw new Error(selection
+          ? "Save the file and reload Live Preview before adding a selection." : "Save the file before inspecting it.");
     return readVisual(this.full, [...this.owner.tools.roots(), this.owner.tools.scratchPath(this.chat.id)]);
   }
 
@@ -163,7 +193,11 @@ class VisualPreview {
   /** @param {any} msg */
   receive(msg) {
     const frame = this.frame;
-    if (this.closed || !frame || msg?.token !== frame.token) return;
+    if (this.closed) return;
+    if (!frame || msg?.token !== frame.token) {
+      if (this.panel?.visible && (msg?.type === "draft" || msg?.type === "inspect")) warn(new Error(STALE));
+      return;
+    }
     if (!frame.bytes) {
       if (msg.type === "failed") frame.finish();
       if (msg.type === "frame") {
@@ -177,19 +211,20 @@ class VisualPreview {
     }
   }
 
-  /** @param {Frame} frame */
+  /** @param {Frame | null} frame */
   verify(frame) {
-    if (frame !== this.frame || !frame.bytes || this.source().hash !== frame.hash) throw new Error(STALE);
+    if (!frame || frame !== this.frame || !frame.bytes || this.source().hash !== frame.hash) throw new Error(STALE);
     return frame.bytes;
   }
 
   /** @param {string} model @param {boolean} known */
   async consent(model, known) {
     const action = known ? "Add to draft" : "I confirm image support";
-    return await vscode.window.showWarningMessage(`Inspect ${this.shown} with ${model}?`, {
+    const origin = new URL(this.owner.client().endpoint).origin;
+    return await vscode.window.showWarningMessage(`Inspect ${this.shown} with ${model} at ${origin}?`, {
       modal: true,
       detail: (known ? "" : "The endpoint did not report image support. Confirm only if this model accepts images.\n\n")
-        + "Send will share the full static image and up to three new views after Solder changes this file in this turn. Images are stored locally like attachments and may be resent with this chat to this model, at additional cost. Close Static Preview to stop inspection.",
+        + "Send will share the full static image and up to three new views after Solder changes this file in this turn. Each step can resend those views at additional cost. The chat keeps text only for these images. Close Static Preview to stop inspection.",
     }, action) === action;
   }
 
@@ -202,75 +237,102 @@ class VisualPreview {
     this.verify(frame);
     if (owner.isChatBusy()) throw new Error("Wait for this reply to finish first.");
     const target = inspect ? destination(owner, this.chat) : null;
-    if (target && !await this.consent(target.model, target.known)) return;
+    const revision = this.revision(), scope = this.scope();
+    const authorization = target && { route: target.route, confirmedUnknown: !target.known, scope };
+    if (target && authorization) {
+      this.checkAuthorization(authorization, revision);
+      if (!await this.consent(target.model, target.known)) return;
+      this.checkAuthorization(authorization, revision);
+    }
     await vscode.commands.executeCommand("solder.chat.focus");
     const bytes = this.verify(frame);
-    if (owner.isChatBusy() || (target && destination(owner, this.chat).route !== target.route)) throw new Error(STALE);
+    if (owner.isChatBusy() || scope !== this.scope()) throw new Error(STALE);
     const list = owner.attachments;
-    if (list.length + Number(inspect) + Number(!!selection) > this.limit) throw new Error("Remove an attachment first.");
-    if (target) {
-      if (list.some((/** @type {any} */ a) => a.kind === "image")) throw new Error("Remove other images before adding a visual inspection.");
-      const image = this.keep(bytes, 1, target.route);
+    const replace = inspect && this.grant && list.some((/** @type {any} */ a) => a.id === this.grant?.id);
+    if (list.length + Number(inspect && !replace) + Number(!!selection) > this.limit) throw new Error("Remove an attachment first.");
+    if (authorization) {
+      this.checkAuthorization(authorization, revision);
+      if (list.some((/** @type {any} */ a) => a.kind === "image" && a.id !== this.grant?.id)) throw new Error("Remove other images before adding a visual inspection.");
+      this.revoke();
       const id = this.nextId();
-      list.push({ id, kind: "image", visual: true, ...image, full: path.join(owner.imagesFolder(), image.file) });
-      this.grant = { frame, route: target.route, id };
+      list.push({ id, kind: "image", visual: true, name: this.shown + " #1", width: WIDTH, height: HEIGHT, bytes: bytes.length });
+      this.grant = { frame, authorization, revision, id };
     }
     if (selection) list.push(selectionChip(this.nextId(), this.shown, selection));
     owner.post();
     owner.focusInput();
   }
 
-  /** @param {Buffer} bytes @param {number} n @param {string} route */
-  keep(bytes, n, route) {
-    const folder = this.owner.imagesFolder();
-    const kept = keepImage(folder, bytes);
-    if (imageUrl(folder, kept.file) !== "data:image/png;base64," + bytes.toString("base64")) throw new Error(STALE);
-    return { ...kept, name: this.shown + " #" + n, route };
+  /** @param {Buffer} bytes */
+  remember(bytes) {
+    const image = Object.freeze({ visual: true, name: this.shown + " #" + (this.urls.size + 1) });
+    this.urls.set(image, "data:image/png;base64," + bytes.toString("base64"));
+    return image;
   }
 
   /** Validate the single-use grant at deliberate Send. @param {any} chip */
   validate(chip) {
     const g = this.grant;
-    if (!g || g.id !== chip.id || g.route !== chip.route || destination(this.owner, this.chat).route !== g.route
-        || this.running || this.owner.isChatBusy()) throw new Error(STALE);
-    this.verify(g.frame);
-    this.budget(chip.bytes);
+    if (!g || g.id !== chip.id || this.running || this.owner.isChatBusy()) throw new Error(STALE);
+    this.checkAuthorization(g.authorization, g.revision);
+    this.budget(this.verify(g.frame).length);
   }
 
   /** Never force older images out of the existing outbound budget to make room.
    * @param {number} bytes */
   budget(bytes) {
     let total = bytes;
+    for (const url of this.urls.values()) total += Math.ceil(url.length * 0.75);
+    const limit = 4_800_000;
+    const tooMany = new Error("Too many images in this chat for another preview. Start a new chat.");
+    if (total > limit) throw tooMany;
     for (const m of this.chat.messages.slice(this.chat.compaction?.through || 0)) {
+      if (m.role !== "user" || !Array.isArray(m.meta?.images)) continue;
       for (const img of m.meta?.images || []) {
+        if (!img || img.visual || Object.hasOwn(img, "route")) continue;
         const url = imageUrl(this.owner.imagesFolder(), img.file);
         if (url) total += Math.ceil(url.length * 0.75);
+        if (total > limit) throw tooMany;
       }
     }
-    if (total > 4_800_000) throw new Error("Too many images in this chat for another preview. Start a new chat.");
   }
 
   /** @param {any} run */
   start(run) {
-    if (!this.grant) throw new Error(STALE);
-    this.route = this.grant.route;
+    if (!this.grant?.frame.bytes) throw new Error(STALE);
+    this.authorization = this.grant.authorization;
+    const image = this.remember(this.grant.frame.bytes);
     this.grant = null;
-    this.count = 1;
     this.running = run;
     run.visual = this;
+    return image;
+  }
+
+  finish() {
+    this.urls.clear();
+    this.authorization = null;
+    this.running = null;
+    // Saves while inspecting skip ordinary auto-reload. Catch up locally even on
+    // Stop, a rejected frame or the cap. No grant, history entry or model call.
+    if (!this.closed && this.panel) {
+      try {
+        const source = this.source();
+        if (!this.frame?.bytes || source.hash !== this.frame.hash) this.render(source).catch(warn);
+      } catch (error) { this.frame = null; warn(error); }
+    }
   }
 
   checkRun() {
-    if (this.closed || !this.running || this.owner.runs.get(this.chat.id) !== this.running
-        || this.owner.chat !== this.chat || destination(this.owner, this.chat).route !== this.route) throw new Error(STALE);
+    if (!this.authorization || !this.running || this.owner.runs.get(this.chat.id) !== this.running) throw new Error(STALE);
+    this.checkAuthorization(this.authorization);
   }
 
   /** @param {any[]} changes @param {AbortSignal} signal */
   async inspectChanges(changes, signal) {
     this.checkRun();
-    const change = changes.filter(c => c?.path === this.full || c?.from === this.full).pop();
+    const change = changes.findLast(c => sameLocalPath(c?.path, this.full) || (!c?.copied && sameLocalPath(c?.from, this.full)));
     if (!change) return null;
-    if (this.count >= MAX_FRAMES) throw new Error("Four Preview images reached. Check the latest edit before continuing.");
+    if (this.urls.size >= MAX_FRAMES) throw new Error("Four Preview images reached. Check the latest edit before continuing.");
     const source = this.source();
     if (signal.aborted || change.uncertain || change.after !== savedTextHash(source.text)) throw new Error(STALE);
     const frame = await this.render(source, signal);
@@ -278,8 +340,8 @@ class VisualPreview {
     if (signal.aborted) throw new Error(STALE);
     const bytes = this.verify(frame);
     this.budget(bytes.length);
-    const image = this.keep(bytes, ++this.count, this.route);
-    return { image, content: CONTEXT.image(image.name, image.width, image.height) };
+    const image = this.remember(bytes);
+    return { image, content: CONTEXT.image(image.name, WIDTH, HEIGHT) };
   }
 
   /** Remove only this session's unsent image. A queued Send still carries its old id and is refused. */
@@ -300,6 +362,7 @@ class VisualPreview {
     this.frame = null;
     this.revoke();
     this.running?.engine.stop();
+    this.finish();
   }
 }
 

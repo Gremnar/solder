@@ -1,0 +1,403 @@
+// @ts-check
+"use strict";
+// Real panel, engine, serialized gateway requests and on-disk chat stores. Only
+// the editor, rendered fixture, tool result and actual transport are synthetic.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const Module = /** @type {any} */ (require("node:module"));
+const { png } = require("./png.js");
+const { Engine, outbound } = require("../src/engine.js");
+const { GatewayError } = require("../src/gateway.js");
+const { routeKey, digest } = require("../src/visual.js");
+const { keepImage, imageUrl } = require("../src/images.js");
+
+const editor = /** @type {any} */ ({
+  workspace: { isTrusted: true, textDocuments: [], getConfiguration: () => ({ get: (/** @type {any} */ _, /** @type {any} */ d) => d, inspect: () => ({}) }) },
+  window: { showInformationMessage() {}, showWarningMessage: async () => "Edit" },
+  commands: { executeCommand: async () => {} }, env: {},
+  Uri: { file: (/** @type {string} */ fsPath) => ({ scheme: "file", fsPath }) },
+});
+/** @param {string} root */
+function build(root) {
+  const original = Module._load;
+  Module._load = function (/** @type {string} */ name, /** @type {any[]} */ ...rest) {
+    return name === "vscode" ? editor : original.call(this, name, ...rest);
+  };
+  try {
+    return Object.assign({}, ...["panel", "tools", "store", "runs", "gateway", "preview-host"]
+      .map(name => require(path.join(root, "src", name + ".js"))));
+  } finally { Module._load = original; }
+}
+const current = build(path.join(__dirname, ".."));
+const { VisualPreview } = require("../src/visual-preview.js");
+const red = png(1024,768, () => [255,0,0]), green = png(1024,768, () => [0,255,0]);
+const answer = { content: "Done", calls: [], finishReason: "stop" };
+const edit = { content: "", calls: [{ id: "w", name: "write_file", arguments: '{"path":"card.html","content":"green"}' }] };
+/** @param {Buffer} bytes */
+function url(bytes) { return "data:image/png;base64," + bytes.toString("base64"); }
+/** @param {any} payload */
+function images(payload) {
+  return payload.messages.flatMap((/** @type {any} */ m) => Array.isArray(m.content)
+    ? m.content.filter((/** @type {any} */ part) => part.image_url).map((/** @type {any} */ p) => p.image_url.url) : []);
+}
+
+/** @param {import("node:test").TestContext} t */
+async function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vt-"));
+  t.after(() => { editor.workspace.textDocuments = []; fs.rmSync(dir, { recursive: true, force: true }); });
+  const root = path.join(dir, "ws"), other = path.join(dir, "other");
+  const p1 = path.join(root, "p1"), p2 = path.join(root, "p2");
+  const full = path.join(other, "card.html");
+  for (const d of [p1,p2,other]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(full, "red");
+  editor.workspace.workspaceFolders = [root,other].map(f => ({ uri: editor.Uri.file(f) }));
+  const initial = Object.assign(Engine.newChat(), { model: "model-a", titleSource: "user", project: p1, folder: "p1" });
+  /** @param {any} [version] */
+  function open(version = current, first = false, model = "model-b") {
+    const store = new version.ChatStore(dir);
+    const chat = first ? initial : store.load(initial.id);
+    assert.ok(chat);
+    chat.model = model;
+    const endpoint = "https://example.invalid/" + model + "/chat/completions";
+    const client = new version.GatewayClient({ endpoint, apiKey: "" });
+    const requests = /** @type {any[]} */ ([]), writes = /** @type {any[]} */ ([]), events = /** @type {any[]} */ ([]);
+    const tools = Object.assign(Object.create(version.WorkspaceTools.prototype), { scratchPath: () => "", _pendingProblems: new Map(), forChat() { return this; } });
+    const panel = Object.assign(Object.create(version.SolderPanel.prototype), {
+      chat, store, tools, context: { globalStorageUri: { fsPath: dir } },
+      models: [{ id: model, route: routeKey(endpoint, model), vision: true }],
+      projects: { has: (/** @type {string} */ f) => [p1,p2].includes(f) },
+      runs: new version.RunRegistry({ maxRuns: 2 }), drafts: new Map(), errors: new Map(), unreadChats: new Map(), awayDone: [],
+      view: { webview: { postMessage: (/** @type {any} */ msg) => writes.push(msg) } },
+      post() {}, focusInput() {}, settings: () => ({ model, maxRounds: 6, compactAt: 100000 }), client: () => client,
+      scratchNoteFor: () => "", onEvent: (/** @type {any} */ event) => events.push(event), preview: new version.PreviewHost(),
+      response: async () => answer,
+    });
+    client._request = async () => { throw new Error("unexpected transport"); };
+    client._wholeOnce = client._streamOnce = async (/** @type {Buffer} */ body) => {
+      requests.push(JSON.parse(body.toString("utf8")));
+      return panel.response(requests.length);
+    };
+    panel.host = (/** @type {any} */ run) => {
+      const host = version.SolderPanel.prototype.host.call(panel, run);
+      host.systemPrompt = async () => "system";
+      host.needsApproval = () => null;
+      host.approvalStamp = () => "";
+      host.runTool = async () => {
+        fs.writeFileSync(full, "green");
+        return { output: "ok", summary: "saved", change: { path: full, after: current.savedTextHash("green") } };
+      };
+      return host;
+    };
+    panel.executeRun = (/** @type {any} */ run, /** @type {any} */ cb) =>
+      panel.pending = version.SolderPanel.prototype.executeRun.call(panel, run, cb);
+    panel.useChat(chat);
+    const fields = () => ({ type: "send", text: "check", chatId: chat.id, draftId: "d",
+      visualIds: panel.attachments.filter((/** @type {any} */ a) => a.visual).map((/** @type {any} */ a) => a.id) });
+    const send = async (/** @type {any} */ msg = fields()) => { await panel.onMessage(msg); await panel.pending; };
+    return { panel, chat, client, requests, writes, events, fields, send };
+  }
+  const f = open(current, true, "model-a");
+  let n = 0;
+  const view = new VisualPreview(f.panel, full, () => String(++n), 10);
+  f.panel.preview.visual = view;
+  view.panel = /** @type {any} */ ({ visible: true, webview: {
+    set html(/** @type {string} */ value) {
+      const token = view.frame?.token;
+      const bytes = fs.readFileSync(full,"utf8") === "green" ? green : red;
+      queueMicrotask(() => view.receive({ type: "frame", token, url: url(bytes) }));
+    },
+  } });
+  await view.render(view.source());
+  const consents = /** @type {boolean[]} */ ([]);
+  view.consent = async (_, known) => { consents.push(known); return true; };
+  const stage = async (/** @type {any} */ msg = { type: "inspect" }) => view.stage(/** @type {any} */ (view.frame), msg);
+  return { ...f, view, full, dir, p2, stage, open, consents };
+}
+
+const versions = [{ label: "current build", version: current }];
+// Optional cross-version rehearsal with a local, verified archive of the shipped build.
+if (process.env.SOLDER_VISUAL_BASE) versions.push({ label: "previous build", version: build(process.env.SOLDER_VISUAL_BASE) });
+for (const { label, version } of versions) {
+  test("Preview frames never survive reopen, Edit and Send on " + label, async t => {
+    const f = await fixture(t);
+    f.panel.response = async (/** @type {number} */ i) => i === 1 ? edit : answer;
+    await f.stage();
+    await f.send();
+    assert.equal(f.requests.length, 2, JSON.stringify(f.events.slice(-4)));
+    assert.deepEqual(images(f.requests[1]), [url(red),url(green)]);
+    assert.equal(f.view.urls.size, 0);
+    assert.ok(!fs.existsSync(f.panel.imagesFolder()));
+    const next = f.open(version);
+    assert.equal(next.chat.messages.filter((/** @type {any} */ m) => m.meta?.visualFrame).length, 2);
+    assert.doesNotMatch(JSON.stringify(next.chat.messages), /data:image|"(images|attachments|file)":/);
+    await next.send();
+    assert.deepEqual(images(next.requests[0]), []);
+    await next.panel.changeMessage(true, 0);
+    assert.equal(next.panel.attachments.length, 0);
+    assert.equal(next.chat.messages.length, 0);
+    await next.send();
+    assert.deepEqual(images(next.requests[1]), []);
+    const back = f.open();
+    await back.send();
+    assert.deepEqual(images(back.requests[0]), []);
+  });
+
+  for (const mode of ["changed", "oversize", "Stop", "close after edit"]) {
+    test(label + " never replays rejected pixels after " + mode, async t => {
+      const f = await fixture(t);
+      await f.stage();
+      if (mode === "oversize") f.client.maxResponseBytes = 10;
+      if (mode === "close after edit") f.panel.response = async () => edit;
+      f.client._waitCooldown = async () => {
+        if (mode === "changed") fs.writeFileSync(f.full, "stale");
+        if (mode === "Stop") await f.panel.onMessage({ type: "stop", chatId: f.chat.id });
+        if (mode === "close after edit" && f.requests.length) f.view.dispose();
+      };
+      await f.send();
+      assert.equal(f.requests.length, mode === "close after edit" ? 1 : 0);
+      assert.equal(f.view.urls.size, 0);
+      const next = f.open(version, false, "model-a");
+      assert.equal(next.chat.messages[0].meta.typed, "check");
+      if (mode === "close after edit") {
+        assert.equal(next.chat.messages.at(-1).meta.visualFrame.visual, true);
+        assert.equal(next.chat.messages.at(-2).meta.change.path, f.full);
+      }
+      await next.send({ type: "resume" });
+      await next.send();
+      assert.equal(next.requests.length, 2);
+      assert.ok(next.requests.every(r => images(r).length === 0));
+    });
+  }
+}
+
+test("a real ordinary image still survives Edit and reopen, a substituted file does not", async t => {
+  const f = await fixture(t);
+  f.panel.attachImage(url(red));
+  await f.send();
+  const next = f.open();
+  await next.send();
+  assert.deepEqual(images(next.requests[0]), [url(red)]);
+  await next.panel.changeMessage(true, 0);
+  assert.equal(next.panel.attachments[0].kind, "image");
+  const folder = f.panel.imagesFolder(), kept = keepImage(folder, green);
+  fs.writeFileSync(path.join(folder, kept.file), red);
+  assert.equal(imageUrl(folder, kept.file), null);
+  fs.writeFileSync(path.join(folder, kept.file), Buffer.alloc(6_000_000));
+  assert.equal(imageUrl(folder, kept.file), null);
+});
+
+test("project move, refreshed same-id history and stale consent reject before Send", async t => {
+  const f = await fixture(t);
+  await f.stage();
+  const queued = f.fields();
+  await f.panel.moveChatToProject(f.chat.id, f.p2);
+  assert.equal(f.chat.project, f.p2);
+  assert.equal(f.view.grant, null);
+  await f.send(queued);
+  assert.equal(f.writes.at(-1).accepted, false);
+  assert.equal(f.requests.length, 0);
+
+  f.chat.messages.push({ role: "user", content: "previous" });
+  await f.panel.store.save(f.chat);
+  await f.stage();
+  const fields = f.fields();
+  const other = f.open(current, false, "model-a");
+  other.chat.messages.push({ role: "assistant", content: "unseen" });
+  await other.panel.store.save(other.chat);
+  assert.equal(f.panel.store.atKnownRevision(f.chat.id), false);
+  await f.send(fields);
+  assert.equal(f.writes.at(-1).accepted, false);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.chat.messages.at(-1).content, "unseen");
+  f.view.consent = async () => { f.chat.folder = "elsewhere"; return true; };
+  await assert.rejects(f.stage(), /changed/);
+  assert.equal(f.panel.attachments.length, 0);
+});
+
+test("known support lost after consent or before Send needs an explicit unknown confirmation", async t => {
+  const f = await fixture(t);
+  const consent = f.view.consent;
+  f.view.consent = async () => { delete f.panel.models[0].vision; return true; };
+  await assert.rejects(f.stage());
+  f.panel.models[0].vision = true;
+  f.view.consent = consent;
+  await f.stage();
+  const stale = f.fields();
+  delete f.panel.models[0].vision;
+  await f.send(stale);
+  assert.equal(f.writes.at(-1).accepted, false);
+  await f.stage();
+  assert.deepEqual(f.consents, [true, false]);
+  assert.equal(f.panel.attachments.length, 1);
+  await f.send(stale);
+  assert.equal(f.requests.length, 0);
+  await f.send();
+  assert.deepEqual(images(f.requests[0]), [url(red)]);
+});
+
+for (const change of ["stable", "unknown", "denied", "endpoint", "model", "filter", "lock", "Assist", "project", "history", "disk", "trust"]) {
+  test("revalidate after cooldown on every 503 retry, " + change, async t => {
+    const f = await fixture(t);
+    t.after(() => { editor.workspace.isTrusted = true; });
+    f.panel.response = async (/** @type {number} */ n) => {
+      if (n === 1) throw Object.assign(new GatewayError("busy", { status: 503, transient: true }), { retryAfterMs: 0 });
+      return answer;
+    };
+    f.client._waitCooldown = async () => {
+      if (!f.requests.length) return;
+      switch (change) {
+        case "unknown": delete f.panel.models[0].vision; break;
+        case "denied": f.panel.models[0].vision = false; break;
+        case "endpoint": f.panel.client = () => ({ endpoint: f.client.endpoint + "/new" }); break;
+        case "model": f.chat.model = "model-b"; break;
+        case "filter": f.panel.settings = () => ({ modelAllowed: () => false }); break;
+        case "lock": f.panel.settings = () => ({ modelLocked: true, model: "model-b" }); break;
+        case "Assist": f.panel.onAssistModel = () => true; break;
+        case "project": f.chat.project = f.p2; break;
+        case "history": f.chat.messages.push({ role: "user", content: "extra" }); break;
+        case "disk": {
+          const next = f.open(current, false, "model-a");
+          next.chat.messages.push({ role: "user", content: "extra" });
+          await next.panel.store.save(next.chat);
+          break;
+        }
+        case "trust": editor.workspace.isTrusted = false; break;
+      }
+    };
+    await f.stage();
+    await f.send();
+    assert.equal(f.requests.length, change === "stable" ? 2 : 1);
+    if (change === "stable") assert.deepEqual(f.requests[0], f.requests[1]);
+    assert.equal(f.view.urls.size, 0);
+  });
+}
+
+test("a reset with uncertain billing is not retried with Preview or ordinary images", async t => {
+  for (const ordinary of [false, true]) {
+    const f = await fixture(t);
+    if (ordinary) f.panel.attachImage(url(red)); else await f.stage();
+    f.panel.response = async () => { throw new GatewayError("reset", { uncertain: true, transient: true }); };
+    await f.send();
+    assert.equal(f.requests.length, 1);
+  }
+});
+
+test("one corrective note after a confirmed empty reply keeps all parts and checks authorization again", async t => {
+  for (const revoked of [false,true]) {
+    const f = await fixture(t);
+    f.panel.response = async (/** @type {number} */ n) => {
+      if (n === 1) return edit;
+      if (revoked) delete f.panel.models[0].vision;
+      throw Object.assign(new GatewayError("empty", { uncertain: true, transient: true }), { empty: true });
+    };
+    await f.stage();
+    await f.send();
+    assert.equal(f.requests.length, revoked ? 2 : 3);
+    if (!revoked) {
+      assert.deepEqual(images(f.requests[2]), [url(red),url(green)]);
+      assert.ok(f.requests[2].messages.at(-1).content[0].text.length > f.requests[1].messages.at(-1).content[0].text.length);
+    }
+  }
+});
+
+test("only a completed visual turn on an uncached later request drops prior call signatures", () => {
+  const chat = Engine.newChat();
+  const call = { id: "a", type: "function", function: { name: "write_file", arguments: "{}" }, extra_content: { signature: "signed" } };
+  chat.messages.push({ role: "user", content: "first" }, { role: "assistant", content: "", tool_calls: [call] },
+    { role: "tool", tool_call_id: "a", content: "ok" },
+    { role: "user", content: "frame", meta: { auto: true, resume: true, visualFrame: { visual: true, name: "card #2" } } });
+  const signature = (cacheDiscount = "off") => outbound(chat, "system", () => null, { cacheDiscount })[2].tool_calls[0].extra_content;
+  assert.ok(signature());
+  chat.messages.push({ role: "user", content: "next" });
+  assert.ok(signature());
+  chat.messages.splice(-1, 0, { role: "assistant", content: "done" });
+  assert.equal(signature(), undefined);
+  assert.ok(signature("on"));
+  chat.messages[4].meta = { incomplete: true };
+  assert.ok(signature());
+  delete chat.messages[4].meta;
+  delete chat.messages[3].meta.visualFrame;
+  assert.ok(signature());
+});
+
+test("model switch revokes the chip, new image attachments cannot invalidate an inspection", async t => {
+  const f = await fixture(t);
+  await f.stage();
+  f.panel.attachImage(url(green));
+  const file = path.join(f.dir, "image.png");
+  fs.writeFileSync(file, green);
+  await f.panel.attachFiles([editor.Uri.file(file)]);
+  assert.equal(f.panel.attachments.length, 1);
+  f.panel.models.push({ id: "model-b", vision: true, route: routeKey(f.client.endpoint,"model-b") });
+  f.panel.confirmSwitch = async () => true;
+  await f.panel.onMessage({ type: "model", id: "model-b" });
+  assert.equal(f.view.grant, null);
+  assert.equal(f.panel.attachments.length, 0);
+  await f.stage();
+  f.panel.removeAttachment(f.panel.attachments[0].id);
+  assert.equal(f.view.grant, null);
+  f.panel.attachImage(url(green));
+  await assert.rejects(f.stage(), /Remove other images/);
+  assert.equal(f.panel.attachments.length, 1);
+});
+
+test("command, hidden chip, wrong chat and indirect actions cannot spend a draft grant", async t => {
+  const f = await fixture(t);
+  await f.stage({ type: "draft", text: "here" });
+  for (const fields of [{ visualIds: [] }, { chatId: "other" }, { type: "command", name: "plan", arg: "test", visualIds: [] },
+    { type: "command", name: "review", arg: "fork" }]) {
+    await f.send({ ...f.fields(), ...fields });
+    assert.equal(f.writes.at(-1).accepted, false);
+  }
+  await f.panel.command("plan", "legacy");
+  assert.equal(f.writes.at(-1).text, "/plan legacy");
+  await f.send({ type: "send", text: "legacy" });
+  assert.equal(f.writes.at(-1).text, "legacy");
+  const limit = f.panel.inlineLimit;
+  f.panel.inlineLimit = () => 2;
+  await f.send();
+  assert.equal(f.writes.at(-1).accepted, false);
+  assert.equal(f.panel.attachments[0].kind, "paste");
+  assert.ok(!fs.existsSync(f.panel.pastesFolder()));
+  f.panel.inlineLimit = limit;
+  assert.equal(f.requests.length, 0);
+  await f.send({ ...f.fields(), type: "command", name: "review" });
+  assert.equal(f.writes.at(-1).accepted, true);
+  assert.equal(f.chat.messages[0].meta.readOnlyTurn, true);
+  assert.match(f.chat.messages[0].content, /here/);
+});
+
+test("Live selection must match the rendered saved source before and after requesting text", async t => {
+  const f = await fixture(t);
+  const host = f.panel.preview;
+  host.currentFile = () => f.full;
+  host.selection = async () => ({ current: () => true, text: "unsaved" });
+  host.renderedHash = digest("unsaved");
+  await f.panel.addPreviewSelection();
+  assert.equal(f.panel.attachments.length, 0);
+  host.renderedHash = digest("red");
+  editor.workspace.textDocuments = [{ isDirty: true, uri: editor.Uri.file(f.full) }];
+  await f.panel.addPreviewSelection();
+  assert.equal(f.panel.attachments.length, 0);
+  editor.workspace.textDocuments = [];
+  host.selection = async () => {
+    fs.writeFileSync(f.full, "green");
+    return { current: () => true, text: "red" };
+  };
+  await f.panel.addPreviewSelection();
+  assert.equal(f.panel.attachments.length, 0);
+});
+
+test("only ordinary available history competes with active frames for the image budget", async t => {
+  const f = await fixture(t);
+  const kept = keepImage(f.panel.imagesFolder(), Buffer.concat([red, Buffer.alloc(975000)]));
+  const history = Array.from({ length: 5 }, () => ({ ...kept, route: "elsewhere" }));
+  f.chat.messages.push({ role: "user", content: "earlier", meta: { images: history } });
+  f.view.budget(red.length);
+  assert.deepEqual(images({ messages: outbound(f.chat, "system", f.panel.host({}).imageUrl) }), []);
+  for (const item of history) delete /** @type {any} */ (item).route;
+  assert.throws(() => f.view.budget(red.length), /Too many/);
+});
