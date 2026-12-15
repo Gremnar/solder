@@ -479,7 +479,8 @@ class ProjectList {
       this._sync(true);
       const key = projectKey(folder);
       const next = this.items.filter((item) => projectKey(item.path) !== key);
-      if (next.length !== this.items.length) this._saveItems(next);
+      if (next.length !== this.items.length && !this._saveItems(next))
+        throw new Error("Couldn't save the project list. Removal applies only in this window until you retry.");
     });
   }
 }

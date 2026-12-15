@@ -4,13 +4,13 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { ProjectList, isProject } = require("./projects.js");
+const { ProjectList, isProject, projectKey } = require("./projects.js");
 
 const MAX_NOTES = 100;
 const MAX_TEXT = 2000;
 const MAX_SOURCE = 2 * 1024 * 1024;
-const CONTROL = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
-const SECRET = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*\S|:\/\/[^/\s]+:[^/\s]+@/i;
+const CONTROL = /[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const SECRET = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+(?:\S{20,}|\S{10,}$)|(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*["']?[^\s'"]{7,}|:\/\/[^/\s]+:[^/\s]+@/i;
 const CHANGED = "This note changed or was forgotten. Open Project knowledge again.";
 const UNSAFE = "Choose a saved local text file inside this folder (up to 2 MiB, no links or credential files).";
 
@@ -39,6 +39,14 @@ function problem(text) {
 function inside(folder, full) {
   return full === folder || full.startsWith(folder.endsWith(path.sep) ? folder : folder + path.sep);
 }
+
+// Case folding only selects lexical candidates. Resolved paths always compare
+// exactly, including a case-sensitive subdirectory on Windows.
+/** @param {string} name */
+function spelling(name) { return process.platform === "win32" ? name.toLowerCase() : name; }
+
+/** @param {string} folder @param {string} full */
+function candidate(folder, full) { return inside(spelling(folder), spelling(full)); }
 
 /** @param {string} full */
 function local(full) {
@@ -70,16 +78,21 @@ function scopes({ roots, chat, storage, trusted, remote }) {
   const working = chat.folder ? local(path.resolve(home, chat.folder)) : project;
   let added = 0;
   const unavailable = "Open this chat's trusted project or working folder in this workspace first.";
+  // The tools resolve relative paths against the first workspace folder
+  // when projectKey matches. Don't bind a note to a different real home.
+  if (chat.folder && !path.isAbsolute(chat.folder) && projectKey(home) === projectKey(listed[0]) &&
+      canonical(home) !== real[0]) throw new KnowledgeError(unavailable);
   const owner = (/** @type {string} */ full) => {
-    const root = listed.filter((r) => inside(r, full)).sort((a, b) => b.length - a.length)[0];
-    if (!root || !inside(real[listed.indexOf(root)], canonical(full)) || !fs.statSync(full).isDirectory())
+    const root = listed.filter((r, i) => candidate(r, full) && inside(real[i], canonical(full))).sort((a, b) => b.length - a.length)[0];
+    if (!root || !fs.statSync(full).isDirectory())
       throw new KnowledgeError(unavailable);
     return root;
   };
   if (project) {
     // A fresh list fails closed even when another window removed the list or it is unreadable.
-    const item = new ProjectList(path.join(storage, "projects.json")).items.find((i) => i.path === project);
-    if (!item || owner(project) !== owner(working) || !inside(project, working)
+    const item = new ProjectList(path.join(storage, "projects.json")).items.find((i) =>
+      spelling(i.path) === spelling(project) && canonical(i.path) === canonical(project));
+    if (!item || owner(project) !== owner(working) || !candidate(project, working)
         || !inside(canonical(project), canonical(working)) || !isProject(project)) throw new KnowledgeError(unavailable);
     added = item.added;
   } else if (!working && chat.home) owner(home);
@@ -90,7 +103,8 @@ function scopes({ roots, chat, storage, trusted, remote }) {
     if (!stat.isDirectory()) throw new KnowledgeError(unavailable);
     const key = digest(JSON.stringify([!!project, root, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)]));
     const nested = real.filter((r) => r !== root && inside(root, r));
-    const binding = digest(JSON.stringify([chat.id, key, folder, listed, real, home, working, working && canonical(working), added, store]));
+    const binding = digest(JSON.stringify([chat.id, key, spelling(folder), listed.map(spelling), real, spelling(home), canonical(home),
+      spelling(working), working && canonical(working), added, store]));
     return { root, folder, key, binding, nested };
   });
 }
@@ -109,18 +123,18 @@ function validSource(source) {
  * @param {Scope} scope @param {string} full @param {number} line @param {string[]} [dirty] @returns {Source} */
 function snapshot(scope, full, line, dirty = []) {
   try {
-    const file = path.relative(scope.folder, local(full));
+    if (!candidate(scope.folder, local(full)) || canonical(scope.folder) !== scope.root) throw new KnowledgeError(UNSAFE);
+    const resolved = canonical(full);
+    const file = path.relative(scope.root, resolved);
     const source = { file, line, hash: "0".repeat(64) };
-    if (!validSource(source) || !inside(scope.folder, local(full)) || canonical(scope.folder) !== scope.root)
+    if (!validSource(source) || !inside(scope.root, resolved) || spelling(path.relative(scope.folder, full)) !== spelling(file))
       throw new KnowledgeError(UNSAFE);
     let target = scope.root;
     for (const part of file.split(path.sep)) {
       target = path.join(target, part);
       if (fs.lstatSync(target).isSymbolicLink()) throw new KnowledgeError(UNSAFE);
     }
-    if (scope.nested.some((r) => inside(r, target)) || canonical(full) !== target || dirty.some((p) => {
-      try { return canonical(p) === target; } catch { return p === full; }
-    })) throw new KnowledgeError(UNSAFE);
+    if (scope.nested.some((r) => inside(r, target)) || resolved !== target || unsaved(target, dirty)) throw new KnowledgeError(UNSAFE);
     const before = fs.statSync(target, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n || before.size > MAX_SOURCE) throw new KnowledgeError(UNSAFE);
     const fd = fs.openSync(target, "r");
@@ -138,12 +152,20 @@ function snapshot(scope, full, line, dirty = []) {
   } catch { throw new KnowledgeError(UNSAFE); }
 }
 
+/** @param {string} target @param {string[]} dirty */
+function unsaved(target, dirty) {
+  return dirty.some((p) => {
+    try { return canonical(p) === target; } catch { return p === target; }
+  });
+}
+
 /** @param {Scope} scope @param {Source|null} source @param {string[]} [dirty] */
 function freshness(scope, source, dirty = []) {
   if (!source) return "No source";
   if (validSource(source)) {
     try {
-      const now = snapshot(scope, path.join(scope.folder, source.file), source.line, dirty);
+      const now = snapshot(scope, path.join(scope.folder, source.file), source.line);
+      if (unsaved(path.join(scope.root, now.file), dirty)) return "Unsaved edits";
       return now.hash === source.hash ? "Unchanged" : "Changed";
     } catch { /* missing, unsaved, unreadable, or outside the scope */ }
   }
@@ -163,6 +185,17 @@ function validate(entry) {
 class Knowledge {
   /** @param {string} storage */
   constructor(storage) { this.file = path.join(storage, "knowledge.sqlite"); }
+
+  /** A project can contain the profile even if it isn't an open workspace root.
+   * @param {{file:string,name:string}[]} entries */
+  exportable(entries) {
+    const dir = path.dirname(this.file);
+    const home = fs.existsSync(dir) ? fs.realpathSync.native(dir) : dir;
+    return entries.filter(({ file }) => {
+      if (!/^knowledge\.sqlite(?:-|$)/i.test(path.basename(file))) return true;
+      return fs.realpathSync.native(path.dirname(file)) !== home;
+    });
+  }
 
   /** @template T @param {(db:import("node:sqlite").DatabaseSync)=>T} fn @returns {T} */
   withDB(fn) {
@@ -184,21 +217,39 @@ class Knowledge {
     }
   }
 
-  /** @param {Scope} scope @returns {Note[]} */
-  list(scope) {
-    return this.withDB((db) => db.prepare("SELECT id,rev,updated,data FROM notes WHERE scope=? ORDER BY updated DESC,id LIMIT ?")
-      .all(scope.key, MAX_NOTES).map((row) => {
+  /** @param {Scope} scope */
+  inspect(scope) {
+    /** @type {Note[]} */
+    const notes = [];
+    /** @type {{id:string, rev:string|null}[]} */
+    const damaged = [];
+    // Converting a corrupt 64-bit timestamp to a JS number in SQLite would
+    // throw before any other row reaches the per-note validation below.
+    const rows = this.withDB((db) => db.prepare("SELECT id,rev,CAST(updated AS TEXT) AS stamp,data FROM notes WHERE scope=? ORDER BY updated DESC,id LIMIT ?")
+      .all(scope.key, MAX_NOTES));
+    for (const row of rows) {
+      try {
+        const updated = Number(row.stamp);
+        if (typeof row.id !== "string" || typeof row.rev !== "string" || !Number.isSafeInteger(updated) ||
+            updated <= 0 || !Number.isFinite(new Date(updated).getTime())) throw new KnowledgeError("Damaged project knowledge.");
         const data = Buffer.from(/** @type {Uint8Array} */ (row.data));
-        if (!String(row.rev).endsWith("-" + digest(data))) throw new KnowledgeError("Damaged project knowledge. No notes were changed.");
+        if (!row.rev.endsWith("-" + digest(data))) throw new KnowledgeError("Damaged project knowledge. No notes were changed.");
         const entry = JSON.parse(data.toString("utf8"));
         validate(entry);
-        return { ...entry, id: row.id, rev: row.rev, updated: row.updated };
-      }));
+        notes.push({ ...entry, id: row.id, rev: row.rev, updated });
+      } catch { damaged.push({ id: String(row.id), rev: row.rev === null ? null : String(row.rev) }); }
+    }
+    return { notes, damaged };
   }
+
+  /** @param {Scope} scope */
+  list(scope) { return this.inspect(scope).notes; }
 
   /** @param {Scope} scope @param {Pick<Note,"id"|"rev">} ref */
   read(scope, ref) {
-    const note = this.list(scope).find((n) => n.id === ref.id && n.rev === ref.rev);
+    const { notes, damaged } = this.inspect(scope);
+    if (damaged.some((n) => n.id === ref.id)) throw new KnowledgeError("Damaged project knowledge.");
+    const note = notes.find((n) => n.id === ref.id && n.rev === ref.rev);
     if (!note) throw new KnowledgeError(CHANGED);
     return note;
   }
@@ -222,10 +273,10 @@ class Knowledge {
     return { ...entry, id, rev, updated };
   }
 
-  /** @param {Scope} scope @param {Note} note */
+  /** @param {Scope} scope @param {{id:string, rev:string|null}} note */
   forget(scope, note) {
     this.withDB((db) => {
-      if (!db.prepare("DELETE FROM notes WHERE scope=? AND id=? AND rev=?").run(scope.key, note.id, note.rev).changes)
+      if (!db.prepare("DELETE FROM notes WHERE scope=? AND id=? AND rev IS ?").run(scope.key, note.id, note.rev).changes)
         throw new KnowledgeError(CHANGED);
     });
   }

@@ -66,12 +66,44 @@ test("only a currently listed project inside the matching workspace owns its not
   assert.throws(() => scopes(project));
 });
 
+test("case aliases require the same real workspace, project, home and source", (t) => {
+  const { env, scope, a, file } = workspace(t);
+  createProject(a);
+  const list = new ProjectList(path.join(env.storage, "projects.json"));
+  list.add(a);
+  const [project] = scopes({ ...env, chat: { id: "a", project: a } });
+  const alias = path.join(path.dirname(a), "A");
+  if (fs.existsSync(alias) && fs.realpathSync.native(alias) === fs.realpathSync.native(a)) {
+    const root = a[0].toLowerCase() + a.slice(1);
+    const [same] = scopes({ ...env, roots: [root], chat: { id: "a", project: alias, home: a.toUpperCase() } });
+    assert.equal(same.key, project.key);
+    assert.equal(same.binding, project.binding);
+    assert.deepEqual(snapshot(same, file.toUpperCase(), 1), snapshot(project, file, 1));
+    assert.equal(scopes({ ...env, chat: { home: root } })[0].key, scope.key);
+  } else {
+    fs.mkdirSync(alias);
+    createProject(alias);
+    assert.throws(() => scopes({ ...env, roots: [a, alias], chat: { project: alias } }));
+    assert.throws(() => scopes({ ...env, roots: [a, alias], chat: { folder: ".", home: alias } }));
+    assert.notEqual(scopes({ ...env, roots: [alias] })[0].key, scope.key);
+    assert.throws(() => snapshot(scope, path.join(alias, "readme.md"), 1));
+  }
+});
+
+test("export excludes the local database and sidecars while keeping unrelated same-named files", (t) => {
+  const { store, scope, a } = workspace(t);
+  store.save(scope, entry);
+  const keep = { name: "other", file: path.join(a, "knowledge.sqlite") };
+  const files = ["", "-wal", "-journal", "-shm"].map((suffix) => ({ name: "db", file: store.file + suffix }));
+  assert.deepEqual(store.exportable([...files, keep]), [keep]);
+});
+
 test("fingerprints catch same-size edits, dirty files, deletion and changed links, without storing source text", (t) => {
   const { scope, file, a, b, store } = workspace(t);
   const linked = snapshot(scope, file, 2);
   assert.equal(linked.file, "readme.md");
   assert.equal(freshness(scope, linked), "Unchanged");
-  assert.equal(freshness(scope, linked, [file]), "Unavailable");
+  assert.equal(freshness(scope, linked, [file]), "Unsaved edits");
   const saved = store.save(scope, { ...entry, source: linked });
   assert.doesNotMatch(JSON.stringify(store.read(scope, saved)), /first|second/);
   const mtime = fs.statSync(file).mtime;
@@ -117,6 +149,8 @@ test("stale edit, stale forget and cross-scope operations cannot overwrite or re
 
 test("bounded, plain, manually written notes only", (t) => {
   const { store, scope } = workspace(t);
+  for (const text of ["Bearer tokens expire after an hour", "token = lexer token kind", "secret: none needed here", "one\ttwo"])
+    assert.equal(problem(text), "");
   for (const text of ["", "\u202e", "x\nx", "x".repeat(2001), "password = example", "Bearer placeholder", "api_key: example"]) {
     assert.ok(problem(text));
     assert.throws(() => store.save(scope, { ...entry, text }));
@@ -142,6 +176,15 @@ test("SQLite previews do not sample the body or link, and lock contention never 
   assert.deepEqual(store.read(scope, saved), saved);
   store.withDB((db) => db.prepare("UPDATE notes SET data=?").run(Buffer.from(JSON.stringify({ ...entry, text: "Changed" }))));
   assert.throws(() => store.read(scope, saved), /Damaged/);
+  const other = store.save(scope, entry);
+  assert.deepEqual(store.list(scope), [other]);
+  store.forget(scope, store.inspect(scope).damaged[0]);
+  assert.deepEqual(store.inspect(scope).damaged, []);
+  const broken = store.save(scope, entry);
+  store.withDB((db) => db.prepare("UPDATE notes SET updated=9223372036854775807, rev=NULL WHERE id=?").run(broken.id));
+  assert.deepEqual(store.list(scope), [other]);
+  store.forget(scope, store.inspect(scope).damaged[0]);
+  assert.deepEqual(store.inspect(scope), { notes: [other], damaged: [] });
 });
 
 test("nested workspace sources cannot cross the selected root", (t) => {
@@ -179,7 +222,7 @@ function picker(t) {
   });
   const panel = /** @type {any} */ ({
     context: { globalStorageUri: { fsPath: env.storage, scheme: "file" } },
-    tools: { roots: () => env.roots }, chat: env.chat, syncChat() { return "same"; },
+    tools: { roots: () => env.roots }, chat: env.chat, syncChat() { return "same"; }, knowledgeRecipient() { return JSON.stringify({ model: "model-a" }); },
     isChatBusy() { return false; }, post() {}, view: { webview: { postMessage: (/** @type {any} */ m) => posted.push(m) } },
   });
   const ui = new KnowledgeUI(api, panel, () => {});
@@ -253,6 +296,22 @@ test("switching chats during the picker cancels without saving or exposing the o
   await ui.open();
   assert.deepEqual(store.list(scope), []);
   assert.match(warnings[0], /changed/);
+});
+
+test("a failed removal is reported and the stale on-disk listing cannot revive local access", (t) => {
+  const { ui, panel, env, a } = picker(t);
+  createProject(a);
+  const projects = panel.projects = new ProjectList(path.join(env.storage, "projects.json"));
+  projects.add(a);
+  panel.chat.project = a;
+  assert.ok(ui.choices().length);
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = () => { throw new Error("busy"); };
+    assert.throws(() => projects.remove(a), /save the project list/);
+  } finally { fs.renameSync = rename; }
+  assert.equal(new ProjectList(projects.file).has(a), true);
+  assert.throws(() => ui.choices(), /changed/);
 });
 
 test("multi-root picker requires a choice and isolates notes even when both roots have the same filenames", async (t) => {

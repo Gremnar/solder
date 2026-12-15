@@ -19,6 +19,37 @@
 
   const saved = vscode.getState() || {};
   input.value = saved.draft || "";
+  // Preserve the user's text across the host's admission checks. No note text
+  // comes here. A rejection restores the draft ahead of anything typed since.
+  const waiting = new Map(saved.noteWaiting || []);
+  const recover = new Set(waiting.keys());
+  const parked = new Map(saved.noteDrafts || []);
+  let draftOwner = saved.noteChat || "";
+  function saveDraft() {
+    vscode.setState({ draft: input.value, noteWaiting: [...waiting], noteDrafts: [...parked], noteChat: draftOwner });
+  }
+
+  /** @param {any} result */
+  function noteResult(result) {
+    const draft = waiting.get(result.handle);
+    if (draft && draft.chatId === result.chatId) {
+      waiting.delete(result.handle);
+      recover.delete(result.handle);
+      if (!result.sent) {
+        const here = state?.chat.id === result.target;
+        const next = here ? input.value : parked.get(result.target);
+        const text = [draft.text, next].filter(Boolean).join("\n");
+        if (here) { input.value = text; draftOwner = result.target; autosize(); }
+        else parked.set(result.target, text);
+      }
+    }
+    if (draftOwner === result.chatId && result.target !== result.chatId) {
+      parked.set(result.target, [parked.get(result.target), input.value].filter(Boolean).join("\n"));
+      input.value = "";
+      draftOwner = result.target;
+    }
+    if (draft || result.target !== result.chatId) saveDraft();
+  }
 
   // ---------------------------------------------------------------- markdown --
 
@@ -2580,6 +2611,30 @@
     announceChanges(was, message);
     trackStepFailures(message);
     state = message;
+    if (!was || waiting.size) {
+      for (const receipt of message.noteReceipts || []) if (!was || waiting.has(receipt.handle)) noteResult(receipt);
+    }
+    // A replacement extension host may have no outcome for a prior attempt.
+    // Recover only drafts inherited at startup, when their own chat is idle.
+    if (!state.busy) for (const handle of recover) {
+      const draft = waiting.get(handle);
+      if (draft?.chatId === state.chat.id) {
+        noteResult({ handle, chatId: draft.chatId, target: draft.chatId, sent: false });
+        announce("Draft recovered. Check chat history before sending again.");
+      }
+    }
+    if (draftOwner && draftOwner !== state.chat.id) {
+      if (input.value) parked.set(draftOwner, input.value);
+      input.value = "";
+      draftOwner = "";
+    }
+    if (parked.has(state.chat.id)) {
+      input.value = [parked.get(state.chat.id), input.value].filter(Boolean).join("\n");
+      parked.delete(state.chat.id);
+      draftOwner = state.chat.id;
+    }
+    if (parked.size || waiting.size || (state.attachments || []).some((/** @type {any} */ a) => a.knowledge)) draftOwner = state.chat.id;
+    if (draftOwner || parked.size || waiting.size) saveDraft();
     render();
     if (pet) pet.update(state);
   }
@@ -2765,7 +2820,17 @@
       autosize();
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
+    } else if (message.type === "noteResult") {
+      noteResult(message);
     } else if (message.type === "restore") {
+      if (message.prepend) {
+        if (message.chatId === state?.chat.id) {
+          input.value = [message.text, input.value].filter(Boolean).join("\n");
+          autosize();
+        } else parked.set(message.chatId, [message.text, parked.get(message.chatId)].filter(Boolean).join("\n"));
+        saveDraft();
+        return;
+      }
       if (message.chatId && message.chatId !== state?.chat.id) return;
       if (!input.value.trim()) { input.value = message.text; autosize(); }
     } else if (message.type === "attachSelection") {
@@ -2837,7 +2902,7 @@
     if (command.hint) {
       input.value = `/${command.name} `;
       autosize();
-      vscode.setState({ draft: input.value });
+      saveDraft();
       input.focus();
       return;
     }
@@ -2854,7 +2919,7 @@
   function clearBox() {
     input.value = "";
     autosize();
-    vscode.setState({ draft: "" });
+    saveDraft();
   }
   // Clicking a command: mousedown, so the box keeps its focus.
   slash.addEventListener("mousedown", (event) => {
@@ -2940,13 +3005,16 @@
       return;
     }
     const note = state.attachments?.find((/** @type {any} */ a) => a.knowledge);
+    if (note && waiting.has(note.id)) return;
+    if (note && state.busy && (!state.noteRun || (!text && state.attachments.length === 1))) return;
+    if (note && !state.busy) waiting.set(note.id, { chatId: state.chat.id, text: input.value });
     vscode.postMessage({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file,
-      ...(note ? { chatId: state.chat.id, knowledge: note.id } : {}) });
+      ...(note ? { chatId: state.chat.id, ...(state.busy ? { noteSteer: state.noteRun } : { knowledge: note.id }) } : {}) });
     replay($("send"), "launch");
     input.value = "";
     stickToBottom = true;
     autosize();
-    vscode.setState({ draft: "" });
+    saveDraft();
   }
 
   function autosize() {
@@ -2956,7 +3024,7 @@
     $("send").classList.toggle("idle", !input.value.trim());
   }
 
-  input.addEventListener("input", () => { autosize(); vscode.setState({ draft: input.value }); renderSlash(); });
+  input.addEventListener("input", () => { autosize(); saveDraft(); renderSlash(); });
   input.addEventListener("keydown", (event) => {
     const open = !slash.classList.contains("hidden");
     if (open && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); hideSlash(); return; } // not Stop

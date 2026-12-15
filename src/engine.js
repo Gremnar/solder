@@ -232,7 +232,7 @@ class Engine {
    * Your message, then the loop until the model answers.
    * @param {Chat} chat @param {string} text what you typed
    * @param {{context?: string, chips?: string[], attachments?: any[], images?: {file: string, name: string, mime?: string, width?: number, height?: number}[],
-   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string}} [extra]
+   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, personalNote?: boolean}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
    *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review) without mutating systemPrompt/tools or busting the cache;
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
@@ -243,6 +243,7 @@ class Engine {
       const content = `${timeNote(this.now())}\n\n${text}` + (extra.context ? `\n\n${extra.context}` : "");
       // What was attached is kept with the message too (its text is in the content): Edit puts it back above the box.
       chat.messages.push({ role: "user", content, meta: { typed: extra.typed ?? text, chips: extra.chips || [],
+        ...(extra.personalNote ? { personalNote: true } : {}),
         ...(extra.attachments?.length ? { attachments: extra.attachments } : {}),
         ...(extra.images?.length ? { images: extra.images } : {}),
         ...(extra.scratch ? { scratch: extra.scratch } : {}),
@@ -1100,7 +1101,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let recentTail = "";
       let cutFound = false;
       try {
-        const reply = await this.client.reply({ ...request, onText: (/** @type {string} */ text) => {
+        const reply = await this.client.reply({ ...request, ...(side ? { sideRequest: true } : {}), onText: (/** @type {string} */ text) => {
           shownChunks.push(text);
           shownLen += text.length;
           if (side) return;
@@ -1401,7 +1402,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {Chat} chat
    */
   _title(chat) {
-    if (this.settings().isSubagent) return;
+    // An answer can quote personal context. Do not copy it to a naming model.
+    if (this.settings().isSubagent || chat.messages.some((m) => m.meta?.personalNote)) return;
     const answers = chat.messages.filter((m) => m.role === "assistant" && !m.tool_calls?.length && !m.meta?.incomplete
       && m.content.trim()).length;
     if (chat.titleSource === "user" || !TITLE_AFTER.includes(answers) || (chat.titledAt ?? 0) >= answers) return;

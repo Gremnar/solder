@@ -269,11 +269,12 @@ class GatewayClient {
    * @param {{model: string, messages: Message[], tools?: object[], effort?: "low"|"medium"|"high"|"xhigh",
    *          assist?: boolean, session?: {block: string, fields: Record<string, string>} | null, sessionBlock?: string,
    *          fastFail502?: boolean, stream?: boolean, onText?: (text: string) => void, onCalls?: (calls: any[]) => void,
+   *          beforeAttempt?: () => void, onDispatch?: () => void,
    *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal}} request
    * @returns {Promise<Reply>}
    */
   async reply({ model, messages, tools, effort, assist = false, session = null, sessionBlock = "", fastFail502 = false, stream = true,
-    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal }) {
+    onText = () => {}, onCalls = () => {}, onRetry = () => {}, beforeAttempt, onDispatch, signal }) {
     if (typeof model !== "string" || !model.trim() || model.length > 500) {
       throw new GatewayError("Choose a model before sending a message.");
     }
@@ -312,8 +313,10 @@ class GatewayClient {
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw new Cancelled();
       await this._waitCooldown(model, onRetry, signal);
+      if (signal?.aborted) throw new Cancelled();
+      beforeAttempt?.();
       try {
-        const result = stream ? await this._streamOnce(body, (text) => { streamed = true; onText(text); }, signal, onCalls, block)
+        const result = stream ? await this._streamOnce(body, (text) => { streamed = true; onText(text); }, signal, onCalls, block, onDispatch)
           : await this._wholeOnce(body, signal, block);
         return { ...result, ms: Date.now() - started };
       } catch (error) {
@@ -433,8 +436,9 @@ class GatewayClient {
    * @param {Buffer} body @param {(text: string) => void} emit @param {AbortSignal} [signal]
    * @param {(calls: {name: string, chars: number, path: string}[]) => void} [onCalls] tool calls as they're written
    * @param {string} [block] the Assist session block's name, to look for in the stream ("" = none)
+   * @param {()=>void} [onDispatch] marks the handoff of a streaming request to the transport
    */
-  _streamOnce(body, emit, signal, onCalls, block = "") {
+  _streamOnce(body, emit, signal, onCalls, block = "", onDispatch) {
     return new Promise((resolve, reject) => {
       const url = new URL(this.endpoint);
       const lib = url.protocol === "https:" ? https : http;
@@ -519,6 +523,7 @@ class GatewayClient {
         res.on("error", (error) => fail(this._transportFailure(error, true)));
       });
       req.end(body);
+      onDispatch?.();
     });
   }
 

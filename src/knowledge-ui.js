@@ -33,12 +33,14 @@ class KnowledgeUI {
     };
     this.storage = panel.context.globalStorageUri.fsPath;
     this.store = new Knowledge(this.storage);
-    /** @type {Map<string, {binding:string, id:string, rev:string, chip:{id:string, label:string, tokens:number, knowledge:boolean}}>} */
+    /** @type {Map<string, {binding:string, recipient:string, id:string, rev:string, chip:{id:string, label:string, tokens:number, knowledge:boolean}}>} */
     this.pending = new Map();
   }
 
-  choices() {
-    return scopes({ roots: this.panel.tools.roots(), chat: this.panel.chat, storage: this.storage,
+  choices(chat = this.panel.chat) {
+    if (chat.project && !this.panel.projects.has(chat.project)) throw new KnowledgeError(MOVED);
+    if (chat.home === undefined && this.panel.store?.homeOf) chat = { ...chat, home: this.panel.store.homeOf(chat) };
+    return scopes({ roots: this.panel.tools.roots(), chat, storage: this.storage,
       trusted: this.api.workspace.isTrusted, remote: !!this.api.env.remoteName || this.panel.context.globalStorageUri.scheme !== "file" });
   }
 
@@ -94,9 +96,11 @@ class KnowledgeUI {
     win.showInformationMessage(kind + " saved to local project knowledge.");
   }
 
-  /** @param {Note} note */
+  /** @param {Pick<Note,"id">} note */
   invalidate(note) {
+    const before = this.pending.size;
     for (const [chatId, ref] of this.pending) if (ref.id === note.id) this.pending.delete(chatId);
+    if (this.pending.size < before) this.api.window.showInformationMessage("The old note was removed from pending messages. Review the draft before sending.");
     this.panel.post();
   }
 
@@ -104,7 +108,7 @@ class KnowledgeUI {
   async actions(scope, note) {
     const win = this.api.window;
     const status = freshness(scope, note.source, this.dirty());
-    const stale = status === "Unavailable" || status === "Changed";
+    const stale = !!note.source && status !== "Unchanged";
     const action = await win.showQuickPick([
       { label: "View full note", action: "view", detail: note.text },
       ...(!stale ? [{ label: "Attach to this chat…", action: "attach", detail: "One note at a time. Review before Send." }] : []),
@@ -134,16 +138,19 @@ class KnowledgeUI {
         return;
       case "attach": {
         const chat = this.panel.chat;
+        const recipient = this.panel.knowledgeRecipient(chat);
         const replace = this.pending.has(chat.id) ? "Replace attached note" : "Attach";
         const consent = await win.showWarningMessage("Attach to “" + chat.title + "”?", { modal: true,
-          detail: this.detail(scope, note) + "\n\nSend includes the note text as a paste. Other enabled chips apply separately. " + HISTORY }, replace);
+          detail: this.detail(scope, note) + "\n\nSend to " + JSON.parse(recipient).model +
+            " includes the note text as a paste. Other enabled chips apply separately. " + HISTORY }, replace);
         if (consent !== replace) return;
         this.gate();
         this.current(scope.binding);
+        if (recipient !== this.panel.knowledgeRecipient(chat)) throw new KnowledgeError(MOVED);
         this.store.read(scope, note);
         this.checkSource(scope, note.source);
         if (this.panel.isChatBusy(chat.id)) throw new KnowledgeError("Wait for this reply to finish before attaching a note.");
-        this.pending.set(chat.id, { binding: scope.binding, id: note.id, rev: note.rev,
+        this.pending.set(chat.id, { binding: scope.binding, recipient, id: note.id, rev: note.rev,
           chip: { id: crypto.randomUUID(), knowledge: true, label: "Project · " + note.kind, tokens: Math.ceil(note.text.length / 4) } });
         this.panel.post();
         this.panel.view?.webview.postMessage({ type: "focusInput" });
@@ -158,9 +165,10 @@ class KnowledgeUI {
       const scope = choices.length === 1 ? choices[0] : (await win.showQuickPick(
         choices.map((item) => ({ label: item.folder, scope: item })), { title: "Choose one workspace folder for project knowledge" }))?.scope;
       if (!scope) return;
-      const notes = this.store.list(this.current(scope.binding));
+      const { notes, damaged } = this.store.inspect(this.current(scope.binding));
       const rows = [
         ...["Decision", "Finding"].map((kind) => ({ label: "Save a " + kind.toLowerCase() + "…", kind, note: undefined })),
+        ...(damaged.length ? [{ label: "Forget unreadable notes… (" + damaged.length + ")", kind: "", note: undefined }] : []),
         ...notes.map((note) => ({ label: note.kind + " · " + note.text, description: new Date(note.updated).toLocaleDateString(),
           detail: location(note.source), kind: note.kind, note })),
       ];
@@ -168,7 +176,13 @@ class KnowledgeUI {
         placeHolder: "Local only · Search " + notes.length + " notes by text or source", matchOnDetail: true });
       if (!row) return;
       this.current(scope.binding);
-      if (row.note) await this.actions(scope, this.store.read(scope, row.note));
+      if (!row.kind) {
+        if (await win.showWarningMessage("Forget " + damaged.length + " unreadable notes?", { modal: true, detail: scope.root }, "Forget") !== "Forget") return;
+        for (const ref of damaged) {
+          this.store.forget(this.current(scope.binding), ref);
+          this.invalidate(ref);
+        }
+      } else if (row.note) await this.actions(scope, this.store.read(scope, row.note));
       else await this.edit(scope, row.kind);
     } catch (error) { win.showWarningMessage(warning(error)); }
   }
@@ -186,15 +200,16 @@ class KnowledgeUI {
 
   /** Called synchronously at explicit composer Send, never a steer, command or retry.
    * @param {string} chatId @param {string} handle */
-  forSend(chatId, handle) {
+  forSend(chatId, handle, preparing = false) {
     const ref = this.pending.get(chatId);
     if (!ref || ref.chip.id !== handle || chatId !== this.panel.chat.id) throw new KnowledgeError(MOVED);
-    if (this.panel.isChatBusy(chatId)) throw new KnowledgeError("Wait for this reply to finish before sending a note.");
+    if (!preparing && this.panel.isChatBusy(chatId)) throw new KnowledgeError("Wait for this reply to finish before sending a note.");
     this.gate();
     const scope = this.current(ref.binding);
+    if (ref.recipient !== this.panel.knowledgeRecipient(this.panel.chat)) throw new KnowledgeError("The model or endpoint changed.");
     const note = this.store.read(scope, ref);
     this.checkSource(scope, note.source);
-    return { text: note.text, label: ref.chip.label };
+    return { text: note.text, label: ref.chip.label, binding: ref.binding, recipient: ref.recipient };
   }
 }
 
