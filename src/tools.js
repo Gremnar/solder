@@ -2068,7 +2068,7 @@ class WorkspaceTools {
   async commitText(ctx, change, stamp, apply) {
     const blocked = ctx.guard?.();
     if (blocked) throw new ToolError(blocked.output);
-    if (this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
+    if (ctx.signal?.aborted || this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
     this.openTarget(change.path);
     change.targets = [realPath(change.path)];
     try {
@@ -2095,7 +2095,7 @@ class WorkspaceTools {
    */
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
     const stamp = this.targetStamp([this.resolve(args.path).full]);
-    const { file, document, text, old, found } = await this.plannedEdit(args);
+    const { file, document, text, old, found } = await this.plannedEdit(args, ctx.signal);
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = this.rulesFirst(file, chat);
     if (rules) return rules;
@@ -2108,7 +2108,7 @@ class WorkspaceTools {
       if (document.getText() !== text || document.isClosed) throw new ToolError(TEXTS.targetChanged);
       const edit = new vscode.WorkspaceEdit();
       edit.replace(file.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
-      if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
+      await applyTextEdit(edit, file);
       return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change);
     });
     if (uncertain) return uncertain;
@@ -2136,13 +2136,13 @@ class WorkspaceTools {
    * edit would (no such file, old_text not found or found more than once).
    * @param {any} args
    */
-  async plannedEdit(args) {
+  async plannedEdit(args, /** @type {AbortSignal | undefined} */ signal = undefined) {
     const file = this.resolve(args.path);
     this.assertNotBuiltin(file);
     await this.mustBeFile(file);
     this.openTarget(file.full);
     const document = await vscode.workspace.openTextDocument(file.uri);
-    await freshen(document, file);
+    await freshen(document, file, signal);
     const text = document.getText();
     const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
     return { file, document, text, eol, ...planEdit(file.shown, text, args, eol) };
@@ -2175,9 +2175,9 @@ class WorkspaceTools {
       // hiding one, which would then be overwritten with no backup, and Undo would remove it.
       if (!notFoundError(error)) throw new ToolError(RESULTS.notWritable(file.shown));
     }
-    const open = this.openTarget(file.full);
+    let open = this.openTarget(file.full);
     // VS Code's copy made the disk's first (as an edit does): the backup, and the "unchanged" check, are of what's there.
-    if (open) await freshen(open, file);
+    if (open) await freshen(open, file, ctx.signal);
     // #5: a file that isn't open is read as its encoding says (UTF-16 included), so its backup is its text.
     const raw = exists && !open ? fs.readFileSync(file.full) : null;
     const previous = exists ? (open ? open.getText() : decodeText(/** @type {Buffer} */ (raw))) : "";
@@ -2185,31 +2185,37 @@ class WorkspaceTools {
     if (exists && hash(previous) === hash(content)) return { output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
     const rules = this.rulesFirst(file, chat); // as an edit's
     if (rules) return rules;
+    // Use VS Code's versioned text edit and save-conflict checks for closed files too.
+    // Never let opening a file with the wrong encoding change the bytes we meant to replace.
+    if (exists && !open) {
+      open = await vscode.workspace.openTextDocument(file.uri);
+      await freshen(open, file, ctx.signal);
+      if (open.isDirty || hash(open.getText()) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
+    }
     const backup = exists ? await this.backup(chat, file, previous) : "";
     // A new file had no problems before: every one it has is this change's.
     const before = this.baseline(file, hint, !exists);
     const madeFolder = exists ? "" : firstMissing(path.dirname(file.full));
     if (!exists && open) throw new ToolError(TEXTS.targetChanged);
-    if (!open) await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(file.full)));
+    if (!open) {
+      const blocked = ctx.guard?.();
+      if (blocked) return blocked;
+      if (ctx.signal?.aborted || this.targetStamp([file.full]) !== stamp) throw new ToolError(TEXTS.targetChanged);
+      await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(file.full)));
+    }
     const change = { path: file.full, shown: file.shown, backup, created: !exists, madeFolder, after: "", afterCode: "" };
     const uncertain = await this.commitText(ctx, change, stamp, async () => {
       if (open) {
-        if (open.isClosed || open.getText() !== previous) throw new ToolError(TEXTS.targetChanged);
+        const current = open.getText();
+        if (open.isClosed || hash(current) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
         const edit = new vscode.WorkspaceEdit();
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
-        edit.replace(file.uri, new vscode.Range(open.positionAt(0), open.positionAt(previous.length)), next);
-        if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
-        return saveOrRevert(open, file, previous, next, change);
+        edit.replace(file.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
+        await applyTextEdit(edit, file);
+        return saveOrRevert(open, file, current, next, change);
       }
-      const written = raw ? encodedLike(raw, previous, content) : Buffer.from(content, "utf8");
-      if (raw) {
-        if (!fs.readFileSync(file.full).equals(raw)) throw new ToolError(TEXTS.targetChanged);
-        try { await vscode.workspace.fs.writeFile(file.uri, written); }
-        catch { throw new ToolError(RESULTS.notWritable(file.shown)); }
-      } else {
-        fs.writeFileSync(file.full, written, { flag: "wx" });
-      }
-      return String(decodeText(written));
+      fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
+      return content;
     });
     if (uncertain) return uncertain;
     if (!open) await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
@@ -2455,11 +2461,14 @@ class WorkspaceTools {
     const copy = !!args.copy;
     const targets = [realPath(target.full), ...(!copy ? [realPath(source.full)] : [])];
     const madeFolder = firstMissing(path.dirname(target.full));
+    const beforeCreate = ctx.guard?.();
+    if (beforeCreate) return beforeCreate;
+    if (ctx.signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
     await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.full)));
     // Plain file operations, not a rename with import updates: those could change other files Undo doesn't know about.
     const blocked = ctx.guard?.();
     if (blocked) return blocked;
-    if (this.dirty(source.full) || this.dirty(target.full)) throw new ToolError(TEXTS.targetChanged);
+    if (ctx.signal?.aborted || this.dirty(source.full) || this.dirty(target.full)) throw new ToolError(TEXTS.targetChanged);
     try {
       if (copy) await vscode.workspace.fs.copy(source.uri, target.uri, { overwrite: false });
       else await vscode.workspace.fs.rename(source.uri, target.uri, { overwrite: false });
@@ -2684,7 +2693,7 @@ class WorkspaceTools {
     const now = document.getText();
     const edit = new vscode.WorkspaceEdit();
     edit.replace(uri, new vscode.Range(document.positionAt(0), document.positionAt(now.length)), text);
-    if (!await vscode.workspace.applyEdit(edit)) throw new Error("VS Code didn't apply the undo.");
+    await applyTextEdit(edit, { full: change.path, shown: change.shown });
     await saveOrRevert(document, { full: change.path, shown: change.shown }, now, text);
   }
 
@@ -3141,20 +3150,10 @@ function diskTextIfNewer(document, full) {
   return hash(disk) === hash(document.getText()) ? null : disk;
 }
 
-/** How long VS Code is given to catch up with the disk by itself, then to reload when told to. */
-const CATCH_UP_MS = 300;
-const RELOAD_MS = 3000;
-
-/**
- * Before a change to an open file: VS Code's copy must be the disk's, or the change would be made to old text (and
- * saving it would overwrite what changed on disk). After a change outside VS Code its copy catches up by itself in a
- * moment, when its file watcher says so; on a network drive the watcher often never does, and the copy stayed behind
- * for good (every edit refused, every read the old text). So it's given a moment, then made to reload: the file is
- * written over itself, the same bytes, through VS Code, which reloads its copy of a file it writes this way. Your
- * unsaved changes are never touched (then nothing is compared: VS Code's own save says if the disk changed).
- * @param {vscode.TextDocument} document @param {any} file
- */
-async function freshen(document, file) {
+/** A clean editor can lag behind disk. Give the watcher time to catch up. Never
+ * write a disk snapshot back to trigger a reload, even when the watcher fails.
+ * @param {vscode.TextDocument} document @param {any} file @param {AbortSignal} [signal] */
+async function freshen(document, file, signal) {
   /** Cache disk snapshot by (mtimeMs, size) and editor hash by document.version across poll ticks. */
   /** @type {{stamp: string, raw: Buffer, text: string | null, digest: string}} */
   let diskSnap = { stamp: "", raw: Buffer.alloc(0), text: null, digest: "" };
@@ -3169,7 +3168,7 @@ async function freshen(document, file) {
       let raw;
       try { raw = fs.readFileSync(file.full); } catch { return false; }
       const decoded = decodeText(raw);
-      diskSnap = { stamp, raw, text: decoded && !decoded.includes("\uFFFD") ? decoded : null, digest: decoded ? hash(decoded) : "" };
+      diskSnap = { stamp, raw, text: decoded !== null && !decoded.includes("\uFFFD") ? decoded : null, digest: decoded !== null ? hash(decoded) : "" };
     }
     if (diskSnap.text === null) return false;
     const ver = typeof document.version === "number" ? document.version : -1;
@@ -3179,23 +3178,8 @@ async function freshen(document, file) {
     }
     return diskSnap.digest !== docDigest;
   };
-  if (!isBehind()) return;
-  for (let waited = 0; waited < CATCH_UP_MS; waited += 50) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    if (!isBehind()) return;
-  }
-  try {
-    // Re-read raw bytes directly (never the cached poll buffer) and apply only if stat stayed stable across the read.
-    const s1 = fs.statSync(file.full);
-    const contents = fs.readFileSync(file.full);
-    const s2 = fs.statSync(file.full);
-    if (s1.mtimeMs === s2.mtimeMs && s1.size === s2.size && s1.size === contents.length) {
-      const reload = new vscode.WorkspaceEdit();
-      reload.createFile(file.uri, { overwrite: true, contents });
-      await vscode.workspace.applyEdit(reload);
-    }
-  } catch { /* said below, if it's still behind */ }
-  for (let waited = 0; waited <= RELOAD_MS; waited += 50) {
+  for (let waited = 0; waited <= 500; waited += 50) {
+    if (signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
     if (!isBehind()) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -3211,6 +3195,18 @@ function notFoundError(error) {
   const code = error?.code;
   return code === "FileNotFound" || code === "ENOENT" || code === "FileNotADirectory" || code === "ENOTDIR"
     || /^EntryNotFound/.test(String(error?.name ?? ""));
+}
+
+/** Check for an intervening disk save while VS Code applied the versioned buffer edit.
+ * @param {vscode.WorkspaceEdit} edit @param {any} file */
+async function applyTextEdit(edit, file) {
+  const disk = () => {
+    const st = fs.statSync(file.full);
+    return JSON.stringify([realPath(file.full), st.dev, st.ino, st.mtimeMs, st.ctimeMs, stampOf(file.full)]);
+  };
+  const before = disk();
+  if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
+  if (disk() !== before) throw new ToolError(TEXTS.targetChanged);
 }
 
 /** Save, or put the editor back as it was and say so: never revert over concurrent user typing after applyEdit. */
@@ -3794,7 +3790,7 @@ function globOf(glob) {
 }
 
 function toEol(/** @type {string} */ text, /** @type {string} */ eol) {
-  return text.replace(/\r\n/g, "\n").replace(/\n/g, eol);
+  return text.replace(/\r\n|\r|\n/g, eol);
 }
 
 function occurrences(/** @type {string} */ text, /** @type {string} */ part) {

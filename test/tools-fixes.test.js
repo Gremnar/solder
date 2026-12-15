@@ -102,13 +102,16 @@ test("write_file to an open file changed on disk unnoticed: the disk's text is w
   try {
     const full = path.join(top, "a.txt");
     fs.writeFileSync(full, "old\n");
-    openDoc(full);
+    const open = openDoc(full);
+    const notify = () => setImmediate(() => { open.text = fs.readFileSync(full, "utf8"); });
+    notify();
     fs.writeFileSync(full, "changed on disk\n"); // VS Code never heard (a network drive)
     const result = await tools.writeFile({ path: "a.txt", content: "written\n" }, chat);
     assert.equal(fs.readFileSync(result.change.backup, "utf8"), "changed on disk\n", "Undo puts back what was there");
     assert.equal(fs.readFileSync(full, "utf8"), "written\n");
     // The stale text again: it isn't "unchanged", the disk has something else.
     fs.writeFileSync(full, "changed again\n");
+    notify();
     const again = await tools.writeFile({ path: "a.txt", content: "written\n" }, chat);
     assert.ok(again.change, again.output);
     assert.equal(fs.readFileSync(again.change.backup, "utf8"), "changed again\n");
@@ -548,7 +551,7 @@ test("Undo protects typing during edit and write saves, during document open and
 test("exclusive create, provider rejection, diagnostics failure and shared fork backups", async () => {
   const { top, tools, done } = workspace("recovery");
   const api = vscodeStub.workspace.fs;
-  const mkdir = api.createDirectory, put = api.writeFile;
+  const mkdir = api.createDirectory, apply = vscodeStub.workspace.applyEdit;
   try {
     const file = path.join(top, "a.txt");
     const args = { path: file, content: "replacement" };
@@ -556,14 +559,15 @@ test("exclusive create, provider rejection, diagnostics failure and shared fork 
     await assert.rejects(tools.writeFile(args, chat));
     assert.equal(fs.readFileSync(file, "utf8"), "competitor");
     api.createDirectory = mkdir;
-    api.writeFile = async () => { fs.writeFileSync(file, "rep"); throw new Error("partial"); };
+    // Closed writes also go through a versioned editor operation now.
+    vscodeStub.workspace.applyEdit = async () => { fs.writeFileSync(file, "rep"); docs.length = 0; throw new Error("partial"); };
     const records = [];
     const ctx = { chat, onChange: async (c) => { records.push(c); } };
     const first = await tools.run("write_file", args, ctx);
     assert.equal(first.failed, true);
     assert.equal(tools.undoStatus(first.change), "changed");
     assert.equal(fs.readFileSync(records[0].backup, "utf8"), "competitor");
-    api.writeFile = put;
+    vscodeStub.workspace.applyEdit = apply;
     tools.problemsAfter = async () => { throw new Error("diagnostics"); };
     const second = await tools.run("write_file", args, ctx);
     assert.equal(second.failed, true);
@@ -578,7 +582,7 @@ test("exclusive create, provider rejection, diagnostics failure and shared fork 
     assert.equal(fs.readFileSync(retained[0].backup, "utf8"), "competitor");
     await tools.undo(retained[1]);
     assert.equal(fs.readFileSync(file, "utf8"), "rep");
-  } finally { api.createDirectory = mkdir; api.writeFile = put; done(); }
+  } finally { api.createDirectory = mkdir; vscodeStub.workspace.applyEdit = apply; done(); }
 });
 
 test("read ranges and capped searches report observed limits with no source text", async () => {
@@ -833,4 +837,37 @@ test("step and task Undo wait for the real path and refuse a retargeted alias ev
       assert.equal(fs.readFileSync(file, "utf8"), "original");
     } finally { vscodeStub.window = oldWindow; done(); }
   }
+});
+
+test("Stop while checking a missing file or a stale editor causes no side effects, and a competing save wins", async () => {
+  const { top, tools, done } = workspace("dispatch");
+  const apply = vscodeStub.workspace.applyEdit;
+  try {
+    const stop = new AbortController();
+    hooks.stat = () => { stop.abort(); throw Object.assign(new Error("missing"), { code: "ENOENT" }); };
+    const run = (file, signal) => tools.run("write_file", { path: file, content: "new" }, { chat, signal });
+    const folder = path.join(top, "new");
+    assert.ok((await run(path.join(folder, "sub", "f"), stop.signal)).failed);
+    assert.equal(fs.existsSync(folder), false);
+    hooks.stat = null;
+    const file = path.join(top, "a");
+    fs.writeFileSync(file, "disk");
+    openDoc(file, "stale");
+    const waiting = new AbortController();
+    let attempts = 0;
+    vscodeStub.workspace.applyEdit = async () => { attempts++; return true; };
+    const work = run(file, waiting.signal);
+    await new Promise((resolve) => setImmediate(resolve));
+    waiting.abort();
+    assert.ok((await work).failed);
+    assert.ok((await run(file)).failed);
+    assert.equal(attempts, 0);
+    assert.equal(fs.readFileSync(file, "utf8"), "disk");
+    docs.length = 0;
+    vscodeStub.workspace.applyEdit = async (edit) => { fs.writeFileSync(file, "USER SAVED"); return apply(edit); };
+    const competed = await run(file);
+    assert.ok(competed.failed);
+    assert.ok(competed.change.uncertain);
+    assert.equal(fs.readFileSync(file, "utf8"), "USER SAVED");
+  } finally { vscodeStub.workspace.applyEdit = apply; done(); }
 });

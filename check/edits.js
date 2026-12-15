@@ -25,6 +25,12 @@ async function main() {
   const ws = vscode.workspace.workspaceFolders[0].uri.fsPath;
   const tools = new WorkspaceTools({ globalStorageUri: vscode.Uri.file(path.join(T, "gs")), subscriptions: [] });
   const chat = { id: "c1", messages: [] };
+  const lf = path.join(ws, "line-endings.txt");
+  fs.writeFileSync(lf, "one\ntwo\n");
+  const docLF = await vscode.workspace.openTextDocument(vscode.Uri.file(lf));
+  const wrote = await tools.run("write_file", { path: lf, content: "a\rb" }, { chat });
+  check("a lone CR in replacement text is saved using the editor's LF", !wrote.failed && !wrote.change?.uncertain
+    && !docLF.isDirty && docLF.getText() === "a\nb" && fs.readFileSync(lf, "utf8") === "a\nb", wrote.output);
   const file = path.join(ws, "calc.ts");
   const start = "export function total(items: number[]): number {\n    let sum = 0;\n    for (const item of items) {\n        if (item > 0) {\n            sum += item;\n        }\n    }\n    return sum;\n}\n";
   fs.writeFileSync(file, start);

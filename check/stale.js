@@ -3,7 +3,7 @@
 // One of Solder's checks inside a real VS Code: run with `node check/run.js stale` (see check/README.md).
 // Runs inside a real VS Code extension host: a file changed outside VS Code that VS Code never hears about (as on a
 // network drive: watching is turned off for one folder here to make that state). Its open copy stays behind for good;
-// reads must give the disk's text without writing anything, and edits must reload it and go through, not lock.
+// Reads must give the disk's text. A stale editor requires a safe refusal followed by a user reload.
 const vscode = require("vscode");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -56,29 +56,44 @@ async function main() {
   check("read_file gives the disk's text, not VS Code's old copy", !r.failed && r.output.includes("signed outside VS Code"), r.output);
   check("... without writing the file", fs.statSync(a.file).mtimeMs === before);
 
-  // ---- edit_file: reloads, then edits what's on disk (it used to refuse every time)
-  r = await run("edit_file", { path: "unwatched/a.ps1", old_text: "Write-Host 'two'", new_text: "Write-Host 'TWO'" });
+  // Simulate the user reloading a known clean tab when the file watcher is disabled.
+  const afterReload = async (item, name, args) => {
+    const disk = fs.readFileSync(item.file, "utf8");
+    const time = fs.statSync(item.file).mtimeMs;
+    const result = await run(name, args);
+    if (!result.failed) return result;
+    check("a stale copy is refused without a write", /different on disk/.test(result.output) && !result.change
+      && !item.doc.isDirty && fs.readFileSync(item.file, "utf8") === disk && fs.statSync(item.file).mtimeMs === time, result.output);
+    if (item.doc.isDirty || !/different on disk/.test(result.output)) return result;
+    await vscode.window.showTextDocument(item.doc);
+    await vscode.commands.executeCommand("workbench.action.files.revert");
+    check("the explicit reload brought in the outside change", item.doc.getText() === disk);
+    return run(name, args);
+  };
+
+  // ---- edit_file after reload
+  r = await afterReload(a, "edit_file", { path: "unwatched/a.ps1", old_text: "Write-Host 'two'", new_text: "Write-Host 'TWO'" });
   const after = fs.readFileSync(a.file, "utf8");
   check("edit_file goes through: VS Code's copy is reloaded first", !r.failed, r.output);
   check("... what changed outside is kept, the edit is made, line endings as they were", after === "Write-Host 'one'\r\nWrite-Host 'TWO'\r\n# signed outside VS Code\r\n", after);
   check("... and VS Code's copy is the disk's again, saved", a.doc.getText().includes("signed outside VS Code") && a.doc.getText().includes("'TWO'") && !a.doc.isDirty);
-  r = await run("edit_file", { path: "unwatched/a.ps1", old_text: "Write-Host 'one'", new_text: "Write-Host 'ONE'" });
+  r = await afterReload(a, "edit_file", { path: "unwatched/a.ps1", old_text: "Write-Host 'one'", new_text: "Write-Host 'ONE'" });
   check("... and the next edit just works", !r.failed && fs.readFileSync(a.file, "utf8").startsWith("Write-Host 'ONE'"), r.output);
 
   // ---- again after another outside change (signed again after each edit, as happens)
   fs.writeFileSync(a.file, fs.readFileSync(a.file, "utf8") + "# signed again\r\n");
   await sleep(1500);
-  r = await run("edit_file", { path: "unwatched/a.ps1", old_text: "# signed again", new_text: "# signed again, then edited" });
+  r = await afterReload(a, "edit_file", { path: "unwatched/a.ps1", old_text: "# signed again", new_text: "# signed again, then edited" });
   check("a second outside change is handled the same way", !r.failed && fs.readFileSync(a.file, "utf8").endsWith("# signed again, then edited\r\n"), r.output);
 
   // ---- write_file on a stale open copy
   const b = await behind("b.txt", "first\n", "first\nsecond, outside\n");
-  r = await run("write_file", { path: "unwatched/b.txt", content: "all new\n" });
+  r = await afterReload(b, "write_file", { path: "unwatched/b.txt", content: "all new\n" });
   check("write_file goes through on a copy that was behind", !r.failed && fs.readFileSync(b.file, "utf8") === "all new\n" && b.doc.getText() === "all new\n" && !b.doc.isDirty, r.output);
 
   // ---- a copy open with no tab (Solder opened it to read)
   const c = await behind("c.txt", "one\n", "one\ntwo, outside\n", false);
-  r = await run("edit_file", { path: "unwatched/c.txt", old_text: "two, outside", new_text: "two" });
+  r = await afterReload(c, "edit_file", { path: "unwatched/c.txt", old_text: "two, outside", new_text: "two" });
   check("a copy with no tab is reloaded too", !r.failed && fs.readFileSync(c.file, "utf8") === "one\ntwo\n", r.output);
 
   // ---- your unsaved changes are never reloaded away
