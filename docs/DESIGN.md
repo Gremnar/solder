@@ -11,7 +11,7 @@ It's the sibling of **Alloy**, a general Windows assistant. Solder keeps Alloy's
 | A chat panel in the side bar, with streaming answers | A file tree, file previews and an editor: VS Code has them |
 | 10 tools: read, symbols, search, find, changes, edit, write, move, remove, problems | Running commands (no shell at all), OneNote, reminders, Excel, the Brain, web fetch |
 | Edits you can review in VS Code's diff and undo per step | General-assistant chat and long-term memory |
-| Follows `AGENTS.md`, a few simple rules you set, and your skills (one `.md` file each, read when a task needs one) | Skills with scripts, notes and project folders |
+| Follows `AGENTS.md`, user rules and Markdown skills. Personal project notes require explicit attachment and Send. | Skills with scripts and automatic recall of private notes |
 | Approval before any change outside the workspace | Builds, tests and scripts: it says what to run, and you run it |
 | Token meter, allowance left, compaction | Telemetry, accounts, sign-in |
 

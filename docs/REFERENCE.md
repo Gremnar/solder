@@ -91,6 +91,16 @@ Use `/coordinate --review <task>` to allow **one extra billed Tool request** on 
 - Opening a folder that contains someone else's `.solder` setup asks before trusting it and offers **Read it first** (read-only inspection).
 - Project chats automatically work in the project's folder and receive its rules and skills; chats can be dragged between project groups and **Other chats**, or exported as a `.solder.zip` (project files only or whole folder, excluding git history and `node_modules`).
 
+### Project knowledge
+
+In a trusted local workspace, open **⋯ → Project knowledge…**. Save up to 100 decisions and findings per scope, each on one line of up to 2,000 characters. A listed project in the workspace has its own notes. Other chats use a workspace folder. Choose one when several apply.
+
+Optionally link the cursor line in a saved text file in that folder. The link stays local. If the file changes, review the note and relink it or remove the link before sending.
+
+Choose **Attach to this chat…**, review the text and model, then check the other chips. Only **Send** in an idle chat includes the note as inline text. Slash commands, including `/coordinate`, and steering leave it pending in its chat. A changed scope, recipient, note or source can cancel Send. Check the recovered draft and attach the note again.
+
+Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Solder never adds them automatically. Once dispatched, the sent text belongs to chat history and can be resent, summarized or forked, even if the request failed. Forgetting a note leaves those copies intact. Deleting a chat leaves the saved note intact.
+
 ## Skills
 
 - Each skill is a single `.md` file directly inside a configured skills folder (`solder.skillsFolders`, default `~/.solder/skills`) or a project's `.solder/skills/`.
