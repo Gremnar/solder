@@ -52,6 +52,7 @@ const IMAGES_NEED_TOOLS = "This chat's model is an Assist model, which reads tex
 const IMAGES_NEED_TOOLS_SHORT = "images need a Tool model (Assist models read text only)";
 /** Attachments: the most with one message, and the biggest read at all (inline budget is MAX_INLINE_CHARS / CACHED_INLINE_CHARS). */
 const MAX_ATTACHMENTS = 10;
+const MAX_MESSAGE_IMAGE_BYTES = 5_000_000;
 const MAX_ATTACH_BYTES = 20_000_000;
 /** The longest paste taken at all. */
 const MAX_PASTE_CHARS = 400_000;
@@ -73,6 +74,19 @@ function attachmentId() {
 
 /** Image files the paperclip takes (pasted images can be anything the panel can draw: it makes them PNG or JPEG). */
 const IMAGE_FILE = /\.(png|jpe?g)$/i;
+
+/** @param {any[]} list */
+function remainingImageBytes(list) {
+  return list.reduce((left, a) => left - (a.kind === "image" ? Number(a.bytes) || 0 : 0), MAX_MESSAGE_IMAGE_BYTES);
+}
+
+/** The paperclip compares ordinary images by content and other files by path.
+ * Separate pastes have no file identity. @param {any} a */
+function attachmentKey(a) {
+  if (a.kind === "image" && a.file) return "image:" + a.file;
+  if ((a.kind === "file" || a.kind === "path") && a.full) return "path:" + String(a.full).toLowerCase();
+  return "";
+}
 
 /** An attachment's chip: "app.log · 320 lines", "Pasted · 132 lines", "Terminal · npm test · exit 1 · 42 lines", "Pasted image · 1920×1080". @param {any} a */
 function attachmentLabel(a) {
@@ -1425,27 +1439,96 @@ class SolderPanel {
       this.post();
       return;
     }
-    const back = (edit && Array.isArray(message.meta?.attachments) ? message.meta.attachments : [])
-      .filter((/** @type {any} */ a) => !(a.kind === "image" && this.onAssistModel(chat)))
-      .map((/** @type {any} */ a) => ({ ...a, id: attachmentId() }));
-    const combined = [...back, ...this.attachments];
-    if (back.length && (combined.length > MAX_ATTACHMENTS || combined.reduce((n, a) => n + (a.kind === "image" ? Number(a.bytes) || 0 : 0), 0) > 5_000_000)) {
-      vscode.window.showInformationMessage("Remove some draft attachments before editing this message.");
-      return;
-    }
+    const back = edit ? this.editAttachments(message) : [];
+    if (!back) return;
+    const before = { ...chat, messages: chat.messages.slice() };
+    if (chat.usage) before.usage = { ...chat.usage };
+    if (chat.cachePrefix) before.cachePrefix = { ...chat.cachePrefix };
     const typed = removeTurn(chat, index, edit);
     if (typed === null) return;
+    (this.editing ??= new Set()).add(chat.id);
+    // Reserve the space in place. A picker opened before Edit holds this array,
+    // and must see the same count, files and byte limit while the save settles.
+    for (const a of back) if (a.kind === "image") (this.reservedImages ??= new WeakSet()).add(a);
+    if (back.length) this.attachments.unshift(...back);
     this._itemsGen++;
     if (!chat.messages.length && chat.usage) { chat.usage.context = 0; chat.usage.assistContext = 0; }
+    let saved = false;
+    try {
+      await this.store.save(chat, { strict: true });
+      saved = true;
+    } catch (error) {
+      Object.assign(chat, before);
+      const list = this.drafts.get(chat.id);
+      if (list && back.length) {
+        // Keep later additions, including those made while another chat was open.
+        for (let i = list.length - 1; i >= 0; i--) if (back.includes(list[i])) list.splice(i, 1);
+      }
+      this._itemsGen++;
+      throw error;
+    } finally {
+      for (const a of back) this.reservedImages?.delete(a);
+      this.editing.delete(chat.id);
+      if (this.chat === chat) this.useChat(chat);
+      if (!saved) this.post();
+    }
     this.errors.delete(chat.id);
-    (this.editing ??= new Set()).add(chat.id);
-    if (back.length) this.attachments.unshift(...back);
-    try { await this.store.save(chat); }
-    finally { this.editing.delete(chat.id); }
-    if (this.chat === chat) this.useChat(chat);
-    if (edit) this.deliverDraftReply({ type: "editText", chatId: chat.id, text: typed === CONTEXT.attachedOnly ? "" : typed });
+    if (edit) {
+      this.deliverDraftReply({ type: "editText", chatId: chat.id, text: typed === CONTEXT.attachedOnly ? "" : typed });
+    }
     this.trackDraft(chat);
     this.post();
+  }
+
+  /** Plan the merge before touching history. The newer draft wins ties. @param {any} message */
+  editAttachments(message) {
+    const draft = this.attachments;
+    // Confirm both retained and returning images against disk. A warm URL or
+    // stale byte count must not authorize deleting the original turn.
+    let left = MAX_MESSAGE_IMAGE_BYTES;
+    for (const a of draft) if (a.kind === "image") {
+      const url = imageUrl(this.imagesFolder(), a.file, true);
+      if (!url) {
+        vscode.window.showInformationMessage("A draft image is unavailable. Remove it or attach it again before editing.");
+        return null;
+      }
+      left -= Buffer.byteLength(url.slice(url.indexOf(",") + 1), "base64");
+    }
+    if (left < 0) {
+      vscode.window.showInformationMessage("The attached images together are too large. The message and draft are unchanged.");
+      return null;
+    }
+    const seen = new Set(draft.map(attachmentKey));
+    /** @type {any[]} */
+    const back = [];
+    for (const a of Array.isArray(message.meta?.attachments) ? message.meta.attachments : []) {
+      if (!a || (a.kind === "image" && this.onAssistModel())) continue;
+      const key = attachmentKey(a);
+      if (key && seen.has(key)) continue;
+      seen.add(key);
+      if (draft.length + back.length >= MAX_ATTACHMENTS) {
+        vscode.window.showInformationMessage("Remove some draft attachments before editing this message.");
+        return null;
+      }
+      const copy = { ...a, id: attachmentId() };
+      if (a.kind === "image") {
+        // The saved descriptor can be stale. Count the bytes actually available to Send.
+        const url = imageUrl(this.imagesFolder(), a.file, true);
+        if (!url) {
+          vscode.window.showInformationMessage("An image in that message is unavailable. The message was left unchanged.");
+          return null;
+        }
+        copy.bytes = Buffer.byteLength(url.slice(url.indexOf(",") + 1), "base64");
+        left -= copy.bytes;
+        if (left < 0) {
+          vscode.window.showInformationMessage("The attached images together are too large. The message and draft are unchanged.");
+          return null;
+        }
+        copy.full = path.join(this.imagesFolder(), a.file);
+      }
+      back.push(copy);
+    }
+    return back;
   }
 
   /** @param {any} payload */
@@ -2097,8 +2180,7 @@ class SolderPanel {
     const bytes = fromDataUrl(data);
     try {
       if (!bytes) throw new Error("it isn't a PNG or JPEG image");
-      const usedBytes = this.attachments.reduce((sum, a) => sum + (a.kind === "image" ? Number(a.bytes) || 0 : 0), 0);
-      if (usedBytes + bytes.length > 5_000_000) throw new Error("the attached images together are too large for one request");
+      if (bytes.length > remainingImageBytes(this.attachments)) throw new Error("the attached images together are too large for one request");
       const kept = keepImage(this.imagesFolder(), bytes);
       if (this.attachments.some((a) => a.kind === "image" && a.file === kept.file)) return;
       this.attachments.push({ id: attachmentId(), kind: "image", name: String(name || "Pasted image").slice(0, 80), ...kept, full: path.join(this.imagesFolder(), kept.file) });
@@ -2139,19 +2221,32 @@ class SolderPanel {
     /** @type {string[]} */
     const refused = [];
     for (const uri of picked || []) {
-      if (into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); break; }
       const full = uri.fsPath;
       const name = path.basename(full);
-      if (into.some((a) => a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
+      const reserved = IMAGE_FILE.test(name) && into.some(a => this.reservedImages?.has(a));
+      if (!reserved && into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); break; }
+      if (into.some((a) => !this.reservedImages?.has(a) && a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
       // A PNG or JPEG goes as an image, for a Tool model to see.
       if (IMAGE_FILE.test(name)) {
         if (this.onAssistModel()) { refused.push(`${name}: ${IMAGES_NEED_TOOLS_SHORT}`); continue; }
         try {
           const size = fs.statSync(full).size;
           if (size > MAX_IMAGE_BYTES) throw new Error(`it's bigger than ${MAX_IMAGE_BYTES / 1_000_000} MB (paste a screenshot or resize it first)`);
-          const usedBytes = into.reduce((sum, a) => sum + (a.kind === "image" ? Number(a.bytes) || 0 : 0), 0);
-          if (usedBytes + size > 5_000_000) throw new Error("the attached images together are too large for one request");
-          const kept = keepImage(this.imagesFolder(), fs.readFileSync(full));
+          const fits = size <= remainingImageBytes(into);
+          if (!reserved && !fits) throw new Error("the attached images together are too large for one request");
+          const data = fs.readFileSync(full);
+          if (data.length !== size) throw new Error("the image changed while it was being read");
+          // An explicit pick of the same image takes ownership of that slot.
+          // Rollback removes only the original provisional object.
+          const slot = reserved ? into.findIndex(a => this.reservedImages?.has(a) && a.bytes === size &&
+            fromDataUrl(imageUrl(this.imagesFolder(), a.file) || "")?.equals(data)) : -1;
+          if (slot < 0 && into.length >= MAX_ATTACHMENTS) throw new Error(`only ${MAX_ATTACHMENTS} things can go with one message`);
+          if (slot < 0 && !fits) throw new Error("the attached images together are too large for one request");
+          const kept = keepImage(this.imagesFolder(), data);
+          if (slot >= 0) {
+            into[slot] = { ...into[slot], id: attachmentId(), name, ...kept };
+            continue;
+          }
           if (into.some((a) => a.kind === "image" && a.file === kept.file)) continue;
           into.push({ id: attachmentId(), kind: "image", name, ...kept, full: path.join(this.imagesFolder(), kept.file) });
         } catch (error) { refused.push(`${name}: ${/** @type {Error} */ (error).message}`); }
@@ -2163,6 +2258,9 @@ class SolderPanel {
         text = isOffice(full) ? await documentText(full) : decodeText(fs.readFileSync(full));
       } catch { text = null; }
       if (text === null || text.includes("\uFFFD")) { refused.push(`${name} isn't a text file Solder can read`); continue; }
+      // An Edit or another picker can settle while Office text is being read.
+      if (into.some((a) => a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
+      if (into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); break; }
       text = withoutSignatures(text.replace(/\r\n?/g, "\n")).replace(/\s+$/, "");
       const lines = text.split("\n").length;
       // One too long to send whole goes by its path. It's read without asking once it's sent, not before.

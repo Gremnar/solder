@@ -106,9 +106,9 @@ for (const assist of [false, true]) {
       assert.equal(after.usage[field], (before.usage[field] || 0) + (late === "title" ? 0 : 17));
       panel.store = reader;
       panel.chat = after;
-      const id = after.messages[4].tool_call_id;
-      await panel.onMessage({ type: "review", id });
-      await panel.onMessage({ type: "undo", id });
+      const step = { id: after.messages[4].tool_call_id, at: 4, chatId: after.id, itemsKey: panel.itemsKey() };
+      await panel.onMessage({ type: "review", ...step });
+      await panel.onMessage({ type: "undo", ...step });
       assert.deepEqual(reviewed, [change]);
       assert.deepEqual(undone, [change]);
       assert.equal(reload().load(chat.id).messages[4].meta.undone, true);

@@ -109,23 +109,51 @@ function keepImage(folder, data) {
   const file = crypto.createHash("sha256").update(data).digest("hex").slice(0, 24) + "." + info.ext;
   const full = path.join(folder, file);
   fs.mkdirSync(folder, { recursive: true });
-  if (fs.existsSync(full)) {
+  // A matching name alone cannot establish that a previous write is intact.
+  // Check disk even when a valid URL for these bytes is still in memory.
+  if (storedBytes(full)?.equals(data)) {
     const now = new Date();
     try { fs.utimesSync(full, now, now); } catch { /* kept anyway */ }
   } else {
-    fs.writeFileSync(full + ".part", data);
-    fs.renameSync(full + ".part", full);
+    const temporary = full + "." + crypto.randomBytes(12).toString("hex") + ".part";
+    const fd = fs.openSync(temporary, "wx");
+    try {
+      try { fs.writeFileSync(fd, data); } finally { fs.closeSync(fd); }
+      fs.renameSync(temporary, full);
+      urlCacheDelete(urlCacheKey(folder, file));
+    } catch (error) {
+      try { fs.unlinkSync(temporary); } catch { /* stale parts are pruned */ }
+      throw error; // no chip until the supplied bytes have been committed
+    }
   }
   return { file, mime: info.mime, width: info.width, height: info.height, bytes: data.length };
 }
 
+/** Only bounded regular files, including when repairing an existing entry.
+ * @param {string} full */
+function storedBytes(full) {
+  try {
+    const entry = fs.lstatSync(full);
+    if (!entry.isFile() || entry.nlink !== 1 || entry.size > MAX_IMAGE_BYTES) return null;
+    const fd = fs.openSync(full, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES || stat.dev !== entry.dev || stat.ino !== entry.ino) return null;
+      const data = Buffer.alloc(stat.size);
+      if (fs.readSync(fd, data) !== stat.size || fs.fstatSync(fd).size !== stat.size) return null;
+      return data;
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+}
+
 /**
  * A kept image as the model is sent it (a data URL), or null when it's gone or isn't what its name says. Only a name
- * Solder gave is read, so a chat file can't point it anywhere else. @param {string} folder @param {string} file
+ * Solder gave is read, so a chat file can't point it anywhere else. @param {string} folder @param {string} file @param {boolean} [verifyDisk]
  */
-function imageUrl(folder, file) {
-  if (!NAME.test(String(file ?? ""))) return null;
+function imageUrl(folder, file, verifyDisk = false) {
+  if (typeof file !== "string" || !NAME.test(file)) return null;
   const key = urlCacheKey(folder, file);
+  if (verifyDisk) urlCacheDelete(key);
   const cached = _urlCache.get(key);
   if (cached !== undefined) {
     // Refresh LRU recency.
@@ -133,10 +161,10 @@ function imageUrl(folder, file) {
     _urlCache.set(key, cached);
     return cached;
   }
-  let data;
-  try { data = fs.readFileSync(path.join(folder, file)); } catch { return null; }
+  const data = storedBytes(path.join(folder, file));
+  if (!data) return null;
   const info = imageInfo(data);
-  if (!info || data.length > MAX_IMAGE_BYTES || !file.endsWith("." + info.ext)) return null;
+  if (!info || file !== crypto.createHash("sha256").update(data).digest("hex").slice(0, 24) + "." + info.ext) return null;
   const url = `data:${info.mime};base64,${data.toString("base64")}`;
   urlCacheSet(key, url);
   return url;
