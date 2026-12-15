@@ -3684,6 +3684,9 @@ class SolderPanel {
     }
     const scratch = this.scratchNoteFor(chat);
     if (scratch) parts.push(CONTEXT.scratch(scratch));
+    // Undo notices and the parent scratch path belong to this chat. Only
+    // the deliberate selection and attachments accompany the shared task.
+    const sharedStart = parts.length;
     const editor = message.editor ?? vscode.window.activeTextEditor;
     const fileEditor = editor && editor.document.uri.scheme === "file" ? editor : null;
     const picked = message.picked ?? (fileEditor && message.selection ? this.selectionBlock(fileEditor) : null);
@@ -3716,7 +3719,7 @@ class SolderPanel {
     else this.attachments = [];
     this.errors.delete(chat.id);
     this.executeRun(run, () => run.engine.ask(run.note?.chat || chat, text, { context, chips, attachments: kept,
-      ...(coordinate ? { coordinate } : {}),
+      ...(coordinate ? { coordinate, coordinationContext: parts.slice(sharedStart).join("\n\n") } : {}),
       ...(knowledge ? { personalNote: true } : {}),
       ...(scratch ? { scratch } : {}),
       ...(message.typed ? { typed: String(message.typed) } : {}),

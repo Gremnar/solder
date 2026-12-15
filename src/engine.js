@@ -240,7 +240,7 @@ class Engine {
    * Your message, then the loop until the model answers.
    * @param {Chat} chat @param {string} text what you typed
    * @param {{context?: string, chips?: string[], attachments?: any[], images?: {file: string, name: string, mime?: string, width?: number, height?: number}[],
-   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, coordinate?: "plan" | "review", personalNote?: boolean}} [extra]
+   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, coordinate?: "plan" | "review", coordinationContext?: string, personalNote?: boolean}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
    *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review) without mutating systemPrompt/tools or busting the cache;
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
@@ -256,8 +256,8 @@ class Engine {
       if (extra.coordinate) {
         const s = this.settings(), model = modelOf(chat, s);
         if (model && laneOf(model, s) === "tool" && !extra.readOnlyTurn && !s.readOnly && this.host.editScope
-          && this._allowDelegate() && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
-          this.coordinationGrant = { task: text, context: extra.context || "", model, review: extra.coordinate === "review" };
+          && this._allowDelegate() && !extra.personalNote && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
+          this.coordinationGrant = { task: text, context: extra.coordinationContext ?? extra.context ?? "", model, review: extra.coordinate === "review" };
           chips.unshift(extra.coordinate === "review" ? "Coordinate · review requested" : "Coordinate · plan only");
           this.planChips = chips;
         } else chips.unshift("Direct · coordination unavailable");
