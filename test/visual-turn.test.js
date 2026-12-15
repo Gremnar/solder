@@ -46,7 +46,8 @@ function images(payload) {
 
 /** @param {import("node:test").TestContext} t */
 async function fixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vt-"));
+  // TEMP may use an 8.3 alias on Windows. Static Preview requires the original path.
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "vt-"));
   t.after(() => { editor.workspace.textDocuments = []; fs.rmSync(dir, { recursive: true, force: true }); });
   const root = path.join(dir, "ws"), other = path.join(dir, "other");
   const p1 = path.join(root, "p1"), p2 = path.join(root, "p2");

@@ -41,7 +41,8 @@ test("trusted local sources offer inspection alongside Preview, with distinct Li
 
 /** @param {import("node:test").TestContext} t */
 function fixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-"));
+  // TEMP may use an 8.3 alias on Windows. Static Preview requires the original path.
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "vs-"));
   const root = path.join(dir, "ws");
   fs.mkdirSync(root);
   const full = path.join(root, "test.html");
@@ -74,6 +75,17 @@ function fixture(t) {
   };
   return { owner, view, run, dir, root, full, render };
 }
+
+test("Preview uses a full workspace path even if the temporary folder has a short alias", t => {
+  const { dir, root, full } = fixture(t);
+  const supplied = path.join(os.tmpdir(), path.basename(dir), "ws");
+  const file = path.join(supplied, "test.html");
+  assert.equal(fs.realpathSync.native(file), full);
+  assert.equal(readVisual(full, [root]).text, "<p>hello</p>");
+  if (path.relative(root, supplied)) assert.throws(() => readVisual(file, [supplied]));
+  // Exercise rejection on hosts where TEMP already uses its full name too.
+  assert.throws(() => readVisual(root + path.sep + "." + path.sep + "test.html", [root]));
+});
 
 test("a saved local file only, including the resolved entry and its parents", t => {
   const { view, dir, root, full } = fixture(t);

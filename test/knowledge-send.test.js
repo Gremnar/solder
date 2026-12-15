@@ -112,7 +112,8 @@ test("receipt recovery stops after two failed state posts or a view change", asy
 /** @param {import("node:test").TestContext} t @param {boolean} assist */
 async function setup(t, assist, inProject = false, profile = "store") {
   endpoint = base;
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "kn-"));
+  // TEMP may use an 8.3 alias on Windows. Static Preview requires the original path.
+  const top = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "kn-"));
   t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 3 }));
   const root = path.join(top, "ws"), storage = path.join(top, profile);
   fs.mkdirSync(root);
