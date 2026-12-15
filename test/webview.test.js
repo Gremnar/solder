@@ -300,7 +300,14 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   let nextTimer = 1;
   /** @type {Set<number>} */
   const revealTimers = new Set();
+  /** @type {any[]} */
+  const posted = [];
+  let clickSend = () => {};
+  let savedDraft = /** @type {any} */ ({});
+  doc.getElementById("send").addEventListener = (/** @type {string} */ type, /** @type {()=>void} */ fn) => { if (type === "click") clickSend = fn; };
   const sandbox = /** @type {any} */ ({
+    acquireVsCodeApi: () => ({ getState: () => savedDraft, setState(/** @type {any} */ value) { savedDraft = value; },
+      postMessage(/** @type {any} */ message) { posted.push(message); } }),
     document: doc,
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     setInterval: () => 0,
@@ -360,6 +367,55 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.match(barHtml, /data-term-act="fix"/);
   assert.match(barHtml, /data-term-act="explain"/);
   assert.equal(elements.get("composer-shell").classList.contains("has-bar"), true);
+
+  // A project note is an opaque removable handle scoped to the chat shown when Send was clicked.
+  onMessage({ data: baseState({ busy: false, attachments: [{ id: "opaque", label: "Project · Decision", knowledge: true, tokens: 12 }] }) });
+  assert.match(elements.get("chips").innerHTML, /data-remove-attachment="opaque".*aria-label="Remove Project · Decision"/);
+  assert.ok(!posted.some((m) => m.type === "send"));
+  elements.get("input").value = "Question";
+  clickSend();
+  const sent = posted.at(-1);
+  assert.equal(sent.knowledge, "opaque");
+  assert.equal(sent.chatId, "c1");
+  assert.equal(sent.text, "Question");
+  onMessage({ data: { type: "restore", chatId: "other", text: "Foreign draft" } });
+  assert.equal(elements.get("input").value, "");
+  elements.get("input").value = "Typed meanwhile";
+  onMessage({ data: baseState({ busy: true, noteRun: 1, attachments: [{ id: "opaque", label: "Decision", knowledge: true }] }) });
+  clickSend();
+  assert.equal(posted.filter((m) => m.type === "send").length, 1, "no duplicate during admission");
+  assert.equal(savedDraft.draft, "Typed meanwhile");
+  const receipt = { chatId: "c1", handle: "opaque", sent: false, target: "c1" };
+  onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "other" } }) });
+  assert.equal(elements.get("input").value, "");
+  onMessage({ data: { type: "noteResult", ...receipt } });
+  assert.equal(elements.get("input").value, "", "no foreign draft in the chat switched to");
+  onMessage({ data: baseState({ busy: false, noteReceipts: [receipt] }) });
+  assert.equal(elements.get("input").value, "Question\nTyped meanwhile", "restore exactly once with type-ahead");
+  const attached = [{ id: "second", label: "Decision", knowledge: true }];
+  onMessage({ data: baseState({ busy: true, noteRun: 123, attachments: attached }) });
+  clickSend();
+  assert.equal(posted.at(-1).noteSteer, 123);
+  assert.equal(posted.at(-1).knowledge, undefined, "steering carries no note handle");
+  onMessage({ data: baseState({ busy: false, attachments: attached }) });
+  elements.get("input").value = "Reload me";
+  clickSend();
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+  onMessage({ data: baseState({ busy: false, noteReceipts: [{ ...receipt, handle: "second" }] }) });
+  assert.equal(elements.get("input").value, "Reload me", "rejected draft survives a webview reload");
+  onMessage({ data: baseState({ busy: false, attachments: [{ ...attached[0], id: "third" }] }) });
+  clickSend();
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+  onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "other" } }) });
+  assert.equal(elements.get("input").value, "");
+  onMessage({ data: baseState({ busy: false }) });
+  assert.equal(elements.get("input").value, "Reload me", "host restart before the receipt, then switch back");
+  onMessage({ data: baseState({ busy: false, attachments: [{ ...attached[0], id: "fourth" }] }) });
+  clickSend();
+  elements.get("input").value = "And this";
+  onMessage({ data: { type: "noteResult", ...receipt, handle: "fourth", target: "fresh" } });
+  onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "fresh" } }) });
+  assert.equal(elements.get("input").value, "Reload me\nAnd this", "deletion redirects the rejected draft and type-ahead");
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {

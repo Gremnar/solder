@@ -1,0 +1,183 @@
+// @ts-check
+"use strict";
+// Real editor and panel. Stand in for native dialogs and intercept asks before any model access.
+const vscode = require("vscode");
+const fs = require("node:fs");
+const path = require("node:path");
+const { SolderPanel } = require("../src/panel.js");
+const { Engine } = require("../src/engine.js");
+const { Knowledge, scopes } = require("../src/knowledge.js");
+const { createProject } = require("../src/projects.js");
+const { ChatStore } = require("../src/store.js");
+
+exports.run = async function () {
+  const dir = String(process.env.SOLDER_CHECK_DIR);
+  const peer = process.env.SOLDER_CHECK_PEER === "1";
+  const log = path.join(dir, peer ? "peer.log" : "knowledge.log");
+  const storage = path.join(dir, "gs-knowledge");
+  // Rendezvous outside the workspace. Separate VS Code profiles, sharing only
+  // the synthetic Solder store. Wait for committed operations, never a fixed delay.
+  const signal = (/** @type {string} */ name, value = "") => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file + ".tmp", String(value));
+    fs.renameSync(file + ".tmp", file);
+  };
+  const wait = async (/** @type {string} */ name) => {
+    const file = path.join(dir, name);
+    const until = Date.now() + 60_000;
+    while (!fs.existsSync(file)) {
+      if (Date.now() > until || fs.existsSync(path.join(dir, "failed"))) throw new Error("Could not synchronize " + name);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return fs.readFileSync(file, "utf8");
+  };
+  const check = (/** @type {string} */ name, /** @type {any} */ ok) => fs.appendFileSync(log, (ok ? "PASS " : "FAIL ") + name + "\n");
+  /** @type {any[]} */
+  const subscriptions = [], posted = [], asks = [], answers = [];
+  try {
+    if (peer) {
+      check("different extension host", Number(await wait("forget")) !== process.pid);
+      const [scope] = scopes({ roots: (vscode.workspace.workspaceFolders || []).map((folder) => folder.uri.fsPath),
+        trusted: vscode.workspace.isTrusted, remote: !!vscode.env.remoteName, chat: { folder: "." }, storage });
+      const store = new Knowledge(storage);
+      const [note] = store.list(scope);
+      store.forget(scope, note);
+      check("second window forgot the workspace decision", !store.list(scope).length);
+      signal("forgotten");
+      const id = await wait("delete");
+      check("second window deleted the chat", new ChatStore(storage).remove(id));
+      signal("deleted");
+      return;
+    }
+    const panel = /** @type {any} */ (new SolderPanel(/** @type {any} */ ({
+      subscriptions, globalStorageUri: vscode.Uri.file(storage),
+      extensionUri: vscode.Uri.file(path.resolve(__dirname, "..")),
+      secrets: { get: async () => undefined }, globalState: { get() {}, async update() {} },
+    })));
+    const settings = panel.settings.bind(panel);
+    panel.settings = () => ({ ...settings(), model: "model-a", assistModels: [], toolModels: "" });
+    panel.knowledgeRecipient = () => JSON.stringify({ model: "model-a", endpoint: "offline", assist: false });
+    panel.client = () => ({ endpoint: "offline", reply: async (/** @type {any} */ request) => {
+      request.beforeAttempt?.();
+      request.onDispatch?.();
+      asks.push(request.messages);
+      return { content: "Done.", calls: [] };
+    } });
+    const execute = panel.executeRun.bind(panel);
+    let completed = Promise.resolve();
+    panel.executeRun = (/** @type {any[]} */ ...args) => completed = execute(...args);
+    const send = async (/** @type {any} */ message) => {
+      await panel.onMessage({ type: "send", ...message });
+      await completed;
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    const index = panel.tools.docsIndex();
+    index.count();
+    subscriptions.push({ dispose() {
+      panel.tools.dispose();
+      check("SQLite closed on shutdown without reopening", !index.db && panel.tools.docsIndex() === null);
+    } });
+    panel.view = { visible: true, webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); return Promise.resolve(true); } } };
+    const [first, second] = panel.knowledge.choices();
+    check("real multi-root window has separate scopes", first.key !== second.key && vscode.workspace.workspaceFolders?.length === 2);
+    panel.chat.folder = ".";
+    panel.chat.titleSource = "user";
+    const state = () => { panel.post(); return posted.filter((m) => m.type === "state").at(-1); };
+    const file = vscode.Uri.file(path.join(dir, "ws", "notes.md"));
+    const editor = await vscode.window.showTextDocument(file);
+    editor.selection = new vscode.Selection(1, 0, 1, 0);
+    panel.knowledge.api = { env: vscode.env, workspace: vscode.workspace, Uri: vscode.Uri, Range: vscode.Range,
+      window: {
+        get activeTextEditor() { return vscode.window.activeTextEditor; },
+        showInputBox: async () => answers.shift(),
+        showQuickPick: async (/** @type {any[]} */ rows) => rows[answers.shift()],
+        showWarningMessage: async (/** @type {string} */ msg, /** @type {any} */ options) => {
+          if (options?.modal) return answers.shift();
+          throw new Error(msg);
+        },
+        showInformationMessage() {},
+        showTextDocument: vscode.window.showTextDocument,
+      } };
+    const open = async (/** @type {any[]} */ ...steps) => {
+      answers.push(...steps);
+      await panel.onMessage({ type: "knowledge", chatId: panel.chat.id });
+      if (answers.length) throw new Error("Unused scripted picker answers");
+    };
+    const note = "Keep checkpoints in order";
+    await open(0, note, 1, "Save");
+    const [scope] = panel.knowledge.choices();
+    const [saved] = panel.knowledge.store.list(scope);
+    check("workspace note stays out of the second root", !panel.knowledge.store.list(second).length);
+    check("saved only the relative source and line with a fingerprint", saved.source.file === "notes.md" && saved.source.line === 2);
+    editor.selection = new vscode.Selection(0, 0, 0, 0);
+    await open(2, 2);
+    check("source opens on the original line without selecting its text", vscode.window.activeTextEditor?.selection.active.line === 1 && editor.selection.isEmpty);
+    await open(2, 1, "Attach");
+    const [chip] = state().attachments;
+    check("chip is removable and private before Send", chip.knowledge && !JSON.stringify(posted).includes(note) && !asks.length);
+    const original = panel.chat;
+    panel.chat = Engine.newChat();
+    panel.chat.titleSource = "user";
+    check("no pending note in another chat", !state().attachments.length);
+    await send({ text: "Ordinary message" });
+    check("no automatic recall", asks.length === 1 && !JSON.stringify(asks[0]).includes(note));
+    panel.chat = original;
+    await panel.onMessage({ type: "removeAttachment", id: chip.id });
+    check("chip remove is reversible without forgetting", !state().attachments.length && panel.knowledge.store.list(scope).length === 1);
+    await open(2, 1, "Attach");
+    const handle = state().attachments[0].id;
+    await panel.send({ text: "Command action" });
+    await completed;
+    check("command leaves a pending note alone", asks.length === 2 && !JSON.stringify(asks[1]).includes(note) && state().attachments[0].id === handle);
+    const busy = panel.beginRun(original);
+    const steer = { type: "send", chatId: original.id, text: "Adjust", noteSteer: state().noteRun };
+    await panel.onMessage(steer);
+    check("busy steering leaves the pending note out of the queue", steer.noteSteer && busy.engine.steers.length === 1 &&
+      !JSON.stringify(busy.engine.steers).includes(note) && state().attachments[0].id === handle);
+    panel.runs.delete(original.id, busy);
+    await panel.onMessage(steer);
+    check("late steering restores the draft without a request", asks.length === 2 && posted.at(-1).type === "restore");
+    await send({ chatId: original.id, knowledge: handle, text: "Question" });
+    const context = asks[2].at(-1).content;
+    check("only the approved text goes with Send", context.includes(note) && !context.includes("notes.md") && !context.includes("plain Markdown"));
+    check("no sticky attachment or path grant", !state().attachments.length && !panel.tools.attached.size);
+    await open(2, 1, "Attach");
+    const changed = state().attachments[0].id;
+    const bytes = fs.readFileSync(file.fsPath);
+    fs.appendFileSync(file.fsPath, "changed");
+    await send({ chatId: original.id, knowledge: changed, text: "Stale" });
+    check("source changed after attachment cancels and clears the chip", asks.length === 3 && !state().attachments.length);
+    fs.writeFileSync(file.fsPath, bytes);
+    await open(2, 1, "Attach");
+    const forgotten = state().attachments[0].id;
+    signal("forget", String(process.pid));
+    await wait("forgotten");
+    await send({ chatId: original.id, knowledge: forgotten, text: "Revoked" });
+    check("another window's forget cancels before a request", asks.length === 3 && !state().attachments.length);
+    await send({ text: "Intentional retry" });
+    check("an intentional Send succeeds after invalidation", asks.length === 4);
+    const root = path.join(dir, "ws");
+    createProject(root);
+    panel.projects.add(root);
+    panel.chat.project = root;
+    await open(1, "Project finding", 0, "Save");
+    const [owned] = panel.knowledge.choices();
+    check("listed project is distinct from workspace notes", owned.key !== first.key && panel.knowledge.store.list(owned).length === 1);
+    await open(2, 1, "Attach");
+    const deleted = state().attachments[0].id;
+    signal("delete", original.id);
+    await wait("deleted");
+    await send({ chatId: original.id, knowledge: deleted, text: "Recover me" });
+    check("delete recovers the draft to a new chat without sending", panel.chat.id !== original.id &&
+      panel.noteReceipts.get(deleted).target === panel.chat.id && asks.length === 4);
+  } catch (error) {
+    fs.appendFileSync(log, "!!! " + String(error instanceof Error ? error.stack : error) + "\n");
+    fs.writeFileSync(path.join(dir, "failed"), "");
+  }
+  finally {
+    for (const subscription of subscriptions) {
+      try { subscription.dispose(); } catch (error) { fs.appendFileSync(log, "!!! teardown " + String(error) + "\n"); }
+    }
+    fs.appendFileSync(log, "=== end\n");
+  }
+};

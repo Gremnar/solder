@@ -499,6 +499,17 @@ class ChatStore {
     return false;
   }
 
+  /** For sensitive Sends, check actual bytes even if a file stamp was reused.
+   * An unreadable or concurrently written chat is not a valid baseline. @param {string} id */
+  currentOnDisk(id) {
+    if (this.removed.has(id) || this.saving.has(id)) return false;
+    const known = this.known.get(id);
+    try {
+      const text = fs.readFileSync(this.file(id), "utf8");
+      return !!known?.stamp && sha(text) === known.hash;
+    } catch (error) { return /** @type {any} */ (error)?.code === "ENOENT" && !known?.stamp; }
+  }
+
   /** A chat's file as text, or null. @param {string} id */
   text(id) {
     try { return fs.readFileSync(this.file(id), "utf8"); } catch { return null; }

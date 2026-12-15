@@ -310,6 +310,7 @@ test("oversized selection and attachment restore the exact command, notes and at
   const { panel, chat, requests } = fixture(t);
   panel.runs.clear();
   panel.drafts = new Map();
+  panel.knowledge = { pending: new Map() };
   panel.useChat = () => {};
   panel.syncChat = () => {};
   panel.folderMissing = () => false;

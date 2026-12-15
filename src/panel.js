@@ -23,6 +23,9 @@ const coordination = require("./coordination.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
+const { KnowledgeUI, warning: knowledgeWarning } = require("./knowledge-ui.js");
+const { KnowledgeError } = require("./knowledge.js");
+const { KnowledgeSend } = require("./knowledge-send.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
 const { WorkspaceTools, plainNames, ownFile, validGitRef, realPath, within } = require("./tools.js");
@@ -124,7 +127,7 @@ const PENDING_CHAT_TTL_MS = 120_000;
 /** The multi-line paste warning's second button: paste, and no more warnings in that chat. */
 const PASTE_UNASKED = "Paste, and don't ask again in this chat";
 /** Messages from the panel that act on the open chat: it's brought up to date first (see syncChat). */
-const ON_THE_CHAT = new Set(["send", "starter", "command", "chatAction", "moveChatProject", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
+const ON_THE_CHAT = new Set(["starter", "command", "chatAction", "moveChatProject", "switch-and-resume", "resume", "rename", "editMessage", "deleteMessage",
   "delete", "model", "effort", "undo", "undoTask", "review", "reviewTask", "attach", "attachPaste", "attachImage", "attachTerminal", "terminalAction", "previewAction", "folder", "clearFolder"]);
 /** Of those, the ones that name a message or a step by its place in the chat. */
 const BY_PLACE = new Set(["editMessage", "deleteMessage", "undo", "undoTask", "review", "reviewTask"]);
@@ -249,6 +252,10 @@ class SolderPanel {
     this.cacheDiscount = this._loadCacheDiscount();
     /** The project folders you use (being on the list is your yes to a project's rules and skills). */
     this.projects = new ProjectList(path.join(context.globalStorageUri.fsPath, "projects.json"));
+    this.knowledge = new KnowledgeUI(vscode, this, () => policy.gate());
+    /** Outcome handles only. A reloaded webview can reconcile its unsent draft. @type {Map<string, any>} */
+    this.noteReceipts = new Map();
+    this.noteView = 0;
     /** @type {{page: string, skillForm: boolean, notice: string, noticeKind: string} | null} the Projects screen, when it's open */
     this.projectsView = null;
     /** @type {Map<string, {name: string, at: number}>} */
@@ -498,10 +505,11 @@ class SolderPanel {
       request.beforeSend?.();
     };
     check();
-    return client.reply({ ...request, beforeSend: () => {
+    const guarded = { ...request, beforeSend: () => {
       if (this.client() !== client) throw new Error(TEXTS.targetChanged);
       check();
-    } });
+    } };
+    return run?.note && !request.worker ? run.note.reply(client, guarded) : client.reply(guarded);
   }
 
   /** Build an isolated `Engine` instance bound to `run`'s scoped host and event handler. @param {any} run */
@@ -536,6 +544,7 @@ class SolderPanel {
     const tools = opts.tools || this.toolsFor(chat, opts.extraAttached);
     const run = this.runs.add({
       id: chat.id,
+      noteSteerId: this.knowledge.pending.has(chat.id) ? crypto.randomUUID() : "",
       chat,
       engine: null,
       tools,
@@ -617,7 +626,7 @@ class SolderPanel {
         toolModel,
         newChat: () => Engine.newChat(),
         createEngine: ({ lane, mode, shownScope, subTools, maxRounds, onEvent, checkAdmission }) => new Engine({
-          client: { reply: (/** @type {any} */ request) => this.replyFor(run, { ...request, beforeSend: () => {
+          client: { reply: (/** @type {any} */ request) => this.replyFor(run, { ...request, worker: true, beforeSend: () => {
             if (!checkAdmission() || request.model !== (lane === "tool" ? toolModel : assistModel)
               || !!request.assist !== (lane === "assist")) throw new Error(TEXTS.targetChanged);
           } }) },
@@ -780,7 +789,7 @@ class SolderPanel {
       },
       settleEdits: (/** @type {string} */ group) => tools.settleEdits(group),
       needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args),
-      save: (/** @type {any} */ chat) => this.store.save(chat),
+      save: (/** @type {any} */ chat) => run?.note ? run.note.save(chat) : this.store.save(chat),
       imageUrl: (/** @type {any} */ image) => imageUrl(this.imagesFolder(), image?.file),
     };
   }
@@ -1713,7 +1722,8 @@ class SolderPanel {
     const pick = await vscode.window.showWarningMessage(`Remove "${name}" from your projects?`, { modal: true,
       detail: "Only Solder's list changes: the folder, its rules and its skills stay as they are, and its chats move to Other chats." }, "Remove");
     if (pick !== "Remove") return;
-    this.projects.remove(folder);
+    try { this.projects.remove(folder); }
+    catch { vscode.window.showWarningMessage("Couldn't save the project removal. The project may still be available in other windows or after reopening Solder."); }
     this.foundCache = null;
     if (this.projectsView) this.projectsView.page = "";
     this.useChat(this.chat);
@@ -1896,7 +1906,8 @@ class SolderPanel {
         if (listed.tooMany) throw new Error("There are more than 20,000 files in it. Zip the folder with Windows instead, or export the project's own files.");
         // Never the zip itself (or one being written), should it be saved inside the folder: writeZip leaves those
         // out by their exact names (a file beside it whose name starts the same, such as its checksum, goes in).
-        return writeZip(target, listed.entries, { signal: controller.signal, onEntry: (at, of) => { if (at % 50 === 0 || at === of) progress.report({ message: `${at.toLocaleString("en-US")} of ${of.toLocaleString("en-US")} files` }); } });
+        const entries = this.knowledge.store.exportable(listed.entries);
+        return writeZip(target, entries, { signal: controller.signal, onEntry: (at, of) => { if (at % 50 === 0 || at === of) progress.report({ message: `${at.toLocaleString("en-US")} of ${of.toLocaleString("en-US")} files` }); } });
       });
       this.projectNotice(`Exported ${done.files.toLocaleString("en-US")} file${done.files === 1 ? "" : "s"} to ${path.basename(target)}.` +
         (done.skipped.length ? ` ${done.skipped.length} couldn't be read and ${done.skipped.length === 1 ? "was" : "were"} left out.` : ""), "ok");
@@ -2069,12 +2080,14 @@ class SolderPanel {
 
   /** @param {string} id */
   removeAttachment(id) {
+    if (this.knowledge.pending.get(this.chat.id)?.chip.id === id) this.knowledge.pending.delete(this.chat.id);
     this.attachments = this.attachments.filter((a) => a.id !== id);
     this.post();
   }
 
   /** A chip clicked: what it holds, in an editor tab to look at (a file by its path opens as itself). @param {string} id */
   async openAttachment(id) {
+    if (this.knowledge.pending.get(this.chat.id)?.chip.id === id) return this.knowledge.preview(id);
     const found = this.attachments.find((a) => a.id === id);
     if (!found) return;
     if (found.kind === "image") { await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(found.full), { preview: true }); return; }
@@ -2604,7 +2617,7 @@ class SolderPanel {
    * are shown and built on, not written over. Deleted there, it's closed here. Never while a task here is working in it.
    * @returns {"same" | "changed" | "gone"}
    */
-  syncChat() {
+  syncChat(recoverSend = false) {
     if (this.runs.has(this.chat.id)) return "same";
     let how;
     try { how = this.store.refresh(this.chat); } catch { return "same"; }
@@ -2612,8 +2625,18 @@ class SolderPanel {
     this._itemsGen++;
     if (how === "gone") {
       const gone = this.chat;
+      const pending = this.knowledge.pending.get(gone.id);
+      this.knowledge.pending.delete(gone.id);
       const next = this.store.list().find((c) => !c.archived && c.id !== gone.id);
-      this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+      this.chat = (!pending && !recoverSend && next && this.chatById(next.id)) || Engine.newChat();
+      if (pending || recoverSend) {
+        this.attachments = this.drafts.get(gone.id) || [];
+        this.drafts.delete(gone.id);
+      }
+      if (pending) {
+        this.noteResult(gone.id, pending.chip.id, false, this.chat.id);
+        vscode.window.showWarningMessage("This chat was deleted elsewhere. Its note was removed. Review your draft in the new chat before sending.");
+      }
       this.errors.delete(gone.id);
       this._removeAwayDone(gone.id);
       this._resetPostedLive();
@@ -2687,6 +2710,7 @@ class SolderPanel {
     }
     switch (message.type) {
       case "ready":
+        this.noteView++;
         this._postedItems = null;
         this._lastEditorKey = "";
         this._resetPostedLive();
@@ -2766,6 +2790,7 @@ class SolderPanel {
         await this.store.save(chat);
         return;
       }
+      case "knowledge": if (message.chatId === this.chat.id) return this.knowledge.open(); return;
       case "projects": return this.openProjects(String(message.path || ""));
       case "projectsClose": return this.closeProjects();
       case "projectPreview": return this.previewProject(String(message.path || ""));
@@ -2884,6 +2909,7 @@ class SolderPanel {
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
         this.drafts.delete(chat.id);
+        this.knowledge.pending.delete(chat.id);
         this._removeAwayDone(chat.id);
         this.unreadChats.delete(chat.id);
         this.errors.delete(chat.id);
@@ -3255,6 +3281,7 @@ class SolderPanel {
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
         this.drafts.delete(chat.id);
+        this.knowledge.pending.delete(chat.id);
         this._removeAwayDone(chat.id);
         this.unreadChats.delete(chat.id);
         this.errors.delete(chat.id);
@@ -3516,14 +3543,75 @@ class SolderPanel {
     this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, ...(scratch ? { scratch } : {}) })).catch(() => {});
   }
 
+  /** @param {any} chat */
+  knowledgeRecipient(chat) {
+    const settings = this.settings();
+    const model = settings.modelLocked ? settings.model : chat.model || settings.model;
+    if (!model || (settings.modelAllowed && !settings.modelAllowed(model))) throw new KnowledgeError("Choose an allowed model first.");
+    const endpoint = new URL(String(solderSettings().get("endpoint", ""))).toString();
+    return JSON.stringify({ model, endpoint, assist: laneOf(model, settings) === "assist" });
+  }
+
+  /** @param {string} chatId @param {string} handle @param {boolean} sent @param {string} [target] */
+  noteResult(chatId, handle, sent, target = chatId) {
+    if (this.noteReceipts.has(handle)) return;
+    const result = { chatId, handle, sent, target };
+    this.noteReceipts.set(handle, result);
+    if (this.noteReceipts.size > 32) this.noteReceipts.delete([...this.noteReceipts.keys()][0]);
+    this.view?.webview.postMessage({ type: "noteResult", ...result });
+  }
+
+  /** @param {any} message @param {string} reason */
+  rejectNote(message, reason) {
+    const { chatId, knowledge: handle } = message;
+    if (this.knowledge.pending.get(chatId)?.chip.id === handle) this.knowledge.pending.delete(chatId);
+    this.noteResult(chatId, handle, false);
+    vscode.window.showWarningMessage(reason + " Nothing was sent with this note. The note was removed from the draft. Review it and press Send again.");
+    this.post();
+  }
+
   async send(message, /** @type {"plan" | "review" | undefined} */ coordinate = undefined) {
-    // From a command (the editor's menu), not the panel: the chat is brought up to date here too.
-    // Deleted in another window meanwhile: what's being sent starts a chat of its own, not whichever chat is next.
-    if (this.syncChat() === "gone") { this.chat = Engine.newChat(); this.useChat(this.chat); }
+    // Both composer and editor commands arrive here. On cross-window deletion
+    // keep unsent work in a fresh draft, away from any neighboring conversation.
+    const pending = this.knowledge.pending.has(this.chat.id);
+    const recover = message.type === "send" && (!message.chatId || message.chatId === this.chat.id);
+    if (this.syncChat(recover) === "gone") {
+      if (message.type === "send" || pending) {
+        const target = recover ? this.chat.id : message.chatId;
+        if (message.knowledge) this.noteResult(message.chatId, message.knowledge, false, target);
+        this.post();
+        if (message.type === "send" && !message.knowledge && message.text)
+          this.view?.webview.postMessage({ type: "restore", chatId: target, text: message.text, prepend: true });
+        if (!pending) vscode.window.showWarningMessage("That chat was deleted elsewhere. Nothing was sent. Review the draft before sending.");
+        return;
+      }
+      this.chat = Engine.newChat(); this.useChat(this.chat);
+    }
     const chat = this.chat;
     const active = this.runs.get(chat.id) ?? null;
     const restoreText = () => String(message.typed || message.text || "").trim();
+    if (message.noteSteer && (!active || chat.id !== message.chatId || active.noteSteerId !== message.noteSteer ||
+        (active.note && !active.note.sent))) {
+      vscode.window.showWarningMessage("The reply changed. Nothing was queued. Check the message and send again.");
+      this.view?.webview.postMessage({ type: "restore", text: restoreText(), chatId: message.chatId, prepend: true });
+      return;
+    }
+    // The only bridge from private notes to normal chat history. Always inline,
+    // never a path grant, saved paste, automatic attachment or editable draft.
+    let knowledge;
+    if (message.type === "send" && message.knowledge) {
+      try {
+        knowledge = this.knowledge.forSend(message.chatId, message.knowledge);
+        const used = [...this.inlineAttachments()].reduce((total, a) => total + a.text.length, 0);
+        if (this.attachments.length >= MAX_ATTACHMENTS || used + knowledge.text.length > this.inlineLimit())
+          throw new KnowledgeError("Remove an attachment to make room for the project note. Notes can only go inline.");
+      } catch (error) {
+        this.rejectNote(message, knowledgeWarning(error));
+        return;
+      }
+    }
     if (this.folderMissing(chat)) {
+      if (knowledge) return this.rejectNote(message, "The working folder is missing.");
       const typed = restoreText();
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
       return;
@@ -3531,6 +3619,7 @@ class SolderPanel {
     this.useChat(chat);
     // Images can't go to an Assist model: nothing is sent, and your words go back in the box.
     if (!active && this.attachments.some((a) => a.kind === "image") && this.onAssistModel(chat)) {
+      if (knowledge) return this.rejectNote(message, IMAGES_NEED_TOOLS);
       vscode.window.showInformationMessage(`${IMAGES_NEED_TOOLS} Or remove the image to send the rest.`);
       const typed = restoreText();
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
@@ -3545,12 +3634,13 @@ class SolderPanel {
       this.attachments = this.attachments.filter((a) => a.kind !== "image");
     }
     const attached = this.attachmentParts();
+    if (knowledge) attached.push({ chip: knowledge.label, block: CONTEXT.pasted(1, knowledge.text, fenceFor(knowledge.text)) });
     // Something attached and nothing typed: it still goes, with a line saying so.
     const text = String(message.text || "").trim() || (attached.length ? CONTEXT.attachedOnly : "");
     if (!text) return;
     // Sent by its path: from here this chat's task may read it without asking.
     const extraAttached = this.attachments.filter((a) => a.kind === "path" && a.full).map((a) => String(a.full).toLowerCase());
-    if (!coordinate) for (const full of extraAttached) this.tools.attached.add(full);
+    if (!coordinate && !knowledge) for (const full of extraAttached) this.tools.attached.add(full);
     if (active) {
       for (const full of extraAttached) active.tools.attached.add(full);
       // Busy: it goes with the next step, with what the box's chips hold (the selection, or the open file), as it
@@ -3608,22 +3698,34 @@ class SolderPanel {
     }
     const run = this.beginRun(chat, { readOnly: !!message.readOnlyTurn, extraAttached });
     if (!run) {
+      if (knowledge) return this.rejectNote(message, "The request could not start.");
       const typed = restoreText();
       if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
       return;
     }
     if (coordinate) for (const full of extraAttached) this.tools.attached.add(full);
-    chat.notes = [];
-    const kept = this.attachments;
-    this.attachments = [];
+    if (!knowledge) chat.notes = [];
+    const kept = this.attachments.slice();
+    if (knowledge) run.note = new KnowledgeSend(this, run, message, knowledge);
+    else this.attachments = [];
     this.errors.delete(chat.id);
-    this.executeRun(run, () => run.engine.ask(chat, text, { context, chips, attachments: kept,
+    this.executeRun(run, () => run.engine.ask(run.note?.chat || chat, text, { context, chips, attachments: kept,
       ...(coordinate ? { coordinate } : {}),
+      ...(knowledge ? { personalNote: true } : {}),
       ...(scratch ? { scratch } : {}),
       ...(message.typed ? { typed: String(message.typed) } : {}),
       ...(message.readOnlyTurn ? { readOnlyTurn: true } : {}),
       ...(message.turnEffort ? { effort: String(message.turnEffort) } : {}),
-      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) })).catch(() => {});
+      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) })).catch(() => {}).finally(() => {
+        if (!run.note || run.note.sent) return;
+        this.errors.delete(chat.id);
+        if (this.chat === chat && this.syncChat(true) === "gone") {
+          this.noteResult(chat.id, message.knowledge, false, this.chat.id);
+          this.post();
+          return;
+        }
+        this.rejectNote(message, "The request stopped or its context changed.");
+      });
   }
 
   /** The selected text as context for the model, and its chip ("cart.js:12–18"), or null with nothing selected. @param {vscode.TextEditor} editor */
@@ -4163,6 +4265,7 @@ class SolderPanel {
       ? this.cacheDiscount.state.share : 0;
     const cacheSaved = discountShare && u.cached > 0 ? Math.round(u.cached * discountShare) : 0;
     const compThrough = Number(chat.compaction?.through) || 0;
+    if (this._postedChatId && this._postedChatId !== chat.id) this.noteView++;
     if (this._postedChatId !== chat.id || this._postedCompThrough !== compThrough) {
       this._postedChatId = chat.id;
       this._postedCompThrough = compThrough;
@@ -4178,6 +4281,7 @@ class SolderPanel {
     }
     const run = this.runs.get(chat.id) ?? null;
     const itemsHidden = itemsPayload ? itemsPayload.hidden : (this._postedItems?.hidden ?? 0);
+    const noteChip = this.knowledge.pending.get(chat.id)?.chip;
     this.view.webview.postMessage({
       type: "state",
       chat: { id: chat.id, title: chat.title, ...(itemsPayload ? { items: itemsPayload.slice } : {}), itemsHidden, itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
@@ -4199,6 +4303,8 @@ class SolderPanel {
       effort: effortOf(settings.effortLocked ? settings.effort : chat.effort || settings.effort),
       locks: { model: settings.modelLocked, effort: settings.effortLocked, endpoint: policy.locked("endpoint") },
       busy: !!run,
+      noteRun: noteChip && run ? run.noteSteerId : "",
+      noteReceipts: [...this.noteReceipts.values()],
       elsewhere: this.elsewhere(),
       folder: this.chat.folder || "",
       workspaceName: (vscode.workspace.workspaceFolders || []).map((folder) => folder.name).join(" + "),
@@ -4221,13 +4327,13 @@ class SolderPanel {
       readOnly: readOnly(), readOnlyLocked: policy.locked("readOnly"),
       // Each chip says what it will cost: about how many tokens when it goes whole (sent again with every step of
       // the task), or that it goes by its path, for the model to read the lines it needs.
-      attachments: ((whole) => this.attachments.map((a) => a.kind === "image"
+      attachments: [...(noteChip ? [noteChip] : []), ...((whole) => this.attachments.map((a) => a.kind === "image"
         ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, later: IMAGE_TOKENS_LOW, byPath: false }
         : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", preview: a.kind === "preview", failed: !!a.failed,
           peek: (a.kind === "terminal" || a.kind === "preview") && a.errorSummary
             ? `${a.errorSummary}\n${String(a.text || "").split("\n").slice(0, 4).join("\n")}`.slice(0, 400)
             : (a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400)),
-          tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments()),
+          tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments())],
       localhostUrl: this.activeServer?.url ? { url: this.activeServer.url, label: this.activeServer.label } : null,
       lastTerminal: this.lastTerminal ? {
         label: terminalLabel({ command: this.lastTerminal.command, exitCode: this.lastTerminal.exitCode, lines: this.lastTerminal.lines }),

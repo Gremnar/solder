@@ -97,6 +97,70 @@ function workspace(/** @type {string} */ name) {
 }
 const chat = { id: "c1" };
 
+test("only the root closes the shared docs database, once, with no lazy reopen", async () => {
+  const { tools, done } = workspace("close");
+  try {
+    const child = tools.forChat();
+    const index = /** @type {any} */ (child.docsIndex());
+    assert.ok(index);
+    index.count();
+    let closes = 0;
+    const close = index.close.bind(index);
+    index.close = () => { closes++; close(); };
+    child.dispose();
+    assert.ok(index.db);
+    tools.dispose();
+    tools.dispose();
+    await child.refreshDocs();
+    assert.equal(child.docsIndex(), null);
+    assert.equal(index.db, null);
+    assert.equal(closes, 1);
+  } finally { done(); }
+});
+
+test("disposal aborts active indexing, drains a reader and suppresses queued refreshes", async () => {
+  const { tools, top, done } = workspace("drain");
+  const owner = /** @type {any} */ (tools);
+  const api = /** @type {any} */ (vscodeStub);
+  const oldWindow = api.window, oldLocation = api.ProgressLocation;
+  const indexing = Promise.withResolvers(), reading = Promise.withResolvers();
+  let closes = 0, starts = 0;
+  try {
+    api.ProgressLocation = { Window: 1 };
+    api.window = { withProgress: async (/** @type {any} */ _, /** @type {any} */ fn) => fn() };
+    owner.docsFolders = () => [{ path: top }];
+    owner.semantic = () => "";
+    owner._docs = {
+      active: null, count: () => 0, setRoots() {}, walkedAt: () => 0,
+      close: () => { closes++; }, search: () => reading.promise,
+      refresh() { starts++; return this.active = indexing.promise; },
+    };
+    const work = tools.refreshDocs();
+    const signal = owner._docsRun.controller.signal;
+    const child = tools.forChat();
+    await child.refreshDocs();
+    assert.ok(owner._docsAgain);
+    const search = child.searchDocs("term", new AbortController().signal);
+    tools.dispose();
+    tools.dispose();
+    assert.ok(signal.aborted);
+    indexing.resolve({});
+    await work;
+    assert.equal(closes, 0);
+    reading.resolve([]);
+    await assert.rejects(search, { name: "AbortError" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(closes, 1);
+    assert.equal(starts, 1);
+    assert.equal(owner._docsAgain, false);
+    assert.equal(owner._docsReaders.size, 0);
+  } finally {
+    api.window = oldWindow;
+    api.ProgressLocation = oldLocation;
+    done();
+  }
+});
+
 test("write_file to an open file changed on disk unnoticed: the disk's text is what's backed up and compared", async () => {
   const { top, tools, backups, done } = workspace("stale");
   try {
