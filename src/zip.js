@@ -68,12 +68,16 @@ async function writeAll(handle, buf) {
  * never put in it. Stopped (the signal), it throws, and a zip already there by that name is left as it was.
  * @param {string} target the zip to write (written beside itself first, then renamed, so a half-made zip never has its name)
  * @param {{name: string, file?: string, data?: Buffer, unread?: boolean}[]} entries
- * @param {{signal?: AbortSignal, onEntry?: (done: number, of: number) => void}} [options]
+ * @param {{signal?: AbortSignal, onEntry?: (done: number, of: number) => void,
+ *   guard?: Awaited<ReturnType<typeof import("./export-guard.js").exportGuard>>}} [options]
  * @returns {Promise<{files: number, bytes: number, skipped: string[]}>} bytes: the zip's size
  */
 async function writeZip(target, entries, options = {}) {
-  entries = entries.filter((entry) => !entry.file || !isZipOutput(entry.file, target));
+  const guard = options.guard;
+  entries = entries.filter((entry) => !entry.file || (!isZipOutput(entry.file, target) &&
+    (!guard || !isZipOutput(guard.sourcePath(entry.file), guard.output))));
   if (entries.length > MAX_ENTRIES) throw new Error(`That's ${entries.length.toLocaleString("en-US")} files: more than one zip file can hold (65,535).`);
+  if (guard) { await guard.validate(); target = guard.output; }
   if (options.signal?.aborted) throw new Error("Stopped.");
   const temporary = `${target}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.part`;
   const out = await fs.promises.open(temporary, "wx");
@@ -94,6 +98,7 @@ async function writeZip(target, entries, options = {}) {
       let when = new Date();
       try {
         if (entry.data) data = entry.data;
+        else if (guard) ({ data, when } = await guard.read(String(entry.file), MAX_BYTES));
         else {
           const stat = await fs.promises.stat(String(entry.file));
           if (stat.size > MAX_BYTES) throw new Error("over 4 GB");
@@ -148,6 +153,7 @@ async function writeZip(target, entries, options = {}) {
     end.writeUInt32LE(offset, 16);
     await writeAll(out, Buffer.concat([directory, end]));
     await out.close();
+    if (guard) await guard.validate();
     if (options.signal?.aborted) throw new Error("Stopped.");
     await fs.promises.rename(temporary, target);
     return { files, bytes: offset + directory.length + 22, skipped };
@@ -175,7 +181,8 @@ function isZipOutput(file, target) {
  * A folder inside that can't be listed is an entry marked `unread` (writeZip names it among those left out); the
  * folder itself not listed is an error, and so is being stopped (the signal), rather than a list that's short.
  * @param {string} folder @param {string} prefix the name inside the zip for the folder itself ("" for none)
- * @param {{skip?: (name: string, full: string) => boolean, limit?: number, signal?: AbortSignal}} [options]
+ * @param {{skip?: (name: string, full: string) => boolean, limit?: number, signal?: AbortSignal,
+ *   exclude?: (at: string) => Promise<boolean>}} [options]
  * @returns {Promise<{entries: {name: string, file: string, unread?: boolean}[], tooMany: boolean}>} in name order
  */
 async function filesUnder(folder, prefix, options = {}) {
@@ -187,7 +194,10 @@ async function filesUnder(folder, prefix, options = {}) {
   const walk = async (at, inside) => {
     if (tooMany || options.signal?.aborted) return;
     let listed;
-    try { listed = await fs.promises.readdir(at, { withFileTypes: true }); } catch (error) {
+    try {
+      if (options.exclude && await options.exclude(at)) return;
+      listed = await fs.promises.readdir(at, { withFileTypes: true });
+    } catch (error) {
       if (at === folder) throw new Error(`The folder ${folder} couldn't be read (${/** @type {any} */ (error)?.code || "an error"}).`);
       if (inside) entries.push({ name: inside, file: at, unread: true });
       return;

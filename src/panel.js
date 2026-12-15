@@ -12,6 +12,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
+const { exportGuard } = require("./export-guard.js");
 const { bracesBalance } = require("./paste.js");
 const { stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
 const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel, previewChipLabel, formatPreviewErrors } = require("./preview.js");
@@ -1836,7 +1837,7 @@ class SolderPanel {
     }
     if (what === "all" && !given) {
       const sure = await vscode.window.showWarningMessage(`Export the whole folder of "${name}"?`, { modal: true,
-        detail: "Every file in it goes in the zip, so check it holds nothing you wouldn't hand over: keys, passwords, data. Only git's history and node_modules are left out." }, "Export");
+        detail: "Check for keys, passwords and private data before sharing. The ZIP skips Git history, node_modules, links and Solder's private storage." }, "Export");
       if (sure !== "Export") return null;
     }
     const safe = name.replace(/[\\/:*?"<>|]/g, "_").trim() || "project";
@@ -1847,15 +1848,20 @@ class SolderPanel {
       const done = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Solder: exporting "${name}"`, cancellable: true }, async (progress, token) => {
         const controller = new AbortController();
         token.onCancellationRequested(() => controller.abort());
-        const listed = await exportEntries(folder, what, this.ruleNames(), { limit: 20_000, signal: controller.signal });
-        if (listed.tooMany) throw new Error("There are more than 20,000 files in it. Zip the folder with Windows instead, or export the project's own files.");
+        const storage = this.context.globalStorageUri.fsPath;
+        const scratch = this.tools.scratchRoot?.();
+        const guard = await exportGuard(folder, target, storage, {
+          ...(this.context.storageUri ? { workspace: this.context.storageUri.fsPath } : {}),
+          ...(scratch && scratch !== path.join(storage, "scratch") ? { scratch } : {}),
+        });
+        const listed = await exportEntries(folder, what, this.ruleNames(), { limit: 20_000, signal: controller.signal, exclude: guard.exclude });
+        if (listed.tooMany) throw new Error("This folder exceeds the limit of 20,000 files. Export the project's own files or choose a smaller project.");
         // Never the zip itself (or one being written), should it be saved inside the folder: writeZip leaves those
         // out by their exact names (a file beside it whose name starts the same, such as its checksum, goes in).
-        const entries = this.knowledge.store.exportable(listed.entries);
-        return writeZip(target, entries, { signal: controller.signal, onEntry: (at, of) => { if (at % 50 === 0 || at === of) progress.report({ message: `${at.toLocaleString("en-US")} of ${of.toLocaleString("en-US")} files` }); } });
+        return writeZip(target, listed.entries, { guard, signal: controller.signal, onEntry: (at, of) => { if (at % 50 === 0 || at === of) progress.report({ message: `${at.toLocaleString("en-US")} of ${of.toLocaleString("en-US")} files` }); } });
       });
       this.projectNotice(`Exported ${done.files.toLocaleString("en-US")} file${done.files === 1 ? "" : "s"} to ${path.basename(target)}.` +
-        (done.skipped.length ? ` ${done.skipped.length} couldn't be read and ${done.skipped.length === 1 ? "was" : "were"} left out.` : ""), "ok");
+        (done.skipped.length ? ` Left out ${done.skipped.length} linked or unreadable ${done.skipped.length === 1 ? "item" : "items"}.` : ""), "ok");
       if (!to) vscode.window.showInformationMessage(`Solder: exported "${name}" to ${target}.`, "Show in file explorer")
         .then((pick) => { if (pick) vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(target)); });
       return done;
