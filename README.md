@@ -119,6 +119,16 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 
 <p><img src="media/screenshots/slash-commands.png" width="380" alt="Typing / in the box: the list of slash commands"> <img src="media/screenshots/chats-menu.png" width="380" alt="The chats list, grouped by project and then by age with pinned chats first, and the right-click menu on a chat"></p>
 
+## Inspecting a saved page
+
+For text alone, select a passage in Live Preview and choose **Add preview selection to Solder draft**. In Static Preview, use **Add selection to draft** for a marked area, a passage from **Page text** or both. The status says when text is included. Close **Page text** to leave the passage out. Review the chip before sending.
+
+1. Save a self-contained HTML or SVG file and choose **Open Static Preview for visual inspection** from its editor or the camera on Live Preview. Check the 1024 × 768 canvas. It can differ from the running page.
+2. Choose **Inspect with Solder** and confirm the image-capable Tool model. Describe what to check, then press **Send**. This shares the entire image even if you marked an area. Use `/plan` or `/review` for a read-only inspection. Remove images before `/coordinate`.
+3. Solder can send up to three new views after batches of saved changes to that file during this turn. Each request can bill for earlier views again. Check the latest edit yourself if the limit is reached. Stop or close Static Preview to end inspection. To recheck later, inspect the saved file again and send a new request.
+
+Use UTF-8 files up to 512 KB under a trusted local workspace or this chat's scratch folder. Open the file by its full path without links or Windows short names. Each PNG must fit in 1 MB. Scripts, linked resources, embedded images, live servers and interactive states are unsupported. Preview pixels stay in memory for the inspection. Chat history retains labels and any sent text or coordinates. Resume and Edit cannot replay those pixels. Ordinary image attachments remain in local storage.
+
 ## What it can do
 
 Solder has ten tools, and no shell. It never runs commands: when something needs building or testing, it says what to run, and you run it.

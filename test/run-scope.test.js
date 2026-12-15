@@ -316,6 +316,7 @@ test("the panel budgets only deliberate context and hands the full Undo history 
   panel.scratchNoteFor = () => "parent-scratch";
   panel.errors = new Map();
   panel.knowledge = { pending: new Map() };
+  panel.preview = {};
   const ask = t.mock.fn();
   panel.beginRun = () => ({ engine: { ask } });
   panel.executeRun = async (/** @type {any} */ _run, /** @type {Function} */ start) => start();
@@ -339,6 +340,7 @@ test("oversized selection and attachment restore the exact command, notes and at
   panel.runs.clear();
   panel.drafts = new Map();
   panel.knowledge = { pending: new Map() };
+  panel.preview = {};
   panel.useChat = () => {};
   panel.syncChat = () => {};
   panel.folderMissing = () => false;

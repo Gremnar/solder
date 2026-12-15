@@ -2,7 +2,7 @@
   "name": "solder",
   "displayName": "Solder",
   "description": "A lean coding agent in a side panel, for any OpenAI-compatible endpoint: models with tool calling, and models without it as Assist models. Organizations can enforce its settings with Group Policy or Intune.",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "publisher": "gremnar",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -64,6 +64,8 @@
       { "command": "solder.generateCommitMessage", "title": "Generate commit message", "category": "Solder", "icon": "$(sparkle)" },
       { "command": "solder.previewFile", "title": "Preview in Solder", "category": "Solder", "icon": "$(open-preview)" },
       { "command": "solder.preview.reload", "title": "Reload preview", "category": "Solder", "icon": "$(refresh)" },
+      { "command": "solder.preview.inspect", "title": "Open Static Preview for visual inspection", "category": "Solder", "icon": "$(device-camera)" },
+      { "command": "solder.preview.selection", "title": "Add preview selection to Solder draft", "category": "Solder", "icon": "$(add)" },
       { "command": "solder.preview.openSource", "title": "Open source file", "category": "Solder", "icon": "$(go-to-file)" },
       { "command": "solder.preview.openInBrowser", "title": "Open in Integrated Browser", "category": "Solder", "icon": "$(globe)" },
       { "command": "solder.preview.sendErrors", "title": "Attach preview errors to Solder", "category": "Solder", "icon": "$(warning)" }
@@ -75,13 +77,17 @@
     "menus": {
       "editor/context": [
         { "submenu": "solder.editor", "when": "editorHasSelection", "group": "1_solder@1" },
-        { "command": "solder.previewFile", "when": "resourceExtname =~ /^\\.(html?|svg|md|markdown)$/i", "group": "1_solder@2" }
+        { "command": "solder.previewFile", "when": "resourceExtname =~ /^\\.(html?|svg|md|markdown)$/i", "group": "1_solder@2" },
+        { "command": "solder.preview.inspect", "when": "resourceScheme == file && resourceExtname =~ /^\\.(html?|svg)$/i && isWorkspaceTrusted", "group": "1_solder@3" }
       ],
       "editor/title": [
         { "command": "solder.preview.sendErrors", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasErrors", "group": "navigation@1" },
-        { "command": "solder.preview.reload", "when": "activeWebviewPanelId == 'solder.preview'", "group": "navigation@2" },
-        { "command": "solder.preview.openSource", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasFile", "group": "navigation@3" },
-        { "command": "solder.preview.openInBrowser", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.hasIntegratedBrowser", "group": "navigation@4" }
+        { "command": "solder.preview.inspect", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.previewHasFile && isWorkspaceTrusted", "group": "navigation@2" },
+        { "command": "solder.preview.selection", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.previewHasFile && isWorkspaceTrusted", "group": "navigation@3" },
+        { "command": "solder.preview.inspect", "when": "resourceScheme == file && resourceExtname =~ /^\\.(html?|svg)$/i && isWorkspaceTrusted", "group": "1_solder" },
+        { "command": "solder.preview.reload", "when": "activeWebviewPanelId == 'solder.preview'", "group": "navigation@4" },
+        { "command": "solder.preview.openSource", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasFile", "group": "navigation@5" },
+        { "command": "solder.preview.openInBrowser", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.hasIntegratedBrowser", "group": "navigation@6" }
       ],
       "solder.editor": [
         { "command": "solder.explainSelection", "group": "1@1" },

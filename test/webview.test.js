@@ -222,6 +222,18 @@ test("footerHtml shows 'in context' only on the active lane after switching betw
   assert.doesNotMatch(assistWithCache, /87% cached/);
 });
 
+test("Preview chips describe single-turn sharing and inline-only selection limits", () => {
+  const image = { id: "view", label: "Static Preview", image: true, tokens: 1100 };
+  const preview = panel.attachmentChipHtml({ ...image, visual: true }, {});
+  assert.match(preview, /full image for this turn only/);
+  assert.doesNotMatch(preview, /low detail|later|NaN/);
+  assert.match(panel.attachmentChipHtml({ ...image, later: 90 }, {}), /sent at low detail/);
+  const selection = panel.attachmentChipHtml({ id: "part", label: "Selection", visual: true, overLimit: true }, {});
+  assert.match(selection, /over limit/);
+  assert.match(selection, /Remove a large attachment/);
+  assert.doesNotMatch(selection, /by path|Goes with your next message/);
+});
+
 test("composerBarHtml places working folder on the left and Fix/Explain actions on the right (keeping attachmentChipHtml focused on attachments)", () => {
   const errChip = { id: "t1", label: "Terminal · get-datee · exit 1 · 6 lines", terminal: true, failed: true, peek: "Command: get-datee", tokens: 90, byPath: false };
   // Attachment chip itself no longer duplicates Fix/Explain inline.
@@ -485,6 +497,49 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   onMessage({ data: { type: "noteResult", ...receipt, handle: "fourth", target: "fresh" } });
   onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "fresh" } }) });
   assert.equal(elements.get("input").value, "Reload me\nAnd this", "deletion redirects the rejected draft and type-ahead");
+  onMessage({ data: baseState({ busy: false, attachments: attached, visualIds: ["selection"] }) });
+  elements.get("input").value = " /coordinate --review labels ";
+  clickSend();
+  const command = posted.at(-1);
+  assert.equal(command.name, "coordinate");
+  assert.equal(command.knowledge, undefined);
+  assert.ok(command.draftId);
+  assert.deepEqual([...command.visualIds], ["selection"]);
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+  const result = { chatId: "c1", draftId: command.draftId, accepted: true };
+  onMessage({ data: baseState({ busy: false, draftReceipts: [result] }) });
+  assert.equal(elements.get("input").value, "", "accepted command stays settled across reload");
+  onMessage({ data: { type: "draftResult", ...result, accepted: false } });
+  assert.equal(elements.get("input").value, "");
+  elements.get("input").value = "/coordinate align";
+  clickSend();
+  const redirected = { type: "draftResult", chatId: "c1", target: "replacement", draftId: posted.at(-1).draftId, accepted: false };
+  elements.get("input").value = "typing";
+  onMessage({ data: { type: "noteResult", ...receipt, handle: "second", target: "replacement" } });
+  onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "replacement" } }) });
+  onMessage({ data: redirected });
+  onMessage({ data: redirected });
+  assert.equal(elements.get("input").value, "/coordinate align\n\ntyping");
+  assert.ok(!savedDraft.drafts.c1);
+  for (const accepted of [false, true]) {
+    elements.get("input").value = "  inspect  ";
+    clickSend();
+    const pending = posted.at(-1);
+    const count = posted.filter(m => m.type === "send").length;
+    elements.get("input").value = "new typing";
+    const outcome = { chatId: pending.chatId, draftId: pending.draftId, accepted };
+    const replay = baseState({ busy: false, chat: { ...baseState().chat, id: pending.chatId }, draftReceipts: [outcome] });
+    onMessage({ data: replay });
+    onMessage({ data: { type: "draftResult", ...outcome } });
+    assert.equal(elements.get("input").value, accepted ? "new typing" : "  inspect  \n\nnew typing");
+    assert.equal(posted.filter(m => m.type === "send").length, count, "replay never resends");
+    clickSend();
+    assert.equal(posted.filter(m => m.type === "send").length, count + 1);
+    const next = posted.at(-1);
+    onMessage({ data: replay });
+    assert.equal(elements.get("input").value, "", "late replay cannot settle a different Send");
+    onMessage({ data: { type: "draftResult", chatId: next.chatId, draftId: next.draftId, accepted: true } });
+  }
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {
@@ -701,6 +756,7 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   assert.equal(panel.visibleWindow(makeItems(42), 0).hidden, 0);
 
   // 2. Live panel runtime: omitted `items` skips transcript DOM writes, and lazy stepOutput updates expanded steps.
+  const compose = /** @type {any} */ ({});
   const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
   /** @type {Map<string, any>} */
   const elements = new Map();
@@ -731,7 +787,11 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
         remove(/** @type {string} */ c) { classes.delete(c); },
         contains(/** @type {string} */ c) { return classes.has(c); },
       },
-      setAttribute() {}, removeAttribute() {}, focus() {}, addEventListener() {},
+      setAttribute() {}, removeAttribute() {}, focus() {},
+      addEventListener(/** @type {string} */ name, /** @type {Function} */ fn) {
+        if (id === "send" && name === "click") compose.submit = fn;
+        if (id === "input" && name === "input") compose.change = fn;
+      },
       querySelectorAll: () => [], querySelector: () => null, closest: () => null, contains: () => false,
     };
     return new Proxy(bag, {
@@ -761,7 +821,8 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   let onMessage = null;
   const sandbox = /** @type {any} */ ({
     document: doc,
-    acquireVsCodeApi: () => ({ postMessage: (/** @type {any} */ m) => posted.push(m), getState: () => null, setState() {} }),
+    acquireVsCodeApi: () => ({ postMessage: (/** @type {any} */ m) => posted.push(m), getState: () => null,
+      setState(/** @type {any} */ value) { compose.saved = value; } }),
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
     console, performance: { now: () => 0 },
@@ -821,6 +882,62 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   assert.match(elements.get("transcript").innerHTML, /Loading…/);
   onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s1", output: "1\tconst x = 42;" } });
   assert.match(elements.get("transcript").innerHTML, /const x = 42;/, "delivered stepOutput renders inside expanded step");
+
+  // Run the actual composer and state handler. Rejected Send must survive a chat
+  // switch, typeahead, a webview state save and a late duplicate acknowledgement.
+  const other = { ...initialState, chat: { ...initialState.chat, id: "c10" } };
+  const box = elements.get("input");
+  for (const text of ["  /plan check this  ", "/review main", "unseen chip"]) {
+    const original = { ...initialState, visualIds: text.trim().startsWith("/") ? ["preview"] : [] };
+    onMessage({ data: original });
+    box.value = text;
+    compose.submit();
+    const request = posted.at(-1);
+    assert.equal(request.chatId, "c9");
+    assert.ok(request.draftId);
+    assert.equal(request.type, text.trim().startsWith("/") ? "command" : "send");
+    assert.deepEqual(Array.from(request.visualIds), original.visualIds);
+    assert.equal(compose.saved.draft, text);
+    assert.equal(box.value, "");
+    box.value = "later typing";
+    compose.change();
+    const both = text + "\n\nlater typing";
+    assert.equal(compose.saved.draft, both);
+    onMessage({ data: other });
+    box.value = "other chat";
+    compose.change();
+    const result = { type: "draftResult", chatId: request.chatId, draftId: request.draftId, accepted: false };
+    onMessage({ data: result });
+    assert.equal(box.value, "other chat");
+    assert.equal(compose.saved.drafts.c9, both);
+    onMessage({ data: original });
+    assert.equal(box.value, both);
+    compose.submit();
+    const accepted = posted.at(-1);
+    box.value = "new input";
+    compose.change();
+    onMessage({ data: result });
+    onMessage({ data: { ...result, accepted: true, draftId: accepted.draftId } });
+    assert.equal(box.value, "new input");
+    assert.equal(compose.saved.draft, "new input");
+    assert.equal(compose.saved.drafts.c10, "other chat");
+  }
+  onMessage({ data: { type: "restore", chatId: "c10", text: "earlier" } });
+  assert.equal(box.value, "new input");
+  assert.equal(compose.saved.drafts.c10, "earlier\n\nother chat");
+  const edit = { type: "editText", chatId: "c10", receipt: "edit1", text: "previous question" };
+  onMessage({ data: edit });
+  onMessage({ data: edit });
+  assert.equal(posted.at(-1).type, "draftReceived");
+  assert.equal(posted.at(-1).receipt, edit.receipt);
+  assert.equal(box.value, "new input");
+  onMessage({ data: other });
+  assert.equal(box.value, "previous question\n\nearlier\n\nother chat");
+  box.value = "typed during save";
+  compose.change();
+  onMessage({ data: { ...edit, receipt: "edit2", text: "edited" } });
+  assert.equal(box.value, "edited\n\ntyped during save");
+  assert.equal(compose.saved.draft, box.value);
 });
 
 test("live preview UX: HTML/SVG code blocks get Preview, localhost links route to Integrated Browser, composerBarHtml shows Preview errors & Open localhost", () => {

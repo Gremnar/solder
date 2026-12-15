@@ -59,12 +59,14 @@ exports.run = async function () {
     const settings = panel.settings.bind(panel);
     panel.settings = () => ({ ...settings(), model: "model-a", assistModels: [], toolModels: "" });
     panel.knowledgeRecipient = () => JSON.stringify({ model: "model-a", endpoint: "offline", assist: false });
-    panel.client = () => ({ endpoint: "offline", reply: async (/** @type {any} */ request) => {
+    const client1 = { endpoint: "offline", reply: async (/** @type {any} */ request) => {
+      request.beforeSend?.();
       request.beforeAttempt?.();
       request.onDispatch?.();
       asks.push(request.messages);
       return { content: "Done.", calls: [] };
-    } });
+    } };
+    panel.client = () => client1;
     const execute = panel.executeRun.bind(panel);
     let completed = Promise.resolve();
     panel.executeRun = (/** @type {any[]} */ ...args) => completed = execute(...args);

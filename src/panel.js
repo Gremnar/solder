@@ -17,6 +17,8 @@ const { bracesBalance } = require("./paste.js");
 const { stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
 const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel, previewChipLabel, formatPreviewErrors } = require("./preview.js");
 const { PreviewHost } = require("./preview-host.js");
+const { VisualPreview, visualRequest, selectionChip } = require("./visual-preview.js");
+const { routeKey, imageSupport, selected, STALE } = require("./visual.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { PathLock, RunRegistry } = require("./runs.js");
 const { SubagentPool, runSubagent, resolveSubagentScope } = require("./subagents.js");
@@ -205,7 +207,7 @@ class SolderPanel {
     this.view = null;
     /** @type {any} */
     this._chat = Engine.newChat();
-    /** @type {{id: string, name: string}[]} */
+    /** @type {{id: string, name: string, route?: string, vision?: boolean}[]} */
     this.models = [];
     this.modelsProblem = "";
     /** @type {{ on: boolean, pet: string, corner: boolean } | null} the pet as last set in this window (see pet()) */
@@ -390,6 +392,8 @@ class SolderPanel {
         const connChanged = ["endpoint", "modelsEndpoint", "embeddingsEndpoint", "maxOutputTokens", "quietMs"]
           .some((k) => event.affectsConfiguration(`solder.${k}`));
         const modelsChanged = connChanged || ["modelFilter", "modelNames"].some((k) => event.affectsConfiguration(`solder.${k}`));
+        if (modelsChanged || ["model", "toolModels", "assistModels", "scratchFolder"].some(k => event.affectsConfiguration(`solder.${k}`)))
+          this.preview.visual?.revoke();
         if (connChanged) { this._client = null; this.cacheDiscount = this._loadCacheDiscount(); }
         if (modelsChanged) this.refreshModels();
         else if (["readOnly", "model", "effort", "toolModels", "assistModels", "promptCaching", "compactAtTokens", "autoPreview"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
@@ -507,7 +511,7 @@ class SolderPanel {
 
   /** Whether `chatId` (defaulting to the displayed chat) currently has an active run. @param {string} [chatId] */
   isChatBusy(chatId = this.chat?.id) {
-    if (this.runs.has(chatId)) return true;
+    if (this.runs.has(chatId) || this.editing?.has(chatId)) return true;
     const chat = this.chat?.id === chatId ? this.chat : this.store?.held?.(chatId);
     return !!chat?.batchOwner && this.store.batchAlive(chat.batchOwner);
   }
@@ -566,6 +570,7 @@ class SolderPanel {
       request.beforeSend?.();
     };
     check();
+    if (run?.visual) request = visualRequest(this, run, client, request);
     const guarded = { ...request, beforeSend: () => {
       if (this.client() !== client) throw new Error(TEXTS.targetChanged);
       check();
@@ -589,7 +594,7 @@ class SolderPanel {
    * @param {any} chat @param {{model?: string, counted?: boolean, interactive?: boolean, readOnly?: boolean, tools?: WorkspaceTools, extraAttached?: Iterable<string>}} [opts]
    */
   beginRun(chat, opts = {}) {
-    if (!chat?.id || this.runs.has(chat.id)) return null;
+    if (!chat?.id || this.runs.has(chat.id) || this.editing?.has(chat.id)) return null;
     if (chat.batchOwner && this.store.batchAlive(chat.batchOwner)) {
       vscode.window.showInformationMessage("Another window is still working on this batch.");
       return null;
@@ -625,6 +630,8 @@ class SolderPanel {
     try {
       return await fn(run);
     } finally {
+      run.visual?.finish();
+      if (run.chat?.messages.length) this.draftChats?.delete(run.id);
       this.runs.delete(run.id, run);
       if (this.chat?.id === run.id) this._clearLiveTimer();
       // Wait for Send's rejection handler to recover drafts and reconcile
@@ -770,13 +777,18 @@ class SolderPanel {
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       updateTitle: async (/** @type {string} */ id, /** @type {(chat: any, current: () => boolean) => Promise<void>} */ apply) => {
-        let note = this.runs.get(id)?.note;
-        while (note && !note.sent) {
-          await note.outcome;
-          note = this.runs.get(id)?.note;
+        // A title checkpoint would invalidate the disk check on the next frame.
+        // Keep it outside the whole inspection, including cooldowns and retries.
+        let active = this.runs.get(id);
+        while (active) {
+          const wait = active.visual ? active.completion : active.note && !active.note.sent && active.note.outcome;
+          if (!wait) break;
+          await wait;
+          active = this.runs.get(id);
         }
         const target = this.chatById(id);
         if (!target) return;
+        const note = active?.note;
         const saved = apply(target, () => this.store.held(id) === target);
         if (note?.chat === target) note.titleSave = saved;
         await saved;
@@ -836,7 +848,7 @@ class SolderPanel {
                 bySolder: true,
                 shown,
                 roots: this.previewRootsFor(res.change.path, run?.id),
-                autoOpen: autoPreview() && isFocused,
+                autoOpen: autoPreview() && isFocused && !run?.visual,
               }).catch(() => false),
               new Promise((resolve) => { timer = setTimeout(() => resolve(false), 1500); timer.unref?.(); }),
             ]);
@@ -865,7 +877,12 @@ class SolderPanel {
       settleEdits: (/** @type {string} */ group) => tools.settleEdits(group),
       needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args),
       save: (/** @type {any} */ chat) => run?.note ? run.note.save(chat) : this.store.save(chat),
-      imageUrl: (/** @type {any} */ image) => imageUrl(this.imagesFolder(), image?.file),
+      get inspectChanges() { return run?.visual?.inspectChanges.bind(run.visual); },
+      imageUrl: (/** @type {any} */ image) => {
+        if (image?.visual) return run?.visual?.urls.get(image) ?? null;
+        if (image && Object.hasOwn(image, "route")) return null; // superseded prototype references
+        return imageUrl(this.imagesFolder(), image?.file);
+      },
     };
   }
 
@@ -1316,6 +1333,35 @@ class SolderPanel {
     });
   }
 
+  /** @param {string} full */
+  openVisualPreview(full) {
+    try {
+      if (!full || this.isChatBusy()) throw new Error("Open a saved HTML or SVG file with an idle chat first.");
+      this.preview.openVisual(new VisualPreview(this, full, attachmentId, MAX_ATTACHMENTS));
+    } catch (error) { vscode.window.showWarningMessage(/** @type {Error} */ (error).message); }
+  }
+
+  /** Live Preview text only. No image capability or capture permission is conferred. */
+  async addPreviewSelection() {
+    try {
+      const full = this.preview.currentFile();
+      if (!full || this.isChatBusy()) throw new Error("Select text in a local HTML or SVG preview with an idle chat.");
+      const local = new VisualPreview(this, full, attachmentId, MAX_ATTACHMENTS);
+      const { hash } = local.source(true);
+      const scope = local.scope();
+      if (hash !== this.preview.renderedHash) throw new Error(STALE);
+      const result = await this.preview.selection();
+      const text = selected(result);
+      if (!result || !text) throw new Error("Select text in Live Preview first.");
+      await vscode.commands.executeCommand("solder.chat.focus");
+      if (!result.current() || local.source(true).hash !== hash || scope !== local.scope() || this.isChatBusy()) throw new Error(STALE);
+      if (this.attachments.length >= MAX_ATTACHMENTS) throw new Error("Remove an attachment first.");
+      this.attachments.push(selectionChip(attachmentId(), local.shown, text));
+      this.post();
+      this.focusInput();
+    } catch (error) { vscode.window.showWarningMessage(/** @type {Error} */ (error).message); }
+  }
+
   /**
    * Attach captured Live Preview JS/console errors as a removable chip above the composer (at most one preview chip).
    * @param {{full: string, shown: string, errors: any[]}} info @param {{auto?: boolean}} [options]
@@ -1454,6 +1500,7 @@ class SolderPanel {
     const typed = removeTurn(chat, index, edit);
     if (typed === null) return;
     (this.editing ??= new Set()).add(chat.id);
+    this.preview.visual?.revoke();
     // Reserve the space in place. A picker opened before Edit holds this array,
     // and must see the same count, files and byte limit while the save settles.
     for (const a of back) if (a.kind === "image") (this.reservedImages ??= new WeakSet()).add(a);
@@ -1489,7 +1536,7 @@ class SolderPanel {
 
   /** Plan the merge before touching history. The newer draft wins ties. @param {any} message */
   editAttachments(message) {
-    const draft = this.attachments;
+    const draft = this.attachments.filter(a => !(a.visual && a.kind === "image"));
     // Confirm both retained and returning images against disk. A warm URL or
     // stale byte count must not authorize deleting the original turn.
     let left = MAX_MESSAGE_IMAGE_BYTES;
@@ -1509,7 +1556,7 @@ class SolderPanel {
     /** @type {any[]} */
     const back = [];
     for (const a of Array.isArray(message.meta?.attachments) ? message.meta.attachments : []) {
-      if (!a || (a.kind === "image" && this.onAssistModel())) continue;
+      if (!a || a.visual || (a.kind === "image" && (Object.hasOwn(a, "route") || this.onAssistModel()))) continue;
       const key = attachmentKey(a);
       if (key && seen.has(key)) continue;
       seen.add(key);
@@ -1548,6 +1595,16 @@ class SolderPanel {
 
   replayDraftReplies() {
     if (this.view) for (const reply of this.draftReplies?.values() || []) void this.tryPost(this.view, reply);
+  }
+
+  forgetDraft(id) {
+    this.knowledge.pending.delete(id);
+    this.drafts.delete(id);
+    this.draftChats?.delete(id);
+    this.composerDrafts?.delete(id);
+    for (const [receipt, reply] of this.draftReplies || []) {
+      if (reply.chatId === id || reply.target === id) this.draftReplies.delete(receipt);
+    }
   }
 
   // ------------------------------------------------------------------ projects --
@@ -1591,6 +1648,7 @@ class SolderPanel {
    * shown, when nothing runs). An organization that sets the skills leaves no room for a project's. @param {any} chat
    */
   useChat(chat) {
+    if (this.preview?.visual && this.preview.visual.chat !== this.chat) this.preview.close();
     // Active tasks hold their own isolated `WorkspaceTools` clone created by `toolsFor(chat)`, so the root `this.tools`
     // can safely follow whichever chat is open in the panel without moving files out from under a running task.
     this.tools.useFolder(this.folderOf(chat));
@@ -2182,6 +2240,10 @@ class SolderPanel {
    * @param {string} data a data URL @param {string} [name]
    */
   attachImage(data, name = "Pasted image") {
+    if (this.attachments.some(a => a.visual && a.kind === "image")) {
+      vscode.window.showInformationMessage("Remove the inspection before attaching another image.");
+      return;
+    }
     if (this.onAssistModel()) { vscode.window.showInformationMessage(IMAGES_NEED_TOOLS); return; }
     if (this.attachments.length >= MAX_ATTACHMENTS) { vscode.window.showInformationMessage(`Up to ${MAX_ATTACHMENTS} things can go with one message.`); return; }
     const bytes = fromDataUrl(data);
@@ -2235,6 +2297,7 @@ class SolderPanel {
       if (into.some((a) => !this.reservedImages?.has(a) && a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
       // A PNG or JPEG goes as an image, for a Tool model to see.
       if (IMAGE_FILE.test(name)) {
+        if (into.some(a => a.visual && a.kind === "image")) { refused.push("Remove the inspection before attaching another image."); continue; }
         if (this.onAssistModel()) { refused.push(`${name}: ${IMAGES_NEED_TOOLS_SHORT}`); continue; }
         try {
           const size = fs.statSync(full).size;
@@ -2280,6 +2343,7 @@ class SolderPanel {
   /** @param {string} id */
   removeAttachment(id) {
     if (this.knowledge.pending.get(this.chat.id)?.chip.id === id) this.knowledge.pending.delete(this.chat.id);
+    if (this.preview.visual?.grant?.id === id) this.preview.visual.revoke();
     this.attachments = this.attachments.filter((a) => a.id !== id);
     this.post();
   }
@@ -2289,6 +2353,7 @@ class SolderPanel {
     if (this.knowledge.pending.get(this.chat.id)?.chip.id === id) return this.knowledge.preview(id);
     const found = this.attachments.find((a) => a.id === id);
     if (!found) return;
+    if (found.visual && found.kind === "image") { this.preview.visual?.panel?.reveal(); return; }
     if (found.kind === "image") { await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(found.full), { preview: true }); return; }
     const document = found.text === undefined ? await vscode.workspace.openTextDocument(vscode.Uri.file(found.full))
       : await vscode.workspace.openTextDocument({ content: found.text });
@@ -2566,6 +2631,7 @@ class SolderPanel {
 
   /** The organisation's policy changed: the client, the models, the docs folders and what's shown follow it. */
   async policyChanged() {
+    this.preview.visual?.revoke();
     this._client = null;
     this.tools.refreshDocs();
     await this.refreshModels();
@@ -2628,7 +2694,11 @@ class SolderPanel {
       const config = solderSettings();
       // No gateway, or no key for one that needs it: that's setup to do, not a connection problem (a 401).
       if (!config.get("endpoint", "") || await this.setup.needed()) { if (!latest()) return this._modelsListing; this.models = []; this.modelsProblem = "setup"; this.post(); return; }
-      let ids = await this.client().models();
+      const client = this.client();
+      const support = new Map();
+      let ids = await client.models(undefined, (id, record) => {
+        support.set(id, imageSupport(record, support.get(id)));
+      });
       if (!latest()) return this._modelsListing;
       const filter = config.get("modelFilter", "");
       if (filter) {
@@ -2640,7 +2710,7 @@ class SolderPanel {
       }
       /** @type {Record<string, string>} */
       const names = config.get("modelNames", {});
-      this.models = ids.map((id) => ({ id, name: names[id] || id }));
+      this.models = ids.map((id) => ({ id, name: names[id] || id, vision: support.get(id), route: routeKey(client.endpoint, id) }));
     } catch (error) {
       if (!latest()) return this._modelsListing;
       this.models = [];
@@ -2803,7 +2873,7 @@ class SolderPanel {
         // Typed while it worked but never delivered: the next message (after a Stop, back into the box instead).
         if (event.send) { setImmediate(() => this.sendQueued(active.chat, event)); return; }
         this.post();
-        if (isViewed) this.view?.webview.postMessage({ type: "restore", text: event.text });
+        if (isViewed) this.view?.webview.postMessage({ type: "restore", chatId: active.id, text: event.text });
         return;
     }
     this.post();
@@ -2816,7 +2886,12 @@ class SolderPanel {
   redirectDraft(id, target) {
     const pending = this.knowledge.pending.get(id);
     this.knowledge.pending.delete(id);
+    // Selection text can be reviewed again. Inspection belongs only to its source.
+    if (this.preview?.visual?.chat?.id === id) this.preview.visual.revoke();
     const chips = this.drafts.get(id);
+    if (chips) for (let i = chips.length - 1; i >= 0; i--) {
+      if (chips[i].visual && chips[i].kind === "image") chips.splice(i, 1);
+    }
     if (chips) this.drafts.set(target.id, chips);
     this.drafts.delete(id);
     this.draftChats?.delete(id);
@@ -2854,6 +2929,7 @@ class SolderPanel {
     let how;
     try { how = this.store.refresh(this.chat); } catch { return "same"; }
     if (how === "same") return how;
+    this.preview.visual?.revoke();
     this._itemsGen++;
     if (how === "gone") {
       const gone = this.chat;
@@ -2967,8 +3043,8 @@ class SolderPanel {
   async receiveMessage(view, message) {
     if (this.view !== view) return;
     if (message.type === "send" || message.type === "command") {
-      const { type, text, name, arg, file, selection, editorVersion, draftId, chatId, knowledge, noteSteer } = message;
-      return this.onMessage({ type, text, name, arg, file, selection, editorVersion, draftId, chatId, knowledge, noteSteer,
+      const { type, text, name, arg, file, selection, editorVersion, draftId, chatId, knowledge, noteSteer, visualIds } = message;
+      return this.onMessage({ type, text, name, arg, file, selection, editorVersion, draftId, chatId, knowledge, noteSteer, visualIds,
         composer: message.composer || "" });
     }
     return this.onMessage(message);
@@ -3151,6 +3227,7 @@ class SolderPanel {
         // The chat this was asked in: a summary first can take a while, and another chat may be open by its end.
         if (!(await this.confirmSwitch(chat, target))) { this.post(); return; }
         if (this.isChatBusy(chat.id) || this.folderMissing(chat)) { this.post(); return; } // Resume is still there
+        if (chat === this.chat) this.preview.visual?.revoke();
         chat.model = target;
         await this.store.save(chat);
         const run = this.beginRun(chat, { model: target });
@@ -3187,7 +3264,7 @@ class SolderPanel {
         if (!run) return;
         const text = run.engine.unsteer(Number(message.index));
         this.post();
-        if (text && this.chat.id === run.id) this.view?.webview.postMessage({ type: "restore", text });
+        if (text && this.chat.id === run.id) this.view?.webview.postMessage({ type: "restore", chatId: run.id, text });
         return;
       }
       case "rename": {
@@ -3314,11 +3391,7 @@ class SolderPanel {
         }
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
-        this.drafts.delete(chat.id);
-        this.knowledge.pending.delete(chat.id);
-        this.draftChats?.delete(chat.id);
-        this.composerDrafts?.delete(chat.id);
-        for (const [id, reply] of this.draftReplies || []) if (reply.chatId === chat.id || reply.target === chat.id) this.draftReplies.delete(id);
+        this.forgetDraft(chat.id);
         this._removeAwayDone(chat.id);
         this.unreadChats.delete(chat.id);
         this.errors.delete(chat.id);
@@ -3341,6 +3414,7 @@ class SolderPanel {
         const chat = this.chat;
         if (!(await this.confirmSwitch(chat, id))) { this.post(); return; }
         if (this.isChatBusy(chat.id)) { this.post(); return; }
+        if (chat === this.chat && id !== chat.model) this.preview.visual?.revoke();
         chat.model = id;
         const err = this.errors.get(chat.id);
         if (err && err.switchTo?.model === id) this.errors.set(chat.id, { ...err, switchTo: null });
@@ -3439,6 +3513,14 @@ class SolderPanel {
   async command(name, arg, message = {}) {
     const info = (/** @type {string} */ text) => { vscode.window.showInformationMessage(text); };
     const busy = () => info(`Solder is working on a reply. /${name} can wait until it's done, or press Stop first.`);
+    // Only explicit composer submissions in the same chat can carry Preview chips.
+    // A fork or skill setup can switch context while it awaits user input.
+    const composer = message.draftId && message.chatId === this.chat.id;
+    const visual = message.visualIds?.length || this.attachments.some(a => a.visual);
+    if (composer && visual && JSON.stringify(message.visualIds) !== JSON.stringify(this.attachments.filter(a => a.visual).map(a => a.id)))
+      return info("The preview chips changed. Check your draft and send again.");
+    if (visual && (name === "skill" || (name === "review" && parseReviewArg(arg).fork)))
+      return info("Remove the preview chips first or send a message in this chat.");
     switch (name) {
       case "pet": {
         // /pet shows or hides it; a name picks one, "corner" gives or takes its corner, "on" and "off" say which.
@@ -3557,7 +3639,7 @@ class SolderPanel {
           restore();
           return info("Coordinated edits need a writable Tool chat with delegation enabled and a text request without images.");
         }
-        return this.send({ composer: message.composer, draftId: message.draftId, chatId: message.chatId,
+        return this.send({ composer: message.composer, draftId: message.draftId, chatId: message.chatId, visualIds: message.visualIds,
           text, typed, selection: !!message.selection, file: !!message.file }, review ? "review" : "plan");
       }
       case "plan": {
@@ -3570,7 +3652,7 @@ class SolderPanel {
         }
         const turnEffort = this.settings().cacheDiscount === "on" && !this.onAssistModel() ? "medium" : "";
         return this.send({
-          ...(message.draftId ? { composer: message.composer, draftId: message.draftId, chatId: message.chatId } : {}),
+          ...(message.draftId ? { composer: message.composer, draftId: message.draftId, chatId: message.chatId, visualIds: message.visualIds } : {}),
           text: arg ? WORKFLOWS.planTask(arg) : WORKFLOWS.planChat,
           typed: arg ? `/plan ${arg}` : "/plan",
           selection: !!message.selection,
@@ -3611,7 +3693,7 @@ class SolderPanel {
         if (!prompt) return;
         const turnEffort = this.settings().cacheDiscount === "on" && !this.onAssistModel() ? "medium" : "";
         return this.send({
-          ...(message.draftId ? { composer: message.composer, draftId: message.draftId, chatId: this.chat.id } : {}),
+          ...(message.draftId ? { composer: message.composer, draftId: message.draftId, chatId: this.chat.id, visualIds: message.visualIds } : {}),
           text: prompt,
           typed: arg ? `/review ${arg}` : "/review",
           selection: !!message.selection,
@@ -3707,11 +3789,7 @@ class SolderPanel {
         }
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
-        this.drafts.delete(chat.id);
-        this.knowledge.pending.delete(chat.id);
-        this.draftChats?.delete(chat.id);
-        this.composerDrafts?.delete(chat.id);
-        for (const [id, reply] of this.draftReplies || []) if (reply.chatId === chat.id || reply.target === chat.id) this.draftReplies.delete(id);
+        this.forgetDraft(chat.id);
         this._removeAwayDone(chat.id);
         this.unreadChats.delete(chat.id);
         this.errors.delete(chat.id);
@@ -3775,6 +3853,7 @@ class SolderPanel {
       if (curFull && projectKey(curFull) === oldKey) chat.folder = "";
     }
 
+    if (current) this.preview.visual?.revoke();
     if (chat.messages.length) await this.store.save(chat);
     if (current) this.useChat(this.chat);
     this.post();
@@ -3964,7 +4043,7 @@ class SolderPanel {
     if (active) { active.engine.steer(queued.text, { context: queued.context, chips: queued.chips }); this.post(); return; }
     const run = this.beginRun(target);
     if (!run) {
-      if (this.chat?.id === target.id && queued.text) this.view?.webview.postMessage({ type: "restore", text: queued.text });
+      if (this.chat?.id === target.id && queued.text) this.view?.webview.postMessage({ type: "restore", chatId: target.id, text: queued.text });
       return;
     }
     this.errors.delete(target.id);
@@ -4002,6 +4081,10 @@ class SolderPanel {
   }
 
   async send(message, /** @type {"plan" | "review" | undefined} */ coordinate = undefined) {
+    if (this.editing?.has(this.chat.id)) {
+      if (message.knowledge) this.rejectNote(message, "Wait for the message edit to finish first.");
+      return;
+    }
     // Both composer and editor commands arrive here. On cross-window deletion
     // keep unsent work in a fresh draft, away from any neighboring conversation.
     const pending = this.knowledge.pending.has(this.chat.id);
@@ -4021,6 +4104,12 @@ class SolderPanel {
     }
     const chat = this.chat;
     const active = this.runs.get(chat.id) ?? null;
+    // Modern composer sends keep their exact draft until draftResult. Legacy callers
+    // still need the older restore message and must never stage a visual implicitly.
+    if (message.chatId && message.chatId !== chat.id) {
+      if (message.knowledge) this.rejectNote(message, "The chat changed.");
+      return;
+    }
     const restoreText = () => message.draftId ? "" : String(message.typed || message.text || "").trim();
     if (message.noteSteer && (!active || chat.id !== message.chatId || active.noteSteerId !== message.noteSteer ||
         (active.note && !active.note.sent))) {
@@ -4042,10 +4131,31 @@ class SolderPanel {
         return;
       }
     }
+    const marked = this.attachments.filter(a => a.visual);
+    const inspection = marked.find(a => a.kind === "image");
+    const visual = this.preview.visual;
+    if (marked.length || message.visualIds?.length) {
+      try {
+        if (active || message.chatId !== chat.id || !vscode.workspace.isTrusted ||
+            JSON.stringify(message.visualIds) !== JSON.stringify(marked.map(a => a.id))) throw new Error(STALE);
+        const whole = this.inlineAttachments();
+        if (marked.some(a => a.kind !== "image" && !whole.has(a))) throw new Error("Remove a large attachment to include the preview selection.");
+        if (inspection) {
+          if (!visual || this.attachments.filter(a => a.kind === "image").length !== 1) throw new Error(STALE);
+          visual.validate(inspection);
+        }
+      } catch (error) {
+        if (knowledge) return this.rejectNote(message, /** @type {Error} */ (error).message);
+        vscode.window.showWarningMessage(/** @type {Error} */ (error).message);
+        if ((message.type === "send" || message.typed || message.visualIds?.length) && restoreText())
+          this.view?.webview.postMessage({ type: "restore", chatId: chat.id, text: restoreText() });
+        return;
+      }
+    }
     if (this.folderMissing(chat)) {
       if (knowledge) return this.rejectNote(message, "The working folder is missing.");
       const typed = restoreText();
-      if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
+      if (typed) this.view?.webview.postMessage({ type: "restore", chatId: chat.id, text: typed });
       return;
     }
     this.useChat(chat);
@@ -4054,7 +4164,7 @@ class SolderPanel {
       if (knowledge) return this.rejectNote(message, IMAGES_NEED_TOOLS);
       vscode.window.showInformationMessage(`${IMAGES_NEED_TOOLS} Or remove the image to send the rest.`);
       const typed = restoreText();
-      if (typed) this.view?.webview.postMessage({ type: "restore", text: typed });
+      if (typed) this.view?.webview.postMessage({ type: "restore", chatId: chat.id, text: typed });
       return;
     }
     // While it works, what you add goes with the next step, as text: an image waits above the box for your next message.
@@ -4138,7 +4248,8 @@ class SolderPanel {
       endpoint: String(solderSettings().get("endpoint", "") || "") };
     if (coordinate) for (const full of extraAttached) this.tools.attached.add(full);
     if (!knowledge) chat.notes = [];
-    const kept = this.attachments.slice();
+    const kept = this.attachments.filter(a => !a.visual);
+    const visualFrame = inspection ? visual?.start(run) : undefined;
     if (knowledge) run.note = new KnowledgeSend(this, run, message, knowledge);
     else this.attachments = [];
     this.errors.delete(chat.id);
@@ -4149,8 +4260,16 @@ class SolderPanel {
       ...(message.typed ? { typed: String(message.typed) } : {}),
       ...(message.readOnlyTurn ? { readOnlyTurn: true } : {}),
       ...(message.turnEffort ? { effort: String(message.turnEffort) } : {}),
-      images: images.map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) })).catch(() => {}).finally(() => {
+      visualFrame,
+      images: images.filter(a => !a.visual).map((a) => ({ file: a.file, name: a.name, mime: a.mime, width: a.width, height: a.height })) })).catch(() => {}).finally(() => {
         if (!run.note || run.note.sent) return;
+        // A started inspection spent its grant. Preserve text and any replacement
+        // attachments, but don't strand a dead image chip in the recovered draft.
+        if (inspection) {
+          const list = this.drafts.get(chat.id);
+          const index = list?.indexOf(inspection) ?? -1;
+          if (index >= 0) list?.splice(index, 1);
+        }
         this.errors.delete(chat.id);
         if (this.chat === chat && this.syncChat(true) === "gone") {
           this.noteResult(chat.id, message.knowledge, false, this.chat.id);
@@ -4260,7 +4379,8 @@ class SolderPanel {
       `This chat: ${this.chat.messages.length} messages, ${this.chat.usage.tokens} tokens, token ratio ${(this.chat.tokenRatio || 1).toFixed(2)}${this.chat.compaction ? ", compacted" : ""}`,
       "",
       // Numbers only, by kind: what the chat's tokens carried, so the biggest cost is plain.
-      ...tokenReport(this.chat, effective.system, effective.tools, { cacheDiscount: settings.cacheDiscount, discountShare }),
+      ...tokenReport(this.chat, effective.system, effective.tools, { cacheDiscount: settings.cacheDiscount, discountShare,
+        imageUrl: image => this.runs.get(this.chat.id)?.visual?.urls.get(image) ?? null }),
       "",
       "Recent log:",
       ...this.log.recent(200),
@@ -4799,13 +4919,16 @@ class SolderPanel {
       readOnly: readOnly(), readOnlyLocked: policy.locked("readOnly"),
       // Each chip says what it will cost: about how many tokens when it goes whole (sent again with every step of
       // the task), or that it goes by its path, for the model to read the lines it needs.
+      visualIds: this.attachments.filter(a => a.visual).map(a => a.id),
       attachments: [...(noteChip ? [noteChip] : []), ...((whole) => this.attachments.map((a) => a.kind === "image"
-        ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, later: IMAGE_TOKENS_LOW, byPath: false }
+        ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, byPath: false,
+          ...(a.visual ? { visual: true } : { later: IMAGE_TOKENS_LOW }) }
         : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", preview: a.kind === "preview", failed: !!a.failed,
           peek: (a.kind === "terminal" || a.kind === "preview") && a.errorSummary
             ? `${a.errorSummary}\n${String(a.text || "").split("\n").slice(0, 4).join("\n")}`.slice(0, 400)
             : (a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400)),
-          tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments())],
+          tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !a.visual && !whole.has(a),
+          ...(a.visual ? { visual: true, overLimit: !whole.has(a) } : {}) }))(this.inlineAttachments())],
       localhostUrl: this.activeServer?.url ? { url: this.activeServer.url, label: this.activeServer.label } : null,
       lastTerminal: this.lastTerminal ? {
         label: terminalLabel({ command: this.lastTerminal.command, exitCode: this.lastTerminal.exitCode, lines: this.lastTerminal.lines }),

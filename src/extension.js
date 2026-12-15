@@ -133,6 +133,11 @@ async function activate(context) {
       if (!ok) vscode.window.showInformationMessage("Solder Live Preview supports .html, .htm, .svg, and .md files.");
     }),
     vscode.commands.registerCommand("solder.preview.reload", () => { panel.preview.reload(); }),
+    vscode.commands.registerCommand("solder.preview.selection", () => panel.addPreviewSelection()),
+    vscode.commands.registerCommand("solder.preview.inspect", (/** @type {vscode.Uri | undefined} */ uri) => {
+      const target = uri?.scheme === "file" ? uri : vscode.window.activeTextEditor?.document.uri;
+      panel.openVisualPreview(target?.scheme === "file" ? target.fsPath : panel.preview.currentFile());
+    }),
     vscode.commands.registerCommand("solder.preview.openSource", () => panel.preview.openSource()),
     vscode.commands.registerCommand("solder.preview.openInBrowser", () => panel.preview.openCurrentInBrowser()),
     vscode.commands.registerCommand("solder.preview.sendErrors", () => panel.attachCurrentPreviewErrors()),

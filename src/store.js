@@ -494,6 +494,17 @@ class ChatStore {
     return this.cache.get(id) ?? null;
   }
 
+  /** Final consent check for a visual turn. A matching timestamp alone isn't sufficient,
+   * and an unavailable chat file can't authorize transport. @param {string} id */
+  atKnownRevision(id) {
+    if (this.removed.has(id) || this.saving.has(id)) return false;
+    const file = this.file(id);
+    const known = this.known.get(id);
+    if (!known?.hash) return stampOf(file) === "";
+    const text = this.text(id);
+    return text !== null && sha(text) === known.hash;
+  }
+
   /** Whether a chat's file isn't as this window last read or wrote it: changed, or deleted, by another. @param {string} id */
   changedElsewhere(id) {
     const file = this.file(id);

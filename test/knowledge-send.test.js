@@ -15,6 +15,8 @@ const { ProjectList, createProject } = require("../src/projects.js");
 const { GatewayClient, GatewayError } = require("../src/gateway.js");
 const { RunRegistry } = require("../src/runs.js");
 const { unzip } = require("../src/docs.js");
+const { png } = require("./png.js");
+const { routeKey } = require("../src/visual.js");
 
 const load = /** @type {any} */ (Module)._load;
 const base = "http://localhost/";
@@ -33,6 +35,7 @@ const api = /** @type {any} */ ({
   return request === "vscode" ? api : load.call(this, request, ...rest);
 };
 const { SolderPanel } = require("../src/panel.js");
+const { VisualPreview } = require("../src/visual-preview.js");
 /** @type {any} */ (Module)._load = load;
 
 const marker = "private-finding-725";
@@ -43,7 +46,7 @@ function receiptPanel() {
   const posted = /** @type {any[]} */ ([]);
   const panel = Object.assign(Object.create(SolderPanel.prototype), {
     chat, runs: new Map(), noteReceipts: new Map(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(),
-    draftReceipts: new Map(), submitting: new Set(),
+    draftReceipts: new Map(), submitting: new Set(), preview: {},
     view: { visible: true, webview: { postMessage(/** @type {any} */ m) { posted.push(m); return false; } } },
     knowledge: { pending: new Map() }, setup: {}, settingsScreen: {}, projects: { paths: () => [] },
     tools: { root: () => "synthetic", roots: () => ["synthetic"] }, models: [], _itemsCache: {}, settings: () => ({ model: "model-a", compactAt: 100000 }),
@@ -75,6 +78,26 @@ for (const sent of [false, true]) test("lost note result replays the current sta
   assert.deepEqual(posted[3], posted[0]);
 });
 
+for (const accepted of [false, true]) test("lost draft outcome unblocks Send without resubmission, accepted " + accepted, async t => {
+  const { panel, chatId, posted } = receiptPanel();
+  const delivery = t.mock.method(panel, "postReceipt");
+  const handle = t.mock.method(panel, "handleMessage", async () => accepted);
+  panel.view.webview.postMessage = (/** @type {any} */ m) => {
+    posted.push(m);
+    if (posted.length === 1) throw new Error("delivery failed");
+    return true;
+  };
+  const request = { type: "send", chatId, draftId: "draft", text: "inspect" };
+  await panel.onMessage(request);
+  await delivery.mock.calls[0].result;
+  assert.deepEqual(posted.map(m => m.type), ["draftResult", "state"]);
+  assert.deepEqual(posted[1].draftReceipts, [{ type: "draftResult", draftId: "draft", chatId, accepted }]);
+  assert.deepEqual(posted[1].submitting, []);
+  await panel.onMessage(request);
+  assert.equal(handle.mock.callCount(), 1);
+  assert.deepEqual(posted[2], posted[0]);
+});
+
 test("receipt recovery stops after two failed state posts or a view change", async () => {
   for (const mode of ["offline", "hidden", "replaced"]) {
     const { panel, posted } = receiptPanel();
@@ -89,7 +112,8 @@ test("receipt recovery stops after two failed state posts or a view change", asy
 /** @param {import("node:test").TestContext} t @param {boolean} assist */
 async function setup(t, assist, inProject = false, profile = "store") {
   endpoint = base;
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "kn-"));
+  // TEMP may use an 8.3 alias on Windows. Static Preview requires the original path.
+  const top = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "kn-"));
   t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 3 }));
   const root = path.join(top, "ws"), storage = path.join(top, profile);
   fs.mkdirSync(root);
@@ -126,6 +150,7 @@ async function setup(t, assist, inProject = false, profile = "store") {
     compactAt: 100000, cacheDiscount: "on", assistModels: assist ? ["model-a", "model-b"] : [] };
   const panel = Object.assign(Object.create(SolderPanel.prototype), {
     store, projects, chat, context: { globalStorageUri: { scheme: "file", fsPath: storage } },
+    preview: {},
     tools: { roots: () => [root], attached: new Set() }, toolsFor: () => ({}), useChat() {},
     folderMissing: () => false, settings: () => settings, scratchNoteFor: () => "", client: () => gateway,
     view: { webview: { postMessage(/** @type {any} */ m) {
@@ -191,7 +216,7 @@ for (const assist of [false, true]) {
         if (change === "project") { foreign.project = project; await other.save(foreign); }
         if (move) {
           const peer = Object.assign(Object.create(SolderPanel.prototype), {
-            store: other, chat: foreign, projects: new ProjectList(panel.projects.file), runs: new RunRegistry(),
+            store: other, chat: foreign, projects: new ProjectList(panel.projects.file), runs: new RunRegistry(), preview: {},
             tools: { roots: () => [chat.home], root: () => chat.home, rootOf: () => chat.home }, useChat() {}, post() {},
           });
           await peer.moveChatToProject(chat.id, project);
@@ -333,6 +358,208 @@ for (const assist of [false, true]) {
   });
 }
 
+/** A real note and Preview grant. Only the canvas and consent are synthetic.
+ * @param {import("node:test").TestContext} t */
+async function combined(t) {
+  const s = await setup(t, false);
+  const { panel, chat, gateway } = s;
+  const file = path.join(chat.home, "card.html");
+  fs.writeFileSync(file, "<p>card</p>");
+  panel.models = [{ id: chat.model, vision: true, route: routeKey(gateway.endpoint, chat.model) }];
+  Object.assign(panel.tools, { shown: () => "card.html", scratchPath: () => "", base: () => chat.home });
+  panel.focusInput = () => {};
+  api.commands = { executeCommand() {} };
+  let id = 0;
+  const view = panel.preview.visual = new VisualPreview(panel, file, () => "chip-" + ++id, 10);
+  view.consent = async () => true;
+  const frame = { token: "frame", hash: view.source().hash, bytes: png(1024, 768, () => [25, 50, 75]), finish() {} };
+  view.frame = frame;
+  panel.attachPaste("ordinary attachment");
+  await view.stage(frame, { type: "inspect", text: "marked passage" });
+  const visualIds = panel.attachments.filter((/** @type {any} */ a) => a.visual).map((/** @type {any} */ a) => a.id);
+  assert.equal(visualIds.length, 2);
+  return { ...s, view, message: { ...s.request, visualIds } };
+}
+
+test("offscreen deletion keeps the Preview selection and retires the inspection before admission", async t => {
+  const { panel, chat, message, store, other, sent, handle, view } = await combined(t);
+  const stale = { ...message, composer: panel.composerVersion(panel.settings()) };
+  assert.ok(view.grant);
+  const neighbor = panel.chat = Engine.newChat();
+  panel.attachPaste("neighbor paste");
+  assert.ok(other.remove(chat.id));
+  await panel.receiveMessage(panel.view, stale);
+  await panel.receiveMessage(panel.view, stale);
+  const receipt = panel.noteReceipts.get(handle);
+  assert.ok(!receipt.sent && receipt.target !== chat.id && receipt.target !== neighbor.id);
+  assert.equal(panel.chat, neighbor);
+  assert.equal(panel.attachments[0].text, "neighbor paste");
+  const chips = panel.drafts.get(receipt.target);
+  assert.equal(chips.length, 2);
+  assert.equal(chips[0].text, "ordinary attachment");
+  assert.match(chips[1].text, /marked passage/);
+  assert.ok(!chips.some(a => a.kind === "image"));
+  assert.ok(!view.grant && !view.urls.size);
+  assert.ok(panel.chatById(receipt.target));
+  assert.equal(store.text(chat.id), null);
+  assert.equal(store.text(receipt.target), null);
+  assert.equal(sent.length, 0);
+});
+
+test("a changed ordinary chip blocks the displayed note and Preview until a fresh explicit Send", async t => {
+  const { panel, chat, message, sent, store, ui, handle, view } = await combined(t);
+  const stale = { ...message, composer: panel.composerVersion(panel.settings()) };
+  panel.attachPaste("last change");
+  const chips = panel.attachments.slice();
+  await panel.receiveMessage(panel.view, stale);
+  assert.equal(panel.noteReceipts.get(handle)?.sent, false);
+  const knowledge = ui.pending.get(chat.id).chip.id;
+  assert.notEqual(knowledge, handle);
+  await panel.receiveMessage(panel.view, stale);
+  assert.equal(ui.pending.get(chat.id).chip.id, knowledge);
+  assert.deepEqual(panel.attachments, chips);
+  assert.ok(view.grant);
+  assert.equal(sent.length, 0);
+  assert.ok(!String(store.text(chat.id)).includes(marker));
+
+  const fresh = { ...message, knowledge, composer: panel.composerVersion(panel.settings()) };
+  await panel.receiveMessage(panel.view, fresh);
+  for (const call of panel.executeRun.mock.calls) await call.result;
+  await store.saving.get(chat.id);
+  await panel.receiveMessage(panel.view, fresh);
+  assert.equal(panel.noteReceipts.get(knowledge)?.sent, true);
+  assert.equal(sent.length, 1);
+  for (const part of [marker, "marked passage", "last change", "data:image/png"])
+    assert.ok(JSON.stringify(sent).includes(part), part);
+  assert.doesNotMatch(String(store.text(chat.id)), /data:image/);
+  assert.equal(view.urls.size, 0);
+});
+
+for (const fail of ["none", "route", "note", "visual", "model", "policy", "stale chip"]) {
+  test("joint note and Preview admission, " + fail, async t => {
+    const { gateway, panel, ui, note, scope, chat, view, message, run, sent, posted, store, settings } = await combined(t);
+    if (fail === "stale chip") message.visualIds.pop();
+    gateway._waitCooldown = async () => {
+      if (fail === "route") panel.client = () => ({ endpoint: gateway.endpoint });
+      if (fail === "note") ui.store.forget(scope, note);
+      if (fail === "visual") panel.models[0].vision = false;
+      if (fail === "model") chat.model = "model-b";
+      if (fail === "policy") settings.modelAllowed = () => false;
+    };
+    await run(message);
+    const ok = fail === "none";
+    assert.equal(sent.length, Number(ok), JSON.stringify(posted));
+    assert.deepEqual(posted.filter(m => m.type === "noteResult").map(m => m.sent), [ok]);
+    assert.ok(!posted.some(m => m.type === "draftResult" || m.type === "restore"));
+    assert.equal(view.urls.size, 0);
+    assert.equal(String(store.text(chat.id)).includes(marker), ok);
+    assert.doesNotMatch(String(store.text(chat.id)), /data:image/);
+    assert.ok(!fs.existsSync(panel.imagesFolder()));
+    if (ok) {
+      for (const text of [marker, "data:image/png", "ordinary attachment", "marked passage"])
+        assert.ok(JSON.stringify(sent).includes(text), text);
+      assert.equal(panel.attachments.length, 0);
+      assert.equal(view.chat, panel.chat);
+    } else {
+      assert.equal(panel.attachments[0].text, "ordinary attachment");
+      assert.ok(panel.attachments.some((/** @type {any} */ a) => a.text?.includes("marked passage")));
+      if (!view.grant) assert.ok(!panel.attachments.some((/** @type {any} */ a) => a.kind === "image"));
+    }
+  });
+}
+
+for (const change of ["stable", "revoked", "retry", "revoked on retry"]) {
+  test("background naming during joint note and Preview cooldown, " + change, { timeout: 15000 }, async t => {
+    const { gateway, panel, message, sent, posted, run, chat, store, view } = await combined(t);
+    const host = panel.host();
+    /** @type {Promise<void> | undefined} */
+    let naming;
+    const retry = change.endsWith("retry");
+    gateway._waitCooldown = async () => {
+      if (sent.length !== Number(retry)) return;
+      naming = host.updateTitle(chat.id, async (/** @type {any} */ target) => {
+        target.title = "Previous question";
+        target.titleSource = "auto";
+        await store.save(target);
+      });
+      if (change.startsWith("revoked")) panel.models[0].vision = false;
+    };
+    const stream = gateway._streamOnce;
+    gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+      const result = await stream(...args);
+      if (retry && sent.length === 1)
+        throw Object.assign(new GatewayError("busy", { status: 503, transient: true }), { retryAfterMs: 1 });
+      return result;
+    };
+    await run(message);
+    assert.ok(naming);
+    await naming;
+    assert.equal(sent.length, change === "revoked" ? 0 : change === "retry" ? 2 : 1);
+    assert.deepEqual(posted.filter(m => m.type === "noteResult").map(m => m.sent), [sent.length > 0]);
+    const disk = store.read(chat.id);
+    assert.equal(disk.title, "Previous question");
+    assert.equal(disk.messages.filter((/** @type {any} */ m) => m.meta?.personalNote).length, Number(sent.length > 0));
+    assert.equal(JSON.stringify(disk).includes(marker), sent.length > 0);
+    assert.doesNotMatch(JSON.stringify(disk), /data:image/);
+    assert.equal(view.urls.size, 0);
+  });
+}
+
+test("joint note and Preview retry rechecks support and never repeats the receipt", async t => {
+  for (const revoke of [false, true]) {
+    const { gateway, panel, message, sent, posted, run, chat, store } = await combined(t);
+    const stream = gateway._streamOnce;
+    gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+      const result = await stream(...args);
+      if (sent.length > 1) return result;
+      await store.saving.get(chat.id);
+      if (revoke) panel.models[0].vision = false;
+      throw Object.assign(new GatewayError("busy", { status: 503, transient: true }), { retryAfterMs: 1 });
+    };
+    await run(message);
+    assert.equal(sent.length, revoke ? 1 : 2);
+    assert.deepEqual(posted.filter(m => m.type === "noteResult").map(m => m.sent), [true]);
+  }
+});
+
+test("Edit through a chat switch keeps the pending note, selection and both ordinary attachments on the source", async t => {
+  const { panel, ui, chat, view, message, posted, store, sent, handle } = await combined(t);
+  chat.messages[0].meta = { typed: "original question", attachments: [{ kind: "paste", text: "earlier paste", lines: 1 }] };
+  await store.save(chat);
+  const save = store.save.bind(store);
+  const barrier = Promise.withResolvers();
+  t.mock.method(store, "save", async (...args) => { await barrier.promise; return save(...args); });
+  const edit = panel.changeMessage(true, 0);
+  assert.ok(panel.editing.has(chat.id));
+  await panel.onMessage({ type: "new" });
+  const other = panel.chat;
+  panel.attachPaste("other draft");
+  barrier.resolve();
+  await edit;
+  assert.equal(panel.chat, other);
+  assert.equal(panel.attachments.length, 1);
+  assert.equal(panel.attachments[0].text, "other draft");
+  assert.ok(!ui.pending.has(other.id));
+  assert.equal(view.grant, null);
+  const reply = posted.find(m => m.type === "editText");
+  assert.equal(reply.chatId, chat.id);
+  assert.equal(reply.text, "original question");
+  assert.ok(!JSON.stringify(posted).includes(marker));
+  await panel.onMessage({ type: "draftReceived", receipt: reply.receipt, chatId: other.id });
+  assert.ok(panel.draftReplies.has(reply.receipt));
+  await panel.onMessage({ type: "open", id: chat.id });
+  assert.equal(panel.chat.id, chat.id);
+  assert.deepEqual(panel.attachments.map((/** @type {any} */ a) => a.text),
+    ["earlier paste", "ordinary attachment", "card.html\nmarked passage"]);
+  assert.equal(ui.pending.get(chat.id).chip.id, handle);
+  await panel.onMessage({ type: "draftReceived", receipt: reply.receipt, chatId: chat.id });
+  assert.equal(panel.draftReplies.size, 0);
+  await panel.onMessage(message); // queued Send still names the revoked inspection
+  assert.equal(panel.noteReceipts.get(handle).sent, false);
+  assert.equal(sent.length, 0);
+  assert.equal(panel.attachments.length, 3);
+});
+
 test("summarising earlier turns neither exposes nor admits the staged turn", async (t) => {
   const s = await setup(t, false);
   s.settings.compactAt = 8000;
@@ -377,6 +604,19 @@ test("deleted chat moves unsent work to a fresh draft, never to a neighboring ch
   assert.deepEqual(s.panel.attachments, [{ id: "valid" }]);
   assert.equal(s.panel.noteReceipts.get(s.handle).target, s.panel.chat.id);
   assert.equal(s.ui.pending.size, 0);
+});
+
+test("command after another window deletes a chat redirects both receipts to the same fresh draft", async t => {
+  const s = await setup(t, false);
+  s.panel.attachPaste("kept");
+  assert.ok(s.other.remove(s.chat.id));
+  await s.panel.onMessage({ type: "command", name: "coordinate", arg: "align", chatId: s.chat.id, draftId: "question" });
+  assert.equal(s.sent.length, 0);
+  assert.notEqual(s.panel.chat.id, s.chat.id);
+  assert.equal(s.panel.attachments[0].text, "kept");
+  assert.equal(s.panel.noteReceipts.get(s.handle).target, s.panel.chat.id);
+  assert.deepEqual(s.posted.at(-1), { type: "draftResult", draftId: "question", chatId: s.chat.id,
+    accepted: false, target: s.panel.chat.id });
 });
 
 test("deletion while sending after removing a chip keeps the text and attachments in a fresh chat", async (t) => {

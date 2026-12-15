@@ -37,14 +37,17 @@ exports.run = async function () {
     panel.view = { webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); } }, visible: true };
     const command = { type: "command", name: "coordinate", arg: "--review Align examples" };
     let reviews = 0;
-    panel.client = () => ({ reply: async (/** @type {any} */ req) => {
+    let isolated = false;
+    const client1 = { reply: async (/** @type {any} */ req) => {
+      req.beforeSend?.();
       const last = req.messages.at(-1);
       if (!req.tools) {
         reviews++;
         assert.ok(names.every(name => last.content.includes("saved " + name)));
         assert.match(last.content, /original/);
         assert.match(last.content, /selected text/);
-        assert.doesNotMatch(JSON.stringify(req.messages), /unrelated undo|image_url|data:image/);
+        assert.doesNotMatch(JSON.stringify(req.messages), /unrelated undo|private draft|image_url|data:image/);
+        isolated = true;
         return { content: "FINDINGS Check both formats", calls: [], finishReason: "stop" };
       }
       if (last.role === "tool") return { content: "Done", calls: [], finishReason: "stop" };
@@ -57,7 +60,8 @@ exports.run = async function () {
             : { path: file, old_text: "original", new_text: "saved " + file }) }))
           : ["producer", "consumer"].map((role, n) => ({ id: role, name: "delegate",
             arguments: JSON.stringify({ role, task: "Update " + role, mode: "edit", paths: names.slice(n * 2, n * 2 + 2) }) })) };
-    } });
+    } };
+    panel.client = () => client1;
     await panel.onMessage(command);
     assert.equal(panel.chat.messages.length, 0);
     assert.ok(posted.some(m => m.type === "restore" && m.text === "/coordinate " + command.arg));
@@ -78,10 +82,18 @@ exports.run = async function () {
     assert.equal(panel.attachments[0].id, "added");
     log("PASS stale command refuses a newly added chip and refreshes the draft");
     panel.chat.notes = ["unrelated undo"];
-    panel.attachments = [{ kind: "paste", text: "selected text", lines: 1 }];
-    await panel.onMessage(command);
+    panel.knowledge.pending.set(panel.chat.id, { chip: { id: "private draft", knowledge: true, label: "Finding" } });
+    panel.attachments = [{ kind: "paste", text: "selected text", lines: 1, visual: true, id: "selected" }];
+    const request = { ...command, draftId: "coord", chatId: panel.chat.id, visualIds: ["selected"] };
+    await panel.onMessage(request);
+    await panel.onMessage(request);
     for (let i = 0; i < 600 && panel.runs.get(panel.chat.id); i++) await new Promise(r => setTimeout(r, 50));
     assert.equal(reviews, 1);
+    assert.ok(isolated);
+    assert.equal(panel.knowledge.pending.get(panel.chat.id).chip.id, "private draft");
+    assert.equal(panel.chat.messages.filter((/** @type {any} */ m) => m.role === "user").length, 1);
+    assert.ok(posted.some(m => m.type === "draftResult" && m.accepted));
+    log("PASS duplicate submission starts one turn and only the selected text reaches review");
     assert.equal(panel.chat.folder, "next");
     assert.deepEqual(fs.readdirSync(next), []);
     assert.ok(names.every(file => fs.readFileSync(path.join(start, file), "utf8").includes("saved " + file)));

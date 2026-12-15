@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 (2026-12-14)
+
+Solder can inspect a saved HTML or SVG page, edit the source and check a new rendering in the same turn. You can ask it to look for clipped text or spacing problems without moving screenshots between windows.
+
+1. Choose **Open Static Preview for visual inspection** on a saved file in a trusted local workspace or the chat’s scratch folder.
+2. Choose **Inspect with Solder**, confirm an image-capable Tool model, describe the issue and press **Send**. This shares the entire 1024 × 768 image, even if you marked a smaller area. For coordinates or a passage alone, use **Add selection to draft**. If the status says Page text is included, close Page text to leave it out.
+3. After edits to that file, Solder can inspect up to three new views in the same turn. Each request can bill for earlier views again. Stop or close Static Preview to end the inspection. For a read-only check, use `/plan` or `/review`.
+
+**Scope and privacy.** Static Preview supports self-contained HTML and SVG. It skips interactive states and does not run scripts or fetch linked resources. Compare the result with your running page. Preview pixels stay in memory for that turn and cannot be replayed by Edit or Resume. The chat keeps labels, sent text and any coordinates. Ordinary image attachments still use local storage.
+
 ## 0.5.3 (2026-12-14)
 
 Save a decision or finding once and choose when to share it. Open **⋯ → Project knowledge…** in a trusted local workspace to save, search, inspect, edit or forget a note for the current project or folder.

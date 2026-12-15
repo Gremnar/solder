@@ -402,14 +402,18 @@ class GatewayClient {
     }
   }
 
-  /** The model ids the gateway offers (its /models next to /chat/completions). @param {AbortSignal} [signal] */
-  async models(signal) {
+  /** The model ids the gateway offers (its /models next to /chat/completions).
+   * @param {AbortSignal} [signal] @param {(id: string, record: any) => void} [observe] */
+  async models(signal, observe) {
     const endpoint = this.modelsEndpoint || this.sibling("models", "a models endpoint");
     this.checkRoute?.();
     const { status, headers, text } = await this._request(endpoint, null, signal, 60_000);
     if (status !== 200) throw this._httpFailure(status, headers, text);
     const value = parseJson(text);
     if (!Array.isArray(value.data)) throw new GatewayError("The models list didn't come back as a list.");
+    if (observe) for (const item of value.data) {
+      if (typeof item?.id === "string" && item.id.trim()) observe(item.id.trim(), item);
+    }
     return [...new Set(value.data.map((item) => item && typeof item.id === "string" ? item.id.trim() : "")
       .filter(Boolean))].sort((a, b) => a.localeCompare(b));
   }
