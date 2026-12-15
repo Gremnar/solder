@@ -777,13 +777,18 @@ class SolderPanel {
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       updateTitle: async (/** @type {string} */ id, /** @type {(chat: any, current: () => boolean) => Promise<void>} */ apply) => {
-        let note = this.runs.get(id)?.note;
-        while (note && !note.sent) {
-          await note.outcome;
-          note = this.runs.get(id)?.note;
+        // A title checkpoint would invalidate the disk check on the next frame.
+        // Keep it outside the whole inspection, including cooldowns and retries.
+        let active = this.runs.get(id);
+        while (active) {
+          const wait = active.visual ? active.completion : active.note && !active.note.sent && active.note.outcome;
+          if (!wait) break;
+          await wait;
+          active = this.runs.get(id);
         }
         const target = this.chatById(id);
         if (!target) return;
+        const note = active?.note;
         const saved = apply(target, () => this.store.held(id) === target);
         if (note?.chat === target) note.titleSave = saved;
         await saved;

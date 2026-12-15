@@ -262,6 +262,89 @@ test("project move, refreshed same-id history and stale consent reject before Se
   assert.equal(f.panel.attachments.length, 0);
 });
 
+for (const step of [1, 2]) {
+  for (const change of ["stable", "support", "scope", "endpoint", "stop", "removed", "disk", "revision", "other save"]) {
+    test("a late title during inspection request " + step + ": " + change, { timeout: 15000 }, async t => {
+      const f = await fixture(t);
+      const { panel, chat } = f;
+      chat.titleSource = "auto";
+      chat.messages.push({ role: "user", content: "earlier" }, { role: "assistant", content: "ok" });
+      await panel.store.save(chat);
+      // Resolve an earlier turn's real automatic title at the request boundary.
+      const earlier = panel.createEngine(null);
+      const title = Promise.withResolvers(), started = Promise.withResolvers();
+      earlier.client.reply = () => title.promise;
+      const update = earlier.host.updateTitle;
+      /** @type {Promise<void> | undefined} */
+      let naming, other;
+      earlier.host.updateTitle = (/** @type {any[]} */ ...args) => {
+        naming = update(...args);
+        started.resolve();
+        return naming;
+      };
+      earlier._title(chat);
+      const reply = panel.replyFor.bind(panel);
+      let checks = 0;
+      panel.replyFor = async (/** @type {any} */ run, /** @type {any} */ request) => {
+        if (request.visualTurn && ++checks === step) {
+          title.resolve({ content: "Earlier heading", usage: { total_tokens: 17 } });
+          await started.promise;
+        }
+        return reply(run, request);
+      };
+      let reached = false, changedDisk = false;
+      f.client._waitCooldown = async () => {
+        if (f.requests.length + 1 !== step) return;
+        reached = true;
+        switch (change) {
+          case "support": panel.models[0].vision = false; break;
+          case "scope": chat.project = f.p2; break;
+          case "endpoint": panel.client = () => ({ endpoint: f.client.endpoint + "/new" }); break;
+          case "stop": await panel.onMessage({ type: "stop", chatId: chat.id }); break;
+          case "removed":
+            // During a tool batch the UI refuses Delete. Simulate an external unlink there.
+            if (step === 1) panel.store.remove(chat.id);
+            else fs.unlinkSync(panel.store.file(chat.id));
+            changedDisk = !panel.store.atKnownRevision(chat.id);
+            break;
+          case "revision": chat.messages.push({ role: "user", content: "new turn" }); break;
+          case "disk": {
+            const stored = JSON.parse(panel.store.text(chat.id));
+            stored.pinned = true;
+            fs.writeFileSync(panel.store.file(chat.id), JSON.stringify(stored));
+            changedDisk = !panel.store.atKnownRevision(chat.id);
+            break;
+          }
+          case "other save":
+            chat.pinned = true;
+            other = panel.store.save(chat);
+            changedDisk = panel.store.saving.has(chat.id);
+            break;
+        }
+      };
+      panel.response = async (/** @type {number} */ i) => i === 1 ? edit : answer;
+      await f.stage();
+      await f.send();
+      assert.ok(naming);
+      await naming;
+      await other;
+      assert.ok(reached);
+      assert.equal(f.requests.length, change === "stable" ? 2 : step - 1);
+      assert.equal(f.view.urls.size, 0);
+      const disk = new current.ChatStore(f.dir).load(chat.id);
+      if (["removed", "disk", "other save"].includes(change)) assert.ok(changedDisk);
+      if (change === "removed" && step === 1) assert.equal(disk, null);
+      if (change !== "stable") return;
+      assert.equal(disk.title, "Earlier heading");
+      assert.equal(disk.usage.tokens, 17);
+      assert.equal(disk.usage.side, 17);
+      assert.deepEqual(images(f.requests[0]), [url(red)]);
+      assert.deepEqual(images(f.requests[1]), [url(red), url(green)]);
+      assert.doesNotMatch(JSON.stringify(disk), /data:image/);
+    });
+  }
+}
+
 test("known support lost after consent or before Send needs an explicit unknown confirmation", async t => {
   const f = await fixture(t);
   const consent = f.view.consent;

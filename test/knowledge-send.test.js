@@ -442,6 +442,43 @@ for (const fail of ["none", "route", "note", "visual", "model", "policy", "stale
   });
 }
 
+for (const change of ["stable", "revoked", "retry", "revoked on retry"]) {
+  test("background naming during joint note and Preview cooldown, " + change, { timeout: 15000 }, async t => {
+    const { gateway, panel, message, sent, posted, run, chat, store, view } = await combined(t);
+    const host = panel.host();
+    /** @type {Promise<void> | undefined} */
+    let naming;
+    const retry = change.endsWith("retry");
+    gateway._waitCooldown = async () => {
+      if (sent.length !== Number(retry)) return;
+      naming = host.updateTitle(chat.id, async (/** @type {any} */ target) => {
+        target.title = "Previous question";
+        target.titleSource = "auto";
+        await store.save(target);
+      });
+      if (change.startsWith("revoked")) panel.models[0].vision = false;
+    };
+    const stream = gateway._streamOnce;
+    gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+      const result = await stream(...args);
+      if (retry && sent.length === 1)
+        throw Object.assign(new GatewayError("busy", { status: 503, transient: true }), { retryAfterMs: 1 });
+      return result;
+    };
+    await run(message);
+    assert.ok(naming);
+    await naming;
+    assert.equal(sent.length, change === "revoked" ? 0 : change === "retry" ? 2 : 1);
+    assert.deepEqual(posted.filter(m => m.type === "noteResult").map(m => m.sent), [sent.length > 0]);
+    const disk = store.read(chat.id);
+    assert.equal(disk.title, "Previous question");
+    assert.equal(disk.messages.filter((/** @type {any} */ m) => m.meta?.personalNote).length, Number(sent.length > 0));
+    assert.equal(JSON.stringify(disk).includes(marker), sent.length > 0);
+    assert.doesNotMatch(JSON.stringify(disk), /data:image/);
+    assert.equal(view.urls.size, 0);
+  });
+}
+
 test("joint note and Preview retry rechecks support and never repeats the receipt", async t => {
   for (const revoke of [false, true]) {
     const { gateway, panel, message, sent, posted, run, chat, store } = await combined(t);
