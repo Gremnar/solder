@@ -1629,12 +1629,14 @@
 
   /** Render one attachment chip inside the composer (Fix / Explain actions live in the composer bar above). @param {any} a @param {any} s */
   function attachmentChipHtml(a, s) {
-    const cost = a.image && s.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
+    const cost = a.overLimit ? "over limit" : a.image && s.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
     const why = a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
+      : a.image && a.visual ? `Static Preview shares the full image for this turn only. Each view costs about ${Number(a.tokens).toLocaleString("en-US")} tokens each time it is sent.`
+      : a.overLimit ? "Preview selections must fit in the message. Remove a large attachment before sending."
       : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
       : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
       : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
-    return `<button class="chip on attached${a.terminal ? " terminal" : ""}${a.preview ? " preview" : ""}${a.failed ? " terminal-err" : ""}" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;Goes with your next message. Click to look at it.">` +
+    return `<button class="chip on attached${a.terminal ? " terminal" : ""}${a.preview ? " preview" : ""}${a.failed ? " terminal-err" : ""}" data-open-attachment="${escape(a.id)}" title="${escape(a.peek || "")}&#10;&#10;${escape(why)}&#10;${a.overLimit ? "" : "Goes with your next message. "}Click to look at it.">` +
       `${a.image ? ICONS.image : a.terminal ? ICONS.terminal : a.preview ? ICONS.preview : a.paste ? ICONS.clipboard : ICONS.clip}${escape(a.label)}${cost ? `<span class="cost"> · ${escape(cost)}</span>` : ""}</button>` +
       `<button class="chip clear" data-remove-attachment="${escape(a.id)}" title="Don't send it" aria-label="Remove ${escape(a.label)}">✕</button>`;
   }

@@ -500,9 +500,17 @@ class PreviewHost {
     this._clearCleanTimer();
     clearTimeout(this._reloadTimer);
     this._reloadTimer = null;
-    this._panel?.dispose();
+    // Replacement and chat switches are not user dismissals. VS Code may
+    // invoke onDidDispose synchronously while the old tab is being closed.
+    const panel = this._panel;
     this._panel = null;
     this._current = null;
+    if (panel) {
+      this._setContext("solder.previewHasFile", false);
+      this._setContext("solder.previewCanOpenBrowser", false);
+      this._setContext("solder.previewHasErrors", false);
+      panel.dispose();
+    }
   }
 
   dispose() {

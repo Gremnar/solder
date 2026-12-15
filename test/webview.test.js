@@ -222,6 +222,18 @@ test("footerHtml shows 'in context' only on the active lane after switching betw
   assert.doesNotMatch(assistWithCache, /87% cached/);
 });
 
+test("Preview chips describe single-turn sharing and inline-only selection limits", () => {
+  const image = { id: "view", label: "Static Preview", image: true, tokens: 1100 };
+  const preview = panel.attachmentChipHtml({ ...image, visual: true }, {});
+  assert.match(preview, /full image for this turn only/);
+  assert.doesNotMatch(preview, /low detail|later|NaN/);
+  assert.match(panel.attachmentChipHtml({ ...image, later: 90 }, {}), /sent at low detail/);
+  const selection = panel.attachmentChipHtml({ id: "part", label: "Selection", visual: true, overLimit: true }, {});
+  assert.match(selection, /over limit/);
+  assert.match(selection, /Remove a large attachment/);
+  assert.doesNotMatch(selection, /by path|Goes with your next message/);
+});
+
 test("composerBarHtml places working folder on the left and Fix/Explain actions on the right (keeping attachmentChipHtml focused on attachments)", () => {
   const errChip = { id: "t1", label: "Terminal · get-datee · exit 1 · 6 lines", terminal: true, failed: true, peek: "Command: get-datee", tokens: 90, byPath: false };
   // Attachment chip itself no longer duplicates Fix/Explain inline.

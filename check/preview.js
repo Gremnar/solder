@@ -142,7 +142,7 @@ async function main() {
       { current: panel.preview.currentFile(), out: wVite.output });
 
     // 4. Closing the preview tab mutes auto-open for demo.html on subsequent edits; manual previewFile re-opens it.
-    panel.preview.close();
+    panel.preview._panel.dispose(); // deliver the actual tab dismissal, not a host replacement
     await sleep(300);
     await host.runTool("edit_file", { path: "demo.html", old_text: "<h1>Demo</h1>", new_text: "<h1>Demo 2</h1>" }, ctx());
     await sleep(600);

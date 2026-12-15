@@ -4380,12 +4380,14 @@ class SolderPanel {
       // the task), or that it goes by its path, for the model to read the lines it needs.
       visualIds: this.attachments.filter(a => a.visual).map(a => a.id),
       attachments: ((whole) => this.attachments.map((a) => a.kind === "image"
-        ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, later: IMAGE_TOKENS_LOW, byPath: false }
+        ? { id: a.id, label: attachmentLabel(a), image: true, peek: "", tokens: IMAGE_TOKENS, byPath: false,
+          ...(a.visual ? { visual: true } : { later: IMAGE_TOKENS_LOW }) }
         : { id: a.id, label: attachmentLabel(a), paste: a.kind === "paste" || !!a.pasted, terminal: a.kind === "terminal", preview: a.kind === "preview", failed: !!a.failed,
           peek: (a.kind === "terminal" || a.kind === "preview") && a.errorSummary
             ? `${a.errorSummary}\n${String(a.text || "").split("\n").slice(0, 4).join("\n")}`.slice(0, 400)
             : (a.text === undefined ? a.full : String(a.text).split("\n").slice(0, 6).join("\n").slice(0, 400)),
-          tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !whole.has(a) }))(this.inlineAttachments()),
+          tokens: whole.has(a) ? Math.max(1, Math.round(a.text.length / 4)) : 0, byPath: !a.visual && !whole.has(a),
+          ...(a.visual ? { visual: true, overLimit: !whole.has(a) } : {}) }))(this.inlineAttachments()),
       localhostUrl: this.activeServer?.url ? { url: this.activeServer.url, label: this.activeServer.label } : null,
       lastTerminal: this.lastTerminal ? {
         label: terminalLabel({ command: this.lastTerminal.command, exitCode: this.lastTerminal.exitCode, lines: this.lastTerminal.lines }),

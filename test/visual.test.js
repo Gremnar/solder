@@ -28,6 +28,17 @@ const route = routeKey(endpoint, model);
 const bytes = png(WIDTH, HEIGHT, () => [255, 0, 0]);
 const url = "data:image/png;base64," + bytes.toString("base64");
 
+test("trusted local sources offer inspection alongside Preview, with distinct Live toolbar priorities", () => {
+  const menus = require("../package.json").contributes.menus;
+  const source = menus["editor/context"].find(entry => entry.command === "solder.preview.inspect");
+  assert.equal(source?.group, "1_solder@3");
+  assert.match(source?.when || "", /resourceScheme == file.*html\?\|svg.*isWorkspaceTrusted/);
+  const toolbar = menus["editor/title"].filter(entry => entry.when.includes("activeWebviewPanelId") && entry.command.startsWith("solder.preview."));
+  assert.deepEqual(toolbar.map(entry => entry.command.slice("solder.preview.".length)),
+    ["sendErrors", "inspect", "selection", "reload", "openSource", "openInBrowser"]);
+  assert.equal(new Set(toolbar.map(entry => entry.group)).size, toolbar.length);
+});
+
 /** @param {import("node:test").TestContext} t */
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-"));

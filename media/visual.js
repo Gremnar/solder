@@ -7,6 +7,7 @@
   const { token, source, kind } = /** @type {HTMLScriptElement} */ (document.currentScript).dataset;
   const get = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
   const status = get("status");
+  const passage = /** @type {HTMLTextAreaElement} */ (get("text"));
   const canvas = /** @type {HTMLCanvasElement} */ (get("view"));
   const w = canvas.width, h = canvas.height;
   /** Reject resource references even when escaped. Local SVG paint servers are fine.
@@ -65,9 +66,9 @@
     if (url.length > 1333358) throw new Error();
     api.postMessage({ type: "frame", token, url });
     for (const el of page.querySelectorAll("style,title")) el.remove();
-    for (const el of page.body.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,div,section,article,header,footer,br,tr,td,text"))
+    for (const el of page.body.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,div,section,article,header,footer,br,tr,td,th,button,dt,dd,blockquote,pre,figcaption,option,text"))
       el.after("\n");
-    get("text").textContent = (page.body.textContent || "").trim();
+    passage.value = (page.body.textContent || "").trim();
   } catch {
     status.textContent = "Static Preview needs self-contained HTML or SVG with inline styles. Scripts, linked assets and complex images are unsupported.";
     api.postMessage({ type: "failed", token });
@@ -93,22 +94,26 @@
   /** @param {PointerEvent} e */
   function point(e) {
     const b = canvas.getBoundingClientRect();
+    if (!b.width || !b.height) return null;
     return [Math.max(0, Math.min(w-1, Math.floor((e.clientX-b.left)*w/b.width))),
       Math.max(0, Math.min(h-1, Math.floor((e.clientY-b.top)*h/b.height)))];
   }
   canvas.onpointerdown = e => {
     if (!e.isPrimary || e.button !== 0) return;
-    canvas.setPointerCapture(e.pointerId);
     anchor = point(e);
     mark(null);
+    if (anchor) canvas.setPointerCapture(e.pointerId);
   };
   canvas.onpointermove = e => {
     if (!anchor || !canvas.hasPointerCapture(e.pointerId)) return;
-    const [a,b] = anchor, [x,y] = point(e);
+    const at = point(e);
+    if (!at) { anchor = null; mark(null); return; }
+    const [a,b] = anchor, [x,y] = at;
     mark([Math.min(a,x), Math.min(b,y), Math.abs(a-x)+1, Math.abs(b-y)+1]);
   };
   canvas.onlostpointercapture = () => { anchor = null; };
   canvas.onkeydown = e => {
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
     if (e.key === "Escape") { mark(null); return; }
     if (!/^Arrow(Left|Right|Up|Down)$/.test(e.key)) return;
     e.preventDefault();
@@ -122,8 +127,7 @@
   // Moving focus to a button on mouse down would collapse the passage before click.
   for (const type of ["draft","inspect"]) get(type).onmousedown = e => e.preventDefault();
   for (const type of ["draft","inspect"]) get(type).onclick = () => {
-    const s = window.getSelection();
-    const text = s && get("text").contains(s.anchorNode) && get("text").contains(s.focusNode) ? s.toString() : "";
+    const text = passage.closest("details")?.open ? passage.value.slice(passage.selectionStart, passage.selectionEnd) : "";
     if (type === "draft" && !rect && !text.trim()) {
       status.textContent = "Mark an area or select a passage under Page text first.";
       return;
