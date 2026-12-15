@@ -234,8 +234,16 @@ async function main() {
     await change("edit_file", { path: "ua2.txt", old_text: "two", new_text: "TWO" });
     await change("edit_file", { path: "ua2.txt", old_text: "TWO", new_text: "TWO again" });
     panel.chat.messages.push({ role: "assistant", content: "Done too." });
+    const displayed = () => ({ chatId: panel.chat.id, itemsKey: panel.itemsKey() });
     // Each finished turn folds into one row; the row carries Undo all when two or more changes can be undone.
     const folds = () => panel.items().items.filter((i) => i.kind === "fold");
+    const lastStep = folds()[1].items.filter((i) => i.kind === "step").pop();
+    const stale = { type: "undo", id: lastStep.id, at: lastStep.at, ...displayed() };
+    await panel.onMessage({ ...stale, chatId: "previous-chat" });
+    await panel.onMessage({ ...stale, itemsKey: "previous-transcript" });
+    await panel.onMessage({ ...stale, at: lastStep.at - 2 });
+    check("stale step actions leave the editor and the undo record alone", lastStep.at === 12 &&
+      !panel.chat.messages[lastStep.at].meta.undone && fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8").trim() === "TWO again");
     let offers = folds().map((f) => f.undoAll).filter(Boolean);
     // The row says how long the turn worked, from the time kept on the turn's own message; a turn with none says nothing.
     panel.chat.messages[0].meta = { ...panel.chat.messages[0].meta, worked: 615_000 };
@@ -251,7 +259,7 @@ async function main() {
       const back = stub(own.commands, "executeCommand", async (id, ...rest) => { if (id === "vscode.changes" || id === "vscode.diff") { opened.push([id, ...rest]); return; } return vscode.commands.executeCommand(id, ...rest); });
       try {
         check("a turn that changed anything has Review on its row", JSON.stringify(folds().map((f) => f.reviewAll)) === JSON.stringify([{ at: 0 }, { at: 8 }]), folds().map((f) => f.reviewAll));
-        await panel.onMessage({ type: "reviewTask", at: 0 });
+        await panel.onMessage({ type: "reviewTask", at: 0, ...displayed() });
         const [id, title, resources] = opened[0] || [];
         const names = (resources || []).map(([file, before, after]) => [path.basename(file.fsPath), before.scheme, after.scheme]);
         const first = (resources || [])[0];
@@ -261,19 +269,19 @@ async function main() {
         const empty = await vscode.workspace.openTextDocument(resources[1][1]);
         check("... the 'before' of a new file is an empty read-only document", empty.getText() === "" && empty.uri.scheme === "solder-preview");
         opened.length = 0;
-        await panel.onMessage({ type: "reviewTask", at: 8 });
+        await panel.onMessage({ type: "reviewTask", at: 8, ...displayed() });
         check("a turn that changed one file opens a plain diff of it", opened.length === 1 && opened[0][0] === "vscode.diff" && fs.readFileSync(opened[0][1].fsPath, "utf8") === "two\n"
           && /ua2\.txt \(before ↔ after this task\)/.test(opened[0][3]), opened[0]?.[3]);
       } finally { back(); }
       // And for real: VS Code takes the list as given (its shape isn't ours to choose).
       let problem = "";
-      try { await panel.onMessage({ type: "reviewTask", at: 0 }); } catch (error) { problem = String(error && error.message || error); }
+      try { await panel.onMessage({ type: "reviewTask", at: 0, ...displayed() }); } catch (error) { problem = String(error && error.message || error); }
       await sleep(400);
       const tab = vscode.window.tabGroups.all.flatMap((group) => group.tabs).find((t) => /before ↔ now/.test(t.label));
       check("... and VS Code's changes editor opens with it", !problem && !!tab && !told.some((text) => /couldn't open the changes/.test(text)), [problem, tab?.label, told.slice(-2)]);
       await vscode.commands.executeCommand("workbench.action.closeAllEditors");
     }
-    await panel.onMessage({ type: "undoTask", at: 0 });
+    await panel.onMessage({ type: "undoTask", at: 0, ...displayed() });
     offers = folds().map((f) => f.undoAll).filter(Boolean);
     check("Undo all asks, then puts every file back (two edits to one file, and a new file gone)", fs.readFileSync(path.join(wsRoot, "ua1.txt"), "utf8") === "one\n"
       && !fs.existsSync(path.join(wsRoot, "ua3.txt")) && /Undo all 3 changes this task made\?/.test(told.join("\n")) && offers.length === 1 && offers[0].at === 8
@@ -282,12 +290,12 @@ async function main() {
     await vscode.commands.executeCommand("workbench.action.closeAllEditors");
     fs.writeFileSync(path.join(wsRoot, "ua2.txt"), "TWO again, then edited by hand\n");
     await sleep(600);
-    await panel.onMessage({ type: "undoTask", at: 8 });
+    await panel.onMessage({ type: "undoTask", at: 8, ...displayed() });
     const lastWarn = warnings[warnings.length - 1] || {};
     check("a file changed since warns before Undo all, and cancelling leaves it alone", fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8") === "TWO again, then edited by hand\n"
       && /changed since/.test(lastWarn.detail || "") && (lastWarn.buttons || []).includes("Undo all anyway"), lastWarn);
     warnReply = "Undo all anyway";
-    await panel.onMessage({ type: "undoTask", at: 8 });
+    await panel.onMessage({ type: "undoTask", at: 8, ...displayed() });
     check("confirming Undo all anyway puts the hand-edited file back to before the task", fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8") === "two\n", fs.readFileSync(path.join(wsRoot, "ua2.txt"), "utf8"));
     // Signing a PowerShell script right after Solder edits it: single-step Undo recognizes the signature and restores on "Undo anyway".
     const ps1 = path.join(wsRoot, "signed_undo.ps1");
@@ -299,7 +307,7 @@ async function main() {
     fs.writeFileSync(ps1, "Write-Host 'after'\r\n\r\n# SIG # Begin signature block\r\n# MIIF\r\n# SIG # End signature block\r\n");
     await sleep(400);
     warnReply = "Undo anyway";
-    await panel.onMessage({ type: "undo", id: sigId });
+    await panel.onMessage({ type: "undo", id: sigId, at: panel.chat.messages.length - 1, ...displayed() });
     const sigWarn = warnings[warnings.length - 1] || {};
     const restoredPs1 = fs.readFileSync(ps1, "utf8");
     check("signing a PowerShell file shows an Authenticode warning and Undo anyway restores it", restoredPs1.replace(/\r\n/g, "\n") === "Write-Host 'before'\n"

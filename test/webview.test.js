@@ -386,6 +386,13 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     assert.equal(elements.get("input").value, text + "\n\ntype ahead");
     assert.equal(posted.at(-1), queued, "a new click is required");
   }
+  const presence = posted.find(m => m.type === "draftPresence");
+  assert.deepEqual([...presence.ids], ["c1"]);
+  assert.deepEqual(Object.keys(presence).sort(), ["ids", "type"]);
+  onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "temporary" } }) });
+  assert.equal(elements.get("input").value, "");
+  onMessage({ data: baseState({ busy: false }) });
+  assert.equal(elements.get("input").value, "/review fork\n\ntype ahead");
   elements.get("input").value = "";
   posted.length = 0;
 
@@ -757,6 +764,27 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   const writesBefore = transcriptWrites;
   onMessage({ data: { ...initialState, effort: "medium", chat: { ...initialState.chat, items: undefined } } });
   assert.equal(transcriptWrites, writesBefore, "composer-only update with omitted items skips transcript redraw");
+
+  const saved = { ...stepItem, id: "repeat", at: 8, change: true };
+  onMessage({ data: { ...initialState, chat: { ...initialState.chat, itemsKey: "k2", items: [saved] } } });
+  const shown = elements.get("transcript").innerHTML;
+  assert.match(shown, /data-review="repeat" data-index="8"/);
+  assert.match(shown, /data-undo="repeat" data-index="8"/);
+  for (const type of ["review", "undo", "reviewTask", "undoTask"]) {
+    const task = type.endsWith("Task");
+    const button = { matches: () => false, closest: () => null,
+      dataset: task ? { [type]: "0" } : { [type]: "repeat", index: "8" } };
+    onClick({ target: { closest: (/** @type {string} */ sel) => sel.includes("data-undo") ? button : null } });
+    assert.deepEqual({ ...posted.at(-1) }, { type, at: task ? 0 : 8, id: task ? undefined : "repeat",
+      chatId: "c9", itemsKey: "k2" });
+  }
+  // Losing the next full state must not give an old button the new transcript's address.
+  onMessage({ data: { ...initialState, chat: { ...initialState.chat, itemsKey: "k3", items: undefined } } });
+  assert.doesNotMatch(elements.get("transcript").innerHTML, /data-undo="repeat"/);
+  assert.equal(posted.at(-1).type, "refreshTranscript");
+  onMessage({ data: { ...initialState, chat: { ...initialState.chat, itemsKey: "k3", items: [saved] } } });
+  assert.match(elements.get("transcript").innerHTML, /data-undo="repeat"/);
+  onMessage({ data: initialState });
 
   // Clicking the step requests lazy stepOutput, shows Loading…, and renders full output once delivered.
   const fakeBtn = { dataset: { step: "s1" }, matches: () => false, closest: () => null };

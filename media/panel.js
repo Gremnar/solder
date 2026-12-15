@@ -92,6 +92,8 @@
       autosize();
     } else drafts.set(target, joinDraft(text, drafts.get(target) || ""));
   }
+  /** @type {Set<string>} */
+  let reportedDrafts = new Set();
   function saveDraft() {
     if (!state) return;
     const chat = state.chat.id;
@@ -100,6 +102,13 @@
     for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
     vscode.setState({ noteWaiting: [...waiting], redirected: [...redirected], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
       receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
+    // The host needs only IDs for draft-only navigation, including the interval
+    // between clearing the composer and receiving an admission decision.
+    const ids = new Set([...stored.keys(), ...[...waiting.values()].map(draft => draft.chatId)]);
+    if (ids.size !== reportedDrafts.size || [...ids].some(id => !reportedDrafts.has(id))) {
+      reportedDrafts = ids;
+      vscode.postMessage({ type: "draftPresence", ids: [...ids] });
+    }
   }
   /** @param {any} fields */
   function submitDraft(fields) {
@@ -1460,8 +1469,8 @@
     const mark = item.pending ? "" : item.undone ? ICONS.undo : item.failed ? ICONS.cross : ICONS.check;
     const acts = item.change && !item.pending
       ? `<span class="acts">${item.previewable ? `<button data-preview-file="${escape(item.path)}" title="Open in Solder Live Preview" aria-label="Preview: ${escape(item.path)}">Preview</button>` : ""}` +
-        `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
-        `${item.undone ? "" : `<button data-undo="${escape(item.id)}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
+        `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" data-index="${item.at}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
+        `${item.undone ? "" : `<button data-undo="${escape(item.id)}" data-index="${item.at}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
     const label = item.pending ? item.label : (item.summary || item.label) + (item.undone ? " · undone" : "");
     const hasOut = !!(item.hasOutput || item.output);
     const outText = item.output ?? stepOutputs.get(item.id);
@@ -2670,8 +2679,10 @@
     const was = state;
     // When `post()` omitted unchanged `items` over IPC, keep the cached array reference for this chat.
     if (message.chat && !Array.isArray(message.chat.items)) {
-      const same = was && was.chat?.id === message.chat.id && Array.isArray(was.chat.items);
+      const same = was && was.chat?.id === message.chat.id && was.chat.itemsKey === message.chat.itemsKey && Array.isArray(was.chat.items);
       message.chat.items = same ? was.chat.items : [];
+      // A lost full update must never give an older button a new address.
+      if (!same && message.chat.itemsKey) vscode.postMessage({ type: "refreshTranscript" });
       if (same && typeof message.chat.itemsHidden !== "number" && typeof was.chat.itemsHidden === "number") {
         message.chat.itemsHidden = was.chat.itemsHidden;
       }
@@ -2816,7 +2827,8 @@
     const message = event.data;
     if (message.type === "state") {
       // Carry forward cached `items` if a newer deferred state omitted unchanged `items` after an earlier deferred state included them.
-      if (message.chat && !Array.isArray(message.chat.items) && reveal.pending?.chat?.id === message.chat.id && Array.isArray(reveal.pending.chat.items)) {
+      if (message.chat && !Array.isArray(message.chat.items) && reveal.pending?.chat?.id === message.chat.id &&
+          reveal.pending.chat.itemsKey === message.chat.itemsKey && Array.isArray(reveal.pending.chat.items)) {
         message.chat.items = reveal.pending.chat.items;
         if (typeof message.chat.itemsHidden !== "number" && typeof reveal.pending.chat.itemsHidden === "number") {
           message.chat.itemsHidden = reveal.pending.chat.itemsHidden;
@@ -2890,6 +2902,12 @@
       if (state) renderComposer();
     } else if (message.type === "draftResult") {
       settleDraft(message);
+    } else if (message.type === "moveDraft") {
+      // A peer deleted the source on focus, with no note or Send to redirect it.
+      if (!state) return;
+      const text = takeDraft(message.chatId);
+      if (text) { restoreDraft(message.target, text); saveDraft(); }
+      vscode.postMessage({ type: "draftReceived", chatId: message.chatId, receipt: message.receipt });
     } else if (message.type === "editText") {
       if (!state) return; // ready replays unsettled edits after the initial state
       const { receipt, chatId, text } = message;
@@ -3254,8 +3272,12 @@
       renderTranscript();
       return;
     }
-    if (d.undoTask) { vscode.postMessage({ type: "undoTask", at: Number(d.undoTask) }); return; }
-    if (d.reviewTask) { vscode.postMessage({ type: "reviewTask", at: Number(d.reviewTask) }); return; }
+    if (d.undo || d.review || d.undoTask || d.reviewTask) {
+      const type = d.undo ? "undo" : d.review ? "review" : d.undoTask ? "undoTask" : "reviewTask";
+      vscode.postMessage({ type, chatId: state.chat.id, itemsKey: state.chat.itemsKey,
+        id: d.undo || d.review, at: Number(d.index ?? d.undoTask ?? d.reviewTask) });
+      return;
+    }
     if (d.preview) {
       const card = /** @type {HTMLElement | null} */ (el.closest(".approval"));
       vscode.postMessage({ type: "previewApproval", id: d.preview, chatId: card?.dataset.chat || state.chat.id });
@@ -3314,9 +3336,7 @@
     else if (d.model) { closeMenus(); vscode.postMessage({ type: "model", id: d.model }); }
     else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
     else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
-    else if (d.undo) vscode.postMessage({ type: "undo", id: d.undo });
     else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer), chatId: state.chat.id });
-    else if (d.review) vscode.postMessage({ type: "review", id: d.review });
     else if (d.decide) {
       const card = /** @type {HTMLElement} */ (el.closest(".approval"));
       const note = /** @type {HTMLInputElement} */ (card.querySelector("input")).value;
