@@ -219,3 +219,24 @@ for (const edit of [true, false]) test((edit ? "Edit" : "Delete") + " save failu
   assert.doesNotMatch(extra.context, /old attachment/);
   assert.deepEqual(extra.attachments, chips);
 });
+
+test("focus deletion sends the draft and chips to one reachable target before a stale Send arrives", async t => {
+  const { panel, peer, chat, ask, last, request, submit } = await open(t);
+  panel.unreadChats = new Map();
+  panel.awayDone = [];
+  delete panel.scopedChats;
+  const stale = request();
+  assert.ok(peer.remove(chat.id));
+  assert.equal(panel.syncChat(), "gone");
+  const move = last("moveDraft");
+  assert.equal(move.chatId, chat.id);
+  assert.equal(move.target, panel.chat.id);
+  await submit({ type: "draftReceived", chatId: chat.id, receipt: move.receipt });
+  await submit(stale);
+  assert.equal(last("draftResult").accepted, false);
+  assert.equal(ask.mock.callCount(), 0);
+  assert.ok(panel.scopedChats().some(item => item.id === move.target && item.draft));
+  assert.equal(panel.attachments.length, 1);
+  assert.equal(panel.attachments[0].text, "current attachment");
+  assert.ok(!panel.drafts.has(chat.id));
+});

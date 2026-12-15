@@ -39,13 +39,8 @@
     }
     const draft = waiting.get(result.handle);
     if (!draft) {
-      // A pending note can be retired by a cross-window deletion before
-      // Send. An in-flight command already owns its own redirection.
-      if (!result.sent && result.target && result.target !== result.chatId && !pendingDrafts.has(result.chatId)) {
-        const text = takeDraft(result.chatId);
-        if (text) restoreDraft(result.target, text);
-        saveDraft();
-      }
+      // Focus can retire a pending note before an in-flight command is admitted.
+      if (!result.sent && result.target && result.target !== result.chatId) moveDraft(result.chatId, result.target);
       return;
     }
     if (draft.chatId !== result.chatId) return;
@@ -65,7 +60,7 @@
     }
     saveDraft();
   }
-  /** @type {Map<string, {id: string, text: string, later?: string}>} */
+  /** @type {Map<string, {id: string, text: string, later?: string, target?: string}>} */
   const pendingDrafts = new Map(saved.pendingDrafts || []);
   const inherited = new Set(pendingDrafts.keys());
   for (const [key, pending] of pendingDrafts) {
@@ -105,15 +100,32 @@
     // The host needs only IDs for draft-only navigation, including the interval
     // between clearing the composer and receiving an admission decision.
     const ids = new Set([...stored.keys(), ...[...waiting.values()].map(draft => draft.chatId)]);
+    for (const [key, pending] of pendingDrafts) if (pending.target) {
+      ids.delete(key);
+      ids.add(pending.target);
+    }
     if (ids.size !== reportedDrafts.size || [...ids].some(id => !reportedDrafts.has(id))) {
       reportedDrafts = ids;
       vscode.postMessage({ type: "draftPresence", ids: [...ids] });
     }
   }
+  /** The receipt still names the original chat, even after a focus refresh
+   * moves its attachments and type-ahead to a new chat. @param {string} chatId @param {string} target */
+  function moveDraft(chatId, target) {
+    const pending = pendingDrafts.get(chatId);
+    if (pending) pending.target = target;
+    const text = takeDraft(chatId);
+    if (text) restoreDraft(target, text);
+    saveDraft();
+  }
+  /** @param {string} chatId */
+  function submitting(chatId) {
+    return pendingDrafts.has(chatId) || [...pendingDrafts.values()].some(item => item.target === chatId);
+  }
   /** @param {any} fields */
   function submitDraft(fields) {
     const chatId = state.chat.id;
-    if (pendingDrafts.has(chatId)) return;
+    if (submitting(chatId)) return;
     const draftId = Date.now().toString(36) + "-" + (++draftSequence);
     pendingDrafts.set(chatId, { id: draftId, text: input.value });
     clearBox();
@@ -126,7 +138,7 @@
     pendingDrafts.delete(result.chatId);
     inherited.delete(result.chatId);
     if (!result.accepted) {
-      const target = result.target || result.chatId;
+      const target = pending.target || result.target || result.chatId;
       restoreDraft(target, target === result.chatId ? pending.text : joinDraft(pending.text, takeDraft(result.chatId)));
     }
     saveDraft();
@@ -2700,8 +2712,8 @@
     }
     state = message;
     for (const receipt of message.draftReceipts || []) settleDraft(receipt);
-    if (inherited.has(state.chat.id)) {
-      const key = state.chat.id;
+    for (const key of inherited) {
+      if ((pendingDrafts.get(key)?.target || key) !== state.chat.id) continue;
       const draftId = pendingDrafts.get(key)?.id;
       if (!message.submitting?.includes(JSON.stringify([key, draftId]))) {
         settleDraft({ chatId: key, draftId, accepted: false });
@@ -2903,10 +2915,8 @@
     } else if (message.type === "draftResult") {
       settleDraft(message);
     } else if (message.type === "moveDraft") {
-      // A peer deleted the source on focus, with no note or Send to redirect it.
       if (!state) return;
-      const text = takeDraft(message.chatId);
-      if (text) { restoreDraft(message.target, text); saveDraft(); }
+      moveDraft(message.chatId, message.target);
       vscode.postMessage({ type: "draftReceived", chatId: message.chatId, receipt: message.receipt });
     } else if (message.type === "editText") {
       if (!state) return; // ready replays unsettled edits after the initial state
@@ -3114,7 +3124,7 @@
     if (note && state.busy && (!state.noteRun || (!text && state.attachments.length === 1))) return;
     const fields = { type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file };
     if (note && !state.busy) {
-      if (pendingDrafts.has(state.chat.id)) return;
+      if (submitting(state.chat.id)) return;
       waiting.set(note.id, { chatId: state.chat.id, text: input.value });
       clearBox();
       vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, chatId: state.chat.id, knowledge: note.id });
