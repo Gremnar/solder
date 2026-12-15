@@ -22,6 +22,7 @@ button{font:inherit;background:var(--vscode-button-background);color:var(--vscod
 button:hover{background:var(--vscode-button-hoverBackground)}
 :focus-visible{outline:2px solid var(--vscode-focusBorder);outline-offset:2px}
 #feedback{display:grid;overflow-wrap:anywhere}
+body:has(#view:focus-visible) #feedback{position:sticky;top:0;z-index:1;background:var(--vscode-editor-background,Canvas);pointer-events:none}
 #feedback::before,#status{grid-area:1/1}
 #feedback::before{content:attr(data-guide);visibility:hidden}
 #stage{position:relative;max-width:${WIDTH}px;margin:10px 0}
@@ -35,7 +36,7 @@ canvas{display:block;max-width:100%;height:auto;touch-action:none;cursor:crossha
 <button id="inspect">Inspect with Solder…</button><button id="draft">Add selection to draft</button>
 <div>Inspect adds the full image. Selection adds only coordinates or selected text. Describe the changes in chat, then press Send.</div>
 <div id="stage"><canvas id="view" tabindex="0" aria-label="Mark an area. Arrows move, Shift and arrows resize, Escape clears." aria-describedby="status" width="${WIDTH}" height="${HEIGHT}"></canvas><div id="mark" hidden></div></div>
-<details><summary id="page-text">Page text · includes hidden text</summary><textarea id="text" readonly rows="6" aria-labelledby="page-text"></textarea></details>
+<details><summary id="page-text">Page text · includes hidden text</summary><p id="text-help">Both buttons include the selected text. Close Page text to leave it out.</p><textarea id="text" readonly rows="6" aria-labelledby="page-text" aria-describedby="text-help"></textarea></details>
 </div>
 <script nonce="${nonce}" data-token="${token}" data-kind="${kind}" data-source="${Buffer.from(source).toString("base64")}">${script}</script></body></html>`;
 }

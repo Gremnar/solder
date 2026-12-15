@@ -69,6 +69,7 @@
     for (const el of page.body.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,div,section,article,header,footer,br,tr,td,th,button,dt,dd,blockquote,pre,figcaption,option,text"))
       el.after("\n");
     passage.value = (page.body.textContent || "").trim();
+    passage.setSelectionRange(0, 0);
   } catch {
     status.textContent = "Static Preview needs self-contained HTML or SVG with inline styles. Scripts, linked assets and complex images are unsupported.";
     api.postMessage({ type: "failed", token });
@@ -78,8 +79,41 @@
   status.textContent = "Drag to mark an area, or use the arrow keys on the image. Shift resizes. Esc clears.";
   // Keep the wrapped guidance's space as the live status changes under the pointer.
   get("feedback").dataset.guide = status.textContent;
+  const details = passage.closest("details");
+  const selectedText = () => details?.open ? passage.value.slice(passage.selectionStart, passage.selectionEnd) : "";
   /** @type {number[] | null} */
   let rect = null, anchor = /** @type {number[] | null} */ (null);
+  // A textarea can retain a selection without painting it after focus moves.
+  // Show exactly which parts will be added, including when using the keyboard.
+  let included = 0;
+  function describe() {
+    const area = rect ? "Area at ("+rect[0]+", "+rect[1]+"), "+rect[2]+" × "+rect[3]+" px." : "";
+    if (included) {
+      const summary = included > 2000 ? "Select at most 2,000 characters." : "Page text included ("+included+" chars).";
+      status.textContent = (area ? area+" " : "")+summary;
+    } else status.textContent = area ? area+" Esc clears." : "No area marked.";
+  }
+  function updateText() {
+    const text = selectedText();
+    const n = text.trim() ? text.length : 0;
+    if (n === included) return; // The initial caret event should leave the guide visible.
+    included = n;
+    describe();
+  }
+  passage.addEventListener("select", updateText);
+  passage.addEventListener("selectionchange", updateText);
+  passage.addEventListener("blur", updateText);
+  details?.addEventListener("toggle", updateText);
+  passage.onkeydown = e => {
+    if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || (e.key !== "Home" && e.key !== "End")) return;
+    // Chromium's read-only field can move the document selection instead.
+    e.preventDefault();
+    const end = e.key === "End";
+    const pos = end ? passage.value.length : 0;
+    passage.setSelectionRange(pos, pos);
+    passage.scrollTop = end ? passage.scrollHeight : 0;
+    updateText();
+  };
   /** @param {number[] | null} box */
   function mark(box) {
     rect = box;
@@ -88,8 +122,8 @@
     if (box) {
       const [x,y,width,height] = box;
       Object.assign(el.style, { left: x/w*100+"%", top: y/h*100+"%", width: width/w*100+"%", height: height/h*100+"%" });
-      status.textContent = "Area at ("+x+", "+y+"), "+width+" × "+height+" px. Esc clears.";
-    } else status.textContent = "No area marked.";
+    }
+    describe();
   }
   /** @param {PointerEvent} e */
   function point(e) {
@@ -123,11 +157,16 @@
     box[j] = Math.max(e.shiftKey ? 1 : 0, Math.min((i ? h : w)-box[e.shiftKey ? i : i+2],
       box[j]+(/Left|Up/.test(e.key) ? -8 : 8)));
     mark(box);
+    if (document.activeElement === canvas) {
+      const el = get("mark");
+      el.style.scrollMarginTop = get("feedback").offsetHeight + 4 + "px";
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   };
   // Moving focus to a button on mouse down would collapse the passage before click.
   for (const type of ["draft","inspect"]) get(type).onmousedown = e => e.preventDefault();
   for (const type of ["draft","inspect"]) get(type).onclick = () => {
-    const text = passage.closest("details")?.open ? passage.value.slice(passage.selectionStart, passage.selectionEnd) : "";
+    const text = selectedText();
     if (type === "draft" && !rect && !text.trim()) {
       status.textContent = "Mark an area or select a passage under Page text first.";
       return;

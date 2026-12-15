@@ -92,11 +92,35 @@ function selectionLayout() {
   const passage = get("text");
   if (!passage.readOnly || !get(passage.getAttribute("aria-labelledby"))) throw Error("Unlabelled page text");
   passage.focus();
+  if (passage.selectionStart || passage.selectionEnd) throw Error("Page text opens at the end");
+  for (const end of [true, false]) {
+    const e = new KeyboardEvent("keydown", { key: end ? "End" : "Home", ctrlKey: true, cancelable: true });
+    passage.dispatchEvent(e);
+    const caret = end ? passage.value.length : 0;
+    if (!e.defaultPrevented || document.activeElement !== passage || passage.selectionStart !== caret
+      || passage.selectionEnd !== caret) throw Error("Page text lost its caret");
+  }
   passage.select();
   if (passage.selectionStart !== 0 || passage.selectionEnd !== passage.value.length
     || !/ColA\s+ColB\s+Save\s+Cancel/.test(passage.value)) throw Error("Page text selection or block separators");
   passage.setSelectionRange(0, passage.value.indexOf("caption") + "caption".length);
+  passage.dispatchEvent(new Event("select"));
+  canvas.focus();
+  if (!status.textContent.includes("Page text included") || !status.textContent.includes("Area at"))
+    throw Error("Both selections must stay visible after focus moves");
+  key("ArrowRight");
+  key("ArrowLeft");
+  if (!status.textContent.includes("Page text included") || status.getBoundingClientRect().top < -1)
+    throw Error("Keyboard readout went off screen");
+  const details = passage.closest("details");
+  details.open = false;
+  details.dispatchEvent(new Event("toggle"));
+  if (status.textContent.includes("Page text included") || !status.textContent.includes("Area at"))
+    throw Error("Closing Page text must omit its selection and keep the area");
+  details.open = true;
+  details.dispatchEvent(new Event("toggle"));
   get("draft").focus();
+  if (!status.textContent.includes("Page text included")) throw Error("Pending passage missing at the button");
   get("draft").click();
   return widths;
 }
