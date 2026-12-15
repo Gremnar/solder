@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.2 (2026-12-14)
+
+Use `/coordinate <task>` in a writable Tool chat to give two or three editors a shared plan and separate files. Describe the cross-file requirement in the command. A small change can still stay with the main chat.
+
+- **Optional review.** Use `/coordinate --review <task>` to allow one extra billed request to check the combined saves. Expand the last editor step to see findings and missing evidence. The reviewer sees excerpts, so verify important changes yourself. Later edits need a fresh check.
+- **Folder and chat safety.** Running edits stay in the folder where they started. Send, Review and Undo check that the target still matches what you saw. If another window deletes a chat during Send, a rejected draft can be recovered without sending it again.
+- **Attachments.** Edit checks the combined image size and removes duplicates before changing history. If Edit or Delete cannot save, the original turn and pending attachments stay in place.
+- **Project exports.** Both ZIP options exclude Solder's private storage, including chats, attachments and backups, even when it falls inside the exported folder. Check other project files for sensitive content before sharing.
+
+Delegation must be enabled. Coordinated work supports 4–12 files and up to 6,000 characters of encoded task and shared context. Use text attachments or selections. Editors can incur additional charges.
+
 ## 0.5.1 (2026-12-10)
 
 *Delegated subagents (`delegate`): Assist-first read-only scouts and scoped Tool-lane edit workers (`SIM-029`).*
