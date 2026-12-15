@@ -157,6 +157,103 @@ for (const assist of [false, true]) {
   }
 }
 
+for (const assist of [false, true]) {
+  const lane = assist ? "Assist" : "Tool";
+  const field = assist ? "assistTokens" : "tokens";
+  for (const changed of ["neither", "local", "peer"]) {
+    test(lane + " queued saves after EIO count peer and in-flight usage once, new turns in " + changed, async t => {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "save-"));
+      t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+      const { a, b, mine, theirs, onDisk, files } = await twoWindows(folder);
+      Object.assign(theirs, { title: "Peer name", titleSource: "user", pinned: true });
+      theirs.usage[field] = 17;
+      if (!assist) theirs.usage.side = 17;
+      const extra = { role: "user", content: "newer" };
+      if (changed === "peer") theirs.messages.push(extra);
+      await b.save(theirs);
+      if (changed === "local") mine.messages.push(extra);
+      const write = fs.promises.writeFile;
+      let attempts = 0;
+      t.mock.method(fs.promises, "writeFile", async (file, ...args) => {
+        if (file === a.file(mine.id) + "." + process.pid + ".tmp" && ++attempts <= 2) {
+          // New local work after serialization must survive the failed write.
+          mine.usage[field] += 31;
+          throw Object.assign(new Error("Temporary write failed"), { code: "EIO" });
+        }
+        return write(file, ...args);
+      });
+      const results = await Promise.allSettled([a.save(mine), a.save(mine), a.save(mine)]);
+      assert.deepEqual(results.map(r => r.status), ["rejected", "rejected", "fulfilled"]);
+      for (const copy of [mine, onDisk()]) {
+        assert.equal(copy.usage[field], 17 + 31 + 31);
+        if (!assist) assert.equal(copy.usage.side, 17);
+        assert.deepEqual([copy.title, copy.titleSource, copy.pinned], ["Peer name", "user", true]);
+        assert.equal(copy.messages.length, changed === "neither" ? 2 : 3);
+      }
+      assert.deepEqual(files(), ["shared1.json"]);
+    });
+  }
+
+  test(lane + " engine recovery after a failed first checkpoint keeps the peer charge once", async t => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "save-"));
+    t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+    const { a, b, mine, theirs, onDisk } = await twoWindows(folder);
+    Object.assign(mine, { title: "Manual name", titleSource: "user" });
+    await a.save(mine);
+    theirs.usage[field] = 17;
+    if (!assist) theirs.usage.side = 17;
+    await b.save(theirs);
+    let requests = 0, writes = 0;
+    const write = a.write.bind(a);
+    t.mock.method(a, "write", async c => {
+      if (!writes++) throw Object.assign(new Error("Temporary write failed"), { code: "EIO" });
+      return write(c);
+    });
+    const engine = new Engine({
+      client: { reply: async () => { requests++; throw new Error("Unexpected request"); } },
+      settings: () => ({ model: "model-a", assistModels: assist ? ["model-a"] : [], compactAt: 100000, maxRounds: 2 }),
+      host: { systemPrompt: async () => "", needsApproval: () => null, runTool: async () => ({ output: "", summary: "" }),
+        save: c => a.save(c) },
+      onEvent() {},
+    });
+    await engine.ask(mine, "next");
+    assert.ok(writes >= 2);
+    assert.equal(requests, 0);
+    const disk = onDisk();
+    assert.deepEqual([disk.title, disk.titleSource, disk.messages.length], ["Manual name", "user", 3]);
+    assert.deepEqual(disk.usage, theirs.usage);
+  });
+}
+
+for (const deleted of [false, true]) {
+  test("a failed merge respects the next peer " + (deleted ? "deletion" : "turn and charge"), async t => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "save-"));
+    t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+    const { a, b, mine, theirs, onDisk, files } = await twoWindows(folder);
+    theirs.messages.push({ role: "user", content: "peer" });
+    theirs.usage.tokens = 17;
+    await b.save(theirs);
+    const failed = t.mock.method(a, "write", async () => { throw new Error("Write failed"); });
+    await assert.rejects(a.save(mine), /Write failed/);
+    failed.mock.restore();
+    assert.equal(a.changedElsewhere(mine.id), true, "a failed write did not certify the new revision");
+    if (deleted) {
+      assert.ok(b.remove(mine.id));
+      await a.save(mine);
+      assert.deepEqual(files(), []);
+      return;
+    }
+    mine.usage.tokens += 31;
+    theirs.usage.tokens += 7;
+    theirs.messages.push({ role: "assistant", content: "answer" });
+    await b.save(theirs);
+    await a.save(mine);
+    assert.deepEqual(onDisk().messages, theirs.messages);
+    assert.equal(onDisk().usage.tokens, 17 + 31 + 7);
+    assert.deepEqual(files(), ["shared1.json"]);
+  });
+}
+
 test("rename uses the locked bytes even if a peer manual name reuses the stamp", async t => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "name-"));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
