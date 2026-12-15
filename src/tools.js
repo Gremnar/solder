@@ -130,6 +130,11 @@ class WorkspaceTools {
     this._silent = new Set();
     /** @type {DocsIndex | null | undefined} the docs index, once opened (null: no SQLite here) */
     this._docs = undefined;
+    this._docsLifetime = new AbortController();
+    /** @type {Set<Promise<unknown>>} */
+    this._docsReaders = new Set();
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    this._docsTimer = undefined;
     /** Languages whose diagnostics VS Code has reported: an edit there is worth waiting for. */
     this._diagnosed = new Set();
     try {
@@ -1583,6 +1588,7 @@ class WorkspaceTools {
 
   /** Asynchronously probe configured docs folders without stalling the extension host on slow UNC shares. */
   _probeDocsFolders(/** @type {{path: string, about: string}[]} */ list) {
+    if (this._docsLifetime.signal.aborted) return;
     const cache = (this._docsReachable ??= new Map());
     const inflight = (this._docsProbing ??= new Set());
     const now = Date.now();
@@ -1633,9 +1639,19 @@ class WorkspaceTools {
 
   /** Release the docs index SQLite connection and background resources on extension deactivation. */
   dispose() {
-    this.stopDocs();
-    try { this._docs?.close(); } catch { /* ignore */ }
-    this._docs = undefined;
+    if (this._docsLifetime.signal.aborted) return;
+    const index = this._docs;
+    this._docs = null; // Late callbacks and chat views must never reopen it.
+    clearTimeout(this._docsTimer);
+    this._docsLifetime.abort();
+    this._docsRun?.controller.abort();
+    this._docsRun = null;
+    if (!index) return;
+    // Abort is cooperative. A refresh or vector search may still be using SQLite.
+    const draining = [...this._docsReaders];
+    if (index.active) draining.push(index.active);
+    if (draining.length) void Promise.allSettled(draining).then(() => index.close());
+    else index.close();
   }
 
   /** The docs index (opened on first use), or null when this VS Code's runtime has no SQLite. */
@@ -1693,6 +1709,7 @@ class WorkspaceTools {
    * folders take a while the first time; searches meanwhile say the index is still being built.
    */
   async refreshDocs() {
+    if (this._docsLifetime.signal.aborted) return;
     const folders = this.docsFolders().map((folder) => folder.path);
     const dbFile = path.join(this.context.globalStorageUri.fsPath, "docs", "docs.sqlite");
     // Avoid creating/opening docs.sqlite on startup when no docs folders are configured and no index exists yet.
@@ -1709,7 +1726,10 @@ class WorkspaceTools {
       // Again after it, once however often that's asked meanwhile.
       if (!this._docsAgain) {
         this._docsAgain = true;
-        index.active.catch(() => {}).finally(() => { this._docsAgain = false; this.refreshDocs(); });
+        index.active.catch(() => {}).finally(() => {
+          this._docsAgain = false;
+          if (!this._docsLifetime.signal.aborted) this.refreshDocs();
+        });
       }
       return;
     }
@@ -1717,6 +1737,7 @@ class WorkspaceTools {
     this._docsRun = { mark, controller };
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: model ? "Solder: indexing docs, with meaning" : "Solder: indexing docs" },
       (progress) => {
+        if (controller.signal.aborted || this._docsLifetime.signal.aborted) return Promise.resolve();
         // The status bar counts the passages as they get their vectors; the log has a line every 320 or so.
         let logged = 0;
         const embed = model && this.embedder && !held ? { model, cache: this.embedCache(),
@@ -1730,6 +1751,7 @@ class WorkspaceTools {
           // Yield quietly while the Tool lane is actively sending requests so background embedding doesn't collide with per-minute limits.
           pause: () => !!this.pauseEmbedding?.(),
           onBatch: () => {
+            if (this._docsLifetime.signal.aborted) return;
             const { passages, embedded } = index.vectorCount(model);
             progress?.report({ message: `${embedded.toLocaleString("en-US")} of ${passages.toLocaleString("en-US")} passages` });
             if (index.embedding.done - logged >= 320) {
@@ -1739,9 +1761,11 @@ class WorkspaceTools {
           } } : undefined;
         return index.refresh(folders, { ms: 30 * 60_000, embed, signal: controller.signal });
       }).then((/** @type {any} */ result) => {
+        if (this._docsLifetime.signal.aborted) return;
         if (result?.unread) this.onDocsLog?.(`docs index: ${result.unread.toLocaleString("en-US")} file${result.unread === 1 ? "" : "s"} couldn't be read this time (in use, or the folder didn't answer): kept as indexed, tried again next time`);
       }, () => {});
     if (this._docsRun?.controller === controller) this._docsRun = null;
+    if (this._docsLifetime.signal.aborted) return;
     const embed = model && this.embedder && !held;
     if (embed) {
       // The big run that was started is done: the next big one (a new folder, another model) waits for you again.
@@ -1826,6 +1850,9 @@ class WorkspaceTools {
 
   /** The best passages in the docs for a query; a short catch-up of the index first (up to 4 s). */
   async searchDocs(/** @type {string} */ query, /** @type {AbortSignal} */ signal) {
+    const lifetime = this._docsLifetime.signal;
+    lifetime.throwIfAborted();
+    signal = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
     const folders = this.docsFolders();
     if (!folders.length) throw new ToolError(RESULTS.docsNone);
     const index = this.docsIndex();
@@ -1835,6 +1862,7 @@ class WorkspaceTools {
     const stale = roots.some((root) => Date.now() - index.walkedAt(root) > 2 * 60_000);
     const state = index.active ? { files: index.count(), unfinished: true, truncated: false }
       : stale ? await index.refresh(roots, { ms: 4000, signal }) : { files: index.count(), unfinished: false, truncated: false };
+    lifetime.throwIfAborted();
     // By meaning too, once there are vectors: the query's own vector (one small request), merged with the keyword ranking.
     let meaning = null;
     const model = this.semantic();
@@ -1843,7 +1871,10 @@ class WorkspaceTools {
     // unless the user stopped it, a big run is waiting, today's budget is paused, or embedding stopped on an error.
     if (counts && counts.embedded < counts.passages && !index.active && !this.embedState().held
       && !index.embedding.waiting && !index.embedding.paused && !index.embedding.error) {
-      setTimeout(() => this.refreshDocs(), 0);
+      this._root._docsTimer ??= setTimeout(() => {
+        this._root._docsTimer = undefined;
+        if (!lifetime.aborted) this.refreshDocs();
+      }, 0);
     }
     if (counts && counts.embedded) {
       const cacheKey = `${model}\0${query}`;
@@ -1860,6 +1891,7 @@ class WorkspaceTools {
       } else {
         try {
           const { vectors, tokens } = await this.embedder(model, [query], AbortSignal.any([signal, AbortSignal.timeout(20_000)]));
+          lifetime.throwIfAborted();
           if (qCache.size >= 64) qCache.delete(qCache.keys().next().value);
           qCache.set(cacheKey, vectors[0]);
           // How near a passage must be to count: Solder's own floor, or yours.
@@ -1874,7 +1906,10 @@ class WorkspaceTools {
         }
       }
     }
-    const hits = await index.search(query, undefined, meaning ? { ...meaning, signal } : null);
+    const reader = index.search(query, undefined, meaning ? { ...meaning, signal } : null);
+    this._docsReaders.add(reader);
+    const hits = await reader.finally(() => this._docsReaders.delete(reader));
+    lifetime.throwIfAborted();
     // What the best match scored, for tuning the floor by; nothing near enough means the keywords alone answered.
     const near = meaning ? index.lastNearest : null;
     if (near) this.onDocsLog?.(near.kept ? `docs search by meaning · best similarity ${near.best.toFixed(3)} · ${near.kept} at or above the floor (${near.floor})`

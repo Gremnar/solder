@@ -18,6 +18,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
+/** @typedef {{stamp: string, hash: string, body: string, set: Record<string, any>}} Revision */
+
 /** @type {Map<string, {chat: any, close?: () => void}>} */
 const batches = new Map();
 
@@ -99,6 +101,7 @@ function batchAlive(owner, folder) {
 
 /** What you set on a chat, apart from what's said in it: carried onto the other window's turns when a copy is behind. */
 const SETTABLE = ["title", "titleSource", "titledAt", "pinned", "archived", "model", "effort", "folder", "project", "notes", "pasteUnasked"];
+const USAGE_TOTALS = ["tokens", "side", "assistTokens"];
 /** Caps on searchable body length per chat and total in-memory search/chat caches. */
 const MAX_SEARCH_BODY_CHARS = 400_000;
 const MAX_SEARCH_INDEX_CHARS = 24_000_000;
@@ -170,6 +173,8 @@ class ChatStore {
     this.saving = new Map();
     /** Chats deleted in this window: a save that was waiting (or writing) when one went doesn't bring it back. */
     this.removed = new Set();
+    /** A lookup can observe a peer deletion before a delayed Send settles. IDs only. @type {Set<string>} */
+    this.missing = new Set();
     /** @type {Map<string, {stamp: string, summary: any}>} each file's list entry, until the file changes */
     this.summaries = new Map();
     /** @type {Map<string, {stamp: string, validatedAt: number, title: string, titleLow: string, body: string, bodyLow: string, chars: number}>} cached searchable chat text (no raw tool output) */
@@ -178,9 +183,12 @@ class ChatStore {
     /**
      * Each chat's file as this window last read or wrote it: its stamp ("" for no file), its text and what's said in
      * it as hashes, and what was set on it. What another window did since is told from these.
-     * @type {Map<string, {stamp: string, hash: string, body: string, set: Record<string, any>}>}
+     * @type {Map<string, Revision>}
      */
     this.known = new Map();
+    /** Peer revision already merged into this exact object, pending a
+     * successful write. @type {WeakMap<object, {base: Revision, peer: Revision}>} */
+    this.merged = new WeakMap();
     /** @type {Map<string, string>} by chat: the copy that holds another window's turns, when both added some */
     this.copies = new Map();
   }
@@ -365,6 +373,7 @@ class ChatStore {
 
   /** Track a chat in the LRU-bounded `this.cache`, evicting unpinned idle chats when over budget. @param {string} id @param {any} chat @param {number} [estBytes] */
   _cacheSet(id, chat, estBytes) {
+    this.missing.delete(id);
     const prev = this._cacheBytes.get(id) || 0;
     this.cache.delete(id);
     this.cache.set(id, chat);
@@ -408,6 +417,8 @@ class ChatStore {
         // Deleted in another window: gone here too.
         this._cacheDelete(id);
         this.known.delete(id);
+        this.missing.add(id);
+        if (this.missing.size > 32) this.missing.delete([...this.missing][0]);
         return null;
       }
       // Single read + single hash when stamp changed (eliminates prior 3x sync read in refresh/load).
@@ -498,6 +509,29 @@ class ChatStore {
     if (sha(text) !== known.hash) return true;
     known.stamp = stamp;
     return false;
+  }
+
+  /** Consume a confirmed peer deletion for an offscreen draft. An unknown ID,
+   * unsaved chat, local removal or unreadable drive is not evidence. @param {string} id */
+  takePeerDeletion(id) {
+    if (this.removed.has(id) || this.saving.has(id) || ownsBatch(this.cache.get(id)) ||
+        (!this.known.get(id)?.stamp && !this.missing.has(id)) || stampOf(this.file(id)) !== "") return false;
+    this._cacheDelete(id);
+    this.known.delete(id);
+    this.missing.delete(id);
+    this.listed = null;
+    return true;
+  }
+
+  /** For sensitive Sends, check actual bytes even if a file stamp was reused.
+   * An unreadable or concurrently written chat is not a valid baseline. @param {string} id */
+  currentOnDisk(id) {
+    if (this.removed.has(id) || this.saving.has(id)) return false;
+    const known = this.known.get(id);
+    try {
+      const text = fs.readFileSync(this.file(id), "utf8");
+      return !!known?.stamp && sha(text) === known.hash;
+    } catch (error) { return /** @type {any} */ (error)?.code === "ENOENT" && !known?.stamp; }
   }
 
   /** A chat's file as text, or null. @param {string} id */
@@ -649,6 +683,7 @@ class ChatStore {
     }
     const stamp = stampOf(target) ?? "";
     this.known.set(chat.id, { stamp, hash: sha(text), body, set });
+    this.merged.delete(chat);
     this._upsertListed(chat, stamp);
   }
 
@@ -663,7 +698,12 @@ class ChatStore {
    * @param {any} chat @returns {Promise<boolean>} whether to go on and save
    */
   async settle(chat) {
-    const known = this.known.get(chat.id);
+    // A failed write leaves the merge and any later local work in memory.
+    // Retry from the peer revision already incorporated, without certifying
+    // the failed save to readers or to the dispatch guards.
+    const base = this.known.get(chat.id);
+    const pending = this.merged.get(chat);
+    const known = base && pending?.base === base ? pending.peer : base;
     const target = this.file(chat.id);
     const stamp = stampOf(target);
     // On first claim check the saved owner under the chat lock even when
@@ -671,16 +711,19 @@ class ChatStore {
     const own = ownsBatch(chat);
     const claiming = own && !batches.get(chat.batchOwner.id)?.close;
     const foreign = !own && !!chat.batchOwner;
-    if (known && stamp === known.stamp && !claiming && !foreign) return true;
+    // An equal-length peer rename can reuse the stamp. Check actual bytes
+    // under the lock before committing a changed title or its source.
+    const renamed = () => known && (chat.title !== known.set.title || chat.titleSource !== known.set.titleSource);
+    if (known && known === base && stamp === known.stamp && !renamed() && !claiming && !foreign) return true;
     if (stamp === null) {
       if (!known?.stamp && !claiming && !foreign) return true;
       const err = new Error(`Couldn't inspect ${path.basename(target)} before saving.`);
       /** @type {any} */ (err).code = "EIO";
       throw err;
     }
-    const mineAdded = !known || own || bodyOf(chat) !== known.body;
+    const changedBody = () => !known || own || bodyOf(chat) !== known.body;
     if (stamp === "") {
-      if (mineAdded || !known.stamp) return true;
+      if (!known?.stamp || changedBody()) return true;
       // Deleted there, and nothing new here: deleted here too, as if it had been done in this window.
       this.removed.add(chat.id);
       this._cacheDelete(chat.id);
@@ -691,7 +734,7 @@ class ChatStore {
     let text;
     try { text = await fs.promises.readFile(target, "utf8"); } catch (error) {
       if (/** @type {any} */ (error)?.code === "ENOENT") {
-        if (mineAdded || !known.stamp) return true;
+        if (!known?.stamp || changedBody()) return true;
         this.removed.add(chat.id);
         this._cacheDelete(chat.id);
         this.known.delete(chat.id);
@@ -700,36 +743,54 @@ class ChatStore {
       }
       throw error;
     }
-    const unchanged = known && sha(text) === known.hash;
+    const hash = sha(text);
+    const unchanged = known && hash === known.hash;
     if (known && unchanged && !claiming && !foreign) { known.stamp = stamp; return true; }
     const theirs = parse(text);
     if (!theirs) return true;
+    // A local turn or rename may have arrived during the read.
+    const mineAdded = changedBody();
     const active = this.batchAlive(theirs.batchOwner);
     if (mineAdded && active && (!own || theirs.batchOwner.id !== chat.batchOwner.id)) {
       throw new Error("Another window is still working on this batch.");
     }
-    if (!known) return true;
+    if (!known || !base) return true;
     if (unchanged) { known.stamp = stamp; return true; }
-    if (bodyOf(theirs) === known.body) {
-      if (!mineAdded) {
+    // An explicit name wins even if this window already set an automatic
+    // one before acquiring the lock. Keep text and source together.
+    if (chat.titleSource === "auto" && theirs.titleSource === "user") {
+      chat.title = theirs.title;
+      chat.titleSource = "user";
+    }
+    const body = bodyOf(theirs);
+    const newer = body !== known.body;
+    if (!newer || !mineAdded) {
+      const localTitle = renamed();
+      const mine = settable(chat);
+      const peer = { stamp, hash, body, set: settable(theirs) };
+      if (newer) {
+        for (const key of Object.keys(chat)) delete chat[key];
+        Object.assign(chat, theirs);
+      } else if (!mineAdded) {
         if (active) chat.batchOwner = theirs.batchOwner;
         else delete chat.batchOwner;
       }
-      // Only something set there (a pin, a name): kept, where this window didn't set the same thing itself.
-      for (const name of SETTABLE) {
-        if (!same(chat[name], known.set[name]) || same(theirs[name], known.set[name])) continue;
-        if (theirs[name] === undefined) delete chat[name]; else chat[name] = theirs[name];
+      // The window without new turns can still have paid for a title.
+      // Carry only its increments onto the retained transcript, once.
+      const other = newer ? mine : theirs;
+      for (const key of USAGE_TOTALS) {
+        const delta = (other.usage?.[key] ?? 0) - (known.set.usage?.[key] ?? 0);
+        if (Number.isFinite(delta) && delta > 0) {
+          chat.usage ??= { tokens: 0 };
+          chat.usage[key] = (chat.usage[key] || 0) + delta;
+        }
       }
-      return true;
-    }
-    if (!mineAdded) {
-      const mine = settable(chat);
-      for (const key of Object.keys(chat)) delete chat[key];
-      Object.assign(chat, theirs);
       for (const name of SETTABLE) {
-        if (same(mine[name], known.set[name])) continue;
-        if (mine[name] === undefined) delete chat[name]; else chat[name] = mine[name];
+        const local = name === "title" || name === "titleSource" ? localTitle : !same(mine[name], known.set[name]);
+        const value = local ? mine[name] : theirs[name];
+        if (value === undefined) delete chat[name]; else chat[name] = value;
       }
+      this.merged.set(chat, { base, peer });
       return true;
     }
     // Reuse this window's conflict copy only while it still matches what we wrote; if the user continued editing it, allocate a fresh id.
@@ -792,6 +853,7 @@ class ChatStore {
       fs.rmSync(target, { force: true });
     } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
     this.removed.add(id);
+    this.missing.delete(id);
     this.listed = null;
     this._cacheDelete(id);
     this.known.delete(id);
@@ -944,9 +1006,9 @@ function parse(text) {
   } catch { return null; }
 }
 
-/** What's set on a chat (see SETTABLE), to compare later. @param {any} chat @returns {Record<string, any>} */
+/** Metadata and usage at serialization time, to compare later. @param {any} chat @returns {Record<string, any>} */
 function settable(chat) {
-  return Object.fromEntries(SETTABLE.map((name) => [name, chat[name]]));
+  return { ...Object.fromEntries(SETTABLE.map((name) => [name, chat[name]])), usage: { ...chat.usage } };
 }
 
 /**

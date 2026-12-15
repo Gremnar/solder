@@ -38,6 +38,7 @@ async function open(t) {
     store, chat, runs: new Map(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(),
     view: { visible: true, webview: { postMessage(/** @type {any} */ m) { posted.push(m); return true; } } },
     draftReceipts: new Map(), submitting: new Set(), draftReplies: new Map(), editing: new Set(),
+    knowledge: { pending: new Map() }, noteReceipts: new Map(), preview: {},
     setup: {}, settingsScreen: {}, projects: { paths: () => [], has: () => true }, projectName: () => "Example",
     tools: { root: () => root, roots: () => [root], attached: new Set() }, models: [], _itemsCache: {}, _itemsGen: 0,
     settings: () => settings, updateStatusBar() {}, items: () => ({ items: [] }), scopedChats: () => [],
@@ -132,6 +133,30 @@ test("review fork rechecks the original after its save, before creating a new ch
   assert.equal(panel.chat, chat);
   assert.equal(last("draftResult").accepted, false);
   assert.equal(ask.mock.callCount(), 0);
+});
+
+test("stale note Send preserves the chip and binding, settles the old attempt and never auto-shares", async t => {
+  const { panel, chat, ask, last, request, submit } = await open(t);
+  const ref = { chip: { id: "handle", knowledge: true }, recipient: "original recipient", binding: "original scope" };
+  panel.knowledge.pending.set(chat.id, ref);
+  panel.post();
+  const stale = { ...request(), knowledge: "handle", draftId: undefined };
+  panel.attachments.push({ id: "additional", kind: "paste", text: "added", lines: 1 });
+  await submit(stale);
+  const id = ref.chip.id;
+  assert.notEqual(id, "handle");
+  assert.equal(last("noteResult").sent, false);
+  assert.equal(last("state").attachments[0].id, id);
+  assert.equal(last("state").attachments.length, 3);
+  await submit(stale);
+  assert.equal(ref.chip.id, id);
+  assert.equal(ref.recipient, "original recipient");
+  assert.equal(ref.binding, "original scope");
+  assert.equal(ask.mock.callCount(), 0);
+  await submit(request("coordinate"));
+  assert.equal(ask.mock.callCount(), 1);
+  assert.equal(ask.mock.calls[0].arguments[2].personalNote, undefined);
+  assert.equal(panel.knowledge.pending.get(chat.id), ref);
 });
 
 test("same displayed lines with changed selection columns or file contents require a new click", async t => {

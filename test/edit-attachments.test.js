@@ -64,6 +64,7 @@ async function fixture(t) {
       models: [{ id: model, name: model }],
       projects: { has: (/** @type {string} */ f) => [p1,p2].includes(f) },
       draftReceipts: new Map(), submitting: new Set(), _itemsGen: 0,
+      knowledge: { pending: new Map() }, noteReceipts: new Map(),
       runs: new version.RunRegistry({ maxRuns: 2 }), drafts: new Map(), errors: new Map(), unreadChats: new Map(), awayDone: [],
       view: { webview: { postMessage: (/** @type {any} */ msg) => writes.push(msg) } },
       post() {}, focusInput() {}, settings: () => ({ model, maxRounds: 6, compactAt: 100000 }), client: () => client,

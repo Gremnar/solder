@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.3 (2026-12-14)
+
+Save a decision or finding once and choose when to share it. Open **⋯ → Project knowledge…** in a trusted local workspace to save, search, inspect, edit or forget a note for the current project or folder.
+
+- **Check the source.** Link a note to the line under your cursor in a saved file. If the file changes, has unsaved edits or goes missing, Solder asks you to review the link before sending.
+- **Control what goes into a chat.** Choose **Attach to this chat…**, check the note and recipient, then press **Send** in an idle chat. Remove the chip to leave it out. A stale note, changed folder or changed recipient stops the send. If another window deletes the chat while you’re working elsewhere, the rejected draft stays accessible without bringing back the deleted messages.
+- **Keep chat history intact.** Delayed naming replies and retries respect newer turns. Renaming a chat from another window takes precedence over an automatic title.
+- **Storage and privacy.** Notes are unencrypted in local VS Code profile storage and excluded from project exports. Keep secrets out. Sent text becomes part of chat history. Forgetting a note leaves copies in messages, summaries and forks intact.
+
 ## 0.5.2 (2026-12-14)
 
 Use `/coordinate <task>` in a writable Tool chat to give two or three editors a shared plan and separate files. Describe the cross-file requirement in the command. A small change can still stay with the main chat.

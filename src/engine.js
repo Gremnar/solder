@@ -124,6 +124,7 @@ function estimate(text) {
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
+ *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
  *   reviewSystem?(chat: Chat): Promise<string>,
  *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
  *   resolveScope?(paths: string[]): string[],
@@ -240,7 +241,7 @@ class Engine {
    * Your message, then the loop until the model answers.
    * @param {Chat} chat @param {string} text what you typed
    * @param {{context?: string, chips?: string[], attachments?: any[], images?: {file: string, name: string, mime?: string, width?: number, height?: number}[],
-   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, coordinate?: "plan" | "review", coordinationContext?: string}} [extra]
+   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, coordinate?: "plan" | "review", coordinationContext?: string, personalNote?: boolean}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
    *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review) without mutating systemPrompt/tools or busting the cache;
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
@@ -259,7 +260,7 @@ class Engine {
       if (extra.coordinate) {
         const s = this.settings(), model = modelOf(chat, s);
         if (model && laneOf(model, s) === "tool" && !extra.readOnlyTurn && !s.readOnly && this.host.editScope
-          && this._allowDelegate() && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
+          && this._allowDelegate() && !extra.personalNote && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
           this.coordinationGrant = { task: text, context: shared, model, review: extra.coordinate === "review" };
           chips.unshift(extra.coordinate === "review" ? "Coordinate · review requested" : "Coordinate · plan only");
           this.planChips = chips;
@@ -268,6 +269,7 @@ class Engine {
       const content = `${timeNote(this.now())}\n\n${this.coordinationGrant ? COORDINATION.task(text) : text}` + (extra.context ? `\n\n${extra.context}` : "");
       // What was attached is kept with the message too (its text is in the content): Edit puts it back above the box.
       chat.messages.push({ role: "user", content, meta: { typed: extra.typed ?? text, chips,
+        ...(extra.personalNote ? { personalNote: true } : {}),
         ...(extra.attachments?.length ? { attachments: extra.attachments } : {}),
         ...(extra.images?.length ? { images: extra.images } : {}),
         ...(extra.scratch ? { scratch: extra.scratch } : {}),
@@ -1212,7 +1214,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let recentTail = "";
       let cutFound = false;
       try {
-        const reply = await this.client.reply({ ...request, onText: (/** @type {string} */ text) => {
+        const reply = await this.client.reply({ ...request, ...(side ? { sideRequest: true } : {}), onText: (/** @type {string} */ text) => {
           shownChunks.push(text);
           shownLen += text.length;
           if (side) return;
@@ -1513,7 +1515,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {Chat} chat
    */
   _title(chat) {
-    if (this.settings().isSubagent) return;
+    // An answer can quote personal context. Do not copy it to a naming model.
+    if (this.settings().isSubagent || chat.messages.some((m) => m.meta?.personalNote)) return;
     const answers = chat.messages.filter((m) => m.role === "assistant" && !m.tool_calls?.length && !m.meta?.incomplete
       && m.content.trim()).length;
     if (chat.titleSource === "user" || !TITLE_AFTER.includes(answers) || (chat.titledAt ?? 0) >= answers) return;
@@ -1535,13 +1538,19 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         () => controller.signal.aborted ? Promise.reject(new Cancelled()) : ask(modelOf(chat, settings), assistLane))
       : ask(modelOf(chat, settings), assistLane))
       .then(async (/** @type {any} */ { reply, free }) => {
-        if (reply.usage) { this._spend(chat, reply.usage, reply.credits, free, true); await this._save(chat); }
-        const title = cleanTitle(reply.content || "");
-        if (!title || chat.titleSource === "user" || title === chat.title) return;
-        chat.title = title;
-        chat.titleSource = "auto";
-        await this._save(chat);
-        this.emit({ type: "titled", chat: chat.id, title });
+        // A personal turn may have replaced the chat while naming was in
+        // flight. Apply both updates to its current owner in one checkpoint.
+        const apply = async (/** @type {Chat} */ target, current = () => true) => {
+          if (reply.usage) this._spend(target, reply.usage, reply.credits, free, true);
+          const title = cleanTitle(reply.content || "");
+          const rename = title && target.titleSource !== "user" && title !== target.title;
+          if (rename) { target.title = title; target.titleSource = "auto"; }
+          if (reply.usage || rename) await this._save(target);
+          // Under the store lock a deletion or a user's rename can win.
+          if (rename && current() && target.titleSource === "auto" && target.title === title)
+            this.emit({ type: "titled", chat: target.id, title });
+        };
+        return this.host.updateTitle ? this.host.updateTitle(chat.id, apply) : apply(chat);
       })
       .catch(() => {}) // a name isn't worth an error
       .finally(() => clearTimeout(timer));

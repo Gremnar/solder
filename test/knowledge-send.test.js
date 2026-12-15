@@ -1,0 +1,822 @@
+// @ts-check
+"use strict";
+// Real panel Send, Engine, gateway validation and ChatStore. No socket or editor.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { EventEmitter, once } = require("node:events");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const Module = require("node:module");
+const { Engine } = require("../src/engine.js");
+const { KnowledgeUI } = require("../src/knowledge-ui.js");
+const { ChatStore } = require("../src/store.js");
+const { ProjectList, createProject } = require("../src/projects.js");
+const { GatewayClient, GatewayError } = require("../src/gateway.js");
+const { RunRegistry } = require("../src/runs.js");
+const { unzip } = require("../src/docs.js");
+
+const load = /** @type {any} */ (Module)._load;
+const base = "http://localhost/";
+let endpoint = base;
+const api = /** @type {any} */ ({
+  env: {}, workspace: { isTrusted: true, textDocuments: [], getConfiguration: () => ({
+    get: (/** @type {string} */ key, /** @type {any} */ fallback) => key === "endpoint" ? endpoint : fallback,
+  }) },
+  ProgressLocation: { Notification: 1 },
+  window: {
+    showInformationMessage() {}, showWarningMessage: async () => "Attach", showQuickPick: async (/** @type {any[]} */ rows) => rows[1],
+    withProgress: (/** @type {any} */ _options, /** @type {any} */ task) => task({ report() {} }, { onCancellationRequested() {} }),
+  },
+});
+/** @type {any} */ (Module)._load = function (/** @type {string} */ request, /** @type {any[]} */ ...rest) {
+  return request === "vscode" ? api : load.call(this, request, ...rest);
+};
+const { SolderPanel } = require("../src/panel.js");
+/** @type {any} */ (Module)._load = load;
+
+const marker = "private-finding-725";
+
+/** Real state construction, no transport. */
+function receiptPanel() {
+  const chat = { ...Engine.newChat(), model: "model-a" };
+  const posted = /** @type {any[]} */ ([]);
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    chat, runs: new Map(), noteReceipts: new Map(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(),
+    draftReceipts: new Map(), submitting: new Set(),
+    view: { visible: true, webview: { postMessage(/** @type {any} */ m) { posted.push(m); return false; } } },
+    knowledge: { pending: new Map() }, setup: {}, settingsScreen: {}, projects: { paths: () => [] },
+    tools: { root: () => "synthetic", roots: () => ["synthetic"] }, models: [], _itemsCache: {}, settings: () => ({ model: "model-a", compactAt: 100000 }),
+    updateStatusBar() {}, itemsKey: () => "1", items: () => ({ items: [] }), scopedChats: () => [],
+    projectsState: () => null, elsewhere: () => null, pet: () => null,
+    send() { assert.fail("delivery must never resend"); },
+  });
+  return { panel, chatId: chat.id, posted };
+}
+
+for (const sent of [false, true]) test("lost note result replays the current state without a second Send, sent " + sent, async t => {
+  const { panel, chatId, posted } = receiptPanel();
+  const delivery = t.mock.method(panel, "postReceipt");
+  const handle = "note";
+  panel.view.webview.postMessage = (/** @type {any} */ m) => {
+    posted.push(m);
+    if (posted.length === 1) return Promise.reject(new Error("lost result"));
+    return Promise.resolve(posted.length > 2);
+  };
+  panel.noteResult(chatId, handle, sent);
+  panel.knowledge.pending.set(chatId, { chip: { id: "new" } });
+  await delivery.mock.calls[0].result;
+  assert.deepEqual(posted.map(m => m.type), ["noteResult", "state", "state"]);
+  assert.deepEqual(posted[2].noteReceipts, [{ chatId, handle, sent, target: chatId }]);
+  assert.equal(posted[2].attachments[0].id, "new");
+  assert.deepEqual(posted[2].chat.items, [], "retry includes items lost with the first state");
+  await panel.onMessage({ type: "send", knowledge: handle, chatId });
+  assert.equal(posted.length, 4);
+  assert.deepEqual(posted[3], posted[0]);
+});
+
+test("receipt recovery stops after two failed state posts or a view change", async () => {
+  for (const mode of ["offline", "hidden", "replaced"]) {
+    const { panel, posted } = receiptPanel();
+    const result = panel.postReceipt({ type: "noteResult" });
+    if (mode === "hidden") panel.view.visible = false;
+    if (mode === "replaced") panel.view = { ...panel.view };
+    await result;
+    assert.equal(posted.length, mode === "offline" ? 3 : 1);
+  }
+});
+
+/** @param {import("node:test").TestContext} t @param {boolean} assist */
+async function setup(t, assist, inProject = false, profile = "store") {
+  endpoint = base;
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "kn-"));
+  t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 3 }));
+  const root = path.join(top, "ws"), storage = path.join(top, profile);
+  fs.mkdirSync(root);
+  const store = new ChatStore(storage);
+  const other = new ChatStore(storage);
+  const chat = /** @type {any} */ (Engine.newChat());
+  chat.model = "model-a";
+  chat.home = root;
+  chat.messages.push({ role: "user", content: "first" }, { role: "assistant", content: "answer" });
+  const projects = new ProjectList(path.join(storage, "projects.json"));
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  createProject(project);
+  projects.add(project);
+  if (inProject) {
+    chat.folder = "origin";
+    chat.project = path.join(root, chat.folder);
+    fs.mkdirSync(chat.project);
+    createProject(chat.project);
+    projects.add(chat.project);
+  }
+  await store.save(chat);
+  const receipts = new EventEmitter();
+  /** @type {any[]} */
+  const sent = [], posted = [], events = [];
+  const gateway = /** @type {any} */ (new GatewayClient({ endpoint, apiKey: "" }));
+  gateway._wholeOnce = async (/** @type {Buffer} */ body) => { sent.push(JSON.parse(String(body))); return { content: "Title", calls: [] }; };
+  gateway._streamOnce = async (/** @type {Buffer} */ body, /** @type {any[]} */ ...args) => {
+    args.at(-1)?.();
+    sent.push(JSON.parse(String(body)));
+    return { content: "Done.", calls: [] };
+  };
+  const settings = { model: "model-a", modelAllowed: (/** @type {string} */ _id) => true, maxRounds: 2,
+    compactAt: 100000, cacheDiscount: "on", assistModels: assist ? ["model-a", "model-b"] : [] };
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    store, projects, chat, context: { globalStorageUri: { scheme: "file", fsPath: storage } },
+    tools: { roots: () => [root], attached: new Set() }, toolsFor: () => ({}), useChat() {},
+    folderMissing: () => false, settings: () => settings, scratchNoteFor: () => "", client: () => gateway,
+    view: { webview: { postMessage(/** @type {any} */ m) {
+      posted.push(m);
+      if (m.type === "noteResult") receipts.emit(m.handle, m);
+    } } },
+    promptContext: () => ({ workspace: root }), errors: new Map(), awayDone: [], unreadChats: new Map(),
+    draftReceipts: new Map(), submitting: new Set(),
+    noteReceipts: new Map(), runs: new RunRegistry(), drafts: new Map(), _itemsGen: 0, post() {},
+    onEvent: (/** @type {any} */ e) => events.push(e),
+  });
+  const ui = panel.knowledge = new KnowledgeUI(api, panel, () => {});
+  const [scope] = ui.choices();
+  const note = ui.store.save(scope, { kind: "Finding", text: marker, source: null });
+  await ui.actions(scope, note);
+  const handle = ui.pending.get(chat.id)?.chip.id;
+  assert.ok(handle);
+  const request = { type: "send", chatId: chat.id, text: "rejected-draft-17", knowledge: handle };
+  const execute = t.mock.method(panel, "executeRun");
+  const run = async (message = request) => {
+    // A synchronous rejection has no run. A dispatch can post its receipt
+    // before completion, while a late rejection posts it after the run ends.
+    const id = message.chatId || panel.chat.id;
+    const send = async () => {
+      const receipt = message.knowledge ? once(receipts, message.knowledge) : null;
+      const before = execute.mock.callCount();
+      await panel.onMessage(message);
+      for (const call of execute.mock.calls.slice(before)) await call.result;
+      if (receipt) assert.equal((await receipt)[0].chatId, id);
+      assert.equal(panel.runs.size, 0);
+      await store.saving.get(id);
+    };
+    const deadline = Promise.withResolvers();
+    const timer = setTimeout(() => deadline.reject(new Error("Timed out waiting for Send completion and receipt")), 30_000);
+    try { await Promise.race([send(), deadline.promise]); }
+    finally { clearTimeout(timer); }
+  };
+  return { panel, scope, note, project, chat, ui, gateway, sent, posted, settings, store, other, handle, request, run, events };
+}
+
+for (const assist of [false, true]) {
+  const lane = assist ? "Assist" : "Tool";
+  for (const change of ["project", "listed project move", "model", "policy", "endpoint", "forget", "switch", "reload", "stop", "deletion", "history"]) {
+    test(lane + " never saves or sends a rejected personal turn after " + change, async (t) => {
+      const move = change === "listed project move";
+      const s = await setup(t, assist, move);
+      const { chat, store, other, project, panel, gateway, settings, scope, note, ui, handle, sent } = s;
+      if (move) {
+        assert.ok(panel.projects.has(chat.project) && panel.projects.has(project));
+        assert.notEqual(chat.project, project);
+        assert.equal(scope.root, fs.realpathSync.native(chat.project));
+      }
+      const attachment = { id: "kept", kind: "paste", text: "valid", lines: 1 };
+      panel.attachments.push(attachment);
+      const save = store.save.bind(store);
+      let first = true;
+      store.save = async (c) => {
+        await save(c);
+        if (!first) return;
+        first = false;
+        assert.doesNotMatch(String(store.text(chat.id)), /private-finding|rejected-draft-17/);
+        const foreign = other.load(chat.id);
+        if (change === "project") { foreign.project = project; await other.save(foreign); }
+        if (move) {
+          const peer = Object.assign(Object.create(SolderPanel.prototype), {
+            store: other, chat: foreign, projects: new ProjectList(panel.projects.file), runs: new RunRegistry(),
+            tools: { roots: () => [chat.home], root: () => chat.home, rootOf: () => chat.home }, useChat() {}, post() {},
+          });
+          await peer.moveChatToProject(chat.id, project);
+        }
+        if (change === "model") { foreign.model = "model-b"; await other.save(foreign); }
+        if (change === "policy") settings.modelAllowed = () => false;
+        if (change === "switch") panel.chat = Engine.newChat();
+        if (change === "reload") panel.view = { ...panel.view };
+        if (change === "stop") panel.runs.get(chat.id).engine.stop();
+        if (change === "deletion") other.remove(chat.id);
+        if (change === "history") chat.messages.push({ role: "user", content: "concurrent" });
+      };
+      gateway._waitCooldown = async () => {
+        if (change === "endpoint") endpoint = base + "changed";
+        if (change === "forget") ui.store.forget(scope, note);
+      };
+      await s.run();
+      assert.equal(first, false);
+      assert.equal(sent.length, 0);
+      assert.equal(panel.noteReceipts.get(handle).sent, false);
+      assert.equal(ui.pending.size, 0);
+      const target = panel.noteReceipts.get(handle).target;
+      assert.equal(target, change === "deletion" ? panel.chat.id : chat.id);
+      assert.deepEqual(panel.drafts.get(target), [attachment]);
+      if (change === "deletion") assert.equal(store.text(chat.id), null);
+      assert.doesNotMatch(String(store.text(chat.id)), /private-finding|rejected-draft-17/);
+      assert.doesNotMatch(JSON.stringify(chat), /private-finding|rejected-draft-17/);
+      if (move) {
+        assert.equal(JSON.parse(String(store.text(chat.id))).project, project);
+        assert.equal(panel.chat.project, project);
+        const [destination] = ui.choices();
+        assert.notEqual(destination.key, scope.key);
+        assert.deepEqual(ui.store.list(destination), []);
+        assert.deepEqual(ui.store.list(scope), [note]);
+      }
+      if (change === "policy") {
+        settings.modelAllowed = () => true;
+        ui.store.forget(scope, note);
+        await s.run(/** @type {any} */ ({ type: "send", text: "ordinary" }));
+        assert.ok(sent.length);
+        assert.doesNotMatch(JSON.stringify(sent), /private-finding|rejected-draft-17/);
+      }
+    });
+  }
+
+  for (const outcome of ["dispatch", "denied", "stop", "rename", "recipient", "history", "deletion"]) {
+    test(lane + " naming during note preflight waits for " + outcome, { timeout: 15000 }, async t => {
+      const { panel, chat, gateway, store, other, settings, sent, handle, run, events } = await setup(t, assist);
+      const reply = Promise.withResolvers(), started = Promise.withResolvers(), arrived = Promise.withResolvers();
+      const finished = Promise.withResolvers(), engine = panel.createEngine(null);
+      const clientReply = gateway.reply, apply = engine.host.updateTitle;
+      gateway.reply = (/** @type {any} */ request) => { started.resolve(request.messages); return reply.promise; };
+      engine.host.updateTitle = async (/** @type {any[]} */ ...args) => {
+        arrived.resolve();
+        try { await apply(...args); finished.resolve(); } catch (error) { finished.reject(error); }
+      };
+      engine._title(chat);
+      assert.doesNotMatch(JSON.stringify(await started.promise), /private-finding/);
+      gateway.reply = clientReply;
+      const original = JSON.stringify(chat);
+      let staged;
+      gateway._waitCooldown = async () => {
+        reply.resolve({ content: "Delayed name", usage: { total_tokens: 17 } });
+        await arrived.promise;
+        staged = JSON.stringify(chat);
+        if (outcome === "denied") settings.modelAllowed = () => false;
+        if (outcome === "stop") panel.runs.get(chat.id).engine.stop();
+        if (outcome === "deletion") other.remove(chat.id);
+        if (["rename", "recipient", "history"].includes(outcome)) {
+          const peer = other.load(chat.id);
+          if (outcome === "rename") Object.assign(peer, { title: "Peer name", titleSource: "user" });
+          if (outcome === "recipient") peer.model = "model-b";
+          if (outcome === "history") peer.messages.push({ role: "user", content: "newer" });
+          await other.save(peer);
+        }
+      };
+      await run();
+      await finished.promise;
+      await store.saving.get(chat.id);
+      const dispatched = outcome === "dispatch";
+      assert.equal(sent.length, dispatched ? 1 : 0);
+      assert.equal(panel.noteReceipts.get(handle).sent, dispatched);
+      assert.equal(staged, original);
+      const after = other.load(chat.id);
+      if (outcome === "deletion") {
+        assert.equal(after, null);
+        assert.notEqual(panel.chat.id, chat.id);
+        return;
+      }
+      assert.equal(after.title, outcome === "rename" ? "Peer name" : "Delayed name");
+      assert.equal(after.titleSource, outcome === "rename" ? "user" : "auto");
+      assert.equal(after.model, outcome === "recipient" ? "model-b" : "model-a");
+      if (outcome === "history") assert.equal(after.messages.at(-1).content, "newer");
+      assert.equal(JSON.stringify(after).includes(marker), dispatched);
+      assert.equal(after.messages.length, dispatched ? 4 : outcome === "history" ? 3 : 2);
+      assert.equal(events.filter(e => e.type === "usage").length, dispatched ? 2 : 1);
+      if (!assist) assert.equal(after.usage.side, 17);
+      if (!dispatched || !assist) assert.equal(after.usage[assist ? "assistTokens" : "tokens"], 17);
+    });
+  }
+
+  test(lane + " a personal first turn stays off disk through cooldown and is admitted on dispatch", async (t) => {
+    const { panel, scope, ui, note, gateway, store, sent, run } = await setup(t, assist);
+    panel.chat = Engine.newChat();
+    const id = panel.chat.id;
+    const [fresh] = ui.choices();
+    assert.equal(fresh.key, scope.key);
+    await ui.actions(fresh, note);
+    const handle = ui.pending.get(id)?.chip.id;
+    assert.ok(handle);
+    let staged = false;
+    gateway._waitCooldown = async () => {
+      assert.equal(store.text(id), null);
+      assert.equal(panel.chat.messages.length, 0);
+      staged = true;
+    };
+    await run({ type: "send", text: "First", knowledge: handle, chatId: id });
+    await store.saving.get(id);
+    assert.equal(staged, true);
+    assert.equal(sent.length, 1);
+    assert.match(String(store.text(id)), /private-finding/);
+    assert.equal(panel.noteReceipts.get(handle).sent, true);
+  });
+
+  test(lane + " deliberate dispatch commits once, keeps history and skips automatic naming", async (t) => {
+    const s = await setup(t, assist);
+    s.chat.messages.splice(0);
+    await s.store.save(s.chat);
+    await s.run();
+    assert.equal(s.sent.length, 1, JSON.stringify(s.events));
+    assert.equal(JSON.stringify(s.sent).split(marker).length, 2);
+    assert.equal(s.panel.noteReceipts.get(s.handle).sent, true);
+    assert.equal(s.ui.pending.size, 0);
+    s.ui.store.forget(s.scope, s.note);
+    assert.match(String(s.store.text(s.chat.id)), /private-finding/);
+    await s.run(/** @type {any} */ ({ type: "send", text: "ordinary" }));
+    assert.equal(s.sent.length, 2);
+    assert.ok(JSON.stringify(s.sent[1]).includes(marker));
+  });
+}
+
+test("summarising earlier turns neither exposes nor admits the staged turn", async (t) => {
+  const s = await setup(t, false);
+  s.settings.compactAt = 8000;
+  s.chat.messages[0].content = "old context ".repeat(4000);
+  await s.store.save(s.chat);
+  const stream = s.gateway._streamOnce;
+  s.gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+    const result = await stream(...args);
+    s.ui.store.forget(s.scope, s.note);
+    return result;
+  };
+  await s.run();
+  assert.equal(s.sent.length, 1);
+  assert.match(JSON.stringify(s.sent[0]), /old context/);
+  assert.doesNotMatch(JSON.stringify(s.sent), /private-finding|rejected-draft-17/);
+  assert.equal(s.panel.noteReceipts.get(s.handle).sent, false);
+  assert.doesNotMatch(String(s.store.text(s.chat.id)), /private-finding|rejected-draft-17/);
+});
+
+test("a cooldown retry rechecks the recipient after a dispatched attempt", async (t) => {
+  const s = await setup(t, false);
+  const stream = s.gateway._streamOnce;
+  s.gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+    await stream(...args);
+    await s.store.saving.get(s.chat.id);
+    s.settings.modelAllowed = () => false;
+    throw Object.assign(new GatewayError("busy", { status: 429, transient: true }), { retryAfterMs: 1 });
+  };
+  await s.run();
+  assert.equal(s.sent.length, 1);
+  assert.ok(s.events.some((e) => e.type === "retrying"));
+  assert.match(String(s.store.text(s.chat.id)), /private-finding/);
+});
+
+test("deleted chat moves unsent work to a fresh draft, never to a neighboring chat", async (t) => {
+  const s = await setup(t, false);
+  s.panel.attachments.push({ id: "valid" });
+  assert.ok(s.other.remove(s.chat.id));
+  await s.run();
+  assert.notEqual(s.panel.chat.id, s.chat.id);
+  assert.equal(s.sent.length, 0);
+  assert.deepEqual(s.panel.attachments, [{ id: "valid" }]);
+  assert.equal(s.panel.noteReceipts.get(s.handle).target, s.panel.chat.id);
+  assert.equal(s.ui.pending.size, 0);
+});
+
+test("deletion while sending after removing a chip keeps the text and attachments in a fresh chat", async (t) => {
+  const s = await setup(t, false);
+  s.ui.pending.clear();
+  s.panel.attachments.push({ id: "valid" });
+  assert.ok(s.other.remove(s.chat.id));
+  await s.panel.onMessage({ type: "send", text: "Restore this" });
+  assert.equal(s.sent.length, 0);
+  assert.notEqual(s.panel.chat.id, s.chat.id);
+  assert.deepEqual(s.panel.attachments, [{ id: "valid" }]);
+  assert.deepEqual(s.posted.at(-1), { type: "restore", text: "Restore this", chatId: s.panel.chat.id, prepend: true });
+});
+
+test("busy composer only steers the run it saw, leaving the chip pending for idle Send", async (t) => {
+  const s = await setup(t, false);
+  const { panel, chat, ui, request, sent, posted } = s;
+  const run = panel.beginRun(chat);
+  const steer = { type: "send", text: "Adjust", noteSteer: run.noteSteerId, chatId: chat.id };
+  await panel.onMessage(steer);
+  assert.equal(run.engine.steers.length, 1);
+  assert.doesNotMatch(JSON.stringify(run.engine.steers), /private-finding/);
+  assert.equal(ui.pending.size, 1);
+  panel.runs.delete(chat.id);
+  await panel.onMessage(steer);
+  assert.equal(sent.length, 0);
+  assert.equal(posted.at(-1).text, "Adjust");
+  assert.equal(ui.pending.size, 1);
+  const next = panel.beginRun(chat);
+  await panel.onMessage(request);
+  assert.equal(next.engine.steers.length, 0);
+  assert.equal(sent.length, 0);
+  assert.equal(panel.noteReceipts.get(s.handle).sent, false);
+});
+
+test("a stale handle cannot send a replacement note or drop other attachments", async (t) => {
+  const s = await setup(t, false);
+  const { panel, ui, chat, handle } = s;
+  panel.attachments.push({ kind: "paste", id: "keep", text: "valid content", lines: 1 });
+  const ref = ui.pending.get(chat.id);
+  assert.ok(ref);
+  ref.chip.id = "replacement";
+  await s.run();
+  assert.equal(s.sent.length, 0);
+  assert.equal(ui.pending.get(chat.id)?.chip.id, "replacement");
+  assert.equal(panel.noteReceipts.get(handle).sent, false);
+  assert.equal(panel.attachments[0].id, "keep");
+});
+
+test("whole project ZIP skips the overlapping profile's note database and sidecars, preserving namesakes", async (t) => {
+  const { panel, ui, sent } = await setup(t, false);
+  // A listed project can contain the profile while the open workspace does not.
+  const profile = path.dirname(ui.store.file);
+  const folder = path.dirname(profile);
+  createProject(folder);
+  panel.projects.add(folder);
+  panel.projectNames = new Map();
+  panel.projectsView = {};
+  assert.ok(fs.readFileSync(ui.store.file).includes(marker));
+  const names = ["knowledge.sqlite", "knowledge.sqlite-wal", "knowledge.sqlite-shm", "knowledge.sqlite-journal"];
+  for (const name of names) {
+    if (name !== "knowledge.sqlite") fs.writeFileSync(path.join(profile, name), marker);
+    fs.writeFileSync(path.join(folder, name), "project " + name);
+  }
+
+  const target = path.join(folder, "export.zip");
+  const result = await panel.exportProject(folder, "all", target);
+  assert.ok(result, panel.projectsView.notice);
+  assert.deepEqual(result.skipped, []);
+  const files = unzip(fs.readFileSync(target), () => true);
+  assert.equal(files.size, result.files);
+  const prefix = path.basename(folder) + "/";
+  for (const name of names) {
+    assert.equal(files.has(prefix + path.basename(profile) + "/" + name), false, name);
+    assert.equal(files.get(prefix + name)?.toString(), "project " + name);
+  }
+  for (const [name, bytes] of files) assert.equal(bytes.includes(marker), false, name);
+  assert.equal(sent.length, 0);
+});
+
+test("both panel exports omit private history after Forget and a new unsent note, without changing either", async (t) => {
+  const { panel, ui, scope, note, chat, store, run, sent } = await setup(t, false, false, "bundle/.solder/profile");
+  await run();
+  assert.equal(sent.length, 1);
+  ui.store.forget(scope, note);
+  assert.deepEqual(ui.store.list(scope), []);
+  const pending = ui.store.save(scope, { kind: "Decision", text: "unsent-private-731", source: null });
+  await ui.actions(scope, pending);
+  const history = String(store.text(chat.id));
+  assert.ok(history.includes(marker));
+  assert.ok(fs.readFileSync(ui.store.file).includes(pending.text));
+
+  const profile = path.dirname(ui.store.file);
+  const metadata = path.dirname(profile), folder = path.dirname(metadata);
+  createProject(folder);
+  panel.projects.add(folder);
+  panel.projectNames = new Map();
+  panel.projectsView = {};
+  const legacy = path.join(metadata, "legacy");
+  const scratch = path.join(metadata, "custom-scratch");
+  panel.context.storageUri = { scheme: "file", fsPath: legacy };
+  panel.tools.scratchRoot = () => scratch;
+  const privateText = "private-export-327";
+  for (const place of ["backups/b", "images/image.png", "pastes/p", "scratch/temp", "docs/docs.sqlite",
+    "knowledge.sqlite-wal", "knowledge.sqlite-shm", "knowledge.sqlite-journal", "unknown-future-file"]) {
+    const file = path.join(profile, place);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, privateText);
+  }
+  for (const dir of [legacy, scratch]) {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "chat.json"), privateText);
+  }
+  fs.writeFileSync(path.join(folder, "source.js"), "project code");
+  fs.writeFileSync(path.join(folder, "AGENTS.md"), "project rules");
+  fs.mkdirSync(path.join(metadata, "profile-copy"));
+  fs.writeFileSync(path.join(metadata, "profile-copy", "projects.json"), "project list");
+  for (const mode of ["own", "all"]) {
+    const target = path.join(path.dirname(folder), mode + ".zip");
+    const result = await panel.exportProject(folder, mode, target);
+    assert.ok(result, panel.projectsView.notice);
+    assert.deepEqual(result.skipped, []);
+    const files = unzip(fs.readFileSync(target), () => true);
+    assert.deepEqual([...files.keys()].sort(), ["bundle/.solder/profile-copy/projects.json", "bundle/.solder/project.json",
+      "bundle/AGENTS.md", ...(mode === "all" ? ["bundle/source.js"] : [])]);
+    assert.equal(files.get("bundle/.solder/profile-copy/projects.json")?.toString(), "project list");
+    for (const [name, bytes] of files) {
+      for (const canary of [marker, pending.text, privateText]) assert.equal(bytes.includes(canary), false, name);
+    }
+  }
+  assert.equal(store.text(chat.id), history);
+  assert.equal(ui.pending.get(chat.id)?.id, pending.id);
+  assert.equal(sent.length, 1);
+});
+
+test("the panel refuses a project or destination inside storage without replacing anything", async (t) => {
+  const { panel, ui, project, chat, store } = await setup(t, false);
+  const profile = path.dirname(ui.store.file);
+  const nested = path.join(profile, "nested");
+  fs.mkdirSync(nested);
+  createProject(nested);
+  panel.projects.add(nested);
+  panel.projectNames = new Map();
+  panel.projectsView = {};
+  const target = path.join(project, "archive.zip");
+  fs.writeFileSync(target, "previous");
+  const history = store.text(chat.id);
+  assert.equal(await panel.exportProject(nested, "all", target), null);
+  assert.match(panel.projectsView.notice, /outside Solder's private storage/);
+  assert.equal(fs.readFileSync(target, "utf8"), "previous");
+  assert.equal(await panel.exportProject(project, "own", store.file(chat.id)), null);
+  assert.match(panel.projectsView.notice, /outside Solder's private storage/);
+  assert.equal(store.text(chat.id), history);
+});
+
+// The composer sends presence only. The real bridge handles switches and restores.
+const { composer } = require("./composer.js");
+
+/** @param {import("node:test").TestContext} t */
+async function navigation(t) {
+  const f = await setup(t, false);
+  f.store.homes = () => [f.chat.home];
+  f.store.homeOf = () => f.chat.home;
+  const other = Engine.newChat();
+  other.messages.push({ role: "user", content: "neighbor" });
+  await f.store.save(other);
+  const c = composer(f.panel);
+  const listed = (/** @type {string} */ id) => f.panel.scopedChats().find((/** @type {any} */ item) => item.id === id);
+  return { ...f, c, listed, neighbor: other.id };
+}
+
+test("draft navigation keeps text and chip-only chats reachable without writing history", async t => {
+  const { panel, c, listed, neighbor, store, sent } = await navigation(t);
+  await c.open();
+  const fresh = panel.chat.id;
+  await c.type("unsent text");
+  await c.open(neighbor);
+  assert.equal(c.input.value, "");
+  assert.match(listed(fresh).title, /Draft/);
+  assert.doesNotMatch(JSON.stringify([c.posted, listed(fresh)]), /unsent text/);
+  await c.type("separate");
+  await c.open(fresh);
+  assert.equal(c.input.value, "unsent text");
+  await c.type("");
+  panel.attachPaste("only chip");
+  await c.open(neighbor);
+  assert.equal(c.input.value, "separate");
+  assert.ok(listed(fresh));
+  await c.open(fresh);
+  panel.removeAttachment(panel.attachments[0].id);
+  for (let i = 0; i < 6; i++) await c.open();
+  assert.ok(!listed(fresh) && !store.text(fresh));
+  assert.equal(panel.draftChats.size, 0);
+  assert.ok(panel.drafts.size <= 1);
+  assert.equal(sent.length, 0);
+});
+
+test("draft navigation preserves a Delete of the last turn, then retires an empty draft", async t => {
+  const { panel, chat, c, listed, neighbor, store, sent } = await navigation(t);
+  t.mock.method(api.window, "showWarningMessage", async () => "Delete");
+  await c.type("remaining");
+  panel.attachPaste("keep this");
+  await panel.onMessage({ type: "deleteMessage", chatId: chat.id, index: 0 });
+  await c.open(neighbor);
+  assert.ok(listed(chat.id) && !store.text(chat.id));
+  assert.equal(c.input.value, "");
+  await c.open(chat.id);
+  assert.equal(c.input.value, "remaining");
+  assert.equal(panel.attachments[0].text, "keep this");
+  await c.type("");
+  panel.removeAttachment(panel.attachments[0].id);
+  assert.ok(listed(chat.id), "the pending note alone keeps it listed");
+  panel.removeAttachment(panel.knowledge.pending.get(chat.id).chip.id);
+  await c.open(neighbor);
+  assert.ok(!listed(chat.id));
+  assert.equal(sent.length, 0);
+});
+
+for (const note of [true, false]) for (const sending of [true, false]) {
+  test("draft navigation after peer deletion, note " + note + ", sending " + sending, async t => {
+    const { panel, c, handle, chat, other, neighbor, listed, store, sent } = await navigation(t);
+    if (!note) panel.removeAttachment(handle);
+    panel.attachPaste("my chip");
+    await c.type("recover me");
+    const submit = sending ? c.click() : null;
+    if (sending) await c.type("later typing");
+    assert.ok(other.remove(chat.id));
+    if (sending) await panel.onMessage(submit);
+    else { assert.equal(panel.syncChat(), "gone"); c.sync(); }
+    await c.flush();
+    const id = panel.chat.id;
+    assert.notEqual(id, neighbor);
+    assert.notEqual(id, chat.id);
+    await c.open(neighbor);
+    assert.equal(c.input.value, "");
+    assert.equal(panel.attachments.length, 0);
+    assert.ok(listed(id) && !listed(chat.id));
+    assert.ok(!store.text(chat.id) && !store.text(id));
+    await c.open(id);
+    assert.match(c.input.value, sending ? /^recover me\n+later typing$/ : /^recover me$/);
+    assert.equal(panel.attachments.length, 1);
+    assert.equal(panel.attachments[0].text, "my chip");
+    assert.equal(panel.knowledge.pending.size, 0);
+    assert.equal(sent.length, 0);
+  });
+}
+
+test("draft navigation recovers a rejected first note Send and type-ahead after switching", async t => {
+  const { c, panel, gateway, ui, note, run, neighbor, listed, store, sent } = await navigation(t);
+  await c.open();
+  const id = panel.chat.id;
+  await ui.actions(ui.choices()[0], note);
+  c.sync();
+  await c.type("question");
+  const paused = Promise.withResolvers(), gate = Promise.withResolvers();
+  gateway._waitCooldown = async () => { paused.resolve(); await gate.promise; };
+  const pending = run(c.click());
+  await paused.promise;
+  await c.type("type-ahead");
+  await c.open(neighbor);
+  const during = listed(id);
+  gate.resolve();
+  await pending;
+  assert.ok(during);
+  await c.flush();
+  assert.equal(c.input.value, "");
+  assert.ok(listed(id) && !store.text(id));
+  await c.open(id);
+  assert.equal(c.input.value, "question\ntype-ahead");
+  assert.ok(!panel.knowledge.pending.has(id));
+  assert.equal(sent.length, 0);
+});
+
+test("draft navigation keeps a late picker on the empty source and drops a cancelled picker", async t => {
+  const { panel, c, chat, listed, neighbor, sent } = await navigation(t);
+  const full = path.join(chat.home, "note.txt");
+  panel.tools.root = () => "";
+  fs.writeFileSync(full, "file content");
+  for (const cancel of [true, false]) {
+    await c.open();
+    const source = panel.chat.id;
+    const picker = Promise.withResolvers();
+    api.window.showOpenDialog = () => picker.promise;
+    t.after(() => { delete api.window.showOpenDialog; });
+    const pending = panel.attachFiles();
+    await c.open(neighbor);
+    picker.resolve(cancel ? undefined : [{ fsPath: full }]);
+    await pending;
+    assert.equal(!!listed(source), !cancel);
+    assert.equal(panel.attachments.length, 0);
+    if (!cancel) {
+      await c.open(source);
+      assert.equal(panel.attachments[0].text, "file content");
+    }
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("draft navigation replays a focus redirect for text alone, exactly once", async t => {
+  const { panel, c, chat, handle, other, neighbor, listed, sent } = await navigation(t);
+  panel.removeAttachment(handle);
+  await c.type("only text");
+  const post = panel.view.webview.postMessage;
+  panel.view.webview.postMessage = () => false;
+  assert.ok(other.remove(chat.id));
+  assert.equal(panel.syncChat(), "gone");
+  const target = panel.chat.id;
+  assert.notEqual(target, neighbor);
+  panel.view.webview.postMessage = post;
+  c.sync();
+  panel.replayDraftReplies();
+  panel.replayDraftReplies();
+  await c.flush();
+  assert.equal(c.input.value, "only text");
+  await c.open(neighbor);
+  assert.ok(listed(target));
+  assert.equal(c.input.value, "");
+  await c.open(target);
+  await c.type("");
+  assert.ok(!listed(target));
+  assert.equal(sent.length, 0);
+});
+
+for (const beforeSwitch of [true, false]) {
+  test("offscreen deletion during a note wait recovers once, deleted before switch " + beforeSwitch, async t => {
+    const { panel, chat, handle, c, gateway, run, neighbor, store, other, listed, sent } = await navigation(t);
+    panel.attachPaste("source paste");
+    await c.type("submitted");
+    const message = c.click();
+    const paused = Promise.withResolvers(), release = Promise.withResolvers();
+    gateway._waitCooldown = async () => { paused.resolve(); await release.promise; };
+    const job = run(message);
+    await Promise.race([paused.promise, job.then(() => assert.fail("missed cooldown"))]);
+    await c.type("source typing");
+    if (beforeSwitch) {
+      assert.ok(other.remove(chat.id));
+      assert.equal(panel.syncChat(), "same");
+    }
+    await c.open(neighbor);
+    await c.type("neighbor typing");
+    panel.attachPaste("neighbor paste");
+    const active = panel.chat, history = store.text(neighbor);
+    if (!beforeSwitch) assert.ok(other.remove(chat.id));
+    release.resolve();
+    await job;
+    const receipt = panel.noteReceipts.get(handle);
+    assert.equal(receipt.sent, false);
+    const id = receipt.target;
+    assert.ok(id !== chat.id && id !== neighbor);
+    await panel.receiveMessage(panel.view, message);
+    await c.flush();
+    assert.equal(panel.chat, active);
+    assert.equal(c.input.value, "neighbor typing");
+    assert.deepEqual(panel.attachments.map(a => a.text), ["neighbor paste"]);
+    assert.equal(store.text(neighbor), history);
+    assert.ok(listed(id)?.draft && !listed(chat.id));
+    assert.equal(panel.draftChats.size, 1);
+    assert.ok(!panel.knowledge.pending.has(chat.id) && !panel.drafts.has(chat.id));
+    await c.open(id);
+    assert.equal(c.input.value, "submitted\nsource typing");
+    assert.deepEqual(panel.attachments.map(a => a.text), ["source paste"]);
+    assert.equal(panel.chat.messages.length, 0);
+    assert.equal(store.text(chat.id), null);
+    assert.equal(store.text(id), null);
+    assert.equal(sent.length, 0);
+  });
+}
+
+test("offscreen deletion before ordinary admission preserves a missed Edit handoff and ignores duplicate receipts", async t => {
+  const { panel, chat, c, handle, neighbor, other, store, sent, listed } = await navigation(t);
+  panel.removeAttachment(handle);
+  panel.attachPaste("source paste");
+  await c.type("submitted");
+  const message = c.click();
+  await c.type("later");
+  await c.open(neighbor);
+  await c.type("stay here");
+  const post = panel.view.webview.postMessage;
+  panel.view.webview.postMessage = () => false;
+  panel.deliverDraftReply({ type: "editText", chatId: chat.id, text: "editing" });
+  panel.view.webview.postMessage = post;
+  assert.ok(other.remove(chat.id));
+  assert.equal(panel.chatById(chat.id), null, "a stale Open already saw the deletion");
+  await panel.receiveMessage(panel.view, message);
+  const receipt = panel.draftReceipts.get(JSON.stringify([chat.id, message.draftId]));
+  assert.equal(receipt.accepted, false);
+  const id = receipt.target;
+  assert.ok(id && id !== neighbor && id !== chat.id);
+  panel.replayDraftReplies();
+  await panel.receiveMessage(panel.view, message);
+  await c.flush();
+  assert.equal(panel.draftReplies.size, 0);
+  assert.equal(panel.chat.id, neighbor);
+  assert.equal(c.input.value, "stay here");
+  assert.equal(panel.attachments.length, 0);
+  assert.ok(listed(id)?.draft && !listed(chat.id));
+  await c.open(id);
+  assert.equal(c.input.value, "submitted\n\nediting\n\nlater");
+  assert.equal(panel.attachments[0].text, "source paste");
+  assert.equal(store.text(chat.id), null);
+  assert.equal(store.text(id), null);
+  assert.equal(sent.length, 0);
+});
+
+test("offscreen deletion keeps a text-only draft reachable across queued presence and a repeated note result", async t => {
+  const { panel, chat, handle, c, neighbor, other, sent, listed } = await navigation(t);
+  await c.type("only text");
+  const message = c.click();
+  await c.open(neighbor);
+  assert.ok(other.remove(chat.id));
+  await panel.receiveMessage(panel.view, message);
+  const target = panel.noteReceipts.get(handle).target;
+  assert.notEqual(target, chat.id);
+  // A presence report already in transit can still name the deleted source.
+  await panel.onMessage({ type: "draftPresence", ids: [chat.id] });
+  panel.scopedChats();
+  await c.flush();
+  await panel.receiveMessage(panel.view, message);
+  assert.ok(listed(target)?.draft);
+  await c.open(target);
+  assert.equal(c.input.value, "only text");
+  await c.type("");
+  assert.ok(!listed(target));
+  assert.equal(sent.length, 0);
+});
+
+test("offscreen deletion requires a known file and a confirmed peer removal", async t => {
+  const { chat, store, other, panel, neighbor, c, sent } = await navigation(t);
+  await c.open(neighbor);
+  assert.equal(panel.recoverOffscreen(Engine.newChat().id), undefined);
+  const peer = other.load(chat.id);
+  peer.model = "model-b";
+  await other.save(peer);
+  assert.equal(panel.recoverOffscreen(chat.id), undefined);
+  const stat = t.mock.method(fs, "statSync", () => { throw Object.assign(new Error("drive unavailable"), { code: "EACCES" }); });
+  try { assert.equal(panel.recoverOffscreen(chat.id), undefined); }
+  finally { stat.mock.restore(); }
+  assert.equal(store.remove(chat.id), true);
+  assert.equal(panel.recoverOffscreen(chat.id), undefined);
+  assert.equal(panel.chat.id, neighbor);
+  assert.equal(panel.draftChats?.size || 0, 0);
+  assert.equal(sent.length, 0);
+});

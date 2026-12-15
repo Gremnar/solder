@@ -16,7 +16,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 const REPO = path.resolve(__dirname, "..");
-const ALL = ["policy", "edits", "group1", "problems", "symbols", "skills", "readonly", "messages", "setup", "stale", "projects", "hardening", "terminal", "preview", "fixes", "coordination"];
+const ALL = ["policy", "edits", "group1", "problems", "symbols", "skills", "readonly", "messages", "setup", "stale", "projects", "hardening", "terminal", "preview", "fixes", "coordination", "knowledge"];
 const TIMEOUT_MS = 240_000;
 
 /** The files a few checks expect in the workspace. */
@@ -39,17 +39,25 @@ function findCode() {
   return places.find((place) => fs.existsSync(String(place))) || "";
 }
 
-/** One check, in its own VS Code. @param {string} code @param {string} dir @param {string} name @returns {Promise<{pass: number, fail: string[], problem: string}>} */
-function runOne(code, dir, name) {
-  const log = path.join(dir, `${name}.log`);
+/** One check, in its own VS Code. @param {string} code @param {string} dir @param {string} name
+ * @returns {Promise<{pass: number, fail: string[], notes:string[], problem: string}>} */
+function runOne(code, dir, name, peer = false) {
+  const profile = peer ? path.join(dir, "peer") : dir;
+  const log = path.join(dir, peer ? "peer.log" : `${name}.log`);
   fs.rmSync(log, { force: true });
-  const env = { ...process.env, SOLDER_CHECK_DIR: dir };
+  const env = { ...process.env, SOLDER_CHECK_DIR: dir, SOLDER_CHECK_PEER: peer ? "1" : "" };
+  let workspace = path.join(dir, "ws");
+  if (name === "knowledge") {
+    fs.mkdirSync(path.join(dir, "other"), { recursive: true });
+    workspace = path.join(dir, "knowledge.code-workspace");
+    if (!peer) fs.writeFileSync(workspace, JSON.stringify({ folders: [{ path: "ws" }, { path: "other" }] }));
+  }
   delete env.ELECTRON_RUN_AS_NODE;
   return new Promise((resolve) => {
     let errors = "";
     const child = spawn(code, [`--extensionDevelopmentPath=${REPO}`, `--extensionTestsPath=${path.join(__dirname, name + ".js")}`,
-      `--user-data-dir=${path.join(dir, "ud")}`, `--extensions-dir=${path.join(dir, "ext")}`, "--disable-workspace-trust", "--skip-welcome",
-      "--skip-release-notes", path.join(dir, "ws")], { env, windowsHide: true });
+      `--user-data-dir=${path.join(profile, "ud")}`, `--extensions-dir=${path.join(profile, "ext")}`, "--disable-workspace-trust", "--skip-welcome",
+      "--skip-release-notes", workspace], { env, windowsHide: true });
     child.stderr.on("data", (chunk) => { if (errors.length < 20_000) errors += chunk; });
     child.stdout.on("data", () => {});
     const timer = setTimeout(() => child.kill(), TIMEOUT_MS);
@@ -83,7 +91,15 @@ function runOne(code, dir, name) {
   let failed = 0;
   let passed = 0;
   for (const name of chosen) {
-    const result = await runOne(code, dir, name);
+    const main = runOne(code, dir, name);
+    const peer = name === "knowledge" ? runOne(code, dir, name, true) : null;
+    const result = await main;
+    if (peer) {
+      const other = await peer;
+      result.pass += other.pass;
+      result.fail.push(...other.fail);
+      if (other.problem) result.fail.push("Second window: " + other.problem);
+    }
     passed += result.pass;
     const bad = result.fail.length + (result.problem ? 1 : 0);
     failed += bad;

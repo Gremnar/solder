@@ -457,3 +457,21 @@ The packaged extension ran on disposable files with a simulated editor host. Onl
 - **Controlled review.** Scripted editors made real saves and claimed completion. Only the reviewer was live in the last three rows. It returned `CLEAR` for matching saves and identified the producer's `numItems` mismatch on both faulty runs. With only three samples it also flagged the missing example. It inferred the example still used the old key. The fixture confirmed this, but the reviewer had no sample proving the file's current contents. Treat missing evidence as a reason to read the file. Each verdict reached the parent. The scripted parent ended without a repair.
 - **Recovery and limits.** Review matched the actual edits and Undo restored the originals in all eight runs. The four-file runs left an unrelated file intact. Size boundaries, repeated saves, moves, formatting uncertainty, denied edits, partial groups and Stop during review were checked offline. The transport buffered replies, so live mid-stream cancellation and real formatter behavior remain unmeasured. One run per condition cannot establish typical cost, speed or detection rates.
 - **Decision.** Keep delegation optional and the extra review opt-in. The live group honored its assignments and the reviewer recognized the planted errors, but the direct solution also worked and used fewer tokens. Updated the Tool fingerprint after evaluating these replies. The Assist fingerprint is unchanged.
+
+### SIM-034 — Share a selected project note only on Send (2026-12-14)
+
+**Hypothesis.** A removable, source-checked note can supply a project decision to the chosen model without putting an entire notebook in the prompt. Reuse the ordinary paste format. No fixed prompts, tools or fingerprints changed.
+
+**Live check.** Six disposable chats each had a different random shipment identifier in a linked decision. The task asked for the identifier or `UNKNOWN` if it was absent. The test inspected the outgoing request before transport and checked the exact reply. It used the packaged extension with a simulated editor host and the same paid endpoint for both paths. The Assist path used a stateless text-only stand-in.
+
+| Case | Tool input / output | Assist stand-in input / output | Result on both paths |
+| --- | ---: | ---: | --- |
+| Saved, left unattached | 1,986 / 1 | 1,579 / 78 | `UNKNOWN` |
+| Attached and sent | 2,021 / 14 | 1,617 / 17 | Exact identifier |
+| Forgotten while waiting, then queried in a fresh chat | 1,986 / 1 | 1,579 / 67 | No original dispatch, then `UNKNOWN` |
+
+**What reached the model.** The selected identifier appeared exactly once on each deliberate Send. Neither the source filename nor a neighboring project's identifier appeared. Forget during the wait rejected the original submission, kept the draft and left no marker in that chat. Only the subsequent fresh-chat request counted in the last row. The six replies reported 10,768 input, 178 output and zero cached tokens.
+
+**Recovery.** Offline tests with synthetic stores covered manual and automatic names crossing a Send, retries during a checkpoint and a failed write followed by recovery. A title charge counted once on both paths. When a peer deleted the source chat during the wait, the corrected host kept the rejected text and ordinary attachments in a reachable draft without switching away from the other conversation or sending again.
+
+**Limits.** These checks cover explicit inclusion and rejection before dispatch. They do not establish recall quality or the behavior of a stateful Assist session. A note already sent can appear again through chat history. Forget removes the saved note and leaves those earlier messages intact.

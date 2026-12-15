@@ -21,7 +21,45 @@
   input.value = saved.drafts ? "" : saved.draft || "";
   // Text and attachments follow the same chat. Until the host accepts Send, save
   // the original alongside any further typing, including across a webview reload.
-  const drafts = new Map(Object.entries(saved.drafts || {}));
+  const drafts = new Map(Object.entries(saved.drafts || Object.fromEntries(saved.noteDrafts || [])));
+  if (!saved.drafts && saved.noteChat && saved.draft) {
+    drafts.set(saved.noteChat, saved.draft);
+    input.value = "";
+  }
+  // An opaque handle stays pending until the transport receipt. No private text here.
+  const waiting = new Map(saved.noteWaiting || []);
+  const redirected = new Set(saved.redirected || []);
+  const recover = new Set(waiting.keys());
+  /** @param {any} result */
+  function noteResult(result) {
+    if (!result.sent && result.target && result.target !== result.chatId) {
+      if (redirected.has(result.handle)) return;
+      redirected.add(result.handle);
+      if (redirected.size > 32) redirected.delete(redirected.values().next().value);
+    }
+    const draft = waiting.get(result.handle);
+    if (!draft) {
+      // Focus can retire a pending note before an in-flight command is admitted.
+      if (!result.sent && result.target && result.target !== result.chatId) moveDraft(result.chatId, result.target);
+      return;
+    }
+    if (draft.chatId !== result.chatId) return;
+    waiting.delete(result.handle);
+    recover.delete(result.handle);
+    if (!result.sent) {
+      const target = result.target || draft.chatId;
+      const here = state?.chat.id === target;
+      let text = draft.text;
+      if (target !== draft.chatId) {
+        text = [text, takeDraft(draft.chatId)].filter(Boolean).join("\n");
+      }
+      text = [text, here ? input.value : drafts.get(target)].filter(Boolean).join("\n");
+      if (here) input.value = text;
+      else drafts.set(target, text);
+      autosize();
+    }
+    saveDraft();
+  }
   /** @type {Map<string, {id: string, text: string, later?: string, target?: string}>} */
   const pendingDrafts = new Map(saved.pendingDrafts || []);
   const inherited = new Set(pendingDrafts.keys());
@@ -57,11 +95,11 @@
     if (input.value) drafts.set(chat, input.value); else drafts.delete(chat);
     const stored = new Map(drafts);
     for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
-    vscode.setState({ drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
+    vscode.setState({ noteWaiting: [...waiting], redirected: [...redirected], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
       receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
     // The host needs only IDs for draft-only navigation, including the interval
     // between clearing the composer and receiving an admission decision.
-    const ids = new Set(stored.keys());
+    const ids = new Set([...stored.keys(), ...[...waiting.values()].map(draft => draft.chatId)]);
     for (const [key, pending] of pendingDrafts) if (pending.target) {
       ids.delete(key);
       ids.add(pending.target);
@@ -1677,7 +1715,8 @@
   /** Render one attachment chip inside the composer (Fix / Explain actions live in the composer bar above). @param {any} a @param {any} s */
   function attachmentChipHtml(a, s) {
     const cost = a.image && s.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} tokens` : "";
-    const why = a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
+    const why = a.knowledge ? "Only with Send while idle. Commands leave this in place. Sent text becomes chat history."
+      : a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
       : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
       : a.byPath ? "Too long to send whole with the rest: Solder reads the lines it needs from it, so it costs only what's read."
       : a.tokens ? `Sent whole: about ${Number(a.tokens).toLocaleString("en-US")} tokens with your message, and again with each step of the task.` : "";
@@ -2681,7 +2720,17 @@
         announce("Draft recovered. Check chat history before sending again.");
       }
     }
-    if (was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
+    for (const receipt of message.noteReceipts || []) noteResult(receipt);
+    // A replacement extension host may have no outcome for a prior attempt.
+    // Recover only drafts inherited at startup, when their own chat is idle.
+    if (!state.busy) for (const handle of recover) {
+      const draft = waiting.get(handle);
+      if (draft?.chatId === state.chat.id) {
+        noteResult({ handle, chatId: draft.chatId, target: draft.chatId, sent: false });
+        announce("Draft recovered. Check chat history before sending again.");
+      }
+    }
+    if (waiting.size || was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
     render();
     if (pet) pet.update(state);
   }
@@ -2891,6 +2940,8 @@
         saveDraft();
       }
       if (receipt) vscode.postMessage({ type: "draftReceived", chatId, receipt });
+    } else if (message.type === "noteResult") {
+      noteResult(message);
     } else if (message.type === "restore") {
       if (message.chatId && message.chatId !== state?.chat.id && !message.prepend && !drafts.has(message.chatId) && !pendingDrafts.has(message.chatId)) return;
       if (message.chatId && message.chatId !== state?.chat.id)
@@ -3068,7 +3119,16 @@
       runCommand(typed[1].toLowerCase(), (typed[2] || "").trim());
       return;
     }
-    submitDraft({ type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
+    const note = state.attachments?.find((/** @type {any} */ a) => a.knowledge);
+    if (note && waiting.has(note.id)) return;
+    if (note && state.busy && (!state.noteRun || (!text && state.attachments.length === 1))) return;
+    const fields = { type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file };
+    if (note && !state.busy) {
+      if (submitting(state.chat.id)) return;
+      waiting.set(note.id, { chatId: state.chat.id, text: input.value });
+      clearBox();
+      vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, chatId: state.chat.id, knowledge: note.id });
+    } else submitDraft({ ...fields, ...(note ? { noteSteer: state.noteRun } : {}) });
     replay($("send"), "launch");
     stickToBottom = true;
   }
@@ -3245,7 +3305,7 @@
         chatId: state.chat.id, itemsKey: state.chat.itemsKey });
       return;
     }
-    if (d.action) { closeMenus(); vscode.postMessage({ type: d.action }); }
+    if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "knowledge" ? { chatId: state?.chat.id } : {}) }); }
     else if (d.switch) { closeMenus(); vscode.postMessage({ type: "switch-and-resume", model: d.switch }); }
     else if (d.starter) { stickToBottom = true; vscode.postMessage({ type: "starter", id: d.starter }); }
     else if (d.sact) {
