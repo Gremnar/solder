@@ -174,6 +174,47 @@ for (const { label, version } of versions) {
   }
 }
 
+test("valid reattachment repairs substituted ordinary bytes and actually sends the original", async t => {
+  const { panel, send, requests } = await fixture(t);
+  const folder = panel.imagesFolder();
+  const { file } = keepImage(folder, green);
+  fs.writeFileSync(path.join(folder, file), red);
+  assert.equal(imageUrl(folder, file), null);
+  panel.attachImage(url(green));
+  assert.equal(panel.attachments.length, 1);
+  assert.equal(panel.attachments[0].file, file);
+  assert.deepEqual(fs.readFileSync(path.join(folder, file)), green);
+  await send();
+  assert.deepEqual(images(requests[0]), [url(green)]);
+  // Reattachment verifies the file even with a warm URL. It never writes
+  // through an alias to some other file in the process of repairing it.
+  const alias = path.join(folder, "other.png");
+  fs.linkSync(path.join(folder, file), alias);
+  fs.writeFileSync(alias, red);
+  panel.attachImage(url(green));
+  assert.deepEqual(fs.readFileSync(alias), red);
+  assert.deepEqual(fs.readFileSync(path.join(folder, file)), green);
+  assert.equal(fs.readdirSync(folder).length, 2);
+});
+
+test("a failed ordinary image repair leaves the existing entry alone and adds no chip", async t => {
+  const { panel } = await fixture(t);
+  const folder = panel.imagesFolder();
+  const { file } = keepImage(folder, green);
+  fs.writeFileSync(path.join(folder, file), red);
+  const warnings = /** @type {string[]} */ ([]);
+  const notice = editor.window.showInformationMessage;
+  editor.window.showInformationMessage = (/** @type {string} */ message) => warnings.push(message);
+  const rename = t.mock.method(fs, "renameSync", () => { throw new Error("storage busy"); });
+  try { panel.attachImage(url(green)); }
+  finally { editor.window.showInformationMessage = notice; rename.mock.restore(); }
+  assert.equal(panel.attachments.length, 0);
+  assert.match(warnings[0], /storage busy/);
+  assert.deepEqual(fs.readdirSync(folder), [file]);
+  assert.deepEqual(fs.readFileSync(path.join(folder, file)), red);
+  assert.equal(imageUrl(folder, file), null);
+});
+
 test("a real ordinary image still survives Edit and reopen, a substituted file does not", async t => {
   const f = await fixture(t);
   f.panel.attachImage(url(red));
