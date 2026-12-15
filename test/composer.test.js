@@ -149,3 +149,27 @@ test("same displayed lines with changed selection columns or file contents requi
   }
   assert.equal(ask.mock.callCount(), 0);
 });
+
+test("an empty chat with only type-ahead or attachments remains reachable without saving a transcript", async t => {
+  const { panel, submit, chat } = await open(t);
+  delete panel.scopedChats;
+  panel.unreadChats = new Map();
+  panel.awayDone = [];
+  await submit({ type: "new" });
+  const draft = panel.chat;
+  await submit({ type: "draftPresence", ids: [draft.id] });
+  await submit({ type: "open", id: chat.id });
+  assert.ok(panel.scopedChats().some(item => item.id === draft.id && item.draft));
+  assert.equal(panel.store.load(draft.id), null);
+  await submit({ type: "open", id: draft.id });
+  assert.equal(panel.chat, draft);
+  panel.attachments = [{ id: "kept", kind: "paste", text: "hello", lines: 1 }];
+  await submit({ type: "draftPresence", ids: [] });
+  await submit({ type: "open", id: chat.id });
+  assert.equal(panel.chatById(draft.id), draft);
+  await submit({ type: "open", id: draft.id });
+  assert.equal(panel.attachments[0].text, "hello");
+  await submit({ type: "removeAttachment", id: "kept" });
+  await submit({ type: "open", id: chat.id });
+  assert.ok(!panel.scopedChats().some(item => item.id === draft.id));
+});

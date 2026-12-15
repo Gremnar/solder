@@ -386,6 +386,13 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     assert.equal(elements.get("input").value, text + "\n\ntype ahead");
     assert.equal(posted.at(-1), queued, "a new click is required");
   }
+  const presence = posted.find(m => m.type === "draftPresence");
+  assert.deepEqual([...presence.ids], ["c1"]);
+  assert.deepEqual(Object.keys(presence).sort(), ["ids", "type"]);
+  onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "temporary" } }) });
+  assert.equal(elements.get("input").value, "");
+  onMessage({ data: baseState({ busy: false }) });
+  assert.equal(elements.get("input").value, "/review fork\n\ntype ahead");
   elements.get("input").value = "";
   posted.length = 0;
 });
