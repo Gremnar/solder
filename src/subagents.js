@@ -159,7 +159,7 @@ function resolveSubagentScope(rawPaths, tools) {
  * @param {any} baseTools
  * @param {{mode: "read" | "edit", assist?: boolean, normalizedScope?: string[], logicalScope?: string[], shownScope?: string[],
  *          pathLock?: {withPaths: <T>(paths: string[], fn: () => Promise<T> | T, signal?: AbortSignal) => Promise<T>},
- *          onChange?: (change: any) => Promise<void>, readOnlyNow?: () => boolean,
+ *          onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, readOnlyNow?: () => boolean,
  *          changes?: any[], onFileChanged?: (fullPath: string, shown: string) => void}} opts
  */
 function createSubagentTools(baseTools, opts) {
@@ -218,10 +218,10 @@ function createSubagentTools(baseTools, opts) {
       };
       const locks = typeof baseTools.lockPaths === "function" ? baseTools.lockPaths(name, args) : [];
       let recorded = false;
-      const onChange = async (/** @type {any} */ change) => {
+      const onChange = async (/** @type {any} */ change, /** @type {{before:string, after:string} | undefined} */ snapshot = undefined) => {
         recorded = true;
         changes.push(change);
-        await opts.onChange?.(change);
+        await opts.onChange?.(change, snapshot);
       };
       const exec = () => guard() || baseTools.run(name, args, { ...ctx, guard, onChange });
       const res = opts.pathLock && locks.length ? await opts.pathLock.withPaths(locks, exec, ctx?.signal).catch((error) => {
@@ -295,7 +295,7 @@ class SubagentPool {
  *   parentSignal?: AbortSignal,
  *   baseTools: any,
  *   pathLock?: any,
- *   onChange?: (change: any) => Promise<void>, readOnlyNow?: () => boolean,
+ *   onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, readOnlyNow?: () => boolean,
  *   pool: SubagentPool,
  *   readOnly?: boolean,
  *   turnReadOnly?: boolean,
@@ -479,6 +479,7 @@ async function runSubagent(opts) {
         + changeTag + (outcome ? " · " + outcome : "") + (evidence.limited ? " · partial results" : "")
         + (truncated ? " · report shortened" : ""),
       failed: !!reason,
+      partial: !!(evidence.limited || truncated || evidence.rows.length < evidence.total),
       workerTokens: Number(childChat.usage?.tokens) || 0,
       ...(changes.length ? { changes } : {}),
     };

@@ -2090,15 +2090,16 @@ class WorkspaceTools {
 
   // File operations are recorded before optional diagnostics. A provider may reject after
   // changing the file. Retain the backup in that case and require confirmation to restore.
-  /** @param {any} ctx @param {any} change @param {string} stamp @param {() => Promise<string>} apply */
-  async commitText(ctx, change, stamp, apply) {
+  /** @param {any} ctx @param {any} change @param {string} stamp @param {() => Promise<string>} apply @param {string} before */
+  async commitText(ctx, change, stamp, apply, before) {
     const blocked = ctx.guard?.();
     if (blocked) throw new ToolError(blocked.output);
     if (ctx.signal?.aborted || this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
     this.openTarget(change.path);
     change.targets = [realPath(change.path)];
+    let saved;
     try {
-      const saved = await apply();
+      saved = await apply();
       change.after = hash(saved);
       change.afterCode = hash(stripSignatureBlock(saved));
     } catch (error) {
@@ -2111,7 +2112,8 @@ class WorkspaceTools {
       await ctx.onChange?.(change);
       return { failed: true, change, output: TEXTS.recovered, summary: "Check file: " + change.shown };
     }
-    await ctx.onChange?.(change);
+    // Only a successful commit supplies text evidence. It never goes on the Undo record.
+    await ctx.onChange?.(change, SIGNED.test(before) || SIGNED.test(saved) ? undefined : { before, after: saved });
     return null;
   }
 
@@ -2139,7 +2141,7 @@ class WorkspaceTools {
       edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
       await applyTextEdit(edit, file);
       return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change);
-    });
+    }, text);
     if (uncertain) return uncertain;
     const removed = lineCount(old);
     const added = lineCount(replaced);
@@ -2259,7 +2261,7 @@ class WorkspaceTools {
       }
       fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
       return content;
-    });
+    }, previous);
     if (uncertain) return uncertain;
     if (!exists) await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
     const lines = lineCount(content);

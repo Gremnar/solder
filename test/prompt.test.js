@@ -10,6 +10,7 @@ const crypto = require("node:crypto");
 const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
 const PINNED = "4ba70e7b0cca43dc";
+const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
@@ -83,6 +84,9 @@ function everything() {
     noDelegateTools: toolDefinitions(false, true, true, false),
     noDelegateSystem: systemPrompt({ workspace: "C:\\work", allowDelegate: false, subagentPrompt: SUBAGENT.readSystem }),
     subagent: filled(SUBAGENT, SUBAGENT_SAMPLES, "SUBAGENT"),
+    coordination: filled(COORDINATION, { task: [["TASK"]], editor: [[1, "PLAN"]],
+      evidence: [[[{ assignment: 1, role: "Output", recorded: 2, failed: true, partial: true, missing: ["a.js"], unavailable: 1, clipped: 1 }], true], [[], false]],
+      result: [["ANSWER"]] }, "COORDINATION"),
     starters: STARTERS,
     workflows: [WORKFLOWS.planTask("TASK"), WORKFLOWS.planChat, WORKFLOWS.reviewBase("main"), WORKFLOWS.reviewFork(""), WORKFLOWS.reviewFork("main")],
     context: [CONTEXT.workingIn("src"), CONTEXT.openFile("a.js"), CONTEXT.selected("a.js", 1, 2, "js", "X", "```"), CONTEXT.cutShort, CONTEXT.undid("a.js", "Edited a.js"),

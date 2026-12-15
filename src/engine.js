@@ -15,7 +15,8 @@
 
 const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
-const { READ_ONLY, SUBAGENT, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const coordination = require("./coordination.js");
 const { scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
 
 /** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"). @param {string} name @param {any} args */
@@ -119,13 +120,15 @@ function estimate(text) {
  *            usage: {tokens: number, assistTokens?: number, subagentTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
  *            batchOwner?: {pid: number, id: string}, effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
  *            titleSource?: "auto" | "user", titledAt?: number}} Chat
- * @typedef {{output: string, summary: string, failed?: boolean, change?: any, changes?: any[], workerTokens?: number, observed?: any, keep?: string, ms?: number}} ToolResult
+ * @typedef {{output: string, summary: string, failed?: boolean, partial?: boolean, change?: any, changes?: any[], workerTokens?: number, observed?: any, keep?: string, ms?: number}} ToolResult
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
+ *   reviewSystem?(chat: Chat): Promise<string>,
+ *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
  *   resolveScope?(paths: string[]): string[],
  *   approvalStamp?(name: string, args: any): string,
- *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, onChange?: (change: any) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
+ *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   save(chat: Chat): Promise<void>,
@@ -159,6 +162,8 @@ class Engine {
     this.controller = null;
     /** Tokens the current answer has used, every billed reply counted (empty ones too). */
     this.answerTokens = 0;
+    /** @type {import("./coordination.js").Grant | null} */
+    this.coordinationGrant = null;
   }
 
   /** Count a reply's tokens (a failed one that was billed too) and show them. @param {Chat} chat @param {any} usage @param {any} credits */
@@ -232,7 +237,7 @@ class Engine {
    * Your message, then the loop until the model answers.
    * @param {Chat} chat @param {string} text what you typed
    * @param {{context?: string, chips?: string[], attachments?: any[], images?: {file: string, name: string, mime?: string, width?: number, height?: number}[],
-   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string}} [extra]
+   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, coordinate?: "plan" | "review"}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
    *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review) without mutating systemPrompt/tools or busting the cache;
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
@@ -240,13 +245,17 @@ class Engine {
   async ask(chat, text, extra = {}) {
     await this._run(chat, async (signal) => {
       // Saved first, so nothing that fails after this (compaction included) can lose what you typed.
-      const content = `${timeNote(this.now())}\n\n${text}` + (extra.context ? `\n\n${extra.context}` : "");
+      if (extra.coordinate && !extra.readOnlyTurn && this._allowDelegate() && !extra.images?.length) {
+        this.coordinationGrant = { task: text, context: extra.context || "", model: modelOf(chat, this.settings()), review: extra.coordinate === "review" };
+      }
+      const content = `${timeNote(this.now())}\n\n${this.coordinationGrant ? COORDINATION.task(text) : text}` + (extra.context ? `\n\n${extra.context}` : "");
       // What was attached is kept with the message too (its text is in the content): Edit puts it back above the box.
       chat.messages.push({ role: "user", content, meta: { typed: extra.typed ?? text, chips: extra.chips || [],
         ...(extra.attachments?.length ? { attachments: extra.attachments } : {}),
         ...(extra.images?.length ? { images: extra.images } : {}),
         ...(extra.scratch ? { scratch: extra.scratch } : {}),
         ...(extra.readOnlyTurn ? { readOnlyTurn: true } : {}),
+        ...(extra.coordinate ? { coordinated: true } : {}),
         ...(extra.effort ? { effort: effortOf(extra.effort) } : {}) } });
       delete chat.limitHit;
       if (chat.title === "New chat") chat.title = titleFrom(extra.typed ?? text);
@@ -415,6 +424,7 @@ class Engine {
           resumable: chat.messages.length > 0, exhausted, credits: /** @type {any} */ (error)?.credits || null });
       }
     } finally {
+      this.coordinationGrant = null;
       const hadBatch = !!chat.batchOwner;
       endBatch(chat);
       if (loop) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
@@ -539,6 +549,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
           finish: reply.finishReason || "", calls: reply.calls.length });
         if (settings.isSubagent && reply.finishReason === "content_filter") throw new Error(SUBAGENT.filtered);
+        if (reply.finishReason === "content_filter") this.coordinationGrant = null;
         assistant = { role: "assistant", content: reply.content };
         if (reply.calls.length) {
           const used = new Set(chat.messages.flatMap((m) => (m.tool_calls || []).map((/** @type {any} */ c) => c.id)));
@@ -719,6 +730,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     /** @type {Map<number, Promise<ToolResult>>} */
     const ahead = new Map();
     const isEditDelegate = (/** @type {number} */ at) => calls[at].function.name === "delegate" && delegateMode(parsedAll[at].args) === "edit";
+    const coordinated = calls.some((c) => c.function.name === "delegate") && chat.messages[taskStart(chat)]?.meta?.coordinated;
+    const grant = this.coordinationGrant;
+    const groupPlan = coordinated && grant && this.host.editScope && !assistLane && !settings.readOnly
+      && !cutOff && !signal.aborted && !this.steers.length && this._allowDelegate() && !this._turnReadOnly(chat)
+      && modelOf(chat, settings) === grant.model && (!settings.modelAllowed || settings.modelAllowed(grant.model))
+      && calls.every((_, i) => isEditDelegate(i))
+      ? coordination.prepare(grant, assistant.content || "", parsedAll, batchLimit, this.host.editScope) : null;
+    if (groupPlan) {
+      this.coordinationGrant = null; // consumed before dispatch, even on Stop or failure
+      parsedAll.forEach(({ args }, i) => { args.task = COORDINATION.editor(i + 1, groupPlan.plan); });
+    }
     const scopeAt = (/** @type {number} */ at) => {
       const paths = parsedAll[at].args?.paths;
       if (!Array.isArray(paths)) return [];
@@ -727,10 +749,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     };
     // Persist a change before waiting on another model request or an earlier sibling.
     // The store serializes concurrent saves and recovers unfinished batches on reload.
-    const checkpoint = (/** @type {number} */ at) => async (/** @type {any} */ change) => {
+    const checkpoint = (/** @type {number} */ at) => async (/** @type {any} */ change, /** @type {any} */ snapshot = undefined) => {
       assistant.meta ??= {};
       const pending = assistant.meta.pendingChanges ??= {};
       (pending[at] ??= []).push(change);
+      this.coordinationGrant = null; // direct edits already underway cannot be checked as part of a later group
+      // Optional evidence must never prevent a recovery checkpoint.
+      try { groupPlan?.record(change, snapshot); } catch { /* counted as unavailable */ }
       try { await this._save(chat); }
       catch {
         // A provider has already committed. Stop siblings inside the callback,
@@ -754,7 +779,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const parsed = parsedAll[at];
       if (!within[at] || parsed.problem) return false;
       if (name === "delegate") {
-        if (!this._allowDelegate()) return false;
+        if (!this._allowDelegate() || (coordinated && !groupPlan)) return false;
         if (delegateMode(parsed.args) === "edit") return !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
         return true;
       }
@@ -819,6 +844,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
         } else if (name === "delegate" && !this._allowDelegate()) {
           result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
+        } else if (name === "delegate" && coordinated && !groupPlan) {
+          result = { output: COORDINATION.direct, summary: "Not run · continue directly", failed: true };
         } else if (name === "delegate" && batchChars + MAX_REPORT_CHARS > batchLimit) {
           result = { output: TEXTS.notRunFull, summary: "Not run (batch budget): " + label, failed: true };
         } else if (isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
@@ -885,6 +912,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         /** @type {Stored} */
         const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
           meta: { name, label, summary: result.summary, failed: !!result.failed,
+            ...(groupPlan && result.partial ? { partial: true } : {}),
             ...(settings.isSubagent ? { observed: { ...result.observed, resultCut: result.output.length > resultCap } } : {}),
             ...(result.keep ? { keep: result.keep } : {}),
             ...(result.ms !== undefined ? { ms: result.ms } : {}),
@@ -892,6 +920,21 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             ...(hasChanges ? { changes: result.changes } : {}) } };
         chat.messages.push(message);
         added.push(message);
+        if (groupPlan && index === calls.length - 1) {
+          // Save even a failed last sibling before waiting for the optional review.
+          const evidence = groupPlan.evidence(added);
+          const recorded = message.content + "\n\n" + evidence.summary + "\n\n";
+          message.content = recorded + COORDINATION.pending;
+          message.meta.summary = result.summary + " · combined check outstanding";
+          await this._save(chat);
+          this.emit({ type: "message", chat: chat.id });
+          const check = await coordination.review(groupPlan, evidence, signal,
+            () => this.host.reviewSystem ? this.host.reviewSystem(chat) : this.host.systemPrompt(chat),
+            (request) => this._reviewOnce(chat, request));
+          message.content = recorded + check.body;
+          message.meta.summary = check.status + (evidence.incomplete ? " · evidence gaps" : "") + " · " + result.summary;
+          this.emit({ type: "combined", chat: chat.id, id: call.id });
+        }
         // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
         if (result.change || hasChanges || signal.aborted) { await this._save(chat); batchDirty = false; }
         else batchDirty = true;
@@ -954,6 +997,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (!signal.aborted && this._groupCue(chat, calls, added, parsedAll)) { notes.push(TEXTS.groupChanges); last.meta.groupCue = true; }
       if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) notes.push(TEXTS.wrapUp(roundsLeft)); // not on a step you stopped
       if (this.steers.length && !signal.aborted) {
+        this.coordinationGrant = null; // the original plan no longer covers the whole request
         const queued = this._queued();
         const text = queued.text;
         this.steers = [];
@@ -985,6 +1029,31 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       .map((m) => pathKey(parsedAll[calls.findIndex((c) => c.id === m.tool_call_id)]?.args?.path)).filter(Boolean));
     if (read.size < GROUP_CUE_FILES) return false;
     return !chat.messages.slice(taskStart(chat)).some((m) => m.meta?.groupCue);
+  }
+
+  /** One optional request while the parent holds its slot. Do not enter _patient or
+   * disturb the parent's context and cache gauges. @param {Chat} chat @param {any} request */
+  async _reviewOnce(chat, request) {
+    const s = this.settings();
+    if (request.signal.aborted || this.steers.length || !this._allowDelegate() || s.readOnly || this._turnReadOnly(chat)
+      || !request.model || modelOf(chat, s) !== request.model || laneOf(request.model, s) !== "tool"
+      || (s.modelAllowed && !s.modelAllowed(request.model))) return null;
+    this.emit({ type: "reviewing", chat: chat.id });
+    let billed;
+    try {
+      billed = await this.client.reply({ ...request, effort: this._turnEffort(chat, s) });
+      return billed;
+    } catch (error) {
+      billed = /** @type {any} */ (error);
+      throw error;
+    } finally {
+      const u = billed?.usage;
+      const used = u?.total_tokens || ((u?.prompt_tokens || 0) + (u?.completion_tokens || 0));
+      chat.usage.subagentTokens = (chat.usage.subagentTokens || 0) + used;
+      chat.usage.tokens += used;
+      this.answerTokens += used;
+      this.emit({ type: "usage", chat: chat.id, answer: this.answerTokens, total: chat.usage.tokens, prompt: 0, credits: billed?.credits });
+    }
   }
 
   /** Whether this engine is allowed to offer and invoke `delegate` (disabled inside child subagents). */
@@ -1019,7 +1088,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   /** One call: asked about first when it must be, then run. @returns {Promise<ToolResult>} */
   async _runOne(/** @type {Chat} */ chat, /** @type {string} */ id, /** @type {string} */ name, /** @type {any} */ args,
     /** @type {string} */ label, /** @type {AbortSignal} */ signal, /** @type {{group: string, more: boolean} | undefined} */ edit,
-    /** @type {(change: any) => Promise<void>} */ onChange) {
+    /** @type {(change: any, snapshot?: {before:string, after:string}) => Promise<void>} */ onChange) {
     const stamp = this.host.approvalStamp?.(name, args);
     const reason = this.host.needsApproval(name, args);
     let note = "";

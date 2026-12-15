@@ -18,7 +18,7 @@ const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel,
 const { PreviewHost } = require("./preview-host.js");
 const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { PathLock, RunRegistry } = require("./runs.js");
-const { SubagentPool, runSubagent } = require("./subagents.js");
+const { SubagentPool, runSubagent, resolveSubagentScope } = require("./subagents.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
@@ -660,6 +660,14 @@ class SolderPanel {
     const tools = run?.tools || this.tools;
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
+      reviewSystem: async (/** @type {any} */ chat) => systemPrompt({ ...this.promptContext(chat), readOnly: true, allowDelegate: false }),
+      editScope: (/** @type {string[]} */ paths) => {
+        const scope = resolveSubagentScope(paths, tools);
+        if (!scope.ok) return null;
+        // A coordination plan enumerates files. Do not count folders as files
+        // or admit a broad directory grant disguised as one target.
+        return scope.logical.some(p => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory()) ? null : scope;
+      },
       // The same facts, for an Assist model's introduction (which says them in its own words).
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
       resolveScope: (/** @type {string[]} */ paths) => paths.map((p) => realPath(tools.resolve(p).full)),
@@ -2434,6 +2442,11 @@ class SolderPanel {
           : `Connection trouble; trying again${wait}…`;
         break;
       }
+      case "reviewing": clearWait(); active.status = "Reviewing combined edits · one Tool request…"; break;
+      case "combined":
+        // An expanded result may already cache the sibling or pending report.
+        if (isViewed) this.sendStepOutput(event.id);
+        return;
       case "compacting": clearWait(); active.status = "Summarising the older part of this chat to save tokens…"; break;
       case "compaction-failed": clearWait(); active.status = "Couldn't summarise the older part of this chat; sending it as it is."; active.compactProblem = event.message || ""; break;
       case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); this._itemsGen++; break;
@@ -2929,7 +2942,7 @@ class SolderPanel {
   /** @param {{text: string, selection?: boolean, file?: boolean}} message */
   /**
    * A slash command typed in the box: /new, /fork, /compact [what to keep], /rename [name], /assist, /tool,
-   * /model [name], /effort [level], /plan [task], /review [fork] [base], /skill, /settings.
+   * /model [name], /effort [level], /plan [task], /review [fork] [base], /coordinate [--review] task, /skill, /settings.
    * (/help opens the guide from the panel; /model with no name, the model menu.)
    * @param {string} name @param {string} arg @param {any} [message]
    */
@@ -3033,6 +3046,23 @@ class SolderPanel {
         const level = arg ? levels.find((l) => l.startsWith(arg.toLowerCase())) : await vscode.window.showQuickPick(levels, { title: "How hard this chat thinks" });
         if (!level) return arg ? info(`Effort is one of: ${levels.join(", ")}.`) : undefined;
         return this.onMessage({ type: "effort", level });
+      }
+      case "coordinate": {
+        const typed = ("/coordinate " + arg).trim();
+        const review = /^--review(?:\s|$)/.test(arg);
+        const text = review ? arg.slice(8).trim() : arg;
+        const restore = () => this.view?.webview.postMessage({ type: "restore", text: typed });
+        if (this.isChatBusy(this.chat.id)) { restore(); return busy(); }
+        if (!text || text.startsWith("--")) {
+          restore();
+          return info("Use /coordinate <task> for shared edits. /coordinate --review <task> allows one additional billed Tool request.");
+        }
+        if (readOnly() || this.onAssistModel() || this.attachments.some((a) => a.kind === "image")) {
+          restore();
+          return info("Coordinated edits need a writable Tool chat and a text request without images.");
+        }
+        const extraChips = [review ? "Coordinate · one extra billed review allowed" : "Coordinate · no extra review"];
+        return this.send({ text, typed, selection: !!message.selection, file: !!message.file, extraChips }, review ? "review" : "plan");
       }
       case "plan": {
         if (this.isChatBusy(this.chat.id)) return busy();
@@ -3431,7 +3461,7 @@ class SolderPanel {
     this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, ...(scratch ? { scratch } : {}) })).catch(() => {});
   }
 
-  async send(message) {
+  async send(message, /** @type {"plan" | "review" | undefined} */ coordinate = undefined) {
     // From a command (the editor's menu), not the panel: the chat is brought up to date here too.
     // Deleted in another window meanwhile: what's being sent starts a chat of its own, not whichever chat is next.
     if (this.syncChat() === "gone") { this.chat = Engine.newChat(); this.useChat(this.chat); }
@@ -3489,6 +3519,11 @@ class SolderPanel {
       const tools = ids.filter((id) => laneOf(id, settings) === "tool");
       chat.model = bestModel(tools.length ? tools : ids);
     }
+    if (coordinate && this.onAssistModel(chat)) {
+      this.view?.webview.postMessage({ type: "restore", text: restoreText() });
+      vscode.window.showInformationMessage("Select a Tool model before coordinating edits.");
+      return;
+    }
     const run = this.beginRun(chat, { readOnly: !!message.readOnlyTurn, extraAttached });
     if (!run) {
       const typed = restoreText();
@@ -3521,6 +3556,7 @@ class SolderPanel {
     this.attachments = [];
     this.errors.delete(chat.id);
     this.executeRun(run, () => run.engine.ask(chat, text, { context: parts.join("\n\n"), chips, attachments: kept,
+      ...(coordinate ? { coordinate } : {}),
       ...(scratch ? { scratch } : {}),
       ...(message.typed ? { typed: String(message.typed) } : {}),
       ...(message.readOnlyTurn ? { readOnlyTurn: true } : {}),

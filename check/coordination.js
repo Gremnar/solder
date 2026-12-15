@@ -1,0 +1,78 @@
+// @ts-check
+"use strict";
+// Run inside a temporary VS Code profile via node check/run.js coordination.
+const vscode = require("vscode");
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const { policy } = require("../src/policy.js");
+const { SolderPanel } = require("../src/panel.js");
+const own = require("node:module").createRequire(require.resolve("../src/panel.js"))("vscode");
+
+exports.run = async function () {
+  const dir = process.env.SOLDER_CHECK_DIR;
+  if (!dir) throw new Error("Run with check/run.js");
+  const log = (/** @type {string} */ line) => fs.appendFileSync(path.join(dir, "coordination.log"), line + "\n");
+  const warning = own.window.showWarningMessage;
+  const info = own.window.showInformationMessage;
+  try {
+    const root = path.join(dir, "ws");
+    assert.equal(vscode.workspace.workspaceFolders?.[0].uri.fsPath.toLowerCase(), root.toLowerCase());
+    const names = ["producer.txt", "source.txt", "consumer.txt", "example.txt"];
+    for (const file of names) fs.writeFileSync(path.join(root, file), "original", { flag: "wx" });
+    own.window.showWarningMessage = async () => "Undo all";
+    own.window.showInformationMessage = async () => undefined;
+    policy.apply(new Map([["readonly", 1]]), "");
+    const panel = /** @type {any} */ (new SolderPanel(/** @type {any} */ ({
+      secrets: { get: async () => "" }, subscriptions: [], extension: vscode.extensions.getExtension("gremnar.solder"),
+      globalStorageUri: vscode.Uri.file(path.join(dir, "gs-coordination")),
+    })));
+    panel.refreshModels = async () => {};
+    panel.chat.model = "model-a";
+    panel.chat.titleSource = "user";
+    const posted = [];
+    panel.view = { webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); } }, visible: true };
+    const command = { type: "command", name: "coordinate", arg: "--review Align examples" };
+    let reviews = 0;
+    panel.client = () => ({ reply: async (/** @type {any} */ req) => {
+      const last = req.messages.at(-1);
+      if (!req.tools) {
+        reviews++;
+        assert.ok(names.every(name => last.content.includes("saved " + name)));
+        assert.match(last.content, /original/);
+        return { content: "FINDINGS Check both formats", calls: [], finishReason: "stop" };
+      }
+      if (last.role === "tool") return { content: "Done", calls: [], finishReason: "stop" };
+      const worker = /Carry out only assignment (\d)/.exec(last.content);
+      const i = worker ? (Number(worker[1]) - 1) * 2 : 0;
+      return { content: "Use the same format", finishReason: "tool_calls",
+        calls: worker ? names.slice(i, i + 2).map((file, j) => ({ id: file, name: j ? "write_file" : "edit_file",
+          arguments: JSON.stringify(j ? { path: file, content: "saved " + file }
+            : { path: file, old_text: "original", new_text: "saved " + file }) }))
+          : ["producer", "consumer"].map((role, n) => ({ id: role, name: "delegate",
+            arguments: JSON.stringify({ role, task: "Update " + role, mode: "edit", paths: names.slice(n * 2, n * 2 + 2) }) })) };
+    } });
+    await panel.onMessage(command);
+    assert.equal(panel.chat.messages.length, 0);
+    assert.ok(posted.some(m => m.type === "restore" && m.text === "/coordinate " + command.arg));
+    log("PASS read-only command restores the draft");
+    policy.apply(new Map([["readonly", 0]]), "");
+    await panel.onMessage(command);
+    for (let i = 0; i < 600 && panel.runs.get(panel.chat.id); i++) await new Promise(r => setTimeout(r, 50));
+    assert.equal(reviews, 1);
+    assert.ok(posted.some(m => m.type === "stepOutput" && m.output.includes("FINDINGS Check both formats")));
+    log("PASS one tool-free check saw actual edit and write results and refreshed the report");
+    const entries = panel.chat.messages.flatMap((/** @type {any} */ m) => panel.messageChanges(m));
+    assert.equal(entries.length, 4);
+    assert.ok(entries.every((/** @type {any} */ e) => path.basename(path.dirname(e.change.backup)) === panel.chat.id));
+    await panel.undoTask(0);
+    assert.ok(names.every(file => fs.readFileSync(path.join(root, file), "utf8") === "original"));
+    log("PASS parent Undo all restored all four originals");
+  } catch (error) { log("!!! " + String(error instanceof Error ? error.stack : error)); }
+  finally {
+    own.window.showWarningMessage = warning;
+    own.window.showInformationMessage = info;
+    policy.apply(new Map(), "");
+    log("=== end");
+  }
+};

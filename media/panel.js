@@ -2789,6 +2789,7 @@
     { name: "model", hint: "name", about: "Switch this chat's model" },
     { name: "effort", hint: "low, medium, high or xhigh", about: "How hard this chat thinks" },
     { name: "plan", hint: "task", about: "Plan read-only before editing (keeps prompt cache warm)" },
+    { name: "coordinate", hint: "[--review] task", about: "Share a plan for 4+ files. --review adds one billed Tool check" },
     { name: "review", hint: "[fork] [base]", about: "Review uncommitted changes, a base ref, or in a warm fork" },
     { name: "skill", hint: "what it's for", about: "Save how this was done as a skill, for next time" },
     { name: "settings", about: "Open Solder's settings" },
@@ -2846,7 +2847,7 @@
   function runCommand(name, arg) {
     if (name === "help") { vscode.postMessage({ type: "guide" }); return; }
     if (name === "model" && !arg) { if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (name === "new" || name === "fork" || name === "plan" || name === "review" || name === "skill") stickToBottom = true;
+    if (name === "new" || name === "fork" || name === "plan" || name === "coordinate" || name === "review" || name === "skill") stickToBottom = true;
     vscode.postMessage({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
   }
   function clearBox() {

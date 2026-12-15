@@ -100,6 +100,14 @@ The parent records each committed change as it arrives and settles calls in requ
 
 The report separates the worker's own conclusions from observed tool returns. Up to 24 observations fit within 4,000 characters. Failed and partial calls take priority, with an omission count when rows do not fit. A partial range shows what came back, without claiming comprehension or complete coverage.
 
+### Coordinating edits on request
+
+`/coordinate <task>` works on a writable Tool turn without images. The normal chat, system prefix, tool schemas and delegation threshold stay unchanged. The parent may make one edit-only batch with 2–3 workers, 4–12 explicitly named files, no duplicate or nested logical or resolved scopes, and a contract in the accompanying reply. The shared plan includes the current request and its context, the contract and all assignments (10,000 characters total). Scope, approval, child limits, checkpoints and Undo still use the ordinary delegate path. A refused batch costs no worker calls. A committed direct edit or delivered steering note closes the opportunity to start a group. A stored turn records the restriction so Resume stays direct. Permission to run the group lives only in the original run.
+
+Only `--review` allows a fresh check on the parent Tool model and slot. It sees workspace instructions, the plan, observed outcomes and bounded before/after excerpts from successful saves. It gets no chat history, worker prose, tools, session or recovery loop. One gateway invocation, including normal gateway backoff, has a 90-second deadline and a 60,000-character serialized message limit. Usage goes into delegated Tool spend. Reserve 9,000 characters beyond the ordinary reports for gaps and the reply, clipped at 4,000 characters. Save the outstanding status with the final sibling before asking. A failed or interrupted review never funds another attempt.
+
+The scope of the check is the batch at save time. At most 12 text saves are sampled. Each sample covers the changed span with two lines of context where possible (700 characters before, 1,500 after). An earlier save to the same file is discarded and counted as missing evidence. Moves, uncertain changes, signed text, combined inputs over 500,000 characters, missing targets, partial results and clips are reported as gaps. The review cannot verify subsequent edits, behavior at runtime or files outside those excerpts. The parent reconciles the result and can repair directly.
+
 ## Context the model gets
 
 - **System prompt:** a short set of rules (draft below), then:
