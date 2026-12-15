@@ -62,7 +62,7 @@ function setup(t, assist) {
 for (const menu of [false, true]) {
   test((menu ? "Menu" : "Direct") + " Rename cannot restore a chat deleted during the dialog", { timeout: 15000 }, async t => {
     const { panel, chat, store, reload } = setup(t, false);
-    Object.assign(panel, { errors: new Map(), useChat() {}, _resetPostedLive() {} });
+    Object.assign(panel, { errors: new Map(), preview: {}, useChat() {}, _resetPostedLive() {} });
     chat.messages.push({ role: "user", content: "first" });
     await store.save(chat);
     const opened = Promise.withResolvers(), input = Promise.withResolvers();
