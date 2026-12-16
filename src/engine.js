@@ -801,16 +801,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       try { return this.host.resolveScope ? this.host.resolveScope(paths) : paths; }
       catch { return []; } // unresolved scopes conflict with everything
     };
-    // Decide before starting any look-ahead work. Invalid or out-of-budget calls
-    // must not make a lone worker look like a useful split.
+    // Only a proposal reached in request order can authorize look-ahead.
     const scoutsOnly = proposing && calls.every((call, i) => call.function.name === "delegate" && !isEditDelegate(i));
-    if (!scoutsOnly) this.previousScouts.clear();
-    const automatic = proposing && !coordinated && this._allowDelegate(chat)
+    const automatic = proposing && !coordinated
       ? automaticWorkers(calls.slice(0, MAX_BATCH).map((call, i) =>
         call.function.name !== "delegate" || parsedAll[i].problem || cutOff || assistLane || signal.aborted
-          || batchLimit < 2 * MAX_REPORT_CHARS || (isEditDelegate(i) && (settings.readOnly || this._turnReadOnly(chat)))
-          ? null : parsedAll[i].args), scopeAt, this.previousScouts) : null;
-    this.previousScouts.clear();
+          || (isEditDelegate(i) && (settings.readOnly || this._turnReadOnly(chat)))
+          ? null : parsedAll[i].args), scopeAt, scoutsOnly ? this.previousScouts : new Set()) : null;
+    this.previousScouts = new Set();
+    let attemptedWorker = false;
     // Persist a change before waiting on another model request or an earlier sibling.
     // The store serializes concurrent saves and recovers unfinished batches on reload.
     const checkpoint = (/** @type {number} */ at) => async (/** @type {any} */ change, /** @type {any} */ snapshot = undefined) => {
@@ -843,7 +842,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const parsed = parsedAll[at];
       if (!within[at] || parsed.problem) return false;
       if (name === "delegate") {
-        if (!this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && !automatic.run.has(at))) return false;
+        if (!this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && automatic.decision.get(at) !== "run")) return false;
         if (delegateMode(parsed.args) === "edit") return !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
         return true;
       }
@@ -864,6 +863,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       for (let at = from + 1; at < calls.length && running < READS_AT_ONCE; at++) {
         const atEditDelegate = isEditDelegate(at);
         if (atEditDelegate !== fromEditDelegate) break; // keep disjoint edit subagents grouped apart from read batches
+        if (automatic?.decision.get(at) === "duplicate") continue;
         reserved += reserve(at);
         if (calls[at].function.name === "delegate" && reserved > batchLimit) break;
         if (ahead.has(at)) {
@@ -896,6 +896,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Refused before it ran (its arguments, a stand-in for text): a change refused so is a change that failed.
         let refused = false;
         if (signal.aborted) skip = TEXTS.notRunStopped;
+        if (automatic && name === "delegate" && !skip && this._allowDelegate(chat) && !this.steers.length)
+          automatic.admit(index, batchLimit - batchChars);
         if (ahead.has(index) && (skip || name === "delegate")) {
           // A launched worker owns a real result even if Stop, policy or the budget changed.
           seen.add(fingerprint(name, parsed.args));
@@ -910,7 +912,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
         } else if (name === "delegate" && coordinated && !groupPlan) {
           result = { output: COORDINATION.direct, summary: "Not run · continue directly", failed: true };
-        } else if (name === "delegate" && batchChars + MAX_REPORT_CHARS > batchLimit) {
+        } else if (name === "delegate" && (automatic?.decision.get(index) === "full" || batchChars + MAX_REPORT_CHARS > batchLimit)) {
           result = { output: TEXTS.notRunFull, summary: "Not run (batch budget): " + label, failed: true };
         } else if (isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
           // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
@@ -931,13 +933,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } else if (parsed.problem) {
           result = { output: parsed.problem, summary: "Not run: " + label, failed: true };
           refused = true;
-        } else if (name === "delegate" && automatic && !automatic.run.has(index)) {
-          if (!automatic.run.size) {
-            // One refused proposal is enough. Don't invite another on a retry or Resume.
-            const task = chat.messages[taskStart(chat)];
-            if (task?.role === "user") (task.meta ??= {}).direct = true;
-          }
-          result = automatic.duplicate.has(index)
+        } else if (name === "delegate" && automatic && automatic.decision.get(index) !== "run") {
+          result = automatic.decision.get(index) === "duplicate"
             ? { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true }
             : { output: SUBAGENT.disabled, summary: "Not run · continue directly", failed: true };
         } else if (seen.has(fingerprint(name, parsed.args))) {
@@ -953,6 +950,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const more = !!editsTo[index] && editsTo.filter((other, at) => other && within[at]).length > 1;
           // This one first (they start in the order asked), then the looks that follow it, to run beside it.
           const started = ahead.get(index);
+          if (name === "delegate") attemptedWorker = true;
           const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index));
           ahead.set(index, work);
           work.catch(() => {});
@@ -979,7 +977,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (ahead.has(index) && parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
         // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
         reconcile(index, result);
-        if (scoutsOnly && automatic?.run.has(index) && !result.failed && !result.partial && !signal.aborted) {
+        if (scoutsOnly && automatic?.decision.get(index) === "run" && !result.failed && !result.partial && !signal.aborted) {
           this.previousScouts.add(parsed.args.task.trim().replace(/\r\n/g, "\n"));
         }
         const output = capped(result.output, resultCap);
@@ -1038,6 +1036,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       throw checkpointFailure || error;
     }
     if (checkpointFailure) throw checkpointFailure;
+    // Close once for the whole proposal, including malformed-only batches.
+    // Each call still gets its own validation, policy or budget result.
+    if (automatic && !attemptedWorker && !signal.aborted) {
+      const task = chat.messages[taskStart(chat)];
+      if (task?.role === "user") { (task.meta ??= {}).direct = true; batchDirty = true; }
+    }
     // A file's problems still waiting (its later change failed or didn't run) go with its last edit or write that ran.
     let settled = false;
     for (const left of this.host.settleEdits ? await this.host.settleEdits(group) : []) {

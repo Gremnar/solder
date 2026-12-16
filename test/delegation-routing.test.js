@@ -39,6 +39,7 @@ function fixture(replies, options = {}) {
       }),
       async runTool(name, args) {
         runs.push({ name, ...args });
+        if (options.handle) return options.handle(name, args);
         await new Promise(r => setImmediate(r));
         return { output: "ok", summary: "done", workerTokens: name === "delegate" ? 41 : 0,
           ...(options.result || {}) };
@@ -60,6 +61,7 @@ for (const [label, jobs] of /** @type {[string, any[]][]} */ ([
   ["two different tasks touching the same file", [edit, { ...other, paths: ["alias"], task: b.task }]],
   ["folder overlaps a file", [{ ...edit, paths: ["src"] }, { ...other, paths: ["src/index.js"] }]],
   ["whitespace task", [a, { ...b, task: "  \n " }]], ["missing task", [a, { role: "Other" }]],
+  ["malformed tasks only", [{ role: "A" }, { role: "B" }]],
   ["different kinds", [a, edit]], ["bad mode", [a, { ...b, mode: "run" }]],
   ["unresolved scope", [edit, { ...other, paths: ["blocked"] }]], ["missing ownership", [edit, { ...other, paths: [] }]],
 ])) {
@@ -80,6 +82,54 @@ test("A native read cannot start an unpaired scout ahead of admission", async ()
   await engine.ask(chat, "Inspect");
   assert.deepEqual(errors, []);
   assert.deepEqual(runs.map(r => r.name), ["read_file"]);
+});
+
+for (const n of [27000, 27001, 28000, 29000]) for (const group of [pair, [edit, other]]) {
+  test("The first worker waits for the preceding read and space for two reports: " + n + " " + group[0].task + Object.hasOwn(group[0], "paths"), async () => {
+    const gate = Promise.withResolvers(), readStarted = Promise.withResolvers();
+    const { engine, chat, runs, errors } = fixture([[read, ...group]], {
+      settings: { cacheDiscount: "off" },
+      handle: async (/** @type {string} */ name) => {
+        if (name === "read_file") { readStarted.resolve(); await gate.promise; }
+        return { output: "r".repeat(name === "read_file" ? n : 14000), summary: "done" };
+      },
+    });
+    chat.tokenRatio = 2; // 55,000 characters for the batch
+    const work = engine.ask(chat, "Inspect");
+    try {
+      await readStarted.promise;
+      await new Promise(r => setImmediate(r));
+      assert.deepEqual(runs.map(r => r.name), ["read_file"]);
+    } finally { gate.resolve(); await work; }
+    assert.deepEqual(errors, []);
+    assert.equal(runs.length, n === 27000 ? 3 : 1);
+    assert.equal(chat.messages.filter(m => m.role === "tool").length, 3);
+  });
+}
+
+test("A pair of large scout reports cannot leave room for just the first editor", async () => {
+  const { engine, chat, runs, errors } = fixture([[a, b, edit, other]], {
+    settings: { cacheDiscount: "off" }, result: { output: "r".repeat(13794) },
+  });
+  chat.tokenRatio = 2;
+  await engine.ask(chat, "Inspect");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.role), [a.role, b.role]);
+  assert.equal(chat.messages.filter(m => m.content === TEXTS.notRunFull).length, 2);
+});
+
+test("A duplicate in an earlier group cannot qualify another isolated assignment", async () => {
+  const c = { role: "Third", task: "Trace a third area" };
+  for (const jobs of [
+    [a, b, read, c, a], [a, b, read, { ...a, role: "Renamed" }, c],
+    [edit, other, read, { ...edit, paths: ["alias", "test.js"] }, { ...edit, paths: ["c.js"] }],
+  ]) {
+    const { engine, chat, runs, errors } = fixture([jobs]);
+    await engine.ask(chat, "Inspect");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.map(r => r.name), ["delegate", "delegate", "read_file"]);
+    assert.equal(chat.messages.filter(m => m.role === "tool").length, 5);
+  }
 });
 
 test("Independent reads and disjoint edits run, duplicates account for no work", async () => {

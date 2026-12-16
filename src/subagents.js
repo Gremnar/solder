@@ -26,32 +26,46 @@ function delegateMode(args) {
  * @param {Set<string>} previous Complete scouts from the immediately preceding read batch.
  */
 function automaticWorkers(jobs, scopeAt, previous) {
-  const run = new Set(), duplicate = new Set();
-  for (let i = 0; i < jobs.length;) {
-    if (!jobs[i]) { i++; continue; }
+  const issued = new Set();
+  /** @type {Map<number, "run" | "duplicate" | "direct" | "full">} */
+  const decision = new Map();
+  // Called only in request order. Until earlier reads settle, the scheduler
+  // cannot spend their remaining space or safely inspect newly edited paths.
+  function admit(/** @type {number} */ i, /** @type {number} */ remaining) {
+    if (!jobs[i] || decision.has(i)) return;
+    const first = i;
     const mode = delegateMode(jobs[i]);
+    /** @type {Map<string, number>} */
     const group = new Map();
     /** @type {string[]} */
     const owned = [];
     let conflict = false;
     while (i < jobs.length && jobs[i] && delegateMode(jobs[i]) === mode) {
+      // A leading duplicate or refusal consumes result space before the first
+      // runnable job. Wait until that next call to measure the space again.
+      if (i > first && !group.size) return;
       const at = i++, job = jobs[at];
+      decision.set(at, "direct");
       const task = String(job?.task || "").trim().replace(/\r\n/g, "\n");
       if (!task || (mode !== "read" && mode !== "edit")) continue;
       if (mode === "read" && previous.has(task)) continue;
       const paths = mode === "edit" ? scopeAt(at) : [];
       if (mode === "edit" && (!paths.length || paths.some(p => typeof p !== "string" || !p.trim()))) continue;
-      const key = JSON.stringify([task, [...new Set(paths)].sort()]);
-      if (group.has(key)) { duplicate.add(at); continue; }
+      const key = JSON.stringify([mode, task, [...new Set(paths)].sort()]);
+      if (issued.has(key) || group.has(key)) { decision.set(at, "duplicate"); continue; }
       if (mode === "edit") {
         if (owned.length && scopesOverlap(owned, paths)) conflict = true;
         for (const p of paths) owned.push(p);
       }
       group.set(key, at);
     }
-    if (!conflict && group.size > 1) for (const at of group.values()) run.add(at);
+    if (conflict || group.size < 2) return;
+    for (const [key, at] of group) {
+      if (remaining < 2 * MAX_REPORT_CHARS) decision.set(at, "full");
+      else { issued.add(key); decision.set(at, "run"); }
+    }
   }
-  return { run, duplicate };
+  return { admit, decision };
 }
 
 const MAX_READ_STEPS = 12;
