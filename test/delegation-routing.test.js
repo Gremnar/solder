@@ -107,6 +107,27 @@ for (const n of [27000, 27001, 28000, 29000]) for (const group of [pair, [edit, 
   });
 }
 
+for (const [label, jobs, overhead] of /** @type {[string, any[], number][]} */ ([
+  ["bad scope", [edit, { ...other, paths: ["blocked"] }, other], SUBAGENT.disabled.length],
+  ["blank task", [a, { ...b, task: " " }, b], SUBAGENT.disabled.length],
+  ["duplicate", [a, { ...a, role: "Alias" }, b], TEXTS.repeat.length],
+  ["ignored arguments", [{ ...a, extra: true }, b], 2 + TEXTS.ignored("delegate", ["extra"]).length],
+])) test("Reserve space for two reports including " + label, async () => {
+  for (const delta of [0, 1]) {
+    const { engine, chat, runs, errors } = fixture([[read, ...jobs]], {
+      settings: { cacheDiscount: "off" },
+      handle: async (/** @type {string} */ name) => ({
+        output: "r".repeat(name === "read_file" ? 27000 - overhead + delta : 14000), summary: "done",
+      }),
+    });
+    chat.tokenRatio = 2;
+    await engine.ask(chat, "Check");
+    assert.deepEqual(errors, []);
+    assert.equal(runs.length, delta ? 1 : 3);
+    assert.equal(chat.messages.filter(m => m.role === "tool").length, jobs.length + 1);
+  }
+});
+
 test("A pair of large scout reports cannot leave room for just the first editor", async () => {
   const { engine, chat, runs, errors } = fixture([[a, b, edit, other]], {
     settings: { cacheDiscount: "off" }, result: { output: "r".repeat(13794) },

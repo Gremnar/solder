@@ -807,7 +807,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       ? automaticWorkers(calls.slice(0, MAX_BATCH).map((call, i) =>
         call.function.name !== "delegate" || parsedAll[i].problem || cutOff || assistLane || signal.aborted
           || (isEditDelegate(i) && (settings.readOnly || this._turnReadOnly(chat)))
-          ? null : parsedAll[i].args), scopeAt, scoutsOnly ? this.previousScouts : new Set()) : null;
+          ? null : parsedAll[i].args), scopeAt, scoutsOnly ? this.previousScouts : new Set(),
+        i => parsedAll[i].ignored?.length ? 2 + TEXTS.ignored("delegate", parsedAll[i].ignored).length : 0) : null;
     this.previousScouts = new Set();
     let attemptedWorker = false;
     // Persist a change before waiting on another model request or an earlier sibling.
@@ -854,7 +855,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const fromEditDelegate = isEditDelegate(from);
       // Reserve worst-case space before paying for another report. Direct reads
       // retain their usual concurrency, even when no more scouts would fit.
-      const reserve = (/** @type {number} */ at) => calls[at].function.name === "delegate" ? MAX_REPORT_CHARS : resultCap + 256;
+      const reserve = (/** @type {number} */ at) => calls[at].function.name === "delegate"
+        ? (automatic?.cost(at) ?? MAX_REPORT_CHARS) : resultCap + 256;
       let reserved = batchChars + reserve(from);
       /** @type {string[][]} */
       const editScopes = fromEditDelegate ? [scopeAt(from)] : [];
@@ -863,8 +865,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       for (let at = from + 1; at < calls.length && running < READS_AT_ONCE; at++) {
         const atEditDelegate = isEditDelegate(at);
         if (atEditDelegate !== fromEditDelegate) break; // keep disjoint edit subagents grouped apart from read batches
-        if (automatic?.decision.get(at) === "duplicate") continue;
         reserved += reserve(at);
+        if (automatic?.decision.get(at) === "duplicate" || automatic?.decision.get(at) === "direct") continue;
         if (calls[at].function.name === "delegate" && reserved > batchLimit) break;
         if (ahead.has(at)) {
           prints.add(fingerprint(calls[at].function.name, parsedAll[at].args));
@@ -912,7 +914,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
         } else if (name === "delegate" && coordinated && !groupPlan) {
           result = { output: COORDINATION.direct, summary: "Not run · continue directly", failed: true };
-        } else if (name === "delegate" && (automatic?.decision.get(index) === "full" || batchChars + MAX_REPORT_CHARS > batchLimit)) {
+        } else if (name === "delegate" && (automatic?.decision.get(index) === "full"
+          || batchChars + (automatic?.cost(index) ?? MAX_REPORT_CHARS) > batchLimit)) {
           result = { output: TEXTS.notRunFull, summary: "Not run (batch budget): " + label, failed: true };
         } else if (isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
           // One started beside the others before the limit was reached: its output isn't sent, but what came with it to

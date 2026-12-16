@@ -24,11 +24,17 @@ function delegateMode(args) {
  * @param {({mode?: string, task?: string} | null)[]} jobs Null separates adjacent groups.
  * @param {(index: number) => string[]} scopeAt
  * @param {Set<string>} previous Complete scouts from the immediately preceding read batch.
+ * @param {(index: number) => number} extraChars Result suffix for ignored arguments.
  */
-function automaticWorkers(jobs, scopeAt, previous) {
+function automaticWorkers(jobs, scopeAt, previous, extraChars) {
   const issued = new Set();
   /** @type {Map<number, "run" | "duplicate" | "direct" | "full">} */
   const decision = new Map();
+  function cost(/** @type {number} */ at) {
+    if (decision.get(at) === "duplicate") return TEXTS.repeat.length;
+    if (decision.get(at) === "direct") return SUBAGENT.disabled.length;
+    return MAX_REPORT_CHARS + extraChars(at);
+  }
   // Called only in request order. Until earlier reads settle, the scheduler
   // cannot spend their remaining space or safely inspect newly edited paths.
   function admit(/** @type {number} */ i, /** @type {number} */ remaining) {
@@ -60,12 +66,17 @@ function automaticWorkers(jobs, scopeAt, previous) {
       group.set(key, at);
     }
     if (conflict || group.size < 2) return;
+    // Reserve both full reports and every result in between. A declined call
+    // still occupies a position and consumes characters in the transcript.
+    const [, second] = group.values();
+    for (const at of group.values()) decision.set(at, "run");
+    for (let at = first; at <= second; at++) remaining -= cost(at);
     for (const [key, at] of group) {
-      if (remaining < 2 * MAX_REPORT_CHARS) decision.set(at, "full");
-      else { issued.add(key); decision.set(at, "run"); }
+      if (remaining < 0) decision.set(at, "full");
+      else issued.add(key);
     }
   }
-  return { admit, decision };
+  return { admit, decision, cost };
 }
 
 const MAX_READ_STEPS = 12;
