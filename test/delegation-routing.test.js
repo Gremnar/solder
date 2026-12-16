@@ -314,6 +314,26 @@ for (const cacheDiscount of ["on", "off"]) for (const direct of [false, true]) {
   });
 }
 
+for (const cacheDiscount of ["off", "on"]) {
+  test("A disabled tool cannot exhaust the round limit and Resume honors current permissions: " + cacheDiscount, async () => {
+    const script = [pair, pair, pair, pair, pair, []];
+    const { engine, chat, runs, requests, errors, settings } = fixture(script, {
+      settings: { cacheDiscount, allowDelegate: false, maxRounds: 50 },
+    });
+    await engine.ask(chat, "Inspect");
+    assert.equal(requests.length, 4);
+    assert.ok(requests.every(r => !offered(r)));
+    assert.equal(runs.length, 0);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /unavailable workers/);
+    settings.allowDelegate = true;
+    await engine.resume(structuredClone(chat));
+    assert.equal(offered(requests[4]), true);
+    assert.deepEqual(runs.map(r => r.task), [a.task, b.task]);
+    assert.equal(errors.length, 1);
+  });
+}
+
 test("Direct progress and steering reset the refusal count", async () => {
   const options = { settings: { cacheDiscount: "on", maxRounds: 15 }, onReply: () => {} };
   const { engine, chat, runs, requests, errors } = fixture([

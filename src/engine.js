@@ -1133,8 +1133,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     if (batchDirty) await this._save(chat);
     if (this.refusedGroups >= 2) throw new Error("Two delegate batches could not run. This turn allows one coordination proposal. Inspect any changes and continue directly without /coordinate.");
-    const task = automatic && chat.messages[taskStart(chat)]?.meta;
-    return !!(task?.direct || task?.workersClosed) && !cutOff && !attemptedWorker && !last?.meta?.steer
+    return !!automatic && !cutOff && !attemptedWorker && !last?.meta?.steer && !this._allowDelegate(chat)
       && calls.every(call => call.function.name === "delegate");
   }
 
