@@ -21,7 +21,10 @@ function fixture(replies, options = {}) {
   const chat = Object.assign(Engine.newChat(), { titleSource: "user" });
   const engine = new Engine({
     settings: () => settings,
-    onEvent(e) { if (e.type === "error") errors.push(e.message); },
+    onEvent(e) {
+      if (e.type === "error") errors.push(e.message);
+      if (e.type === "approval") setImmediate(() => engine.decide(e.id, { decision: "decline" }));
+    },
     client: { async reply(req) {
       requests.push(req);
       options.onReply?.(settings);
@@ -32,7 +35,7 @@ function fixture(replies, options = {}) {
         finishReason: calls.length ? (options.cut ? "length" : options.finish || "tool_calls") : "stop" };
     } },
     host: {
-      save: async () => {}, needsApproval: () => null,
+      save: async () => {}, needsApproval: (name, args) => name === "edit_file" && args.path === "guarded.js" ? "protected" : null,
       systemPrompt: async c => systemPrompt({ workspace: "fixture", allowDelegate: offersDelegation(c, settings) }),
       resolveScope: paths => paths.includes("protected") ? { error: SUBAGENT.needsParentApproval("protected", "rules") } : paths.map(p => {
         if (p === "blocked") throw Error("outside");
@@ -248,6 +251,34 @@ test("A refused proposal keeps the pinned schema but denies execution through Re
     assert.equal(request.messages[0].content, requests[0].messages[0].content);
   }
 });
+
+for (const cacheDiscount of ["off", "on"]) for (const pause of ["steer", "decline", "disabled"]) {
+  test("A skipped pair leaves subsequent proposals eligible: " + pause + ", cache " + cacheDiscount, async () => {
+    const guarded = { tool: "edit_file", path: "guarded.js", old_text: "a", new_text: "b" };
+    const options = { settings: { cacheDiscount }, onReply: () => {} };
+    const { engine, chat, runs, requests, errors, settings } = fixture([
+      pause === "decline" ? [guarded, ...pair] : pair, ...(pause === "disabled" ? [] : [pair]), [], pair, [],
+    ], options);
+    options.onReply = () => {
+      if (requests.length !== 1) return;
+      if (pause === "steer") engine.steer("Check the tests as well");
+      if (pause === "disabled") settings.allowDelegate = false;
+    };
+    await engine.ask(chat, "Inspect");
+    assert.deepEqual(errors, []);
+    const first = chat.messages.filter(m => m.role === "tool").slice(0, pause === "decline" ? 3 : 2);
+    assert.equal(first.length, pause === "decline" ? 3 : 2);
+    assert.ok(first.every(m => m.meta?.failed));
+    assert.deepEqual(runs.map(r => r.task), pause === "disabled" ? [] : [a.task, b.task]);
+    settings.allowDelegate = true;
+    const saved = structuredClone(chat);
+    assert.equal(allowsDelegation(saved, settings), true);
+    runs.length = 0;
+    await engine.resume(saved);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.map(r => r.task), [a.task, b.task]);
+  });
+}
 
 test("An intentional direct switch does not report a cache loss, a real drop still does", async () => {
   const warm = { prompt_tokens: 15000, prompt_tokens_details: { cached_tokens: 14000 } };

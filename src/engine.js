@@ -822,7 +822,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           ? null : parsedAll[i].args), scopeAt, scoutsOnly ? this.previousScouts : new Set(),
         i => parsedAll[i].ignored?.length ? 2 + TEXTS.ignored("delegate", parsedAll[i].ignored).length : 0, denial) : null;
     this.previousScouts = new Set();
-    let attemptedWorker = false;
+    let evaluatedProposal = false, attemptedWorker = false;
     // Persist a change before waiting on another model request or an earlier sibling.
     // The store serializes concurrent saves and recovers unfinished batches on reload.
     const checkpoint = (/** @type {number} */ at) => async (/** @type {any} */ change, /** @type {any} */ snapshot = undefined) => {
@@ -910,8 +910,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Refused before it ran (its arguments, a stand-in for text): a change refused so is a change that failed.
         let refused = false;
         if (signal.aborted) skip = TEXTS.notRunStopped;
-        if (automatic && offeredWorkers && name === "delegate" && !skip && this._allowDelegate(chat) && !this.steers.length)
+        if (automatic && offeredWorkers && name === "delegate" && within[index] && !skip && this._allowDelegate(chat) && !this.steers.length) {
           automatic.admit(index, batchLimit - batchChars);
+          // Malformed calls never enter a group. A skipped call, unlike a
+          // malformed one, says nothing about the value of the next proposal.
+          evaluatedProposal ||= !!parsed.problem || automatic.decision.has(index);
+        }
         if (ahead.has(index) && (skip || name === "delegate")) {
           // A launched worker owns a real result even if Stop, policy or the budget changed.
           seen.add(fingerprint(name, parsed.args));
@@ -1053,7 +1057,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (checkpointFailure) throw checkpointFailure;
     // Close once for the whole proposal, including malformed-only batches.
     // Each call still gets its own validation, policy or budget result.
-    if (automatic && offeredWorkers && !attemptedWorker && !signal.aborted && !cutOff
+    if (automatic && evaluatedProposal && !attemptedWorker && !signal.aborted && !cutOff && !this.steers.length
       && ![...automatic.decision.values()].includes("full")) {
       const task = chat.messages[taskStart(chat)];
       if (task?.role === "user") { (task.meta ??= {}).workersClosed = true; batchDirty = true; }
