@@ -25,14 +25,15 @@ function delegateMode(args) {
  * @param {(index: number) => string[]} scopeAt
  * @param {Set<string>} previous Complete scouts from the immediately preceding read batch.
  * @param {(index: number) => number} extraChars Result suffix for ignored arguments.
+ * @param {(index: number) => string} denial The actual refusal, including a path approval reason.
  */
-function automaticWorkers(jobs, scopeAt, previous, extraChars) {
+function automaticWorkers(jobs, scopeAt, previous, extraChars, denial) {
   const issued = new Set();
   /** @type {Map<number, "run" | "duplicate" | "direct" | "full">} */
   const decision = new Map();
   function cost(/** @type {number} */ at) {
     if (decision.get(at) === "duplicate") return TEXTS.repeat.length;
-    if (decision.get(at) === "direct") return SUBAGENT.disabled.length;
+    if (decision.get(at) === "direct") return denial(at).length;
     return MAX_REPORT_CHARS + extraChars(at);
   }
   // Called only in request order. Until earlier reads settle, the scheduler

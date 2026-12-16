@@ -2,7 +2,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { Engine, allowsDelegation, pinnedPrefixOf } = require("../src/engine.js");
+const { Engine, allowsDelegation, offersDelegation, pinnedPrefixOf } = require("../src/engine.js");
 const { SUBAGENT, TEXTS, systemPrompt } = require("../src/prompt.js");
 const { runSubagent } = require("../src/subagents.js");
 
@@ -16,7 +16,7 @@ const read = { tool: "read_file", path: "a.js" };
 /** Real engine and prefix logic, deterministic replies, metered worker boundary.
  * @param {any[][]} replies @param {any} [options] */
 function fixture(replies, options = {}) {
-  const settings = { model: "model-a", compactAt: 100000, maxRounds: 8, cacheDiscount: "on", ...options.settings };
+  const settings = { model: "model-a", compactAt: 100000, maxRounds: 8, cacheDiscount: "off", ...options.settings };
   const runs = /** @type {any[]} */ ([]), requests = /** @type {any[]} */ ([]), errors = /** @type {any[]} */ ([]);
   const chat = Object.assign(Engine.newChat(), { titleSource: "user" });
   const engine = new Engine({
@@ -24,16 +24,17 @@ function fixture(replies, options = {}) {
     onEvent(e) { if (e.type === "error") errors.push(e.message); },
     client: { async reply(req) {
       requests.push(req);
+      options.onReply?.(settings);
       const calls = (replies.shift() || []).map(({ tool, ...args }, i) => ({
         name: tool || "delegate", arguments: JSON.stringify(args), id: "step-" + requests.length + "-" + i,
       }));
-      return { content: calls.length ? "" : "Finished", calls,
-        finishReason: calls.length ? (options.cut ? "length" : "tool_calls") : "stop" };
+      return { content: calls.length ? "" : "Finished", calls, usage: options.usage?.shift(),
+        finishReason: calls.length ? (options.cut ? "length" : options.finish || "tool_calls") : "stop" };
     } },
     host: {
       save: async () => {}, needsApproval: () => null,
-      systemPrompt: async c => systemPrompt({ workspace: "fixture", allowDelegate: allowsDelegation(c, settings) }),
-      resolveScope: paths => paths.map(p => {
+      systemPrompt: async c => systemPrompt({ workspace: "fixture", allowDelegate: offersDelegation(c, settings) }),
+      resolveScope: paths => paths.includes("protected") ? { error: SUBAGENT.needsParentApproval("protected", "rules") } : paths.map(p => {
         if (p === "blocked") throw Error("outside");
         return p === "alias" ? "a.js" : p;
       }),
@@ -109,6 +110,7 @@ for (const n of [27000, 27001, 28000, 29000]) for (const group of [pair, [edit, 
 
 for (const [label, jobs, overhead] of /** @type {[string, any[], number][]} */ ([
   ["bad scope", [edit, { ...other, paths: ["blocked"] }, other], SUBAGENT.disabled.length],
+  ["protected", [edit, { ...other, paths: ["protected"] }, other], SUBAGENT.needsParentApproval("protected", "rules").length],
   ["blank task", [a, { ...b, task: " " }, b], SUBAGENT.disabled.length],
   ["duplicate", [a, { ...a, role: "Alias" }, b], TEXTS.repeat.length],
   ["ignored arguments", [{ ...a, extra: true }, b], 2 + TEXTS.ignored("delegate", ["extra"]).length],
@@ -227,11 +229,77 @@ test("One denied automatic batch does not disable future user tasks", async () =
   assert.equal(runs.length, 2);
 });
 
-test("A cut-off proposal funds no workers", async () => {
-  const { chat, engine, runs, requests } = fixture([pair], { cut: true });
+test("A refused proposal keeps the pinned schema but denies execution through Resume", async () => {
+  const { chat, engine, settings, runs, requests, errors } = fixture([[a], pair, [], pair, [], pair], { settings: { cacheDiscount: "on" } });
+  await engine.ask(chat, "Tiny");
+  assert.equal(allowsDelegation(chat, settings), false);
+  assert.equal(offersDelegation(chat, settings), true);
+  const saved = structuredClone(chat);
+  await engine.resume(saved);
+  assert.equal(runs.length, 0);
+  assert.equal(pinnedPrefixOf(saved, "", settings).pinned, true);
+  await engine.ask(saved, "Broad");
+  assert.deepEqual(runs.map(r => r.task), [a.task, b.task]);
+  assert.deepEqual(errors, []);
+  assert.equal(requests.length, 7);
+  for (const request of requests) {
+    assert.equal(offered(request), true);
+    assert.deepEqual(request.tools, requests[0].tools);
+    assert.equal(request.messages[0].content, requests[0].messages[0].content);
+  }
+});
+
+test("An intentional direct switch does not report a cache loss, a real drop still does", async () => {
+  const warm = { prompt_tokens: 15000, prompt_tokens_details: { cached_tokens: 14000 } };
+  const cold = { prompt_tokens: 15000, prompt_tokens_details: { cached_tokens: 0 } };
+  const { engine, chat } = fixture([[], [], [], [], [], []], { settings: { cacheDiscount: "on" }, usage: [warm, cold, warm, cold, warm, cold] });
+  await engine.ask(chat, "Warm");
+  await engine.ask(chat, "Direct", { direct: true });
+  const usage = /** @type {any} */ (chat.usage);
+  assert.equal(usage.cacheDrops || 0, 0);
+  await engine.ask(chat, "Direct again", { direct: true });
+  await engine.ask(chat, "Back to automatic");
+  assert.equal(usage.cacheDrops || 0, 0);
+  await engine.ask(chat, "Warm");
+  await engine.ask(chat, "Same tools");
+  assert.equal(usage.cacheDrops, 1);
+});
+
+test("Changing permissions while waiting cannot enable an unoffered worker group", async () => {
+  const { chat, engine, requests, runs } = fixture([pair], {
+    settings: { allowDelegate: false }, onReply: (/** @type {any} */ s) => { s.allowDelegate = true; },
+  });
+  await engine.ask(chat, "Check");
+  assert.equal(offered(requests[0]), false);
+  assert.equal(runs.length, 0);
+});
+
+test("A filtered proposal cannot launch any of its workers", async () => {
+  const { chat, engine, requests, runs } = fixture([pair], { finish: "content_filter" });
   await engine.ask(chat, "Inspect");
   assert.equal(requests.length, 2);
   assert.equal(runs.length, 0);
+});
+
+test("The model gets the specific parsing and approval reasons for ineligible assignments", async () => {
+  const { chat, engine, runs } = fixture([[a, { role: "missing" }, edit, { ...other, paths: ["protected"] }]]);
+  await engine.ask(chat, "Check");
+  const results = chat.messages.filter(m => m.role === "tool");
+  assert.equal(runs.length, 0);
+  assert.equal(results[1].content, TEXTS.missing("delegate", ["task"], []));
+  assert.equal(results[3].content, SUBAGENT.needsParentApproval("protected", "rules"));
+});
+
+test("A cut-off proposal funds no workers but a complete proposal on Resume can run", async () => {
+  const options = { cut: true };
+  const { chat, engine, runs, requests, settings } = fixture([pair, [], pair], options);
+  await engine.ask(chat, "Inspect");
+  assert.equal(requests.length, 2);
+  assert.equal(runs.length, 0);
+  assert.equal(allowsDelegation(chat, settings), true);
+  options.cut = false;
+  await engine.resume(chat);
+  assert.equal(runs.length, 2);
 });
 
 test("Read-only tasks keep independent scouts and cannot admit editors", async () => {

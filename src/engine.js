@@ -127,7 +127,7 @@ function estimate(text) {
  *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
  *   reviewSystem?(chat: Chat): Promise<string>,
  *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
- *   resolveScope?(paths: string[]): string[],
+ *   resolveScope?(paths: string[]): string[] | {error: string},
  *   approvalStamp?(name: string, args: any): string,
  *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
@@ -501,6 +501,7 @@ class Engine {
       /** @type {Stored} */
       let assistant;
       let unread = "";
+      let offeredWorkers = false;
       const assistLane = laneOf(model, settings) === "assist";
       if (assistLane) {
         // The Assist lane: plain text, the gateway's session, tool requests written in the reply (assist.js).
@@ -556,6 +557,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const prefix = this._resolvePrefix(chat, liveSystem ?? "", settings);
         if (prefix.changed) await this._save(chat);
         const { system, tools } = prefix;
+        offeredWorkers = tools.some(tool => tool.function.name === "delegate");
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
         const messages = compactStatus === "skipped" && !prefix.changed && reuse.messages
@@ -572,7 +574,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage);
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
@@ -628,7 +630,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         return;
       }
       const firstResult = chat.messages.length;
-      await this._batch(chat, assistant, reply.finishReason === "length", maxRounds - rounds, signal, unread);
+      await this._batch(chat, assistant, reply.finishReason === "length", maxRounds - rounds, signal, unread,
+        offeredWorkers && reply.finishReason !== "content_filter");
       if (signal.aborted) throw new Cancelled();
       if (!assistLane && !settings.isSubagent && this.host.inspectChanges) {
         const changes = chat.messages.slice(firstResult).flatMap(m => m.meta?.changes ?? (m.meta?.change ? [m.meta.change] : []));
@@ -736,8 +739,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * Run one reply's calls in order. Each gets its own tool message.
    * @param {Chat} chat @param {Stored} assistant @param {boolean} cutOff @param {number} roundsLeft @param {AbortSignal} signal
    * @param {string} [unread] an Assist reply's requests after these that couldn't be used, as the model is told it
+   * @param {boolean} [offeredWorkers] tool availability in the actual outbound request
    */
-  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "") {
+  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false) {
     const calls = assistant.tool_calls || [];
     const failure = new AbortController();
     /** @type {Error | null} */
@@ -776,7 +780,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const proposing = calls.some((c) => c.function.name === "delegate");
     const coordinated = proposing && chat.messages[taskStart(chat)]?.meta?.coordinated;
     const grant = this.coordinationGrant;
-    const groupPlan = coordinated && grant && this.host.editScope && !assistLane && !settings.readOnly
+    const groupPlan = coordinated && offeredWorkers && grant && this.host.editScope && !assistLane && !settings.readOnly
       && !cutOff && !signal.aborted && !this.steers.length && this._allowDelegate(chat) && !this._turnReadOnly(chat)
       && modelOf(chat, settings) === grant.model && (!settings.modelAllowed || settings.modelAllowed(grant.model))
       && calls.every((_, i) => isEditDelegate(i))
@@ -795,12 +799,20 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     const assignment = (/** @type {number} */ i) => groupPlan
       ? { ...groupPlan.scopes[i], model: groupPlan.grant.model } : undefined;
+    /** @type {Map<number, string>} */
+    const scopeErrors = new Map();
     const scopeAt = (/** @type {number} */ at) => {
       const paths = parsedAll[at].args?.paths;
-      if (!Array.isArray(paths)) return [];
-      try { return this.host.resolveScope ? this.host.resolveScope(paths) : paths; }
+      if (!Array.isArray(paths) || !paths.length) { scopeErrors.set(at, SUBAGENT.needsPaths); return []; }
+      try {
+        const resolved = this.host.resolveScope ? this.host.resolveScope(paths) : paths;
+        if (Array.isArray(resolved)) return resolved;
+        scopeErrors.set(at, resolved.error);
+        return [];
+      }
       catch { return []; } // unresolved scopes conflict with everything
     };
+    const denial = (/** @type {number} */ at) => scopeErrors.get(at) || SUBAGENT.disabled;
     // Only a proposal reached in request order can authorize look-ahead.
     const scoutsOnly = proposing && calls.every((call, i) => call.function.name === "delegate" && !isEditDelegate(i));
     const automatic = proposing && !coordinated
@@ -808,7 +820,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         call.function.name !== "delegate" || parsedAll[i].problem || cutOff || assistLane || signal.aborted
           || (isEditDelegate(i) && (settings.readOnly || this._turnReadOnly(chat)))
           ? null : parsedAll[i].args), scopeAt, scoutsOnly ? this.previousScouts : new Set(),
-        i => parsedAll[i].ignored?.length ? 2 + TEXTS.ignored("delegate", parsedAll[i].ignored).length : 0) : null;
+        i => parsedAll[i].ignored?.length ? 2 + TEXTS.ignored("delegate", parsedAll[i].ignored).length : 0, denial) : null;
     this.previousScouts = new Set();
     let attemptedWorker = false;
     // Persist a change before waiting on another model request or an earlier sibling.
@@ -843,7 +855,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const parsed = parsedAll[at];
       if (!within[at] || parsed.problem) return false;
       if (name === "delegate") {
-        if (!this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && automatic.decision.get(at) !== "run")) return false;
+        if (!offeredWorkers || !this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && automatic.decision.get(at) !== "run")) return false;
         if (delegateMode(parsed.args) === "edit") return !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
         return true;
       }
@@ -898,7 +910,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Refused before it ran (its arguments, a stand-in for text): a change refused so is a change that failed.
         let refused = false;
         if (signal.aborted) skip = TEXTS.notRunStopped;
-        if (automatic && name === "delegate" && !skip && this._allowDelegate(chat) && !this.steers.length)
+        if (automatic && offeredWorkers && name === "delegate" && !skip && this._allowDelegate(chat) && !this.steers.length)
           automatic.admit(index, batchLimit - batchChars);
         if (ahead.has(index) && (skip || name === "delegate")) {
           // A launched worker owns a real result even if Stop, policy or the budget changed.
@@ -910,7 +922,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (!within[index]) {
           result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
-        } else if (name === "delegate" && !this._allowDelegate(chat)) {
+        } else if (name === "delegate" && (!offeredWorkers || !this._allowDelegate(chat))) {
           result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
         } else if (name === "delegate" && coordinated && !groupPlan) {
           result = { output: COORDINATION.direct, summary: "Not run · continue directly", failed: true };
@@ -939,7 +951,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } else if (name === "delegate" && automatic && automatic.decision.get(index) !== "run") {
           result = automatic.decision.get(index) === "duplicate"
             ? { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true }
-            : { output: SUBAGENT.disabled, summary: "Not run · continue directly", failed: true };
+            : { output: denial(index), summary: "Not run · continue directly", failed: true };
         } else if (seen.has(fingerprint(name, parsed.args))) {
           result = { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true };
         } else if (failedFiles.size && (name === "move_item" || name === "remove_item")) {
@@ -1041,9 +1053,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (checkpointFailure) throw checkpointFailure;
     // Close once for the whole proposal, including malformed-only batches.
     // Each call still gets its own validation, policy or budget result.
-    if (automatic && !attemptedWorker && !signal.aborted) {
+    if (automatic && offeredWorkers && !attemptedWorker && !signal.aborted && !cutOff
+      && ![...automatic.decision.values()].includes("full")) {
       const task = chat.messages[taskStart(chat)];
-      if (task?.role === "user") { (task.meta ??= {}).direct = true; batchDirty = true; }
+      if (task?.role === "user") { (task.meta ??= {}).workersClosed = true; batchDirty = true; }
     }
     // A file's problems still waiting (its later change failed or didn't run) go with its last edit or write that ran.
     let settled = false;
@@ -1369,7 +1382,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const liveReadOnly = !!settings.readOnly;
     const liveHasDocs = settings.hasDocs !== false;
     const liveHasGit = settings.hasGit !== false;
-    const liveAllowDelegate = allowsDelegation(chat, settings);
+    const liveAllowDelegate = offersDelegation(chat, settings);
     if (!preservePrefix) {
       const had = !!c.cachePrefix;
       if (had) delete c.cachePrefix;
@@ -1407,9 +1420,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   /**
    * Detect unexpected drops in cached prompt tokens between consecutive Tool replies in the same epoch and model,
    * recording `chat.usage.cacheDrops` and emitting `cache-drop` with elapsed idle time for diagnostics.
-   * @param {Chat} chat @param {string} model @param {any} usage
+   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers
    */
-  _watchCacheDrop(chat, model, usage) {
+  _watchCacheDrop(chat, model, usage, workers) {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -1417,14 +1430,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const nowMs = this.now().getTime();
     const u = /** @type {any} */ (chat.usage);
     const prev = u.lastReply;
-    if (prev && prev.epoch === epoch && prev.model === model
+    if (prev && prev.epoch === epoch && prev.model === model && prev.workers === workers
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
       && prompt >= prev.prompt * 0.9 && cached < prev.cached * 0.6) {
       const idleMs = Math.max(0, nowMs - (prev.at || nowMs));
       u.cacheDrops = (u.cacheDrops || 0) + 1;
       this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
     }
-    u.lastReply = { at: nowMs, epoch, model, prompt, cached };
+    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers };
   }
 
   /**
@@ -1455,7 +1468,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const sys = effective ? effective.system : liveSystem;
       const built = outbound(chat, sys, options.imageUrl, options.reuse ? { ...cacheOpts, lockFold: true } : cacheOpts);
       const size = estimateMessages(built)
-        + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false, allowsDelegation(chat, settings))));
+        + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false, offersDelegation(chat, settings))));
       if (size * ratio < compactAt) {
         if (options.reuse) {
           options.reuse.messages = built;
@@ -2087,8 +2100,20 @@ function taskStart(chat) {
 /** Follow the initiating user message through Resume, compaction and model switches.
  * @param {Chat | undefined} chat @param {any} [settings] */
 function allowsDelegation(chat, settings) {
-  return settings?.allowDelegate !== false && !settings?.isSubagent
-    && !(chat?.messages?.length && chat.messages[taskStart(chat)]?.meta?.direct);
+  const meta = chat?.messages?.length ? chat.messages[taskStart(chat)]?.meta : null;
+  return settings?.allowDelegate !== false && !settings?.isSubagent && !meta?.direct && !meta?.workersClosed;
+}
+
+/** An automatic refusal still blocks execution, but keep an already pinned tool
+ * list stable. An explicit /direct task always removes both rule and tool.
+ * @param {Chat} chat @param {any} settings */
+function offersDelegation(chat, settings) {
+  if (allowsDelegation(chat, settings)) return true;
+  const meta = chat?.messages?.length ? chat.messages[taskStart(chat)]?.meta : null;
+  const prefix = /** @type {any} */ (chat)?.cachePrefix;
+  return !!meta?.workersClosed && !meta.direct && allowsDelegation(undefined, settings)
+    && !!prefix?.allowDelegate && prefix.epoch === (chat.compaction?.through ?? 0)
+    && epochCacheSettings(chat, settings).cacheDiscount === "on";
 }
 
 /**
@@ -2531,7 +2556,7 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
   const liveReadOnly = !!settings?.readOnly;
   const liveHasDocs = settings?.hasDocs !== false;
   const liveHasGit = settings?.hasGit !== false;
-  const liveAllowDelegate = allowsDelegation(chat, settings);
+  const liveAllowDelegate = offersDelegation(chat, settings);
   const epoch = chat.compaction ? chat.compaction.through : 0;
   const p = /** @type {any} */ (chat).cachePrefix;
   const pinnedAllowDelegate = p?.allowDelegate !== undefined ? !!p.allowDelegate : false;
@@ -2829,7 +2854,7 @@ function pruneCompacted(chat) {
   }
 }
 
-module.exports = { Engine, allowsDelegation, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
+module.exports = { Engine, allowsDelegation, offersDelegation, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
   estimateMessages, EFFORT_LEVELS, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, epochCacheSettings, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
   KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS, ASSIST_TO_TOOL_TOKENS, CACHED_ASSIST_TO_TOOL_TOKENS,
   MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS, COMPACTED_TOOL_KEEP_CHARS, IN_TASK_CEILING };

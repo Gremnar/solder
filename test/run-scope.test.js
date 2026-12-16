@@ -65,6 +65,24 @@ const write = { name: "write_file", id: "w", arguments: JSON.stringify({ path: "
 const job = { role: "worker", task: "Write the result", mode: "edit", paths: ["result.txt"] };
 const reply = (/** @type {any[]} */ calls) => ({ content: "Done", calls, finishReason: calls.length ? "tool_calls" : "stop" });
 
+test("Preflight preserves a protected path's approval reason and starts neither editor", async t => {
+  const { a, panel, host, chat, requests } = fixture(t);
+  const engine = new Engine({ settings: panel.settings, host, onEvent() {},
+    client: { async reply(/** @type {any} */ req) {
+      if (req.messages.at(-1).role === "tool") return reply([]);
+      return reply([job, { ...job, paths: ["AGENTS.md"] }].map((args, i) => ({
+        name: "delegate", id: "d" + i, arguments: JSON.stringify(args),
+      })));
+    } },
+  });
+  await engine.ask(chat, "Check these paths");
+  const results = chat.messages.filter((/** @type {any} */ m) => m.role === "tool");
+  assert.equal(results.length, 2);
+  assert.match(results[1].content, /requires direct approval/);
+  assert.equal(requests.length, 0);
+  assert.deepEqual(fs.readdirSync(a), []);
+});
+
 for (const source of ["setFolder", "second window"]) for (const kind of ["delegate", "direct"]) {
   test(source + " while waiting for a reply keeps " + kind + " writes in the original folder", async t => {
     const { a, b, root, panel, storage, host, chat, run, requests } = fixture(t);

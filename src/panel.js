@@ -19,7 +19,7 @@ const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel,
 const { PreviewHost } = require("./preview-host.js");
 const { VisualPreview, visualRequest, selectionChip } = require("./visual-preview.js");
 const { routeKey, imageSupport, selected, STALE } = require("./visual.js");
-const { Engine, allowsDelegation, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
+const { Engine, allowsDelegation, offersDelegation, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { PathLock, RunRegistry } = require("./runs.js");
 const { SubagentPool, runSubagent, resolveSubagentScope } = require("./subagents.js");
 const coordination = require("./coordination.js");
@@ -808,7 +808,7 @@ class SolderPanel {
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
       resolveScope: (/** @type {string[]} */ paths) => {
         const scope = resolveSubagentScope(paths, tools);
-        return scope.ok ? scope.normalized : [];
+        return scope.ok ? scope.normalized : { error: scope.error };
       },
       approvalStamp: (/** @type {string} */ name, /** @type {any} */ args) => tools.approvalStamp(name, args),
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
@@ -911,7 +911,7 @@ class SolderPanel {
       // The organisation's rules go after the user's, so they read as the more recent instruction.
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
     if (instructionsOnly) return context;
-    return { ...context, docs: this.tools.docsFolders(), allowDelegate: allowsDelegation(chat, this.settings()),
+    return { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings()),
       skills: this.skillsOffered(project ? project.path : "").map(({ name, path: file, when }) => ({ name, path: file, when })),
       skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: this.tools.hasGit(),
       scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
