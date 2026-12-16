@@ -65,6 +65,10 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 
 ## Delegated work
 
+Use `/direct <task>` when you want the main model to handle the entire task. For example, `/direct Check the rounding rule in these four files` can use ordinary search and batched reads. The task keeps this restriction on Resume. The next new message restores normal delegation. Direct work still uses the selected model and can change files when permitted. Use `/plan` or `/review` for read-only tasks.
+
+For automatic work Solder looks for a group of at least two different assignments of the same kind. A label change alone does not make a second assignment. Editors need separate paths. When a proposal has no eligible group, Solder asks the main model to continue directly. This can still cost a model request. Decisions about whether two different assignments are worth the work remain with the model.
+
 A Tool chat can send a focused task to a separate worker. Read scouts prefer the paired Assist model, then another allowed Assist model. If neither is available or policy locks the Tool model, scouts use that Tool model. Edit workers use the Tool lane and need explicit files or folders below the workspace root or in the chat's scratch folder. Workers cannot delegate again, delete files or approve their own operations.
 
 Expand a worker step to see its report and a bounded list of observed results. A returned range can omit long lines or signatures. Search results and file lists do not prove that each matching file was read. Check incomplete steps before relying on their conclusions. Review and Undo include recorded changes even when the worker stopped early.
@@ -133,6 +137,7 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 | `/effort [low\|medium\|high\|xhigh]` | Set thinking effort for the current chat |
 | `/plan [task]` | Turn-scoped read-only planning pass (keeps Tool prompt cache warm) |
 | `/review [fork] [base]` | Read-only change review (optional `fork` and git `base` ref such as `main`) |
+| `/direct <task>` | Keep this task with the main model, including on Resume. |
 | `/coordinate [--review] <task>` | Share one edit plan across distinct files. Only `--review` permits an additional billed check. |
 | `/skill [topic]` | Save a reusable skill from the chat or open the new-skill form |
 | `/settings [tab]` | Open Settings (`connection`, `docs`, `skills`, `rules`, `advanced`) |

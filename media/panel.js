@@ -2974,6 +2974,7 @@
     { name: "model", hint: "name", about: "Switch this chat's model" },
     { name: "effort", hint: "low, medium, high or xhigh", about: "How hard this chat thinks" },
     { name: "plan", hint: "task", about: "Plan read-only before editing (keeps prompt cache warm)" },
+    { name: "direct", hint: "task", about: "Do this task without subagents, including on Resume" },
     { name: "coordinate", hint: "[--review] task", about: "Share a plan for 4+ files. --review adds one billed Tool check" },
     { name: "review", hint: "[fork] [base]", about: "Review uncommitted changes, a base ref, or in a warm fork" },
     { name: "skill", hint: "what it's for", about: "Save how this was done as a skill, for next time" },
@@ -3031,7 +3032,7 @@
   function runCommand(name, arg) {
     if (name === "help") { clearBox(); vscode.postMessage({ type: "guide" }); return; }
     if (name === "model" && !arg) { clearBox(); if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (["plan", "review", "skill", "coordinate", "new", "fork"].includes(name)) stickToBottom = true;
+    if (["plan", "review", "skill", "direct", "coordinate", "new", "fork"].includes(name)) stickToBottom = true;
     submitDraft({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
   }
   function clearBox() {

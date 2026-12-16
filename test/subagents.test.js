@@ -297,6 +297,7 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
   let inflight = 0;
   let maxDisjoint = 0;
   let maxOverlap = 0;
+  let retargeted = false;
   let saves = 0;
   let phase = "disjoint";
   const toolCalls = (list) => ({
@@ -330,7 +331,15 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
     host: {
       systemPrompt: async () => systemPrompt({ workspace: ROOT }),
       needsApproval: () => null,
-      resolveScope: (paths) => paths.map((p) => path.resolve(ROOT, p)),
+      resolveScope: (paths) => paths.map((p) => {
+        // The scopes are independent at admission. A folder retargets by the
+        // time the scheduler checks again. Preserve the serialization guard.
+        if (phase === "overlap" && p === "src" && !retargeted) {
+          retargeted = true;
+          return path.resolve(ROOT, "elsewhere");
+        }
+        return path.resolve(ROOT, p);
+      }),
       save: async () => { saves++; },
       async runTool(_name, args) {
         inflight++;
@@ -347,6 +356,7 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
   const chat = Engine.newChat();
   await engine.ask(chat, "Update both modules.");
   assert.equal(maxDisjoint, 2, "disjoint edit subagents should run concurrently");
+  assert.equal(retargeted, true);
   assert.equal(maxOverlap, 1, "overlapping edit subagents must run sequentially");
   assert.ok(saves >= 4, "each delegated edit result carrying meta.changes must trigger an immediate save");
   const toolMsgs = chat.messages.filter((m) => m.role === "tool");

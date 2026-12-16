@@ -68,6 +68,15 @@ const reply = (/** @type {any[]} */ calls) => ({ content: "Done", calls, finishR
 for (const source of ["setFolder", "second window"]) for (const kind of ["delegate", "direct"]) {
   test(source + " while waiting for a reply keeps " + kind + " writes in the original folder", async t => {
     const { a, b, root, panel, storage, host, chat, run, requests } = fixture(t);
+    // Exercise a real parallel assignment. A single automatic editor is refused.
+    const sibling = { ...job, task: "Save the example", paths: ["example.txt"] };
+    const original = panel.client();
+    panel.client = () => ({ reply: async (/** @type {any} */ req) => {
+      const last = req.messages.at(-1);
+      if (last.role !== "user" || !last.content.includes(sibling.task)) return original.reply(req);
+      requests.push(req);
+      return reply([{ ...write, arguments: JSON.stringify({ path: "example.txt", content: "example" }) }]);
+    } });
     const engine = new Engine({ settings: panel.settings, host, onEvent() {},
       client: { async reply(/** @type {any} */ req) {
         if (req.messages.at(-1).role === "tool") return reply([]);
@@ -77,7 +86,8 @@ for (const source of ["setFolder", "second window"]) for (const kind of ["delega
           changed.folder = "b";
           await db.save(changed);
         }
-        return reply([kind === "direct" ? write : { name: kind, id: "d", arguments: JSON.stringify(job) }]);
+        return reply(kind === "direct" ? [write] : [job, sibling].map((args, i) =>
+          ({ name: kind, id: "d" + i, arguments: JSON.stringify(args) })));
       } },
     });
     await engine.ask(chat, "Write a result");
@@ -88,7 +98,12 @@ for (const source of ["setFolder", "second window"]) for (const kind of ["delega
     assert.equal(fs.readFileSync(path.join(a, "result.txt"), "utf8"), "ok");
     assert.deepEqual(fs.readdirSync(b), []);
     assert.equal(fs.existsSync(path.join(root, "result.txt")), false);
-    assert.equal(requests.length, kind === "delegate" ? 2 : 0);
+    assert.equal(requests.length, kind === "delegate" ? 4 : 0);
+    if (kind === "delegate") {
+      assert.equal(fs.readFileSync(path.join(a, "example.txt"), "utf8"), "example");
+      assert.equal(fs.existsSync(path.join(root, "example.txt")), false);
+      assert.equal(saved.messages.filter((/** @type {any} */ m) => m.role === "tool" && m.meta.changes?.length === 1 && !m.meta.failed).length, 2);
+    }
     assert.equal(saved.messages.find((/** @type {any} */ m) => m.role === "tool").meta.failed, false);
   });
 }

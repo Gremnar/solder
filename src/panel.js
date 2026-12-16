@@ -19,7 +19,7 @@ const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel,
 const { PreviewHost } = require("./preview-host.js");
 const { VisualPreview, visualRequest, selectionChip } = require("./visual-preview.js");
 const { routeKey, imageSupport, selected, STALE } = require("./visual.js");
-const { Engine, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
+const { Engine, allowsDelegation, CacheDiscount, labelOf, parseArguments, tokenReport, removeTurn, laterMessages, EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, pinnedPrefixOf, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("./engine.js");
 const { PathLock, RunRegistry } = require("./runs.js");
 const { SubagentPool, runSubagent, resolveSubagentScope } = require("./subagents.js");
 const coordination = require("./coordination.js");
@@ -680,7 +680,7 @@ class SolderPanel {
         exactScope: ctx.exactScope,
         eligible: (model, lane) => {
           const s = this.settings();
-          return s.allowDelegate !== false && !s.isSubagent && (!run?.route || run.route === this._client)
+          return allowsDelegation(parentChat, s) && (!run?.route || run.route === this._client)
             && (!ctx.exactScope || (model === ctx.exactScope.model && model === (s.modelLocked ? s.model : parentChat.model || s.model)))
             && (!s.modelAllowed || s.modelAllowed(model))
             && (!s.modelLocked || model === s.model) && laneOf(model, s) === lane;
@@ -806,7 +806,10 @@ class SolderPanel {
       },
       // The same facts, for an Assist model's introduction (which says them in its own words).
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
-      resolveScope: (/** @type {string[]} */ paths) => paths.map((p) => realPath(tools.resolve(p).full)),
+      resolveScope: (/** @type {string[]} */ paths) => {
+        const scope = resolveSubagentScope(paths, tools);
+        return scope.ok ? scope.normalized : [];
+      },
       approvalStamp: (/** @type {string} */ name, /** @type {any} */ args) => tools.approvalStamp(name, args),
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
         if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
@@ -908,7 +911,7 @@ class SolderPanel {
       // The organisation's rules go after the user's, so they read as the more recent instruction.
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
     if (instructionsOnly) return context;
-    return { ...context, docs: this.tools.docsFolders(),
+    return { ...context, docs: this.tools.docsFolders(), allowDelegate: allowsDelegation(chat, this.settings()),
       skills: this.skillsOffered(project ? project.path : "").map(({ name, path: file, when }) => ({ name, path: file, when })),
       skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: this.tools.hasGit(),
       scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
@@ -3129,7 +3132,7 @@ class SolderPanel {
         return;
       }
       const result = await this.handleMessage(message);
-      const local = message.type === "command" && !["coordinate", "plan", "review", "skill"].includes(message.name);
+      const local = message.type === "command" && !["direct", "coordinate", "plan", "review", "skill"].includes(message.name);
       accepted = !message.refused && (local || result === true);
     } finally {
       this.submitting.delete(key);
@@ -3506,7 +3509,7 @@ class SolderPanel {
   /** @param {{text: string, selection?: boolean, file?: boolean}} message */
   /**
    * A slash command typed in the box: /new, /fork, /compact [what to keep], /rename [name], /assist, /tool,
-   * /model [name], /effort [level], /plan [task], /review [fork] [base], /coordinate [--review] task, /skill, /settings.
+   * /model [name], /effort [level], /plan [task], /review [fork] [base], /direct task, /coordinate [--review] task, /skill, /settings.
    * (/help opens the guide from the panel; /model with no name, the model menu.)
    * @param {string} name @param {string} arg @param {any} [message]
    */
@@ -3623,6 +3626,15 @@ class SolderPanel {
         if (!level) return arg ? info(`Effort is one of: ${levels.join(", ")}.`) : undefined;
         if (this.checkComposer(message)) return this.onMessage({ type: "effort", level });
         return;
+      }
+      case "direct": {
+        const typed = ("/direct " + arg).trim();
+        if (this.isChatBusy(this.chat.id) || !arg || /^\/(?:plan|review|coordinate|direct)(?:\s|$)/i.test(arg)) {
+          if (!message.draftId) this.view?.webview.postMessage({ type: "restore", text: typed });
+          return this.isChatBusy(this.chat.id) ? busy() : info("Use /direct <task> to work without subagents. Use one command at a time.");
+        }
+        return this.send({ composer: message.composer, draftId: message.draftId, chatId: message.chatId, visualIds: message.visualIds,
+          text: arg, typed, selection: !!message.selection, file: !!message.file }, "direct");
       }
       case "coordinate": {
         const typed = ("/coordinate " + arg).trim();
@@ -4080,7 +4092,8 @@ class SolderPanel {
     this.post();
   }
 
-  async send(message, /** @type {"plan" | "review" | undefined} */ coordinate = undefined) {
+  async send(message, /** @type {"direct" | "plan" | "review" | undefined} */ route = undefined) {
+    const coordinate = route === "direct" ? undefined : route;
     if (this.editing?.has(this.chat.id)) {
       if (message.knowledge) this.rejectNote(message, "Wait for the message edit to finish first.");
       return;
@@ -4255,6 +4268,7 @@ class SolderPanel {
     this.errors.delete(chat.id);
     run.completion = this.executeRun(run, () => run.engine.ask(run.note?.chat || chat, text, { context, chips, attachments: kept,
       ...(coordinate ? { coordinate, coordinationContext } : {}),
+      ...(route === "direct" ? { direct: true } : {}),
       ...(knowledge ? { personalNote: true } : {}),
       ...(scratch ? { scratch } : {}),
       ...(message.typed ? { typed: String(message.typed) } : {}),

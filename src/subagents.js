@@ -16,6 +16,44 @@ function delegateMode(args) {
   return args?.mode === undefined || args.mode === "" ? "read" : String(args.mode).trim().toLowerCase();
 }
 
+/**
+ * A normal proposal needs at least two distinct assignments of one kind.
+ * Labels and extra fields don't split a task. Only an editor owns paths.
+ * Don't rewrite the actual instructions (indentation and case can matter).
+ * Keep this separate from /coordinate, which validates its own shared plan.
+ * @param {({mode?: string, task?: string} | null)[]} jobs Null separates adjacent groups.
+ * @param {(index: number) => string[]} scopeAt
+ * @param {Set<string>} previous Complete scouts from the immediately preceding read batch.
+ */
+function automaticWorkers(jobs, scopeAt, previous) {
+  const run = new Set(), duplicate = new Set();
+  for (let i = 0; i < jobs.length;) {
+    if (!jobs[i]) { i++; continue; }
+    const mode = delegateMode(jobs[i]);
+    const group = new Map();
+    /** @type {string[]} */
+    const owned = [];
+    let conflict = false;
+    while (i < jobs.length && jobs[i] && delegateMode(jobs[i]) === mode) {
+      const at = i++, job = jobs[at];
+      const task = String(job?.task || "").trim().replace(/\r\n/g, "\n");
+      if (!task || (mode !== "read" && mode !== "edit")) continue;
+      if (mode === "read" && previous.has(task)) continue;
+      const paths = mode === "edit" ? scopeAt(at) : [];
+      if (mode === "edit" && (!paths.length || paths.some(p => typeof p !== "string" || !p.trim()))) continue;
+      const key = JSON.stringify([task, [...new Set(paths)].sort()]);
+      if (group.has(key)) { duplicate.add(at); continue; }
+      if (mode === "edit") {
+        if (owned.length && scopesOverlap(owned, paths)) conflict = true;
+        for (const p of paths) owned.push(p);
+      }
+      group.set(key, at);
+    }
+    if (!conflict && group.size > 1) for (const at of group.values()) run.add(at);
+  }
+  return { run, duplicate };
+}
+
 const MAX_READ_STEPS = 12;
 const MAX_EDIT_STEPS = 18;
 const MAX_REPORT_CHARS = 14_000;
@@ -327,6 +365,7 @@ class SubagentPool {
 async function runSubagent(opts) {
   const role = String(opts.args?.role || "").replace(/\s+/g, " ").trim().slice(0, 60) || "Subagent";
   const task = String(opts.args?.task || "").trim();
+  if (!task) return { output: TEXTS.missing("delegate", ["task"], []), summary: "Missing subagent task", failed: true };
   const rawMode = delegateMode(opts.args);
   if (rawMode !== "read" && rawMode !== "edit") {
     return { output: SUBAGENT.badMode, summary: `delegate ${role} failed`, failed: true };
@@ -520,6 +559,7 @@ async function runSubagent(opts) {
 }
 
 module.exports = {
+  automaticWorkers,
   delegateMode,
   Semaphore,
   SubagentPool,

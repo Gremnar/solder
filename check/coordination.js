@@ -106,6 +106,33 @@ exports.run = async function () {
     await panel.undoTask(0);
     assert.ok(names.every(file => fs.readFileSync(path.join(start, file), "utf8") === "original"));
     log("PASS parent Undo all restored all four originals");
+
+    const offered = [];
+    const workerCalls = names.slice(0, 2).map((role, index) => ({ id: "scout" + index, name: "delegate",
+      arguments: JSON.stringify({ role, task: "Trace " + role }) }));
+    const directClient = { reply: async (/** @type {any} */ req) => {
+      req.beforeSend?.();
+      offered.push([req.tools.some((/** @type {any} */ tool) => tool.function.name === "delegate"),
+        req.messages[0].content.includes("parallel delegate")]);
+      return req.messages.at(-1).role === "tool"
+        ? { content: "Finished", calls: [], finishReason: "stop" }
+        : { content: "", calls: offered.length === 1 ? workerCalls : workerCalls.slice(0, 1), finishReason: "tool_calls" };
+    } };
+    panel.client = () => directClient;
+    for (const name of ["direct", ""]) {
+      panel.post();
+      const state = posted.filter(m => m.type === "state").at(-1);
+      const packet = { type: name ? "command" : "send", name, arg: "Check examples", text: "Check examples",
+        draftId: name || "normal", chatId: panel.chat.id, composer: state.composer };
+      await panel.receiveMessage(panel.view, packet);
+      await panel.receiveMessage(panel.view, packet);
+      for (let i = 0; i < 600 && panel.runs.get(panel.chat.id); i++) await new Promise(r => setTimeout(r, 50));
+      assert.ok(posted.some(m => m.type === "draftResult" && m.draftId === packet.draftId && m.accepted));
+      assert.equal(panel.chat.messages.at(-1).content, "Finished");
+    }
+    assert.deepEqual(offered, [[false, false], [false, false], [true, true], [false, false]]);
+    assert.equal(reviews, 1);
+    log("PASS /direct hides workers, a fresh task can propose a split and a lone scout stays local");
   } catch (error) { log("!!! " + String(error instanceof Error ? error.stack : error)); }
   finally {
     own.window.showWarningMessage = warning;

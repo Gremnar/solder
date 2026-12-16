@@ -17,7 +17,7 @@ const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
-const { scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
+const { automaticWorkers, scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
 
 /** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"). @param {string} name @param {any} args */
 function isReadOnlyCall(name, args) {
@@ -167,6 +167,8 @@ class Engine {
     /** @type {import("./coordination.js").Grant | null} */
     this.coordinationGrant = null;
     this.refusedGroups = 0;
+    /** @type {Set<string>} */
+    this.previousScouts = new Set();
     /** @type {string[] | null} */
     this.planChips = null;
   }
@@ -242,7 +244,7 @@ class Engine {
    * Your message, then the loop until the model answers.
    * @param {Chat} chat @param {string} text what you typed
    * @param {{context?: string, chips?: string[], attachments?: any[], visualFrame?: {visual: true, name: string}, images?: {file: string, name: string, mime?: string, width?: number, height?: number}[],
-   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, coordinate?: "plan" | "review",
+   *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, direct?: boolean, coordinate?: "plan" | "review",
    *          coordinationContext?: string, personalNote?: boolean}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
    *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review) without mutating systemPrompt/tools or busting the cache;
@@ -252,14 +254,15 @@ class Engine {
     // An explicit empty context means the parent alone has notices. Older
     // callers supply only context, which must still fit before the first call.
     const shared = extra.coordinationContext ?? extra.context ?? "";
-    if (extra.coordinate && !coordination.fits(text, shared)) {
+    if (!extra.direct && extra.coordinate && !coordination.fits(text, shared)) {
       this.emit({ type: "error", chat: chat.id, message: coordination.tooLarge, resumable: false });
       return;
     }
     await this._run(chat, async (signal) => {
       // Saved first, so nothing that fails after this (compaction included) can lose what you typed.
       const chips = [...(extra.chips || [])];
-      if (extra.coordinate) {
+      if (extra.direct) chips.unshift("Direct · no workers");
+      else if (extra.coordinate) {
         const s = this.settings(), model = modelOf(chat, s);
         if (model && laneOf(model, s) === "tool" && !extra.readOnlyTurn && !s.readOnly && this.host.editScope
           && this._allowDelegate() && !extra.personalNote && !extra.visualFrame && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
@@ -277,7 +280,7 @@ class Engine {
         ...(extra.visualFrame ? { visualFrame: extra.visualFrame } : {}),
         ...(extra.scratch ? { scratch: extra.scratch } : {}),
         ...(extra.readOnlyTurn ? { readOnlyTurn: true } : {}),
-        ...(extra.coordinate ? { coordinated: true } : {}),
+        ...(extra.direct ? { direct: true } : extra.coordinate ? { coordinated: true } : {}),
         ...(extra.effort ? { effort: effortOf(extra.effort) } : {}) } });
       delete chat.limitHit;
       if (chat.title === "New chat") chat.title = titleFrom(extra.typed ?? text);
@@ -419,6 +422,7 @@ class Engine {
     if (batchAlive(chat.batchOwner)) throw new Error("Another window is still working on this batch.");
     this.busy = true;
     this.steers = [];
+    this.previousScouts.clear();
     const controller = this.controller = new AbortController();
     this.emit({ type: "busy", chat: chat.id, busy: true });
     this.answerTokens = 0;
@@ -769,10 +773,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     /** @type {Map<number, Promise<ToolResult>>} */
     const ahead = new Map();
     const isEditDelegate = (/** @type {number} */ at) => calls[at].function.name === "delegate" && delegateMode(parsedAll[at].args) === "edit";
-    const coordinated = calls.some((c) => c.function.name === "delegate") && chat.messages[taskStart(chat)]?.meta?.coordinated;
+    const proposing = calls.some((c) => c.function.name === "delegate");
+    const coordinated = proposing && chat.messages[taskStart(chat)]?.meta?.coordinated;
     const grant = this.coordinationGrant;
     const groupPlan = coordinated && grant && this.host.editScope && !assistLane && !settings.readOnly
-      && !cutOff && !signal.aborted && !this.steers.length && this._allowDelegate() && !this._turnReadOnly(chat)
+      && !cutOff && !signal.aborted && !this.steers.length && this._allowDelegate(chat) && !this._turnReadOnly(chat)
       && modelOf(chat, settings) === grant.model && (!settings.modelAllowed || settings.modelAllowed(grant.model))
       && calls.every((_, i) => isEditDelegate(i))
       ? coordination.prepare(grant, assistant.content || "", parsedAll, batchLimit, this.host.editScope) : null;
@@ -796,6 +801,16 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       try { return this.host.resolveScope ? this.host.resolveScope(paths) : paths; }
       catch { return []; } // unresolved scopes conflict with everything
     };
+    // Decide before starting any look-ahead work. Invalid or out-of-budget calls
+    // must not make a lone worker look like a useful split.
+    const scoutsOnly = proposing && calls.every((call, i) => call.function.name === "delegate" && !isEditDelegate(i));
+    if (!scoutsOnly) this.previousScouts.clear();
+    const automatic = proposing && !coordinated && this._allowDelegate(chat)
+      ? automaticWorkers(calls.slice(0, MAX_BATCH).map((call, i) =>
+        call.function.name !== "delegate" || parsedAll[i].problem || cutOff || assistLane || signal.aborted
+          || batchLimit < 2 * MAX_REPORT_CHARS || (isEditDelegate(i) && (settings.readOnly || this._turnReadOnly(chat)))
+          ? null : parsedAll[i].args), scopeAt, this.previousScouts) : null;
+    this.previousScouts.clear();
     // Persist a change before waiting on another model request or an earlier sibling.
     // The store serializes concurrent saves and recovers unfinished batches on reload.
     const checkpoint = (/** @type {number} */ at) => async (/** @type {any} */ change, /** @type {any} */ snapshot = undefined) => {
@@ -828,7 +843,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const parsed = parsedAll[at];
       if (!within[at] || parsed.problem) return false;
       if (name === "delegate") {
-        if (!this._allowDelegate() || (coordinated && !groupPlan)) return false;
+        if (!this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && !automatic.run.has(at))) return false;
         if (delegateMode(parsed.args) === "edit") return !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
         return true;
       }
@@ -891,7 +906,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (!within[index]) {
           result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
-        } else if (name === "delegate" && !this._allowDelegate()) {
+        } else if (name === "delegate" && !this._allowDelegate(chat)) {
           result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
         } else if (name === "delegate" && coordinated && !groupPlan) {
           result = { output: COORDINATION.direct, summary: "Not run · continue directly", failed: true };
@@ -916,6 +931,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } else if (parsed.problem) {
           result = { output: parsed.problem, summary: "Not run: " + label, failed: true };
           refused = true;
+        } else if (name === "delegate" && automatic && !automatic.run.has(index)) {
+          if (!automatic.run.size) {
+            // One refused proposal is enough. Don't invite another on a retry or Resume.
+            const task = chat.messages[taskStart(chat)];
+            if (task?.role === "user") (task.meta ??= {}).direct = true;
+          }
+          result = automatic.duplicate.has(index)
+            ? { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true }
+            : { output: SUBAGENT.disabled, summary: "Not run · continue directly", failed: true };
         } else if (seen.has(fingerprint(name, parsed.args))) {
           result = { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true };
         } else if (failedFiles.size && (name === "move_item" || name === "remove_item")) {
@@ -955,6 +979,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (ahead.has(index) && parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
         // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
         reconcile(index, result);
+        if (scoutsOnly && automatic?.run.has(index) && !result.failed && !result.partial && !signal.aborted) {
+          this.previousScouts.add(parsed.args.task.trim().replace(/\r\n/g, "\n"));
+        }
         const output = capped(result.output, resultCap);
         batchChars += output.length;
         const hasChanges = Array.isArray(result.changes) && result.changes.length > 0;
@@ -1050,6 +1077,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) notes.push(TEXTS.wrapUp(roundsLeft)); // not on a step you stopped
       if (this.steers.length && !signal.aborted) {
         this.coordinationGrant = null; // the original plan no longer covers the whole request
+        this.previousScouts.clear();
         const queued = this._queued();
         const text = queued.text;
         this.steers = [];
@@ -1091,7 +1119,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const effort = this._turnEffort(chat, this.settings());
     const valid = () => {
       const s = this.settings();
-      return !request.signal.aborted && !this.steers.length && this._allowDelegate() && !s.readOnly && !this._turnReadOnly(chat)
+      return !request.signal.aborted && !this.steers.length && this._allowDelegate(chat) && !s.readOnly && !this._turnReadOnly(chat)
         && request.model && modelOf(chat, s) === request.model && laneOf(request.model, s) === "tool"
         && (!s.modelAllowed || s.modelAllowed(request.model)) && this._turnEffort(chat, s) === effort
         && group.current(this.host.editScope);
@@ -1117,10 +1145,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
   }
 
-  /** Whether this engine is allowed to offer and invoke `delegate` (disabled inside child subagents). */
-  _allowDelegate() {
-    const s = /** @type {any} */ (this.settings());
-    return s.allowDelegate !== false && !s.isSubagent;
+  /** Omit chat only when admitting a new task, before its message exists. @param {Chat} [chat] */
+  _allowDelegate(chat) {
+    return allowsDelegation(chat, this.settings());
   }
 
   /** Whether this tool call changes files and read-only mode is on, as the settings are this moment. @param {string} name @param {any} [args] */
@@ -1335,7 +1362,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const liveReadOnly = !!settings.readOnly;
     const liveHasDocs = settings.hasDocs !== false;
     const liveHasGit = settings.hasGit !== false;
-    const liveAllowDelegate = settings.allowDelegate !== false && !settings.isSubagent;
+    const liveAllowDelegate = allowsDelegation(chat, settings);
     if (!preservePrefix) {
       const had = !!c.cachePrefix;
       if (had) delete c.cachePrefix;
@@ -1421,7 +1448,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const sys = effective ? effective.system : liveSystem;
       const built = outbound(chat, sys, options.imageUrl, options.reuse ? { ...cacheOpts, lockFold: true } : cacheOpts);
       const size = estimateMessages(built)
-        + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false, settings.allowDelegate !== false && !settings.isSubagent)));
+        + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false, allowsDelegation(chat, settings))));
       if (size * ratio < compactAt) {
         if (options.reuse) {
           options.reuse.messages = built;
@@ -2050,6 +2077,13 @@ function taskStart(chat) {
   return 0;
 }
 
+/** Follow the initiating user message through Resume, compaction and model switches.
+ * @param {Chat | undefined} chat @param {any} [settings] */
+function allowsDelegation(chat, settings) {
+  return settings?.allowDelegate !== false && !settings?.isSubagent
+    && !(chat?.messages?.length && chat.messages[taskStart(chat)]?.meta?.direct);
+}
+
 /**
  * An Assist reply's requests as stored tool calls, with ids not used yet in this chat (no extra_content: Assist has no
  * signatures). @param {Chat} chat @param {{name: string, args: any}[]} calls
@@ -2490,7 +2524,7 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
   const liveReadOnly = !!settings?.readOnly;
   const liveHasDocs = settings?.hasDocs !== false;
   const liveHasGit = settings?.hasGit !== false;
-  const liveAllowDelegate = settings?.allowDelegate !== false && !settings?.isSubagent;
+  const liveAllowDelegate = allowsDelegation(chat, settings);
   const epoch = chat.compaction ? chat.compaction.through : 0;
   const p = /** @type {any} */ (chat).cachePrefix;
   const pinnedAllowDelegate = p?.allowDelegate !== undefined ? !!p.allowDelegate : false;
@@ -2788,7 +2822,7 @@ function pruneCompacted(chat) {
   }
 }
 
-module.exports = { Engine, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
+module.exports = { Engine, allowsDelegation, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
   estimateMessages, EFFORT_LEVELS, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, epochCacheSettings, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
   KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS, ASSIST_TO_TOOL_TOKENS, CACHED_ASSIST_TO_TOOL_TOKENS,
   MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS, COMPACTED_TOOL_KEEP_CHARS, IN_TASK_CEILING };

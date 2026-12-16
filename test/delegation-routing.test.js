@@ -1,0 +1,178 @@
+// @ts-check
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { Engine, allowsDelegation, pinnedPrefixOf } = require("../src/engine.js");
+const { SUBAGENT, TEXTS, systemPrompt } = require("../src/prompt.js");
+const { runSubagent } = require("../src/subagents.js");
+
+const a = { role: "Scout A", task: "Trace the producer" };
+const b = { role: "Scout B", task: "Trace the consumer" };
+const edit = { ...a, mode: "edit", paths: ["a.js", "test.js"] };
+const other = { ...edit, paths: ["b.js"] };
+const pair = [a, b];
+const read = { tool: "read_file", path: "a.js" };
+
+/** Real engine and prefix logic, deterministic replies, metered worker boundary.
+ * @param {any[][]} replies @param {any} [options] */
+function fixture(replies, options = {}) {
+  const settings = { model: "model-a", compactAt: 100000, maxRounds: 8, cacheDiscount: "on", ...options.settings };
+  const runs = /** @type {any[]} */ ([]), requests = /** @type {any[]} */ ([]), errors = /** @type {any[]} */ ([]);
+  const chat = Object.assign(Engine.newChat(), { titleSource: "user" });
+  const engine = new Engine({
+    settings: () => settings,
+    onEvent(e) { if (e.type === "error") errors.push(e.message); },
+    client: { async reply(req) {
+      requests.push(req);
+      const calls = (replies.shift() || []).map(({ tool, ...args }, i) => ({
+        name: tool || "delegate", arguments: JSON.stringify(args), id: "step-" + requests.length + "-" + i,
+      }));
+      return { content: calls.length ? "" : "Finished", calls,
+        finishReason: calls.length ? (options.cut ? "length" : "tool_calls") : "stop" };
+    } },
+    host: {
+      save: async () => {}, needsApproval: () => null,
+      systemPrompt: async c => systemPrompt({ workspace: "fixture", allowDelegate: allowsDelegation(c, settings) }),
+      resolveScope: paths => paths.map(p => {
+        if (p === "blocked") throw Error("outside");
+        return p === "alias" ? "a.js" : p;
+      }),
+      async runTool(name, args) {
+        runs.push({ name, ...args });
+        await new Promise(r => setImmediate(r));
+        return { output: "ok", summary: "done", workerTokens: name === "delegate" ? 41 : 0,
+          ...(options.result || {}) };
+      },
+    },
+  });
+  return { chat, engine, settings, runs, requests, errors };
+}
+
+/** @param {any} req */
+function offered(req) {
+  return req.tools.some((/** @type {any} */ tool) => tool.function.name === "delegate");
+}
+
+for (const [label, jobs] of /** @type {[string, any[]][]} */ ([
+  ["solo scout", [a]], ["solo editor", [edit]], ["same scout", [a, a]],
+  ["cosmetic labels and unused fields", [a, { ...a, role: "Other", task: " " + a.task + "\r\n", paths: ["b"], depth: 9 }]],
+  ["aliased edit ownership", [edit, { ...edit, role: "Other", paths: ["test.js", "alias", "alias"] }]],
+  ["two different tasks touching the same file", [edit, { ...other, paths: ["alias"], task: b.task }]],
+  ["folder overlaps a file", [{ ...edit, paths: ["src"] }, { ...other, paths: ["src/index.js"] }]],
+  ["whitespace task", [a, { ...b, task: "  \n " }]], ["missing task", [a, { role: "Other" }]],
+  ["different kinds", [a, edit]], ["bad mode", [a, { ...b, mode: "run" }]],
+  ["unresolved scope", [edit, { ...other, paths: ["blocked"] }]], ["missing ownership", [edit, { ...other, paths: [] }]],
+])) {
+  test("A proposal with no independent pair starts no workers: " + label, async () => {
+    const { engine, chat, runs, requests, errors } = fixture([jobs, pair]);
+    await engine.ask(chat, "Check one thing");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs, [], "neither the initial proposal nor a second attempt reaches the host");
+    assert.equal(engine.answerTokens, 0);
+    assert.deepEqual(requests.map(offered), [true, false, false]);
+    assert.equal(chat.messages.filter(m => m.role === "tool").length, jobs.length + 2);
+    assert.equal(chat.messages.at(-1)?.content, "Finished");
+  });
+}
+
+test("A native read cannot start an unpaired scout ahead of admission", async () => {
+  const { engine, chat, runs, errors } = fixture([[read, a]]);
+  await engine.ask(chat, "Inspect");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.name), ["read_file"]);
+});
+
+test("Independent reads and disjoint edits run, duplicates account for no work", async () => {
+  const { engine, chat, runs, errors } = fixture([[read, a, b, { ...a, role: "Different" }],
+    [edit, { ...edit, role: "Copy", paths: ["test.js", "alias"] }, other]]);
+  await engine.ask(chat, "Check independent parts");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.task || r.name), ["read_file", a.task, b.task, a.task, a.task]);
+  assert.equal(engine.answerTokens, 164);
+  const results = chat.messages.filter(m => m.role === "tool");
+  assert.equal(results.length, 7);
+  assert.equal(results.filter(m => m.content === TEXTS.repeat).length, 2);
+  assert.deepEqual(runs.filter(r => r.paths).map(r => r.paths), [edit.paths, other.paths]);
+});
+
+for (const cacheDiscount of ["on", "off"]) test("/direct survives cache, recorded Resume and an unexpected tool call, then resets with the next task: " + cacheDiscount, async () => {
+  const { engine, chat, settings, runs, requests, errors } = fixture([[], [read, a, b], [], pair, [], pair, []], { settings: { cacheDiscount } });
+  await engine.ask(chat, "Ordinary");
+  assert.equal(offered(requests[0]), true);
+  await engine.ask(chat, "Do it", { direct: true, typed: "/direct Do it", coordinate: "review" });
+  const root = chat.messages.filter(m => m.role === "user").at(-1);
+  assert.equal(root?.meta.direct, true);
+  assert.equal(root?.meta.coordinated, undefined);
+  assert.equal(root?.meta.typed, "/direct Do it");
+  assert.doesNotMatch(root?.content || "", /\/direct/);
+  assert.match(root?.meta.chips[0], /Direct/);
+  const saved = JSON.parse(JSON.stringify(chat));
+  const prefix = pinnedPrefixOf(saved, "", settings);
+  assert.equal(prefix.pinned, cacheDiscount === "on");
+  assert.equal(offered(prefix), false);
+  await engine.resume(saved);
+  assert.deepEqual(runs.map(r => r.name), ["read_file"]);
+  for (const req of requests.slice(1)) {
+    assert.equal(offered(req), false);
+    assert.doesNotMatch(req.messages[0].content, /parallel delegate/);
+  }
+  assert.equal(requests.length, 5);
+  await engine.ask(saved, "Another task");
+  assert.equal(offered(requests[5]), true);
+  assert.match(requests[5].messages[0].content, /parallel delegate/);
+  assert.deepEqual(runs.map(r => r.name), ["read_file", "delegate", "delegate"]);
+  assert.deepEqual(errors, []);
+});
+
+test("Repeating a completed scouting group under new labels starts no new workers", async () => {
+  const { engine, chat, runs, requests, errors } = fixture([pair,
+    [{ ...b, role: "Another" }, { ...a, role: "Again" }]]);
+  await engine.ask(chat, "Inspect");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.task), [a.task, b.task]);
+  assert.deepEqual(requests.map(offered), [true, true, false]);
+});
+
+for (const result of [{ partial: true }, { failed: true }]) test("A failed or partial group can be retried " + JSON.stringify(result), async () => {
+  const { engine, chat, runs, errors } = fixture([pair, pair], { result });
+  await engine.ask(chat, "Inspect");
+  assert.deepEqual(errors, []);
+  assert.equal(runs.length, 4);
+});
+
+test("A new task and an intervening edit permit rechecking the same goals", async () => {
+  const { engine, chat, runs, errors } = fixture([pair, [edit, other], pair, [], pair]);
+  await engine.ask(chat, "Inspect and edit");
+  await engine.ask(chat, "Recheck");
+  assert.deepEqual(errors, []);
+  assert.equal(runs.length, 8);
+});
+
+test("One denied automatic batch does not disable future user tasks", async () => {
+  const { chat, engine, runs, requests } = fixture([[a], [], pair]);
+  await engine.ask(chat, "Tiny");
+  await engine.ask(chat, "Broad");
+  assert.deepEqual(requests.map(offered), [true, false, true, true]);
+  assert.equal(runs.length, 2);
+});
+
+test("A cut-off proposal funds no workers", async () => {
+  const { chat, engine, runs, requests } = fixture([pair], { cut: true });
+  await engine.ask(chat, "Inspect");
+  assert.equal(requests.length, 2);
+  assert.equal(runs.length, 0);
+});
+
+test("Read-only tasks keep independent scouts and cannot admit editors", async () => {
+  const { chat, engine, runs, errors } = fixture([pair, [edit, other]]);
+  await engine.ask(chat, "Inspect", { readOnlyTurn: true });
+  assert.deepEqual(runs.map(r => r.task), [a.task, b.task]);
+  assert.deepEqual(errors, []);
+});
+
+test("The worker itself rejects a blank assignment before any pool or model is needed", async () => {
+  const result = await runSubagent(/** @type {any} */ ({ args: { role: "Scout", task: " " } }));
+  assert.equal(result.failed, true);
+  assert.equal(result.output, TEXTS.missing("delegate", ["task"], []));
+  assert.notEqual(result.output, SUBAGENT.disabled);
+});

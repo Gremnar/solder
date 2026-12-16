@@ -381,7 +381,7 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.equal(elements.get("composer-shell").classList.contains("has-bar"), true);
 
   assert.ok(!posted.some(m => m.type === "send"));
-  for (const text of ["  my message  ", "/coordinate align", "/plan labels", "/review fork"]) {
+  for (const text of ["  my message  ", "/direct align", "/coordinate align", "/plan labels", "/review fork"]) {
     onMessage({ data: baseState({ busy: false, composer: "displayed" }) });
     onMessage({ data: { type: "editor", file: "active.js", selection: "2", version: "lines" } });
     elements.get("input").value = text;
