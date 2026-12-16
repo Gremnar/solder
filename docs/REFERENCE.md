@@ -67,7 +67,9 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 
 Use `/direct <task>` when you want the main model to handle the entire task. For example, `/direct Check the rounding rule in these four files` can use ordinary search and batched reads. The task keeps this restriction on Resume. The next new message restores normal delegation. Direct work still uses the selected model and can change files when permitted. Use `/plan` or `/review` for read-only tasks.
 
-For automatic work Solder looks for a group of at least two different assignments of the same kind. A label change alone does not make a second assignment. Editors need separate paths. When a proposal has no eligible group, Solder asks the main model to continue directly. This can still cost a model request. Decisions about whether two different assignments are worth the work remain with the model.
+For automatic work Solder looks for a group of at least two different assignments of the same kind. A label change alone does not make a second assignment. Editors need separate paths. When a proposal has no eligible group, the work stays with the main model. This can still cost a model request. Decisions about whether two different assignments are worth the work remain with the model.
+
+If the main model only requests unavailable workers four replies in a row during direct work, Solder pauses to avoid further requests. Resume lets the model try again with the same restrictions. You can switch models first.
 
 A Tool chat can send a focused task to a separate worker. Read scouts prefer the paired Assist model, then another allowed Assist model. If neither is available or policy locks the Tool model, scouts use that Tool model. Edit workers use the Tool lane and need explicit files or folders below the workspace root or in the chat's scratch folder. Workers cannot delegate again, delete files or approve their own operations.
 

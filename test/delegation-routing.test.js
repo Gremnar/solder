@@ -280,6 +280,54 @@ for (const cacheDiscount of ["off", "on"]) for (const pause of ["steer", "declin
   });
 }
 
+test("Only persistent refusal retries retire a warm schema, the next ordinary task restores it", async () => {
+  const { engine, chat, runs, requests, errors } = fixture([[a], pair, [b], [read], [], pair], { settings: { cacheDiscount: "on" } });
+  await engine.ask(chat, "Trace");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(requests.map(offered), [true, true, true, false, false]);
+  assert.doesNotMatch(requests[3].messages[0].content, /parallel delegate/);
+  assert.deepEqual(runs.map(r => r.name), ["read_file"]);
+  await engine.ask(chat, "Inspect both");
+  assert.deepEqual(runs.map(r => r.name), ["read_file", "delegate", "delegate"]);
+  assert.equal(offered(requests[5]), true);
+});
+
+for (const cacheDiscount of ["on", "off"]) for (const direct of [false, true]) {
+  test("Repeated requests for unavailable workers have a bounded, resumable stop: " + cacheDiscount + " " + direct, async () => {
+    const script = [[a], pair, pair, pair, pair, pair, pair];
+    const { engine, chat, runs, requests, errors } = fixture(script, { settings: { cacheDiscount } });
+    await engine.ask(chat, "Inspect", { direct });
+    assert.equal(requests.length, 4);
+    assert.equal(offered(requests[3]), false);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /unavailable workers/);
+    assert.deepEqual(runs, []);
+    assert.equal(chat.messages.filter(m => m.role === "tool").length, 7);
+    const saved = structuredClone(chat);
+    script.splice(0, script.length, pair, [read], [], pair, []);
+    await engine.resume(saved);
+    assert.deepEqual(runs.map(r => r.name), ["read_file"]);
+    assert.equal(offered(requests[4]), false);
+    assert.equal(errors.length, 1);
+    await engine.ask(saved, "New task");
+    assert.deepEqual(runs.map(r => r.name), ["read_file", "delegate", "delegate"]);
+  });
+}
+
+test("Direct progress and steering reset the refusal count", async () => {
+  const options = { settings: { cacheDiscount: "on", maxRounds: 15 }, onReply: () => {} };
+  const { engine, chat, runs, requests, errors } = fixture([
+    [a], pair, [...pair, read], pair, pair, pair, pair, pair, [],
+  ], options);
+  options.onReply = () => { if (requests.length === 6) engine.steer("Use the output here"); };
+  await engine.ask(chat, "Check");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.name), ["read_file"]);
+  assert.equal(requests.length, 9);
+  assert.ok(requests.every(offered));
+  assert.ok(chat.messages.some(m => m.meta?.steer === "Use the output here"));
+});
+
 test("An intentional direct switch does not report a cache loss, a real drop still does", async () => {
   const warm = { prompt_tokens: 15000, prompt_tokens_details: { cached_tokens: 14000 } };
   const cold = { prompt_tokens: 15000, prompt_tokens_details: { cached_tokens: 0 } };

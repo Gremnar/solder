@@ -93,6 +93,9 @@ const ANY_FILE = "\u0000any";
 /** Shown (not sent to the model) when a reply's text reached the output limit: Resume carries on. */
 const CUT_AT_LIMIT = "The reply reached the model's output limit before it ended. Resume asks it to carry on from there.";
 const WRAP_UP_ROUNDS = 3;
+// Let a model recover from a refusal. After three worker-only refusals,
+// remove even a pinned tool and allow one reply to switch to direct work.
+const WORKER_REFUSAL_LIMIT = 4;
 const RETRY_DELAYS_MS = [2000];
 /** Uncompacted Assist history past this many tokens offers a free summary before switching to a billed Tool model. */
 const ASSIST_TO_TOOL_TOKENS = 15_000;
@@ -489,6 +492,7 @@ class Engine {
     const maxRounds = this._roundLimit(chat, initialSettings);
     let rounds = 0;
     let repairs = 0;
+    let refusedWorkers = 0;
     // An Assist reply that was cut off partway has been carried on from, and no reply has finished since.
     let carried = false;
     for (;;) {
@@ -630,9 +634,20 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         return;
       }
       const firstResult = chat.messages.length;
-      await this._batch(chat, assistant, reply.finishReason === "length", maxRounds - rounds, signal, unread,
+      const workerRefusal = await this._batch(chat, assistant, reply.finishReason === "length", maxRounds - rounds, signal, unread,
         offeredWorkers && reply.finishReason !== "content_filter");
       if (signal.aborted) throw new Cancelled();
+      refusedWorkers = workerRefusal && !this.steers.length ? refusedWorkers + 1 : 0;
+      if (refusedWorkers === WORKER_REFUSAL_LIMIT - 1 && offeredWorkers) {
+        const meta = chat.messages[taskStart(chat)]?.meta;
+        if (meta?.workersClosed) {
+          meta.hideWorkers = true;
+          await this._save(chat);
+        }
+      }
+      if (refusedWorkers >= WORKER_REFUSAL_LIMIT) {
+        throw new Error("The model kept requesting unavailable workers. Stopped to avoid more requests. Resume to try again or switch models.");
+      }
       if (!assistLane && !settings.isSubagent && this.host.inspectChanges) {
         const changes = chat.messages.slice(firstResult).flatMap(m => m.meta?.changes ?? (m.meta?.change ? [m.meta.change] : []));
         const frame = await this.host.inspectChanges(changes, signal);
@@ -740,6 +755,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {Chat} chat @param {Stored} assistant @param {boolean} cutOff @param {number} roundsLeft @param {AbortSignal} signal
    * @param {string} [unread] an Assist reply's requests after these that couldn't be used, as the model is told it
    * @param {boolean} [offeredWorkers] tool availability in the actual outbound request
+   * @returns {Promise<boolean>} only unavailable workers were requested for a task restricted to direct work
    */
   async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false) {
     const calls = assistant.tool_calls || [];
@@ -1117,6 +1133,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     if (batchDirty) await this._save(chat);
     if (this.refusedGroups >= 2) throw new Error("Two delegate batches could not run. This turn allows one coordination proposal. Inspect any changes and continue directly without /coordinate.");
+    const task = automatic && chat.messages[taskStart(chat)]?.meta;
+    return !!(task?.direct || task?.workersClosed) && !cutOff && !attemptedWorker && !last?.meta?.steer
+      && calls.every(call => call.function.name === "delegate");
   }
 
   /**
@@ -2115,7 +2134,7 @@ function offersDelegation(chat, settings) {
   if (allowsDelegation(chat, settings)) return true;
   const meta = chat?.messages?.length ? chat.messages[taskStart(chat)]?.meta : null;
   const prefix = /** @type {any} */ (chat)?.cachePrefix;
-  return !!meta?.workersClosed && !meta.direct && allowsDelegation(undefined, settings)
+  return !!meta?.workersClosed && !meta.direct && !meta.hideWorkers && allowsDelegation(undefined, settings)
     && !!prefix?.allowDelegate && prefix.epoch === (chat.compaction?.through ?? 0)
     && epochCacheSettings(chat, settings).cacheDiscount === "on";
 }
