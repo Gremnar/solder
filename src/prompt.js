@@ -45,16 +45,10 @@ function skillLines(skills) {
 }
 
 /** Added to # How to work only when the delegate tool is offered (never inside child subagents). */
-const DELEGATE_RULE = '- For audits, security/bug sweeps, broad exploration, or reading 4+ files across multiple folders, delegate the work \
-to parallel delegate (mode "read") calls instead of reading those files here—scouts run in isolated offloaded contexts and return \
-only concise summaries so bulk file contents never fill this chat. For 1–3 known files, quick symbol lookups, or small edits, call \
-read_file/search/symbols/edit_file directly—never delegate a single read or trivial change. Use delegate (mode "edit") only for \
-self-contained multi-file edits with explicit, disjoint paths.';
+const DELEGATE_RULE_READ_ONLY = "- Work directly by default. For one question or the same check across many files, batch your own reads at each step, including follow-up lookups. \
+Use parallel delegate calls only for distinct, substantial investigations with different goals and separate evidence, or when the user explicitly asks for parallel workers.";
 
-const DELEGATE_RULE_READ_ONLY = "- For audits, security/bug sweeps, broad exploration, or reading 4+ files across multiple folders, \
-delegate the work to parallel delegate calls instead of reading those files here—scouts run in isolated offloaded contexts and \
-return only concise summaries so bulk file contents never fill this chat. For 1–3 known files or quick symbol lookups, call \
-read_file/search/symbols directly—never delegate a single read.";
+const DELEGATE_RULE = DELEGATE_RULE_READ_ONLY + ' Keep routine edits and coupled changes together. For independent substantial edits, use delegate (mode "edit") with disjoint paths.';
 
 /**
  * The system message. Kept free of per-chat IDs (such as the per-chat scratch path, which goes with the first user
@@ -157,7 +151,7 @@ const TOOLS = {
   problems: ["Current VS Code diagnostics (errors and warnings) for one file or the workspace.", {
     path: { type: "string", description: "Limit to one file." },
   }, []],
-  delegate: ["Delegate a slice to an isolated subagent. Required for audits, sweeps, or 4+ files across folders (never 1–3 known files or single reads). Call in parallel.", {
+  delegate: ["Run 2+ independent jobs in parallel. Keep a single investigation or routine change here.", {
     role: { type: "string", description: "Short label." },
     task: { type: "string", description: "Goal, scope and output (cite path:line)." },
     mode: { type: "string", enum: ["read", "edit"], description: "read (default, research) or edit (scoped changes)." },
@@ -692,7 +686,7 @@ smallest clean change, fix any new problems you cause, and reply with a concise 
   needsPaths: 'delegate with mode "edit" needs a non-empty paths list naming the disjoint files or folders it may modify.',
   badMode: 'delegate\'s mode must be "read" or "edit".',
   noRecursion: "Not run: subagents can't spawn other subagents. Finish with your direct tools and report back.",
-  disabled: "Not run: subagents aren't available in this chat.",
+  disabled: "No worker started for this call. Continue directly with your own tools.",
   outsideScope: (/** @type {string} */ target, /** @type {string[]} */ owned) =>
     `Not run: ${target} is outside this subagent's assigned write scope (${owned.join(", ")}). Report the needed change back to the parent.`,
   needsParentApproval: (/** @type {string} */ target, /** @type {string} */ reason) =>

@@ -23,7 +23,7 @@ function fixture(replies, options = {}) {
     settings: () => settings,
     onEvent(e) {
       if (e.type === "error") errors.push(e.message);
-      if (e.type === "approval") setImmediate(() => engine.decide(e.id, { decision: "decline" }));
+      if (e.type === "approval") setImmediate(() => engine.decide(e.id, { decision: options.onApproval?.() || "decline" }));
     },
     client: { async reply(req) {
       requests.push(req);
@@ -414,3 +414,168 @@ test("The worker itself rejects a blank assignment before any pool or model is n
   assert.equal(result.output, TEXTS.missing("delegate", ["task"], []));
   assert.notEqual(result.output, SUBAGENT.disabled);
 });
+
+test("An old cached delegation instruction is replaced once, including in the prefix preview", async () => {
+  const { chat, engine, settings, requests } = fixture([[], [], []], { settings: { cacheDiscount: "on" } });
+  await engine.ask(chat, "First");
+  const saved = /** @type {any} */ (chat);
+  delete saved.cachePrefix.workerRules;
+  saved.cachePrefix.system = "Previous routing instructions";
+  assert.equal(pinnedPrefixOf(chat, "", settings).pinned, false);
+  await engine.ask(chat, "Second");
+  assert.match(requests[1].messages[0].content, /Work directly by default/);
+  assert.equal(pinnedPrefixOf(chat, "", settings).pinned, true);
+  await engine.ask(chat, "Third");
+  assert.equal(requests[2].messages[0].content, requests[1].messages[0].content);
+});
+
+test("Neither read-only nor writable chats require workers for a file count", () => {
+  for (const readOnly of [false, true]) {
+    const system = systemPrompt({ workspace: "fixture", readOnly });
+    const tool = require("../src/prompt.js").toolDefinitions(readOnly).find((/** @type {any} */ t) => t.function.name === "delegate");
+    assert.match(system, /Work directly by default/);
+    assert.match(system, /parallel delegate/);
+    assert.doesNotMatch(system + tool.function.description, /Required for audits|reading 4\+ files/);
+    assert.equal(system.includes('delegate (mode "edit")'), !readOnly);
+  }
+});
+
+test("Resume refreshes an unmarked prefix after reloading a tool result", async () => {
+  const { chat, engine, settings, requests, errors } = fixture([[read], [], [], []], { settings: { cacheDiscount: "on" } });
+  await engine.ask(chat, "Inspect");
+  const saved = JSON.parse(JSON.stringify(chat));
+  assert.equal(saved.messages.pop().role, "assistant");
+  assert.equal(saved.messages.at(-1).role, "tool");
+  const current = saved.cachePrefix.system;
+  delete saved.cachePrefix.workerRules;
+  saved.cachePrefix.system = "Previous routing instructions";
+  saved.cachePrefix.liveText = current;
+  assert.equal(pinnedPrefixOf(saved, "", settings).pinned, false);
+  await engine.resume(saved);
+  assert.equal(requests[2].messages[0].content, current);
+  assert.equal(offered(requests[2]), true);
+  const reopened = JSON.parse(JSON.stringify(saved));
+  assert.equal(pinnedPrefixOf(reopened, "", settings).pinned, true);
+  await engine.ask(reopened, "Next task");
+  assert.equal(requests[3].messages[0].content, current);
+  assert.deepEqual(errors, []);
+});
+
+test("A saved prefix without workers stays usable until the task can use them again", async () => {
+  const { chat, engine, settings, requests, errors } = fixture([[], [], []], { settings: { cacheDiscount: "on" } });
+  await engine.ask(chat, "Read it", { direct: true });
+  const saved = JSON.parse(JSON.stringify(chat));
+  delete saved.cachePrefix.workerRules;
+  assert.equal(pinnedPrefixOf(saved, "", settings).pinned, true);
+  await engine.resume(saved);
+  assert.equal(offered(requests[1]), false);
+  assert.equal(requests[1].messages[0].content, requests[0].messages[0].content);
+  await engine.ask(saved, "Next task");
+  assert.equal(offered(requests[2]), true);
+  assert.match(requests[2].messages[0].content, /Work directly by default/);
+  assert.deepEqual(errors, []);
+});
+
+for (const cacheDiscount of ["off", "on"]) {
+  for (const pause of ["read", "approval"]) {
+    test("Switching to read-only during " + pause + " keeps scouts and later Resume eligible, cache " + cacheDiscount, async () => {
+      const guarded = { tool: "edit_file", path: "guarded.js", old_text: "a", new_text: "b" };
+      const { chat, engine, settings, runs, errors } = fixture([
+        [pause === "read" ? read : guarded, edit, other], pair, [], [edit, other], [],
+      ], {
+        settings: { cacheDiscount },
+        onApproval() { settings.readOnly = true; return "allow"; },
+        handle(/** @type {string} */ name) {
+          if (name === "read_file") settings.readOnly = true;
+          return { summary: "done", output: "ok" };
+        },
+      });
+      await engine.ask(chat, "Inspect and update");
+      const skipped = chat.messages.filter(m => m.role === "tool").slice(1, 3);
+      assert.equal(skipped.length, 2);
+      assert.ok(skipped.every(m => m.meta?.failed && m.content === TEXTS.readOnly));
+      assert.equal(settings.readOnly, true);
+      assert.equal(allowsDelegation(chat, settings), true);
+      assert.deepEqual(runs.filter(r => r.name === "delegate").map(r => r.task), [a.task, b.task]);
+      assert.ok(!runs.some(r => r.name === "edit_file"));
+      settings.readOnly = false;
+      runs.length = 0;
+      await engine.resume(structuredClone(chat));
+      assert.deepEqual(runs.map(r => r.paths), [edit.paths, other.paths]);
+      assert.deepEqual(errors, []);
+    });
+  }
+
+  test("A full batch preserves refusal reasons and only defers eligible workers, cache " + cacheDiscount, async () => {
+    for (const { jobs, expected, retry } of [
+      { jobs: [a], expected: SUBAGENT.disabled, retry: false },
+      { jobs: [{ role: "Missing" }], expected: TEXTS.missing("delegate", ["task"], []), retry: false },
+      { jobs: [edit, { ...other, paths: ["protected"] }], expected: SUBAGENT.needsParentApproval("protected", "rules"), retry: false },
+      { jobs: pair, expected: TEXTS.notRunFull, retry: true },
+    ]) {
+      const { chat, engine, runs, settings, errors } = fixture([[read, { ...read, path: "b.js" }, ...jobs], pair, []], {
+        settings: { cacheDiscount },
+        handle: (/** @type {string} */ name) => ({ output: name === "read_file" ? "x".repeat(50000) : "done", summary: "ok" }),
+      });
+      chat.tokenRatio = 2;
+      await engine.ask(chat, "Inspect");
+      const tools = chat.messages.filter(m => m.role === "tool");
+      assert.equal(tools[1 + jobs.length].content, expected);
+      assert.equal(allowsDelegation(chat, settings), retry);
+      assert.deepEqual(runs.filter(r => r.name === "delegate").map(r => r.task), retry ? [a.task, b.task] : []);
+      assert.deepEqual(errors, []);
+    }
+  });
+}
+
+for (const cacheDiscount of ["off", "on"]) {
+  for (const mode of ["read", "edit"]) {
+    test("A lone deferred " + mode + " job goes direct, but two can retry together, cache " + cacheDiscount, async () => {
+      const fit = cacheDiscount === "off" ? 3 : 6;
+      for (const pending of [1, 2]) {
+        const jobs = Array.from({ length: fit + pending }, (_, i) => ({
+          role: "Job " + i, task: "Inspect area " + i, mode,
+          ...(mode === "edit" ? { paths: ["area" + i] } : {}),
+        }));
+        const follow = pending === 1 ? [read] : jobs.slice(fit);
+        const { engine, chat, runs, settings, requests, errors } = fixture([jobs, follow, [], pair, []], {
+          settings: { cacheDiscount },
+          result: { output: "s".repeat(13900) },
+        });
+        chat.tokenRatio = 2;
+        await engine.ask(chat, "Handle separate areas");
+        const results = chat.messages.filter(m => m.role === "tool").slice(fit, jobs.length);
+        const expected = pending === 1 ? SUBAGENT.disabled : TEXTS.notRunFull;
+        assert.equal(results.length, pending);
+        assert.ok(results.every(m => m.meta?.failed && m.content === expected));
+        assert.equal(requests[1].messages.at(-1).content, expected);
+        assert.deepEqual(runs.map(r => r.task || r.name), jobs.slice(0, fit).map(job => job.task)
+          .concat(pending === 1 ? ["read_file"] : jobs.slice(fit).map(job => job.task)));
+        assert.equal(allowsDelegation(chat, settings), true);
+        const restored = structuredClone(chat);
+        runs.length = 0;
+        await engine.resume(restored);
+        assert.deepEqual(runs.map(r => r.task), [a.task, b.task]);
+        assert.deepEqual(errors, []);
+      }
+    });
+  }
+
+  test("A duplicate after a deferred scout cannot qualify it for a retry, cache " + cacheDiscount, async () => {
+    const third = { ...a, task: "Inspect another area" };
+    const { engine, chat, runs, errors } = fixture([[read, ...(cacheDiscount === "on" ? [{ ...read, path: "b.js" }] : []),
+      a, b, third, { ...third, role: "Other" }], pair, []], {
+      settings: { cacheDiscount },
+      handle: (/** @type {string} */ name, /** @type {any} */ args) => ({
+        output: "x".repeat(name === "delegate" ? 13900 : args.path === "a.js" ? 27000 : 35000), summary: "done",
+      }),
+    });
+    chat.tokenRatio = 2;
+    await engine.ask(chat, "Check");
+    const tools = chat.messages.filter(m => m.role === "tool");
+    assert.equal(tools.at(-4)?.content, SUBAGENT.disabled);
+    assert.equal(tools.at(-3)?.content, TEXTS.repeat);
+    assert.deepEqual(runs.filter(r => r.name === "delegate").map(r => r.task), [a.task, b.task, a.task, b.task]);
+    assert.deepEqual(errors, []);
+  });
+}

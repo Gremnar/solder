@@ -39,7 +39,17 @@ function automaticWorkers(jobs, scopeAt, previous, extraChars, denial) {
   // Called only in request order. Until earlier reads settle, the scheduler
   // cannot spend their remaining space or safely inspect newly edited paths.
   function admit(/** @type {number} */ i, /** @type {number} */ remaining) {
-    if (!jobs[i] || decision.has(i)) return;
+    if (!jobs[i]) return;
+    if (decision.has(i)) {
+      // Earlier reports can fill the batch after an eligible group has started.
+      // Only this group has decisions beyond i. Retry its remaining jobs together
+      // when possible. A single job cannot qualify again on its own.
+      if (decision.get(i) === "run" && cost(i) > remaining) {
+        const waiting = [...decision].filter(([at, value]) => at >= i && value === "run");
+        for (const [at] of waiting) decision.set(at, waiting.length > 1 ? "full" : "direct");
+      }
+      return;
+    }
     const first = i;
     const mode = delegateMode(jobs[i]);
     /** @type {Map<string, number>} */

@@ -926,12 +926,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Refused before it ran (its arguments, a stand-in for text): a change refused so is a change that failed.
         let refused = false;
         if (signal.aborted) skip = TEXTS.notRunStopped;
-        if (automatic && offeredWorkers && name === "delegate" && within[index] && !skip && this._allowDelegate(chat) && !this.steers.length) {
-          automatic.admit(index, batchLimit - batchChars);
+        if (automatic && offeredWorkers && name === "delegate" && within[index] && !skip && this._allowDelegate(chat)
+          && !this.steers.length && !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args)) {
+          if (!ahead.has(index)) automatic.admit(index, batchLimit - batchChars);
           // Malformed calls never enter a group. A skipped call, unlike a
           // malformed one, says nothing about the value of the next proposal.
           evaluatedProposal ||= !!parsed.problem || automatic.decision.has(index);
         }
+        const decision = automatic?.decision.get(index);
         if (ahead.has(index) && (skip || name === "delegate")) {
           // A launched worker owns a real result even if Stop, policy or the budget changed.
           seen.add(fingerprint(name, parsed.args));
@@ -946,10 +948,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
         } else if (name === "delegate" && coordinated && !groupPlan) {
           result = { output: COORDINATION.direct, summary: "Not run · continue directly", failed: true };
-        } else if (name === "delegate" && (automatic?.decision.get(index) === "full"
-          || batchChars + (automatic?.cost(index) ?? MAX_REPORT_CHARS) > batchLimit)) {
+        } else if (name === "delegate" && (decision === "full"
+          || (!parsed.problem && (!automatic || decision === "run") && batchChars + (automatic?.cost(index) ?? MAX_REPORT_CHARS) > batchLimit))) {
           result = { output: TEXTS.notRunFull, summary: "Not run (batch budget): " + label, failed: true };
-        } else if (isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
+        } else if (name !== "delegate" && isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
           // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
           // keep (a folder's instructions, given once) still is.
           const kept = ahead.has(index) ? (await ahead.get(index))?.keep : "";
@@ -968,8 +970,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } else if (parsed.problem) {
           result = { output: parsed.problem, summary: "Not run: " + label, failed: true };
           refused = true;
-        } else if (name === "delegate" && automatic && automatic.decision.get(index) !== "run") {
-          result = automatic.decision.get(index) === "duplicate"
+        } else if (name === "delegate" && automatic && decision !== "run") {
+          result = decision === "duplicate"
             ? { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true }
             : { output: denial(index), summary: "Not run · continue directly", failed: true };
         } else if (seen.has(fingerprint(name, parsed.args))) {
@@ -1416,11 +1418,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const valid = !!p && typeof p.system === "string"
       && p.epoch === epoch
       && p.readOnly === liveReadOnly
-      && pinnedAllowDelegate === liveAllowDelegate
+      && pinnedAllowDelegate === liveAllowDelegate && (!liveAllowDelegate || p.workerRules === 1)
       && !(liveHasDocs && !p.hasDocs)
       && chat.messages.length > epoch;
     if (!valid) {
-      c.cachePrefix = { epoch, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, system: liveSystem, liveHash: hashText(liveSystem), compactAt: settings.compactAt };
+      // A cached pre-change prompt can still require workers for routine reads. Replace it once.
+      c.cachePrefix = { epoch, workerRules: 1, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, system: liveSystem, liveHash: hashText(liveSystem), compactAt: settings.compactAt };
       return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), changed: true };
     }
     let changed = false;
@@ -2583,7 +2586,7 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
   const p = /** @type {any} */ (chat).cachePrefix;
   const pinnedAllowDelegate = p?.allowDelegate !== undefined ? !!p.allowDelegate : false;
   if (epochCacheSettings(chat, settings).cacheDiscount === "on" && p && typeof p.system === "string"
-    && p.epoch === epoch && p.readOnly === liveReadOnly && pinnedAllowDelegate === liveAllowDelegate && !(liveHasDocs && !p.hasDocs)
+    && p.epoch === epoch && p.readOnly === liveReadOnly && pinnedAllowDelegate === liveAllowDelegate && (!liveAllowDelegate || p.workerRules === 1) && !(liveHasDocs && !p.hasDocs)
     && chat.messages.length > epoch) {
     return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, pinnedAllowDelegate), pinned: true };
   }

@@ -67,7 +67,9 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 
 Use `/direct <task>` when you want the main model to handle the entire task. For example, `/direct Check the rounding rule in these four files` can use ordinary search and batched reads. The task keeps this restriction on Resume. The next new message restores normal delegation. Direct work still uses the selected model and can change files when permitted. Use `/plan` or `/review` for read-only tasks.
 
-For automatic work Solder looks for a group of at least two different assignments of the same kind. A label change alone does not make a second assignment. Editors need separate paths. When a proposal has no eligible group, the work stays with the main model. This can still cost a model request. Decisions about whether two different assignments are worth the work remain with the model.
+Solder asks the main model to batch its own reads at each step when files answer the same question. Separate investigations with different goals and evidence can use parallel scouts. The model can also honor an explicit request for workers. Batching can use fewer requests. Workers can keep long tool results out of the main chat, but their requests count toward usage too. An older chat may lose one cache hit when Solder updates these instructions.
+
+For automatic work Solder looks for a group of at least two different assignments of the same kind. A label change alone does not make a second assignment. Editors need separate paths. If a batch runs out of space for reports, Solder can ask for the remaining group again. A single leftover job goes back to the main model. When a proposal has no eligible group, the work stays with the main model. This can still cost a model request. Decisions about whether two different assignments are worth the work remain with the model.
 
 If the model only requests unavailable workers four replies in a row while delegation is disabled, Solder pauses to avoid further requests. Resume keeps task restrictions and checks current permissions. You can switch models first.
 
