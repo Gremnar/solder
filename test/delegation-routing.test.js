@@ -447,6 +447,17 @@ test("Neither read-only nor writable chats require workers for a file count", ()
   }
 });
 
+test("Follow-ups route on the work remaining, with the same guidance in either permission mode", () => {
+  for (const readOnly of [false, true]) {
+    const system = systemPrompt({ workspace: "fixture", readOnly });
+    assert.match(system, /each follow-up.*one batch of reads/);
+    assert.match(system, /several steps to reconstruct/);
+    assert.match(system, /Honor explicit requests for parallel workers or a specific return/);
+    assert.match(system, /call delegate immediately/);
+    assert.doesNotMatch(systemPrompt({ workspace: "fixture", readOnly, allowDelegate: false }), /each follow-up/);
+  }
+});
+
 test("Resume refreshes an unmarked prefix after reloading a tool result", async () => {
   const { chat, engine, settings, requests, errors } = fixture([[read], [], [], []], { settings: { cacheDiscount: "on" } });
   await engine.ask(chat, "Inspect");
@@ -468,7 +479,7 @@ test("Resume refreshes an unmarked prefix after reloading a tool result", async 
   assert.deepEqual(errors, []);
 });
 
-for (const revision of [1, 2]) for (const readOnly of [false, true]) {
+for (const revision of [1, 2, 3]) for (const readOnly of [false, true]) {
   test("Resume replaces a saved revision " + revision + " worker rule exactly once, readOnly=" + readOnly, async () => {
     const { chat, engine, settings, requests, errors } = fixture([[read], [], [], []], { settings: { readOnly, cacheDiscount: "on" } });
     await engine.ask(chat, "Inspect");

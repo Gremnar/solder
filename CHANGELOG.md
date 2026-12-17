@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Solder can start independent work in parallel and return a follow-up to the worker that already knows those files. A returning worker can run alone. The model chooses when to delegate and can keep routine changes direct.
+- Solder can start independent work in parallel and return a follow-up to the worker that already knows those files. A returning worker can run alone. The model reassesses each pass, with guidance to handle routine updates directly and reuse a worker when reconstructing its findings would take several steps.
 - Use `/direct` for a task you want the main model to handle itself. Copy diagnostics now shows how many Tool workers returned and how much of their input the provider reported as cached.
 - Review and Undo cover each pass separately. Solder checks the current files and permissions before reusing a worker and protects dependent changes when an earlier edit or move could not run.
 

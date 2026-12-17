@@ -33,7 +33,7 @@ const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, vi
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
 const MAX_REPAIRS = 2;
 // Refresh a saved worker instruction once, including mid-turn Resume.
-const WORKER_RULES = 3;
+const WORKER_RULES = 4;
 
 const CHARS_PER_TOKEN = 4;
 /** Within the chat, earlier turns' newest results stay whole up to about this many tokens… */

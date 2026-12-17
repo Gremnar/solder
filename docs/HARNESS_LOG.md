@@ -591,3 +591,26 @@ In both module-switch trials the model brought back the checkout editor alone, p
 **Reliability.** Replayed 167 responses from nine conversations using the selected instruction offline after fixing stale lists, receipt retirement, accounting, same-turn refusals and contradictory empty notices. All reconstructed messages and tool schemas matched the corresponding tested builds after normalizing worker IDs. Also exercised 28 scripted passes across three modules. All 147 edits could be reviewed and undone. Returning workers saw the immediately preceding edit for each of 138 follow-up changes. This tests continuity with fixed decisions. It does not measure model choices, throughput or savings over 28 live passes.
 
 **Revisit when** the mix shifts toward single-module maintenance, the provider's cache behavior changes, worker histories grow beyond these fixtures, or a different model chooses workers on routine edits. Compare against direct work and fresh workers, and keep the correctness checks independent of delegation.
+
+### SIM-039 — Reconsider each follow-up before resuming a worker (2026-12-17)
+
+**Hypothesis.** A worker may know the files but still need more context and requests than the main model would need for a routine change. A request for parallel work on the first pass can carry over unnecessarily.
+
+**Change.** Ask the parent to handle routine changes itself when one batch of reads and edits suffices. Resume a worker only for context that would take several steps to reconstruct or when specifically requested. Preserve explicit parallel work on the requested passes. Give a new worker the exact targets and inputs. Worker rule 4 refreshes an older saved delegation prefix once. The admission rules, worker memory and permission checks are unchanged.
+
+**Trial.** An intermediate instruction kept the routine follow-ups direct, with 16 and 22 requests on the two module-switch tasks. On the two-bug task, however, an assignment omitted inputs. The model needed a correction and made 22 reads instead of 12. The solution passed but estimated cost rose by 7%. Dropped this wording and restored the explicit one-batch guidance. Kept the version that spelled out what workers need from the parent.
+
+**Measurement.** Compared clean packaged builds against the previous resumable-worker build. One Tool model at low effort, synthetic files, fresh chats, normal caching and no forced routing. The table pairs the first measured final conversation with each available matching baseline from this round. Input includes cached tokens. Generated counts use total minus input, including any reasoning. Cost estimates use the provider's reported cached input and the rates in effect for this experiment.
+
+| Conversation | Requests | Worker returns | File reads | Input | Cached | Generated | Estimated cost change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nine files across three modules, four passes | 25 → 16 | 4 → 0 | 9 → 15 | 116,798 → 101,481 | 46,685 → 34,026 | 8,059 → 5,842 | −13% |
+| Same rotation across seven passes | 39 → 22 | 8 → 0 | 9 → 15 | 226,932 → 196,392 | 124,656 → 114,135 | 11,449 → 8,734 | −21% |
+| Two independent bugs across twelve files, four passes | 30 → 30 | 6 → 6 | 12 → 12 | 203,311 → 213,267 | 118,772 → 110,806 | 13,357 → 14,623 | +15% |
+| Eight large files, parallel work requested each pass | 26 → 26 | 6 → 6 | 8 → 8 | 211,446 → 212,993 | 124,532 → 137,452 | 10,353 → 10,434 | −7% |
+
+**Result.** All 110 file changes on each side of the four pairs passed saved-state, Review and Undo checks. The first two tasks asked for workers on the first pass only. Both started a pair, then the revised model handled the rest directly. Its four-pass repeat also took 16 requests, with 15 reads and no worker returns. Both larger jobs reused both workers for every later pass. For the same 19 user turns, 120 requests became 94 and 38 reads became 50. Estimated combined cost fell 6%, or 5% when charging all input at full price. The sample is small. Cache variation and generated tokens can reverse a saving even with the same routing.
+
+**Controls.** Six routine files stayed direct in seven requests and three historical lookups stayed direct in four, matching SIM-038. The entire round covered 14 conversations, 63 turns, 305 model requests and 337 verified file changes including trials and repeats. Separately, 72 scripted upgrade scenarios and a 28-turn scripted run with 46 worker returns checked cache continuity, saved edits and recovery. These scripted checks say nothing about provider cache hits.
+
+**Revisit when** real follow-ups show unnecessary file reads, repeated setup or workers being skipped on genuinely independent investigations.

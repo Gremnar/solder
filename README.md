@@ -122,7 +122,9 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 
 ## Following up across files
 
-When delegation is enabled, the Tool model can start workers immediately for independent jobs. Keep iterating in the same chat. For example, ask Solder to trace and fix a pricing rule and a separate notification bug. On the next pass, ask it to adjust just the prices. The main model can send that follow-up straight to the pricing worker, even by itself. It can also do the work directly. You never need to copy a worker ID.
+When delegation is enabled, the Tool model can start workers immediately for independent jobs. Keep iterating in the same chat. For example, ask Solder to trace and fix a pricing rule and a separate notification bug. On the next pass, changing two known prices can be quicker for the main model to handle directly. If the follow-up needs the pricing investigation again, the main model can bring back just that worker. You never need to copy a worker ID.
+
+Solder asks the model to reconsider each follow-up. It should do routine work itself when the chat or one batch of reads and edits is enough. It should resume a worker when recovering that worker’s context would take several steps. A request to use parallel workers on the first pass applies to that pass. Ask for them on every pass if you want continued parallel work. These choices are up to the model. The files, permission and scope checks still apply.
 
 The main model gets a short list of eligible workers with their assignments, files and edit boundaries. A returning worker keeps its own conversation. It must have a fresh grant for the paths it will edit, within its original scope. Regular approvals, Review and Undo still apply. Use `/direct` to keep a task with the main model.
 

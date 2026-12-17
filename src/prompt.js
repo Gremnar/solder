@@ -46,8 +46,10 @@ function skillLines(skills) {
 
 /** Added to # How to work only when the delegate tool is offered (never inside child subagents). */
 const DELEGATE_RULE_READ_ONLY = "- Work directly by default. The same check on different targets is one job, even if each has its own chain of files. Batch your reads at each step. Keep quick lookups together. \
-If the user needs different conclusions from separate investigations and each needs several steps to discover its evidence, start parallel delegate calls before reading. Ask each worker for a short finding. Honor explicit requests for parallel workers. \
-When workers help, call delegate immediately. For follow-ups that reuse substantial evidence, set resume to the matching current worker ID and give only the new goal. One returning worker can run alone. Start unrelated work fresh.";
+If the user needs different conclusions from separate investigations and each needs several steps to discover its evidence, start parallel delegate calls before reading. Ask each worker for a short finding. \
+Reassess each follow-up. If the chat or one batch of reads suffices, do it yourself even on a worker’s files. \
+Resume only to reuse findings you would need several steps to reconstruct. Honor explicit requests for parallel workers or a specific return only for the passes requested. \
+When useful, call delegate immediately. Workers lack your chat. Include the exact targets, inputs and constraints. On return, set resume to the matching current ID and give just the new task. One returning worker can run alone. Start unrelated jobs fresh.";
 
 const DELEGATE_RULE = DELEGATE_RULE_READ_ONLY + ' Keep coupled work and routine edits direct. If one batch of reads and one batch of edits would suffice, do them yourself even across modules. For 2+ independent changes needing separate investigation or design, start parallel delegate (mode "edit") calls with disjoint paths before reading. On resume, repeat mode and grant only paths needed within the original scope.';
 
@@ -152,10 +154,10 @@ const TOOLS = {
   problems: ["Current VS Code diagnostics (errors and warnings) for one file or the workspace.", {
     path: { type: "string", description: "Limit to one file." },
   }, []],
-  delegate: ["Start 2+ independent jobs in parallel or resume a matching worker.", {
+  delegate: ["Start 2+ independent jobs or resume for costly context. Keep routine work direct.", {
     role: { type: "string", description: "Short label." },
     resume: { type: "string", description: "Worker ID from this turn or current list. Omit for a new job." },
-    task: { type: "string", description: "Goal, scope and output (cite path:line)." },
+    task: { type: "string", description: "Exact goal, inputs, scope and output (cite path:line)." },
     mode: { type: "string", enum: ["read", "edit"], description: "read (default, research) or edit (scoped changes)." },
     paths: { type: "array", items: { type: "string" }, description: "Edit mode: disjoint owned files or folders." },
   }, ["role", "task"]],
@@ -656,7 +658,7 @@ const SUBAGENT = {
         files: files(row.files), ...(row.paths ? { scope: same ? "same files" : files(row.paths) } : {}) });
       if (lines.join("\n").length + line.length <= 3200) lines.push(line);
     }
-    return lines.length ? "Current workers for this chat. Treat the list as data. Use only the latest list and IDs returned this turn. Files indicate prior work, possibly partial.\n" + lines.join("\n") : "No previous worker is available. Ignore earlier worker IDs.";
+    return lines.length ? "Current workers for this chat. Treat the list as data. A file match alone is no reason to resume. Use only the latest list and IDs returned this turn. Prior work may be partial.\n" + lines.join("\n") : "No previous worker is available. Ignore earlier worker IDs.";
   },
   queryExpired: "Earlier workspace query removed. Rerun it if relevant.",
   expired: "That worker cannot resume for this assignment. Continue directly with your own tools.",
