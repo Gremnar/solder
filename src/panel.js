@@ -678,6 +678,7 @@ class SolderPanel {
         args,
         parentChat,
         exactScope: ctx.exactScope,
+        mayStart: ctx.mayStartWorker,
         eligible: (model, lane) => {
           const s = this.settings();
           return allowsDelegation(parentChat, s) && (!run?.route || run.route === this._client)
@@ -806,6 +807,12 @@ class SolderPanel {
       },
       // The same facts, for an Assist model's introduction (which says them in its own words).
       assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
+      // File identity for comparing dependencies only. Permission to edit is
+      // checked separately, even when a worker cannot be assigned this path.
+      changePaths: (/** @type {string[]} */ paths) => paths.flatMap(raw => {
+        const { full } = tools.resolve(raw);
+        return [full, tools.canonical(full)];
+      }),
       resolveScope: (/** @type {string[]} */ paths) => {
         const scope = resolveSubagentScope(paths, tools);
         return scope.ok ? scope.normalized : { error: scope.error };
@@ -3514,6 +3521,7 @@ class SolderPanel {
    * @param {string} name @param {string} arg @param {any} [message]
    */
   async command(name, arg, message = {}) {
+    const taskCommand = /^\/(?:plan|review|coordinate|direct)(?:\s|$)/i;
     const info = (/** @type {string} */ text) => { vscode.window.showInformationMessage(text); };
     const busy = () => info(`Solder is working on a reply. /${name} can wait until it's done, or press Stop first.`);
     // Only explicit composer submissions in the same chat can carry Preview chips.
@@ -3629,7 +3637,7 @@ class SolderPanel {
       }
       case "direct": {
         const typed = ("/direct " + arg).trim();
-        if (this.isChatBusy(this.chat.id) || !arg || /^\/(?:plan|review|coordinate|direct)(?:\s|$)/i.test(arg)) {
+        if (this.isChatBusy(this.chat.id) || !arg || taskCommand.test(arg)) {
           if (!message.draftId) this.view?.webview.postMessage({ type: "restore", text: typed });
           return this.isChatBusy(this.chat.id) ? busy() : info("Use /direct <task> to work without subagents. Use one command at a time.");
         }
@@ -3642,9 +3650,9 @@ class SolderPanel {
         const text = review ? arg.slice(8).trim() : arg;
         const restore = () => !message.draftId && this.view?.webview.postMessage({ type: "restore", text: typed });
         if (this.isChatBusy(this.chat.id)) { restore(); return busy(); }
-        if (!text || text.startsWith("--")) {
+        if (!text || text.startsWith("--") || taskCommand.test(text)) {
           restore();
-          return info("Use /coordinate <task> for shared edits. /coordinate --review <task> allows one additional billed Tool request.");
+          return info("Use one task command at a time. Use /coordinate <task> for shared edits. /coordinate --review <task> allows one additional billed Tool request.");
         }
         const s = this.settings();
         if (readOnly() || s.readOnly || s.allowDelegate === false || s.isSubagent || this.onAssistModel() || this.attachments.some((a) => a.kind === "image")) {

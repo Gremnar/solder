@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "f295cdc9fcb46c0c";
+const PINNED = "0cbb78de2909f736";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */

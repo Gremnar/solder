@@ -378,6 +378,7 @@ class SubagentPool {
  *   args: {role?: string, task?: string, mode?: string, paths?: string[]},
  *   parentChat: any,
  *   parentSignal?: AbortSignal,
+ *   mayStart?: () => boolean,
  *   baseTools: any,
  *   exactScope?: {logical: string[], normalized: string[]},
  *   eligible?: (model:string, lane:"tool" | "assist") => boolean,
@@ -474,6 +475,11 @@ async function runSubagent(opts) {
   // Setup may throw too (including registration). Always return the slot.
   try {
     if (signal?.aborted || tooLate()) return cancelled();
+    // A message can arrive while this job is still waiting for a slot.
+    // Already running workers still finish and keep their change records.
+    if (opts.mayStart && !opts.mayStart()) {
+      return { output: SUBAGENT.queued, summary: "Subagent " + role + " · skipped after new message", failed: true, workerTokens: 0 };
+    }
     if (!checkAdmission()) return changed;
     /** @type {any[]} */
     const changes = [];

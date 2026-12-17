@@ -67,6 +67,11 @@ exports.run = async function () {
     assert.ok(posted.some(m => m.type === "restore" && m.text === "/coordinate " + command.arg));
     log("PASS read-only command restores the draft");
     policy.apply(new Map([["readonly", 0]]), "");
+    const nested = { ...command, arg: "--review /direct Align examples" };
+    await panel.onMessage(nested);
+    assert.equal(panel.chat.messages.length + panel.runs.size, 0);
+    assert.ok(posted.some(m => m.type === "restore" && m.text === "/coordinate " + nested.arg));
+    log("PASS conflicting task commands restore the draft before dispatch");
     panel.attachments = [{ kind: "paste", text: "a".repeat(9800), lines: 1 }];
     await panel.onMessage(command);
     assert.equal(panel.chat.messages.length, 0);
@@ -133,6 +138,44 @@ exports.run = async function () {
     assert.deepEqual(offered, [[false, false], [false, false], [true, true], [false, false]]);
     assert.equal(reviews, 1);
     log("PASS /direct hides workers, a fresh task can propose a split and a lone scout stays local");
+
+    // A worker can complete an assignment after updating just its example.
+    // A skipped move must also prevent a reset of the only working copy.
+    const rotation = ["staged.txt", "sample.txt", "totals.txt"];
+    for (const name of rotation) fs.writeFileSync(path.join(next, name), "original", { flag: "wx" });
+    const readNext = (/** @type {string} */ name) => fs.readFileSync(path.join(next, name), "utf8");
+    const rotateFrom = panel.chat.messages.length;
+    const rotateClient = { reply: async (/** @type {any} */ req) => {
+      req.beforeSend?.();
+      const last = req.messages.at(-1);
+      if (last.role === "tool") return { content: "Checked", calls: [], finishReason: "stop" };
+      const call = (/** @type {string} */ id, /** @type {string} */ name, /** @type {any} */ args) =>
+        ({ id, name, arguments: JSON.stringify(args) });
+      const write = (/** @type {string} */ name) => call(name, "write_file", { path: name, content: "updated" });
+      const parent = req.tools.some((/** @type {any} */ t) => t.function.name === "delegate");
+      return { content: "", finishReason: "tool_calls", calls: parent ? [
+        call("stage", "delegate", { role: "Stage", task: "Update the sample only", mode: "edit", paths: rotation.slice(0, 2) }),
+        call("totals", "delegate", { role: "Totals", task: "Update the totals", mode: "edit", paths: rotation.slice(2) }),
+        call("publish", "move_item", { from: rotation[0], to: "published.txt" }),
+        write(rotation[0]), write("published.txt"),
+      ] : [write(last.content.includes("Update the sample only") ? rotation[1] : rotation[2])] };
+    } };
+    panel.client = () => rotateClient;
+    panel.post();
+    await panel.receiveMessage(panel.view, { type: "send", text: "Prepare the files", draftId: "rotation", chatId: panel.chat.id,
+      composer: posted.filter(m => m.type === "state").at(-1).composer });
+    for (let i = 0; i < 600 && panel.runs.get(panel.chat.id); i++) await new Promise(r => setTimeout(r, 50));
+    const rotated = panel.chat.messages.slice(rotateFrom);
+    assert.equal(rotated.at(-1).content, "Checked");
+    assert.deepEqual(rotated.filter((/** @type {any} */ m) => m.role === "tool")
+      .map((/** @type {any} */ m) => !!m.meta?.failed), [false, false, true, true, true]);
+    assert.deepEqual(rotation.map(readNext), ["original", "updated", "updated"]);
+    assert.equal(fs.existsSync(path.join(next, "published.txt")), false);
+    assert.equal(rotated.flatMap((/** @type {any} */ m) => panel.messageChanges(m)).length, 2);
+    await panel.undoTask(rotateFrom);
+    assert.deepEqual(rotation.map(readNext), ["original", "original", "original"]);
+    assert.equal(fs.existsSync(path.join(next, "published.txt")), false);
+    log("PASS a skipped move keeps the original intact and Undo restores just the two saved edits");
   } catch (error) { log("!!! " + String(error instanceof Error ? error.stack : error)); }
   finally {
     own.window.showWarningMessage = warning;

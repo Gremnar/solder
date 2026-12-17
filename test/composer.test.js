@@ -263,3 +263,17 @@ test("focus deletion sends the draft and chips to one reachable target before a 
   assert.equal(panel.attachments[0].text, "current attachment");
   assert.ok(!panel.drafts.has(chat.id));
 });
+
+test("/coordinate keeps the draft when a second task command conflicts, including after --review", async t => {
+  const { panel, last, request, submit, ask } = await open(t);
+  for (const arg of ["/direct edit", "--review /DIRECT keep it local", "/plan inspect", "/coordinate task", "--review /review"]) {
+    await submit({ ...request("coordinate"), arg });
+    assert.equal(last("draftResult").accepted, false);
+    assert.equal(ask.mock.callCount(), 0);
+    assert.equal(panel.attachments[0].text, "current attachment");
+  }
+  await submit({ ...request("coordinate"), arg: "--review /directives and /plans need work" });
+  assert.equal(last("draftResult").accepted, true);
+  assert.equal(ask.mock.callCount(), 1);
+  assert.equal(ask.mock.calls[0].arguments[1], "/directives and /plans need work");
+});

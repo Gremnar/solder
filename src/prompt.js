@@ -45,8 +45,8 @@ function skillLines(skills) {
 }
 
 /** Added to # How to work only when the delegate tool is offered (never inside child subagents). */
-const DELEGATE_RULE_READ_ONLY = "- Work directly by default. For one question or the same check across many files, batch your own reads at each step, including follow-up lookups. \
-Use parallel delegate calls only for distinct, substantial investigations with different goals and separate evidence, or when the user explicitly asks for parallel workers.";
+const DELEGATE_RULE_READ_ONLY = "- Work directly by default. The same check on different targets is one job, even if each has its own chain of files. Batch your reads at each step. Keep quick lookups together. \
+If the user needs different conclusions from separate investigations and each needs several steps to discover its evidence, start parallel delegate calls before reading. Ask each worker for a short finding. Honor explicit requests for parallel workers.";
 
 const DELEGATE_RULE = DELEGATE_RULE_READ_ONLY + ' Keep routine edits and coupled changes together. For independent substantial edits, use delegate (mode "edit") with disjoint paths.';
 
@@ -151,7 +151,7 @@ const TOOLS = {
   problems: ["Current VS Code diagnostics (errors and warnings) for one file or the workspace.", {
     path: { type: "string", description: "Limit to one file." },
   }, []],
-  delegate: ["Run 2+ independent jobs in parallel. Keep a single investigation or routine change here.", {
+  delegate: ["Run 2+ independent jobs with different goals. For the same check across locations, batch your own reads.", {
     role: { type: "string", description: "Short label." },
     task: { type: "string", description: "Goal, scope and output (cite path:line)." },
     mode: { type: "string", enum: ["read", "edit"], description: "read (default, research) or edit (scoped changes)." },
@@ -211,6 +211,7 @@ const TEXTS = {
   /** A later change to a file whose earlier change in the same reply failed (changes to other files went ahead). */
   notRunSameFile: "Not run: an earlier change to this file in the same reply failed, so this one was skipped. Get that \
 one right first, then send this one again.",
+  interrupted: "The reply was interrupted. No workers or changes from this reply were started. Check what is still needed.",
   notRunStopped: "Not run: the user stopped the reply before this call.",
   notRunFull: "Not run yet, only because this reply's results reached the size limit for one step. Call it again \
 in your next step, before you answer: nothing is wrong with it.",
@@ -643,6 +644,7 @@ and ask what to change. Save it only once I say it's right.",
 
 /** Fixed model-facing instructions and boundary messages for delegated subagents (all first-person safe). */
 const SUBAGENT = {
+  queued: "This worker did not start because a new message is waiting. Consider it before continuing.",
   filtered: "A content filter interrupted the worker reply.",
   omitted: (/** @type {number} */ count) => "\n\n…(" + count.toLocaleString("en-US") + " characters omitted)…\n\n",
   promptBudget: "Stopped before another Tool request because it could exceed the worker prompt budget.",

@@ -528,3 +528,36 @@ The packaged extension ran on disposable files with a simulated editor host. Onl
 **Recovery.** Later scheduling fixes preserve eligibility after a temporary read-only change, keep specific refusal reasons when a batch is full and send a lone remaining job back to the parent. Two or more remaining jobs can retry together. These edge cases were checked offline. The final runtime replayed all 22 scenarios recorded with the kept wording, including 97 recorded model replies and 16 scripted control replies. The wording was unchanged. Replays do not measure new model choices.
 
 **Revisit when** model behavior, cache discounts or context limits change. Repeat with larger independent investigations, record unsolicited splits and missed opportunities, and compare later turns as well as the initial answer.
+
+### SIM-037 — Split different investigations and keep repeated checks together (2026-12-17)
+
+**Question.** The previous rule made one repeated check cheaper, but rarely proposed workers. Could a more specific instruction help the model recognize different goals that each need several steps to discover their evidence? I expected a smaller parent context and lower input on later turns. I also expected extra requests up front.
+
+**Choice.** Keep direct work as the default. Even separate chains of files can answer the same question. For different conclusions that each need several steps, ask for parallel investigations and short reports before opening the files. Keep explicit worker requests and the existing checks for distinct jobs, available report space, write scope and user approval. There is no separate routing request. Update the rule revision so a saved prefix with the old instructions is replaced once when needed.
+
+**Alternatives.** Two early drafts proposed separate workers for the same version check across two registries. Discarded both. A third alternative also proposed workers on all four repetitions of an ambiguous prompt about following links. The selected instruction did this on none. The short and long fixtures behind that prompt had identical first requests. This measures a response to wording. It cannot tell us whether the model anticipated the length of either chain.
+
+**First replies.** One Tool model at low effort, synthetic files and fresh chats. The 88 routing probes across all drafts stopped after the first response, before executing any calls. For the two versions below, count those probes together with the first responses of the corresponding complete runs. Each row repeats the same starting request within each version. A proposal means two workers requested in the first response. These observations overlap the full runs and do not measure the success of the workers.
+
+| Request | Previous local rule | Selected rule |
+| --- | ---: | ---: |
+| Deployment compatibility and capacity | 0/5 | 5/5 |
+| Client compatibility and delivery capacity, explicitly independent | 3/6 | 6/6 |
+| The same client and delivery checks phrased as one readiness question | 0/5 | 0/5 |
+| The same version check in two registries | 0/5 | 0/5 |
+| The same compatibility check in two locations | 0/4 | 0/4 |
+| Two quick lookups | 0/2 | 0/2 |
+
+**Complete runs.** A packaged extension in a simulated editor host completed seven matched pairs, one explicit direct run and an eight-file coordinated edit with review. All 16 met the requested result and scope checks. Verified answers against file contents, including which value was actual and which was required. Accepted the field label “actual API” and a time with no space before its unit after checking both answers against the source. A separate check rejected swapped quantities and non-violations. Checked all 20 saved edits, Review and Undo. The optional reviewer saw the eight actual saved files. Each cell below represents one run, including all workers. The two longer conversations each include two follow-ups that explicitly requested a fresh read.
+
+| Conversation | Requests, previous → selected | Total tokens, previous → selected | Largest parent input, previous → selected |
+| --- | ---: | ---: | ---: |
+| Deployment, then unrelated files | 9 → 15 | 58,333 → 41,133 | 9,035 → 2,987 |
+| Client and delivery, then the same files | 9 → 16 | 53,517 → 42,717 | 10,074 → 4,750 |
+| Five other matched tasks combined | 17 → 17 | 44,315 → 45,102 | 5,061 → 4,964 |
+
+The two splits together spent 57,894 tokens through the initial answers versus 40,375 directly. Their later turns spent 25,956 versus 71,475. Counting all three turns, the splits used 25% fewer tokens. The direct conversations reported 61,301 cached tokens and the split conversations 8,956. At the rates in effect during the test the split conversations cost an estimated 42% more with those hits, or 18% less if every input token were priced at the regular rate. The measured request intervals totaled 91 seconds with workers and 60 seconds directly. The five other tasks stayed direct in both builds. Timing varied substantially even for similar requests. These few fixtures do not establish typical cost or latency.
+
+**Limits.** This round used 185 live requests and 514,549 tokens including the first-response probes. Only one of the 25 worker requests reported a cache hit. Each worker starts with a new conversation. Neither parent Resume nor another assignment restores the worker's transcript. The follow-ups required rereads and did not test a resumable worker. Revisit the choice if the workload favors short tasks, frequent cache hits or many questions about the same files.
+
+**Reliability.** The final changes after the live runs affect incomplete replies and same-reply file changes. A skipped move protects both endpoints from resets, and saving only a companion file cannot authorize moving the original. Interrupted replies retain usable reads and defer changes. Tested these branches offline. Replayed all 62 recorded responses from the nine complete runs with the selected instruction against the corrected runtime. Operations, answers, saved changes, Undo and usage agreed. This replay checks the runtime with fixed answers. It cannot measure a new model decision.

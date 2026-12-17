@@ -26,17 +26,22 @@ function fixture(replies, options = {}) {
       if (e.type === "approval") setImmediate(() => engine.decide(e.id, { decision: options.onApproval?.() || "decline" }));
     },
     client: { async reply(req) {
+      if (options.summarize && (!req.tools || String(req.messages.at(-1)?.content).includes(TEXTS.compaction))) return options.summarize();
       requests.push(req);
       options.onReply?.(settings);
       const calls = (replies.shift() || []).map(({ tool, ...args }, i) => ({
         name: tool || "delegate", arguments: JSON.stringify(args), id: "step-" + requests.length + "-" + i,
       }));
       return { content: calls.length ? "" : "Finished", calls, usage: options.usage?.shift(),
-        finishReason: calls.length ? (options.cut ? "length" : options.finish || "tool_calls") : "stop" };
+        finishReason: calls.length ? (options.cut ? "length" : options.finish || "tool_calls") : options.finalReason || "stop" };
     } },
     host: {
       save: async () => {}, needsApproval: (name, args) => name === "edit_file" && args.path === "guarded.js" ? "protected" : null,
-      systemPrompt: async c => systemPrompt({ workspace: "fixture", allowDelegate: offersDelegation(c, settings) }),
+      systemPrompt: async c => {
+        options.onSystem?.(c);
+        return systemPrompt({ workspace: "fixture", allowDelegate: offersDelegation(c, settings) });
+      },
+      changePaths: options.changePaths,
       resolveScope: paths => paths.includes("protected") ? { error: SUBAGENT.needsParentApproval("protected", "rules") } : paths.map(p => {
         if (p === "blocked") throw Error("outside");
         return p === "alias" ? "a.js" : p;
@@ -461,6 +466,32 @@ test("Resume refreshes an unmarked prefix after reloading a tool result", async 
   assert.deepEqual(errors, []);
 });
 
+for (const readOnly of [false, true]) {
+  test("Resume replaces a saved revision 1 worker rule exactly once, readOnly=" + readOnly, async () => {
+    const { chat, engine, settings, requests, errors } = fixture([[read], [], [], []], { settings: { readOnly, cacheDiscount: "on" } });
+    await engine.ask(chat, "Inspect");
+    const saved = JSON.parse(JSON.stringify(chat));
+    assert.equal(saved.messages.pop().role, "assistant");
+    assert.equal(saved.messages.at(-1).role, "tool");
+    const current = saved.cachePrefix.system;
+    saved.cachePrefix.workerRules = 1;
+    saved.cachePrefix.system = "Obsolete worker instructions";
+    saved.cachePrefix.liveText = current;
+    assert.equal(pinnedPrefixOf(saved, "", settings).pinned, false);
+    assert.equal(saved.cachePrefix.workerRules, 1);
+    await engine.resume(saved);
+    assert.equal(requests[2].messages[0].content, current);
+    assert.equal(offered(requests[2]), true);
+    const next = JSON.parse(JSON.stringify(saved));
+    assert.equal(pinnedPrefixOf(next, "", settings).pinned, true);
+    const prefix = next.cachePrefix;
+    await engine.ask(next, "Next task");
+    assert.equal(next.cachePrefix, prefix);
+    assert.equal(requests[3].messages[0].content, current);
+    assert.deepEqual(errors, []);
+  });
+}
+
 test("A saved prefix without workers stays usable until the task can use them again", async () => {
   const { chat, engine, settings, requests, errors } = fixture([[], [], []], { settings: { cacheDiscount: "on" } });
   await engine.ask(chat, "Read it", { direct: true });
@@ -579,3 +610,356 @@ for (const cacheDiscount of ["off", "on"]) {
     assert.deepEqual(errors, []);
   });
 }
+
+const publish = { tool: "move_item", from: "a.js", to: "live.js" };
+const write = (/** @type {string} */ path) => ({ tool: "write_file", path, content: "replacement" });
+
+for (const size of [27000, 27001]) {
+  test("A move waits for both editing jobs to fit, size " + size, async () => {
+    const { engine, chat, runs, errors } = fixture([[read, edit, other, publish]], {
+      handle: (/** @type {string} */ name, /** @type {any} */ args) => ({
+        output: name === "read_file" ? "x".repeat(size) : "ok", summary: "done",
+        ...(name === "delegate" ? { changes: [{ path: args.paths[0] }] } : {}),
+      }),
+    });
+    chat.tokenRatio = 2;
+    await engine.ask(chat, "Prepare both files before moving");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.map(r => r.name), size === 27000
+      ? ["read_file", "delegate", "delegate", "move_item"] : ["read_file"]);
+    const results = chat.messages.filter(m => m.role === "tool");
+    assert.equal(results.length, 4);
+    if (size > 27000) assert.equal(results[3].content, TEXTS.notRun);
+  });
+}
+
+for (const problem of ["refused", "failed", "partial"]) {
+  test("An editor that was " + problem + " blocks dependent changes and preserves independent ones", async () => {
+    const first = { ...edit, paths: ["a.js", "src"] };
+    const group = problem === "refused" ? [first] : [first, other];
+    const { engine, chat, runs, errors } = fixture([[
+      ...group, write("alias"), { tool: "edit_file", path: "src/child.js", old_text: "a", new_text: "b" },
+      write("different.js"), publish, { tool: "remove_item", path: "src" }, read,
+    ], [publish]], {
+      handle: (/** @type {string} */ name, /** @type {any} */ args) => {
+        const affected = name === "delegate" && args.paths.includes("src");
+        return { output: "result", summary: "done", failed: affected && problem === "failed", partial: affected && problem === "partial" };
+      },
+    });
+    await engine.ask(chat, "Prepare then publish");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.filter(r => r.name !== "delegate").map(r => r.path || r.name), ["different.js", read.path, "move_item"]);
+    const results = chat.messages.filter(m => m.role === "tool").slice(group.length);
+    assert.deepEqual(results.map(m => !!m.meta?.failed), [true, true, false, true, true, false, false]);
+  });
+}
+
+test("A failed editor also blocks a later group that needs its file", async () => {
+  const next = { ...edit, task: "Publish the new contents", paths: ["alias"] };
+  const { engine, chat, runs, errors } = fixture([[edit, other, read, next, { ...other, paths: ["temp"] }]], {
+    handle: (/** @type {string} */ name) => ({ output: "result", summary: "done", failed: name === "delegate" }),
+  });
+  await engine.ask(chat, "Prepare then publish");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.name), ["delegate", "delegate", "read_file"]);
+});
+
+test("A failed scout has no edit dependencies", async () => {
+  const { engine, chat, runs } = fixture([[a, write("a.js"), publish]]);
+  await engine.ask(chat, "Make the change");
+  assert.deepEqual(runs.map(r => r.name), ["write_file", "move_item"]);
+});
+
+for (const cacheDiscount of ["on", "off"]) {
+  test("Relaxing read-only during a request grants no new edits to that reply, cache " + cacheDiscount, async () => {
+    const { engine, chat, settings, requests, runs, errors } = fixture([
+      [edit, other, write("c.js"), publish], [edit, other], [],
+    ], {
+      settings: { cacheDiscount, readOnly: true },
+      onReply: (/** @type {any} */ current) => { current.readOnly = false; },
+    });
+    await engine.ask(chat, "Look first");
+    assert.deepEqual(errors, []);
+    assert.equal(settings.readOnly, false);
+    const tool = requests[0].tools.find((/** @type {any} */ t) => t.function.name === "delegate").function;
+    assert.equal(tool.parameters.properties.mode, undefined);
+    assert.doesNotMatch(tool.description, /edits|changes/);
+    assert.deepEqual(runs.map(r => r.name), ["delegate", "delegate"]);
+    const results = chat.messages.filter(m => m.role === "tool");
+    assert.equal(results.length, 6);
+    assert.ok(results.slice(0, 4).every(m => m.content === TEXTS.readOnly));
+    assert.ok(results.slice(4).every(m => !m.meta?.failed));
+    assert.equal(allowsDelegation(chat, settings), true);
+  });
+
+  for (const turn of [false, true]) {
+    test("Repeated read-only editor requests pause without disabling scouts, cache " + cacheDiscount + ", turn " + turn, async () => {
+      const { engine, chat, settings, requests, runs, errors } = fixture([
+        [edit, other], [edit, other], [edit, other], [edit, other], pair, [],
+      ], { settings: { cacheDiscount, readOnly: !turn } });
+      await engine.ask(chat, "Look first", { readOnlyTurn: turn });
+      assert.equal(requests.length, 4);
+      assert.equal(runs.length, 0);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /unavailable workers/);
+      assert.equal(allowsDelegation(chat, settings), true);
+      await engine.resume(chat);
+      assert.deepEqual(runs.map(r => r.task), [a.task, b.task]);
+      assert.equal(errors.length, 1);
+    });
+  }
+}
+
+test("A message while editing skips unstarted jobs and the dependent move", async () => {
+  const { engine, chat, runs, errors } = fixture([
+    [edit, other, { ...other, paths: ["c.js"] }, { ...other, paths: ["d.js"] }, publish], pair,
+  ], {
+    handle: () => {
+      if (runs.length === 1) engine.steer("Pause the other changes");
+      return { output: "done", summary: "done" };
+    },
+  });
+  await engine.ask(chat, "Prepare and publish");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.paths || r.task), [edit.paths, a.task, b.task]);
+  assert.equal(chat.messages.filter(m => m.meta?.steer === "Pause the other changes").length, 1);
+});
+
+for (const finish of ["length", "max_tokens", "error", "truncated", "content_filter", "safety"]) {
+  test("An interrupted tool reply does not launch workers or change files: " + finish, async () => {
+    const { engine, chat, runs, errors } = fixture([[edit, other, write("d.js"), publish]], { finish });
+    await engine.ask(chat, "Update");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs, []);
+    const results = chat.messages.filter(m => m.role === "tool");
+    assert.equal(results.length, 4);
+    assert.ok(results.every(m => m.meta?.failed));
+  });
+}
+
+test("A saved rule upgrade keeps the compaction threshold of a warm epoch", async () => {
+  const { engine, chat, settings, errors } = fixture([[], []], {
+    settings: { cacheDiscount: "on", compactAt: 225000, promptCaching: "auto" },
+  });
+  await engine.ask(chat, "First");
+  const saved = JSON.parse(JSON.stringify(chat));
+  saved.cachePrefix.workerRules = 1;
+  settings.cacheDiscount = "off";
+  settings.compactAt = 100000;
+  await engine.ask(saved, "Next task");
+  assert.deepEqual(errors, []);
+  assert.equal(saved.cachePrefix.compactAt, 225000);
+});
+
+for (const why of ["old", "readOnly", "docs"]) {
+  test("A closed task does not offer workers when its prefix must be rebuilt: " + why, async () => {
+    const { engine, chat, settings, runs, requests, errors } = fixture([[a], [], pair, [], pair], {
+      settings: { cacheDiscount: "on", hasDocs: false },
+    });
+    await engine.ask(chat, "One question");
+    assert.equal(offered(requests[1]), true);
+    const saved = JSON.parse(JSON.stringify(chat));
+    if (why === "old") saved.cachePrefix.workerRules = 1;
+    if (why === "readOnly") settings.readOnly = true;
+    if (why === "docs") settings.hasDocs = true;
+    assert.equal(pinnedPrefixOf(saved, "", settings).pinned, false);
+    await engine.resume(saved);
+    assert.equal(offered(requests[2]), false);
+    assert.doesNotMatch(requests[2].messages[0].content, /parallel delegate/);
+    assert.equal(runs.length, 0);
+    await engine.ask(saved, "Two tasks");
+    assert.equal(offered(requests[4]), true);
+    assert.equal(runs.length, 2);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const paths of [["protected"], [], ["blocked"]]) {
+  for (const at of [0, 1, 2]) {
+    test("A refused editor preserves independent work at position " + at + " with " + JSON.stringify(paths), async () => {
+      const jobs = [edit, other];
+      jobs.splice(at, 0, { ...edit, paths });
+      const guarded = { tool: "edit_file", path: "guarded.js", old_text: "a", new_text: "b" };
+      let approvals = 0;
+      const { chat, engine, runs, errors } = fixture([[...jobs, guarded, read, { ...edit, paths: ["x"] }, { ...other, paths: ["y"] }]], {
+        onApproval() { approvals++; return "allow"; },
+      });
+      await engine.ask(chat, "Make the independent changes");
+      assert.deepEqual(errors, []);
+      assert.equal(approvals, 1);
+      assert.deepEqual(runs.map(r => r.paths || r.path), [edit.paths, other.paths, "guarded.js", read.path, ["x"], ["y"]]);
+      const refused = chat.messages.filter(m => m.role === "tool")[at];
+      assert.ok(refused.meta?.failed);
+      if (paths.includes("protected")) assert.equal(refused.content, SUBAGENT.needsParentApproval("protected", "rules"));
+      if (!paths.length) assert.equal(refused.content, SUBAGENT.needsPaths);
+    });
+  }
+}
+
+for (const path of ["a.js", "alias", "src/child.js", "elsewhere", ""]) {
+  test("Workers respect an earlier failed direct change to " + JSON.stringify(path), async () => {
+    const target = { ...edit, paths: ["a.js", "src"] };
+    const { engine, chat, runs, errors } = fixture([[write(path), target, other, publish]], {
+      handle: (/** @type {string} */ name) => ({ output: "miss", summary: "miss", failed: name === "write_file" }),
+    });
+    await engine.ask(chat, "Build on the first change");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.filter(r => r.name === "delegate").map(r => r.paths), path === "elsewhere" ? [target.paths, other.paths] : []);
+    assert.ok(!runs.some(r => r.name === "move_item"));
+  });
+}
+
+test("A protected assignment preserves its reason, blocks its alias and permits a disjoint manual change", async () => {
+  const { engine, chat, runs, errors } = fixture([[edit, other, read, { ...edit, paths: ["protected"] }, write("same"), write("third.js")]], {
+    changePaths: (/** @type {string[]} */ paths) => paths.flatMap(p => [p, p === "same" ? "protected" : p]),
+    handle: (/** @type {string} */ name) => ({ output: "miss", summary: "miss", failed: name === "delegate" }),
+  });
+  await engine.ask(chat, "Make changes");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.path || r.name), ["delegate", "delegate", read.path, "third.js"]);
+  const results = chat.messages.filter(m => m.role === "tool");
+  assert.equal(results[3].content, SUBAGENT.needsParentApproval("protected", "rules"));
+  assert.ok(results[4].meta?.failed);
+});
+
+for (const saved of [false, true]) {
+  test("Moving a worker's file requires evidence of a save in that reply, saved " + saved, async () => {
+    const { engine, chat, runs, errors } = fixture([[edit, other, publish, write("alias"), write("third.js")]], {
+      handle: (/** @type {string} */ name, /** @type {any} */ args) => ({
+        output: "Done", summary: "Done",
+        changes: name === "delegate" && (saved || args.paths[0] === "b.js") ? [{ path: args.paths[0] }] : [],
+      }),
+    });
+    await engine.ask(chat, "Do the edits then move");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.slice(2).map(r => r.path || r.name), saved ? ["move_item", "alias", "third.js"] : ["third.js"]);
+  });
+}
+
+for (const finish of ["end_turn", "tool_use", "tool_call", "eos_token", "stop_sequence", "eos", "STOP"]) {
+  test("A complete reply can use workers and change a file with " + finish, async () => {
+    const { engine, chat, runs, errors } = fixture([[...pair, write("d.js"), publish]], { finish });
+    await engine.ask(chat, "Update");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.map(r => r.name), ["delegate", "delegate", "write_file", "move_item"]);
+  });
+}
+
+test("Compaction on Resume drops both the old worker rule and the tool from a closed task", async () => {
+  let arm = false, summaries = 0;
+  const { engine, chat, requests, errors } = fixture([[read], [], [a], [], [read], []], {
+    settings: { compactAt: 30000, cacheDiscount: "on" },
+    handle: () => ({ output: "x".repeat(60000), summary: "big" }),
+    onSystem: (/** @type {any} */ c) => { if (arm) { c.tokenRatio = 2.5; arm = false; } },
+    summarize() { summaries++; return { content: "Earlier work", calls: [], finishReason: "stop" }; },
+  });
+  await engine.ask(chat, "Old");
+  await engine.ask(chat, "One question");
+  assert.ok(chat.messages.filter(m => m.role === "user").at(-1).meta.workersClosed);
+  assert.ok(offered(requests.at(-1)));
+  const before = requests.length;
+  arm = true;
+  await engine.resume(chat);
+  assert.deepEqual(errors, []);
+  assert.equal(summaries, 1);
+  assert.ok(chat.compaction?.through);
+  assert.ok(requests.length > before);
+  for (const req of requests.slice(before)) {
+    assert.ok(!offered(req));
+    assert.equal(req.messages[0].content, systemPrompt({ workspace: "fixture", allowDelegate: false }));
+  }
+});
+
+test("An editor saving a companion file cannot authorize a move of the original", async () => {
+  for (const updated of [true, false]) {
+    const { engine, chat, runs, errors } = fixture([[edit, other, { ...publish, from: "alias" }, { tool: "remove_item", path: "a.js" }], [publish]], {
+      handle: (/** @type {string} */ name, /** @type {any} */ args) => ({
+        output: "Finished", summary: "Finished",
+        changes: name === "delegate" ? args.paths.filter((/** @type {string} */ path) => path !== "a.js" || updated)
+          .map((/** @type {string} */ path) => ({ path })) : [],
+      }),
+    });
+    await engine.ask(chat, "Update before moving");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.slice(2).map(r => r.name), updated ? ["move_item", "remove_item", "move_item"] : ["move_item"]);
+    assert.equal(runs.at(-1).from, "a.js");
+  }
+});
+
+test("A move outside a successful worker's scope remains independent", async () => {
+  const { engine, chat, runs, errors } = fixture([[edit, other, { ...publish, from: "free.js" }]], {
+    handle: (/** @type {string} */ name, /** @type {any} */ args) => ({
+      output: "ok", summary: "done", ...(name === "delegate" ? { changes: [{ path: args.paths[0] }] } : {}),
+    }),
+  });
+  await engine.ask(chat, "Update and move the unrelated file");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.name), ["delegate", "delegate", "move_item"]);
+});
+
+test("A filtered main reply reports the interruption without calling it a worker reply", async () => {
+  const { engine, chat, errors } = fixture([[]], { finalReason: "content_filter" });
+  await engine.ask(chat, "Inspect");
+  assert.deepEqual(errors, [TEXTS.interrupted]);
+});
+
+for (const saved of [true, false]) {
+  test("A skipped move protects both endpoints from resets in the same reply, saved " + saved, async () => {
+    const files = new Map([["a.js", "original"], ["b.js", "original"]]);
+    const { engine, chat, errors, runs } = fixture([[
+      edit, other, publish, write("alias"), write("live.js"), write("independent.js"),
+    ]], {
+      handle: (/** @type {string} */ name, /** @type {any} */ args) => {
+        const changes = [];
+        if (name === "delegate") {
+          for (const path of args.paths) {
+            if (!saved && path === "a.js") continue;
+            files.set(path, "migrated");
+            changes.push({ path });
+          }
+        } else if (name === "move_item") {
+          files.set(args.to, files.get(args.from) || "");
+          files.delete(args.from);
+        } else files.set(args.path === "alias" ? "a.js" : args.path, "reset");
+        return { output: "ok", summary: "done", changes };
+      },
+    });
+    await engine.ask(chat, "Rotate files");
+    assert.deepEqual(errors, []);
+    assert.equal(files.get("a.js"), saved ? "reset" : "original");
+    assert.equal(files.get("live.js"), saved ? "reset" : undefined);
+    assert.equal(files.get("test.js"), "migrated");
+    assert.equal(files.get("independent.js"), "reset");
+    assert.deepEqual(runs.slice(2).map(r => r.name), saved
+      ? ["move_item", "write_file", "write_file", "write_file"] : ["write_file"]);
+  });
+}
+
+for (const target of ["alias", "live.js", "live.js/nested", "independent.js"]) {
+  test("A skipped move also protects paths from a subsequent group of editors at " + target, async () => {
+    const { engine, chat, errors, runs } = fixture([[
+      edit, other, publish, { ...edit, paths: [target], task: "Reset" }, { ...other, paths: ["new.js"] },
+    ]], {
+      handle: (/** @type {string} */ name, /** @type {any} */ args) => ({
+        output: "done", summary: "done", changes: name === "delegate" ? [{ path: args.paths.at(-1) }] : [],
+      }),
+    });
+    await engine.ask(chat, "Migrate before resetting");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runs.map(r => r.paths), target === "independent.js"
+      ? [edit.paths, other.paths, [target], ["new.js"]] : [edit.paths, other.paths]);
+  });
+}
+
+test("A skipped removal cannot be followed by a write into the removed directory", async () => {
+  const { engine, chat, runs, errors } = fixture([[
+    { ...edit, paths: ["src"] }, other, { tool: "remove_item", path: "src" }, write("src/config.js"), write("src2/file.js"),
+  ]], {
+    handle: (/** @type {string} */ name, /** @type {any} */ args) => ({
+      output: "done", summary: "done", changes: name === "delegate" ? [{ path: args.paths[0] === "src" ? "src/a.js" : "b.js" }] : [],
+    }),
+  });
+  await engine.ask(chat, "Record the update before replacing the folder");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(runs.map(r => r.name === "delegate" ? r.name : r.path), ["delegate", "delegate", "src2/file.js"]);
+});

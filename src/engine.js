@@ -17,6 +17,7 @@ const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
+const { normalizeLockPath } = require("./runs.js");
 const { automaticWorkers, scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
 
 /** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"). @param {string} name @param {any} args */
@@ -31,6 +32,8 @@ const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, vi
 
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
 const MAX_REPAIRS = 2;
+// Refresh a saved worker instruction once, including mid-turn Resume.
+const WORKER_RULES = 2;
 
 const CHARS_PER_TOKEN = 4;
 /** Within the chat, earlier turns' newest results stay whole up to about this many tokens… */
@@ -88,8 +91,6 @@ const GROUPED = new Set(["edit_file", "write_file"]);
 
 /** A reply that read this many different files (and changed nothing) gets the cue to group the changes that follow. */
 const GROUP_CUE_FILES = 3;
-/** In a batch's failed files: a change refused whose file can't be told, so any later change may have been built on it. */
-const ANY_FILE = "\u0000any";
 /** Shown (not sent to the model) when a reply's text reached the output limit: Resume carries on. */
 const CUT_AT_LIMIT = "The reply reached the model's output limit before it ended. Resume asks it to carry on from there.";
 const WRAP_UP_ROUNDS = 3;
@@ -130,9 +131,10 @@ function estimate(text) {
  *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
  *   reviewSystem?(chat: Chat): Promise<string>,
  *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
+ *   changePaths?(paths: string[]): string[],
  *   resolveScope?(paths: string[]): string[] | {error: string},
  *   approvalStamp?(name: string, args: any): string,
- *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
+ *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, mayStartWorker?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   save(chat: Chat): Promise<void>,
@@ -505,7 +507,8 @@ class Engine {
       /** @type {Stored} */
       let assistant;
       let unread = "";
-      let offeredWorkers = false;
+      let offeredWorkers = false, offeredWrites = !settings.readOnly;
+      let interrupted = false;
       const assistLane = laneOf(model, settings) === "assist";
       if (assistLane) {
         // The Assist lane: plain text, the gateway's session, tool requests written in the reply (assist.js).
@@ -521,8 +524,8 @@ class Engine {
           if (carried || !cutOffPartway(chat, error, signal)) throw error;
           carried = true;
           this.emit({ type: "retrying", chat: chat.id, why: /** @type {any} */ (error).message, carriedOn: true });
-          // The requests that arrived whole run, and the model is told the rest didn't arrive (asked to carry on, it
-          // wrote them again, or took them for done). With none, it's asked to carry on.
+          // Reads that arrived whole run. Changes wait for a complete reply. The model learns which requests
+          // ran and which were skipped. With no whole requests it is asked to carry on.
           step = partwayStep(chat);
           if (!step) {
             chat.messages.push({ role: "user", content: `${timeNote(this.now())}
@@ -537,6 +540,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         repairs = 0; // the allowance of asking again is for each request, not the whole turn
         ({ reply, assistant } = step);
         unread = step.unread || "";
+        interrupted = reply.finishReason === "length" || !!assistant.meta?.incomplete;
       } else {
         // Before every step, not just a new message, so a long task can't run far past the limit. Only
         // earlier turns are summarised: this one's calls carry thought signatures some models check.
@@ -545,6 +549,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const lastMsg = chat.messages[chat.messages.length - 1];
         const needsLive = !pinnedPrefixOf(chat, "", settings).pinned
           || (lastMsg?.role === "user" && !lastMsg?.meta?.systemUpdate);
+        const workersBeforeCompaction = offersDelegation(chat, settings);
         /** @type {string | null} */
         let liveSystem = needsLive ? await this.host.systemPrompt(chat) : null;
         /** @type {{messages?: any[], system?: string, cacheDiscount?: string | null}} */
@@ -555,13 +560,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const ec = epochCacheSettings(chat, settings);
         const cacheOpts = { cacheDiscount: ec.cacheDiscount, lockFold: true };
         if (compactStatus !== "skipped") trim(chat, ec.compactAt, cacheOpts);
-        if (liveSystem === null && !pinnedPrefixOf(chat, "", settings).pinned) {
+        if ((liveSystem === null && !pinnedPrefixOf(chat, "", settings).pinned)
+          || workersBeforeCompaction !== offersDelegation(chat, settings)) {
           liveSystem = await this.host.systemPrompt(chat);
         }
         const prefix = this._resolvePrefix(chat, liveSystem ?? "", settings);
         if (prefix.changed) await this._save(chat);
         const { system, tools } = prefix;
         offeredWorkers = tools.some(tool => tool.function.name === "delegate");
+        offeredWrites = tools.some(tool => tool.function.name === "edit_file");
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
         const messages = compactStatus === "skipped" && !prefix.changed && reuse.messages
@@ -583,8 +590,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
           finish: reply.finishReason || "", calls: reply.calls.length });
-        if (settings.isSubagent && reply.finishReason === "content_filter") throw new Error(SUBAGENT.filtered);
-        if (reply.finishReason === "content_filter") this.coordinationGrant = null;
+        const reason = replyEnd(reply.finishReason);
+        if (reason === "length") reply = { ...reply, finishReason: "length" };
+        interrupted = !!reason;
+        if (interrupted) this.coordinationGrant = null;
+        if (interrupted && reason !== "length" && (settings.isSubagent || !reply.calls.length)) {
+          throw new Error(settings.isSubagent && reason === "content_filter" ? SUBAGENT.filtered : TEXTS.interrupted);
+        }
         assistant = { role: "assistant", content: reply.content };
         if (reply.calls.length) {
           const used = new Set(chat.messages.flatMap((m) => (m.tool_calls || []).map((/** @type {any} */ c) => c.id)));
@@ -634,8 +646,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         return;
       }
       const firstResult = chat.messages.length;
-      const workerRefusal = await this._batch(chat, assistant, reply.finishReason === "length", maxRounds - rounds, signal, unread,
-        offeredWorkers && reply.finishReason !== "content_filter");
+      const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
+        offeredWorkers && !interrupted, offeredWrites);
       if (signal.aborted) throw new Cancelled();
       refusedWorkers = workerRefusal && !this.steers.length ? refusedWorkers + 1 : 0;
       if (refusedWorkers === WORKER_REFUSAL_LIMIT - 1 && offeredWorkers) {
@@ -721,10 +733,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const completion = Math.max(reply.usage?.completion_tokens || 0, estimate(reply.content));
     u.assistContext = prompt + completion;
     this._spend(chat, { prompt_tokens: prompt, completion_tokens: completion }, reply.credits, true);
+    const reason = replyEnd(reply.finishReason);
+    if (reason === "length") reply = { ...reply, finishReason: "length" };
+    if (reason && reason !== "length") throw new Error(settings.isSubagent && reason === "content_filter" ? SUBAGENT.filtered : TEXTS.interrupted);
     const parsed = parseReply(reply.content, { cutOff: reply.finishReason === "length" });
     this.emit({ type: "reply", chat: chat.id, model, ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
       completion: reply.usage?.completion_tokens || 0, finish: reply.finishReason || "", calls: parsed.calls.length });
-    if (settings.isSubagent && reply.finishReason === "content_filter") throw new Error(SUBAGENT.filtered);
     /** @type {Stored} */
     const assistant = { role: "assistant", content: parsed.visible, meta: { lane: "assist", raw: reply.content } };
     if (parsed.calls.length) assistant.tool_calls = assistCalls(chat, parsed.calls);
@@ -746,8 +760,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const unread = parsed.calls.length && parsed.problem
       ? ASSIST.unread(reply.finishReason === "length" ? "your reply was cut off at the length limit before it ended" : parsed.problem, parsed.after) : "";
     // "length" only for a reply with no requests: words cut at the output limit (_loop ends the turn with Resume).
-    const finishReason = !parsed.calls.length && reply.finishReason === "length" ? "length" : "";
-    return { reply: { content: parsed.visible, calls: assistant.tool_calls || [], finishReason, usage: reply.usage }, assistant, unread };
+    return { reply: { content: parsed.visible, calls: assistant.tool_calls || [], finishReason: reason, usage: reply.usage }, assistant, unread };
   }
 
   /**
@@ -755,9 +768,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {Chat} chat @param {Stored} assistant @param {boolean} cutOff @param {number} roundsLeft @param {AbortSignal} signal
    * @param {string} [unread] an Assist reply's requests after these that couldn't be used, as the model is told it
    * @param {boolean} [offeredWorkers] tool availability in the actual outbound request
-   * @returns {Promise<boolean>} only unavailable workers were requested for a task restricted to direct work
+   * @param {boolean} [offeredWrites] whether this request allowed changes when it left the host
+   * @returns {Promise<boolean>} only unavailable workers were requested
    */
-  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false) {
+  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false, offeredWrites = false) {
     const calls = assistant.tool_calls || [];
     const failure = new AbortController();
     /** @type {Error | null} */
@@ -767,12 +781,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const seen = new Set();
     /** @type {string | null} why the rest won't run */
     let skip = null;
-    // Files a change to which failed in this reply. A later change to the same file is skipped (it was written for
-    // the file as the failed one would have left it), and so is any move or removal (never done on the strength of a
-    // change that didn't happen). Changes to other files go ahead: stopping them all meant a miss at edit 3 of 20
-    // had the other 17 written out again, and on the Tool lane sent again with every step after.
-    /** @type {Set<string>} */
-    const failedFiles = new Set();
+    // Keep unrelated edits available when one change in a batch fails.
+    const dependencies = editDependencies(this.host);
     /** @type {Stored[]} */
     const added = [];
     let batchDirty = false;
@@ -796,7 +806,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const proposing = calls.some((c) => c.function.name === "delegate");
     const coordinated = proposing && chat.messages[taskStart(chat)]?.meta?.coordinated;
     const grant = this.coordinationGrant;
-    const groupPlan = coordinated && offeredWorkers && grant && this.host.editScope && !assistLane && !settings.readOnly
+    const groupPlan = coordinated && offeredWorkers && offeredWrites && grant && this.host.editScope && !assistLane && !settings.readOnly
       && !cutOff && !signal.aborted && !this.steers.length && this._allowDelegate(chat) && !this._turnReadOnly(chat)
       && modelOf(chat, settings) === grant.model && (!settings.modelAllowed || settings.modelAllowed(grant.model))
       && calls.every((_, i) => isEditDelegate(i))
@@ -829,13 +839,19 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       catch { return []; } // unresolved scopes conflict with everything
     };
     const denial = (/** @type {number} */ at) => scopeErrors.get(at) || SUBAGENT.disabled;
+    const eligibleScope = (/** @type {number} */ at) => {
+      const scope = scopeAt(at);
+      if (!scope.length || !dependencies.blocks(parsedAll[at].args.paths)) return scope;
+      scopeErrors.set(at, TEXTS.notRun);
+      return [];
+    };
     // Only a proposal reached in request order can authorize look-ahead.
     const scoutsOnly = proposing && calls.every((call, i) => call.function.name === "delegate" && !isEditDelegate(i));
     const automatic = proposing && !coordinated
       ? automaticWorkers(calls.slice(0, MAX_BATCH).map((call, i) =>
         call.function.name !== "delegate" || parsedAll[i].problem || cutOff || assistLane || signal.aborted
-          || (isEditDelegate(i) && (settings.readOnly || this._turnReadOnly(chat)))
-          ? null : parsedAll[i].args), scopeAt, scoutsOnly ? this.previousScouts : new Set(),
+          || (isEditDelegate(i) && (!offeredWrites || settings.readOnly || this._turnReadOnly(chat)))
+          ? null : parsedAll[i].args), eligibleScope, scoutsOnly ? this.previousScouts : new Set(),
         i => parsedAll[i].ignored?.length ? 2 + TEXTS.ignored("delegate", parsedAll[i].ignored).length : 0, denial) : null;
     this.previousScouts = new Set();
     let evaluatedProposal = false, attemptedWorker = false;
@@ -871,8 +887,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const parsed = parsedAll[at];
       if (!within[at] || parsed.problem) return false;
       if (name === "delegate") {
-        if (!offeredWorkers || !this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && automatic.decision.get(at) !== "run")) return false;
-        if (delegateMode(parsed.args) === "edit") return !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
+        if (this.steers.length || !offeredWorkers || !this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && automatic.decision.get(at) !== "run")) return false;
+        if (delegateMode(parsed.args) === "edit") return offeredWrites && !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
         return true;
       }
       return TOGETHER.has(name) && !this.host.needsApproval(name, parsed.args);
@@ -927,7 +943,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         let refused = false;
         if (signal.aborted) skip = TEXTS.notRunStopped;
         if (automatic && offeredWorkers && name === "delegate" && within[index] && !skip && this._allowDelegate(chat)
-          && !this.steers.length && !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args)) {
+          && !this.steers.length && (offeredWrites || !isEditDelegate(index)) && !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args)) {
           if (!ahead.has(index)) automatic.admit(index, batchLimit - batchChars);
           // Malformed calls never enter a group. A skipped call, unlike a
           // malformed one, says nothing about the value of the next proposal.
@@ -944,6 +960,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (!within[index]) {
           result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
+        } else if (cutOff && (name === "delegate" || !isReadOnlyCall(name, parsed.args)) && !parsed.problem) {
+          result = { output: TEXTS.interrupted, summary: "Not run (interrupted reply): " + label, failed: true };
+        } else if (name === "delegate" && this.steers.length) {
+          result = { output: SUBAGENT.queued, summary: "Not run (new message): " + label, failed: true };
         } else if (name === "delegate" && (!offeredWorkers || !this._allowDelegate(chat))) {
           result = { output: this.settings().isSubagent ? SUBAGENT.noRecursion : SUBAGENT.disabled, summary: "Not run: " + label, failed: true };
         } else if (name === "delegate" && coordinated && !groupPlan) {
@@ -960,7 +980,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           // A note Solder once put in old calls, sent back as the text of a change: never run (it went into a file once).
           result = { output: TEXTS.standInArgument, summary: "Not run: " + label, failed: true };
           refused = true;
-        } else if (this._readOnlyNow(name, parsed.args)) {
+        } else if (this._readOnlyNow(name, parsed.args)
+          || (!offeredWrites && Object.hasOwn(TOOLS, name) && !isReadOnlyCall(name, parsed.args))) {
           // Read-only mode: a change isn't run, even if the model asks for one it wasn't offered. Looked at now, for
           // each call: your organization can turn it on while an earlier call of this reply is still running.
           result = { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
@@ -976,11 +997,18 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             : { output: denial(index), summary: "Not run · continue directly", failed: true };
         } else if (seen.has(fingerprint(name, parsed.args))) {
           result = { output: TEXTS.repeat, summary: "Not run again: " + label, failed: true };
-        } else if (failedFiles.size && (name === "move_item" || name === "remove_item")) {
+        } else if ((name === "move_item" || name === "remove_item")
+          && dependencies.blocksMove(name === "move_item" ? parsed.args.from : parsed.args.path)) {
+          // A later reset may assume the original is now safely at its
+          // destination. Protect both paths until the next reply.
+          if (name === "move_item") {
+            dependencies.direct(parsed.args.from);
+            dependencies.direct(parsed.args.to);
+          } else dependencies.direct(parsed.args.path);
           result = { output: TEXTS.notRun, summary: "Not run: " + label, failed: true };
-        } else if ((name === "edit_file" || name === "write_file") && failedFiles.has(ANY_FILE)) {
+        } else if (GROUPED.has(name) && dependencies.blocksAll()) {
           result = { output: TEXTS.notRun, summary: "Not run: " + label, failed: true };
-        } else if ((name === "edit_file" || name === "write_file") && failedFiles.has(pathKey(parsed.args.path))) {
+        } else if (GROUPED.has(name) && dependencies.blocks([parsed.args.path])) {
           result = { output: TEXTS.notRunSameFile, summary: "Not run: " + label, failed: true };
         } else {
           seen.add(fingerprint(name, parsed.args));
@@ -1001,19 +1029,22 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             // A move or removal that failed stops everything after it. An edit or a write that failed stops only what
             // was built on it.
             if (name !== "edit_file" && name !== "write_file") skip = TEXTS.notRun;
-            else failedFiles.add(pathKey(parsed.args.path));
+            else dependencies.direct(parsed.args.path);
           }
           if (signal.aborted) skip = TEXTS.notRunStopped;
         }
         if (refused && Object.hasOwn(TOOLS, name) && !READ_ONLY.has(name) && !signal.aborted) {
           // As if it had run and failed: what was built on it is skipped (a reviewer found it went ahead). An edit or write
           // whose file can't be told (arguments that aren't JSON) stops every later change, as any file may be its.
-          if (name === "edit_file" || name === "write_file") failedFiles.add(pathKey(parsed.args.path) || ANY_FILE);
+          if (GROUPED.has(name)) dependencies.direct(parsed.args.path);
           else skip = TEXTS.notRun;
         }
         if (ahead.has(index) && parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
         // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
         reconcile(index, result);
+        if (isEditDelegate(index) && decision !== "duplicate" && !signal.aborted) {
+          dependencies.editor(parsed.args.paths, result);
+        }
         if (scoutsOnly && automatic?.decision.get(index) === "run" && !result.failed && !result.partial && !signal.aborted) {
           this.previousScouts.add(parsed.args.task.trim().replace(/\r\n/g, "\n"));
         }
@@ -1135,8 +1166,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     if (batchDirty) await this._save(chat);
     if (this.refusedGroups >= 2) throw new Error("Two delegate batches could not run. This turn allows one coordination proposal. Inspect any changes and continue directly without /coordinate.");
-    return !!automatic && !cutOff && !attemptedWorker && !last?.meta?.steer && !this._allowDelegate(chat)
-      && calls.every(call => call.function.name === "delegate");
+    const editorsUnavailable = !offeredWrites || this.settings().readOnly || this._turnReadOnly(chat);
+    return !!automatic && !cutOff && !attemptedWorker && !last?.meta?.steer
+      && calls.every(call => call.function.name === "delegate")
+      && (!this._allowDelegate(chat) || (editorsUnavailable && calls.every((_, i) => isEditDelegate(i))));
   }
 
   /**
@@ -1248,7 +1281,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const began = Date.now();
     let result;
     try {
-      const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, onChange, exactScope });
+      const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, onChange, exactScope,
+        mayStartWorker: () => !this.steers.length });
       // Stop ends the wait for a read-only call at once; mutating calls (including edit subagents) finish unwinding so Undo keeps every backup.
       result = name !== "delegate" && isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;
       if (result === STOPPED) result = { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
@@ -1414,16 +1448,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     const epoch = chat.compaction ? chat.compaction.through : 0;
     const p = c.cachePrefix;
-    const pinnedAllowDelegate = p?.allowDelegate !== undefined ? !!p.allowDelegate : false;
-    const valid = !!p && typeof p.system === "string"
-      && p.epoch === epoch
-      && p.readOnly === liveReadOnly
-      && pinnedAllowDelegate === liveAllowDelegate && (!liveAllowDelegate || p.workerRules === 1)
-      && !(liveHasDocs && !p.hasDocs)
-      && chat.messages.length > epoch;
-    if (!valid) {
-      // A cached pre-change prompt can still require workers for routine reads. Replace it once.
-      c.cachePrefix = { epoch, workerRules: 1, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, system: liveSystem, liveHash: hashText(liveSystem), compactAt: settings.compactAt };
+    if (!canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate)) {
+      c.cachePrefix = { epoch, workerRules: WORKER_RULES, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, system: liveSystem, liveHash: hashText(liveSystem), compactAt: ec.compactAt };
       return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), changed: true };
     }
     let changed = false;
@@ -1439,7 +1465,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         changed = true;
       }
     }
-    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, pinnedAllowDelegate), changed };
+    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, liveAllowDelegate), changed };
   }
 
   /**
@@ -2041,6 +2067,80 @@ function argumentsOf(call) {
   try { const args = JSON.parse(call.function?.arguments || "{}"); return args && typeof args === "object" ? args : {}; } catch { return {}; }
 }
 
+/** Gateways spell an ordinary end or a length limit several ways. A partial
+ * answer cannot authorize changes or complete a worker's assignment.
+ * @param {unknown} value */
+function replyEnd(value) {
+  const reason = String(value || "").trim().toLowerCase();
+  if (["length", "max_tokens", "max_output_tokens", "truncated"].includes(reason)) return "length";
+  if (["", "stop", "tool_calls", "tool_call", "function_call", "end_turn", "tool_use", "stop_sequence",
+    "eos_token", "eos", "completed", "complete", "end_of_sequence"].includes(reason)) return "";
+  return reason;
+}
+
+/**
+ * A later change in the same reply can assume an earlier edit already happened.
+ * Compare both the requested names and resolved paths. Scope admission can fail
+ * on a protected file without making that file overlap every other target.
+ * @param {Host} host
+ */
+function editDependencies(host) {
+  /** @param {string[]} paths */
+  const identify = paths => {
+    const names = paths.filter(p => typeof p === "string" && p.trim());
+    try {
+      const resolved = host.changePaths ? host.changePaths(names) : host.resolveScope?.(names);
+      if (Array.isArray(resolved) && resolved.length) return { names, resolved };
+    } catch { /* compare the names if the host cannot resolve them */ }
+    return { names, resolved: null };
+  };
+  /** @type {ReturnType<typeof identify>[]} */
+  const failed = [];
+  /** @type {{scope: ReturnType<typeof identify>, saved: string[]}[]} */
+  const completed = [];
+  /** @param {ReturnType<typeof identify>} a @param {ReturnType<typeof identify>} b */
+  const overlaps = (a, b) => a.resolved && b.resolved
+    ? scopesOverlap(a.resolved, b.resolved) : scopesOverlap(a.names, b.names);
+  let unknown = false, failedEdit = false;
+  return {
+    /** A direct edit with no usable path could have targeted any file. */
+    direct(/** @type {string} */ path) {
+      failedEdit = true;
+      if (!pathKey(path)) unknown = true;
+      else failed.push(identify([path]));
+    },
+    /** An editor refused before it had a scope cannot have modified a file.
+     * A successful report alone is not evidence of a save. */
+    editor(/** @type {any} */ paths, /** @type {ToolResult} */ result) {
+      const scope = identify(Array.isArray(paths) ? paths : []);
+      if (scope.names.length && !result.failed && !result.partial) {
+        const saved = (result.changes || [result.change]).map(c => c?.path).filter(p => typeof p === "string" && p.trim());
+        if (saved.length) { completed.push({ scope, saved }); return; }
+      }
+      failedEdit = true;
+      if (scope.names.length) failed.push(scope);
+    },
+    // Saving one file in a worker's assignment cannot validate moving or
+    // deleting another. Leave that decision to the next reply.
+    blocksMove(/** @type {string} */ source) {
+      if (failedEdit || !completed.length) return failedEdit;
+      const target = identify([source]);
+      return completed.some(({ scope, saved }) => {
+        if (!overlaps(scope, target)) return false;
+        const paths = identify(saved);
+        const keys = new Set((paths.resolved || paths.names).map(normalizeLockPath));
+        return !(target.resolved || target.names).some(p => keys.has(normalizeLockPath(p)));
+      });
+    },
+    blocksAll: () => unknown,
+    blocks(/** @type {string[]} */ paths) {
+      if (unknown || !failed.length) return unknown;
+      const current = identify(paths);
+      return failed.some(previous => overlaps(previous, current));
+    },
+  };
+}
+
 /** A path as given, for comparing two calls' (slashes and case aside). @param {unknown} given */
 function pathKey(given) {
   return typeof given === "string" ? given.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase() : "";
@@ -2137,7 +2237,7 @@ function offersDelegation(chat, settings) {
   const meta = chat?.messages?.length ? chat.messages[taskStart(chat)]?.meta : null;
   const prefix = /** @type {any} */ (chat)?.cachePrefix;
   return !!meta?.workersClosed && !meta.direct && !meta.hideWorkers && allowsDelegation(undefined, settings)
-    && !!prefix?.allowDelegate && prefix.epoch === (chat.compaction?.through ?? 0)
+    && canReusePrefix(chat, prefix, !!settings?.readOnly, settings?.hasDocs !== false, true)
     && epochCacheSettings(chat, settings).cacheDiscount === "on";
 }
 
@@ -2573,6 +2673,16 @@ function epochCacheSettings(chat, settings) {
   return { cacheDiscount: settings?.cacheDiscount ?? null, compactAt: settings?.compactAt };
 }
 
+/** The preview also decides whether a request can skip rebuilding the live system.
+ * Keep it in sync with the request path when a saved prefix becomes invalid.
+ * @param {Chat} chat @param {any} p @param {boolean} readOnly @param {boolean} hasDocs @param {boolean} allowDelegate */
+function canReusePrefix(chat, p, readOnly, hasDocs, allowDelegate) {
+  return !!p && typeof p.system === "string"
+    && p.epoch === (chat.compaction ? chat.compaction.through : 0) && chat.messages.length > p.epoch
+    && p.readOnly === readOnly && !(hasDocs && !p.hasDocs)
+    && !!p.allowDelegate === allowDelegate && (!allowDelegate || p.workerRules === WORKER_RULES);
+}
+
 /**
  * Read-only view of the active pinned prefix (system + tools) for diagnostics, breakdown and compaction checks
  * without mutating `chat`. @param {Chat} chat @param {string} liveSystem @param {any} settings
@@ -2582,13 +2692,10 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
   const liveHasDocs = settings?.hasDocs !== false;
   const liveHasGit = settings?.hasGit !== false;
   const liveAllowDelegate = offersDelegation(chat, settings);
-  const epoch = chat.compaction ? chat.compaction.through : 0;
   const p = /** @type {any} */ (chat).cachePrefix;
-  const pinnedAllowDelegate = p?.allowDelegate !== undefined ? !!p.allowDelegate : false;
-  if (epochCacheSettings(chat, settings).cacheDiscount === "on" && p && typeof p.system === "string"
-    && p.epoch === epoch && p.readOnly === liveReadOnly && pinnedAllowDelegate === liveAllowDelegate && (!liveAllowDelegate || p.workerRules === 1) && !(liveHasDocs && !p.hasDocs)
-    && chat.messages.length > epoch) {
-    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, pinnedAllowDelegate), pinned: true };
+  if (epochCacheSettings(chat, settings).cacheDiscount === "on"
+    && canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate)) {
+    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, liveAllowDelegate), pinned: true };
   }
   return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), pinned: false };
 }

@@ -902,3 +902,72 @@ test("omitting routine observation rows does not turn a complete worker into par
   assert.equal(result.partial, false);
   assert.match(result.output, /2 results omitted/);
 });
+
+test("A worker waiting for a slot yields to a queued user message", async () => {
+  const pool = new SubagentPool({ toolLimit: 1 });
+  const release = await pool.acquire("tool");
+  let queued = false;
+  const pending = scriptedChild(() => assert.fail(), { pool, mayStart: () => !queued, createEngine: () => assert.fail() });
+  queued = true;
+  release();
+  const result = await pending;
+  assert.ok(result.failed);
+  assert.equal(result.output, SUBAGENT.queued);
+  assert.equal(result.workerTokens, 0);
+  assert.equal(pool.tool.active, 0);
+});
+
+for (const finishReason of ["max_tokens", "truncated", "error", "safety"]) {
+  test("An interrupted worker report is not complete: " + finishReason, async () => {
+    const result = await scriptedChild(async () => ({
+      content: "Looks complete", finishReason, calls: [], usage: { prompt_tokens: 55, completion_tokens: 12, total_tokens: 67 },
+    }));
+    assert.equal(result.failed, true);
+    assert.equal(result.workerTokens, 67);
+  });
+}
+
+for (const finishReason of ["length", "max_tokens", "max_output_tokens", "error", "safety", "truncated", "end_turn", "eos_token"]) {
+  test("A scout on either lane needs a complete answer, " + finishReason, async () => {
+    for (const assist of [false, true]) {
+      let replies = 0;
+      const result = await scriptedChild(() => {}, {
+        args: { role: "Scout", task: "Check" }, assistModel: assist ? "assist-a" : "",
+        createEngine: ({ onEvent }) => new Engine({
+          client: { reply: async () => {
+            replies++;
+            return { content: "Finding from this job", calls: [], finishReason };
+          } },
+          host: { save: async () => {}, systemPrompt: async () => "test", assistContext: async () => ({ workspace: ROOT }) },
+          settings: () => ({ model: "model-a", assistModels: ["assist-a"], isSubagent: true, readOnly: true, compactAt: 100000, maxRounds: 2 }),
+          onEvent,
+        }),
+      });
+      assert.equal(replies, 1);
+      assert.equal(!!result.failed, !["end_turn", "eos_token"].includes(finishReason));
+    }
+  });
+}
+
+for (const finishReason of ["stop", "length", "max_output_tokens", "content_filter", "safety", "error"]) {
+  test("Assist checks the end of a reply before acting on a write block, " + finishReason, async () => {
+    const chat = Object.assign(Engine.newChat(), { titleSource: "user" });
+    let runs = 0, replies = 0;
+    const errors = [];
+    const engine = new Engine({
+      client: { reply: async () => replies++ ? { content: "Done", calls: [], finishReason: "stop" } : {
+        content: 'Saving\n\n' + "\x60\x60\x60tool\n" + '{"tool":"write_file","path":"a.js","content":"ok"}' + "\n\x60\x60\x60", calls: [], finishReason,
+      } },
+      host: {
+        save: async () => {}, assistContext: async () => ({ workspace: ROOT }), needsApproval: () => null,
+        runTool: async () => { runs++; return { output: "ok", summary: "ok" }; },
+      },
+      settings: () => ({ model: "assist-a", assistModels: ["assist-a"], compactAt: 100000, maxRounds: 3 }),
+      onEvent: e => { if (e.type === "error") errors.push(e.message); },
+    });
+    await engine.ask(chat, "Save");
+    assert.equal(runs, finishReason === "stop" ? 1 : 0);
+    if (finishReason === "stop") assert.deepEqual(errors, []);
+    else assert.ok(errors.length || chat.messages.some(m => m.role === "tool" && m.meta?.failed));
+  });
+}
