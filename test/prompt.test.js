@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "0cbb78de2909f736";
+const PINNED = "d5a48d2d783747e2";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -41,13 +41,16 @@ const RESULT_SAMPLES = {
 };
 
 const SUBAGENT_SAMPLES = {
+  roster: [[[{ id: "w1", mode: "read", role: "Scout", task: "Inspect", files: ["a.js"] },
+    { id: "w2", mode: "edit", role: "Editor", task: "Change", files: ["b.js"], paths: ["src"] }]]],
+  follow: [["Check a", []], ["Fix b", ["b.js"]]],
   readAssist: [["Auth audit", "Check src/auth."]],
   editSystem: [[["src/a.js", "src/b.js"]]],
   outsideScope: [["src/other.js", ["src/a.js"]]],
   needsParentApproval: [[".git/config", "Protected."]],
   invalidScope: [["../escape"]],
   omitted: [[123]],
-  report: [[{ role: "Audit", lane: "read", calls: 1, reason: "Stopped", rows: ["result"], total: 2, failed: 1, limited: 1, changed: "a.js" }]],
+  report: [[{ role: "Audit", lane: "read", calls: 1, worker: "w1", reason: "Stopped", rows: ["result"], total: 2, failed: 1, limited: 1, changed: "a.js" }]],
   observed: [[{ name: "read_file", observed: { path: "a.js", start: 1, end: 2, total: 5, partial: true, clipped: true } }],
     [{ name: "search", summary: "hits", failed: true, observed: { incomplete: true, resultCut: true } }]],
   cappedNote: [[12]],

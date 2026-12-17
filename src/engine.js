@@ -33,7 +33,7 @@ const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, vi
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
 const MAX_REPAIRS = 2;
 // Refresh a saved worker instruction once, including mid-turn Resume.
-const WORKER_RULES = 2;
+const WORKER_RULES = 3;
 
 const CHARS_PER_TOKEN = 4;
 /** Within the chat, earlier turns' newest results stay whole up to about this many tokens… */
@@ -121,15 +121,18 @@ function estimate(text) {
  * @typedef {{role: string, content: string, tool_calls?: any[], tool_call_id?: string, meta?: any}} Stored
  * @typedef {{id: string, title: string, created: number, updated: number, messages: Stored[],
  *            compaction: {through: number, summary: string} | null,
- *            usage: {tokens: number, assistTokens?: number, subagentTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
+ *            workerBudget?: {used:number}, usage: {tokens: number, assistTokens?: number, subagentTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
  *            batchOwner?: {pid: number, id: string}, effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
  *            titleSource?: "auto" | "user", titledAt?: number}} Chat
- * @typedef {{output: string, summary: string, failed?: boolean, partial?: boolean, change?: any, changes?: any[], workerTokens?: number, observed?: any, keep?: string, ms?: number}} ToolResult
+ * @typedef {{output: string, summary: string, failed?: boolean, partial?: boolean, change?: any, changes?: any[], workerTokens?: number, worker?: string, observed?: any, keep?: string, ms?: number}} ToolResult
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
  *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
  *   reviewSystem?(chat: Chat): Promise<string>,
+ *   forgetWorkerViews?(chat:Chat):void,
+ *   workerRoster?(chat:Chat, readOnly:boolean, prior?:Map<number,string>, view?:{valid?:()=>boolean}): string,
+ *   canResumeWorker?(chat:Chat, args:any, evidence?:string[]): boolean,
  *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
  *   changePaths?(paths: string[]): string[],
  *   resolveScope?(paths: string[]): string[] | {error: string},
@@ -172,8 +175,8 @@ class Engine {
     /** @type {import("./coordination.js").Grant | null} */
     this.coordinationGrant = null;
     this.refusedGroups = 0;
-    /** @type {Set<string>} */
-    this.previousScouts = new Set();
+    /** @type {Map<string, Set<string>>} */
+    this.previousScouts = new Map();
     /** @type {string[] | null} */
     this.planChips = null;
   }
@@ -191,7 +194,9 @@ class Engine {
     chat.usage.tokens += used;
     // Where they went, for Copy diagnostics (tokenReport): summaries and titles apart from the task's own requests.
     const u = /** @type {any} */ (chat.usage);
-    if (side) u.side = (u.side || 0) + used;
+    // A private worker reports every paid request to its parent. Even a
+    // summary-only assignment is a run, without changing the context gauge.
+    if (side && !this.settings().isSubagent) u.side = (u.side || 0) + used;
     else {
       u.requests = (u.requests || 0) + 1;
       u.prompt = (u.prompt || 0) + (usage?.prompt_tokens || 0);
@@ -201,7 +206,7 @@ class Engine {
       const extraThinking = implicitThinkingTokens(usage);
       if (extraThinking) u.thinkingExtra = (u.thinkingExtra || 0) + extraThinking;
       // How big the chat is now, as the gateway counted it: the last request and its reply (shown as "in context").
-      if (usage?.prompt_tokens) u.context = usage.prompt_tokens + (usage.completion_tokens || 0);
+      if (!side && usage?.prompt_tokens) u.context = usage.prompt_tokens + (usage.completion_tokens || 0);
     }
     this.emit({ type: "usage", chat: chat.id, answer: this.answerTokens, total: chat.usage.tokens,
       prompt: usage?.prompt_tokens || 0, used, cached: cachedTokens(usage), credits: credits || null });
@@ -495,6 +500,13 @@ class Engine {
     let rounds = 0;
     let repairs = 0;
     let refusedWorkers = 0;
+    // Lists are ephemeral. The host can replay an earlier one on a cached
+    // request only after it verifies the workers and their current route.
+    let roster = "", refreshRoster = true, rosterReadOnly = false;
+    /** @type {{valid?:()=>boolean}} */
+    let workerView = {};
+    /** @type {Map<number,string>} */
+    const prior = new Map();
     // An Assist reply that was cut off partway has been carried on from, and no reply has finished since.
     let carried = false;
     for (;;) {
@@ -554,8 +566,28 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         let liveSystem = needsLive ? await this.host.systemPrompt(chat) : null;
         /** @type {{messages?: any[], system?: string, cacheDiscount?: string | null}} */
         const reuse = {};
+        const onlyReads = !!settings.readOnly || this._turnReadOnly(chat);
+        const refresh = (/** @type {boolean} */ offered) => {
+          prior.clear();
+          rosterReadOnly = onlyReads;
+          refreshRoster = false;
+          const cached = epochCacheSettings(chat, settings).cacheDiscount === "on";
+          workerView = {};
+          if (offered && allowsWorkerHistory(chat, this.settings(), true)) {
+            roster = this.host.workerRoster?.(chat, onlyReads, cached ? prior : undefined, workerView) || "";
+          } else {
+            roster = "";
+            this.host.forgetWorkerViews?.(chat);
+          }
+        };
+        if (refreshRoster || lastMsg?.role === "user" || onlyReads !== rosterReadOnly
+          || !workersBeforeCompaction || workerView.valid?.() === false) {
+          refresh(workersBeforeCompaction);
+        }
+        let workerTokens = roster ? estimate("\n\n" + roster) : 0;
+        for (const text of prior.values()) workerTokens += estimate("\n\n" + text);
         const compactStatus = await this._compactIfDue(chat, signal, taskStart(chat), {
-          ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse,
+          ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse, workerTokens,
         });
         const ec = epochCacheSettings(chat, settings);
         const cacheOpts = { cacheDiscount: ec.cacheDiscount, lockFold: true };
@@ -571,11 +603,23 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         offeredWrites = tools.some(tool => tool.function.name === "edit_file");
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
-        const messages = compactStatus === "skipped" && !prefix.changed && reuse.messages
+        // Compaction can release the receipt identifying a worker.
+        if (!offeredWorkers || !allowsWorkerHistory(chat, this.settings(), true)) refresh(false);
+        else if (compactStatus !== "skipped" || !workersBeforeCompaction) refresh(true);
+        const messages = !prior.size && compactStatus === "skipped" && !prefix.changed && reuse.messages
           && reuse.system === system && reuse.cacheDiscount === cacheOpts.cacheDiscount
           ? reuse.messages
-          : outbound(chat, system, imgFn, cacheOpts);
+          : outbound(chat, system, imgFn, { ...cacheOpts, prior });
         const made = breakdown(chat, system, tools, { ...cacheOpts, imageUrl: imgFn }); // what goes out
+        for (const text of prior.values()) made.kept += 2 + text.length;
+        if (roster) {
+          const user = messages.findLast(m => m.role === "user");
+          if (user) {
+            const extra = "\n\n" + roster;
+            user.content = Array.isArray(user.content) ? [...user.content, { type: "text", text: extra }] : user.content + extra;
+            made.kept += extra.length;
+          }
+        }
         this.emit({ type: "thinking", chat: chat.id });
         reply = await this._patient(chat, { model, messages, tools,
           effort: this._turnEffort(chat, settings), signal });
@@ -649,6 +693,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
         offeredWorkers && !interrupted, offeredWrites);
       if (signal.aborted) throw new Cancelled();
+      // A finished assignment can exceed the retention cap or fail after it
+      // claimed the old thread. Stop offering that ID in the very next request.
+      refreshRoster = chat.messages.slice(firstResult).some(m =>
+        m.meta?.name === "delegate" ? !m.meta.worker : m.meta?.change || m.meta?.changes?.length);
       refusedWorkers = workerRefusal && !this.steers.length ? refusedWorkers + 1 : 0;
       if (refusedWorkers === WORKER_REFUSAL_LIMIT - 1 && offeredWorkers) {
         const meta = chat.messages[taskStart(chat)]?.meta;
@@ -851,9 +899,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       ? automaticWorkers(calls.slice(0, MAX_BATCH).map((call, i) =>
         call.function.name !== "delegate" || parsedAll[i].problem || cutOff || assistLane || signal.aborted
           || (isEditDelegate(i) && (!offeredWrites || settings.readOnly || this._turnReadOnly(chat)))
-          ? null : parsedAll[i].args), eligibleScope, scoutsOnly ? this.previousScouts : new Set(),
-        i => parsedAll[i].ignored?.length ? 2 + TEXTS.ignored("delegate", parsedAll[i].ignored).length : 0, denial) : null;
-    this.previousScouts = new Set();
+          ? null : parsedAll[i].args), eligibleScope, scoutsOnly ? this.previousScouts : new Map(),
+        i => parsedAll[i].ignored?.length ? 2 + TEXTS.ignored("delegate", parsedAll[i].ignored).length : 0, denial, (i, evidence) => {
+          if (allowsWorkerHistory(chat, this.settings()) && this.host.canResumeWorker?.(chat, parsedAll[i].args, evidence)) return true;
+          scopeErrors.set(i, SUBAGENT.expired);
+          return false;
+        }) : null;
+    this.previousScouts = new Map();
     let evaluatedProposal = false, attemptedWorker = false;
     // Persist a change before waiting on another model request or an earlier sibling.
     // The store serializes concurrent saves and recovers unfinished batches on reload.
@@ -1046,7 +1098,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           dependencies.editor(parsed.args.paths, result);
         }
         if (scoutsOnly && automatic?.decision.get(index) === "run" && !result.failed && !result.partial && !signal.aborted) {
-          this.previousScouts.add(parsed.args.task.trim().replace(/\r\n/g, "\n"));
+          const task = parsed.args.task.trim().replace(/\r\n/g, "\n");
+          const prior = this.previousScouts.get(task) || new Set();
+          prior.add(parsed.args.resume || "");
+          this.previousScouts.set(task, prior);
         }
         const output = capped(result.output, resultCap);
         batchChars += output.length;
@@ -1055,6 +1110,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
           meta: { name, label, summary: result.summary, failed: !!result.failed,
             ...(groupPlan && result.partial ? { partial: true } : {}),
+            ...(name === "delegate" && result.worker ? { worker: result.worker } : {}),
             ...(settings.isSubagent ? { observed: { ...result.observed, resultCut: result.output.length > resultCap } } : {}),
             ...(result.keep ? { keep: result.keep } : {}),
             ...(result.ms !== undefined ? { ms: result.ms } : {}),
@@ -1309,8 +1365,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * Once any words have reached the user, nothing is resent: they're kept, and Resume carries on.
    * `side`: not part of the chat (the summary request), so nothing streams to the panel.
    * @param {Chat} chat @param {any} request @param {boolean} [side]
+   * @param {number} [reserve] Estimated room for the request that will use a worker summary.
    */
-  async _patient(chat, request, side = false) {
+  async _patient(chat, request, side = false, reserve = 0) {
     // An image-bearing request may already have been billed when the connection fails.
     if (request.messages.some((/** @type {any} */ m) => Array.isArray(m.content)
         && m.content.some((/** @type {any} */ p) => p.type === "image_url"))) request = { ...request, noUncertainRetry: true };
@@ -1323,7 +1380,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const estimateNext = budgeted ? Math.ceil((estimateMessages(request.messages) +
         estimate(JSON.stringify(request.tools || []))) * (chat.tokenRatio || 1)) : 0;
       if (budgeted) {
-        if (this.workerPromptTokens + estimateNext > WORKER_PROMPT_BUDGET) throw new Error(SUBAGENT.promptBudget);
+        if ((chat.workerBudget?.used || 0) + this.workerPromptTokens + estimateNext + reserve > WORKER_PROMPT_BUDGET) throw new Error(SUBAGENT.promptBudget);
         this.workerPromptTokens += estimateNext;
       }
       const reconcileUsage = (/** @type {any} */ usage) => {
@@ -1497,7 +1554,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * If the summary request fails, the chat goes on as it is: compaction only saves tokens.
    * With `force` (/compact) it runs whatever the size, keeps nothing word for word, and can be told what to keep.
    * @param {Chat} chat @param {AbortSignal} signal @param {number} limit
-   * @param {{force?: boolean, focus?: string, summariser?: string, system?: string, imageUrl?: (image: any) => string | null, reuse?: {messages?: any[], system?: string, cacheDiscount?: string | null}}} [options]
+   * @param {{force?: boolean, focus?: string, summariser?: string, system?: string, workerTokens?: number, imageUrl?: (image: any) => string | null, reuse?: {messages?: any[], system?: string, cacheDiscount?: string | null}}} [options]
    * @returns {Promise<"done" | "skipped" | "nothing" | "failed">}
    */
   async _compactIfDue(chat, signal, limit, options = {}) {
@@ -1518,7 +1575,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       trim(chat, compactAt, cacheOpts);
       const sys = effective ? effective.system : liveSystem;
       const built = outbound(chat, sys, options.imageUrl, options.reuse ? { ...cacheOpts, lockFold: true } : cacheOpts);
-      const size = estimateMessages(built)
+      const size = estimateMessages(built) + (options.workerTokens || 0)
         + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false, offersDelegation(chat, settings))));
       if (size * ratio < compactAt) {
         if (options.reuse) {
@@ -1568,10 +1625,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         && (!settings.modelAllowed || settings.modelAllowed(options.summariser)) ? String(options.summariser) : "";
       const freeModels = assistLane ? [] : [...new Set([preferred, twinOf(modelOf(chat, settings), settings)].filter(Boolean))];
       const assistAsk = assistLane || freeModels.length ? askFor(assistBudget) : "";
+      // Avoid spending the last of this worker's guard on a summary it
+      // cannot use. Allow for the kept tail, a fresh prefix and a short recap.
+      const reserve = settings.isSubagent && effective ? Math.ceil(ratio * (
+        estimate(effective.system) + estimate(JSON.stringify(effective.tools)) + 2048
+        + chat.messages.slice(cut).reduce((sum, m) => sum + sizeOf(m, !preservePrefix, options.imageUrl), 0))) : 0;
       const own = () => assistLane
         ? this._patient(chat, { model: modelOf(chat, settings), signal, assist: true, stream: false, messages: [{ role: "user", content: assistAsk }] }, true)
         : this._patient(chat, { model: modelOf(chat, settings), signal, effort: "low", messages: [
-          { role: "system", content: TEXTS.compactionSystem }, { role: "user", content: toolBudget === assistBudget && assistAsk ? assistAsk : askFor(toolBudget) }] }, true);
+          { role: "system", content: TEXTS.compactionSystem }, { role: "user", content: toolBudget === assistBudget && assistAsk ? assistAsk : askFor(toolBudget) }] }, true, reserve);
       for (const candidate of freeModels) {
         try {
           reply = await this._patient(chat, { model: candidate, signal, assist: true, stream: false, noUncertainRetry: true, messages: [{ role: "user", content: assistAsk }] }, true);
@@ -1594,7 +1656,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             const warmReply = await this._patient(chat, {
               model: modelOf(chat, settings), signal, effort: "low", tools: effective.tools,
               messages: warmMessages, noUncertainRetry: true,
-            }, true);
+            }, true, reserve);
             this._spend(chat, warmReply.usage, warmReply.credits, false, true);
             if (!warmReply.calls?.length && String(warmReply.content || "").trim()) {
               reply = warmReply;
@@ -1757,7 +1819,7 @@ function isClosedCallTurn(sliced, offset) {
  * detail once its task is over: it's sent again with every step, and costs a quarter as much that way). One that's
  * gone is a line in the text instead. `imageUrl` gives each image's data; the default stands in for them (a size estimate).
  * @param {Chat} chat @param {string} system @param {(image: any) => string | null} [imageUrl]
- * @param {{cacheDiscount?: string | null, lockFold?: boolean}} [options]
+ * @param {{cacheDiscount?: string | null, lockFold?: boolean, prior?: Map<number,string>}} [options]
  */
 function outbound(chat, system, imageUrl = image => image?.visual ? null : "", options = {}) {
   const preservePrefix = options?.cacheDiscount === "on";
@@ -1812,8 +1874,12 @@ function outbound(chat, system, imageUrl = image => image?.visual ? null : "", o
   for (const [offset, message] of sliced.entries()) {
     const earlier = start + offset < current;
     const shrinkEarlier = earlier && !preservePrefix;
-    if (message.role === "user") pushUser(withImages(message, shrinkEarlier, boundedImageUrl));
-    else if (message.role === "assistant") {
+    if (message.role === "user") {
+      const content = withImages(message, shrinkEarlier, boundedImageUrl);
+      const view = preservePrefix && options.prior?.get(start + offset);
+      const extra = view ? "\n\n" + view : "";
+      pushUser(!extra ? content : Array.isArray(content) ? [...content, { type: "text", text: extra }] : content + extra);
+    } else if (message.role === "assistant") {
       if (!message.content && !message.tool_calls?.length) continue;
       // Earlier write_file/edit_file calls stay whole (stripping arguments made models copy empty calls).
       // Plan calls from before plans were taken out (0.2.14) and orphaned calls without a tool result: left out.
@@ -2036,6 +2102,10 @@ function tokenReport(chat, system, tools, options = {}) {
   };
   const lines = [];
   if (u.subagentTokens) lines.push("Delegated Tool requests (included in total): " + n(u.subagentTokens) + " tokens.");
+  if (u.workerRequests) {
+    lines.push(`Recorded Tool worker runs: ${n(u.workerRuns)} (${n(u.workerResumes)} resumed) · ${n(u.workerRequests)} requests · ` +
+      `${n(u.workerPrompt)} input tokens (${n(u.workerCached)} cached, ${Math.round(u.workerCached / Math.max(1, u.workerPrompt) * 100)}%).`);
+  }
   if (u.requests) {
     const counted = (u.subagentTokens || 0) + (u.prompt || 0) + (u.output || 0) + (u.thinkingExtra || 0) + (u.side || 0);
     const share = options.cacheDiscount === "on" && Number.isFinite(options.discountShare) && /** @type {number} */ (options.discountShare) > 0
@@ -2227,6 +2297,17 @@ function taskStart(chat) {
 function allowsDelegation(chat, settings) {
   const meta = chat?.messages?.length ? chat.messages[taskStart(chat)]?.meta : null;
   return settings?.allowDelegate !== false && !settings?.isSubagent && !meta?.direct && !meta?.workersClosed;
+}
+
+/** Additional context granted to a particular turn must not travel with
+ * a worker to a later task, even after the initiating run has ended.
+ * A closed task may keep a previously shown list on a pinned prefix. That
+ * exception is purely for display and never enables a worker call.
+ * @param {Chat} chat @param {any} settings @param {boolean} [display] */
+function allowsWorkerHistory(chat, settings, display = false) {
+  const meta = chat?.messages?.[taskStart(chat)]?.meta;
+  return (display ? offersDelegation(chat, settings) : allowsDelegation(chat, settings))
+    && !meta?.coordinated && !meta?.personalNote && !meta?.visualFrame;
 }
 
 /** An automatic refusal still blocks execution, but keep an already pinned tool
@@ -2613,7 +2694,7 @@ function hashText(text) {
 }
 
 /** Top-level Solder systemPrompt section anchors (won't split on headings inside AGENTS.md). */
-const SYSTEM_SECTION = /\n\n(?=# (?:Read-only mode|The workspace|Project instructions \([^)\n]+\)|The user's rules)\n|# Docs\nThe user keeps reference documentation|# Skills\n(?:The user's skills:|The user has no skills yet\.))/g;
+const SYSTEM_SECTION = /\n\n(?=# (?:Subagent role|Read-only mode|The workspace|Project instructions \([^)\n]+\)|The user's rules)\n|# Docs\nThe user keeps reference documentation|# Skills\n(?:The user's skills:|The user has no skills yet\.))/g;
 
 /**
  * Parse a Solder systemPrompt into keyed sections so mid-chat updates can be sent as compact deltas without
@@ -2748,7 +2829,11 @@ function parseArguments(/** @type {string} */ name, /** @type {string} */ text, 
     }
     if (type === "string" && typeof value === "number") args[arg] = String(value);
   }
-  if (name === "delegate") args.mode = delegateMode(args);
+  if (name === "delegate") {
+    args.mode = delegateMode(args);
+    // Some models fill in optional string arguments even on fresh assignments.
+    if (args.resume == null || !args.resume.trim()) delete args.resume;
+  }
   return { args, ignored, problem: "" };
 }
 
@@ -2986,7 +3071,7 @@ function pruneCompacted(chat) {
   }
 }
 
-module.exports = { Engine, allowsDelegation, offersDelegation, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
+module.exports = { Engine, allowsDelegation, allowsWorkerHistory, offersDelegation, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
   estimateMessages, EFFORT_LEVELS, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, epochCacheSettings, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
   KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS, ASSIST_TO_TOOL_TOKENS, CACHED_ASSIST_TO_TOOL_TOKENS,
   MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS, COMPACTED_TOOL_KEEP_CHARS, IN_TASK_CEILING };

@@ -42,6 +42,8 @@ function fixture(replies, options = {}) {
         return systemPrompt({ workspace: "fixture", allowDelegate: offersDelegation(c, settings) });
       },
       changePaths: options.changePaths,
+      workerRoster: options.workerRoster,
+      canResumeWorker: options.canResumeWorker,
       resolveScope: paths => paths.includes("protected") ? { error: SUBAGENT.needsParentApproval("protected", "rules") } : paths.map(p => {
         if (p === "blocked") throw Error("outside");
         return p === "alias" ? "a.js" : p;
@@ -466,19 +468,19 @@ test("Resume refreshes an unmarked prefix after reloading a tool result", async 
   assert.deepEqual(errors, []);
 });
 
-for (const readOnly of [false, true]) {
-  test("Resume replaces a saved revision 1 worker rule exactly once, readOnly=" + readOnly, async () => {
+for (const revision of [1, 2]) for (const readOnly of [false, true]) {
+  test("Resume replaces a saved revision " + revision + " worker rule exactly once, readOnly=" + readOnly, async () => {
     const { chat, engine, settings, requests, errors } = fixture([[read], [], [], []], { settings: { readOnly, cacheDiscount: "on" } });
     await engine.ask(chat, "Inspect");
     const saved = JSON.parse(JSON.stringify(chat));
     assert.equal(saved.messages.pop().role, "assistant");
     assert.equal(saved.messages.at(-1).role, "tool");
     const current = saved.cachePrefix.system;
-    saved.cachePrefix.workerRules = 1;
+    saved.cachePrefix.workerRules = revision;
     saved.cachePrefix.system = "Obsolete worker instructions";
     saved.cachePrefix.liveText = current;
     assert.equal(pinnedPrefixOf(saved, "", settings).pinned, false);
-    assert.equal(saved.cachePrefix.workerRules, 1);
+    assert.equal(saved.cachePrefix.workerRules, revision);
     await engine.resume(saved);
     assert.equal(requests[2].messages[0].content, current);
     assert.equal(offered(requests[2]), true);
@@ -962,4 +964,87 @@ test("A skipped removal cannot be followed by a write into the removed directory
   await engine.ask(chat, "Record the update before replacing the folder");
   assert.deepEqual(errors, []);
   assert.deepEqual(runs.map(r => r.name === "delegate" ? r.name : r.path), ["delegate", "delegate", "src2/file.js"]);
+});
+
+const follow = { ...a, mode: "read", resume: "w123456789a" };
+const valid = (/** @type {any} */ _chat, /** @type {any} */ args) => args.resume === follow.resume;
+
+test("Only an authenticated continuation qualifies for a solo worker", async () => {
+  for (const resume of ["", "   ", null, "w0123456789", follow.resume]) {
+    const { chat, engine, runs, errors } = fixture([[{ ...follow, resume }]], { canResumeWorker: valid });
+    await engine.ask(chat, "Continue");
+    assert.deepEqual(errors, []);
+    if (resume === follow.resume) assert.deepEqual(runs, [{ name: "delegate", ...follow }]);
+    else {
+      assert.equal(runs.length, 0);
+      assert.equal(chat.messages.find(m => m.role === "tool").content, resume?.trim() ? SUBAGENT.expired : SUBAGENT.disabled);
+    }
+  }
+});
+
+test("A solo continuation reserves one report and may retry in a fresh batch", async () => {
+  for (const n of [41000, 41001]) {
+    const { chat, engine, runs } = fixture([[read, { ...read, path: "b.js" }, follow], ...(n === 41000 ? [] : [[follow]])], {
+      canResumeWorker: valid,
+      handle: (/** @type {string} */ name, /** @type {any} */ args) => ({
+        output: "r".repeat(name === "read_file" ? args.path === read.path ? 20000 : n - 20000 : 14000), summary: "done" }),
+    });
+    chat.tokenRatio = 2;
+    await engine.ask(chat, "Check again");
+    assert.equal(runs.filter(r => r.name === "delegate").length, 1);
+    const results = chat.messages.filter(m => m.role === "tool");
+    assert.equal(results[2].content === TEXTS.notRunFull, n > 41000);
+  }
+});
+
+test("Mixed fresh and returning editors still reserve both reports and reject overlapping ownership", async () => {
+  for (const [n, p, count] of /** @type {[number, string, number][]} */ ([[27000, "b.js", 2], [27001, "b.js", 0], [0, "alias", 0]])) {
+    const { chat, engine, runs } = fixture([[read, { ...edit, resume: follow.resume }, { ...other, paths: [p] }]], {
+      canResumeWorker: valid,
+      handle: (/** @type {string} */ name) => ({ output: "x".repeat(name === "read_file" ? n : 14000), summary: "ok" }),
+    });
+    chat.tokenRatio = 2;
+    await engine.ask(chat, "Update both");
+    assert.equal(runs.filter(r => r.name === "delegate").length, count);
+  }
+});
+
+test("A continuation and a fresh copy of the same scout job cannot both be charged", async () => {
+  const { chat, engine, runs } = fixture([[follow, { ...a, role: "Another label" }]], { canResumeWorker: valid });
+  await engine.ask(chat, "Check again");
+  assert.deepEqual(runs, [{ name: "delegate", ...follow }]);
+});
+
+test("Optional blank worker IDs on fresh pairs do not imply a continuation", async () => {
+  const { chat, engine, runs } = fixture([[{ ...edit, resume: null }, { ...other, resume: " " }]], { canResumeWorker: valid });
+  await engine.ask(chat, "Start both");
+  assert.deepEqual(runs, [{ name: "delegate", ...edit }, { name: "delegate", ...other }]);
+});
+
+test("The same follow-up for different established scouts uses their respective histories", async () => {
+  const otherScout = { ...follow, resume: "w9876543210" };
+  for (const calls of [[[follow, otherScout]], [[follow], [otherScout]]]) {
+    const { chat, engine, runs } = fixture(calls, { canResumeWorker: () => true });
+    await engine.ask(chat, "Give line references for each finding");
+    assert.deepEqual(runs, [follow, otherScout].map(job => ({ name: "delegate", ...job })));
+  }
+});
+
+test("A repeat of the same returning scout across batches stays blocked", async () => {
+  const { chat, engine, runs } = fixture([[follow], [follow]], { canResumeWorker: valid });
+  await engine.ask(chat, "Check again");
+  assert.deepEqual(runs, [{ name: "delegate", ...follow }]);
+});
+
+test("The next parent request retires a claimed ID even when the worker completed its current assignment", async () => {
+  let active = true;
+  const { chat, engine, requests, runs } = fixture([[follow]], {
+    workerRoster: () => active ? follow.resume : "inactive",
+    canResumeWorker: valid,
+    handle() { active = false; return { output: "Answer", summary: "Finished" }; },
+  });
+  await engine.ask(chat, "Look again");
+  assert.equal(runs.length, 1);
+  assert.ok(requests[0].messages.at(-1).content.includes(follow.resume));
+  assert.ok(!requests[1].messages.findLast((/** @type {any} */ m) => m.role === "user").content.includes(follow.resume));
 });

@@ -7,6 +7,7 @@
  */
 
 const crypto = require("node:crypto");
+const { WorkerThreads } = require("./worker-threads.js");
 const path = require("node:path");
 const { READ_ONLY, SUBAGENT, TEXTS, assistText } = require("./prompt.js");
 const { normalizeLockPath, pathsOverlap } = require("./runs.js");
@@ -21,14 +22,17 @@ function delegateMode(args) {
  * Labels and extra fields don't split a task. Only an editor owns paths.
  * Don't rewrite the actual instructions (indentation and case can matter).
  * Keep this separate from /coordinate, which validates its own shared plan.
- * @param {({mode?: string, task?: string} | null)[]} jobs Null separates adjacent groups.
+ * @param {({mode?: string, task?: string, resume?: string} | null)[]} jobs Null separates adjacent groups.
  * @param {(index: number) => string[]} scopeAt
- * @param {Set<string>} previous Complete scouts from the immediately preceding read batch.
+ * @param {Map<string,Set<string>>} previous Complete scouts from the immediately preceding read batch.
  * @param {(index: number) => number} extraChars Result suffix for ignored arguments.
  * @param {(index: number) => string} denial The actual refusal, including a path approval reason.
+ * @param {(index:number, evidence:string[])=>boolean} [canResume] Only a verified continuation may run by itself.
  */
-function automaticWorkers(jobs, scopeAt, previous, extraChars, denial) {
-  const issued = new Set();
+function automaticWorkers(jobs, scopeAt, previous, extraChars, denial, canResume = () => false) {
+  /** @type {Map<number,string>} */
+  const issued = new Map();
+  const resumed = new Set();
   /** @type {Map<number, "run" | "duplicate" | "direct" | "full">} */
   const decision = new Map();
   function cost(/** @type {number} */ at) {
@@ -43,20 +47,23 @@ function automaticWorkers(jobs, scopeAt, previous, extraChars, denial) {
     if (decision.has(i)) {
       // Earlier reports can fill the batch after an eligible group has started.
       // Only this group has decisions beyond i. Retry its remaining jobs together
-      // when possible. A single job cannot qualify again on its own.
+      // when possible. A verified continuation can still run on its own.
       if (decision.get(i) === "run" && cost(i) > remaining) {
         const waiting = [...decision].filter(([at, value]) => at >= i && value === "run");
-        for (const [at] of waiting) decision.set(at, waiting.length > 1 ? "full" : "direct");
+        for (const [at] of waiting) decision.set(at, waiting.length > 1 || jobs[at]?.resume ? "full" : "direct");
       }
       return;
     }
     const first = i;
     const mode = delegateMode(jobs[i]);
-    /** @type {Map<string, number>} */
+    /** @type {Map<number,string>} */
     const group = new Map();
     /** @type {string[]} */
     const owned = [];
+    /** @type {string[]} */
+    const priorReads = [];
     let conflict = false;
+    const continuations = new Set();
     while (i < jobs.length && jobs[i] && delegateMode(jobs[i]) === mode) {
       // A leading duplicate or refusal consumes result space before the first
       // runnable job. Wait until that next call to measure the space again.
@@ -65,26 +72,46 @@ function automaticWorkers(jobs, scopeAt, previous, extraChars, denial) {
       decision.set(at, "direct");
       const task = String(job?.task || "").trim().replace(/\r\n/g, "\n");
       if (!task || (mode !== "read" && mode !== "edit")) continue;
-      if (mode === "read" && previous.has(task)) continue;
+      const prior = previous.get(task);
+      if (mode === "read" && prior && (!job?.resume || prior.has("") || prior.has(job.resume))) continue;
       const paths = mode === "edit" ? scopeAt(at) : [];
       if (mode === "edit" && (!paths.length || paths.some(p => typeof p !== "string" || !p.trim()))) continue;
+      /** @type {string[]} */
+      const evidence = [];
+      if (job && Object.hasOwn(job, "resume")) {
+        if (resumed.has(job.resume) || continuations.has(job.resume)) { decision.set(at, "duplicate"); continue; }
+        if (!canResume(at, evidence)) continue;
+      }
+      // Identical follow-up wording can refer to two different histories.
+      // A fresh copy or a second call to the same ID is still a duplicate.
       const key = JSON.stringify([mode, task, [...new Set(paths)].sort()]);
-      if (issued.has(key) || group.has(key)) { decision.set(at, "duplicate"); continue; }
+      if ([...issued, ...group].some(([i, k]) => k === key && (!job?.resume || !jobs[i]?.resume))) {
+        decision.set(at, "duplicate");
+        continue;
+      }
+      if (job?.resume) continuations.add(job.resume);
       if (mode === "edit") {
-        if (owned.length && scopesOverlap(owned, paths)) conflict = true;
+        // Disjoint write grants can still invalidate a returning editor's
+        // saved evidence. Keep a dependent group direct before either starts.
+        if ((owned.length && scopesOverlap(owned, paths.concat(evidence)))
+          || (priorReads.length && scopesOverlap(priorReads, paths))) conflict = true;
+        priorReads.push(...evidence);
         for (const p of paths) owned.push(p);
       }
-      group.set(key, at);
+      group.set(at, key);
     }
-    if (conflict || group.size < 2) return;
+    if (conflict || (group.size < 2 && !continuations.size)) return;
     // Reserve both full reports and every result in between. A declined call
     // still occupies a position and consumes characters in the transcript.
-    const [, second] = group.values();
-    for (const at of group.values()) decision.set(at, "run");
+    const [one, second = one] = group.keys();
+    for (const at of group.keys()) decision.set(at, "run");
     for (let at = first; at <= second; at++) remaining -= cost(at);
-    for (const [key, at] of group) {
+    for (const [at, key] of group) {
       if (remaining < 0) decision.set(at, "full");
-      else issued.add(key);
+      else {
+        issued.set(at, key);
+        if (jobs[at]?.resume) resumed.add(jobs[at]?.resume);
+      }
     }
   }
   return { admit, decision, cost };
@@ -234,7 +261,7 @@ function resolveSubagentScope(rawPaths, tools) {
  * @param {{mode: "read" | "edit", assist?: boolean, normalizedScope?: string[], logicalScope?: string[], shownScope?: string[],
  *          pathLock?: {withPaths: <T>(paths: string[], fn: () => Promise<T> | T, signal?: AbortSignal) => Promise<T>},
  *          onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, readOnlyNow?: () => boolean,
- *          exact?: boolean, checkAdmission?: () => boolean, eligible?: () => boolean,
+ *          exact?: boolean, checkAdmission?: () => boolean, eligible?: () => boolean, assignment?: any,
  *          changes?: any[], onFileChanged?: (fullPath: string, shown: string) => void}} opts
  */
 function createSubagentTools(baseTools, opts) {
@@ -302,13 +329,25 @@ function createSubagentTools(baseTools, opts) {
       let recorded = false;
       const onChange = async (/** @type {any} */ change, /** @type {{before:string, after:string} | undefined} */ snapshot = undefined) => {
         recorded = true;
+        opts.assignment?.committed(change);
         changes.push(change);
         await opts.onChange?.(change, snapshot);
       };
       // applyEdit made our own document dirty. At save time recheck the live
       // route and target pair without treating that edit as unsaved user input.
-      const checkAdmission = () => (!opts.eligible || opts.eligible()) && checkWriteTarget(args?.path).ok;
-      const exec = () => guard() || baseTools.run(name, args, { ...ctx, guard, onChange, checkAdmission });
+      const checkAdmission = () => {
+        const target = checkWriteTarget(args?.path);
+        return target.ok && (!opts.eligible || opts.eligible()) && (!opts.assignment || opts.assignment.valid(target.target));
+      };
+      const exec = async () => {
+        const refusal = guard();
+        if (refusal) return refusal;
+        const before = opts.assignment?.track && name === "read_file" ? baseTools.workerVersion(args.path) : null;
+        const result = await baseTools.run(name, args, { ...ctx, guard, onChange, checkAdmission });
+        if (!recorded && opts.assignment && result?.change?.path) await onChange(result.change);
+        opts.assignment?.observe(name, args, result, before);
+        return result;
+      };
       const res = opts.pathLock && locks.length ? await opts.pathLock.withPaths(locks, exec, ctx?.signal).catch((error) => {
         if (ctx?.signal?.aborted && error === ctx.signal.reason) return deny(TEXTS.notRunStopped, "Stopped");
         throw error;
@@ -363,6 +402,7 @@ function observations(messages) {
 class SubagentPool {
   /** @param {{assistLimit?: number, toolLimit?: number}} [opts] */
   constructor(opts = {}) {
+    this.threads = new WorkerThreads();
     this.assist = new Semaphore(opts.assistLimit ?? MAX_ASSIST_SUBAGENTS);
     this.tool = new Semaphore(opts.toolLimit ?? MAX_TOOL_SUBAGENTS);
   }
@@ -375,7 +415,8 @@ class SubagentPool {
 /**
  * Execute one isolated subagent turn and return a standard `ToolResult` plus optional rolled-up `changes`.
  * @param {{
- *   args: {role?: string, task?: string, mode?: string, paths?: string[]},
+ *   args: {role?: string, task?: string, mode?: string, paths?: string[], resume?: string},
+ *   context?: import("./worker-threads.js").Context,
  *   parentChat: any,
  *   parentSignal?: AbortSignal,
  *   mayStart?: () => boolean,
@@ -441,8 +482,10 @@ async function runSubagent(opts) {
     if (opts.eligible && !opts.eligible(model, lane)) return false;
     return mode === "read" || !opts.readOnlyNow?.();
   };
+  /** @type {ReturnType<WorkerThreads["start"]>} */
+  let assignment = null;
   const checkAdmission = () => {
-    if (!eligible()) return false;
+    if (!eligible() || (assignment && !assignment.valid())) return false;
     if (mode === "read") return true;
     const now = resolveSubagentScope(opts.args.paths, opts.baseTools);
     return now.ok && now.logical.length === logicalScope.length && now.logical.every((p, i) =>
@@ -486,8 +529,26 @@ async function runSubagent(opts) {
     let hitLimit = 0;
     let failureText = "";
     const maxRounds = mode === "edit" ? (opts.maxEditSteps ?? MAX_EDIT_STEPS) : (opts.maxReadSteps ?? MAX_READ_STEPS);
-    const childChat = opts.newChat();
-    childChat.id = "sub_" + crypto.randomBytes(6).toString("hex");
+    const resume = Object.hasOwn(opts.args, "resume");
+    if (lane === "tool" && opts.context && !opts.exactScope && (!resume || opts.args.resume)) {
+      const scope = mode === "edit" ? { normalized: normalizedScope, logical: logicalScope, shown: shownScope } : null;
+      assignment = opts.pool.threads.start(opts.context, opts.args.resume, scope);
+    }
+    if (resume && !assignment?.chat) return { output: SUBAGENT.expired, summary: "Worker no longer available", failed: true };
+    const childChat = assignment?.chat || opts.newChat();
+    if (!resume) childChat.id = "sub_" + crypto.randomBytes(6).toString("hex");
+    // Only this assignment's requests and changes count towards the new turn.
+    if (resume) childChat.usage = { tokens: 0 };
+    if (assignment) {
+      // Repeating one worker inside a parent task shares a prompt guard.
+      // A new user task gets a fresh allowance. Neither is a billing counter.
+      // Locate the receipt in this task rather than storing a message index.
+      // An earlier Delete can shift both the task and its receipt on disk.
+      const boundary = opts.parentChat.messages.findLast((/** @type {any} */ m) =>
+        (m.role === "user" && !m.meta?.resume) || (m.role === "tool" && m.meta?.worker === assignment?.id));
+      if (boundary?.role !== "tool" || !childChat.workerBudget) childChat.workerBudget = { used: 0 };
+    }
+    const start = childChat.messages.length;
     childChat.backupChatId = opts.parentChat?.id || childChat.id;
     childChat.model = model;
     childChat.titleSource = "user";
@@ -496,11 +557,14 @@ async function runSubagent(opts) {
     if (location?.folder) childChat.folder = location.folder;
     if (location?.project) childChat.project = location.project;
     if (location?.home) childChat.home = location.home;
-    if (lane === "tool" && opts.parentChat?.effort) childChat.effort = opts.parentChat.effort;
+    if (lane === "tool") {
+      if (opts.parentChat?.effort) childChat.effort = opts.parentChat.effort;
+      else delete childChat.effort;
+    }
 
     const subTools = createSubagentTools(opts.baseTools, {
       mode,
-      exact: !!opts.exactScope, checkAdmission, eligible,
+      exact: !!opts.exactScope, checkAdmission, eligible, assignment,
       assist: lane === "assist",
       normalizedScope,
       logicalScope,
@@ -536,7 +600,10 @@ async function runSubagent(opts) {
       }
     };
 
-    childEngine = opts.createEngine({ childChat, lane, mode, shownScope, subTools, maxRounds, onEvent, checkAdmission });
+    // The system prefix names the original ceiling. The new grant is in
+    // the follow-up and enforced by subTools and checkAdmission on this run.
+    childEngine = opts.createEngine({ childChat, lane, mode, shownScope: assignment?.scope?.shown || shownScope,
+      subTools, maxRounds, onEvent, checkAdmission });
     const unregister = opts.onRegister?.({ id: childChat.id, chat: childChat, engine: childEngine, counted: lane === "tool" }) || (() => {});
 
     const stopChild = () => { try { childEngine?.stop?.(); } catch { /* ignore */ } };
@@ -544,17 +611,28 @@ async function runSubagent(opts) {
     try {
       if (signal?.aborted || tooLate()) return cancelled();
       if (!checkAdmission()) return changed;
-      reportProgress("starting…");
-      const prompt = lane === "assist" ? SUBAGENT.readAssist(role, task) : task;
+      reportProgress(resume ? "resuming…" : "starting…");
+      const prompt = lane === "assist" ? SUBAGENT.readAssist(role, task) : resume ? SUBAGENT.follow(task, shownScope) : task;
       await childEngine.ask(childChat, prompt);
     } catch (error) {
       if (!failureText) failureText = error instanceof Error ? error.message : String(error);
     } finally {
       signal?.removeEventListener("abort", stopChild);
       try { unregister(); } catch { /* UI cleanup cannot discard recorded changes */ }
+      if (assignment) childChat.workerBudget.used += Number(childEngine.workerPromptTokens) || 0;
       // Roll total session token spend onto the parent without altering its context-window gauge or last-turn prompt cache %.
       if (opts.parentChat?.usage && childChat.usage) {
         const paid = Number(childChat.usage.tokens) || 0;
+        // This is a breakdown of this run's charges, never another debit.
+        // A reported cache hit does not imply any particular discount.
+        const u = opts.parentChat.usage;
+        if (lane === "tool" && childChat.usage.requests > 0) {
+          u.workerRuns = (Number(u.workerRuns) || 0) + 1;
+          if (resume) u.workerResumes = (Number(u.workerResumes) || 0) + 1;
+          u.workerRequests = (Number(u.workerRequests) || 0) + childChat.usage.requests;
+          u.workerPrompt = (Number(u.workerPrompt) || 0) + (Number(childChat.usage.prompt) || 0);
+          u.workerCached = (Number(u.workerCached) || 0) + (Number(childChat.usage.cached) || 0);
+        }
         opts.parentChat.usage.subagentTokens = (Number(opts.parentChat.usage.subagentTokens) || 0) + paid;
         opts.parentChat.usage.tokens = (Number(opts.parentChat.usage.tokens) || 0) + paid;
         opts.parentChat.usage.assistTokens = (Number(opts.parentChat.usage.assistTokens) || 0) + (Number(childChat.usage.assistTokens) || 0);
@@ -567,10 +645,10 @@ async function runSubagent(opts) {
       ? uniqueFiles.join(", ")
       : `${uniqueFiles.slice(0, 6).join(", ")} (+${uniqueFiles.length - 6} more)`;
     const laneTag = mode === "read" ? (lane === "assist" ? "read · assist" : "read · tool") : "edit";
-    const last = childChat.messages.at(-1);
+    const last = childChat.messages.length > start ? childChat.messages.at(-1) : null;
     const final = last?.role === "assistant" && !last.tool_calls?.length && !last.meta?.incomplete;
     const answer = final && !failureText ? String(last.content || "").trim() : "";
-    const evidence = observations(childChat.messages);
+    const evidence = observations(childChat.messages.slice(start));
     const reason = opts.parentSignal?.aborted ? SUBAGENT.stopped
       : timedOut ? SUBAGENT.timeout(Math.round(timeoutMs / 1000))
       : hitLimit ? SUBAGENT.cappedNote(hitLimit)
@@ -578,7 +656,8 @@ async function runSubagent(opts) {
       : last?.meta?.incomplete ? SUBAGENT.cutShort
       : !answer ? SUBAGENT.emptyReply
       : evidence.failed ? SUBAGENT.toolFailure : "";
-    const header = SUBAGENT.report({ role, lane: laneTag, calls: steps, reason, ...evidence,
+    const worker = !reason && !signal?.aborted && checkAdmission() ? assignment?.finish(childChat, role, task) : "";
+    const header = SUBAGENT.report({ role, lane: laneTag, calls: steps, reason, worker, ...evidence,
       changed: fileList.length > 480 ? fileList.slice(0, 479) + "…" : fileList });
     const body = answer || (mode === "edit" && !changes.length ? SUBAGENT.noChanges : SUBAGENT.emptyReply);
     const truncated = body.length > MAX_REPORT_CHARS - header.length;
@@ -587,7 +666,8 @@ async function runSubagent(opts) {
     const changeTag = mode === "edit" ? " · " + uniqueFiles.length + (uniqueFiles.length === 1 ? " file changed" : " files changed") : "";
     return {
       output: header + clampReport(body, MAX_REPORT_CHARS - header.length),
-      summary: "Subagent: " + role + " · " + laneTag + " · " + model + " · " + steps + (steps === 1 ? " call" : " calls")
+      ...(worker ? { worker } : {}),
+      summary: (resume ? "Resumed: " : "Subagent: ") + role + " · " + laneTag + " · " + model + " · " + steps + (steps === 1 ? " call" : " calls")
         + changeTag + (outcome ? " · " + outcome : "") + (evidence.limited ? " · partial results" : "")
         + (truncated ? " · report shortened" : ""),
       failed: !!reason,

@@ -43,7 +43,7 @@ function prepare(grant, contract, parsed, room, resolve) {
   const all = [];
   for (const { args, problem, ignored } of parsed) {
     const { role, task, paths, mode } = args;
-    if (problem || ignored?.length || mode !== "edit" || !role?.trim() || !task?.trim()
+    if (problem || ignored?.length || Object.hasOwn(args, "resume") || mode !== "edit" || !role?.trim() || !task?.trim()
       || !Array.isArray(paths) || !paths.length || paths.length > 12
       || paths.some((/** @type {any} */ p) => typeof p !== "string" || !p.trim() || /[\\/]$/.test(p)
         || JSON.stringify(p).length > 200)) return null;

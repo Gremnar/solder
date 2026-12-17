@@ -120,6 +120,16 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 
 <p><img src="media/screenshots/slash-commands.png" width="380" alt="Typing / in the box: the list of slash commands"> <img src="media/screenshots/chats-menu.png" width="380" alt="The chats list, grouped by project and then by age with pinned chats first, and the right-click menu on a chat"></p>
 
+## Following up across files
+
+When delegation is enabled, the Tool model can start workers immediately for independent jobs. Keep iterating in the same chat. For example, ask Solder to trace and fix a pricing rule and a separate notification bug. On the next pass, ask it to adjust just the prices. The main model can send that follow-up straight to the pricing worker, even by itself. It can also do the work directly. You never need to copy a worker ID.
+
+The main model gets a short list of eligible workers with their assignments, files and edit boundaries. A returning worker keeps its own conversation. It must have a fresh grant for the paths it will edit, within its original scope. Regular approvals, Review and Undo still apply. Use `/direct` to keep a task with the main model.
+
+- Same chat and VS Code window only. Solder keeps up to six recent Tool workers per chat and 24 per window in memory. They expire after two hours of inactivity or when the extension reloads. A fork starts without them.
+- Solder retires a worker if you remove one of its earlier assignments or undo its changes. Unsaved edits, changes to its files, compaction, a different connection or model, or new instructions can also prevent reuse. A search alone cannot establish current file contents. Assist workers and `/coordinate` editors start fresh. Turns sharing project notes or inspection frames keep worker histories separate.
+- The provider may discount repeated input. A long worker history can also cost more to resend. **Copy diagnostics** shows recorded Tool worker runs, resumptions, input tokens and reported cache hits. Those tokens already count toward the chat total.
+
 ## Inspecting a saved page
 
 For text alone, select a passage in Live Preview and choose **Add preview selection to Solder draft**. In Static Preview, use **Add selection to draft** for a marked area, a passage from **Page text** or both. The status says when text is included. Close **Page text** to leave the passage out. Review the chip before sending.

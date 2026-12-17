@@ -198,7 +198,7 @@ class WorkspaceTools {
         } catch { return ""; }
       };
       const bound = stamp();
-      child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "",
+      child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "", binding: bound,
         current: () => !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp() === bound };
     }
     child.roots = () => [...child.location.roots];
@@ -280,6 +280,40 @@ class WorkspaceTools {
     const docs = this.editors(full);
     if (docs.length > 1 || (docs.length && !sameEditorPath(docs[0].uri.fsPath, full))) throw new ToolError(TEXTS.targetChanged);
     return docs[0];
+  }
+
+  /**
+   * A worker may reuse file evidence only for ordinary, saved local files.
+   * Re-resolve the original name each time, including the applicable folder rules.
+   * Nothing from a dirty buffer, linked file or external attachment is retained.
+   * @param {string} raw @param {string} [after] expected text hash after an edit
+   * @param {string} [applying] Our verified unsaved edit. Check the original on-disk bytes.
+   */
+  workerVersion(raw, after, applying) {
+    try {
+      const file = this.resolve(raw);
+      const { full, shown } = file;
+      if (file.builtin || (!file.inside && !this.inScratch(full)) || isNetwork(full)
+        || this.needsApproval("read_file", { path: raw })) return null;
+      const root = this.rootOf(full);
+      const rules = root ? folderRules(full, root, ruleNames()).map(r => r.file) : [];
+      const digest = crypto.createHash("sha256");
+      let bytes = 0;
+      for (const name of [full, ...rules]) {
+        const st = fs.lstatSync(name, { bigint: true });
+        if (!st.isFile() || st.nlink !== 1n || ((!applying || !sameEditorPath(name, applying)) && this.dirty(name))
+          || (bytes += Number(st.size)) > 512 * 1024) return null;
+        const data = fs.readFileSync(name);
+        if (data.length !== Number(st.size)) return null;
+        if (name === full && after) {
+          const decoded = decodeText(data);
+          if (decoded === null || hash(decoded) !== after) return null;
+        }
+        digest.update(JSON.stringify([name, realPath(name), String(st.dev), String(st.ino), data.length]));
+        digest.update(data);
+      }
+      return { shown, full: realPath(full), bytes, stamp: digest.digest("hex") };
+    } catch { return null; }
   }
 
   /** Bind a decision to the resolved disk targets and unsaved editor versions.
@@ -2285,7 +2319,7 @@ class WorkspaceTools {
     const raw = exists && !open ? fs.readFileSync(file.full) : null;
     const previous = exists ? (open ? open.getText() : decodeText(/** @type {Buffer} */ (raw))) : "";
     if (previous === null) throw new ToolError(RESULTS.notText(file.shown)); // a binary file: no text to keep for Undo
-    if (exists && hash(previous) === hash(content)) return { output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
+    if (exists && hash(previous) === hash(content)) return { unchanged: hash(previous), output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
     const rules = this.rulesFirst(file, chat); // as an edit's
     if (rules) return rules;
     // The default editor decoder can be lossy on a legacy single-byte file.
