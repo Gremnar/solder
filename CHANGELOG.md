@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.0 (2026-12-17)
+## 0.8.1 (2026-12-17)
 
 Solder can now reproduce a failure, edit the code and run the check again with your approval. Try asking “Run `python verify.py`, fix the calculation, verify the result and document what changed.”
 

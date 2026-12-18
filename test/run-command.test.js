@@ -504,13 +504,16 @@ test("Two chats in one repository run in sibling folders together, and a command
 });
 
 test("A folder reached through a link is held by its real path too", async t => {
-  const { panel, run, first, fake, a, b, live } = await fixture(t);
+  const { panel, run, other, first, fake, a, b, live } = await fixture(t);
   const link = path.join(a, "linked");
   try { fs.symlinkSync(b, link, process.platform === "win32" ? "junction" : "dir"); }
   catch { t.skip("links can't be made here"); return; }
+  // The temporary folder itself may have a short Windows name. Take both paths as a real edit does.
+  const locks = other.tools.lockPaths("write_file", { path: "app.js" });
+  assert.ok(locks.includes(path.join(fs.realpathSync.native(b), "app.js")));
   /** @type {() => void} */
   let release = () => {};
-  const edit = panel.pathLock.withPaths([path.join(b, "app.js")], () => new Promise(r => { release = () => r(undefined); }));
+  const edit = panel.pathLock.withPaths(locks, () => new Promise(r => { release = () => r(undefined); }));
   const running = panel.prepareCommand(run, first, { program: "npm", args: ["test"], cwd: "linked" }).execute(false, live(), always);
   await new Promise(setImmediate);
   assert.equal(fake.started.length, 0, "a write under the link's target goes first");
