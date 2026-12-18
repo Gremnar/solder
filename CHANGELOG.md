@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Project commands need no setup.** In a trusted local workspace, a Tool chat with changes enabled can ask to run tests, builds, linters, scripts and short app checks without a setting to turn on. Each new command still waits for your approval on its card, apart from an exact repeat you allowed in that chat. **Decline**, **Forget**, **Stop**, read-only mode and every other limit work as before. The separate Node.js test runner still needs `solder.nodeTestRunner`.
+- **`solder.enableRun` is retired.** Solder no longer reads it in user, workspace or folder settings, and never changes or removes it. A leftover `true` changes nothing, and a leftover `false` no longer keeps commands unavailable. To keep them off, keep Solder in read-only mode or ask your administrator to set `AllowRun` to `0`. VS Code may mark the leftover entry as an unknown setting. You can delete it.
+- **For administrators.** With `AllowRun` unset or `1`, commands are now available without a user opt-in. Neither value grants approval or lifts another limit. Set `AllowRun` to `0` before deploying this version if commands must stay off. `AllowTestRuns=0`, enforced read-only mode, malformed execution policies and unreadable policy still block both execution tools. The Group Policy template describes the change.
+- **Token use.** Each eligible request now carries the command tool and its instruction, about 350 tokens at four characters a token. In an existing chat that uses prompt caching, the first such request can cost one cache miss.
+
 ## 0.8.1 (2026-12-17)
 
 Solder can now reproduce a failure, edit the code and run the check again with your approval. Try asking “Run `python verify.py`, fix the calculation, verify the result and document what changed.”

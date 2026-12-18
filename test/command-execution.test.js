@@ -167,7 +167,7 @@ for (const cacheDiscount of ["off", "on"]) {
 }
 
 for (const [what, opt] of Object.entries({
-  "a disabled setting": { settings: { runEnabled: false } },
+  "commands unavailable": { settings: { runEnabled: false } },
   "a worker": { settings: { isSubagent: true } },
   "read-only mode": { settings: { readOnly: true } },
   "an Assist model's lane": { settings: { toolModels: "^tools-" } },
@@ -182,8 +182,8 @@ for (const [what, opt] of Object.entries({
   "a command after a read": { calls: [[readCall, runCall], []], says: RUN.separate },
   "a cut-off reply": { finish: "length", calls: [[runCall], []] },
   "new input": { sent: (/** @type {any} */ _s, /** @type {any} */ e) => { if (!e.did) { e.did = true; e.steer("Don't run."); } }, says: RUN.steered },
-  "the setting switched off": { sent: (/** @type {any} */ s) => { s.runEnabled = false; }, says: RUN.unavailable },
-  "the setting switched on after send": { settings: { runEnabled: false }, sent: (/** @type {any} */ s) => { s.runEnabled = true; }, says: RUN.unavailable },
+  "availability withdrawn after send": { sent: (/** @type {any} */ s) => { s.runEnabled = false; }, says: RUN.unavailable },
+  "availability granted after send": { settings: { runEnabled: false }, sent: (/** @type {any} */ s) => { s.runEnabled = true; }, says: RUN.unavailable },
 })) test(what + " cannot start a command or open an approval", async () => {
   const f = fixture(opt);
   await f.engine.ask(f.chat, "Check", opt.extra || {});

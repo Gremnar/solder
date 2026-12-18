@@ -49,7 +49,8 @@ exports.run = async function () {
     fs.writeFileSync(path.join(root, file), source, { flag: "wx" });
     fs.writeFileSync(path.join(root, "addition.cjs"), "module.exports = (a,b) => a-b;\n", { flag: "wx" });
     const scratchTest = 'require("node:test")("scratch", () => require("node:assert/strict").equal(1+2,3));\n';
-    let useScratch = false, offered = false, sends = 0, fixSource = false;
+    // Project commands need no setting, so this profile offers run beside run_tests until AllowRun=0 leaves Node alone.
+    let useScratch = false, offered = false, commands = false, commandsOffered = true, sends = 0, fixSource = false;
     const client = { reply: async (/** @type {any} */ req) => {
       req.beforeSend?.();
       if (req.messages.at(-1).role === "tool") {
@@ -64,6 +65,7 @@ exports.run = async function () {
           arguments: JSON.stringify({ path: path.join(scratch, file), content: scratchTest }) }] };
       }
       offered = req.tools.some((/** @type {any} */ t) => t.function.name === "run_tests");
+      commands = req.tools.some((/** @type {any} */ t) => t.function.name === "run");
       return { content: "", finishReason: "tool_calls", calls: [{ name: "run_tests", id: "again",
         arguments: JSON.stringify({ files: [file], scratch: useScratch }) }] };
     } };
@@ -72,7 +74,7 @@ exports.run = async function () {
     const seen = new Set();
     /** @param {string} action */
     const turn = async (action) => {
-      offered = false;
+      offered = commands = false;
       panel.post();
       const from = panel.chat.messages.length;
       await panel.receiveMessage(panel.view, { type: "send", text: "Check addition", draftId: "check" + ++sends,
@@ -98,6 +100,7 @@ exports.run = async function () {
       const receipt = panel.chat.messages.slice(from).find((/** @type {any} */ m) => m.role === "tool" && m.meta?.name === "run_tests");
       assert.ok(receipt, "missing test receipt");
       assert.equal(offered, action !== "disabled");
+      assert.equal(commands, commandsOffered && action !== "disabled", "run offered");
       assert.equal(cards, ["repeat", "disabled"].includes(action) ? 0 : 1);
       return receipt;
     };
@@ -141,6 +144,10 @@ exports.run = async function () {
     await panel.undoTask(passStart);
     assert.match(fs.readFileSync(path.join(root, "addition.cjs"), "utf8"), /a-b/);
     log("PASS Undo restores the implementation after a passing rerun");
+    policy.apply(new Map([["readonly", 0], ["allowrun", 0]]), "");
+    commandsOffered = false;
+    assert.match((await turn("once")).content, /1 failed/);
+    log("PASS AllowRun=0 removes project commands and keeps the approved Node.js runner");
     policy.apply(new Map([["readonly", 0], ["allowtestruns", 0]]), "");
     assert.match((await turn("disabled")).content, /did not run/i);
     log("PASS organization policy removes the command and blocks an unoffered call");

@@ -25,8 +25,16 @@ exports.run = async function () {
     const root = path.join(dir, "ws");
     assert.equal(path.relative(root, vscode.workspace.workspaceFolders?.[0].uri.fsPath || ""), "");
     const config = vscode.workspace.getConfiguration("solder");
-    assert.equal(config.inspect("enableRun")?.globalValue, true);
+    // Commands need no setting. The retired solder.enableRun, left off in this profile's user settings (and below in
+    // the workspace's), neither enables nor blocks them, and Solder never edits either file.
+    const userSettings = path.join(dir, "commands", "ud", "User", "settings.json"), userText = fs.readFileSync(userSettings, "utf8");
+    assert.equal(config.inspect("enableRun")?.globalValue, false);
+    assert.equal(vscode.extensions.getExtension("gremnar.solder")?.packageJSON.contributes.configuration.properties["solder.enableRun"], undefined);
     assert.ok(!config.get("nodeTestRunner"));
+    const workspaceSettings = path.join(root, ".vscode", "settings.json");
+    assert.ok(!fs.existsSync(workspaceSettings));
+    let leftoverEvents = 0;
+    subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration("solder.enableRun")) leftoverEvents++; }));
     const first = path.join(root, "first job"), second = path.join(root, "second");
     fs.mkdirSync(first);
     fs.mkdirSync(second);
@@ -100,6 +108,17 @@ exports.run = async function () {
       assert.ok(receipt, "missing run receipt");
       return receipt;
     };
+    /** The retired setting in the workspace's own settings file, once VS Code has told every listener. @param {boolean} value */
+    const leftover = async (value) => {
+      const before = leftoverEvents;
+      fs.mkdirSync(path.dirname(workspaceSettings), { recursive: true });
+      fs.writeFileSync(workspaceSettings, JSON.stringify({ "solder.enableRun": value }));
+      await wait(() => leftoverEvents > before && vscode.workspace.getConfiguration("solder").inspect("enableRun")?.workspaceValue === value,
+        "VS Code did not report the workspace setting");
+      return fs.readFileSync(workspaceSettings, "utf8");
+    };
+    let workspaceText = await leftover(false);
+    assert.ok(panel.commandsEnabled(panel.toolsFor(panel.chat)), "available with the retired setting off in user and workspace settings");
     const a = await begin(), card = await approval();
     assert.equal(card.repeatable, true);
     await allow(card, true);
@@ -107,6 +126,10 @@ exports.run = async function () {
     assert.ok(failure.meta.failed);
     assert.match(failure.content, /total=4/);
     assert.equal(state().runGrants, 1);
+    // Changing the retired setting resets nothing: the remembered repeat below still applies.
+    workspaceText = await leftover(true);
+    workspaceText = await leftover(false);
+    assert.equal(panel.runPermissions.count(a.id), 1);
     edit = true;
     const fix = await begin();
     const pass = await finish(fix);
@@ -125,6 +148,7 @@ exports.run = async function () {
       assert.ok(detail.includes(result.content), "the step has its own output");
     }
     log("PASS command approval, saved native fix, exact repeat and separate history for reused call IDs");
+    log("PASS commands need no setting, and the retired one, off or changed in user and workspace settings, resets nothing");
     fs.appendFileSync(entry, "// revised\n");
     const change = await begin(), revised = await approval();
     fs.appendFileSync(entry, "// changed again while waiting\n");
@@ -212,18 +236,36 @@ exports.run = async function () {
     await send({ type: "decide", chatId: a.id, id: last.id, decision: "decline" });
     assert.match((await finish(declined)).content, /declin/i);
     enabled = false;
-    for (const key of ["allowrun", "allowtestruns"]) {
-      policy.apply(new Map([["readonly", 0], [key, 0]]), "");
+    for (const [key, value] of /** @type {[string, any][]} */ ([["allowrun", 0], ["allowtestruns", 0], ["allowrun", "broken"],
+      ["allowtestruns", "broken"], ["allowrun", 2], ["readonly", 1]])) {
+      policy.apply(new Map([["readonly", 0], [key, value]]), "");
       const refusal = await finish(await begin());
-      assert.ok(refusal.meta.failed && !refusal.content.includes("total="));
+      assert.ok(refusal.meta.failed && !refusal.content.includes("total="), key + "=" + value);
+      assert.ok(!state().approvals.length, key + "=" + value);
     }
-    log("PASS declining and each execution policy block the program");
+    policy.apply(new Map([["readonly", 0]]), "The policy could not be read in this check.");
+    assert.ok(!panel.commandsEnabled(panel.toolsFor(panel.chat)), "an unreadable policy");
+    log("PASS declining and each blocking, malformed or unreadable execution policy block the program");
+    // Unset or enabled policy offers the tool and still asks for each new command.
+    enabled = true;
+    for (const given of /** @type {[string, any][][]} */ ([[], [["allowrun", 1]], [["allowrun", 1], ["allowtestruns", 1]]])) {
+      policy.apply(new Map([["readonly", 0], ...given]), "");
+      const asked = await begin(), shown = await approval();
+      await send({ type: "decide", chatId: shown.chatId, id: shown.id, decision: "decline" });
+      const outcome = await finish(asked);
+      assert.ok(outcome.meta.failed && /declin/i.test(outcome.content) && !outcome.content.includes("total="), JSON.stringify(given));
+    }
+    assert.equal(fs.readFileSync(userSettings, "utf8"), userText, "user settings untouched");
+    assert.equal(fs.readFileSync(workspaceSettings, "utf8"), workspaceText, "workspace settings untouched");
+    log("PASS unset and enabled policies still ask, and the retired setting's files are never edited");
   } catch (error) { log("!!! " + String(error instanceof Error ? error.stack : error)); }
   finally {
     own.window.showWarningMessage = warning;
     panel?.runs.stopAll();
     for (const sub of subscriptions) sub.dispose();
     policy.apply(new Map(), "");
+    // The workspace is shared with the other checks.
+    try { fs.rmSync(path.join(dir, "ws", ".vscode"), { recursive: true, force: true }); } catch { /* best effort */ }
     log("=== end");
   }
 };

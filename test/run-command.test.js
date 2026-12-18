@@ -13,8 +13,11 @@ const os = require("node:os");
 const Module = /** @type {any} */ (require("node:module"));
 
 const uri = (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file" });
-/** What the fixture's machine says: its user setting, a workspace value that must never count, and read-only mode. */
-const machine = { enableRun: /** @type {any} */ (true), workspaceRun: /** @type {any} */ (undefined), readOnly: false };
+/**
+ * What the fixture's machine says: read-only mode, and the retired `solder.enableRun` left over at any scope, which
+ * must neither count nor ever be written. Every settings write is recorded.
+ */
+const machine = { readOnly: false, legacy: /** @type {Record<string, any>} */ ({}), writes: /** @type {any[]} */ ([]) };
 const api = /** @type {any} */ ({
   Uri: { file: uri }, FileType: { File: 1, Directory: 2 },
   env: {},
@@ -22,8 +25,10 @@ const api = /** @type {any} */ ({
   workspace: {
     isTrusted: true, textDocuments: /** @type {any[]} */ ([]), workspaceFolders: /** @type {any[]} */ ([]),
     getConfiguration: () => ({
-      get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? machine.readOnly : d,
-      inspect: (/** @type {string} */ k) => k === "enableRun" ? { globalValue: machine.enableRun, workspaceValue: machine.workspaceRun } : {},
+      get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? machine.readOnly
+        : k === "enableRun" ? machine.legacy.workspaceFolderValue ?? machine.legacy.workspaceValue ?? machine.legacy.globalValue ?? d : d,
+      inspect: (/** @type {string} */ k) => k === "enableRun" ? { key: "solder.enableRun", ...machine.legacy } : {},
+      update: (/** @type {any[]} */ ...write) => { machine.writes.push(write); return Promise.resolve(); },
     }),
   },
 });
@@ -94,7 +99,7 @@ async function fixture(t) {
   const root = path.join(top, "workspace"), storage = path.join(top, "store");
   const a = path.join(root, "a"), b = path.join(root, "b");
   for (const dir of [a, b]) fs.mkdirSync(dir, { recursive: true });
-  Object.assign(machine, { enableRun: true, workspaceRun: undefined, readOnly: false });
+  Object.assign(machine, { readOnly: false, legacy: {}, writes: [] });
   api.workspace.isTrusted = true;
   api.workspace.textDocuments = [];
   api.workspace.workspaceFolders = [{ uri: uri(root) }];
@@ -259,8 +264,13 @@ test("A card is answered only in its own chat, on screen, with allow or decline"
   assert.deepEqual(other.decided, [{ id: "r2", decision: "decline", remember: true }]);
 });
 
-test("Only an interactive, writable Tool chat in a trusted local window with the user's own opt-in is offered run", async t => {
-  const { panel, run, other, plan } = await fixture(t);
+/** The retired `solder.enableRun` as earlier versions may have left it: off, on, malformed, at each scope, and mixed. */
+const LEGACY = [{}, { globalValue: false }, { globalValue: true }, { globalValue: "true" }, { globalValue: 0 },
+  { workspaceValue: false }, { workspaceValue: true }, { workspaceFolderValue: false }, { workspaceFolderValue: true },
+  { globalValue: true, workspaceValue: false, workspaceFolderValue: false }, { globalValue: false, workspaceValue: true, workspaceFolderValue: true }];
+
+test("An interactive, writable Tool chat in a trusted local window is offered run with no setting of its own", async t => {
+  const { panel, run, other, plan, fake } = await fixture(t);
   assert.equal(panel.commandsAllowed(run), true);
   assert.equal(panel.createEngine(run).settings().runEnabled, true);
   assert.ok(panel.host(run).prepareCommand(run.chat, { program: "npm", args: ["test"] }));
@@ -277,39 +287,72 @@ test("Only an interactive, writable Tool chat in a trusted local window with the
   panel.runs.delete(run.id);
   assert.equal(plan(), null, "a finished run");
   panel.runs.set(run.id, run);
-  const getConfiguration = api.workspace.getConfiguration, settings = panel.settings;
-  /** @type {[string, () => void, () => void][]} */
-  const switches = [
-    ["untrusted", () => { api.workspace.isTrusted = false; }, () => { api.workspace.isTrusted = true; }],
-    ["remote", () => { api.env.remoteName = "ssh-remote"; }, () => { delete api.env.remoteName; }],
-    ["read-only", () => { machine.readOnly = true; }, () => { machine.readOnly = false; }],
-    ["off", () => { machine.enableRun = false; }, () => { machine.enableRun = true; }],
-    ["not a boolean", () => { machine.enableRun = "true"; }, () => { machine.enableRun = true; }],
-    ["workspace only", () => { machine.enableRun = undefined; machine.workspaceRun = true; }, () => { machine.enableRun = true; machine.workspaceRun = undefined; }],
-    ["AllowRun 0", () => policy.apply(new Map([["allowrun", 0]]), ""), () => policy.apply(new Map(), "")],
-    ["AllowTestRuns 0", () => policy.apply(new Map([["allowtestruns", 0]]), ""), () => policy.apply(new Map(), "")],
-    ["AllowTestRuns broken", () => policy.apply(new Map([["allowtestruns", "broken"]]), ""), () => policy.apply(new Map(), "")],
-    ["policy unreadable", () => policy.apply(new Map(), "policy unavailable"), () => policy.apply(new Map(), "")],
-    ["no settings", () => { api.workspace.getConfiguration = () => { throw new Error("unavailable"); }; }, () => { api.workspace.getConfiguration = getConfiguration; }],
-    ["another folder set", () => { api.workspace.workspaceFolders = [...api.workspace.workspaceFolders, { uri: uri(os.tmpdir()) }]; },
-      () => { api.workspace.workspaceFolders = api.workspace.workspaceFolders.slice(0, 1); }],
-    ["new connection", () => { panel._client = {}; }, () => { panel._client = run.route; }],
-    ["assist lane", () => { panel.settings = () => ({ model: "model-a", assistModels: ["model-a"], maxRounds: 4, compactAt: 100000 }); },
-      () => { panel.settings = settings; }],
-  ];
-  for (const [name, off, on] of switches) {
-    off();
-    assert.equal(plan(), null, name);
-    on();
-    assert.ok(plan(), name + " restored");
+  // Being offered is never being allowed: every new command still waits for its card, and nothing has started.
+  for (const legacy of LEGACY) {
+    machine.legacy = legacy;
+    const card = plan();
+    assert.ok(card && !card.allowed && card.repeatable, JSON.stringify(legacy));
+    assert.equal(panel.commandsAllowed(run), true, JSON.stringify(legacy));
   }
-  policy.apply(new Map([["allowrun", 1], ["allowtestruns", 1]]), "");
-  assert.ok(plan(), "a policy of 1 still leaves the choice to the user");
-  machine.enableRun = false;
-  assert.equal(plan(), null);
+  assert.equal(fake.started.length, 0);
+  assert.equal(panel.runPermissions.count(run.id), 0);
+  assert.deepEqual(machine.writes, [], "the retired setting is never written, nor any other");
 });
 
-for (const change of ["trust", "workspace", "setting", "policy", "mode", "connection", "delete", "contents", "switch", "reset", "moved", "stop", "dirty"]) {
+test("Unset and enabled execution policies leave every guard in place, whatever the retired setting says", async t => {
+  const { panel, run, plan, fake } = await fixture(t);
+  const getConfiguration = api.workspace.getConfiguration, settings = panel.settings;
+  for (const [label, given] of /** @type {[string, [string, any][]][]} */ ([["unset", []], ["AllowRun 1", [["allowrun", 1]]],
+    ["AllowTestRuns 1", [["allowtestruns", 1]]], ["both 1", [["allowrun", 1], ["allowtestruns", 1]]], ["ReadOnly 0", [["readonly", 0], ["allowrun", 1]]]])) {
+    for (const legacy of [{}, { globalValue: true }, { workspaceValue: true, workspaceFolderValue: true }]) {
+      const at = label + " " + JSON.stringify(legacy);
+      const baseline = () => policy.apply(new Map(given), "");
+      const blocked = (/** @type {[string, any][]} */ extra) => () => policy.apply(new Map([...given, ...extra]), "");
+      baseline();
+      machine.legacy = legacy;
+      const card = plan();
+      assert.ok(card && !card.allowed, at + ": offered, still asking");
+      /** @type {[string, () => void, () => void][]} */
+      const switches = [
+        ["untrusted", () => { api.workspace.isTrusted = false; }, () => { api.workspace.isTrusted = true; }],
+        ["remote", () => { api.env.remoteName = "ssh-remote"; }, () => { delete api.env.remoteName; }],
+        ["read-only", () => { machine.readOnly = true; }, () => { machine.readOnly = false; }],
+        ["ReadOnly 1", blocked([["readonly", 1]]), baseline],
+        ["ReadOnly broken", blocked([["readonly", "broken"]]), baseline],
+        ["AllowRun 0", blocked([["allowrun", 0]]), baseline],
+        ["AllowRun 2", blocked([["allowrun", 2]]), baseline],
+        ["AllowRun broken", blocked([["allowrun", "broken"]]), baseline],
+        ["AllowTestRuns 0", blocked([["allowtestruns", 0]]), baseline],
+        ["AllowTestRuns broken", blocked([["allowtestruns", "broken"]]), baseline],
+        ["policy unreadable", () => policy.apply(new Map(given), "policy unavailable"), baseline],
+        ["no settings", () => { api.workspace.getConfiguration = () => { throw new Error("unavailable"); }; }, () => { api.workspace.getConfiguration = getConfiguration; }],
+        ["another folder set", () => { api.workspace.workspaceFolders = [...api.workspace.workspaceFolders, { uri: uri(os.tmpdir()) }]; },
+          () => { api.workspace.workspaceFolders = api.workspace.workspaceFolders.slice(0, 1); }],
+        ["new connection", () => { panel._client = {}; }, () => { panel._client = run.route; }],
+        ["assist lane", () => { panel.settings = () => ({ model: "model-a", assistModels: ["model-a"], maxRounds: 4, compactAt: 100000 }); },
+          () => { panel.settings = settings; }],
+        ["not interactive", () => { run.interactive = false; }, () => { run.interactive = true; }],
+        ["read-only task", () => { run.readOnly = true; }, () => { delete run.readOnly; }],
+        ["moved folder", () => { run.testsMoved = true; }, () => { delete run.testsMoved; }],
+      ];
+      // An enforced ReadOnly of 0 keeps changes on, so the user's own read-only switch is not theirs to flip there.
+      for (const [name, off, on] of switches.filter(([name]) => name !== "read-only" || !given.some(([k]) => k === "readonly"))) {
+        off();
+        assert.equal(plan(), null, at + ": " + name);
+        // A changed connection or an Assist recipient is refused per command (and the engine keeps run off that lane).
+        if (name !== "new connection" && name !== "assist lane") assert.equal(panel.commandsAllowed(run), false, at + ": " + name);
+        on();
+        const again = plan();
+        assert.ok(again && !again.allowed, at + ": " + name + " restored");
+      }
+    }
+  }
+  assert.equal(fake.started.length, 0);
+  assert.equal(panel.runPermissions.count(run.id), 0);
+  assert.deepEqual(machine.writes, []);
+});
+
+for (const change of ["trust", "workspace", "policy", "tests policy", "broken policy", "unreadable policy", "mode", "connection", "delete", "contents", "switch", "reset", "moved", "stop", "dirty"]) {
   test("A pending command is checked again under the folder lock, before it starts: " + change, async t => {
     const { panel, first, second, a, fake, plan, root } = await fixture(t);
     const card = plan();
@@ -322,8 +365,10 @@ for (const change of ["trust", "workspace", "setting", "policy", "mode", "connec
       switch (change) {
         case "trust": api.workspace.isTrusted = false; break;
         case "workspace": api.workspace.workspaceFolders = [{ uri: uri(path.join(root, "b")) }]; break;
-        case "setting": machine.enableRun = false; break;
         case "policy": policy.apply(new Map([["allowrun", 0]]), ""); break;
+        case "tests policy": policy.apply(new Map([["allowtestruns", 0]]), ""); break;
+        case "broken policy": policy.apply(new Map([["allowrun", "broken"]]), ""); break;
+        case "unreadable policy": policy.apply(new Map(), "policy unavailable"); break;
         case "mode": machine.readOnly = true; break;
         case "connection": panel._client = {}; break;
         case "delete": assert.ok(panel.store.remove(first.id) !== false); break;
@@ -344,6 +389,25 @@ for (const change of ["trust", "workspace", "setting", "policy", "mode", "connec
     assert.equal(panel.runningCommands.size, 0);
   });
 }
+
+test("A leftover enableRun appearing or changing while an approved command waits for its folder changes nothing", async t => {
+  const { panel, first, a, fake, plan } = await fixture(t);
+  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
+  for (const legacy of LEGACY) {
+    const card = plan();
+    assert.ok(card && !card.allowed, JSON.stringify(legacy));
+    const controller = new AbortController();
+    let result;
+    await panel.pathLock.withPaths([path.join(a, "package.json")], async () => {
+      result = card.execute(false, controller.signal, () => !controller.signal.aborted, { approved: true, started() {} });
+      machine.legacy = legacy;
+    });
+    assert.deepEqual(await /** @type {any} */ (result), RUN.report(fake.result), JSON.stringify(legacy));
+  }
+  assert.equal(fake.started.length, LEGACY.length);
+  assert.equal(panel.runPermissions.count(first.id), 0, "one-time approvals remember nothing");
+  assert.deepEqual(machine.writes, []);
+});
 
 test("Only a fresh click survives a chat switch in the folder queue, and Stop or changed inputs still win", async t => {
   const { panel, first, second, a, fake, plan } = await fixture(t);

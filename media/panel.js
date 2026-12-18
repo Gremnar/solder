@@ -644,7 +644,7 @@
         `<div class="field-label" id="sf-access-label"><span>What Solder may do</span>${orgMark("access")}${saved("access")}</div><div class="segs" role="group" aria-labelledby="sf-access-label">` +
         [["read", "Read only"], ["change", "Read and change files"]].map(([value, text]) => `<button class="seg${s.access === value ? " on" : ""}" data-sfield="access" data-value="${value}" aria-pressed="${s.access === value}">${text}</button>`).join("") + `</div>` +
         `<div class="hint">Solder starts in read-only mode. It can read, search and explain your code. Changes and command execution are off.</div>` +
-        `<div class="hint">To run checks with approval, enable changes and configure <b>Node Test Runner</b> or <b>Enable Run</b> in <button class="link" data-sact="vscodeSettings">VS Code’s settings</button>. Programs run outside Undo.</div>`),
+        `<div class="hint">With changes on, a Tool chat in a trusted local workspace can ask to run project commands unless your organization turns them off. Each new command needs your approval. For the separate Node.js test runner, set <b>Node Test Runner</b> in <button class="link" data-sact="vscodeSettings">VS Code’s settings</button>. Programs run outside Undo.</div>`),
       docs: section("",
         `<div class="docs-head"><span id="docs-status" class="status-pill${status.busy ? " busy" : ""}">${escape(status.text)}</span>` +
         (s.docs.length || (s.orgDocs || []).length ? `<button class="link" data-sact="reindex">Index again</button>` : "") + `</div>` +
@@ -1007,7 +1007,7 @@
     model: ["Your default model", "New chats start with it; each chat can switch beside Send."],
     docs: ["Your own docs", "Optional. Folders of reference docs that live only on your PC: APIs, schematics, specifications. They're indexed here; only the passages the model reads are sent. Plain text and Word, Excel and PowerPoint files; not PDFs."],
     rules: ["About you and your code", "Optional. A few plain lines the model always follows: languages and versions, style, what not to touch."],
-    changes: ["Let Solder make changes?", "Solder starts in read-only mode: it reads, searches and explains your code, but can't create, edit, move or delete files. Enable tools to let it make changes too. Each one is saved at once, and you can review and undo it; deleting asks you first."],
+    changes: ["Let Solder make changes?", "Solder starts in read-only mode: it reads, searches and explains your code, but can't create, edit, move or delete files. Enable tools to let it make changes too. Each one is saved at once, and you can review and undo it; deleting asks you first. A Tool chat can then also ask to run a project command, which waits for your approval."],
     done: ["You're set", "Solder is ready. You can change any of this in Settings, or run this again from the ⋯ menu."],
   };
 

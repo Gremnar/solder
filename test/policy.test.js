@@ -2,7 +2,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { Policy, parseRegFile } = require("../src/policy.js");
+const { Policy, parseRegFile, SETTINGS } = require("../src/policy.js");
 
 const KEY = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\\Solder";
 /** UTF-16 text as reg.exe exports it: a multi-string as hex(7) bytes. @param {string[]} items */
@@ -227,13 +227,15 @@ test("Test execution policy changes include newly malformed and removed values",
   assert.equal(enforced.wrap(userConfig({})).get("allowTestRuns", 1), 0);
 });
 
-test("Project commands require a separate machine opt-in and an independent policy", async () => {
+test("Project commands need no setting of the user's, only an independent policy can turn them off", async () => {
   const manifest = require("node:fs").readFileSync(require.resolve("../package.json"), "utf8");
   const settings = JSON.parse(manifest).contributes.configuration.properties;
-  const option = settings["solder.enableRun"];
-  assert.equal(option.type, "boolean");
-  assert.equal(option.scope, "machine");
-  assert.equal(option.default, false);
+  // The retired opt-in is gone; the separate Node.js test runner keeps its own machine setting, empty by default.
+  assert.ok(!Object.hasOwn(settings, "solder.enableRun"));
+  assert.ok(!Object.keys(settings).some(name => /enable.?run|allow.?run/i.test(name)));
+  assert.deepEqual([settings["solder.nodeTestRunner"].type, settings["solder.nodeTestRunner"].scope, settings["solder.nodeTestRunner"].default],
+    ["string", "machine", ""]);
+  assert.ok(!Object.hasOwn(SETTINGS, "enableRun"), "no policy maps to the retired setting");
   const machine = /** @type {Record<string, any>} */ ({ AllowRun: 0 });
   const policy = await policyWith(machine, { AllowRun: 1, AllowTestRuns: 1 });
   assert.equal(policy.wrap(userConfig({})).get("allowRun", 1), 0);
@@ -246,4 +248,8 @@ test("Project commands require a separate machine opt-in and an independent poli
   assert.ok(!policy.problems.length);
   assert.equal(policy.wrap(userConfig({})).get("allowRun", 0), 1);
   assert.ok(!policy.locked("enableRun"));
+  // The user's own leftovers never stand in for the policy, and reading them writes nothing.
+  const stale = userConfig({ enableRun: false, allowRun: 0, allowTestRuns: 0 });
+  assert.deepEqual([policy.wrap(stale).get("allowRun", 0), policy.wrap(stale).get("allowTestRuns", 0)], [1, 1]);
+  assert.deepEqual(stale.updates, []);
 });

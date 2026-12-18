@@ -13,7 +13,7 @@
 | **What it is** | A model the endpoint serves with tool calling (OpenAI-style function calling) | A model the endpoint serves for chat only, without tool calling |
 | **What Solder sends** | A system prompt, your messages, and its tools in the request's `tools` array | Your messages only: no `tools` array and no system prompt. Solder's tools and instructions are described in plain words inside your message |
 | **How it asks for a tool** | A native tool call in its reply (`tool_calls`) | A short request it writes as text in its reply, which Solder reads and runs |
-| **Which tools can it use?** | Workspace tools, plus optional worker delegation, visual inspection and approved Node.js tests | Workspace tools, including search and edits. Approvals, Review, Undo, read-only mode, skills and docs also work. |
+| **Which tools can it use?** | Workspace tools, plus approved project commands, and optional worker delegation, visual inspection and approved Node.js tests | Workspace tools, including search and edits. Approvals, Review, Undo, read-only mode, skills and docs also work. |
 | **Each step** | Faster; takes a thinking level | A few seconds slower; no thinking level |
 | **Typical** | Most OpenAI-compatible APIs, and local servers with function calling turned on | Models a gateway offers for chat without tool calling; some gateways don't count them against a daily allowance |
 
@@ -72,6 +72,7 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 **Solder starts in read-only mode.** It reads, searches and explains your code, but it can't create, edit, move or delete files: the tools that change files aren't offered to the model, and aren't run if it asks for one anyway. When a task needs a change, it shows you what to change instead.
 
 - **Turn changes on** with **Enable tools** in the strip at the top of the panel, in the guided setup, or in **Settings → Connection → Changes**. It's a one-time choice: Solder never goes back to read-only mode by itself. You can turn it back on in Settings.
+- **With changes on, a Tool chat can also ask to run project commands.** Nothing runs until you approve it (see [Run project commands](#run-project-commands)). Read-only mode keeps commands off too.
 - **For organizations:** the `ReadOnly` policy keeps every user in read-only mode, or turns changes on for everyone (see [docs/POLICY.md](docs/POLICY.md)).
 - **Already using Solder?** If you had set it up before read-only mode came in, changes stay on.
 
@@ -144,7 +145,7 @@ Use UTF-8 files up to 512 KB under a trusted local workspace or this chat's scra
 
 ## What it can do
 
-Solder uses its built-in tools for reading, searching and editing files. Two optional tools let it check its work. You can enable the Node.js test runner alone, project commands alone, or both. Each requires your approval.
+Solder uses its built-in tools for reading, searching and editing files. Two more tools let it check its work, each with your approval. Project commands need no setup in a Tool chat with changes on. The Node.js test runner is off until you set it up. Your organization can turn off either.
 
 | Tool | What it does |
 |---|---|
@@ -158,11 +159,11 @@ Solder uses its built-in tools for reading, searching and editing files. Two opt
 | `remove_item` | Deletes a file or folder, after asking. It can be undone. |
 | `problems` | Lists the errors and warnings VS Code shows. |
 | `run_tests` | Runs named Node.js tests in the working folder or the chat scratch folder. Off by default. |
-| `run` | Starts a project command, such as a test, build, linter, script or app that exits. Off by default. |
+| `run` | Starts a project command, such as a test, build, linter, script or app that exits. Available in a Tool chat with changes on. Asks before each new command. |
 
 ### Run project commands
 
-In a trusted local workspace, open **VS Code Settings**, select **User**, search for `solder.enableRun` and turn on **Solder › Enable Run**. Use a Tool chat with changes enabled. Solder can read the project's instructions to find out how to test it with programs installed on your machine.
+In a trusted local workspace, use a Tool chat with changes enabled. There's nothing to turn on. Solder can read the project's instructions to find out how to test it with programs installed on your machine. It asks before each new command.
 
 Try asking **“Reproduce the invoice bug with `python verify.py`, fix the calculation, run the check again and document the result.”**
 
@@ -174,6 +175,8 @@ Try asking **“Reproduce the invoice bug with `python verify.py`, fix the calcu
 Solder starts one program directly with separate arguments and no terminal input. For example, ask it to run `python -m unittest discover`, `npm test` or `pwsh -NoProfile -File verify.ps1`. The extension uses a limited environment. A program installed only in a terminal session may need an explicit executable path. See the [command reference](docs/REFERENCE.md#project-commands) for details.
 
 **Only approve code you trust.** Programs run with your account's permissions. They can change files outside the working folder, contact other systems and print private information that reaches the model. **Stop** requests cancellation. Review and Undo cover Solder's own edits. They cannot undo a program's effects. See [Security](SECURITY.md) and [organization policy](docs/POLICY.md).
+
+**Upgrading from 0.8.0 or 0.8.1.** The **Solder › Enable Run** setting (`solder.enableRun`) is gone. Solder no longer reads it in user, workspace or folder settings, and never changes or removes it. A leftover `true` changes nothing, and a leftover `false` no longer keeps commands unavailable. Each new command still waits for you on its card, and **Decline** closes command and test execution for the task. To keep commands off, keep Solder in read-only mode, or ask your administrator to set the `AllowRun` policy to `0`. VS Code may mark the leftover entry as an unknown setting. You can delete it yourself.
 
 ### Run selected tests
 

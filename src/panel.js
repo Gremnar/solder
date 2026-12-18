@@ -408,7 +408,8 @@ class SolderPanel {
         if (!event.affectsConfiguration("solder")) return;
         if (["nodeTestRunner", "readOnly", "model", "toolModels", "assistModels", "modelFilter", "scratchFolder"]
           .some(k => event.affectsConfiguration("solder." + k))) this.resetTests();
-        if (["enableRun", "readOnly", "model", "toolModels", "assistModels", "modelFilter", "scratchFolder"]
+        // Commands need no setting of their own: a leftover solder.enableRun, at any scope, changes nothing.
+        if (["readOnly", "model", "toolModels", "assistModels", "modelFilter", "scratchFolder"]
           .some(k => event.affectsConfiguration("solder." + k))) this.resetRuns();
         if (["endpoint", "model", "allowDelegate", "readOnly", "toolModels", "assistModels", "scratchFolder",
           "rules", "instructionFiles", "skillsFolders", "skillsOff", "docsFolders", "modelFilter"].some(k => event.affectsConfiguration(`solder.${k}`)))
@@ -420,7 +421,7 @@ class SolderPanel {
           this.preview.visual?.revoke();
         if (connChanged) { this.resetClient(); this.cacheDiscount = this._loadCacheDiscount(); }
         if (modelsChanged) this.refreshModels();
-        else if (["readOnly", "model", "effort", "toolModels", "assistModels", "promptCaching", "compactAtTokens", "autoPreview", "nodeTestRunner", "enableRun", "scratchFolder"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
+        else if (["readOnly", "model", "effort", "toolModels", "assistModels", "promptCaching", "compactAtTokens", "autoPreview", "nodeTestRunner", "scratchFolder"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
           this.settingsScreen.syncModels();
           this.post();
         }
@@ -930,9 +931,11 @@ class SolderPanel {
   }
 
   /**
-   * The user's own opt-in in their user (machine) settings only, never a workspace or folder value, under the
-   * organisation's AllowRun and AllowTestRuns policies (absent allows the opt-in; any other value than 1 turns it off).
-   * Only a trusted, local, writable window whose workspace folders all are still the ones `tools` was made for.
+   * Needs no setting of the user's. Only a trusted, local, writable window whose workspace folders all are still the
+   * ones `tools` was made for, under the organisation's AllowRun and AllowTestRuns policies (absent or 1 leaves it on;
+   * any other value, one that won't read, or a policy that can't be read turns it off). The retired
+   * `solder.enableRun` is neither read nor written, at any scope. Being offered is not being allowed: each command
+   * still needs its card, or this chat's remembered exact repeat.
    * @param {any} tools @returns {boolean}
    */
   commandsEnabled(tools) {
@@ -941,7 +944,7 @@ class SolderPanel {
       const settings = solderSettings();
       if (policy.problems.some(p => /^(AllowRun|AllowTestRuns|ReadOnly):/.test(p))
         || ["allowRun", "allowTestRuns"].some(name => policy.locked(name) && settings.get(name, 0) !== 1)) return false;
-      if (settings.inspect("enableRun")?.globalValue !== true || !tools?.location?.current()) return false;
+      if (!tools?.location?.current()) return false;
       const roots = tools.roots();
       return roots.length > 0 && roots.length === (vscode.workspace.workspaceFolders || []).length;
     } catch { return false; }

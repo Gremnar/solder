@@ -45,11 +45,13 @@ function runOne(code, dir, name, peer = false) {
   const runner = name === "testing" || name === "commands";
   const profile = peer ? path.join(dir, "peer") : runner ? path.join(dir, name) : dir;
   if (runner) {
-    // Each opt-in lives in its own throwaway profile. Never enable commands in the Node-only test.
+    // Each runner check has its own throwaway profile. Commands need no setting: the command check leaves the retired
+    // solder.enableRun off, as an earlier version may have, to show it no longer counts and is never edited. Only the
+    // test check sets the Node.js runner.
     const folder = path.join(profile, "ud", "User");
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "settings.json"), JSON.stringify(name === "commands" ? {
-      "solder.enableRun": true, "solder.notifyWhenAway": false,
+      "solder.enableRun": false, "solder.notifyWhenAway": false,
     } : {
       "solder.nodeTestRunner": process.execPath, "solder.scratchFolder": path.join(dir, "test-scratch"),
     }), { flag: "wx" });
