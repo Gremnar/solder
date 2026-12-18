@@ -36,3 +36,13 @@ test("every string and presentation the ADMX names is in the ADML", () => {
   for (const [, id] of admx.matchAll(/\$\(string\.([^)]+)\)/g)) assert.ok(strings.has(id), `string ${id}`);
   for (const [, id] of admx.matchAll(/\$\(presentation\.([^)]+)\)/g)) assert.ok(presentations.has(id), `presentation ${id}`);
 });
+
+test("the read-only and command policy help agree: changes on offers commands, each still asking, and no user opt-in", () => {
+  const help = (/** @type {string} */ id) => [...adml.matchAll(/<string id="([^"]+)">([^<]*)<\/string>/g)].find((m) => m[1] === id)?.[2] || "";
+  const readOnly = help("ReadOnly_Help"), allowRun = help("AllowRun_Help");
+  assert.match(readOnly, /can't create, edit, move or delete files or run commands/);
+  assert.match(readOnly, /With changes on, a Tool chat in a trusted local workspace can also ask to run project commands, each after the user's approval/);
+  assert.match(readOnly, /To keep changes on without commands, also disable Allow approved project commands\./);
+  assert.match(allowRun, /without user setup\. Neither grants approval or lifts another restriction/);
+  assert.doesNotMatch(allowRun, /opt in/i);
+});

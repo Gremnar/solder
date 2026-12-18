@@ -484,8 +484,8 @@
   function renderReadOnly() {
     const strip = $("read-only");
     const html = !state.readOnly ? "" : `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.2"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>` +
-      (state.readOnlyLocked ? `<span class="msg"><b>Read-only mode</b>, set by your organization: Solder can look, not change files.</span>`
-        : `<span class="msg"><b>Read-only mode</b>: Solder can look, not change files.</span><button class="link-button primary" data-action="allowChanges">Enable tools</button>`);
+      (state.readOnlyLocked ? `<span class="msg"><b>Read-only mode</b>, set by your organization: Solder can look, not change files or run commands.</span>`
+        : `<span class="msg"><b>Read-only mode</b>: Solder can look, not change files or run commands.</span><button class="link-button primary" data-action="allowChanges" title="Lets Solder change files. Tool chats can then ask to run commands, each after your approval.">Enable tools</button>`);
     if (html === readOnlyShown) return;
     readOnlyShown = html;
     strip.classList.toggle("hidden", !html);

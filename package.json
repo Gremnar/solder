@@ -132,7 +132,7 @@
         "solder.modelNames": { "scope": "machine", "type": "object", "default": {}, "additionalProperties": { "type": "string" }, "order": 4,
           "markdownDescription": "Short names for the model picker: `{ \"<model id>\": \"<name>\" }`." },
         "solder.readOnly": { "type": "boolean", "default": true, "scope": "application", "order": 4.5,
-          "markdownDescription": "Read-only mode: Solder reads, searches and explains your code, but can't create, edit, move or delete files. Solder starts in it; turn it off with **Enable tools** at the top of Solder's panel, in the guided setup, or in Solder's Settings. Nothing turns it on again but you." },
+          "markdownDescription": "Read-only mode: Solder reads, searches and explains your code, but can't create, edit, move or delete files or run commands. Solder starts in it; turn it off with **Enable tools** at the top of Solder's panel, in the guided setup, or in Solder's Settings. With it off, a Tool chat in a trusted local workspace can also ask to run project commands, each after your approval, unless your organization turns them off. Nothing turns it on again but you." },
         "solder.notifyWhenAway": { "type": "boolean", "default": true, "scope": "application", "order": 4.7,
           "markdownDescription": "Show a VS Code notification when a reply finishes, fails, or pauses for your approval while VS Code isn't focused or Solder's side bar is hidden." },
         "solder.autoPreview": { "type": "boolean", "default": true, "scope": "application", "order": 4.8,

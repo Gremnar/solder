@@ -236,6 +236,10 @@ test("Project commands need no setting of the user's, only an independent policy
   assert.deepEqual([settings["solder.nodeTestRunner"].type, settings["solder.nodeTestRunner"].scope, settings["solder.nodeTestRunner"].default],
     ["string", "machine", ""]);
   assert.ok(!Object.hasOwn(SETTINGS, "enableRun"), "no policy maps to the retired setting");
+  // Where read-only mode is turned off, the description says commands come with it, each still asking first.
+  const readOnlyText = settings["solder.readOnly"].markdownDescription;
+  assert.match(readOnlyText, /can't create, edit, move or delete files or run commands/);
+  assert.match(readOnlyText, /can also ask to run project commands, each after your approval, unless your organization turns them off/);
   const machine = /** @type {Record<string, any>} */ ({ AllowRun: 0 });
   const policy = await policyWith(machine, { AllowRun: 1, AllowTestRuns: 1 });
   assert.equal(policy.wrap(userConfig({})).get("allowRun", 1), 0);

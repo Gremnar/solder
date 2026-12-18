@@ -4,7 +4,7 @@ Concise reference for Solder's features, tools, preview rules, workflows, and co
 
 ## Core Principles
 
-- **Execution.** Files, search, Git and diagnostics use dedicated tools. Both execution tools are optional. When a command cannot run, offer a manual command and mark the check unrun.
+- **Execution.** Files, search, Git and diagnostics use dedicated tools. Project commands need no setup in eligible chats and ask before each new command. The Node.js test runner is optional. When a command cannot run, offer a manual command and mark the check unrun.
 - **Network access.** Solder contacts only the configured OpenAI-compatible gateway. Approved programs run under your account and can make their own network requests.
 - **Undoable edits:** Every `edit_file`, `write_file`, `move_item`, and `remove_item` keeps a backup behind **Review** (VS Code diff) and **Undo** (per step or per turn).
 

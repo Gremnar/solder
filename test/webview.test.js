@@ -641,6 +641,14 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     assert.equal(elements.get("input").value, "", "late replay cannot settle a different Send");
     onMessage({ data: { type: "draftResult", chatId: next.chatId, draftId: next.draftId, accepted: true } });
   }
+  // Read-only mode's strip says commands are off too, and Enable tools says they then still wait for approval.
+  onMessage({ data: baseState({ busy: false, readOnly: true }) });
+  const strip = elements.get("read-only").innerHTML;
+  assert.match(strip, /<b>Read-only mode<\/b>: Solder can look, not change files or run commands\./);
+  assert.match(strip, /data-action="allowChanges" title="Lets Solder change files\. Tool chats can then ask to run commands, each after your approval\.">Enable tools</);
+  onMessage({ data: baseState({ busy: false, readOnly: true, readOnlyLocked: true }) });
+  assert.match(elements.get("read-only").innerHTML, /set by your organization: Solder can look, not change files or run commands\./);
+  assert.doesNotMatch(elements.get("read-only").innerHTML, /allowChanges/);
 });
 
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {

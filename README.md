@@ -38,7 +38,7 @@ More on how Solder runs Assist models: [Assist models in detail](#assist-models-
 
 **Every setting can be enforced and locked through Group Policy or Intune.**
 
-- **Read-only by default:** Solder starts unable to change files, for policies that want agentic AI read-only unless a user opts in. Enforce it, or turn changes on for everyone.
+- **Read-only by default:** Solder starts unable to change files or run commands, for policies that want agentic AI read-only unless a user opts in. Enforce it, or turn changes on for everyone.
 - **Lock the gateway:** set the address once for every user, and they can't point Solder anywhere else. If the policy can't be read, Solder doesn't connect.
 - **Rules for everyone:** add your organization's rules to every user's chats, after their own.
 - **Shared docs:** give everyone the same reference folders, with or without folders of their own.
@@ -73,7 +73,7 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 
 - **Turn changes on** with **Enable tools** in the strip at the top of the panel, in the guided setup, or in **Settings → Connection → Changes**. It's a one-time choice: Solder never goes back to read-only mode by itself. You can turn it back on in Settings.
 - **With changes on, a Tool chat can also ask to run project commands.** Nothing runs until you approve it (see [Run project commands](#run-project-commands)). Read-only mode keeps commands off too.
-- **For organizations:** the `ReadOnly` policy keeps every user in read-only mode, or turns changes on for everyone (see [docs/POLICY.md](docs/POLICY.md)).
+- **For organizations:** the `ReadOnly` policy keeps every user in read-only mode, or turns changes on for everyone, which also lets Tool chats ask to run commands unless `AllowRun` is `0` (see [docs/POLICY.md](docs/POLICY.md)).
 - **Already using Solder?** If you had set it up before read-only mode came in, changes stay on.
 
 ## Using Solder

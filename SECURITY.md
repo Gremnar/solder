@@ -45,6 +45,6 @@ Expect a reply within a few days. A fix ships in the next release, credited to y
 A file or doc that Solder reads can contain text written to steer the model. Solder's defences:
 - the approvals above;
 - Review and Undo;
-- execution disabled by default, with explicit approval for project commands and tests.
+- an approval card before every new project command or Node.js test run, apart from an exact repeat you allowed in that chat. Commands are offered only in a trusted local workspace with changes on, unless policy turns them off, and the test runner stays off until you set it up.
 
 None of those can make a model's judgement safe, so review the changes it makes in code you don't trust.
