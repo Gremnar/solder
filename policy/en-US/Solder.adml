@@ -15,6 +15,8 @@
       <string id="Cat_Rules">Rules and instructions</string>
       <string id="Cat_Limits">Limits</string>
 
+      <string id="AllowTestRuns">Allow approved Node.js test runs</string>
+      <string id="AllowTestRuns_Help">Disable to prevent Solder from starting tests. Enabled or unconfigured lets the user opt in by selecting a local Node.js executable. Tests still need a trusted local workspace, writable Tool chat and user approval. Users can allow repeats of an exact command within the chat. Test code can have side effects outside Undo. Bounded failure output is shared with the chat model.</string>
       <string id="ReadOnly">Read-only mode</string>
       <string id="ReadOnly_Help">In read-only mode Solder reads, searches and explains code, but can't create, edit, move or delete files: the tools that change files are neither offered to the model nor run.
 

@@ -4,7 +4,7 @@ Concise reference for Solder's features, tools, preview rules, workflows, and co
 
 ## Core Principles
 
-- **No general shell:** Solder reads and edits files through VS Code APIs and narrow direct programs (`git`, bundled `rg`). It never starts PowerShell, cmd, or bash. Tell the user what build/test command to run; shell code blocks offer **Paste in terminal** (which types without pressing Enter).
+- **No general shell.** Solder reads and edits files through VS Code and calls dedicated programs directly. Only named Node.js tests can be requested for execution. Use a copyable command for builds, app launches or unsupported tests. Mark tests unrun until you have results.
 - **Offline & private by default:** Solder contacts only the configured OpenAI-compatible gateway. No telemetry, no CDNs, and no external web fetches.
 - **Undoable edits:** Every `edit_file`, `write_file`, `move_item`, and `remove_item` keeps a backup behind **Review** (VS Code diff) and **Undo** (per step or per turn).
 
@@ -59,6 +59,9 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 | `move_item` | Renames/moves or copies (`copy: true`) without overwriting. Link and junction entries cannot be moved or copied. Lists up to 20 remaining references to the old name. |
 | `remove_item` | Deletes a file or folder (always asks for approval first; keeps a backup for Undo). |
 | `problems` | Reads VS Code diagnostics (errors and warnings) for the workspace or one path. |
+| `run_tests` | Optional. Request one to eight saved Node.js test files with relative paths. Use the chat scratch folder with `scratch: true`. |
+
+- **Testing.** Set `solder.nodeTestRunner` to the full path of a trusted Node.js 24+ executable outside your projects. Use a trusted local workspace and a writable Tool chat. Solder asks before each run. **Copy command** leaves the run pending. **Decline** stops further requests on the task. **Forget** clears remembered commands in that chat. Repeat permission lasts only in this window until reload, and changed test files require fresh approval. Imported implementation code may change. Run only trusted tests and imports. The runner grants folder reads, with no write or subprocess grants. It can send excerpts of failed or incomplete output to the model. Undo covers edits only.
 
 - **Approval prompts:** Required for `remove_item`, writes/edits/moves outside the workspace (except the chat's scratch folder), changes to instruction files (`AGENTS.md`, etc.), project `.solder/` files, `.git/` or `.vscode/` config files, files with unsaved editor changes, and reads/searches outside the workspace, docs folders, skills folders, attached paths, or `solder:help`.
 - **Network shares (`\\server\share`):** Only opened inside the workspace or configured docs/skills folders (compared as written) so fabricated paths cannot leak Windows credentials.
@@ -162,4 +165,4 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 
 - Administrators enforce settings under `HKLM\SOFTWARE\Policies\Gremnar\Solder` (computer policy wins) or `HKCU\SOFTWARE\Policies\Gremnar\Solder` using the ADMX/ADML templates shipped with releases.
 - Enforced values appear locked in Settings ("Set by your organization"). If policy cannot be read, Solder fails closed and refuses to connect.
-- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.
+- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `AllowTestRuns`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.

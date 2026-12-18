@@ -15,7 +15,8 @@
 
 const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
-const { READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { testFiles } = require("./test-runner.js");
+const { TESTS, testSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
 const { normalizeLockPath } = require("./runs.js");
 const { automaticWorkers, scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
@@ -124,10 +125,11 @@ function estimate(text) {
  *            workerBudget?: {used:number}, usage: {tokens: number, assistTokens?: number, subagentTokens?: number, requests?: number, prompt?: number, cached?: number, output?: number, thinking?: number, side?: number, by?: Record<string, number>},
  *            batchOwner?: {pid: number, id: string}, effort?: string, model?: string, agentsSeen?: string[], tokenRatio?: number, limitHit?: boolean,
  *            titleSource?: "auto" | "user", titledAt?: number}} Chat
- * @typedef {{output: string, summary: string, failed?: boolean, partial?: boolean, change?: any, changes?: any[], workerTokens?: number, worker?: string, observed?: any, keep?: string, ms?: number}} ToolResult
+ * @typedef {{output: string, summary: string, failed?: boolean, partial?: boolean, change?: any, changes?: any[], workerTokens?: number, worker?: string, observed?: any, keep?: string, ms?: number, invocation?: {command:string, cwd:string, repeat:boolean}}} ToolResult
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
+ *   prepareTests?(chat:Chat, args:any): {command:string, cwd:string, allowed:boolean, execute(remember:boolean, signal:AbortSignal, current:()=>boolean):Promise<ToolResult>} | null,
  *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
  *   reviewSystem?(chat: Chat): Promise<string>,
  *   forgetWorkerViews?(chat:Chat):void,
@@ -146,7 +148,7 @@ function estimate(text) {
  * }} Host
  *   imageUrl: a stored attachment or this run's Preview frame as a data URL, or null when it's gone
  * @typedef {{model: string, effort?: string, compactAt: number, maxRounds: number, assistMaxRounds?: number, assistCarryTokens?: number, modelAllowed?: ((id: string) => boolean) | null,
- *            isSubagent?: boolean, readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
+ *            isSubagent?: boolean, testRunner?: boolean, readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
  *   assistTwinOf: a Tool model's Assist twin on offer ("" for none): it writes summaries and titles, free of the allowance
  *   readOnly: Solder's read-only mode: the tools that change files are neither offered nor run
  */
@@ -257,7 +259,7 @@ class Engine {
    *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, direct?: boolean, coordinate?: "plan" | "review",
    *          coordinationContext?: string, personalNote?: boolean}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
-   *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review) without mutating systemPrompt/tools or busting the cache;
+   *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review). Hiding optional tests changes the outgoing prefix.
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
    */
   async ask(chat, text, extra = {}) {
@@ -335,7 +337,7 @@ class Engine {
     this.approvals.clear();
   }
 
-  /** Your answer to an approval card. @param {string} id @param {{decision: string, note?: string}} decision */
+  /** Your answer to an approval card. @param {string} id @param {{decision: string, note?: string, remember?: boolean}} decision */
   decide(id, decision) {
     const resolve = this.approvals.get(id);
     if (resolve) { this.approvals.delete(id); resolve(decision); }
@@ -519,7 +521,7 @@ class Engine {
       /** @type {Stored} */
       let assistant;
       let unread = "";
-      let offeredWorkers = false, offeredWrites = !settings.readOnly;
+      let offeredWorkers = false, offeredWrites = !settings.readOnly, offeredTests = false;
       let interrupted = false;
       const assistLane = laneOf(model, settings) === "assist";
       if (assistLane) {
@@ -598,7 +600,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         }
         const prefix = this._resolvePrefix(chat, liveSystem ?? "", settings);
         if (prefix.changed) await this._save(chat);
-        const { system, tools } = prefix;
+        const { system, tools } = testPrefix(chat, settings, prefix);
+        offeredTests = tools.some(tool => tool.function.name === "run_tests");
         offeredWorkers = tools.some(tool => tool.function.name === "delegate");
         offeredWrites = tools.some(tool => tool.function.name === "edit_file");
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
@@ -629,7 +632,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers);
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
@@ -691,7 +694,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
       const firstResult = chat.messages.length;
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
-        offeredWorkers && !interrupted, offeredWrites);
+        offeredWorkers && !interrupted, offeredWrites, offeredTests && !interrupted);
       if (signal.aborted) throw new Cancelled();
       // A finished assignment can exceed the retention cap or fail after it
       // claimed the old thread. Stop offering that ID in the very next request.
@@ -817,9 +820,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {string} [unread] an Assist reply's requests after these that couldn't be used, as the model is told it
    * @param {boolean} [offeredWorkers] tool availability in the actual outbound request
    * @param {boolean} [offeredWrites] whether this request allowed changes when it left the host
+   * @param {boolean} [offeredTests] actual outbound test tool, never inferred from the reply
    * @returns {Promise<boolean>} only unavailable workers were requested
    */
-  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false, offeredWrites = false) {
+  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false, offeredWrites = false, offeredTests = false) {
     const calls = assistant.tool_calls || [];
     const failure = new AbortController();
     /** @type {Error | null} */
@@ -1014,6 +1018,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
         } else if (cutOff && (name === "delegate" || !isReadOnlyCall(name, parsed.args)) && !parsed.problem) {
           result = { output: TEXTS.interrupted, summary: "Not run (interrupted reply): " + label, failed: true };
+        } else if (name === "run_tests") {
+          // Never use the generic tool dispatcher, look-ahead or change approvals for execution.
+          if (!offeredTests || !offeredWrites || assistLane || this.steers.length || !allowsTests(chat, this.settings())) {
+            result = this.steers.length ? { output: TESTS.steered, summary: "Tests skipped after your message", failed: true }
+              : { output: TESTS.unavailable, summary: "Tests not run", failed: true };
+          } else if (calls.length !== 1 || parsed.problem) {
+            result = { output: calls.length !== 1 ? TESTS.separate : TESTS.invalid, summary: "Tests not run", failed: true };
+            skip = TEXTS.notRun;
+          } else {
+            result = await this._runTests(chat, call.id, parsed.args, label, signal);
+          }
         } else if (name === "delegate" && this.steers.length) {
           result = { output: SUBAGENT.queued, summary: "Not run (new message): " + label, failed: true };
         } else if (name === "delegate" && (!offeredWorkers || !this._allowDelegate(chat))) {
@@ -1109,6 +1124,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         /** @type {Stored} */
         const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
           meta: { name, label, summary: result.summary, failed: !!result.failed,
+            ...(name === "run_tests" ? { testStep: crypto.randomUUID(), invocation: result.invocation } : {}),
             ...(groupPlan && result.partial ? { partial: true } : {}),
             ...(name === "delegate" && result.worker ? { worker: result.worker } : {}),
             ...(settings.isSubagent ? { observed: { ...result.observed, resultCut: result.output.length > resultCap } } : {}),
@@ -1304,6 +1320,51 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (settings.effortLocked) return base;
     const boost = chat.messages[taskStart(chat)]?.meta?.effort;
     return boost ? higherEffort(base, boost) : base;
+  }
+
+  /**
+   * The approval ID is fresh even if the provider recycles tool call IDs.
+   * A declined run stays declined through Resume on the same user task.
+   * @param {Chat} chat @param {string} callId @param {any} args @param {string} label @param {AbortSignal} signal
+   * @returns {Promise<ToolResult>}
+   */
+  async _runTests(chat, callId, args, label, signal) {
+    const current = () => !signal.aborted && !this.steers.length && allowsTests(chat, this.settings());
+    const stopped = () => !signal.aborted && this.steers.length
+      ? { failed: true, summary: "Tests skipped after your message", output: TESTS.steered }
+      : { failed: true, summary: "Tests not run", output: signal.aborted ? TEXTS.notRunStopped : TESTS.changed };
+    if (!current()) return stopped();
+    const plan = this.host.prepareTests?.(chat, args);
+    if (!plan) return stopped();
+    let remember = false;
+    if (!plan.allowed) {
+      const id = crypto.randomUUID();
+      const asked = Date.now();
+      const answer = await new Promise(resolve => {
+        this.approvals.set(id, resolve);
+        this.emit({ type: "approval", chat: chat.id, id, name: "run_tests", args, label, command: plan.command, cwd: plan.cwd,
+          reason: "Run only trusted tests and imports. Code runs outside Undo. Node grants folder reads only, no writes or child processes. Failed or incomplete runs can send 4,800 characters of output to the model." });
+      });
+      this.waited = (this.waited || 0) + Date.now() - asked;
+      this.emit({ type: "approval-done", chat: chat.id, id, decision: answer.decision });
+      if (signal.aborted) return stopped();
+      if (answer.decision !== "allow") {
+        const start = chat.messages[taskStart(chat)];
+        start.meta = { ...start.meta, testsDeclined: true };
+        return { failed: true, summary: "Tests declined", output: TESTS.declined };
+      }
+      remember = answer.remember === true;
+    }
+    if (!current()) return stopped();
+    this.emit({ type: "running", chat: chat.id, id: callId, label });
+    const began = Date.now();
+    let result;
+    try { result = await plan.execute(remember, signal, current); }
+    catch { result = stopped(); }
+    const ms = Date.now() - began;
+    if (result.output === TESTS.changed && !current()) result = stopped();
+    this.emit({ type: "ran", chat: chat.id, name: "run_tests", ms, failed: !!result.failed, chars: result.output.length });
+    return { ...result, ms, invocation: { command: plan.command, cwd: plan.cwd, repeat: plan.allowed } };
   }
 
   /** One call: asked about first when it must be, then run. @returns {Promise<ToolResult>} */
@@ -1528,9 +1589,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   /**
    * Detect unexpected drops in cached prompt tokens between consecutive Tool replies in the same epoch and model,
    * recording `chat.usage.cacheDrops` and emitting `cache-drop` with elapsed idle time for diagnostics.
-   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers
+   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests]
    */
-  _watchCacheDrop(chat, model, usage, workers) {
+  _watchCacheDrop(chat, model, usage, workers, tests = false) {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -1538,14 +1599,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const nowMs = this.now().getTime();
     const u = /** @type {any} */ (chat.usage);
     const prev = u.lastReply;
-    if (prev && prev.epoch === epoch && prev.model === model && prev.workers === workers
+    if (prev && prev.epoch === epoch && prev.model === model && prev.workers === workers && !!prev.tests === tests
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
       && prompt >= prev.prompt * 0.9 && cached < prev.cached * 0.6) {
       const idleMs = Math.max(0, nowMs - (prev.at || nowMs));
       u.cacheDrops = (u.cacheDrops || 0) + 1;
       this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
     }
-    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers };
+    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests };
   }
 
   /**
@@ -2769,6 +2830,26 @@ function canReusePrefix(chat, p, readOnly, hasDocs, allowDelegate) {
  * without mutating `chat`. @param {Chat} chat @param {string} liveSystem @param {any} settings
  */
 function pinnedPrefixOf(chat, liveSystem, settings) {
+  return testPrefix(chat, settings, basePrefix(chat, liveSystem, settings));
+}
+
+/** @param {Chat} chat @param {any} settings */
+function allowsTests(chat, settings) {
+  const task = chat?.messages?.[taskStart(chat)]?.meta;
+  return settings?.testRunner === true && !settings.readOnly && !settings.isSubagent && !task?.readOnlyTurn
+    && !task?.testsDeclined && !task?.personalNote && !task?.visualFrame && !task?.coordinated
+    && laneOf(modelOf(chat, settings), settings) === "tool";
+}
+
+/** A transient capability, identical in the preview and actual request. Never write it to the chat's pinned prefix.
+ * @template {{system:string, tools:any[]}} T @param {Chat} chat @param {any} settings @param {T} prefix */
+function testPrefix(chat, settings, prefix) {
+  const system = allowsTests(chat, settings) && testSystem(prefix.system);
+  return system ? { ...prefix, system, tools: [...prefix.tools, TESTS.tool] } : prefix;
+}
+
+/** @param {Chat} chat @param {string} liveSystem @param {any} settings */
+function basePrefix(chat, liveSystem, settings) {
   const liveReadOnly = !!settings?.readOnly;
   const liveHasDocs = settings?.hasDocs !== false;
   const liveHasGit = settings?.hasGit !== false;
@@ -2783,6 +2864,13 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
 
 /** A call's arguments checked against its definition. */
 function parseArguments(/** @type {string} */ name, /** @type {string} */ text, /** @type {boolean} */ cutOff) {
+  if (name === "run_tests") {
+    try {
+      const args = JSON.parse(text);
+      if (!cutOff && testFiles(args)) return { args };
+    } catch { /* exact JSON only */ }
+    return { args: {}, problem: TESTS.invalid };
+  }
   const definition = Object.hasOwn(TOOLS, name) ? TOOLS[/** @type {keyof TOOLS} */ (name)] : null;
   if (!definition) return { args: {}, problem: TEXTS.unknownTool(name, Object.keys(TOOLS)) };
   let args;
@@ -2852,6 +2940,7 @@ function fingerprint(name, args) {
 
 /** A short label for a step line: "read_file src/a.js". */
 function labelOf(/** @type {string} */ name, /** @type {any} */ args) {
+  if (name === "run_tests") return (args.scratch ? "Scratch tests" : "Workspace tests") + (args.files ? " · " + args.files.join(", ").slice(0, 120) : "");
   if (name === "delegate") {
     const tag = delegateMode(args) === "edit" ? "[edit] " : "";
     const role = String(args.role || "").replace(/\s+/g, " ").trim();

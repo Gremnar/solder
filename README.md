@@ -144,7 +144,7 @@ Use UTF-8 files up to 512 KB under a trusted local workspace or this chat's scra
 
 ## What it can do
 
-Solder has ten tools, and no shell. It never runs commands: when something needs building or testing, it says what to run, and you run it.
+Solder reads and edits code through dedicated tools. It can also run selected Node.js tests with your approval. Builds, apps, and other commands stay in your terminal.
 
 | Tool | What it does |
 |---|---|
@@ -157,6 +157,21 @@ Solder has ten tools, and no shell. It never runs commands: when something needs
 | `move_item` | Moves, renames or copies a file or folder, creating any folders it needs. It never overwrites, and lists the lines that still use the old path so they get fixed. It can be undone. |
 | `remove_item` | Deletes a file or folder, after asking. It can be undone. |
 | `problems` | Lists the errors and warnings VS Code shows. |
+| `run_tests` | Runs named Node.js tests in the working folder or the chat scratch folder. Off by default. |
+
+### Run selected tests
+
+In a trusted local workspace, set **Solder › Node Test Runner** (`solder.nodeTestRunner`) in your user settings to the full path of a trusted Node.js 24 or newer executable outside your projects. Use a Tool chat with changes enabled. Clear the setting to turn the runner off. Solder runs tests directly with Node, without a shell or package scripts. Your organization can disable it with [AllowTestRuns](docs/POLICY.md).
+
+Try asking **“Run `calc/add.test.cjs`, fix the addition bug if the test fails, then run the same file again.”**
+
+1. Check the working folder and command on the approval card. Review the named tests and their imports, including any code Solder wrote. **Run tests** approves one run. **Copy command** copies the command for manual use in that folder. **Decline** leaves the tests unrun and stops further requests for the task.
+2. To allow repeats, tick the box before approving. The exception applies to this command in this chat and window until reload. A different test list, changed test contents or a different folder needs approval. Imported code can change between runs, which lets Solder fix the implementation and check it again. Use **Forget** to clear the chat's exceptions. If you select another chat, a new request waits for you to return and approve it. Hiding the sidebar with the same chat selected leaves repeat permission active.
+3. Expand the step to see the command, folder and counts. Solder can use a failure to revise the code and request a rerun. **Stop** interrupts a running check. Review and Undo cover Solder's edits. They cannot reverse effects of running code.
+
+Choose up to eight saved files such as `unit/price.test.js` or `sum.spec.mjs` for Node's built-in test runner. Each run uses one folder and one process. Scratch tests should be self-contained. Node gets permission to read that folder, with no grants for writes or child processes. Only run code you trust. These restrictions and the scratch folder provide no security isolation. Successful runs return counts. Failed or incomplete runs can send up to 4,800 characters of output to the model. See [Security](SECURITY.md).
+
+For other test frameworks, read-only work or a disabled runner, ask Solder to write or show the test, give you a command to copy and mark the result **unrun**. You can attach the terminal output to continue.
 
 ## Your docs
 

@@ -211,3 +211,18 @@ test("parseRegFileStrict rejects header-only .reg exports missing the requested 
   const rightKey = `\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[${KEY}]\r\n`;
   assert.equal(parseRegFileStrict(rightKey, KEY).found, true);
 });
+
+test("Test execution policy changes include newly malformed and removed values", async () => {
+  const computer = /** @type {Record<string, any>} */ ({});
+  const policy = await policyWith(computer);
+  assert.ok(!policy.locked("allowTestRuns"));
+  computer.AllowTestRuns = "unreadable";
+  assert.ok(await policy.refresh());
+  assert.ok(policy.problems.some(p => p.startsWith("AllowTestRuns:")));
+  assert.ok(!await policy.refresh());
+  delete computer.AllowTestRuns;
+  assert.ok(await policy.refresh());
+  const enforced = await policyWith({ AllowTestRuns: 0 }, { AllowTestRuns: 1 });
+  assert.ok(enforced.locked("allowTestRuns"));
+  assert.equal(enforced.wrap(userConfig({})).get("allowTestRuns", 1), 0);
+});

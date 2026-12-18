@@ -9,10 +9,10 @@ It's the sibling of **Alloy**, a general Windows assistant. Solder keeps Alloy's
 | Solder does | Solder leaves out (VS Code or Alloy covers it) |
 |---|---|
 | A chat panel in the side bar, with streaming answers | A file tree, file previews and an editor: VS Code has them |
-| 10 tools: read, symbols, search, find, changes, edit, write, move, remove, problems | Running commands (no shell at all), OneNote, reminders, Excel, the Brain, web fetch |
+| Workspace tools, optional approved Node tests, parallel workers | General command execution, OneNote, reminders, Excel, the Brain, web fetch |
 | Edits you can review in VS Code's diff and undo per step | General-assistant chat and long-term memory |
 | Follows `AGENTS.md`, user rules and Markdown skills. Personal project notes require explicit attachment and Send. | Skills with scripts and automatic recall of private notes |
-| Approval before any change outside the workspace | Builds, tests and scripts: it says what to run, and you run it |
+| Approval before outside edits and before the first run of each test command | Builds, apps and other scripts stay with the user |
 | Token meter, allowance left, compaction | Telemetry, accounts, sign-in |
 
 ## Hard rules
@@ -35,6 +35,7 @@ VS Code extension host (Node)
 ├─ src/prompt.js        system prompt, tool definitions, every fixed text the model sees
 ├─ src/store.js         chats saved as JSON per workspace
 ├─ src/tools.js         the tools, on the vscode API (the Host the engine calls)
+├─ src/test-runner.js   test selection, command identity, permission lifetime, process and results
 └─ media/               panel.html / panel.css / panel.js: plain DOM, strict CSP, no frameworks; pet.js: the pet (/pet)
 ```
 
@@ -58,13 +59,25 @@ VS Code extension host (Node)
 | `write_file` | path, content | create or overwrite through `WorkspaceEdit`, then save | none inside the workspace; asks outside it, and for git's and VS Code's own files, a rules file and a project's `.solder` folder |
 | `move_item` | from, to, copy? | `workspace.fs.rename` or `copy` (plain file operations, not a rename with import updates, which would change files Undo doesn't cover). `to` that's a folder, or ends with `/`, means into it; missing folders are created; it never overwrites, and refuses a file with unsaved editor changes. After a move it lists up to 20 lines that still mention the old name, so the model fixes them (a note alone was ignored three times in four). Undo moves it back, or removes the copy | asks when anything leaves or enters the workspace, and for the same files as `write_file` |
 | `problems` | path? | `languages.getDiagnostics` (errors and warnings, capped) | none |
+| `run_tests` | files, scratch? | One direct Node test invocation for up to eight saved test files in one folder | Every run unless the user allowed this exact repeat |
 
 Details that matter:
 - **After every edit or write, include the file's new problems.** Wait up to about 2 s for `onDidChangeDiagnostics` on that file, then add any new errors to the result: "New problems in app.ts: 42: Cannot find name 'x'". This is the biggest token saver available. The model sees a broken edit at once instead of running a build to find out. (2026-11-26) A reply's edits and writes are checked together, once, after the last of them. A changed file with no tab is checked in a background tab (some languages, TypeScript among them, check only files in a tab), up to 8 a reply; when it had no tab before, its errors are reported as "now", saying some may be older. A code file nothing in VS Code checks says so once a task, so silence isn't taken for "no errors".
 - **Ripgrep.** VS Code ships `rg.exe` inside its install. In 1.141 it is at `<appRoot>/node_modules.asar.unpacked/@vscode/ripgrep-universal/bin/win32-x64/rg.exe`; older builds have `@vscode/ripgrep/bin/rg.exe`. Probe both from `vscode.env.appRoot`. If neither exists, or policy blocks it, fall back to a JS search over `findFiles` with size caps. Output: `path:line: text`, at most 200 matches.
 - **No plan tool (decided 2026-11-16).** Solder had a `plan` tool (a checklist the model set and ticked off). An A/B on six multi-step scenarios, three runs each on two models, passed 36/36 both ways, but without plans the same work cost 36% and 53% fewer tokens, with about half the requests: the cost was the extra round trips to set and update it. Frontier models keep to a task without one. Old chats' plan calls are left out of what's sent.
 - **Paste in terminal & Terminal Bridge (decided 2026-11-17, extended 2026-12-03 and 2026-12-05).** A shell's code block in an answer (powershell, bash, cmd and the like) has **Paste in terminal** beside Copy: the code goes into VS Code's terminal for the user to run. It's the user's action, and Solder still runs nothing: nothing presses Enter (trailing newlines are dropped); one line is typed in. Several lines into a terminal VS Code says is PowerShell are typed in as one command, wrapped in `. { … }` (added 2026-11-25): PowerShell runs each statement as soon as its line ends, so an `if { }` ran before the `else` on the next line arrived and that line failed; wrapped, nothing finishes until the last brace, so it all waits for Enter and runs as a script would, in the user's session. Code with `using` (which must start a script) isn't wrapped. Anywhere else several lines go through VS Code's own terminal paste, after Solder asks, since some shells run each line as it arrives. Through VS Code's Terminal Shell Integration (`onDidStartTerminalShellExecution` / `onDidEndTerminalShellExecution`, `src/terminal.js`), when a pasted command finishes or any command exits non-zero, Solder cleans ANSI/OSC escapes, truncates large logs while extracting high-signal failure blocks from the omitted middle (widened to 24k chars when prompt caching is active), and auto-attaches a removable Terminal chip above the composer (replacing any prior auto-captured chip) with one-click **Fix** and **Explain** buttons on failed runs. A `>_` terminal button beside the paperclip grabs either the active terminal selection (working even when shell integration is blocked or unavailable) or the last captured command, and `Copy diagnostics` reports shell-integration availability. The terminal right-click menu also offers **Fix terminal error**, **Explain terminal output**, and **Add terminal output to chat**. Within the organization's AI policy, approved by the user.
-- **No shell (decided 2026-11-04).** Solder never starts PowerShell or any other shell, so Constrained Language mode, AppLocker and endpoint security have nothing to trip over, and the model can't fall into script loops (Alloy's worst token burns). It checks its work through `problems`, and says what to build or test for the user to run. If running things is missed later, add narrow, read-only tools that start one program directly (`git diff`, `git status`), never a general shell.
+- **No shell.** Building and launching apps stay in the user's terminal. The optional test tool starts a configured Node.js executable directly. No arguments other than the selected test names come from the model.
+
+### Test execution
+
+The tool is off until a user configures an absolute Node.js path in machine settings. Only a writable, interactive Tool parent in a trusted local workspace may request tests. `/direct` remains eligible. Workers, Assist, read-only tasks, coordinated work, notes and inspections have no test authority. One call must stand alone, after any edits. A decline closes testing through Resume. New instructions take precedence over a pending approval.
+
+The approval card shows the folder, executable and arguments. Check the route, model, chat revision, policy, runtime, test contents and dirty buffers again under the folder lock before starting. A remembered command can skip a card only in its own selected chat, including when the sidebar is collapsed. Its key includes the folder and runtime identities, recipient and exact arguments. The content stamp covers the named tests. It intentionally leaves imported source free to change between a failing check and its rerun. Keep these exceptions in memory only. Forget revokes them for that chat. Record the displayed command and folder locally on the step with a unique ID, even when the provider reuses a call ID.
+
+The process inherits no terminal input or dependency search path. It uses the built-in test runner in one process with a read grant for the selected folder, a 30-second per-test timeout and a 60-second overall limit. Stop targets that process. Combined output over 512 KiB interrupts the check. Require complete, consistent TAP counts, a successful exit, at least one passing test and no unexpected failures or cancellations for a verified pass. Separate skips, expected TODOs and file-only loads. Bound unsuccessful output to 4,800 characters around the first unexpected failure and label it untrusted. Only trusted code belongs here. The process can have effects outside Undo.
+
+### Workspace context and history
+
 - **Docs search** (`src/docs.js`, ported from Alloy's docsearch).
   - **Where:** the user's `solder.docsFolders`, a per-user setting, are indexed in a local SQLite FTS5 index: `node:sqlite`, which VS Code's runtime ships, with porter stemming and BM25 ranking.
   - **How files are split:** into sections of about 1,400 characters, each located by its lines and the heading above it. A file is read again only when its time or size changes.
@@ -154,7 +167,7 @@ The scope of the check is the batch at save time. For each of up to 12 targets, 
 
 ### System prompt
 
-The prompt is in `src/prompt.js` (`RULES`). It's about 450 tokens before `AGENTS.md`, and it tells the model it can't run commands: when something needs building or testing, it says what to run.
+The base `RULES` in `src/prompt.js` leave commands to the user. When tests are available, `testPrefix` replaces only that sentence on the outgoing request and appends the tool. The stored base prefix stays unchanged. Diagnostics and compaction use the same eligibility check. Switching test availability can lose provider cache reuse, including when entering a read-only task or declining a run. Cache diagnostics treat this as a deliberate tool change.
 
 ## The panel
 
@@ -351,7 +364,7 @@ Sources:
 Made 2026-11-04.
 
 1. **Compaction at 100k tokens** by default, configurable from 30k up. Alloy's 225k is too high when every step resends the whole chat.
-2. **No shell at all:** Solder only reads and edits code. (Before this, the plan was PowerShell 5.1 by default with pwsh supported.)
+2. **No general shell.** Narrow direct tools include read-only Git queries and optional approved Node.js tests.
 3. **Tool-calling models only** in v1. A text-protocol lane for models without tool calling waits until usage asks for it. (Superseded 2026-11-09: usage asked for it. That lane is the Assist lane; see **Two lanes** above.)
 4. **License:** MIT.
 

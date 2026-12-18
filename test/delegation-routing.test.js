@@ -1059,3 +1059,23 @@ test("The next parent request retires a claimed ID even when the worker complete
   assert.ok(requests[0].messages.at(-1).content.includes(follow.resume));
   assert.ok(!requests[1].messages.findLast((/** @type {any} */ m) => m.role === "user").content.includes(follow.resume));
 });
+
+for (const cacheDiscount of ["off", "on"]) {
+  test("Switching to /direct rejects two requested worker returns and still permits a direct read, cache " + cacheDiscount, async () => {
+    const returning = [{ ...edit, resume: "w1111111111" }, { ...other, resume: "w2222222222" }];
+    const { chat, engine, runs, requests, errors } = fixture([[edit, other], [], returning, [read], []], {
+      settings: { cacheDiscount, testRunner: true }, canResumeWorker: () => true,
+    });
+    await engine.ask(chat, "Investigate both modules");
+    assert.deepEqual(runs.map(r => r.name), ["delegate", "delegate"]);
+    const start = chat.messages.length, sent = requests.length;
+    await engine.ask(chat, "Make the next revision here", { direct: true });
+    assert.deepEqual(errors, []);
+    assert.ok(requests.slice(sent).every(r => !offered(r)));
+    assert.deepEqual(runs.slice(2), [{ name: "read_file", path: "a.js" }]);
+    const denied = chat.messages.slice(start).filter(m => m.meta?.name === "delegate");
+    assert.equal(denied.length, 2);
+    assert.ok(denied.every(m => m.meta?.failed && !m.meta?.worker));
+    assert.equal(chat.messages.at(-1)?.content, "Finished");
+  });
+}

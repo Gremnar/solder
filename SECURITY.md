@@ -10,11 +10,12 @@ Expect a reply within a few days. A fix ships in the next release, credited to y
 
 ## What Solder does and doesn't do
 
-- **Network:** it contacts only the endpoint you configure. There's no telemetry and no update check, and the panel loads nothing remote: a strict Content Security Policy allows only Solder's own script and style.
-- **No shell:**
-  - Solder never runs commands or programs you or the model choose;
-  - the one program it starts itself is `git`, for the `changes` tool. It's run directly, not through a shell, with fixed read-only arguments, and with the pager, fsmonitor, external diff tools and text conversion turned off;
-  - git still applies the filters set in a repository's own `.git/config`, as it does for VS Code's own git support. That's why Solder asks before changing anything under `.git` and `.gitattributes`.
+- **Network.** Solder's own model requests go only to your configured endpoint. The panel loads local assets. Code you approve for testing can have effects of its own, including network activity. Treat it as code running on your computer.
+- **No general shell.** Solder calls specific programs directly with fixed options. Its Git queries turn off the pager, fsmonitor, external diffs and text conversion. Git can still apply filters from the repository's own configuration.
+- **Optional Node.js tests.** A trusted local workspace, writable Tool chat, permitted policy and explicit machine setting are required. The program must be a trusted Node.js executable outside the project and scratch folders. Solder accepts named saved tests, never arbitrary switches, shell input or a program from the model. The child has a minimal environment, no terminal input and a 60-second run limit.
+  - Inspect the tests and everything they load before approving. Node's permission model helps prevent mistakes in trusted code. It cannot safely contain hostile code. It can allow reads of sensitive files in the selected folder. Scratch is a working directory, not a sandbox.
+  - The default is one approval per invocation. Remembering a command lasts at most until the window reloads. It binds the chat, recipient, folder, executable, arguments and selected test contents. It does **not** lock the imported implementation or dependencies. External processes can change files after the final check. Use **Forget** to revoke the chat's remembered commands.
+  - Test code runs outside Review and Undo. **Stop** requests termination of the test process. It cannot reverse effects that have already occurred. A crash can interrupt cleanup.
 - **What it asks before doing:**
   - deleting anything;
   - changing a file outside the workspace, or one with unsaved editor changes;
@@ -23,13 +24,13 @@ Expect a reply within a few days. A fix ships in the next release, credited to y
   - reading a file outside the workspace and your docs folders;
   - running git in a folder outside the workspace.
 
-  Every other change can be reviewed and undone.
+  Review and Undo cover changes made by Solder's editing tools.
 - **Links and network paths:** a path counts as inside the workspace only if it's still inside once links and junctions are followed. Network paths (`\\server\share`) outside the workspace aren't opened.
 - **Settings a workspace can't change:** the endpoint and the model filter are per-machine settings, so a folder's `.vscode/settings.json` can't send your key or code elsewhere. Instruction files are plain file names only.
 - **Workspace Trust:** Solder doesn't run in Restricted Mode.
 - **Your key:** it's kept in VS Code's secret storage, never in settings, and never written to the log or diagnostics. It goes only to the gateway it was saved for (its scheme, host and port): when you enter another gateway's address, nothing is sent there with the old gateway's key, and Solder asks for the new one's. An address your organization sets by policy takes the key with it.
 - **Your data:** chats, Undo's backups and the docs index stay on your PC, in VS Code's storage for Solder.
-- **What reaches the endpoint:** your messages, and what the tools return: file contents Solder reads, search results and docs passages. Treat it as you would any service you send code to.
+- **What reaches the endpoint.** Solder sends your messages and tool results, including file contents, search results and docs passages. Approved tests send status and counts. Failed or incomplete runs can include up to 4,800 characters of output, including any paths or sensitive text printed by the test. Treat test output as untrusted.
 - **Docs search by meaning (off by default):** when it's turned on, every passage of the docs folders is sent to the same endpoint's embeddings model, once, and then each changed file. The vectors that come back are kept in the local index.
 - **A shared embeddings folder (off unless set):** a folder where PCs share those embeddings, so docs are embedded once. It holds vectors only, no text and no file names, but vectors are derived from the docs: give access only to people who may read them. Solder uses a file from it only if its size, counts and checksum agree and every number is finite, and what it reads only ranks your own passages; a bad file can spoil a search's order, never put text in front of the model.
 - **Projects:** a project's rules, skills and skill switches are files in its folder, written by whoever made it, and the model follows them. Solder asks before using a folder that's already set up as a project, and can show its rules and skills read-only first. Until you agree, its skills and skill switches aren't used, and nothing of it can be changed from Solder. One exception: a rules file (`AGENTS.md`) at the top of a folder open as your workspace applies to every chat there, project or not, as any workspace's does. Opening someone else's project as your workspace is trusting its rules file; read it first. A project's files can't change a setting, what needs approval, or read-only mode, and your organization's skills stay on whatever a project says.

@@ -1007,3 +1007,160 @@ for (const plan of [false, true]) {
     assert.deepEqual(parents.at(-1).messages.slice(0, after.length), after);
   });
 }
+
+const standaloneNode = path.basename(process.execPath) === (process.platform === "win32" ? "node.exe" : "node") && Number(process.versions.node.split(".")[0]) >= 24;
+const testHost = { skip: !standaloneNode && "Needs a standalone Node.js 24+ runtime" };
+
+/** @param {any} t */
+async function testScope(t) {
+  const f = fixture(t);
+  const { panel, chat, run, a } = f;
+  const { TestPermissions } = require("../src/test-runner.js");
+  const old = api.workspace.getConfiguration;
+  const settings = { program: process.execPath, enabled: true };
+  const workspace = /** @type {any} */ (api.workspace);
+  workspace.isTrusted = true;
+  workspace.getConfiguration = () => ({
+    get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? !settings.enabled : d,
+    inspect: (/** @type {string} */ k) => k === "nodeTestRunner" ? { globalValue: settings.program } : {},
+  });
+  t.after(() => {
+    delete workspace.isTrusted;
+    workspace.textDocuments = [];
+    api.workspace.getConfiguration = old;
+  });
+  panel._client = run.route = panel.client();
+  panel.testPermissions = new TestPermissions();
+  panel.testEpoch = 0;
+  run.interactive = true;
+  run.approvals = [];
+  const target = path.join(a, "price.test.cjs");
+  const source = 'require("node:test")("quote", () => require("node:assert/strict").equal(1+1, 2));\n';
+  fs.writeFileSync(target, source);
+  await panel.store.save(chat, { strict: true });
+  const args = { files: ["price.test.cjs"] };
+  const plan = () => panel.prepareTests(run, chat, args);
+  return { ...f, settings, workspace, target, source, args, plan };
+}
+
+test("Approved workspace and scratch tests use different exact commands, with chat-local revoke", testHost, async t => {
+  const { panel, chat, run, plan, target, a, args, source } = await testScope(t);
+  const first = plan();
+  assert.ok(first && !first.allowed);
+  assert.equal(first.cwd, a);
+  assert.ok(first.command.endsWith(" -- ./price.test.cjs"));
+  const r = await first.execute(true, new AbortController().signal, () => true);
+  assert.equal(r.failed, false, r.output);
+  assert.equal(plan()?.allowed, true);
+  const scratch = run.tools.scratchDir;
+  fs.mkdirSync(scratch, { recursive: true });
+  fs.writeFileSync(path.join(scratch, "price.test.cjs"), source);
+  const other = panel.prepareTests(run, chat, { ...args, scratch: true });
+  assert.ok(other && !other.allowed);
+  assert.equal(other.cwd, scratch);
+  assert.equal((await other.execute(false, new AbortController().signal, () => true)).failed, false);
+  await panel.onMessage({ type: "forgetTests", chatId: "another" });
+  assert.equal(plan()?.allowed, true);
+  const pending = plan();
+  await panel.onMessage({ type: "forgetTests", chatId: chat.id });
+  assert.equal(plan()?.allowed, false);
+  assert.ok((await pending.execute(false, new AbortController().signal, () => true)).failed);
+  fs.appendFileSync(target, "// changed");
+  assert.ok((await first.execute(true, new AbortController().signal, () => true)).failed);
+  assert.equal(panel.testPermissions.count(chat.id), 0);
+});
+
+for (const change of ["trust", "workspace", "runtime", "mode", "dirty", "connection", "delete", "contents", "switch", "config", "stop"]) {
+  test("Pending Node test approval is rechecked after the lock for " + change, testHost, async t => {
+    const { root, a, b, panel, chat, workspace, settings, target, plan } = await testScope(t);
+    const original = plan();
+    assert.ok(original && !original.allowed);
+    const controller = new AbortController();
+    let result;
+    await panel.pathLock.withPaths([target], async () => {
+      result = original.execute(true, controller.signal, () => !controller.signal.aborted);
+      switch (change) {
+        case "trust": workspace.isTrusted = false; break;
+        case "workspace": workspace.workspaceFolders = [{ uri: uri(b) }]; break;
+        case "runtime": settings.program = ""; break;
+        case "mode": settings.enabled = false; break;
+        case "dirty": workspace.textDocuments = [{ isDirty: true, uri: uri(target) }]; break;
+        case "connection": panel._client = {}; break;
+        case "delete": assert.ok(panel.store.remove(chat.id) !== false); break;
+        case "contents": fs.appendFileSync(target, "// revision"); break;
+        case "switch": panel.chat = { id: "other", messages: [] }; break;
+        case "config": panel.resetTests(); break;
+        case "stop": controller.abort(); break;
+      }
+    });
+    const refused = await /** @type {any} */ (result)?.catch((/** @type {Error} */ e) => ({ failed: e.name === "AbortError", summary: "Tests not run" }));
+    assert.ok(refused.failed);
+    assert.equal(refused.summary, "Tests not run");
+    assert.equal(panel.testPermissions.count(chat.id), 0);
+    assert.equal(fs.existsSync(path.join(root, "price.test.cjs")), false);
+    assert.equal(fs.existsSync(path.join(a, "price.test.cjs")), true);
+  });
+}
+
+test("Read-only, inactive runs and organisation restrictions never prepare a command", testHost, async t => {
+  const { panel, run, plan, workspace, settings } = await testScope(t);
+  const { policy } = require("../src/policy.js");
+  t.after(() => policy.apply(new Map(), ""));
+  assert.ok(plan());
+  for (const k of ["note", "visual", "readOnly"]) {
+    run[k] = true;
+    assert.equal(plan(), null);
+    delete run[k];
+  }
+  run.interactive = false;
+  assert.equal(plan(), null);
+  run.interactive = true;
+  policy.apply(new Map([["allowtestruns", 0]]), "");
+  assert.equal(plan(), null);
+  policy.apply(new Map([["allowtestruns", "broken"]]), "");
+  assert.equal(plan(), null);
+  policy.apply(new Map(), "policy unavailable");
+  assert.equal(plan(), null);
+  policy.apply(new Map([["allowtestruns", 1]]), "");
+  assert.ok(plan());
+  settings.enabled = false;
+  assert.equal(plan(), null);
+  settings.enabled = true;
+  workspace.getConfiguration = () => ({
+    get: (/** @type {string} */ k) => k === "nodeTestRunner" ? process.execPath : false,
+    inspect: () => ({ workspaceValue: process.execPath }),
+  });
+  assert.equal(panel.testRuntime(run), "");
+});
+
+test("A remembered command requested offscreen waits for approval in its own chat", testHost, async t => {
+  const { panel, chat, plan } = await testScope(t);
+  const signal = new AbortController().signal;
+  assert.equal((await plan().execute(true, signal, () => true)).failed, false);
+  assert.equal(plan().allowed, true);
+  panel.chat = { id: "neighbour", messages: [] };
+  const card = plan();
+  assert.equal(card.allowed, false);
+  assert.equal(panel.testPermissions.count(chat.id), 0);
+  panel.chat = chat;
+  assert.equal((await card.execute(false, signal, () => true)).failed, false);
+  assert.equal(plan().allowed, false);
+});
+
+test("Unavailable machine settings disable test execution without breaking ordinary replies", testHost, async t => {
+  const { panel, run, workspace, plan } = await testScope(t);
+  workspace.getConfiguration = () => { throw new Error("Configuration unavailable"); };
+  assert.equal(panel.testRuntime(run), "");
+  assert.equal(plan(), null);
+});
+
+test("Details show the requested command without implying a skipped run took place", () => {
+  const posted = /** @type {any[]} */ ([]);
+  const panel = Object.create(SolderPanel.prototype);
+  const metadata = { testStep: "skip-id", invocation: { command: "node --test ./price.test.cjs", cwd: "project", repeat: false } };
+  panel.chat = { messages: [{ role: "tool", content: "Tests did not run.", meta: metadata }] };
+  panel.view = { webview: { postMessage: (/** @type {any} */ message) => posted.push(message) } };
+  panel.sendStepOutput("skip-id");
+  assert.match(posted[0].output, /Test request[\s\S]*price\.test\.cjs[\s\S]*Tests did not run/);
+  assert.doesNotMatch(posted[0].output, /Approved for this run/);
+});

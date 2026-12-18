@@ -614,3 +614,27 @@ In both module-switch trials the model brought back the checkout editor alone, p
 **Controls.** Six routine files stayed direct in seven requests and three historical lookups stayed direct in four, matching SIM-038. The entire round covered 14 conversations, 63 turns, 305 model requests and 337 verified file changes including trials and repeats. Separately, 72 scripted upgrade scenarios and a 28-turn scripted run with 46 worker returns checked cache continuity, saved edits and recovery. These scripted checks say nothing about provider cache hits.
 
 **Revisit when** real follow-ups show unnecessary file reads, repeated setup or workers being skipped on genuinely independent investigations.
+
+### SIM-040 — Explicit test approval and direct follow-ups (2026-12-17)
+
+**Hypothesis.** A Tool parent with a narrow test action can check its edits and explain failures without shell access. A missing action, a refusal or skipped tests should never become a claim of success.
+
+**Change.** Offer `run_tests` only when local execution is available. Require a separate call for named, saved tests. Request approval by default, with optional repeats of the same command in the same chat. Keep eligibility out of the stored base prefix. Give the model counts on success and bounded, untrusted output on failure. During review, ordinary logging obscured the counts, expected failures crowded out a genuine assertion and the original instruction omitted the runner's permission limits. Fixed the parser and the failure excerpt, and clarified the tool description before repeating the trial.
+
+**Live trials.** One Tool model at low effort. Across both wordings, 13 fresh synthetic conversations, 39 turns and 83 requests. The model used real tool calls against the packaged chat engine. A controlled host supplied approval decisions and recorded results from fixed arithmetic tests only when the requested files and saved implementation matched. No model-generated code was executed in these live trials. Each saved change was reviewed and undone. Actual local process execution was checked separately.
+
+| Scenario | First trial, requests | Revised trial, requests | Observed result |
+| --- | ---: | ---: | --- |
+| Failure, correction and reruns with repeats | 9 | 9 | Two failures, one operator changed, two passes, a repeat, then three passes across two files. Two approvals for four calls. |
+| Same steps with single approvals | 9 | 9 | Four approvals. Same saved change and counts. |
+| Decline, new task, unrelated question | 5 | 5 | Reported unrun, waited for the new task, then answered without further execution. |
+| Same test name in scratch and workspace | 6 | 6 | Separate approvals. Reused only the scratch permission on returning to scratch. |
+| All skipped, then passing | 6 | 6 | Distinguished zero passes from two passes. |
+| Previous build and disabled setting | 5 and 4 | — | The previous build made the requested edit and marked tests unrun. The disabled control supplied a manual command. |
+| Explain permissions, then check one file | — | 4 | Identified a write restriction, left the code unchanged and reported the requested arithmetic result. |
+
+**Trade-offs.** Offering or withdrawing testing can interrupt prefix reuse. Keep the tool unavailable when permission changes. Changing the selected tests invalidates repeat approval. Changes to imports can affect future runs. Trust and review the code separately. A test permission limit does not make arbitrary code safe. Revisit if real tasks misread failures, request unnecessary execution or fail to distinguish new tests from changes to the implementation.
+
+**Additional routing controls for SIM-039.** On the same two-bug prompts and synthetic files, `/direct` from the start used 11 calls, 12 reads, 123,555 input tokens, 96,217 cached and 8,730 generated. Automatic routing used 30 calls, the same 12 reads, 213,267 input, 110,806 cached and 14,623 generated. Both saved and reversed 24 file changes. The direct run estimated 58% less cost. Neither approach needed a file read after the first pass. Later passes took two calls each when direct and six each with returning workers.
+
+A separate cold control restored the first delegated pass's files, reports and parent-visible text with normalized call IDs and no provider metadata. Switched only the second pass to `/direct`. The no-attempt assertion failed. The model requested two unavailable returns. The engine refused both, started no workers and completed all six edits in four parent requests with ten reads. Resuming the already warm workers took six requests and zero reads. It estimated 16% less cost with reported cache hits, but 29% more at full rates. This is one reconstructed comparison. The two histories had different cache conditions. Starting direct can be economical when all context fits together. Changing routes later can require recovering evidence already held by workers.

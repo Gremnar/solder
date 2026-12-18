@@ -50,6 +50,7 @@ const SETTINGS = {
   docsFolders: { value: "DocsFolders", kind: "docs" },
   skillsFolders: { value: "SkillsFolders", kind: "folders" },
   readOnly: { value: "ReadOnly", kind: "number" },
+  allowTestRuns: { value: "AllowTestRuns", kind: "number" },
   notifyWhenAway: { value: "NotifyWhenAway", kind: "number" },
   autoPreview: { value: "AutoPreview", kind: "number" },
 };
@@ -223,8 +224,10 @@ class Policy {
 
   /** Read the policy again. @returns {Promise<boolean>} whether anything changed */
   async refresh() {
-    const before = JSON.stringify([[...this.values], this.allowUserDocs, this.allowUserSkills, this.orgRules, this.feedbackAddress, this.error]);
-    if (this.platform !== "win32") { this.apply(new Map(), ""); return before !== JSON.stringify([[...this.values], this.allowUserDocs, this.allowUserSkills, this.orgRules, this.feedbackAddress, this.error]); }
+    const snapshot = () => JSON.stringify([[...this.values], this.allowUserDocs, this.allowUserSkills, this.orgRules,
+      this.feedbackAddress, this.error, this.problems]);
+    const before = snapshot();
+    if (this.platform !== "win32") { this.apply(new Map(), ""); return before !== snapshot(); }
     try {
       /** @type {Map<string, any>} */
       const merged = new Map();
@@ -237,7 +240,7 @@ class Policy {
     } catch (error) {
       this.apply(new Map(), `Your organization's settings for Solder couldn't be read (${/** @type {any} */ (error)?.message || error}), so Solder won't connect until they can be. Ask your IT team.`);
     }
-    return before !== JSON.stringify([[...this.values], this.allowUserDocs, this.allowUserSkills, this.orgRules, this.feedbackAddress, this.error]);
+    return before !== snapshot();
   }
 
   /** @param {Map<string, any>} raw by lower-case value name @param {string} error */

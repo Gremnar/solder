@@ -7,9 +7,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { TESTS, testSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "3e5b9c8570034c44";
+const PINNED = "b24c555674ab9457";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -83,6 +83,12 @@ function everything() {
     withScratch: systemPrompt({ workspace: "C:\\work", scratchFolder: "C:\\Scratch\\c1" }),
     readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
     tools: toolDefinitions(),
+    testTool: TESTS, testSystem: testSystem(systemPrompt({ workspace: "fixture" })),
+    testReports: [
+      TESTS.report({ issue: "", code: 0, passed: 2, failed: 0, skipped: 1, todo: 1, cancelled: 0, ok: true, complete: true, excerpt: "", clipped: false }),
+      TESTS.report({ issue: "", code: 1, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 0, ok: false, complete: true, excerpt: "FAIL", clipped: true }),
+      TESTS.report({ issue: "", code: null, passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0, ok: false, complete: false, excerpt: "", clipped: false }),
+    ],
     readOnlyTools: toolDefinitions(true),
     noDelegateTools: toolDefinitions(false, true, true, false),
     noDelegateSystem: systemPrompt({ workspace: "C:\\work", allowDelegate: false, subagentPrompt: SUBAGENT.readSystem }),
