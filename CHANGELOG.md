@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0 (2026-12-17)
+
+Solder can now reproduce a failure, edit the code and run the check again with your approval. Try asking “Run `python verify.py`, fix the calculation, verify the result and document what changed.”
+
+- **Run project commands.** Commands are disabled by default. In a trusted local workspace, enable `solder.enableRun` in VS Code user settings and use a Tool chat with changes enabled. Solder can run tests, builds, linters, scripts and short app checks. It prefers native tools for file work and the separate Node.js test runner for supported tests.
+- **Choose what runs.** Review the program, arguments and working folder before each launch. For eligible commands, you can allow exact repeats in that chat until reload. Use **Forget** to revoke repeat permission. Changing the named script requires new approval.
+- **Work across chats.** Switch tasks while a command runs. Its result stays with the original chat. Commands in separate folders can run at the same time. Solder queues overlapping edits and commands within one window.
+- **Set organization policy.** Administrators can disable project commands with `AllowRun`. Setting `AllowTestRuns` to `0` blocks both execution tools.
+
+**Run only trusted code.** Programs run with your account’s permissions, can use the network and can change files outside Undo. Imported code and discovered tests may change between repeats. Up to 6,000 characters of output can reach the model. Solder requests a stop after ten minutes or 2 MiB of output.
+
 ## 0.7.0 (2026-12-17)
 
 Solder can run selected Node.js tests with your approval, use the failure details to fix the code and check the result again. It can also return to a worker that already knows part of your project.

@@ -643,7 +643,8 @@
       section("Changes",
         `<div class="field-label" id="sf-access-label"><span>What Solder may do</span>${orgMark("access")}${saved("access")}</div><div class="segs" role="group" aria-labelledby="sf-access-label">` +
         [["read", "Read only"], ["change", "Read and change files"]].map(([value, text]) => `<button class="seg${s.access === value ? " on" : ""}" data-sfield="access" data-value="${value}" aria-pressed="${s.access === value}">${text}</button>`).join("") + `</div>` +
-        `<div class="hint">Read only (read-only mode): Solder reads, searches and explains your code, but can't create, edit, move or delete files. It's how Solder starts; it never goes back to it by itself.</div>`),
+        `<div class="hint">Solder starts in read-only mode. It can read, search and explain your code. Changes and command execution are off.</div>` +
+        `<div class="hint">To run checks with approval, enable changes and configure <b>Node Test Runner</b> or <b>Enable Run</b> in <button class="link" data-sact="vscodeSettings">VS Code’s settings</button>. Programs run outside Undo.</div>`),
       docs: section("",
         `<div class="docs-head"><span id="docs-status" class="status-pill${status.busy ? " busy" : ""}">${escape(status.text)}</span>` +
         (s.docs.length || (s.orgDocs || []).length ? `<button class="link" data-sact="reindex">Index again</button>` : "") + `</div>` +
@@ -1543,34 +1544,67 @@
   let shownFooter = "";
   let shownChatMenu = "";
 
-  function renderComposer() {
-    // approvals (announced through the status region, not as alerts)
-    const testStrip = state.testGrants ? `<div class="test-grants"><span>${ICONS.shield} ${Number(state.testGrants)} test command${state.testGrants === 1 ? "" : "s"} allowed in this chat</span>` +
-      `<button class="link-button" data-forget-tests="${escape(state.chat.id)}" title="Ask again before each test run">Forget</button></div>` : "";
-    const approvals = testStrip + state.approvals.map((/** @type {any} */ a) => `<div class="approval" data-id="${escape(a.id)}" data-chat="${escape(a.chatId || state.chat.id)}" data-enter="a:${escape(a.id)}" role="region" aria-label="Approval needed">` +
-      `<div class="what" id="ap-what-${escape(a.id)}">${ICONS.shield}<span>${escape(a.label)}</span></div><div class="why" id="ap-why-${escape(a.id)}">${escape(a.reason)}</div>` +
+  /**
+   * The remembered approvals of the chat on screen, with Forget. Its count is that chat's alone.
+   * @param {any} count @param {string} noun @param {string} attr @param {string} title
+   */
+  function grantStrip(count, noun, attr, title) {
+    const n = Number(count) || 0;
+    return n > 0 ? `<div class="test-grants"><span>${ICONS.shield} ${n} ${noun}${n === 1 ? "" : "s"} allowed in this chat</span>` +
+      `<button class="link-button" ${attr}="${escape(state.chat.id)}" title="${escape(title)}">Forget</button></div>` : "";
+  }
+
+  /**
+   * One approval card. A test or general command card shows the working folder and the exact command, offers Copy,
+   * and offers Allow again only where the extension says this command can be remembered; a general command that
+   * can't be says it will ask every time. Its chat travels with its answer, so it never lands in another chat.
+   * @param {any} a
+   */
+  function approvalHtml(a) {
+    const id = escape(a.id);
+    const command = a.name === "run" ? "run" : a.command ? "tests" : "";
+    const repeat = command === "tests"
+      ? `<label class="test-repeat"><input type="checkbox" data-repeat-test>Allow this command again in this chat until reload. Test changes require approval again. Imported code may change.</label>`
+      : command === "run" && a.repeatable === true
+        ? `<label class="test-repeat"><input type="checkbox" data-repeat-run>Allow this exact command again in this chat. Reload clears permission. Imports and other files can change.</label>`
+        : command === "run" ? `<div class="run-once" id="ap-once-${id}">This command needs approval every time.</div>` : "";
+    const described = `ap-what-${id} ap-why-${id}` + (command ? ` ap-test-${id}` : "") + (command === "run" && a.repeatable !== true ? ` ap-once-${id}` : "");
+    return `<div class="approval" data-id="${id}" data-chat="${escape(a.chatId || state.chat.id)}"${command ? ` data-kind="${command}"` : ""} data-enter="a:${id}" role="region" aria-label="${command === "run" ? "Approval needed to run a command" : "Approval needed"}">` +
+      `<div class="what" id="ap-what-${id}">${ICONS.shield}<span>${escape(a.label)}</span></div><div class="why" id="ap-why-${id}">${escape(a.reason)}</div>` +
       (a.content ? `<pre><code>${escape(a.content)}</code></pre>` : "") +
       (a.removed !== undefined ? `<pre class="change" aria-label="The text taken out, then the text put in"><code>${changeLines(a.removed, a.added)}${a.cut ? `\n<span class="grey">… (the start of each: Show diff has all of it)</span>` : ""}</code></pre>` : "") +
-      (a.command ? `<div class="test-command" id="ap-test-${escape(a.id)}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><code dir="ltr" data-test-command>${escape(a.command)}</code></div>` +
-        `<label class="test-repeat"><input type="checkbox" data-repeat-test>Allow this command again in this chat until reload. Test changes require approval again. Imported code may change.</label>` :
+      (command ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><code dir="ltr" data-test-command>${escape(a.command)}</code></div>` + repeat :
         `<input type="text" aria-label="Note for the model" placeholder="A note for the model (optional)">`) +
-      `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="ap-what-${escape(a.id)} ap-why-${escape(a.id)}${a.command ? ` ap-test-${escape(a.id)}` : ""}">${a.command ? "Run tests" : "Allow"}</button>` +
-      `<button data-decide="decline" aria-describedby="ap-what-${escape(a.id)}">Decline</button>` +
-      (a.command ? `<button class="show" data-copy-test title="Copy the command for manual use in the working folder. This does not approve or run it.">Copy command</button>` : "") +
-      (a.diff ? `<button class="show" data-preview="${escape(a.id)}" title="Open the file as it is beside the file as this change would leave it. Nothing is changed by looking.">Show diff</button>` : "") +
-      `</div></div>`).join("");
+      `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="${described}">${command === "run" ? "Run command" : command ? "Run tests" : "Allow"}</button>` +
+      `<button data-decide="decline" aria-describedby="ap-what-${id}">Decline</button>` +
+      (command ? `<button class="show" data-copy-test aria-label="Copy command" title="Copy the command for manual use in the working folder. This does not approve or run it.">${command === "run" ? "Copy" : "Copy command"}</button>` : "") +
+      (a.diff ? `<button class="show" data-preview="${id}" title="Open the file as it is beside the file as this change would leave it. Nothing is changed by looking.">Show diff</button>` : "") +
+      `</div></div>`;
+  }
+
+  function renderComposer() {
+    // approvals (announced through the status region, not as alerts)
+    const approvals = grantStrip(state.testGrants, "test command", "data-forget-tests", "Ask again before each test run") +
+      grantStrip(state.runGrants, "command", "data-forget-runs", "Ask again before each command") +
+      state.approvals.map(approvalHtml).join("");
     if (approvals !== shownApprovals) { // only when they change: a note you're typing stays put
       shownApprovals = approvals;
       const box = $("approvals");
       const had = /** @type {HTMLElement | null} */ (document.activeElement);
       const inside = had && box.contains(had) ? had : null;
-      const card = /** @type {HTMLElement | null} */ (inside?.closest(".approval") || null)?.dataset.id;
-      const what = inside ? (inside.tagName === "INPUT" ? "input" : `[data-decide="${inside.dataset.decide}"]`) : "";
+      const old = /** @type {HTMLElement | null} */ (inside?.closest(".approval") || null)?.dataset;
+      const what = !inside ? "" : inside.tagName === "INPUT" ? "input"
+        : inside.dataset.copyTest !== undefined ? "[data-copy-test]"
+        : inside.dataset.preview !== undefined ? "[data-preview]" : `[data-decide="${inside.dataset.decide}"]`;
       box.innerHTML = approvals;
       entrances(box, bornInComposer, false);
-      if (inside) { // after Allow or Decline: the same place if the card is still there, else the next card, else the box
-        const same = card ? box.querySelector(`.approval[data-id="${CSS.escape(card)}"] ${what}`) : null;
-        /** @type {HTMLElement} */ (same || box.querySelector(".allow") || input).focus();
+      if (inside) {
+        // A refresh or the next card must never turn a second keypress on Copy, Forget or Decline into Run.
+        const same = old?.id && old.chat ? box.querySelector(
+          `.approval[data-id="${CSS.escape(old.id)}"][data-chat="${CSS.escape(old.chat)}"] ${what}`) : null;
+        const nextEdit = old && !old.kind && inside.dataset.decide === "allow"
+          ? box.querySelector(".approval:not([data-kind]) .allow") : null;
+        /** @type {HTMLElement} */ (same || nextEdit || input).focus();
       }
     }
     // banner: redrawn only when it changes, so it's announced once and Resume keeps focus
@@ -3265,7 +3299,7 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-forget-runs],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
@@ -3356,17 +3390,21 @@
     else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
     else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer), chatId: state.chat.id });
     else if (d.forgetTests) vscode.postMessage({ type: "forgetTests", chatId: d.forgetTests });
+    else if (d.forgetRuns) vscode.postMessage({ type: "forgetRuns", chatId: d.forgetRuns });
     else if (d.copyTest !== undefined) {
-      const cmd = el.closest(".approval")?.querySelector("[data-test-command]")?.textContent;
+      const card = /** @type {HTMLElement | null} */ (el.closest(".approval"));
+      const cmd = card?.querySelector("[data-test-command]")?.textContent;
       if (cmd) navigator.clipboard.writeText(cmd).then(() => {
-        announce("Test command copied");
+        announce(card?.dataset.kind === "run" ? "Command copied" : "Test command copied");
         el.textContent = "Copied";
-        setTimeout(() => { el.textContent = "Copy command"; }, 1200);
+        setTimeout(() => { el.textContent = card?.dataset.kind === "run" ? "Copy" : "Copy command"; }, 1200);
       }, () => announce("Select the command to copy it."));
     } else if (d.decide) {
       const card = /** @type {HTMLElement} */ (el.closest(".approval"));
-      const repeat = /** @type {HTMLInputElement | null} */ (card.querySelector("[data-repeat-test]"));
-      const data = repeat ? { remember: repeat.checked } : { note: /** @type {HTMLInputElement} */ (card.querySelector("input")).value };
+      const repeat = /** @type {HTMLInputElement | null} */ (card.querySelector("[data-repeat-test], [data-repeat-run]"));
+      // A command card has no note box; one that can't be remembered has no box at all, so it never asks to remember.
+      const data = repeat || card.dataset.kind === "run" ? { remember: repeat?.checked === true }
+        : { note: /** @type {HTMLInputElement | null} */ (card.querySelector("input"))?.value ?? "" };
       vscode.postMessage({ type: "decide", id: card.dataset.id, chatId: card.dataset.chat || state.chat.id, decision: d.decide, ...data });
     } else if (d.step) {
       if (open.has(d.step)) {

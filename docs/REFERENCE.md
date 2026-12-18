@@ -4,8 +4,8 @@ Concise reference for Solder's features, tools, preview rules, workflows, and co
 
 ## Core Principles
 
-- **No general shell.** Solder reads and edits files through VS Code and calls dedicated programs directly. Only named Node.js tests can be requested for execution. Use a copyable command for builds, app launches or unsupported tests. Mark tests unrun until you have results.
-- **Offline & private by default:** Solder contacts only the configured OpenAI-compatible gateway. No telemetry, no CDNs, and no external web fetches.
+- **Execution.** Files, search, Git and diagnostics use dedicated tools. Both execution tools are optional. When a command cannot run, offer a manual command and mark the check unrun.
+- **Network access.** Solder contacts only the configured OpenAI-compatible gateway. Approved programs run under your account and can make their own network requests.
 - **Undoable edits:** Every `edit_file`, `write_file`, `move_item`, and `remove_item` keeps a backup behind **Review** (VS Code diff) and **Undo** (per step or per turn).
 
 ## Live Preview & Integrated Browser
@@ -60,11 +60,25 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 | `remove_item` | Deletes a file or folder (always asks for approval first; keeps a backup for Undo). |
 | `problems` | Reads VS Code diagnostics (errors and warnings) for the workspace or one path. |
 | `run_tests` | Optional. Request one to eight saved Node.js test files with relative paths. Use the chat scratch folder with `scratch: true`. |
+| `run` | Optional. `program` names the executable, `args` lists each argument as a separate string and optional `cwd` selects a folder relative to the working folder. Use one call after saving edits. |
+
+- **Project commands.** Enable `solder.enableRun` in user settings on a trusted local machine. A writable Tool chat can request a test, build, linter or finite app run. Approval covers the displayed command in its working folder. Eligible repeats last in that chat until reload. Use **Forget** to revoke them. A decline blocks further execution on the task. Code runs with your permissions, outside Undo. Output, including successful output, can reach the model. See the [guide](../README.md#run-project-commands).
 
 - **Testing.** Set `solder.nodeTestRunner` to the full path of a trusted Node.js 24+ executable outside your projects. Use a trusted local workspace and a writable Tool chat. Solder asks before each run. **Copy command** leaves the run pending. **Decline** stops further requests on the task. **Forget** clears remembered commands in that chat. Repeat permission lasts only in this window until reload, and changed test files require fresh approval. Imported implementation code may change. Run only trusted tests and imports. The runner grants folder reads, with no write or subprocess grants. It can send excerpts of failed or incomplete output to the model. Undo covers edits only.
 
 - **Approval prompts:** Required for `remove_item`, writes/edits/moves outside the workspace (except the chat's scratch folder), changes to instruction files (`AGENTS.md`, etc.), project `.solder/` files, `.git/` or `.vscode/` config files, files with unsaved editor changes, and reads/searches outside the workspace, docs folders, skills folders, attached paths, or `solder:help`.
 - **Network shares (`\\server\share`):** Only opened inside the workspace or configured docs/skills folders (compared as written) so fabricated paths cannot leak Windows credentials.
+
+### Project commands
+
+Solder asks to start one program in the chat's working folder or a subfolder. Approve only programs and scripts you trust. They use the saved files on disk. Save your changes before testing. Each request can include up to 64 single-line arguments totaling 4,000 characters including spaces between them. Use ordinary spaces. Tabs, control characters and invisible formatting marks are refused. Solder passes arguments directly to the program without expanding pipelines, wildcards or variables.
+
+- **Finding a program.** A name such as `python` uses local search-path entries outside the workspace and scratch folders. A relative program path must resolve inside the working folder. For a virtual environment whose interpreter links outside the project, give the full path to the environment's interpreter, such as `/home/user/project/.venv/bin/python`. On Windows a local copy such as `./.venv/Scripts/python.exe` also works. If Solder cannot verify a Windows app execution alias, use the installed executable.
+- **Launchers.** For PowerShell scripts, use `powershell.exe` or an installed `pwsh` with `-File`. For `npm` and `npx` Solder can invoke the installed command-line script directly with Node.js. Other Windows batch launchers, `cmd` and common elevation tools are unsupported.
+- **Permissions.** The card offers repeats for recognized commands such as `node verify.cjs`, `python verify.py`, `pwsh -File check.ps1` and some package checks. Solder compares the program, arguments, folder, explicitly named files and relevant project manifests. Imports, discovered tests and installed packages can change. A repeat exception applies only to the selected chat, even if its sidebar is hidden. A request in another chat needs its own approval.
+- **Switching chats.** You can switch chats after clicking **Run command**. If a file operation holds the folder, the approved command waits and Solder checks its inputs again before launch. Automatic repeats require the chat to be selected at launch. Sending another instruction withdraws a pending card or cancels a folder wait. Once a program starts, use **Stop** to request termination. Independent processes may outlive it.
+- **Runtime.** Programs receive a limited environment and no interactive input. Terminal aliases, activated environments and custom variables may be missing. Use the terminal for watchers, servers or interactive programs. Solder requests a stop after ten minutes or 2 MiB of combined output.
+- **Results.** Solder keeps up to 6,000 characters, including the start and end of long logs. For a nonzero exit it also looks for the first recognizable failure and tries to keep the surrounding lines. Omission markers indicate gaps that may contain other failures. An exit code of zero describes the command's status. Check the output to confirm which tests actually ran.
 
 ## Delegated work
 
@@ -165,4 +179,4 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 
 - Administrators enforce settings under `HKLM\SOFTWARE\Policies\Gremnar\Solder` (computer policy wins) or `HKCU\SOFTWARE\Policies\Gremnar\Solder` using the ADMX/ADML templates shipped with releases.
 - Enforced values appear locked in Settings ("Set by your organization"). If policy cannot be read, Solder fails closed and refuses to connect.
-- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `AllowTestRuns`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.
+- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `AllowTestRuns`, `AllowRun`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.

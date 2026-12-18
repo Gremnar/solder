@@ -10,13 +10,18 @@ Expect a reply within a few days. A fix ships in the next release, credited to y
 
 ## What Solder does and doesn't do
 
-- **Network.** Solder's own model requests go only to your configured endpoint. The panel loads local assets. Code you approve for testing can have effects of its own, including network activity. Treat it as code running on your computer.
-- **No general shell.** Solder calls specific programs directly with fixed options. Its Git queries turn off the pager, fsmonitor, external diffs and text conversion. Git can still apply filters from the repository's own configuration.
-- **Optional Node.js tests.** A trusted local workspace, writable Tool chat, permitted policy and explicit machine setting are required. The program must be a trusted Node.js executable outside the project and scratch folders. Solder accepts named saved tests, never arbitrary switches, shell input or a program from the model. The child has a minimal environment, no terminal input and a 60-second run limit.
+- **Network.** Solder's own model requests go only to your configured endpoint. The panel loads local assets. Code you approve for testing or other commands can have effects of its own, including network activity. Treat it as code running on your computer.
+- **Native tools first.** Solder uses dedicated tools for file operations, diagnostics and Git queries. Git queries turn off the pager, fsmonitor, external diffs and text conversion. Git can still apply filters from the repository's own configuration.
+- **Optional project commands.** The machine setting `solder.enableRun` starts off. Enabling it allows the model to request a program and arguments in a trusted local working folder. Review the resolved command and directory before approving each run. There is no automatic shell expansion. Interpreters, package scripts and programs can run arbitrary code with your account's permissions, start children, access other files and use the network. The working directory does not contain their effects.
+  - The model gets up to 6,000 characters of output, including successful output. Avoid secrets in arguments, files and logs. A command can expose sensitive information. A project file, tool result or generated script cannot grant permission.
+  - Exact repeats, when available, apply only in this chat and window until reload. The command and relevant inputs are checked again before launch. Changes to dependencies or imported code can still affect what runs. Select **Forget** to clear repeats. Use one-time approvals for work that needs review each time.
+  - **Stop** requests termination. Timeouts, output limits and stopping cannot undo changes or guarantee that detached processes have ended. Folder locks coordinate Solder's work in one window. Other applications, other windows and writes outside the selected folder can still race.
+  - Administrators can disable `AllowRun` independently. A blocked `AllowTestRuns` policy blocks project commands too. Read-only chats, workers, Assist, remote windows and untrusted workspaces cannot use either tool.
+- **Optional Node.js tests.** A trusted local workspace, writable Tool chat, permitted policy and explicit machine setting are required. The program must be a trusted Node.js executable outside the project and scratch folders. The dedicated test runner accepts only named, saved tests and fixed options. The child has a minimal environment, no terminal input and a 60-second run limit.
   - Inspect the tests and everything they load before approving. Node's permission model helps prevent mistakes in trusted code. It cannot safely contain hostile code. It can allow reads of sensitive files in the selected folder. Scratch is a working directory, not a sandbox.
   - The default is one approval per invocation. Remembering a command lasts at most until the window reloads. It binds the chat, recipient, folder, executable, arguments and selected test contents. It does **not** lock the imported implementation or dependencies. External processes can change files after the final check. Use **Forget** to revoke the chat's remembered commands.
   - Test code runs outside Review and Undo. **Stop** requests termination of the test process. It cannot reverse effects that have already occurred. A crash can interrupt cleanup.
-- **What it asks before doing:**
+- **What the built-in file tools ask before doing**
   - deleting anything;
   - changing a file outside the workspace, or one with unsaved editor changes;
   - changing git's or VS Code's own files (`.git`, `.vscode`, `.gitattributes`, `.gitmodules`, a `.code-workspace` file), where a change can make programs run;
@@ -40,6 +45,6 @@ Expect a reply within a few days. A fix ships in the next release, credited to y
 A file or doc that Solder reads can contain text written to steer the model. Solder's defences:
 - the approvals above;
 - Review and Undo;
-- no shell.
+- execution disabled by default, with explicit approval for project commands and tests.
 
 None of those can make a model's judgement safe, so review the changes it makes in code you don't trust.

@@ -1,0 +1,689 @@
+// @ts-check
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { setTimeout: wait } = require("node:timers/promises");
+const { validCommand, commandPlan, executeCommand } = require("../src/command-runner.js");
+const { TestPermissions } = require("../src/test-runner.js");
+
+const win = process.platform === "win32";
+const native = path.basename(process.execPath) === (win ? "node.exe" : "node");
+// The only program these tests start is this Node.js, on the fixed scripts below. Each ends by itself.
+const local = { skip: !native && "Needs a standalone Node.js runtime" };
+const exe = (/** @type {string} */ name) => win ? name + ".exe" : name;
+const SEARCH = win ? "Path" : "PATH";
+
+const SHOW = 'console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), env: process.env }));';
+const LEAF = 'require("node:fs").writeFileSync(process.argv[2], String(process.pid));\nsetTimeout(() => {}, Number(process.argv[3]) || 20000);';
+const TREE = 'require("node:child_process").spawn(process.execPath, [require("node:path").join(__dirname, "leaf.cjs"), process.argv[2]],'
+  + ' { stdio: "inherit", windowsHide: true });\nsetTimeout(() => {}, 20000);';
+const HOLDER = 'require("node:child_process").spawn(process.execPath, [require("node:path").join(__dirname, "leaf.cjs"), process.argv[2], "8000"],'
+  + ' { stdio: "inherit", detached: true, windowsHide: true, cwd: require("node:os").tmpdir() }).unref();\nconsole.log("parent done");';
+// Prints a saved log from its own folder and ends with the given exit code.
+const PRINT = 'process.stdout.write(require("node:fs").readFileSync(process.argv[2]));\nprocess.exitCode = Number(process.argv[3]);';
+const GAP = "\n[... output omitted ...]\n";
+const LONG = 'process.stdout.write("FIRST LINE\\n");\n'
+  + 'for (let i = 0; i < 6000; i++) process.stdout.write("\\u001b[31mfiller " + i + " " + "x".repeat(40) + "\\u001b[0m\\r\\n");\n'
+  + 'process.stdout.write("step 1 of 3\\rstep 2 of 3\\rstep 3 of 3\\nLAST LINE\\n");';
+
+/** This session's environment with a chosen search path, and values no child may receive.
+ * @param {string[]} dirs @returns {NodeJS.ProcessEnv} */
+function envWith(...dirs) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^path$/i.test(name)));
+  return { ...env, PATH: dirs.join(path.delimiter), FIXTURE_TOKEN: "do-not-copy", NODE_OPTIONS: "--fixture-must-not-arrive" };
+}
+
+/** @param {import("node:test").TestContext} t @param {string} prefix */
+function folder(t, prefix) {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  // Windows lets go of a folder a moment after the last process in it has ended.
+  t.after(async () => {
+    for (let tries = 0; ; tries++) {
+      try { return fs.rmSync(dir, { recursive: true, force: true }); } catch (error) {
+        if (tries > 30) throw error;
+        await wait(100);
+      }
+    }
+  });
+  return dir;
+}
+
+/** A file the system could start. Tests only plan these and never start one.
+ * @param {string} dir @param {string} name */
+function placeholder(dir, name) {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, exe(name));
+  fs.writeFileSync(file, win ? "" : "#!/bin/sh\n", { mode: 0o755 });
+  return file;
+}
+
+/** A working folder with spaces in its name, an empty tools folder first on the search path, then this Node.js.
+ * @param {import("node:test").TestContext} t @param {Record<string, string>} [files] */
+function fixture(t, files = {}) {
+  const root = folder(t, "run command "), tools = folder(t, "run tools ");
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), text);
+  }
+  const context = { cwd: root, binding: "fixture", dirty: (/** @type {string} */ _file) => false,
+    env: envWith(tools, path.dirname(process.execPath)) };
+  return { root, tools, context };
+}
+
+/** A run of lines that passed. @param {number} from @param {number} count */
+function passing(from, count) {
+  return Array.from({ length: count }, (_, i) => "ok " + (from + i) + " - passing check " + (from + i)).join("\n");
+}
+
+/** What long output looked like before failures were looked for, and still does without one. @param {string} log */
+function plain(log) {
+  return log.slice(0, 2000) + GAP + log.slice(-3974);
+}
+
+/** Every part between two markers is one unbroken piece of the real output, in its order and never twice.
+ * @param {string} excerpt @param {string} log */
+function unbroken(excerpt, log) {
+  let from = 0;
+  for (const part of excerpt.split(GAP)) {
+    const at = log.indexOf(part, from);
+    assert.ok(part && at >= from, "Not a piece of the output after " + from + ": " + JSON.stringify(part.slice(0, 80)));
+    from = at + part.length;
+  }
+}
+
+/** Starts this Node.js on the fixture that prints a saved log. @param {import("node:test").TestContext} t */
+function printer(t) {
+  const { root, context } = fixture(t, { "print.cjs": PRINT });
+  let logs = 0;
+  return (/** @type {string} */ log, /** @type {number} */ code) => {
+    const name = "log " + ++logs + ".txt";
+    fs.writeFileSync(path.join(root, name), log);
+    const plan = commandPlan(context, { program: "node", args: ["print.cjs", name, String(code)] });
+    assert.ok(plan);
+    return executeCommand(plan, new AbortController().signal);
+  };
+}
+
+/** @param {number} pid */
+function alive(pid) {
+  try { return process.kill(pid, 0); } catch { return false; }
+}
+
+/** @param {() => any} check */
+async function until(check, ms = 10000) {
+  for (const end = Date.now() + ms; !check();) {
+    if (Date.now() > end) return false;
+    await wait(25);
+  }
+  return true;
+}
+
+test("Only a program, its arguments and a folder below the working folder are accepted", () => {
+  for (const args of [{ program: "node", args: [] }, { program: "python3.12", args: ["-m", "pytest", "tests/test_a.py"] },
+    { program: "g++", args: ["--version"] }, { program: "./node_modules/.bin/eslint", args: ["."] },
+    { program: "tools/build.exe", args: ["--out=dist dir", "Sam's", "", "ünï 日本 😀"], cwd: "packages/web app" },
+    { program: ".venv/Scripts/python.exe", args: [], cwd: "." }, { program: "npm", args: ["test"], cwd: "./a/b/" },
+    { program: process.execPath, args: ["verify.cjs"], cwd: "" }, { program: process.execPath.replaceAll("\\", "/"), args: [] }]) {
+    assert.equal(validCommand(args), true, JSON.stringify(args));
+  }
+  for (const program of ["", " ", "node ", " node", "a b", "node;calc", "node|x", "-tool", "../tool", "../x/tool", "x/../tool", "./",
+    "/", "tools/", "tools//x", "tools\\build.exe", "C:tool.exe", "a:b/tool", "\\\\server\\share\\tool.exe", "nul", "x/con",
+    "x/aux.exe", "tool.", "x/tool.", "x/tool ", "x/ tool", "x/a*b", "no\nde", "no\u202ede", "n\u043ede", "x".repeat(65),
+    win ? "C:\\tools\\tool.exe:hidden" : "/tools/to|ol", 5, null, undefined, {}, ["node"]]) {
+    assert.equal(validCommand({ program, args: [] }), false, String(program));
+  }
+  for (const args of [undefined, "x", [5], [null], ["a\nb"], ["a\tb"], ["a\u0000b"], ["a\u200bb"], ["a\u00a0b"], ["a\u202eb"],
+    ["\ud83d"], Array(65).fill("x"), ["x".repeat(4001)]]) {
+    assert.equal(validCommand({ program: "node", args }), false, JSON.stringify(args));
+  }
+  for (const cwd of ["..", "a/../b", "/abs", "C:/x", "a\\b", "a//b", " a", "a ", "a.", "nul", 5, null, []]) {
+    assert.equal(validCommand({ program: "node", args: [], cwd }), false, String(cwd));
+  }
+  for (const extra of [{ env: {} }, { shell: true }, { timeout: 5 }, { stdin: "" }, { scratch: true }, { files: [] }, { command: "node" }]) {
+    assert.equal(validCommand({ program: "node", args: [], ...extra }), false, JSON.stringify(extra));
+  }
+  for (const args of [null, undefined, [], "node", 5]) assert.equal(validCommand(args), false);
+  assert.equal(commandPlan({ cwd: os.tmpdir(), binding: "fixture", dirty: () => false }, { program: "node;calc", args: [] }), null);
+});
+
+test("A bare name finds a program only on the trusted search path, never in the project", t => {
+  const { root, tools, context } = fixture(t);
+  placeholder(root, "tool");
+  placeholder(path.join(root, "bin"), "tool");
+  const found = placeholder(tools, "tool");
+  const args = { program: "tool", args: [] };
+  const search = (/** @type {string[]} */ ...dirs) => commandPlan({ ...context, env: envWith(...dirs) }, args);
+  const plan = search(root, path.join(root, "bin"), ".", "bin", "", win ? "\\\\server\\share" : "relative/dir", tools, tools + path.sep);
+  assert.ok(plan);
+  assert.equal(plan.program, found);
+  assert.equal(plan.env[SEARCH], tools);
+  assert.equal(search(root, path.join(root, "bin")), null);
+  assert.equal(search(), null);
+  assert.equal(commandPlan(context, { program: "tool-not-here", args: [] }), null);
+  // Other project and scratch folders are no place to find programs by name either.
+  assert.equal(commandPlan({ ...context, folders: [tools] }, args), null);
+  assert.equal(commandPlan({ ...context, folders: ["relative"] }, args), null);
+  fs.symlinkSync(path.join(root, "bin"), path.join(tools, "into-project"), "junction");
+  assert.equal(search(path.join(tools, "into-project")), null);
+  if (win) {
+    // The first match decides. A batch file is refused, never skipped for a later program or handed to a shell.
+    const first = folder(t, "run batch ");
+    fs.writeFileSync(path.join(first, "tool.cmd"), "");
+    assert.equal(search(first, tools), null);
+    assert.equal(search(tools, first)?.program, found);
+  }
+});
+
+test("A path below the run folder starts a project binary, and a full path exactly that file", t => {
+  const { root, tools, context } = fixture(t);
+  const build = placeholder(path.join(root, "tools"), "build");
+  const outside = placeholder(tools, "outside");
+  const plan = (/** @type {string} */ program, /** @type {string} */ cwd = "") => commandPlan(context, { program, args: [], cwd });
+  assert.equal(plan("./tools/build")?.program, build);
+  assert.equal(plan("tools/" + exe("build"))?.program, build);
+  assert.equal(plan("./build", "tools")?.program, build);
+  assert.equal(plan("./build"), null);
+  assert.equal(plan("tools/missing"), null);
+  // No shell stands behind a file the system can't start itself.
+  if (win) {
+    for (const name of ["run.cmd", "task.bat", "script.ps1", "plain"]) fs.writeFileSync(path.join(root, "tools", name), "");
+    for (const program of ["./tools/run", "./tools/run.cmd", "./tools/task.bat", "./tools/script.ps1", "./tools/plain"]) {
+      assert.equal(plan(program), null, program);
+    }
+  } else {
+    fs.writeFileSync(path.join(root, "tools", "plain"), "echo no interpreter line\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(root, "tools", "unmarked"), "#!/bin/sh\n", { mode: 0o644 });
+    for (const program of ["./tools/plain", "./tools/unmarked"]) assert.equal(plan(program), null, program);
+  }
+  assert.equal(plan(outside)?.program, outside);
+  assert.equal(plan(outside.replaceAll("\\", "/"))?.program, outside);
+  assert.equal(plan(build)?.program, build);
+  assert.equal(plan(path.join(tools, exe("missing"))), null);
+  // A link out of the working folder is not a project binary. Windows may not let this account make one.
+  try { fs.symlinkSync(outside, path.join(root, "tools", exe("linked"))); } catch { return; }
+  assert.equal(plan("./tools/linked"), null);
+});
+
+test("npm starts through the Node.js beside it, without its batch file or a shell", t => {
+  const { root, context } = fixture(t, {
+    "package.json": JSON.stringify({ scripts: { test: "node --version", "lint:fix": "x", deploy: "x", build: 5 } }),
+  });
+  const home = folder(t, "run node home ");
+  const node = placeholder(home, "node"), bin = path.join(home, "node_modules", "npm", "bin");
+  if (win) {
+    fs.mkdirSync(bin, { recursive: true });
+    for (const name of ["npm", "npx", "yarn"]) fs.writeFileSync(path.join(home, name + ".cmd"), "");
+    for (const name of ["npm", "npx"]) fs.writeFileSync(path.join(bin, name + "-cli.js"), "");
+  } else fs.writeFileSync(path.join(home, "npm"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  const npm = (/** @type {string[]} */ ...args) => commandPlan({ ...context, env: envWith(home) }, { program: "npm", args });
+  const plan = npm("test");
+  assert.ok(plan);
+  if (win) {
+    assert.equal(plan.program, node);
+    assert.deepEqual(plan.argv, [path.join(bin, "npm-cli.js"), "test"]);
+    assert.equal(plan.command, "& '" + node + "' '" + path.join(bin, "npm-cli.js") + "' test");
+    assert.deepEqual(commandPlan({ ...context, env: envWith(home) }, { program: "npx", args: ["tool"] })?.argv, [path.join(bin, "npx-cli.js"), "tool"]);
+    assert.equal(commandPlan({ ...context, env: envWith(home) }, { program: "yarn", args: ["test"] }), null);
+  } else {
+    assert.equal(plan.program, path.join(home, "npm"));
+    assert.deepEqual(plan.argv, ["test"]);
+  }
+  // Only a script the manifest defines, with a name that says it checks, may repeat.
+  for (const args of [["test"], ["t"], ["run", "lint:fix"], ["run-script", "test"], ["test", "--", "--watch=false"]]) {
+    assert.equal(npm(...args)?.repeatable, true, args.join(" "));
+  }
+  for (const args of [["run", "deploy"], ["run", "missing"], ["run", "build"], ["run"], ["install"], ["--silent", "test"], []]) {
+    assert.equal(npm(...args)?.repeatable, false, args.join(" "));
+  }
+  const unsaved = commandPlan({ ...context, env: envWith(home), dirty: file => path.basename(file) === "package.json" }, { program: "npm", args: ["test"] });
+  assert.equal(unsaved, null);
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "node --help" } }));
+  const changed = npm("test");
+  assert.ok(changed);
+  assert.equal(changed.key, plan.key);
+  assert.notEqual(changed.stamp, plan.stamp);
+  if (win) {
+    // An npm installed apart from Node.js has none beside it and uses the one on the search path.
+    const apart = folder(t, "run npm apart ");
+    const entry = path.join(apart, "node_modules", "npm", "bin", "npm-cli.js");
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    for (const file of [entry, path.join(apart, "npm.cmd")]) fs.writeFileSync(file, "");
+    const moved = commandPlan({ ...context, env: envWith(apart, home) }, { program: "npm", args: ["test"] });
+    assert.deepEqual([moved?.program, moved?.argv[0]], [node, entry]);
+    assert.equal(commandPlan({ ...context, env: envWith(apart) }, { program: "npm", args: ["test"] }), null);
+    fs.rmSync(path.join(bin, "npm-cli.js"));
+    assert.equal(npm("test"), null);
+  }
+});
+
+test("The copyable display quotes every word a shell would read differently", t => {
+  const { context } = fixture(t);
+  const home = path.join(folder(t, "run quoting "), "Sam's tools");
+  const tool = placeholder(home, "tool");
+  const words = ["-e", "x", "two words", "it's", "", "-Dfoo.bar=1", "--flag=a.b", "plain.txt", "$HOME", "a;b", "--", "./x", "7", "~", "%PATH%"];
+  const plan = commandPlan({ ...context, env: envWith(home) }, { program: "tool", args: words });
+  assert.ok(plan);
+  assert.equal(plan.program, tool);
+  assert.deepEqual(plan.argv, words);
+  assert.equal(plan.command, win
+    ? "& '" + tool.replace("'", "''") + "' -e x 'two words' 'it''s' '' '-Dfoo.bar=1' --flag=a.b plain.txt '$HOME' 'a;b' -- ./x '7' '~' '%PATH%'"
+    : "'" + tool.replace("'", "'\\''") + "' -e x 'two words' 'it'\\''s' '' '-Dfoo.bar=1' --flag=a.b plain.txt '$HOME' 'a;b' -- ./x '7' '~' '%PATH%'");
+});
+
+test("The run folder is a real folder below the working folder", t => {
+  const { root, tools, context } = fixture(t, { "pkg/web app/Sam's [draft]/keep": "", "file.txt": "" });
+  placeholder(tools, "tool");
+  const command = { program: "tool", args: [] };
+  const at = (/** @type {string} */ cwd) => commandPlan(context, { ...command, cwd });
+  const deep = path.join(root, "pkg", "web app", "Sam's [draft]");
+  const top = commandPlan(context, command);
+  assert.ok(top);
+  assert.equal(top.cwd, root);
+  for (const cwd of ["", ".", "./"]) assert.equal(at(cwd)?.key, top.key);
+  assert.equal(at("pkg/web app/Sam's [draft]")?.cwd, deep);
+  assert.equal(at("./pkg/web app/Sam's [draft]/")?.cwd, deep);
+  assert.notEqual(at("pkg")?.key, top.key);
+  // The folder is shown beside the command, never inside it.
+  assert.equal(at("pkg/web app")?.command, top.command);
+  assert.equal(at("missing"), null);
+  assert.equal(at("file.txt"), null);
+  fs.symlinkSync(deep, path.join(root, "linked"), "junction");
+  assert.equal(at("linked"), null);
+  for (const cwd of [path.parse(root).root, "relative", path.join(root, "missing"), root + path.sep, path.join(root, "linked")]) {
+    assert.equal(commandPlan({ ...context, cwd }, command), null, cwd);
+  }
+  assert.equal(commandPlan({ ...context, binding: "" }, command), null);
+});
+
+test("The child's environment is a short fixed list with a trusted search path", t => {
+  const { root, tools, context } = fixture(t);
+  placeholder(tools, "tool");
+  const env = { ...envWith(tools, root), JAVA_HOME: path.join(root, "jdk"), GOPATH: tools, ComSpec: path.join(root, "cmd.exe"),
+    npm_config_token: "x", GITHUB_TOKEN: "x", PYTHONPATH: root, PYTHONSTARTUP: path.join(root, "start.py") };
+  const plan = commandPlan({ ...context, env }, { program: "tool", args: [] });
+  assert.ok(plan);
+  // Python would otherwise reuse a cached import after a fix saved within the same second.
+  assert.equal(plan.env.PYTHONDONTWRITEBYTECODE, "1");
+  assert.equal(plan.env.NO_COLOR, "1");
+  assert.equal(plan.env[SEARCH], tools);
+  assert.equal(plan.env.GOPATH, tools);
+  const names = Object.keys(plan.env).map(name => name.toUpperCase());
+  for (const name of ["FIXTURE_TOKEN", "NODE_OPTIONS", "JAVA_HOME", "NPM_CONFIG_TOKEN", "GITHUB_TOKEN", "PYTHONPATH", "PYTHONSTARTUP"]) {
+    assert.equal(names.includes(name), false, name);
+  }
+  assert.ok(names.length < 40);
+  if (win) {
+    assert.equal(plan.env.ComSpec, path.join(String(process.env.SystemRoot), "System32", "cmd.exe"));
+    assert.equal(plan.env.PATHEXT, ".COM;.EXE;.BAT;.CMD");
+  }
+  // A different environment is a different command.
+  assert.notEqual(commandPlan({ ...context, env: { ...env, GOPATH: path.dirname(tools) } }, { program: "tool", args: [] })?.key, plan.key);
+});
+
+test("Only a recognised check with a fixed program, script and manifests may repeat", t => {
+  const { root, tools, context } = fixture(t, {
+    "verify.cjs": 'require("./lib/price.cjs");', "lib/price.cjs": "module.exports = 1;", "package.json": "{}",
+    "sub/package.json": "{}", "sub/check.cjs": "", "build.ps1": "", "tests/test_a.py": "", "app/App.sln": "",
+    "rust/Cargo.toml": "", "gomod/go.mod": "", "bare/keep": "",
+  });
+  // Placeholders stand in for every program here, Node.js included. Nothing is started.
+  for (const name of ["tool", "pwsh", "cargo", "go", "dotnet", "python", "pytest", "sudo", "cmd"]) placeholder(tools, name);
+  const node = placeholder(tools, "node");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  for (const [program, args, cwd] of /** @type {[string, string[], string?][]} */ ([
+    ["node", ["verify.cjs"]], [node, ["verify.cjs"]], ["node", ["./sub/check.cjs", "--fast"]], ["node", ["check.cjs"], "sub"],
+    ["pwsh", ["-NoProfile", "-File", "build.ps1", "-Fast"]], ["pwsh", ["-file", "./build.ps1"]], ["python", ["tests/test_a.py"]],
+    ["python", ["-m", "pytest", "tests/test_a.py"]], ["pytest", ["tests/test_a.py"]], ["cargo", ["test"], "rust"],
+    ["go", ["test", "./..."], "gomod"], ["dotnet", ["test"], "app"],
+  ])) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
+  for (const [program, args, cwd] of /** @type {[string, string[], string?][]} */ ([
+    ["node", ["-e", "1"]], ["node", ["--require", "./lib/price.cjs", "verify.cjs"]], ["node", ["missing.cjs"]], ["node", []],
+    ["tool", ["verify.cjs"]], ["pwsh", ["-Command", "build.ps1"]], ["pwsh", ["build.ps1"]], ["pwsh", ["-File"]],
+    ["python", ["-m", "pytest"], "bare"], ["python", ["-m", "http.server"]], ["cargo", ["run"], "rust"], ["cargo", ["test"], "bare"],
+    ["go", ["run", "."], "gomod"], ["dotnet", ["run"], "app"],
+  ])) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
+  assert.equal(plan("sudo", ["node", "verify.cjs"]), null);
+  assert.equal(plan("cmd", ["/c", "verify.cjs"]), null);
+
+  const first = plan("node", ["verify.cjs"]);
+  assert.ok(first);
+  const grants = new TestPermissions();
+  grants.remember("chat", first);
+  // Code the script imports may change between a failing run and its repeat.
+  fs.writeFileSync(path.join(root, "lib", "price.cjs"), "module.exports = 2;");
+  const again = plan("node", ["verify.cjs"]);
+  assert.ok(again);
+  assert.equal(again.stamp, first.stamp);
+  assert.equal(grants.allows("chat", again), true);
+  assert.equal(grants.allows("other chat", again), false);
+  for (const other of [plan("node", ["verify.cjs", "--fast"]), plan("node", ["check.cjs"], "sub"), plan(node, ["./verify.cjs"]),
+    commandPlan({ ...context, binding: "another recipient" }, { program: "node", args: ["verify.cjs"] }),
+    commandPlan({ ...context, env: envWith(tools, root, path.dirname(tools)) }, { program: "node", args: ["verify.cjs"] })]) {
+    assert.ok(other);
+    assert.notEqual(other.key, first.key);
+    assert.equal(grants.allows("chat", other), false);
+  }
+  // The script itself, and the manifest that decides how it loads, need a new approval when they change.
+  fs.appendFileSync(path.join(root, "verify.cjs"), "\n// Edit");
+  const edited = plan("node", ["verify.cjs"]);
+  assert.ok(edited);
+  assert.equal(edited.key, first.key);
+  assert.notEqual(edited.stamp, first.stamp);
+  assert.equal(grants.allows("chat", edited), false);
+  assert.equal(grants.count("chat"), 0);
+  fs.writeFileSync(path.join(root, "package.json"), '{ "type": "commonjs" }');
+  const manifest = plan("node", ["verify.cjs"]);
+  assert.ok(manifest);
+  assert.equal(manifest.key, first.key);
+  assert.notEqual(manifest.stamp, edited.stamp);
+  const nearer = plan("node", ["check.cjs"], "sub");
+  fs.rmSync(path.join(root, "sub", "package.json"));
+  assert.notEqual(plan("node", ["check.cjs"], "sub")?.stamp, nearer?.stamp);
+  // The process reads what is on disk, so a named file with unsaved edits stops the run.
+  const unsaved = (/** @type {string} */ name, args = ["verify.cjs"], program = "node") =>
+    commandPlan({ ...context, dirty: file => !path.relative(file, path.join(root, name)) }, { program, args });
+  assert.equal(unsaved("verify.cjs"), null);
+  assert.equal(unsaved("package.json"), null);
+  assert.equal(unsaved("lib/price.cjs", ["--config=lib/price.cjs"], "tool"), null);
+  assert.ok(unsaved("lib/price.cjs"));
+  assert.ok(unsaved("verify.cjs", ["--version"]));
+});
+
+test("The command receives exactly its arguments, its folder and the small environment", local, async t => {
+  const { tools, context } = fixture(t, { "show.cjs": SHOW, "pkg dir/Sam's [draft]/keep": "" });
+  const words = ["two words", 'say "hi"', "back\\slash\\", "sp ace\\", "%PATH%", "a&b", "^caret", "$x", "", "it's", "*.cjs", "ünï 日本"];
+  const plan = commandPlan(context, { program: "node", args: ["../../show.cjs", ...words], cwd: "pkg dir/Sam's [draft]" });
+  assert.ok(plan);
+  assert.equal(plan.program, path.join(path.dirname(process.execPath), exe("node")));
+  const result = await executeCommand(plan, new AbortController().signal);
+  assert.deepEqual([result.code, result.issue, result.clipped], [0, "", false], result.excerpt);
+  const seen = JSON.parse(result.excerpt);
+  assert.deepEqual(seen.argv, words);
+  assert.equal(fs.realpathSync.native(seen.cwd), plan.cwd);
+  assert.equal(seen.env.PYTHONDONTWRITEBYTECODE, "1");
+  // The child searches the trusted folders only, not this session's own search path.
+  assert.equal(seen.env[SEARCH], plan.env[SEARCH]);
+  assert.equal(plan.env[SEARCH], [tools, path.dirname(process.execPath)].join(path.delimiter));
+  const names = Object.keys(seen.env).map(name => name.toUpperCase());
+  assert.equal(names.filter(name => name === "PATH").length, 1);
+  for (const name of ["FIXTURE_TOKEN", "NODE_OPTIONS"]) assert.equal(names.includes(name), false, name);
+});
+
+test("A failing command keeps its exit code, and long output keeps its start and end", local, async t => {
+  const { context } = fixture(t, {
+    "fail.cjs": 'console.log("checked 3 files"); console.error("2 problems"); process.exitCode = 3;',
+    "long.cjs": LONG, "medium.cjs": 'console.log("HEAD " + "m".repeat(9000) + " TAIL");',
+  });
+  const run = (/** @type {string} */ script) => {
+    const plan = commandPlan(context, { program: "node", args: [script] });
+    assert.ok(plan);
+    return executeCommand(plan, new AbortController().signal);
+  };
+  const failed = await run("fail.cjs");
+  assert.deepEqual([failed.code, failed.issue, failed.clipped], [3, "", false]);
+  assert.match(failed.excerpt, /checked 3 files/);
+  assert.match(failed.excerpt, /2 problems/);
+  const long = await run("long.cjs");
+  assert.deepEqual([long.code, long.issue, long.clipped], [0, "", true]);
+  assert.ok(long.excerpt.length <= 6000);
+  assert.match(long.excerpt, /^FIRST LINE\nfiller 0 x+\nfiller 1 /);
+  assert.match(long.excerpt, /\n\[\.\.\. output omitted \.\.\.\]\n/);
+  assert.match(long.excerpt, /filler 5999 x+\nstep 3 of 3\nLAST LINE$/);
+  assert.doesNotMatch(long.excerpt, /[\u001b\r]|step 1 of 3/);
+  const medium = await run("medium.cjs");
+  assert.equal(medium.clipped, true);
+  assert.equal(medium.excerpt.length, 6000);
+  assert.match(medium.excerpt, /^HEAD m+\n\[\.\.\. output omitted \.\.\.\]\nm+ TAIL$/);
+});
+
+test("A failing command's long output keeps the first failed check from between the lines that passed", local, async t => {
+  const run = printer(t);
+  const failure = "not ok 5001 - totals add up\n  ---\n  error: 'Expected 4, got 5'\n  ...";
+  const log = ["TAP version 13", passing(1, 5000), failure, passing(5002, 5000), "# pass 10000", "# fail 1"].join("\n");
+  const failed = await run(log, 1);
+  assert.deepEqual([failed.code, failed.issue, failed.clipped], [1, "", true]);
+  assert.ok(failed.excerpt.length <= 6000);
+  assert.ok(failed.excerpt.startsWith("TAP version 13\nok 1 - passing check 1\n"));
+  assert.ok(failed.excerpt.includes("ok 5000 - passing check 5000\n" + failure + "\nok 5002 - passing check 5002\n"));
+  assert.ok(failed.excerpt.endsWith("ok 10001 - passing check 10001\n# pass 10000\n# fail 1"));
+  // The start, the failed check with its neighbours and the end, with a marker at each of the two cuts.
+  assert.equal(failed.excerpt.split(GAP).length, 3);
+  unbroken(failed.excerpt, log);
+  // The exit code decides. The same output from a command that passed is cut as it always was.
+  assert.deepEqual(await run(log, 0), { code: 0, issue: "", excerpt: plain(log), clipped: true });
+
+  // A measured case: one failed test and its assertion between thousands of lines that passed, then a plain ending.
+  const tests = (/** @type {number} */ from, /** @type {number} */ count) =>
+    Array.from({ length: count }, (_, i) => "PASSED test_case_" + (from + i)).join("\n");
+  const measured = [tests(1, 3100), "FAILED test_round_tax", "AssertionError actual 21 expected 15", tests(3101, 3600),
+    "Finished in 2.4 seconds"].join("\n");
+  const hidden = await run(measured, 1);
+  assert.deepEqual([hidden.code, hidden.issue, hidden.clipped], [1, "", true]);
+  assert.ok(hidden.excerpt.length <= 6000);
+  assert.ok(hidden.excerpt.includes("PASSED test_case_3100\nFAILED test_round_tax\nAssertionError actual 21 expected 15\nPASSED test_case_3101\n"));
+  assert.ok(hidden.excerpt.startsWith("PASSED test_case_1\n") && hidden.excerpt.endsWith("PASSED test_case_6700\nFinished in 2.4 seconds"));
+  assert.equal(hidden.excerpt.split(GAP).length, 3);
+  unbroken(hidden.excerpt, measured);
+
+  // An error line that a check which passed may print gives way to a later line only a test runner writes.
+  const logged = [passing(1, 2000), "Error: refused a negative total, as it should", passing(2001, 3000), failure, passing(5002, 5000)].join("\n");
+  const ranked = await run(logged, 1);
+  assert.ok(ranked.excerpt.includes("ok 5000 - passing check 5000\n" + failure + "\nok 5002 - "));
+  assert.doesNotMatch(ranked.excerpt, /refused a negative total/);
+  unbroken(ranked.excerpt, logged);
+
+  // A failure the end already shows is left as it was, and one in the first line needs only the one cut.
+  const late = [passing(1, 6000), failure, "# fail 1"].join("\n");
+  assert.deepEqual(await run(late, 1), { code: 1, issue: "", excerpt: plain(late), clipped: true });
+  const early = [failure, passing(2, 6000)].join("\n");
+  const first = await run(early, 1);
+  assert.ok(first.excerpt.length <= 6000);
+  assert.ok(first.excerpt.startsWith(failure + "\nok 2 - ") && first.excerpt.endsWith("ok 6001 - passing check 6001"));
+  assert.equal(first.excerpt.split(GAP).length, 2);
+  unbroken(first.excerpt, early);
+});
+
+test("Long failing output with no recognised failure line keeps its start and end as before", local, async t => {
+  const run = printer(t);
+  const quiet = ["TAP version 13", passing(1, 9000), "# pass 9000"].join("\n");
+  assert.deepEqual(await run(quiet, 2), { code: 2, issue: "", excerpt: plain(quiet), clipped: true });
+  // A generic warning already visible at the start should not displace a useful detail near the end.
+  const warning = ["Failed to read optional cache, using defaults", passing(1, 6000),
+    "Totals mismatch: 21 vs 15", passing(6001, 100)].join("\n");
+  const result = await run(warning, 1);
+  assert.ok(result.excerpt.includes("Totals mismatch: 21 vs 15"));
+  assert.equal(result.excerpt, plain(warning));
+  // Lines that passed or were set aside, whatever they mention, and words that only contain a failure word.
+  const mentions = ["ok 4001 - reports Error: when the file is missing", "\u2714 prints FAILED for a wrong total",
+    "PASS src/error.test.js", "# Subtest: throws TypeError: bad input", "not ok 4002 - rounding # TODO not written yet",
+    "    ok 1 - nested AssertionError is caught", "checked error-handling.js, 0 errors", "FAIL_FAST=1 MAX_ERRORS=5"];
+  const log = [passing(1, 4000), ...mentions, passing(4003, 4000), "exit status 1"].join("\n");
+  assert.deepEqual(await run(log, 1), { code: 1, issue: "", excerpt: plain(log), clipped: true });
+});
+
+test("Failure lines of common tools are found, with colour, indentation, other line ends and wide characters", local, async t => {
+  const run = printer(t);
+  const signs = [
+    'Traceback (most recent call last):\n  File "verify.py", line 3, in <module>\nAssertionError: totals differ',
+    "AssertionError [ERR_ASSERTION]: totals differ",
+    "AssertionError actual 21 expected 15",
+    "java.lang.IllegalStateException: totals differ",
+    "Error: refused a negative total",
+    "src/price.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+    "price.c:7:12: error: expected ';' before 'return'",
+    "error[E0308]: mismatched types",
+    "tests/test_price.py::test_total FAILED",
+    "--- FAIL: TestTotal (0.00s)",
+    "    not ok 2 - nested totals",
+    "thread 'main' panicked at src/main.rs:2:5:",
+    "  12:5  error  'total' is assigned a value but never used",
+    "npm error code ELIFECYCLE",
+  ];
+  const around = (/** @type {string} */ sign) => [passing(1, 400), sign, passing(401, 400)].join("\n");
+  const results = await Promise.all(signs.map(sign => run(around(sign), 1)));
+  for (const [i, sign] of signs.entries()) {
+    const { code, excerpt } = results[i];
+    assert.equal(code, 1);
+    assert.ok(excerpt.length <= 6000, sign);
+    assert.ok(excerpt.includes("ok 400 - passing check 400\n" + sign + "\nok 401 - passing check 401\n"), sign);
+    assert.equal(excerpt.split(GAP).length, 3, sign);
+    unbroken(excerpt, around(sign));
+  }
+
+  // Colour codes and Windows line ends are cleaned as before, and a line drawn again shows what a terminal would.
+  const coloured = around("\u001b[31m\u2716 totals add up (1.2ms)\u001b[39m\nrunning 1 of 2\rrunning 2 of 2").replace(/\n/g, "\r\n");
+  const shown = await run(coloured, 1);
+  assert.ok(shown.excerpt.includes("ok 400 - passing check 400\n\u2716 totals add up (1.2ms)\nrunning 2 of 2\nok 401 - "));
+  assert.doesNotMatch(shown.excerpt, /[\u001b\r]|running 1 of 2/);
+  unbroken(shown.excerpt, around("\u2716 totals add up (1.2ms)\nrunning 2 of 2"));
+  // A failure written over a progress line starts where it was written. What it replaced stays as a line of its own.
+  const drawn = await run(around("checking totals\rFAILED totals"), 1);
+  assert.ok(drawn.excerpt.includes("ok 400 - passing check 400\nchecking totals\nFAILED totals\nok 401 - "));
+  unbroken(drawn.excerpt, around("checking totals\nFAILED totals"));
+
+  // Cuts never split a character in two, whichever half of a pair they land on, and unseen characters are removed.
+  for (const name of ["a", "ab"]) {
+    const smiles = "\ud83d\ude00".repeat(4000);
+    const log = [passing(1, 400), "not ok 401 - " + name + " \u0007\u202etotals \u65e5\u672c", smiles, passing(402, 400), smiles,
+      "end " + name].join("\n");
+    const { excerpt } = await run(log, 1);
+    assert.ok(excerpt.length <= 6000);
+    assert.ok(excerpt.includes("ok 400 - passing check 400\nnot ok 401 - " + name + " totals \u65e5\u672c\n\ud83d\ude00"));
+    assert.ok(excerpt.endsWith("\ud83d\ude00\nend " + name));
+    assert.doesNotMatch(excerpt.replace(/[\ud800-\udbff][\udc00-\udfff]/g, ""), /[\ud800-\udfff\u0007\u202e]/);
+    unbroken(excerpt, log.replace(/[\u0007\u202e]/g, ""));
+  }
+});
+
+test("Stop, the time limit and excess output end the whole process tree and never read as success", local, async t => {
+  const { root, context } = fixture(t, {
+    "tree.cjs": TREE, "leaf.cjs": LEAF, "wait.cjs": "setTimeout(() => {}, 20000);",
+    "flood.cjs": 'process.stdout.write("x".repeat(3 * 1024 * 1024));\nsetTimeout(() => {}, 20000);',
+  });
+  const plan = (/** @type {string[]} */ ...args) => {
+    const made = commandPlan(context, { program: "node", args });
+    assert.ok(made);
+    return made;
+  };
+  const mark = path.join(root, "leaf.pid"), controller = new AbortController();
+  const pending = executeCommand(plan("tree.cjs", mark), controller.signal);
+  assert.ok(await until(() => fs.existsSync(mark) && fs.readFileSync(mark, "utf8")));
+  const leaf = Number(fs.readFileSync(mark, "utf8"));
+  assert.equal(alive(leaf), true);
+  controller.abort();
+  const stopped = await pending;
+  assert.deepEqual([stopped.code, stopped.issue], [null, "stopped"]);
+  assert.ok(await until(() => !alive(leaf)), "The stop reaches what the command started");
+  assert.deepEqual(await executeCommand(plan("wait.cjs"), controller.signal), { code: null, issue: "stopped", excerpt: "", clipped: false });
+  const late = await executeCommand(plan("wait.cjs"), new AbortController().signal, 200);
+  assert.deepEqual([late.code, late.issue], [null, "timeout"]);
+  const noisy = await executeCommand(plan("flood.cjs"), new AbortController().signal);
+  assert.deepEqual([noisy.code, noisy.issue, noisy.clipped], [null, "limit", true]);
+  assert.ok(noisy.excerpt.length <= 6000);
+  const missing = { ...plan("wait.cjs"), program: path.join(root, "missing", exe("node")) };
+  assert.deepEqual(await executeCommand(missing, new AbortController().signal), { code: null, issue: "start", excerpt: "", clipped: false });
+});
+
+test("A command that leaves something holding its output still ends with its own exit code", local, async t => {
+  const { root, context } = fixture(t, { "holder.cjs": HOLDER, "leaf.cjs": LEAF });
+  const mark = path.join(root, "leaf.pid");
+  const plan = commandPlan(context, { program: "node", args: ["holder.cjs", mark] });
+  assert.ok(plan);
+  const began = Date.now();
+  const result = await executeCommand(plan, new AbortController().signal);
+  const took = Date.now() - began;
+  // The fixture's leftover process ends by itself after eight seconds. End it sooner so the folder can be removed.
+  assert.ok(await until(() => fs.existsSync(mark) && fs.readFileSync(mark, "utf8")));
+  const leaf = Number(fs.readFileSync(mark, "utf8"));
+  try { process.kill(leaf); } catch { /* Already gone. */ }
+  await until(() => !alive(leaf));
+  assert.deepEqual([result.code, result.issue, result.excerpt], [0, "", "parent done"]);
+  assert.ok(took < 6000, "Waited " + took + " ms");
+});
+
+test("A command ended from outside is interrupted, not finished", { skip: (win || !native) && "Signals end processes on POSIX only" }, async t => {
+  const { context } = fixture(t, { "ended.cjs": 'console.log("partial"); process.kill(process.pid, "SIGKILL"); setTimeout(() => {}, 20000);' });
+  const plan = commandPlan(context, { program: "node", args: ["ended.cjs"] });
+  assert.ok(plan);
+  const result = await executeCommand(plan, new AbortController().signal);
+  assert.deepEqual([result.code, result.issue], [null, "interrupted"]);
+});
+
+test("A refusal gives its reason once in one word, and a plan gives none", t => {
+  const { root, tools, context } = fixture(t, {
+    "verify.cjs": "", "package.json": "{}", "file.txt": "", "tools/script.ps1": "", "sub/keep": "",
+  });
+  // Placeholders again, Node.js included. Nothing is started.
+  for (const name of ["tool", "node", "cmd", "sudo"]) placeholder(tools, name);
+  placeholder(path.join(root, "bin"), "planted");
+  fs.symlinkSync(path.join(root, "sub"), path.join(root, "linked"), "junction");
+  const run = (/** @type {any} */ program, /** @type {any} */ args = [], /** @type {any} */ cwd = "") => ({ program, args, cwd });
+  const reason = (/** @type {any} */ args, changes = {}) => {
+    /** @type {string[]} */
+    const codes = [];
+    assert.equal(commandPlan({ ...context, ...changes }, args, code => codes.push(code)), null, JSON.stringify(args));
+    assert.equal(codes.length, 1, JSON.stringify(args));
+    return codes[0];
+  };
+  const unsaved = (/** @type {string} */ name) => ({ dirty: (/** @type {string} */ file) => path.basename(file) === name });
+
+  for (const args of [run("tool-not-here"), run("tools/missing"), run("./tools/script.ps1"), run("node;calc"),
+    run(path.join(tools, exe("missing")))]) assert.equal(reason(args), "program", JSON.stringify(args));
+  // A program planted in the project is not found by name, so it counts as missing.
+  assert.equal(reason(run("planted"), { env: envWith(path.join(root, "bin")) }), "program");
+
+  for (const cwd of ["missing", "file.txt", "linked", "../outside", "sub/missing"]) assert.equal(reason(run("tool", [], cwd)), "folder", cwd);
+  for (const cwd of ["relative", path.parse(root).root, path.join(root, "missing"), path.join(root, "linked")]) {
+    assert.equal(reason(run("tool"), { cwd }), "folder", cwd);
+  }
+
+  assert.equal(reason(run("node", ["verify.cjs"]), unsaved("verify.cjs")), "unsaved");
+  assert.equal(reason(run("node", ["verify.cjs"]), unsaved("package.json")), "unsaved");
+  assert.equal(reason(run("tool", ["--config=verify.cjs"]), unsaved("verify.cjs")), "unsaved");
+
+  // Refused by name, whether or not such a program is there, and before the folder is looked at.
+  for (const args of [run("cmd", ["/c", "dir"]), run("sudo", ["node", "verify.cjs"]), run(path.join(tools, exe("cmd"))),
+    run("cmd", [], "missing")]) assert.equal(reason(args), "unsupported", JSON.stringify(args));
+  assert.equal(reason(run("runas"), { env: envWith() }), "unsupported");
+
+  for (const args of [null, "tool", { program: "tool", args: [], env: {} }, run("tool", ["a\nb"]), run("tool", "x")]) {
+    assert.equal(reason(args), "other", JSON.stringify(args));
+  }
+  assert.equal(reason(run("tool"), { binding: "" }), "other");
+  assert.equal(reason(run("tool"), { folders: ["relative"] }), "other");
+
+  if (win) {
+    const home = folder(t, "run launchers ");
+    for (const name of ["yarn.cmd", "npm.cmd", "npx.cmd"]) fs.writeFileSync(path.join(home, name), "");
+    const bin = path.join(root, "node_modules", ".bin");
+    fs.mkdirSync(bin, { recursive: true });
+    for (const name of ["eslint", "eslint.cmd", "eslint.ps1"]) fs.writeFileSync(path.join(bin, name), "");
+    fs.writeFileSync(path.join(root, "tools", "run.bat"), "");
+    // Named outright, with or without the file, a usable folder or forward slashes.
+    for (const args of [run("build.cmd"), run("./tools/run.bat"), run(path.join(root, "tools", "run.bat")), run("tools\\build.CMD"),
+      run("build.cmd", [], "missing")]) assert.equal(reason(args), "batch", JSON.stringify(args));
+    // Reached the way a terminal would: an npm package's launcher, and one found first on the search path.
+    assert.equal(reason(run("./node_modules/.bin/eslint", ["."])), "batch");
+    assert.equal(reason(run("yarn", ["test"]), { env: envWith(home, tools) }), "batch");
+    // npm's launcher without npm's own entry script, and without any Node.js to start it.
+    assert.equal(reason(run("npm", ["test"]), { env: envWith(home, tools) }), "batch");
+    fs.mkdirSync(path.join(home, "node_modules", "npm", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, "node_modules", "npm", "bin", "npx-cli.js"), "");
+    assert.equal(reason(run("npx", ["tool"]), { env: envWith(home) }), "batch");
+  } else assert.equal(reason(run("build.cmd")), "program");
+
+  /** @type {string[]} */
+  const said = [];
+  for (const args of [run("node", ["verify.cjs"]), run("tool", ["--flag"], "sub"), run("./bin/planted"), run(path.join(tools, exe("tool")))]) {
+    assert.ok(commandPlan(context, args, code => said.push(code)), JSON.stringify(args));
+  }
+  assert.deepEqual(said, []);
+  // The reason stays optional, and a reporter that fails changes nothing.
+  assert.equal(commandPlan(context, run("tool-not-here")), null);
+  assert.equal(commandPlan(context, run("tool-not-here"), /** @type {any} */ ("not a function")), null);
+  assert.equal(commandPlan(context, run("tool-not-here"), () => { throw new Error("reporter"); }), null);
+});

@@ -7,9 +7,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { TESTS, testSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "b24c555674ab9457";
+const PINNED = "a9affba3646403df";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -84,6 +84,16 @@ function everything() {
     readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
     tools: toolDefinitions(),
     testTool: TESTS, testSystem: testSystem(systemPrompt({ workspace: "fixture" })),
+    command: RUN,
+    commandTools: [false, true].map(tests => ({
+      tool: RUN.tool(tests), system: runSystem(systemPrompt({ workspace: "fixture" }), tests),
+    })),
+    commandReports: [
+      RUN.report({ issue: "", code: 0, excerpt: "Ready", clipped: false }),
+      RUN.report({ issue: "", code: 0, excerpt: "", clipped: false }),
+      RUN.report({ issue: "", code: 1, excerpt: "FAIL", clipped: true }),
+      RUN.report({ issue: "timeout", code: null, excerpt: "", clipped: false }),
+    ],
     testReports: [
       TESTS.report({ issue: "", code: 0, passed: 2, failed: 0, skipped: 1, todo: 1, cancelled: 0, ok: true, complete: true, excerpt: "", clipped: false }),
       TESTS.report({ issue: "", code: 1, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 0, ok: false, complete: true, excerpt: "FAIL", clipped: true }),

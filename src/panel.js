@@ -27,7 +27,9 @@ const { SubagentPool, runSubagent, resolveSubagentScope } = require("./subagents
 const coordination = require("./coordination.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { testPlan, trustedRuntime, executeTests, TestPermissions } = require("./test-runner.js");
-const { TESTS, systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
+// Called through the module object at each use, never destructured, so one module stays the single source of plans.
+const commandRunner = require("./command-runner.js");
+const { TESTS, RUN, systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
 const { KnowledgeUI, warning: knowledgeWarning } = require("./knowledge-ui.js");
 const { KnowledgeError } = require("./knowledge.js");
@@ -288,6 +290,11 @@ class SolderPanel {
     this.testEpoch = 0;
     /** @type {AbortController | undefined} */
     this.runningTest = undefined;
+    /** General commands remembered per chat, separately from tests: one never stands in for the other. In memory only. */
+    this.runPermissions = new TestPermissions();
+    this.runEpoch = 0;
+    /** The command each chat started, by that chat's id, until it ends. @type {Map<string, AbortController>} */
+    this.runningCommands = new Map();
     /** @type {{at: number, items: {path: string, name: string}[]} | null} */
     this.foundCache = null;
     /** The look for projects in this window that's under way, if one is. @type {Promise<void> | null} */
@@ -375,6 +382,7 @@ class SolderPanel {
         ? [vscode.workspace.onDidChangeWorkspaceFolders(() => {
             this.subagents.threads.clear();
             this.resetTests();
+            this.resetRuns();
             this.foundCache = null;
             this.useChat(this.chat);
             this.post();
@@ -400,6 +408,8 @@ class SolderPanel {
         if (!event.affectsConfiguration("solder")) return;
         if (["nodeTestRunner", "readOnly", "model", "toolModels", "assistModels", "modelFilter", "scratchFolder"]
           .some(k => event.affectsConfiguration("solder." + k))) this.resetTests();
+        if (["enableRun", "readOnly", "model", "toolModels", "assistModels", "modelFilter", "scratchFolder"]
+          .some(k => event.affectsConfiguration("solder." + k))) this.resetRuns();
         if (["endpoint", "model", "allowDelegate", "readOnly", "toolModels", "assistModels", "scratchFolder",
           "rules", "instructionFiles", "skillsFolders", "skillsOff", "docsFolders", "modelFilter"].some(k => event.affectsConfiguration(`solder.${k}`)))
           this.subagents.threads.clear();
@@ -410,7 +420,7 @@ class SolderPanel {
           this.preview.visual?.revoke();
         if (connChanged) { this.resetClient(); this.cacheDiscount = this._loadCacheDiscount(); }
         if (modelsChanged) this.refreshModels();
-        else if (["readOnly", "model", "effort", "toolModels", "assistModels", "promptCaching", "compactAtTokens", "autoPreview", "nodeTestRunner", "scratchFolder"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
+        else if (["readOnly", "model", "effort", "toolModels", "assistModels", "promptCaching", "compactAtTokens", "autoPreview", "nodeTestRunner", "enableRun", "scratchFolder"].some((k) => event.affectsConfiguration(`solder.${k}`))) {
           this.settingsScreen.syncModels();
           this.post();
         }
@@ -435,6 +445,7 @@ class SolderPanel {
         this.childRuns.clear();
         this.subagents.threads.clear();
         this.resetTests();
+        this.resetRuns();
         this._clearLiveTimer();
         if (this._clipboard?.timer) { clearTimeout(this._clipboard.timer); this._clipboard = null; }
         this.settingsScreen.close();
@@ -599,7 +610,7 @@ class SolderPanel {
     return new Engine({
       client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
       host: this.host(run),
-      settings: () => ({ ...this.settings(), testRunner: !!this.testRuntime(run) }),
+      settings: () => ({ ...this.settings(), testRunner: !!this.testRuntime(run), runEnabled: this.commandsAllowed(run) }),
       onEvent: (event) => this.onEvent(event, run),
     });
   }
@@ -815,6 +826,7 @@ class SolderPanel {
   resetTests() {
     this.testPermissions?.forget();
     this.testEpoch = (this.testEpoch || 0) + 1;
+    for (const active of this.runs?.values?.() || []) active.engine?.withdrawExecution?.("run_tests");
     this.runningTest?.abort();
   }
 
@@ -884,11 +896,142 @@ class SolderPanel {
     };
   }
 
+  /** Revoke every remembered command and stop any command still running, in every chat. */
+  resetRuns() {
+    this.runPermissions?.forget();
+    this.runEpoch = (this.runEpoch || 0) + 1;
+    for (const active of this.runs?.values?.() || []) active.engine?.withdrawExecution?.("run");
+    for (const stop of this.runningCommands?.values() || []) stop.abort();
+  }
+
+  /** Forget a chat's remembered tests and commands together: whatever changed its folder, model or history covers both.
+   * @param {string} id */
+  forgetGrants(id) {
+    this.testPermissions?.forget(id);
+    this.forgetCommandGrants(id);
+  }
+
+  /** Forget also covers repeat consent waiting for a folder. A single explicit run keeps its approval.
+   * @param {string} id */
+  forgetCommandGrants(id) {
+    this.runPermissions?.forget(id);
+    const active = this.runs?.get?.(id);
+    if (active) active.commandGrantVersion = (active.commandGrantVersion || 0) + 1;
+  }
+
+  /**
+   * Whether this run may be offered `run`: only the interactive, writable Tool parent that may also run tests, never a
+   * worker, note, visual, read-only task or a run whose chat moved folder, and only while it is still that chat's run.
+   * @param {any} run @returns {boolean}
+   */
+  commandsAllowed(run) {
+    if (!run?.interactive || run.readOnly || run.note || run.visual || run.testsMoved || this.runs.get(run.id) !== run) return false;
+    return this.commandsEnabled(run.tools);
+  }
+
+  /**
+   * The user's own opt-in in their user (machine) settings only, never a workspace or folder value, under the
+   * organisation's AllowRun and AllowTestRuns policies (absent allows the opt-in; any other value than 1 turns it off).
+   * Only a trusted, local, writable window whose workspace folders all are still the ones `tools` was made for.
+   * @param {any} tools @returns {boolean}
+   */
+  commandsEnabled(tools) {
+    try {
+      if (!this.runPermissions || !vscode.workspace.isTrusted || vscode.env?.remoteName || policy.error || readOnly()) return false;
+      const settings = solderSettings();
+      if (policy.problems.some(p => /^(AllowRun|AllowTestRuns|ReadOnly):/.test(p))
+        || ["allowRun", "allowTestRuns"].some(name => policy.locked(name) && settings.get(name, 0) !== 1)) return false;
+      if (settings.inspect("enableRun")?.globalValue !== true || !tools?.location?.current()) return false;
+      const roots = tools.roots();
+      return roots.length > 0 && roots.length === (vscode.workspace.workspaceFolders || []).length;
+    } catch { return false; }
+  }
+
+  /**
+   * Bind one command to this chat, connection, recipient and working folder, never the chat's scratch folder.
+   * `args.cwd` is resolved by the runtime against the chat's working folder and must stay inside it. A remembered
+   * command skips the card only while its own chat is selected, and only when the runtime marks it repeatable.
+   * Everything is checked again under the folder lock, just before the start.
+   * @param {any} run @param {any} chat @param {any} args @param {(code:string)=>void} [reportProblem]
+   * @returns {{command:string, cwd:string, allowed:boolean, repeatable:boolean,
+   *   execute(remember:boolean, signal:AbortSignal, current:()=>boolean, delivery?:{approved:boolean, started:()=>void}):Promise<any>} | null}
+   */
+  prepareCommand(run, chat, args, reportProblem) {
+    const tools = run?.tools;
+    /** @returns {any} */
+    const describe = () => {
+      if (!this.commandsAllowed(run) || chat !== run.chat || chat.id !== run.id || !run.route || run.route !== this._client) return null;
+      const root = tools.base();
+      if (!root || !tools.rootOf(root) || (tools.scratchDir && within(root, tools.scratchDir))) return null;
+      const s = this.settings(), model = this.recipientModel(chat, s);
+      if (!model || s.readOnly || (s.modelAllowed && !s.modelAllowed(model)) || laneOf(model, s) !== "tool") return null;
+      if (!workerRoutes.has(run.route)) workerRoutes.set(run.route, crypto.randomUUID());
+      const binding = JSON.stringify([this.runEpoch, run.id, model, workerRoutes.get(run.route), tools.location.binding, chat.project || ""]);
+      const dirty = (/** @type {string} */ file) => vscode.workspace.textDocuments.some(d =>
+        d.isDirty && d.uri.scheme === "file" && !path.relative(d.uri.fsPath, file));
+      const folders = [...tools.roots(), tools.scratchRoot()];
+      const plan = commandRunner.commandPlan({ cwd: root, folders, binding, dirty }, args, reportProblem);
+      // Defence in depth: the folder shown and started in is the working folder or one inside it.
+      return plan && typeof plan.cwd === "string" && within(plan.cwd, root) && typeof plan.command === "string"
+        && typeof plan.key === "string" && typeof plan.stamp === "string" ? { plan, root } : null;
+    };
+    const first = describe();
+    if (!first) return null;
+    const { plan, root } = first;
+    const repeatable = plan.repeatable === true;
+    // Background work waits for a card in its own chat, even with a prior exception.
+    const allowed = repeatable && this.runPermissions.allows(run.id, plan) && this.chat?.id === run.id;
+    if (!allowed) this.runPermissions.revoke(run.id, plan);
+    const notRun = () => ({ failed: true, summary: "Command not run", output: RUN.changed });
+    // The command's own folder, by its name and its real path, so Solder's edits, tests and commands there wait for
+    // it and it for them; sibling folders go on meanwhile. This orders Solder's own operations only: it is no
+    // guarantee about what the process does outside that folder, or after it ends.
+    const held = [...new Set([plan.cwd, realPath(plan.cwd)])];
+    return { command: plan.command, cwd: plan.cwd, allowed, repeatable,
+      execute: (remember, signal, current, delivery) => {
+        // A click in this chat authorises this one queued command even if the user subsequently changes chats.
+        // Automatic repeats must still have both a current grant and the selected chat at launch.
+        const confirmed = !allowed && delivery?.approved === true && this.chat?.id === run.id;
+        const grantVersion = run.commandGrantVersion;
+        let started = false;
+        return this.pathLock.withPaths(held, async () => {
+          await this.store.saving.get(run.id);
+          const again = describe();
+          if (signal.aborted || !current() || (!confirmed && this.chat?.id !== run.id) || this.runningCommands.has(run.id) || !this.store.atKnownRevision(run.id)
+            || !again || again.root !== root || again.plan.key !== plan.key || again.plan.stamp !== plan.stamp
+            || again.plan.command !== plan.command || again.plan.cwd !== plan.cwd || (allowed && !this.runPermissions.allows(run.id, plan))) {
+            return notRun();
+          }
+          const stop = new AbortController();
+          this.runningCommands.set(run.id, stop);
+          if (remember && repeatable && grantVersion === run.commandGrantVersion) this.runPermissions.remember(run.id, plan);
+          let ended = false;
+          try {
+            delivery?.started();
+            started = true;
+            const result = await commandRunner.executeCommand(plan, AbortSignal.any([signal, stop.signal]));
+            ended = !result?.issue && typeof result?.code === "number";
+            return RUN.report(result);
+          } finally {
+            // A stop, time limit, capture problem or a throw never leaves an exception behind for the next request.
+            if (!ended) this.runPermissions.revoke(run.id, plan);
+            if (this.runningCommands.get(run.id) === stop) this.runningCommands.delete(run.id);
+          }
+        }, signal).catch((/** @type {unknown} */ error) => {
+          if (started) throw error;
+          return notRun();
+        });
+      },
+    };
+  }
+
   host(/** @type {any} */ run = null) {
     const tools = run?.tools || this.tools;
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       prepareTests: (/** @type {any} */ chat, /** @type {any} */ args) => this.prepareTests(run, chat, args),
+      prepareCommand: (/** @type {any} */ chat, /** @type {any} */ args, /** @type {((code:string)=>void) | undefined} */ reportProblem) =>
+        this.prepareCommand(run, chat, args, reportProblem),
       forgetWorkerViews: (/** @type {any} */ chat) => this.subagents?.threads?.forgetViews(chat.id),
       workerRoster: (/** @type {any} */ chat, /** @type {boolean} */ onlyReads, /** @type {Map<number,string>|undefined} */ prior,
         /** @type {{valid?:()=>boolean, replayOnly?:boolean}} */ view = {}) => {
@@ -1677,7 +1820,7 @@ class SolderPanel {
       if (!saved) this.post();
     }
     this.subagents?.threads?.prune(chat, index);
-    this.testPermissions?.forget(chat.id);
+    this.forgetGrants(chat.id);
     this.errors.delete(chat.id);
     if (edit) {
       this.deliverDraftReply({ type: "editText", chatId: chat.id, text: typed === CONTEXT.attachedOnly ? "" : typed });
@@ -2795,6 +2938,7 @@ class SolderPanel {
   _client = null;
   resetClient() {
     this.resetTests();
+    this.resetRuns();
     this.subagents?.threads?.clear();
     this._client = null;
   }
@@ -2944,6 +3088,7 @@ class SolderPanel {
       case "compacting": clearWait(); active.status = "Summarising the older part of this chat to save tokens…"; break;
       case "compaction-failed": clearWait(); active.status = "Couldn't summarise the older part of this chat; sending it as it is."; active.compactProblem = event.message || ""; break;
       case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
+      case "command-queued": active.running = ""; active.status = "Waiting for the command folder…"; clearWait(); if (isViewed) this._itemsGen++; break;
       case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
@@ -3086,7 +3231,7 @@ class SolderPanel {
     let how;
     try { how = this.store.refresh(this.chat); } catch { return "same"; }
     if (how === "same") return how;
-    this.testPermissions?.forget(this.chat.id);
+    this.forgetGrants(this.chat.id);
     this.preview.visual?.revoke();
     this._itemsGen++;
     if (how === "gone") {
@@ -3387,7 +3532,7 @@ class SolderPanel {
         if (!(await this.confirmSwitch(chat, target))) { this.post(); return; }
         if (this.isChatBusy(chat.id) || this.folderMissing(chat)) { this.post(); return; } // Resume is still there
         if (chat === this.chat) this.preview.visual?.revoke();
-        if (chat.model !== target) this.testPermissions?.forget(chat.id);
+        if (chat.model !== target) this.forgetGrants(chat.id);
         chat.model = target;
         await this.store.save(chat);
         const run = this.beginRun(chat, { model: target });
@@ -3414,12 +3559,21 @@ class SolderPanel {
           this.post();
         }
         return;
+      case "forgetRuns":
+        // Only the chat on screen, the one whose strip was pressed. A command already running finishes on its approval.
+        if (typeof message.chatId === "string" && message.chatId === this.chat?.id) {
+          this.forgetCommandGrants(message.chatId);
+          this.post();
+        }
+        return;
       case "decide": {
         const run = this.targetRun(message);
         const asked = run?.approvals?.find((/** @type {any} */ a) => a.id === message.id);
-        if (asked?.name === "run_tests") {
+        if (asked?.name === "run_tests" || asked?.name === "run") {
+          // Answered only from the card in its own chat, on screen. Remember applies only where the card offered it.
           if (message.chatId !== run.id || this.chat?.id !== run.id || !["allow", "decline"].includes(message.decision)) return;
-          run.engine.decide(message.id, { decision: message.decision, remember: message.remember === true });
+          const remember = message.remember === true && (asked.name === "run_tests" || asked.repeatable === true);
+          run.engine.decide(message.id, { decision: message.decision, remember });
         } else if (asked) run.engine.decide(message.id, { decision: message.decision, note: message.note });
         return;
       }
@@ -3564,7 +3718,7 @@ class SolderPanel {
           return;
         }
         this.subagents?.threads?.clear(chat.id);
-        this.testPermissions?.forget(chat.id);
+        this.forgetGrants(chat.id);
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
         this.forgetDraft(chat.id);
@@ -3591,7 +3745,7 @@ class SolderPanel {
         if (!(await this.confirmSwitch(chat, id))) { this.post(); return; }
         if (this.isChatBusy(chat.id)) { this.post(); return; }
         if (chat === this.chat && id !== chat.model) this.preview.visual?.revoke();
-        if (chat.model !== id) this.testPermissions?.forget(chat.id);
+        if (chat.model !== id) this.forgetGrants(chat.id);
         chat.model = id;
         const err = this.errors.get(chat.id);
         if (err && err.switchTo?.model === id) this.errors.set(chat.id, { ...err, switchTo: null });
@@ -3975,7 +4129,7 @@ class SolderPanel {
           return;
         }
         this.subagents?.threads?.clear(chat.id);
-        this.testPermissions?.forget(chat.id);
+        this.forgetGrants(chat.id);
         this.tools.removeBackups(chat.id);
         this.tools.removeScratch(chat.id);
         this.forgetDraft(chat.id);
@@ -4043,7 +4197,7 @@ class SolderPanel {
     }
 
     if (current) this.preview.visual?.revoke();
-    this.testPermissions?.forget(chat.id);
+    this.forgetGrants(chat.id);
     if (chat.messages.length) await this.store.save(chat);
     if (current) this.useChat(this.chat);
     this.post();
@@ -4533,9 +4687,12 @@ class SolderPanel {
       folder = this.relativeOrFull(full, chat);
     }
     if ((chat.folder || "") !== folder) {
-      this.testPermissions?.forget(chat.id);
+      this.forgetGrants(chat.id);
       const run = this.runs?.get(chat.id);
-      if (run) run.testsMoved = true;
+      if (run) {
+        run.testsMoved = true;
+        run.engine?.withdrawExecution?.();
+      }
     }
     chat.folder = folder;
     // A running task keeps its own snapshotted WorkspaceTools: the new folder applies from its next message.
@@ -4558,7 +4715,8 @@ class SolderPanel {
     const liveSystem = systemPrompt(this.promptContext());
     const active = this.runs?.get(this.chat.id);
     const enabled = this.testPermissions && (active ? this.testRuntime(active) : this.testProgram(this.toolsFor(this.chat)));
-    const effective = pinnedPrefixOf(this.chat, liveSystem, { ...settings, testRunner: !!enabled });
+    const commands = active ? this.commandsAllowed(active) : this.commandsEnabled(this.toolsFor(this.chat));
+    const effective = pinnedPrefixOf(this.chat, liveSystem, { ...settings, testRunner: !!enabled, runEnabled: commands });
     const term = this.terminalShellStatus();
     const lastTerm = this.lastTerminal
       ? `${typeof this.lastTerminal.exitCode === "number" ? `exit ${this.lastTerminal.exitCode}` : "done"}, ${this.lastTerminal.lines} lines`
@@ -4996,7 +5154,9 @@ class SolderPanel {
       const m = messages[i];
       if (m.role === "tool" && (m.meta?.testStep || m.tool_call_id) === id) {
         const invocation = m.meta?.invocation;
-        const detail = invocation ? (invocation.repeat ? "Test request · remembered command" : "Test request")
+        // What was asked for, where, and whether a remembered approval stood in for a card. Not proof that it ran.
+        const kind = invocation?.kind === "run" ? "Command request" : "Test request";
+        const detail = invocation ? (invocation.repeat ? kind + " · remembered command" : kind)
           + "\nWorking folder\n" + invocation.cwd + "\nCommand\n" + invocation.command + "\n\n" : "";
         const text = detail + String(m.content || "");
         output = m.meta?.name === "delegate" ? text : text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
@@ -5041,6 +5201,23 @@ class SolderPanel {
   _resetRunLive(run) {
     run.live = "";
     if (this.chat?.id === run.id || this._livePostedChatId === run.id) this._resetPostedLive();
+  }
+
+  /**
+   * The cards of this chat's own run only, so another chat's questions never show or get answered here. What each
+   * would do, to decide on: a write's text, an edit's old and new text (the start of each), and whether Show diff can
+   * open the file as it is beside the file as it would be; for tests and commands, the folder and exact command, and
+   * for a command whether it can be remembered.
+   * @param {any} chat
+   */
+  approvalCards(chat) {
+    const run = this.runs.get(chat.id);
+    return (run ? run.approvals : []).map((/** @type {any} */ a) => ({ id: a.id, chatId: chat.id, name: String(a.name || ""), label: a.label, reason: a.reason, content: a.name === "write_file" ? String(a.args.content || "").slice(0, 2000) : "",
+      ...(a.name === "run_tests" ? { command: a.command, cwd: a.cwd } : {}),
+      ...(a.name === "run" ? { command: String(a.command || ""), cwd: String(a.cwd || ""), repeatable: a.repeatable === true } : {}),
+      ...(a.name === "edit_file" ? { removed: String(a.args.old_text ?? "").slice(0, 1200), added: String(a.args.new_text ?? "").slice(0, 1200),
+        cut: String(a.args.old_text ?? "").length > 1200 || String(a.args.new_text ?? "").length > 1200 } : {}),
+      diff: a.name === "edit_file" || a.name === "write_file" }));
   }
 
   post() {
@@ -5106,14 +5283,10 @@ class SolderPanel {
       statusUntil: run ? run.statusUntil || 0 : 0,
       statusKind: run ? run.statusKind || "" : "",
       live: run ? run.live : "",
-      // What each would do, to decide on: a write's text, an edit's old and new text (the start of each), and whether
-      // Show diff can open the file as it is beside the file as it would be.
+      // Remembered tests and commands are counted apart, each with its own Forget.
       testGrants: this.testPermissions?.count(chat.id) || 0,
-      approvals: (run ? run.approvals : []).map((/** @type {any} */ a) => ({ id: a.id, chatId: chat.id, label: a.label, reason: a.reason, content: a.name === "write_file" ? String(a.args.content || "").slice(0, 2000) : "",
-        ...(a.name === "run_tests" ? { command: a.command, cwd: a.cwd } : {}),
-        ...(a.name === "edit_file" ? { removed: String(a.args.old_text ?? "").slice(0, 1200), added: String(a.args.new_text ?? "").slice(0, 1200),
-          cut: String(a.args.old_text ?? "").length > 1200 || String(a.args.new_text ?? "").length > 1200 } : {}),
-        diff: a.name === "edit_file" || a.name === "write_file" })),
+      runGrants: this.runPermissions?.count(chat.id) || 0,
+      approvals: this.approvalCards(chat),
       error: this.errors.get(chat.id) ?? null,
       pet: this.pet(),
       answerTokens: run ? run.answerTokens : (this.lastAnswers.get(chat.id) ?? 0),

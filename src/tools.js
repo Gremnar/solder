@@ -2,7 +2,7 @@
 "use strict";
 /**
  * The tools, on VS Code's own APIs: documents (so reads see unsaved edits and edits go through the
- * editor), its bundled ripgrep, findFiles and diagnostics. No shell is ever started.
+ * editor), its bundled ripgrep, findFiles and diagnostics. These native operations never start a shell.
  * Every change keeps a backup, so each step can be reviewed (VS Code's diff) and undone.
  */
 const vscode = require("vscode");
@@ -3257,7 +3257,7 @@ function deadline(promise, ms, signal) {
 /**
  * Switches that turn off the filter programs a repository's own config names (filter.<x>.clean, smudge and process:
  * git runs them on its files during status and diff). Filters set up for you or the whole PC (Git LFS) stay: those
- * are yours. A repository's own could be anyone's, in a folder that was copied or cloned in, and Solder runs nothing.
+ * are yours. The repository may have been copied or cloned. A status check must not run its filters.
  * @param {string} git @param {string} top the repository @param {AbortSignal} [signal] @returns {Promise<string[]>}
  */
 async function quietFilters(git, top, signal) {

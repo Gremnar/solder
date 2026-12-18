@@ -16,7 +16,9 @@
       <string id="Cat_Limits">Limits</string>
 
       <string id="AllowTestRuns">Allow approved Node.js test runs</string>
-      <string id="AllowTestRuns_Help">Disable to prevent Solder from starting tests. Enabled or unconfigured lets the user opt in by selecting a local Node.js executable. Tests still need a trusted local workspace, writable Tool chat and user approval. Users can allow repeats of an exact command within the chat. Test code can have side effects outside Undo. Bounded failure output is shared with the chat model.</string>
+      <string id="AllowTestRuns_Help">Disable to prevent both Node.js tests and general project commands. Enabled or unconfigured lets the user opt into the Node.js test runner by selecting a local executable. Tests require a trusted local workspace, writable Tool chat and user approval. Users can allow exact repeats within the chat. Test code can have side effects outside Undo. Bounded failure output is shared with the chat model. To allow only the Node.js runner, disable Allow approved project commands.</string>
+      <string id="AllowRun">Allow approved project commands</string>
+      <string id="AllowRun_Help">Disable to prevent general command execution without disabling the separate Node.js test runner. Enabled or unconfigured lets users opt in on this machine. Disabling approved Node.js tests or enabling read-only mode also blocks project commands. Commands require a trusted local workspace, a writable Tool chat and user approval. Users can allow eligible exact repeats within the chat. Programs run with the user's permissions, can access files and the network and may change data outside Undo. Bounded output is shared with the chat model.</string>
       <string id="ReadOnly">Read-only mode</string>
       <string id="ReadOnly_Help">In read-only mode Solder reads, searches and explains code, but can't create, edit, move or delete files: the tools that change files are neither offered to the model nor run.
 

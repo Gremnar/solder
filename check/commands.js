@@ -1,0 +1,229 @@
+// @ts-check
+"use strict";
+// Real extension host, throwaway settings and fixed local programs. No model or project code.
+const vscode = require("vscode");
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const { policy } = require("../src/policy.js");
+const { SolderPanel } = require("../src/panel.js");
+const own = require("node:module").createRequire(require.resolve("../src/panel.js"))("vscode");
+
+exports.run = async function () {
+  const dir = process.env.SOLDER_CHECK_DIR, program = process.env.SOLDER_CHECK_NODE;
+  if (!dir || !program) throw new Error("Run with check/run.js");
+  const log = (/** @type {string} */ text) => fs.appendFileSync(path.join(dir, "commands.log"), text + "\n");
+  const subscriptions = /** @type {vscode.Disposable[]} */ ([]);
+  const warning = own.window.showWarningMessage;
+  /** @type {any} */
+  let panel;
+  try {
+    if (!/^node(?:\.exe)?$/i.test(path.basename(program))) {
+      log("NOTE Start the command check with standalone Node.js.");
+      return;
+    }
+    const root = path.join(dir, "ws");
+    assert.equal(path.relative(root, vscode.workspace.workspaceFolders?.[0].uri.fsPath || ""), "");
+    const config = vscode.workspace.getConfiguration("solder");
+    assert.equal(config.inspect("enableRun")?.globalValue, true);
+    assert.ok(!config.get("nodeTestRunner"));
+    const first = path.join(root, "first job"), second = path.join(root, "second");
+    fs.mkdirSync(first);
+    fs.mkdirSync(second);
+    const entry = path.join(first, "verify.cjs");
+    const source = path.join(first, "price.cjs");
+    fs.writeFileSync(source, "module.exports = (a,b) => a-b;\n");
+    fs.writeFileSync(entry, 'const v = require("./price.cjs")(7, 3); console.log("total=" + v); process.exitCode = v === 10 ? 0 : 1;\n');
+    fs.writeFileSync(path.join(first, "wait.cjs"), 'require("node:fs").writeFileSync("started", "ready"); setTimeout(() => {}, 30000);\n');
+    fs.writeFileSync(path.join(second, "verify.cjs"), 'console.log("other=" + (10 + 11));\n');
+
+    own.window.showWarningMessage = async () => "Undo all";
+    policy.apply(new Map([["readonly", 0]]), "");
+    panel = /** @type {any} */ (new SolderPanel(/** @type {any} */ ({
+      secrets: { get: async () => "" }, subscriptions, extension: vscode.extensions.getExtension("gremnar.solder"),
+      globalStorageUri: vscode.Uri.file(path.join(dir, "gs-commands")),
+    })));
+    panel.refreshModels = async () => {};
+    const posted = /** @type {any[]} */ ([]);
+    panel.view = { webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); } }, visible: true };
+    const state = () => posted.findLast(m => m.type === "state");
+    const send = (/** @type {any} */ packet) => panel.receiveMessage(panel.view, packet);
+    let file = "verify.cjs", cwd = "first job", edit = false, enabled = true, sends = 0;
+    const client = { reply: async (/** @type {any} */ req) => {
+      req.beforeSend?.();
+      const last = req.messages.at(-1);
+      if (last.role === "tool" && req.messages.at(-2).tool_calls?.[0]?.function.name !== "edit_file")
+        return { content: "Done", calls: [], finishReason: "stop" };
+      const names = req.tools.map((/** @type {any} */ t) => t.function.name);
+      assert.equal(names.includes("run"), enabled);
+      assert.ok(!names.includes("run_tests"));
+      const fix = edit && last.role !== "tool";
+      const args = fix ? { path: "first job/price.cjs", old_text: "a-b", new_text: "a+b" } : { program, args: [file], cwd };
+      return { content: "", finishReason: "tool_calls", calls: [{
+        name: fix ? "edit_file" : "run", id: "same", arguments: JSON.stringify(args),
+      }] };
+    } };
+    panel._client = client;
+    panel.client = () => client;
+    /** @param {() => any} condition @param {string} why */
+    const wait = async (condition, why) => {
+      for (let i = 0; i < 600; i++) {
+        if (condition()) return;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      throw new Error(why);
+    };
+    const begin = async () => {
+      const chat = panel.chat, start = chat.messages.length;
+      chat.model = "model-a";
+      chat.titleSource = "user";
+      chat.title = "Price " + sends;
+      panel.post();
+      await send({ type: "send", chatId: chat.id, text: "Check price", composer: state().composer, draftId: "cmd" + ++sends });
+      return { id: chat.id, start };
+    };
+    const approval = async () => {
+      await wait(() => state().approvals.length, "missing command approval");
+      const card = state().approvals[0];
+      assert.equal(card.chatId, panel.chat.id);
+      assert.equal(path.relative(card.cwd, path.join(root, cwd)), "");
+      assert.ok(card.command.includes(file) && card.command.includes(path.basename(program)));
+      assert.match(card.reason, /Undo/);
+      return card;
+    };
+    /** @param {any} card */
+    const allow = (card, remember = false) => send({ type: "decide", chatId: card.chatId, id: card.id, decision: "allow", remember });
+    /** @param {{id: string, start: number}} task */
+    const finish = async ({ id, start }) => {
+      await wait(() => !panel.runs.has(id), "run still active");
+      const receipt = panel.chatById(id)?.messages.slice(start).find((/** @type {any} */ m) => m.role === "tool" && m.meta?.name === "run");
+      assert.ok(receipt, "missing run receipt");
+      return receipt;
+    };
+    const a = await begin(), card = await approval();
+    assert.equal(card.repeatable, true);
+    await allow(card, true);
+    const failure = await finish(a);
+    assert.ok(failure.meta.failed);
+    assert.match(failure.content, /total=4/);
+    assert.equal(state().runGrants, 1);
+    edit = true;
+    const fix = await begin();
+    const pass = await finish(fix);
+    edit = false;
+    assert.match(pass.content, /total=10/);
+    assert.ok(!pass.meta.failed && pass.meta.invocation.repeat);
+    assert.ok(fs.readFileSync(source, "utf8").includes("a+b"));
+    assert.notEqual(pass.meta.testStep, failure.meta.testStep);
+    for (const result of [failure, pass]) {
+      panel.sendStepOutput(result.meta.testStep);
+      const detail = posted.findLast(m => m.type === "stepOutput" && m.id === result.meta.testStep).output;
+      const { cwd: recorded, command } = result.meta.invocation;
+      assert.equal(path.relative(recorded, first), "");
+      assert.ok(detail.includes(recorded), "the displayed folder matches the one used");
+      assert.ok(detail.includes(command), "the displayed command matches the one approved");
+      assert.ok(detail.includes(result.content), "the step has its own output");
+    }
+    log("PASS command approval, saved native fix, exact repeat and separate history for reused call IDs");
+    fs.appendFileSync(entry, "// revised\n");
+    const change = await begin(), revised = await approval();
+    fs.appendFileSync(entry, "// changed again while waiting\n");
+    await allow(revised, true);
+    const stale = await finish(change);
+    assert.ok(stale.meta.failed && !stale.content.includes("total="));
+    assert.equal(state().runGrants, 0);
+    log("PASS changing the script invalidates a remembered command and a pending approval");
+    const eligible = await begin();
+    await allow(await approval(), true);
+    assert.match((await finish(eligible)).content, /total=10/);
+    assert.equal(state().runGrants, 1);
+    file = "again.cjs";
+    fs.copyFileSync(entry, path.join(first, file));
+    const queued = await begin(), next = await approval();
+    await panel.pathLock.withPaths([first], async () => {
+      await allow(next, true);
+      await wait(() => panel.runs.get(a.id)?.status.includes("Waiting for the command folder"), "missing folder wait");
+      assert.ok(!panel.runningCommands.has(a.id));
+      await send({ type: "forgetRuns", chatId: a.id });
+      assert.equal(state().runGrants, 0);
+      await send({ type: "new" });
+      assert.notEqual(panel.chat.id, a.id);
+    });
+    const completed = await finish(queued);
+    assert.match(completed.content, /total=10/);
+    assert.ok(!completed.meta.invocation.repeat);
+    assert.doesNotMatch(JSON.stringify(panel.chat.messages), /total=10/);
+    await send({ type: "open", id: a.id });
+    assert.equal(state().runGrants, 0);
+    log("PASS an approved command waiting for its folder finishes in the original chat after switching");
+    log("PASS Forget during a folder wait also revokes a pending repeat grant");
+    const delayed = await begin(), waiting = await approval();
+    await panel.pathLock.withPaths([first], async () => {
+      await allow(waiting, true);
+      await wait(() => panel.runs.get(a.id)?.status.includes("Waiting for the command folder"), "missing second wait");
+      await send({ type: "send", chatId: a.id, text: "Skip that run", composer: state().composer, draftId: "cmd" + ++sends });
+      const skipped = await finish(delayed);
+      assert.match(skipped.content, /did not run because the user sent a message/);
+      assert.ok(skipped.meta.failed && !skipped.content.includes("total="));
+    });
+    assert.equal(state().runGrants, 0);
+    log("PASS steering releases the waiting task before the folder is free");
+    const redirected = await begin(), old = await approval();
+    await send({ type: "send", chatId: a.id, text: "Hold the check", composer: state().composer, draftId: "cmd" + ++sends });
+    await wait(() => !state().approvals.length, "previous card remained after a message");
+    await allow(old);
+    const withdrawn = await finish(redirected);
+    assert.ok(withdrawn.meta.failed && !withdrawn.content.includes("total="));
+    assert.match(withdrawn.content, /did not run because the user sent a message/);
+    assert.equal(state().runGrants, 0);
+    log("PASS a new instruction withdraws the command without waiting for an answer");
+    file = "wait.cjs";
+    const slow = await begin(), pending = await approval();
+    await send({ type: "new" });
+    const other = panel.chat.id;
+    assert.notEqual(a.id, other);
+    await allow(pending);
+    assert.ok(!fs.existsSync(path.join(first, "started")));
+    await send({ type: "open", id: a.id });
+    assert.equal((await approval()).id, pending.id);
+    await allow(pending);
+    await wait(() => fs.existsSync(path.join(first, "started")), "first command did not start");
+    await send({ type: "new" });
+    file = "verify.cjs";
+    cwd = "second";
+    const b = await begin();
+    await allow(await approval());
+    const result = await finish(b);
+    assert.match(result.content, /other=21/);
+    assert.ok(panel.runs.has(a.id), "a separate chat should still be running");
+    await send({ type: "stop", chatId: a.id });
+    await wait(() => !panel.runs.has(a.id), "Stop did not reach the first chat");
+    assert.equal(panel.chat.id, b.id);
+    assert.doesNotMatch(JSON.stringify(panel.chat.messages), /total=|wait\.cjs/);
+    log("PASS pending consent follows the selected chat and a disjoint command completes before targeted Stop");
+    await send({ type: "open", id: a.id });
+    assert.doesNotMatch(JSON.stringify(panel.chat.messages), /other=21/);
+    await panel.undoTask(fix.start);
+    assert.ok(fs.readFileSync(source, "utf8").includes("a-b"));
+    assert.ok(fs.existsSync(path.join(first, "started")));
+    log("PASS Undo restores the native edit and leaves external effects alone");
+    cwd = "first job";
+    const declined = await begin(), last = await approval();
+    await send({ type: "decide", chatId: a.id, id: last.id, decision: "decline" });
+    assert.match((await finish(declined)).content, /declin/i);
+    enabled = false;
+    for (const key of ["allowrun", "allowtestruns"]) {
+      policy.apply(new Map([["readonly", 0], [key, 0]]), "");
+      const refusal = await finish(await begin());
+      assert.ok(refusal.meta.failed && !refusal.content.includes("total="));
+    }
+    log("PASS declining and each execution policy block the program");
+  } catch (error) { log("!!! " + String(error instanceof Error ? error.stack : error)); }
+  finally {
+    own.window.showWarningMessage = warning;
+    panel?.runs.stopAll();
+    for (const sub of subscriptions) sub.dispose();
+    policy.apply(new Map(), "");
+    log("=== end");
+  }
+};
