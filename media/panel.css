@@ -716,6 +716,7 @@ button.chip:active { transform: scale(0.95); }
 .test-command code { white-space: pre-wrap; overflow-wrap: anywhere; padding: 5px 7px; background: var(--input-bg); border-radius: 4px; user-select: text; }
 .test-repeat { display: flex; align-items: flex-start; gap: 7px; margin: 10px 0; line-height: 1.4; cursor: pointer; }
 .approval .test-repeat input { appearance: auto; width: auto; flex: none; padding: 0; margin: 3px 0 0; }
+.approval .run-once { margin: 8px 0 10px; color: var(--muted); line-height: 1.4; }
 .test-grants { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin: 3px 0 7px; color: var(--muted); }
 .test-grants svg { width: 12px; height: 12px; vertical-align: middle; }
 .test-grants button { flex: none; }
@@ -736,6 +737,14 @@ button.chip:active { transform: scale(0.95); }
 .approval .buttons button.allow { background: var(--accent); color: var(--accent-fg); }
 .approval .buttons button.allow:hover { background: var(--accent-hover); }
 .approval .buttons button:active { transform: scale(0.96); }
+/* Leave the conversation and composer reachable, with room for the command and its consent controls. */
+.approval[data-kind="run"] { max-height: clamp(52vh, 100vh - 170px, 72vh); }
+.approval[data-kind="run"] .why, .approval[data-kind="run"] .test-repeat { line-height: 1.35; }
+@media (max-width: 330px) {
+  .approval[data-kind="run"] { padding: 8px; }
+  .approval[data-kind="run"] .buttons button { padding-inline: 7px; }
+  .approval[data-kind="run"] .test-repeat { margin: 7px 0; }
+}
 
 /* ---- high contrast: outlines instead of tints, no shadows ---- */
 body.vscode-high-contrast :is(.menu, .box, .box:focus-within, .approval, .send, .send:hover, .link-button, .logo, .effort button[data-tip]:hover::after) { box-shadow: none; }

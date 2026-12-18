@@ -9,7 +9,7 @@ Start with [AGENTS.md](AGENTS.md), which has the hard rules and the layout. Then
   - no company or gateway names, addresses, production model names, keys or logs;
   - those go in user settings or org policy.
 - **Contact only the configured endpoint.** No telemetry and no other network calls.
-- **No shell.** A narrow tool that starts one fixed program, such as `git`, is the most there will ever be.
+- **Native tools first.** Use direct program launches with separate arguments. Preserve opt-in, policy and per-chat approvals. Never run text from the model through an implicit shell.
 - **Every model-facing text** lives in `src/prompt.js` and is pinned by `test/prompt.test.js`. Live-test any change to it.
 
 ## Build and test

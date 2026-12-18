@@ -4,7 +4,7 @@
  * Terminal output cleaning, bounded streaming capture, truncation and chip labels for Solder's
  * Terminal Bridge (no `vscode` import: tested directly under Node).
  *
- * Solder still never runs commands or presses Enter. When the user runs a command in VS Code's
+ * Paste in terminal never presses Enter. When the user runs a command in VS Code's
  * integrated terminal (especially right after Paste in terminal, or when a command exits non-zero),
  * VS Code's Terminal Shell Integration streams its output here so Solder can surface it as a
  * removable chip above the composer.

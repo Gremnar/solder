@@ -16,7 +16,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 const REPO = path.resolve(__dirname, "..");
-const ALL = ["policy", "edits", "group1", "problems", "symbols", "skills", "readonly", "messages", "setup", "stale", "projects", "hardening", "terminal", "preview", "fixes", "coordination", "knowledge", "visual", "testing"];
+const ALL = ["policy", "edits", "group1", "problems", "symbols", "skills", "readonly", "messages", "setup", "stale", "projects", "hardening", "terminal", "preview", "fixes", "coordination", "knowledge", "visual", "testing", "commands"];
 const TIMEOUT_MS = 240_000;
 
 /** The files a few checks expect in the workspace. */
@@ -42,18 +42,22 @@ function findCode() {
 /** One check, in its own VS Code. @param {string} code @param {string} dir @param {string} name
  * @returns {Promise<{pass: number, fail: string[], notes:string[], problem: string}>} */
 function runOne(code, dir, name, peer = false) {
-  const profile = peer ? path.join(dir, "peer") : name === "testing" ? path.join(dir, "tests") : dir;
-  if (name === "testing") {
-    // A machine setting in this one throwaway profile only, from the Node that launched the check.
+  const runner = name === "testing" || name === "commands";
+  const profile = peer ? path.join(dir, "peer") : runner ? path.join(dir, name) : dir;
+  if (runner) {
+    // Each opt-in lives in its own throwaway profile. Never enable commands in the Node-only test.
     const folder = path.join(profile, "ud", "User");
     fs.mkdirSync(folder, { recursive: true });
-    fs.writeFileSync(path.join(folder, "settings.json"), JSON.stringify({
+    fs.writeFileSync(path.join(folder, "settings.json"), JSON.stringify(name === "commands" ? {
+      "solder.enableRun": true, "solder.notifyWhenAway": false,
+    } : {
       "solder.nodeTestRunner": process.execPath, "solder.scratchFolder": path.join(dir, "test-scratch"),
     }), { flag: "wx" });
   }
   const log = path.join(dir, peer ? "peer.log" : `${name}.log`);
   fs.rmSync(log, { force: true });
-  const env = { ...process.env, SOLDER_CHECK_DIR: dir, SOLDER_CHECK_PEER: peer ? "1" : "" };
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env, SOLDER_CHECK_DIR: dir, SOLDER_CHECK_PEER: peer ? "1" : "", SOLDER_CHECK_NODE: process.execPath };
   let workspace = path.join(dir, "ws");
   if (name === "knowledge") {
     fs.mkdirSync(path.join(dir, "other"), { recursive: true });

@@ -86,7 +86,7 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 - **Attach text files, and long pastes.** The paperclip beside **Send** attaches text files (logs, scripts, config; Word, Excel and PowerPoint as their text). Each shows as a chip above the box and goes with your next message; ✕ takes it off, and a click shows what's in it. A file up to about 40,000 characters is sent whole; a longer one goes by its path, and Solder reads just the parts it needs. All that's attached to one message goes whole only up to about 40,000 characters together: past that, the rest goes by path too (a paste is saved in Solder's own storage first). Each chip shows what it will cost, as about how many tokens or **by path**: text sent whole is sent again with every step of the task. Text you paste that's over 40 lines becomes a chip the same way, so a long log stays out of the box and out of the chat's scroll.
 - **Images, for Tool models.** Paste a screenshot into the box, or attach a PNG or JPEG with the paperclip, and it goes with your next message for the model to look at: an error dialog, a chart, a screen that's wrong. It shows as a chip with its size; a click opens it. An image costs about 1,100 tokens, whatever its size, and like everything in the chat it's sent again with each step: Solder sends it at full detail during the task it came with, and at low detail (about 300 tokens) after that. A big screenshot is made smaller before it goes, which only makes it quicker to send. Assist models read text only, so an image can't go to one: switch the chat to a Tool model first. Images are kept in Solder's own storage (a chat holds only their names) and removed 90 days after they were last attached. Copying from an Office file brings text as well as a picture: the text is what's pasted.
 - **File names in an answer** are links: click one to open the file. Right-click it (or press **Shift+F10**) to copy the name, copy its full path, open it, or show it in the file explorer.
-- **Paste in terminal.** A command in an answer, in a PowerShell, bash or cmd code block, has **Paste in terminal** beside **Copy**: it goes into VS Code's terminal for you to check and run with **Enter**. Solder never runs it for you. In PowerShell, a block of several lines goes in as one command, wrapped in `. { … }`: it waits for your **Enter** and then runs as a script would, so an `else` or `catch` on its own line works, and its variables stay in your terminal afterwards. In other terminals, a block of several lines asks first: some terminals (Windows PowerShell among them) run each pasted line as it arrives, without waiting for Enter. The question has a second button, **Paste, and don't ask again in this chat**, which stops it for that chat alone.
+- **Paste in terminal.** A command in an answer, in a PowerShell, bash or cmd code block, has **Paste in terminal** beside **Copy**: it goes into VS Code's terminal for you to check and run with **Enter**. Paste never presses Enter. The [project command tool](#run-project-commands) has its own approval card. In PowerShell, a block of several lines goes in as one command, wrapped in `. { … }`: it waits for your **Enter** and then runs as a script would, so an `else` or `catch` on its own line works, and its variables stay in your terminal afterwards. In other terminals, a block of several lines asks first: some terminals (Windows PowerShell among them) run each pasted line as it arrives, without waiting for Enter. The question has a second button, **Paste, and don't ask again in this chat**, which stops it for that chat alone.
 - **Every edit can be reviewed and undone.** **Review** opens VS Code's diff of that step. **Undo** puts the file back as it was, and Solder is told with your next message. Once a turn is done, its steps fold into one row: click it to see them. When a turn changed two or more things, **Undo all** on that row puts every one back, after asking; a file you've changed since is left alone. VS Code's own **Ctrl+Z** works too.
 - **It asks first** before:
   - deleting anything;
@@ -144,7 +144,7 @@ Use UTF-8 files up to 512 KB under a trusted local workspace or this chat's scra
 
 ## What it can do
 
-Solder reads and edits code through dedicated tools. It can also run selected Node.js tests with your approval. Builds, apps, and other commands stay in your terminal.
+Solder uses its built-in tools for reading, searching and editing files. Two optional tools let it check its work. You can enable the Node.js test runner alone, project commands alone, or both. Each requires your approval.
 
 | Tool | What it does |
 |---|---|
@@ -158,6 +158,22 @@ Solder reads and edits code through dedicated tools. It can also run selected No
 | `remove_item` | Deletes a file or folder, after asking. It can be undone. |
 | `problems` | Lists the errors and warnings VS Code shows. |
 | `run_tests` | Runs named Node.js tests in the working folder or the chat scratch folder. Off by default. |
+| `run` | Starts a project command, such as a test, build, linter, script or app that exits. Off by default. |
+
+### Run project commands
+
+In a trusted local workspace, open **VS Code Settings**, select **User**, search for `solder.enableRun` and turn on **Solder › Enable Run**. Use a Tool chat with changes enabled. Solder can read the project's instructions to find out how to test it with programs installed on your machine.
+
+Try asking **“Reproduce the invoice bug with `python verify.py`, fix the calculation, run the check again and document the result.”**
+
+1. Review the program, arguments and working folder on the card. Check any scripts and tests it loads, including code Solder just wrote. **Run command** approves this invocation. **Copy** copies the command for manual use in that folder, in PowerShell on Windows or a POSIX shell elsewhere. **Decline** closes both execution tools for the task, including Resume.
+2. For an eligible command, you can allow exact repeats in this chat. For example, approving `python verify.py` this way lets Solder fix the imported code and repeat the check. Changing `verify.py` itself requires approval again. Reloading the window clears permission. **Forget** clears repeat permissions, including any waiting for a folder. An explicit approval still covers its single run. New commands need separate approval.
+3. Once you approve a command, you can switch chats even while it waits for its folder. Its output goes back to the original chat. A new request from a background chat waits for approval there, even if you previously allowed repeats. Sending a new instruction while a card is open withdraws it. Commands in separate working folders can run concurrently. Solder queues overlapping edits and commands within one window.
+4. Expand a step for the command, working folder, exit status and captured output. Solder gets up to 6,000 characters of output per command. Runs stop after 10 minutes or 2 MiB of output. Use your terminal for interactive sessions and long-running servers.
+
+Solder starts one program directly with separate arguments and no terminal input. For example, ask it to run `python -m unittest discover`, `npm test` or `pwsh -NoProfile -File verify.ps1`. The extension uses a limited environment. A program installed only in a terminal session may need an explicit executable path. See the [command reference](docs/REFERENCE.md#project-commands) for details.
+
+**Only approve code you trust.** Programs run with your account's permissions. They can change files outside the working folder, contact other systems and print private information that reaches the model. **Stop** requests cancellation. Review and Undo cover Solder's own edits. They cannot undo a program's effects. See [Security](SECURITY.md) and [organization policy](docs/POLICY.md).
 
 ### Run selected tests
 
@@ -171,7 +187,7 @@ Try asking **“Run `calc/add.test.cjs`, fix the addition bug if the test fails,
 
 Choose up to eight saved files such as `unit/price.test.js` or `sum.spec.mjs` for Node's built-in test runner. Each run uses one folder and one process. Scratch tests should be self-contained. Node gets permission to read that folder, with no grants for writes or child processes. Only run code you trust. These restrictions and the scratch folder provide no security isolation. Successful runs return counts. Failed or incomplete runs can send up to 4,800 characters of output to the model. See [Security](SECURITY.md).
 
-For other test frameworks, read-only work or a disabled runner, ask Solder to write or show the test, give you a command to copy and mark the result **unrun**. You can attach the terminal output to continue.
+When execution is unavailable, ask Solder to write or show the test, give you a command to copy and mark the result **unrun**. You can attach the terminal output to continue.
 
 ## Your docs
 
@@ -218,7 +234,7 @@ A skill is your instructions for a kind of task: how you write PowerShell script
 - **Saving one from a chat:** after a task you'll do again, type **/skill**. Solder writes up how the task was done as a skill, and asks before it saves the file. `/skill` followed by what it's for (`/skill how we name branches: feature/<ticket>-<slug>`) writes one from that instead. You can also just ask in your own words.
 - **The rules:**
   - one `.md` file per skill, directly in a skills folder (subfolders aren't read);
-  - skills contain instructions only. Solder never runs scripts from a skill.
+  - skills contain instructions only. Loading a skill never starts a command or grants permission to run one.
   - keep each to a page or two: the model reads up to 20,000 characters of one, and at most 50 skills are offered.
 - **How the model uses them:** it sees one line per skill (its name, file and when to use it). Before a task one covers, it reads that skill, and the skill then stays in the chat for the rest of the task, even when older results are cut. Reading your skills folders never needs your approval; changing a skill does. A file with no "When to use" line isn't offered to the model (so a README in the same folder isn't mistaken for a skill), and Settings says so.
 - **For organizations:** the `SkillsFolders` policy gives everyone the same skills, from a share if you like; `AllowUserSkills` lets users add folders of their own beside them. See the [admin guide](docs/POLICY.md).

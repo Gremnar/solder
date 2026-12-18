@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Run project commands with approval.** Enable `solder.enableRun` in your user settings for trusted local workspaces. Solder can run a test, build, linter, script or short app, inspect the result and check a fix. It prefers native tools for file work and the separate `run_tests` tool for supported Node.js tests.
+- **Choose what runs.** Review the program, arguments and working folder each time. For eligible commands, you can allow exact repeats in that chat until reload and revoke them with **Forget**. Programs have your account’s permissions and can make changes outside Undo. Administrators can block commands with `AllowRun`. An existing `AllowTestRuns` ban also covers commands.
+- **Work across chats.** Switch tasks while a command runs. Its result stays with the original chat. Commands in separate folders can run at the same time, and Solder waits before making overlapping edits in the same window.
+
 ## 0.7.0 (2026-12-17)
 
 Solder can run selected Node.js tests with your approval, use the failure details to fix the code and check the result again. It can also return to a worker that already knows part of your project.

@@ -51,6 +51,7 @@ const SETTINGS = {
   skillsFolders: { value: "SkillsFolders", kind: "folders" },
   readOnly: { value: "ReadOnly", kind: "number" },
   allowTestRuns: { value: "AllowTestRuns", kind: "number" },
+  allowRun: { value: "AllowRun", kind: "number" },
   notifyWhenAway: { value: "NotifyWhenAway", kind: "number" },
   autoPreview: { value: "AutoPreview", kind: "number" },
 };

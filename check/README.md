@@ -8,11 +8,13 @@ reads it.
 
 Run `node check/run.js testing` with a standalone Node.js 24+ installation. A throwaway user profile points at that executable. The scripted client requests only local arithmetic tests. The check exercises policy, a failing workspace test, a saved fix, a remembered rerun, scratch creation, fresh approval, decline, revocation, step details and Undo. No provider is needed.
 
+Run `node check/run.js commands` from standalone Node.js for the general command tool. It enables commands in a separate temporary profile with the Node test runner disabled. Only fixed arithmetic and synchronization fixtures run. A scripted client exercises approvals, exact repeats, pending and withdrawn cards, folder waits across chat switches, concurrent chats, Stop, local results, policy and Undo. No provider is needed.
+
 `node --test test/visual-turn.test.js` checks authorization, retries and chat storage offline. To repeat the reopen, Edit and Resume cases with a previous build, point `SOLDER_VISUAL_BASE` at a trusted local archive containing that build's `src`, `media` and `package.json`. The test loads code from that folder. It uses temporary synthetic chats.
 
 ```
 node check/run.js              every check
-node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing)
+node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing, commands)
 node check/run.js --keep       keep the logs and the throwaway folders
 ```
 

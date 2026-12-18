@@ -7,7 +7,7 @@ Solder is a lean coding agent in a VS Code side panel. It talks to any OpenAI-co
 - **No npm packages**, not even dev dependencies. Use plain JavaScript (CommonJS) with `// @ts-check` and JSDoc types, Node built-ins and the `vscode` API only. Don't add a `node_modules`, a bundler or a TypeScript compiler.
 - **This repo is public.** Nothing deployment-specific goes in it: no company or gateway names, addresses, model names, rate-limit header names, keys, logs or share paths. Use generic placeholders in tests (`model-a`, `x-ratelimit-*-tokens`). Grep for leaks before every commit.
 - **Contact only the configured endpoint.** No telemetry, no CDNs and no other network calls; the webview loads nothing remote.
-- **No shell.** Solder reads and edits code; it never starts PowerShell or any other shell, so there is no `run` tool. If running things is ever needed, add a narrow tool that starts one program directly (for example `git diff`), never a general shell.
+- **Use native tools first.** The optional `run` tool starts one approved program with separate arguments for work the native tools cannot do. No implicit shell or terminal submission. Keep execution off by default and preserve workspace trust, read-only, policy, per-chat consent and Stop. The separate Node.js test runner remains limited to named tests.
 - **Every model-facing text** lives in `src/prompt.js`. Change it deliberately, live-test any change to it, and record the hypothesis and measured result (including reverts) in `docs/HARNESS_LOG.md`.
 - **Reliability over breadth.** If something can't be made extremely reliable, leave it out.
 - **Release packaging & GitHub release assets.** Package builds as `gremnar.solder-<version>.vsix` (keep `package.json` `"publisher": "gremnar"` and `"name": "solder"`). Every GitHub release MUST attach all three assets: `gremnar.solder-<version>.vsix`, `policy/Solder.admx`, and `policy/en-US/Solder.adml`.
@@ -19,6 +19,7 @@ Solder is a lean coding agent in a VS Code side panel. It talks to any OpenAI-co
 | `src/gateway.js` | HTTP client: SSE streaming, tool calls, retries (never resend what may have been billed), rate-limit headers |
 | `src/engine.js` | The tool loop. No `vscode` import, so it is tested under plain Node through a `Host` interface |
 | `src/prompt.js` | The system prompt, tool definitions and fixed notes |
+| `src/command-runner.js` and `src/test-runner.js` | Project command planning and execution, and the separate restricted Node.js test runner |
 | `src/tools.js` | The tools on VS Code's APIs: read_file, symbols, search (VS Code's bundled ripgrep, or the docs index), find_files, changes (git), edit_file, write_file, move_item, remove_item, problems. Holds the backups behind Review and Undo. |
 | `src/panel.js` | The webview view provider and controller: chats, models, working folder, status bar |
 | `src/store.js` | Chats as JSON files in Solder's storage, shared by every window: a window looks at a chat's file again before using or saving its own copy (no `vscode`, tested under node) |

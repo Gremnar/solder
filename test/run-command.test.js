@@ -1,0 +1,561 @@
+// @ts-check
+"use strict";
+/**
+ * The panel's side of the general `run` tool: who may be offered it, its own permission beside tests, the card's
+ * answer staying in its own chat, the checks repeated under the folder lock, and runs in separate chats and folders.
+ * The runtime is replaced by a recording double, so nothing here starts a process; its own tests are elsewhere.
+ */
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const Module = /** @type {any} */ (require("node:module"));
+
+const uri = (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file" });
+/** What the fixture's machine says: its user setting, a workspace value that must never count, and read-only mode. */
+const machine = { enableRun: /** @type {any} */ (true), workspaceRun: /** @type {any} */ (undefined), readOnly: false };
+const api = /** @type {any} */ ({
+  Uri: { file: uri }, FileType: { File: 1, Directory: 2 },
+  env: {},
+  window: { showInformationMessage: () => Promise.resolve(undefined) },
+  workspace: {
+    isTrusted: true, textDocuments: /** @type {any[]} */ ([]), workspaceFolders: /** @type {any[]} */ ([]),
+    getConfiguration: () => ({
+      get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? machine.readOnly : d,
+      inspect: (/** @type {string} */ k) => k === "enableRun" ? { globalValue: machine.enableRun, workspaceValue: machine.workspaceRun } : {},
+    }),
+  },
+});
+const load = Module._load;
+Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { WorkspaceTools } = require("../src/tools.js");
+const { SolderPanel } = require("../src/panel.js");
+const { Engine } = require("../src/engine.js");
+const { ChatStore } = require("../src/store.js");
+const { PathLock } = require("../src/runs.js");
+const { TestPermissions } = require("../src/test-runner.js");
+const { RUN } = require("../src/prompt.js");
+const { policy } = require("../src/policy.js");
+const runner = require("../src/command-runner.js");
+Module._load = load;
+
+const original = { commandPlan: runner.commandPlan, executeCommand: runner.executeCommand };
+
+/**
+ * A stand-in runtime. Plans name their inputs; `version` stands for the entry script and manifests, so changing it
+ * changes the stamp. `finish(result)` settles the oldest command still running.
+ * @param {any} t
+ */
+function fakeRunner(t) {
+  const fake = {
+    repeatable: true,
+    version: 1,
+    /** @type {any[]} */ plans: [],
+    /** @type {{plan:any, signal:AbortSignal, settle:(r:any)=>void, done?:boolean}[]} */ started: [],
+    /** @type {any} */ result: null,
+    finish(/** @type {any} */ r = { code: 0, issue: "", excerpt: "ok", clipped: false }) {
+      const next = fake.started.find(s => !(/** @type {any} */ (s)).done);
+      assert.ok(next, "a command is running");
+      /** @type {any} */ (next).done = true;
+      next.settle(r);
+    },
+  };
+  runner.commandPlan = (/** @type {any} */ context, /** @type {any} */ args) => {
+    if (!args || typeof args.program !== "string" || !Array.isArray(args.args)) return null;
+    fake.plans.push({ context, args });
+    const cwd = path.resolve(context.cwd, args.cwd || ".");
+    const key = JSON.stringify([context.binding, args.program, args.args, cwd]);
+    const command = [args.program, ...args.args].join(" ");
+    return { program: args.program, argv: args.args, cwd, command, key, env: {}, stamp: key + "#" + fake.version, repeatable: fake.repeatable };
+  };
+  runner.executeCommand = (/** @type {any} */ plan, /** @type {AbortSignal} */ signal) => {
+    if (fake.result) {
+      fake.started.push({ plan, signal, settle() {}, done: true });
+      return Promise.resolve(fake.result);
+    }
+    return new Promise(settle => {
+      const entry = { plan, signal, settle };
+      fake.started.push(entry);
+      // Like the real runtime: a stop ends the process and reports it, never a success.
+      signal.addEventListener("abort", () => {
+        if (!(/** @type {any} */ (entry)).done) { /** @type {any} */ (entry).done = true; settle({ code: null, issue: "stopped", excerpt: "", clipped: false }); }
+      }, { once: true });
+    });
+  };
+  t.after(() => Object.assign(runner, original));
+  return fake;
+}
+
+/** Two chats in one trusted workspace, working in folders `a` and `b`; the first is on screen. @param {any} t */
+async function fixture(t) {
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-"));
+  t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
+  const root = path.join(top, "workspace"), storage = path.join(top, "store");
+  const a = path.join(root, "a"), b = path.join(root, "b");
+  for (const dir of [a, b]) fs.mkdirSync(dir, { recursive: true });
+  Object.assign(machine, { enableRun: true, workspaceRun: undefined, readOnly: false });
+  api.workspace.isTrusted = true;
+  api.workspace.textDocuments = [];
+  api.workspace.workspaceFolders = [{ uri: uri(root) }];
+  delete api.env.remoteName;
+  policy.apply(new Map(), "");
+  t.after(() => policy.apply(new Map(), ""));
+  const tools = Object.assign(Object.create(WorkspaceTools.prototype), {
+    context: { globalStorageUri: uri(storage) }, baseline: () => [], problemsAfter: async () => ({ summary: "", text: "" }),
+  });
+  const first = { ...Engine.newChat(), folder: "a", model: "model-a", titleSource: "user" };
+  const second = { ...Engine.newChat(), folder: "b", model: "model-a", titleSource: "user" };
+  const client = { reply: async () => ({ content: "", calls: [], finishReason: "stop" }) };
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    tools, chat: first, store: new ChatStore(storage), runs: new Map(), childRuns: new Map(), pathLock: new PathLock(),
+    models: [], post() {}, updateStatusBar() {}, log: { event() {} },
+    settings: () => ({ model: "model-a", maxRounds: 4, compactAt: 100000 }), attachedPaths: () => new Set(),
+    preview: { onFileChanged: async () => false }, previewRootsFor: () => [], promptContext: () => ({ workspace: root }),
+    testPermissions: new TestPermissions(), testEpoch: 0,
+    runPermissions: new TestPermissions(), runEpoch: 0, runningCommands: new Map(),
+  });
+  panel.client = () => client;
+  panel._client = client;
+  /** @param {any} chat */
+  const begin = chat => {
+    /** @type {any} */
+    const run = { id: chat.id, chat, tools: panel.toolsFor(chat), counted: true, interactive: true, approvals: /** @type {any[]} */ ([]),
+      route: client, decided: /** @type {any[]} */ ([]) };
+    run.engine = { decide: (/** @type {string} */ id, /** @type {any} */ answer) => run.decided.push({ id, ...answer }) };
+    panel.runs.set(chat.id, run);
+    return run;
+  };
+  const run = begin(first), other = begin(second);
+  await panel.store.save(first, { strict: true });
+  await panel.store.save(second, { strict: true });
+  /** Another chat, running, working in `folder`. @param {string} folder */
+  const addChat = async folder => {
+    const chat = { ...Engine.newChat(), folder, model: "model-a", titleSource: "user" };
+    await panel.store.save(chat, { strict: true });
+    return begin(chat);
+  };
+  const fake = fakeRunner(t);
+  const args = { program: "npm", args: ["test"] };
+  const live = () => new AbortController().signal;
+  return { root, a, b, panel, run, other, first, second, fake, args, live, addChat, plan: () => panel.prepareCommand(run, first, args) };
+}
+
+const always = () => true;
+
+test("A command is its own permission: separate grants, count and Forget, never a test grant", async t => {
+  const { panel, run, first, fake, a, plan, live } = await fixture(t);
+  panel.testPermissions.remember(first.id, { key: "tests", stamp: "1" });
+  const card = plan();
+  assert.ok(card && !card.allowed && card.repeatable);
+  assert.equal(card.cwd, a);
+  assert.equal(card.command, "npm test");
+  // The working folder is the runtime's root, never the chat's scratch folder.
+  assert.equal(fake.plans[0].context.cwd, a);
+  assert.deepEqual(fake.plans[0].context.folders, [...run.tools.roots(), run.tools.scratchRoot()]);
+  assert.notEqual(fake.plans[0].context.cwd, run.tools.scratchDir);
+  assert.equal(typeof fake.plans[0].context.binding, "string");
+  assert.equal(typeof fake.plans[0].context.dirty, "function");
+  const running = card.execute(true, live(), always);
+  await new Promise(setImmediate);
+  fake.finish({ code: 0, issue: "", excerpt: "fine", clipped: false });
+  assert.deepEqual(await running, RUN.report({ code: 0, issue: "", excerpt: "fine", clipped: false }));
+  assert.equal(panel.runPermissions.count(first.id), 1);
+  assert.equal(panel.testPermissions.count(first.id), 1);
+  assert.equal(plan()?.allowed, true);
+  await panel.onMessage({ type: "forgetTests", chatId: first.id });
+  assert.equal(panel.testPermissions.count(first.id), 0);
+  assert.equal(plan()?.allowed, true, "forgetting tests leaves commands");
+  await panel.onMessage({ type: "forgetRuns", chatId: "another" });
+  assert.equal(plan()?.allowed, true);
+  await panel.onMessage({ type: "forgetRuns", chatId: first.id });
+  assert.equal(plan()?.allowed, false);
+  assert.equal(panel.runPermissions.count(first.id), 0);
+  // Every revocation of a chat's grants covers commands too.
+  panel.runPermissions.remember(first.id, { key: "k", stamp: "s" });
+  panel.forgetGrants(first.id);
+  assert.equal(panel.runPermissions.count(first.id), 0);
+});
+
+test("Forget during a folder wait keeps the one explicit run but cancels the pending repeat grant", async t => {
+  const { panel, first, a, fake, plan, live } = await fixture(t);
+  panel.runPermissions.remember(first.id, { key: "earlier", stamp: "old" });
+  fake.result = { code: 0, issue: "", excerpt: "one", clipped: false };
+  let queued;
+  await panel.pathLock.withPaths([a], async () => {
+    queued = plan().execute(true, live(), always, { approved: true, started() {} });
+    await panel.onMessage({ type: "forgetRuns", chatId: first.id });
+    assert.equal(panel.runPermissions.count(first.id), 0);
+    assert.equal(fake.started.length, 0);
+  });
+  const result = await /** @type {any} */ (queued);
+  assert.ok(!result.failed);
+  assert.equal(fake.started.length, 1);
+  assert.equal(plan().allowed, false);
+  assert.equal(panel.runPermissions.count(first.id), 0);
+});
+
+test("A command the runtime can't vouch for is never remembered, whatever the card answer says", async t => {
+  const { panel, run, first, fake, plan, live } = await fixture(t);
+  fake.repeatable = false;
+  fake.result = { code: 0, issue: "", excerpt: "", clipped: false };
+  const card = plan();
+  assert.ok(card && !card.repeatable && !card.allowed);
+  assert.equal((await card.execute(true, live(), always)).failed, RUN.report(fake.result).failed);
+  assert.equal(panel.runPermissions.count(first.id), 0);
+  assert.equal(plan()?.allowed, false);
+  // Even a planted grant can't skip the card for an unrepeatable command.
+  const { context, args } = fake.plans.at(-1);
+  panel.runPermissions.remember(first.id, runner.commandPlan(context, args));
+  assert.equal(plan()?.allowed, false);
+  run.approvals.push({ id: "once", name: "run", repeatable: false, command: "npm test", cwd: card.cwd });
+  await panel.onMessage({ type: "decide", id: "once", chatId: first.id, decision: "allow", remember: true });
+  assert.deepEqual(run.decided, [{ id: "once", decision: "allow", remember: false }]);
+});
+
+test("Planning feedback reaches the requesting chat only after its command permission is checked", async t => {
+  const { panel, run, first, second, args, fake } = await fixture(t);
+  const reasons = /** @type {string[]} */ ([]);
+  runner.commandPlan = (_context, _args, explain) => { explain?.("unsaved"); return null; };
+  const host = panel.host(run);
+  const report = (/** @type {string} */ code) => reasons.push(code);
+  assert.equal(host.prepareCommand(second, args, report), null);
+  assert.equal(reasons.length, 0);
+  assert.equal(host.prepareCommand(first, args, report), null);
+  assert.deepEqual(reasons, ["unsaved"]);
+  assert.equal(fake.started.length, 0);
+  assert.equal(panel.runPermissions.count(first.id), 0);
+});
+
+test("Resetting execution settings withdraws only the matching card in every chat", async t => {
+  const { panel, run, other } = await fixture(t);
+  const cancelled = /** @type {string[]} */ ([]);
+  for (const current of [run, other]) {
+    current.engine.withdrawExecution = (/** @type {string} */ name) => cancelled.push(current.id + ":" + name);
+  }
+  panel.resetRuns();
+  assert.deepEqual(cancelled, [run.id + ":run", other.id + ":run"]);
+  cancelled.length = 0;
+  panel.resetTests();
+  assert.deepEqual(cancelled, [run.id + ":run_tests", other.id + ":run_tests"]);
+});
+
+test("A card is answered only in its own chat, on screen, with allow or decline", async t => {
+  const { panel, run, other, first, second } = await fixture(t);
+  run.approvals.push({ id: "r1", name: "run", repeatable: true, command: "npm test", cwd: "a", args: {} });
+  other.approvals.push({ id: "r2", name: "run", repeatable: true, command: "npm run build", cwd: "b", args: {} });
+  await panel.onMessage({ type: "decide", id: "r1", chatId: second.id, decision: "allow", remember: true });
+  await panel.onMessage({ type: "decide", id: "r2", chatId: second.id, decision: "allow", remember: true });
+  await panel.onMessage({ type: "decide", id: "r1", chatId: first.id, decision: "maybe" });
+  assert.deepEqual([run.decided, other.decided], [[], []], "the other chat's card waits for its own chat");
+  await panel.onMessage({ type: "decide", id: "r1", chatId: first.id, decision: "allow", remember: true });
+  assert.deepEqual(run.decided, [{ id: "r1", decision: "allow", remember: true }]);
+  // Each chat shows only its own cards: switching never moves a question, its folder or command.
+  assert.deepEqual(panel.approvalCards(first).map((/** @type {any} */ c) => [c.id, c.name, c.cwd, c.command, c.repeatable]),
+    [["r1", "run", "a", "npm test", true]]);
+  panel.chat = second;
+  assert.deepEqual(panel.approvalCards(second).map((/** @type {any} */ c) => [c.id, c.chatId]), [["r2", second.id]]);
+  await panel.onMessage({ type: "decide", id: "r2", chatId: second.id, decision: "decline", remember: true });
+  assert.deepEqual(other.decided, [{ id: "r2", decision: "decline", remember: true }]);
+});
+
+test("Only an interactive, writable Tool chat in a trusted local window with the user's own opt-in is offered run", async t => {
+  const { panel, run, other, plan } = await fixture(t);
+  assert.equal(panel.commandsAllowed(run), true);
+  assert.equal(panel.createEngine(run).settings().runEnabled, true);
+  assert.ok(panel.host(run).prepareCommand(run.chat, { program: "npm", args: ["test"] }));
+  for (const k of ["note", "visual", "readOnly", "testsMoved"]) {
+    run[k] = true;
+    assert.equal(panel.commandsAllowed(run), false, k);
+    assert.equal(plan(), null, k);
+    delete run[k];
+  }
+  run.interactive = false;
+  assert.equal(plan(), null);
+  run.interactive = true;
+  assert.equal(panel.prepareCommand(run, other.chat, { program: "npm", args: ["test"] }), null, "another chat's run");
+  panel.runs.delete(run.id);
+  assert.equal(plan(), null, "a finished run");
+  panel.runs.set(run.id, run);
+  const getConfiguration = api.workspace.getConfiguration, settings = panel.settings;
+  /** @type {[string, () => void, () => void][]} */
+  const switches = [
+    ["untrusted", () => { api.workspace.isTrusted = false; }, () => { api.workspace.isTrusted = true; }],
+    ["remote", () => { api.env.remoteName = "ssh-remote"; }, () => { delete api.env.remoteName; }],
+    ["read-only", () => { machine.readOnly = true; }, () => { machine.readOnly = false; }],
+    ["off", () => { machine.enableRun = false; }, () => { machine.enableRun = true; }],
+    ["not a boolean", () => { machine.enableRun = "true"; }, () => { machine.enableRun = true; }],
+    ["workspace only", () => { machine.enableRun = undefined; machine.workspaceRun = true; }, () => { machine.enableRun = true; machine.workspaceRun = undefined; }],
+    ["AllowRun 0", () => policy.apply(new Map([["allowrun", 0]]), ""), () => policy.apply(new Map(), "")],
+    ["AllowTestRuns 0", () => policy.apply(new Map([["allowtestruns", 0]]), ""), () => policy.apply(new Map(), "")],
+    ["AllowTestRuns broken", () => policy.apply(new Map([["allowtestruns", "broken"]]), ""), () => policy.apply(new Map(), "")],
+    ["policy unreadable", () => policy.apply(new Map(), "policy unavailable"), () => policy.apply(new Map(), "")],
+    ["no settings", () => { api.workspace.getConfiguration = () => { throw new Error("unavailable"); }; }, () => { api.workspace.getConfiguration = getConfiguration; }],
+    ["another folder set", () => { api.workspace.workspaceFolders = [...api.workspace.workspaceFolders, { uri: uri(os.tmpdir()) }]; },
+      () => { api.workspace.workspaceFolders = api.workspace.workspaceFolders.slice(0, 1); }],
+    ["new connection", () => { panel._client = {}; }, () => { panel._client = run.route; }],
+    ["assist lane", () => { panel.settings = () => ({ model: "model-a", assistModels: ["model-a"], maxRounds: 4, compactAt: 100000 }); },
+      () => { panel.settings = settings; }],
+  ];
+  for (const [name, off, on] of switches) {
+    off();
+    assert.equal(plan(), null, name);
+    on();
+    assert.ok(plan(), name + " restored");
+  }
+  policy.apply(new Map([["allowrun", 1], ["allowtestruns", 1]]), "");
+  assert.ok(plan(), "a policy of 1 still leaves the choice to the user");
+  machine.enableRun = false;
+  assert.equal(plan(), null);
+});
+
+for (const change of ["trust", "workspace", "setting", "policy", "mode", "connection", "delete", "contents", "switch", "reset", "moved", "stop", "dirty"]) {
+  test("A pending command is checked again under the folder lock, before it starts: " + change, async t => {
+    const { panel, first, second, a, fake, plan, root } = await fixture(t);
+    const card = plan();
+    assert.ok(card && !card.allowed);
+    fake.result = { code: 0, issue: "", excerpt: "", clipped: false };
+    const controller = new AbortController();
+    let result;
+    await panel.pathLock.withPaths([path.join(a, "package.json")], async () => {
+      result = card.execute(true, controller.signal, () => !controller.signal.aborted);
+      switch (change) {
+        case "trust": api.workspace.isTrusted = false; break;
+        case "workspace": api.workspace.workspaceFolders = [{ uri: uri(path.join(root, "b")) }]; break;
+        case "setting": machine.enableRun = false; break;
+        case "policy": policy.apply(new Map([["allowrun", 0]]), ""); break;
+        case "mode": machine.readOnly = true; break;
+        case "connection": panel._client = {}; break;
+        case "delete": assert.ok(panel.store.remove(first.id) !== false); break;
+        case "contents": fake.version++; break;
+        case "switch": panel.chat = second; break;
+        case "reset": panel.resetRuns(); break;
+        case "moved": panel.runs.get(first.id).testsMoved = true; break;
+        case "stop": controller.abort(); break;
+        // The fake plan ignores dirty buffers; the real runtime refuses them. Model that by a changed stamp.
+        case "dirty": api.workspace.textDocuments = [{ isDirty: true, uri: uri(path.join(a, "package.json")) }]; fake.version++; break;
+      }
+    });
+    const refused = await /** @type {any} */ (result)?.catch((/** @type {Error} */ e) => ({ failed: e.name === "AbortError", output: RUN.changed }));
+    assert.ok(refused.failed);
+    assert.equal(refused.output, RUN.changed);
+    assert.equal(fake.started.length, 0, "nothing started");
+    assert.equal(panel.runPermissions.count(first.id), 0);
+    assert.equal(panel.runningCommands.size, 0);
+  });
+}
+
+test("Only a fresh click survives a chat switch in the folder queue, and Stop or changed inputs still win", async t => {
+  const { panel, first, second, a, fake, plan } = await fixture(t);
+  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
+  for (const why of ["approved", "remembered", "stopped", "changed"]) {
+    panel.chat = first;
+    const card = plan();
+    assert.equal(card.allowed, why === "remembered");
+    const controller = new AbortController();
+    const count = fake.started.length;
+    let started = 0;
+    let pending;
+    await panel.pathLock.withPaths([a], async () => {
+      pending = card.execute(why === "approved", controller.signal, always, {
+        approved: why !== "remembered", started: () => ++started,
+      });
+      panel.chat = second;
+      if (why === "stopped") controller.abort();
+      if (why === "changed") fake.version++;
+      assert.equal(started, 0);
+      assert.equal(fake.started.length, count);
+    });
+    const result = await /** @type {any} */ (pending);
+    assert.equal(!!result.failed, why !== "approved", why);
+    assert.equal(started, Number(why === "approved"), why);
+    assert.equal(fake.started.length, count + started);
+    if (why !== "approved") {
+      assert.equal(result.output, RUN.changed);
+      panel.runPermissions.forget();
+    }
+  }
+  panel.chat = first;
+  assert.equal(plan().allowed, false);
+});
+
+test("A remembered command asked for offscreen waits for a card in its own chat; a hidden but selected chat goes on", async t => {
+  const { panel, first, second, fake, plan, live } = await fixture(t);
+  fake.result = { code: 0, issue: "", excerpt: "", clipped: false };
+  assert.equal((await plan().execute(true, live(), always)).failed, RUN.report(fake.result).failed);
+  assert.equal(plan().allowed, true);
+  panel.view = { visible: false };
+  assert.equal(plan().allowed, true, "a collapsed side bar keeps the selected chat's exception");
+  panel.chat = second;
+  const card = plan();
+  assert.equal(card.allowed, false);
+  assert.equal(panel.runPermissions.count(first.id), 0, "background use revokes the exception");
+  assert.equal((await card.execute(false, live(), always)).output, RUN.changed, "and never starts offscreen");
+  panel.chat = first;
+  assert.equal((await card.execute(false, live(), always)).failed, RUN.report(fake.result).failed);
+  assert.equal(plan().allowed, false);
+});
+
+test("A stop, time limit or capture problem revokes the exception and never reports success", async t => {
+  const { panel, first, fake, plan, live } = await fixture(t);
+  for (const issue of ["stopped", "timeout", "limit", "capture", "start"]) {
+    fake.result = null;
+    const card = plan();
+    const running = card.execute(true, live(), always);
+    await new Promise(setImmediate);
+    assert.equal(panel.runPermissions.count(first.id), 1);
+    const outcome = { code: null, issue, excerpt: "", clipped: false };
+    fake.finish(outcome);
+    assert.deepEqual(await running, RUN.report(outcome));
+    assert.equal((await running).failed, true, issue);
+    assert.equal(panel.runPermissions.count(first.id), 0, issue);
+  }
+  // A program's own failure is a result, not a reason to ask again.
+  fake.result = { code: 3, issue: "", excerpt: "1 failed", clipped: false };
+  await plan().execute(true, live(), always);
+  assert.equal(plan().allowed, true);
+});
+
+test("Commands in other chats and folders run side by side; Stop and output stay with the chat that started them", async t => {
+  const { panel, run, other, first, second, fake, a, b, live } = await fixture(t);
+  const stopA = new AbortController();
+  const cardA = panel.prepareCommand(run, first, { program: "npm", args: ["run", "build"] });
+  const runningA = cardA.execute(false, stopA.signal, () => !stopA.signal.aborted);
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 1);
+  assert.equal(panel.runningCommands.has(first.id), true);
+  // You move to the other chat: the started command keeps going, and that chat starts its own in folder b.
+  panel.chat = second;
+  const cardB = panel.prepareCommand(other, second, { program: "npm", args: ["test"] });
+  assert.equal(cardB.cwd, b);
+  const runningB = cardB.execute(false, live(), always);
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 2, "independent folders don't wait for each other");
+  assert.deepEqual(fake.started.map(s => s.plan.cwd), [a, b]);
+  // Stop in the first chat ends its command only.
+  stopA.abort();
+  const resultA = await runningA;
+  assert.deepEqual(resultA, RUN.report({ code: null, issue: "stopped", excerpt: "", clipped: false }));
+  assert.equal(fake.started[1].signal.aborted, false);
+  assert.equal(panel.runningCommands.has(second.id), true);
+  fake.finish({ code: 0, issue: "", excerpt: "b only", clipped: false });
+  assert.deepEqual(await runningB, RUN.report({ code: 0, issue: "", excerpt: "b only", clipped: false }));
+  assert.equal(panel.runningCommands.size, 0);
+});
+
+test("A command holds its own folder: writes there wait for it, writes beside it go on", async t => {
+  const { panel, run, first, fake, a, live } = await fixture(t);
+  for (const dir of ["pkg", "other"]) fs.mkdirSync(path.join(a, dir));
+  /** @type {() => void} */
+  let release = () => {};
+  const edit = panel.pathLock.withPaths([path.join(a, "pkg", "app.js")], () => new Promise(r => { release = () => r(undefined); }));
+  const card = panel.prepareCommand(run, first, { program: "npm", args: ["test"], cwd: "pkg" });
+  assert.equal(card.cwd, path.join(a, "pkg"));
+  const running = card.execute(false, live(), always);
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 0, "an edit in the command's folder goes first");
+  release();
+  await edit;
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 1);
+  let inside = false, beside = false, parent = false;
+  await panel.pathLock.withPaths([path.join(a, "other", "notes.md")], () => { beside = true; });
+  assert.equal(beside, true, "a sibling folder isn't held");
+  const waiting = panel.pathLock.withPaths([path.join(a, "pkg", "dist", "out.js")], () => { inside = true; });
+  const enclosing = panel.pathLock.withPaths([a], () => { parent = true; });
+  await new Promise(setImmediate);
+  assert.deepEqual([inside, parent], [false, false], "inside the folder, and a folder holding it, both wait");
+  fake.finish();
+  await running;
+  await waiting;
+  await enclosing;
+  assert.deepEqual([inside, parent], [true, true]);
+  assert.equal(panel.runningCommands.has(first.id), false);
+});
+
+test("Two chats in one repository run in sibling folders together, and a command over both waits", async t => {
+  const { root, fake, live, addChat, panel } = await fixture(t);
+  for (const dir of ["pkg-a", "pkg-b"]) fs.mkdirSync(path.join(root, dir));
+  const one = await addChat(""), two = await addChat(""), three = await addChat("");
+  // Each starts while its own chat is selected; switching after the start doesn't stop it.
+  panel.chat = one.chat;
+  const first = panel.prepareCommand(one, one.chat, { program: "npm", args: ["test"], cwd: "pkg-a" }).execute(false, live(), always);
+  await new Promise(setImmediate);
+  panel.chat = two.chat;
+  const second = panel.prepareCommand(two, two.chat, { program: "npm", args: ["test"], cwd: "pkg-b" }).execute(false, live(), always);
+  await new Promise(setImmediate);
+  assert.deepEqual(fake.started.map(s => s.plan.cwd), [path.join(root, "pkg-a"), path.join(root, "pkg-b")]);
+  panel.chat = three.chat;
+  const whole = panel.prepareCommand(three, three.chat, { program: "npm", args: ["run", "lint"] });
+  assert.equal(whole.cwd, root);
+  const third = whole.execute(false, live(), always);
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 2, "the root overlaps both running folders");
+  fake.finish();
+  await first;
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 2, "still one running beneath it");
+  fake.finish();
+  await second;
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 3);
+  fake.finish();
+  await third;
+});
+
+test("A folder reached through a link is held by its real path too", async t => {
+  const { panel, run, first, fake, a, b, live } = await fixture(t);
+  const link = path.join(a, "linked");
+  try { fs.symlinkSync(b, link, process.platform === "win32" ? "junction" : "dir"); }
+  catch { t.skip("links can't be made here"); return; }
+  /** @type {() => void} */
+  let release = () => {};
+  const edit = panel.pathLock.withPaths([path.join(b, "app.js")], () => new Promise(r => { release = () => r(undefined); }));
+  const running = panel.prepareCommand(run, first, { program: "npm", args: ["test"], cwd: "linked" }).execute(false, live(), always);
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 0, "a write under the link's target goes first");
+  release();
+  await edit;
+  await new Promise(setImmediate);
+  assert.equal(fake.started.length, 1);
+  fake.finish();
+  await running;
+});
+
+test("A runtime that throws leaves no exception behind", async t => {
+  const { panel, first, plan, live } = await fixture(t);
+  runner.executeCommand = () => Promise.reject(new Error("spawn failed"));
+  await assert.rejects(plan().execute(true, live(), always), /spawn failed/);
+  assert.equal(panel.runPermissions.count(first.id), 0);
+  assert.equal(panel.runningCommands.size, 0);
+  assert.equal(plan()?.allowed, false);
+});
+
+test("A setting or policy change stops a running command and revokes every chat's exceptions", async t => {
+  const { panel, first, fake, plan, live } = await fixture(t);
+  const running = plan().execute(true, live(), always);
+  await new Promise(setImmediate);
+  assert.equal(panel.runPermissions.count(first.id), 1);
+  panel.resetRuns();
+  const result = await running;
+  assert.equal(result.failed, true);
+  assert.deepEqual(result, RUN.report({ code: null, issue: "stopped", excerpt: "", clipped: false }));
+  assert.equal(panel.runPermissions.count(first.id), 0);
+  assert.equal(plan()?.allowed, false);
+  assert.equal(fake.started[0].signal.aborted, true);
+});
+
+test("A command's details say what was asked for, where, and whether a remembered approval was used", () => {
+  const posted = /** @type {any[]} */ ([]);
+  const panel = Object.create(SolderPanel.prototype);
+  const ask = (/** @type {boolean} */ repeat) => ({ role: "tool", content: "Exit 1", meta: { name: "run", testStep: "step-" + repeat,
+    invocation: { command: "& 'C:\\Program Files\\nodejs\\npm.cmd' test", cwd: "C:\\work\\a b", repeat, kind: "run" } } });
+  panel.chat = { id: "c", messages: [ask(false), ask(true)] };
+  panel.runs = new Map();
+  panel.view = { webview: { postMessage: (/** @type {any} */ message) => posted.push(message) } };
+  panel.sendStepOutput("step-false");
+  panel.sendStepOutput("step-true");
+  assert.match(posted[0].output, /^Command request\nWorking folder\nC:\\work\\a b\nCommand\n& 'C:\\Program Files\\nodejs\\npm\.cmd' test\n\nExit 1$/);
+  assert.match(posted[1].output, /^Command request · remembered command\n/);
+  assert.doesNotMatch(posted[0].output, /Test request/);
+});

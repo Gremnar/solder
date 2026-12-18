@@ -15,7 +15,7 @@
  * (Alloy's one-file skills are the same.) A file that starts with a front-matter block (---) gives it as
  * description: instead, as Claude's and Codex's SKILL.md files do; the block is left out of what the model reads.
  *
- * Only .md files directly in a skills folder are skills: no subfolders, no scripts (Solder runs nothing).
+ * Only .md files directly in a skills folder are skills: no subfolders or executable skill hooks.
  * Every call reads the folders afresh, so a skill added or edited counts from the next message.
  * No vscode here: tested under node.
  */

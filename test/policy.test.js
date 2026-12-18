@@ -226,3 +226,24 @@ test("Test execution policy changes include newly malformed and removed values",
   assert.ok(enforced.locked("allowTestRuns"));
   assert.equal(enforced.wrap(userConfig({})).get("allowTestRuns", 1), 0);
 });
+
+test("Project commands require a separate machine opt-in and an independent policy", async () => {
+  const manifest = require("node:fs").readFileSync(require.resolve("../package.json"), "utf8");
+  const settings = JSON.parse(manifest).contributes.configuration.properties;
+  const option = settings["solder.enableRun"];
+  assert.equal(option.type, "boolean");
+  assert.equal(option.scope, "machine");
+  assert.equal(option.default, false);
+  const machine = /** @type {Record<string, any>} */ ({ AllowRun: 0 });
+  const policy = await policyWith(machine, { AllowRun: 1, AllowTestRuns: 1 });
+  assert.equal(policy.wrap(userConfig({})).get("allowRun", 1), 0);
+  assert.equal(policy.wrap(userConfig({})).get("allowTestRuns", 0), 1);
+  machine.AllowRun = "invalid";
+  assert.ok(await policy.refresh());
+  assert.ok(policy.problems.some(p => p.startsWith("AllowRun:")));
+  delete machine.AllowRun;
+  assert.ok(await policy.refresh());
+  assert.ok(!policy.problems.length);
+  assert.equal(policy.wrap(userConfig({})).get("allowRun", 0), 1);
+  assert.ok(!policy.locked("enableRun"));
+});

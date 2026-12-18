@@ -300,15 +300,15 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
       },
     });
   };
-  const doc = makeEl();
+  const doc = Object.assign(makeEl(), { activeElement: /** @type {any} */ (null) });
   doc.getElementById = (/** @type {string} */ id) => {
     if (!elements.has(id)) elements.set(id, makeEl());
     return elements.get(id);
   };
   doc.body = makeEl();
   doc.createTreeWalker = () => ({ nextNode: () => false });
-  /** @type {((e: any) => void) | null} */
-  let onMessage = null;
+  /** @type {{onMessage?:(e:any)=>void}} */
+  const listeners = {};
   let nextTimer = 1;
   /** @type {Set<number>} */
   const revealTimers = new Set();
@@ -331,11 +331,16 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     performance: { now: () => 0 },
   });
   sandbox.window = sandbox;
-  sandbox.window.addEventListener = (/** @type {string} */ name, /** @type {(e: any) => void} */ fn) => { if (name === "message") onMessage = fn; };
+  sandbox.window.addEventListener = (/** @type {string} */ name, /** @type {(e: any) => void} */ fn) => { if (name === "message") listeners.onMessage = fn; };
   sandbox.window.matchMedia = () => ({ matches: false });
   sandbox.window.innerHeight = 800;
   vm.runInNewContext(source, sandbox, { filename: "panel.js" });
-  assert.ok(onMessage, "registered message listener");
+  assert.ok(listeners.onMessage, "registered message listener");
+  // A simulated webview reload installs a new handler. Dispatch to the current one.
+  const onMessage = (/** @type {any} */ e) => {
+    assert.ok(listeners.onMessage);
+    listeners.onMessage(e);
+  };
   const baseState = (/** @type {any} */ extra = {}) => ({
     type: "state",
     chat: { id: "c1", title: "Test", items: [], tokens: 0, freeTokens: 0, context: 0, assistContext: 0, compactAt: 100_000 },
@@ -385,6 +390,77 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
       assert.equal(posted.at(-1).remember, true);
     }
   }
+
+  // A general command card: the exact folder and command, its own grant strip and Forget, Allow again only where offered,
+  // and a one-time approval notice where it isn't. Nothing in a command or folder becomes markup.
+  onMessage({ data: baseState({ runGrants: 2, approvals: [
+    { id: "r1", name: "run", label: "Run · npm test", command: "& 'C:\\Program Files\\nodejs\\npm.cmd' test <x>", reason: "Ask", cwd: "pkg & tools", chatId: "c1", repeatable: true },
+    { id: "r2", name: "run", label: "Run · python tool.py", command: "python tool.py", reason: "Ask", cwd: "pkg", chatId: "c1", repeatable: false }] }) });
+  const runBox = elements.get("approvals").innerHTML;
+  assert.match(runBox, /2 commands allowed in this chat/);
+  assert.match(runBox, /data-forget-runs="c1"/);
+  assert.doesNotMatch(runBox, /data-forget-tests|data-repeat-test|Note for the model|<x>/);
+  assert.equal(runBox.match(/data-repeat-run>/g)?.length, 1, "only the repeatable card offers Allow again");
+  assert.match(runBox, /data-repeat-run>Allow this exact command again in this chat\. Reload clears permission\./);
+  assert.match(runBox, /npm\.cmd' test &lt;x&gt;/);
+  assert.match(runBox, /pkg &amp; tools/);
+  assert.match(runBox, /<div class="run-once" id="ap-once-r2">This command needs approval every time\./);
+  assert.match(runBox, /aria-describedby="ap-what-r2 ap-why-r2 ap-test-r2 ap-once-r2">Run command</);
+  assert.match(runBox, /aria-describedby="ap-what-r1 ap-why-r1 ap-test-r1">Run command</);
+  assert.equal(runBox.match(/data-kind="run"/g)?.length, 2);
+  assert.equal(runBox.match(/data-copy-test/g)?.length, 2);
+  /** @param {any} dataset @param {string} selector @param {any} card */
+  const click = (dataset, selector, card) => {
+    const target = /** @type {any} */ (makeEl());
+    target.dataset = dataset;
+    target.closest = (/** @type {string} */ s) => s.split(",").includes(selector) ? target : s === ".approval" ? card : null;
+    clickDocument({ target });
+    return posted.at(-1);
+  };
+  assert.deepEqual({ ...click({ forgetRuns: "c1" }, "[data-forget-runs]", null) }, { type: "forgetRuns", chatId: "c1" });
+  // No box on the card: never a request to remember, and no note from some other input.
+  const once = click({ decide: "allow" }, "[data-decide]", { dataset: { id: "r2", chat: "c1", kind: "run" }, querySelector: () => null });
+  assert.deepEqual({ ...once }, { type: "decide", id: "r2", chatId: "c1", decision: "allow", remember: false });
+  const unticked = click({ decide: "allow" }, "[data-decide]", { dataset: { id: "r1", chat: "c1", kind: "run" },
+    querySelector: (/** @type {string} */ s) => s.includes("[data-repeat-run]") ? { checked: false } : null });
+  assert.equal(unticked.remember, false);
+  // When a card is replaced, a second keypress on an old control must never approve a new command.
+  const cards = elements.get("approvals"), composer = elements.get("input");
+  const { contains, querySelector } = cards, focus = composer.focus;
+  sandbox.CSS = { escape: String };
+  let focused = "";
+  cards.contains = () => true;
+  cards.querySelector = (/** @type {string} */ selector) =>
+    selector === ".allow" ? { focus: () => { focused = "run"; } } : null;
+  composer.focus = () => { focused = "composer"; };
+  for (const action of ["forgetRuns", "copyTest", "decline"]) {
+    doc.activeElement = { tagName: "BUTTON", dataset: action === "decline" ? { decide: action } : { [action]: "" },
+      closest: () => action === "forgetRuns" ? null : { dataset: { id: "old", kind: "run", chat: "c1" } } };
+    focused = "";
+    onMessage({ data: baseState({ approvals: [{ id: action, name: "run", chatId: "c1", command: "npm test", cwd: "new",
+      label: "Run npm test", reason: "Ask" }] }) });
+    assert.equal(focused, "composer", action);
+  }
+  // Refreshing an execution permission strip can rebuild the adjacent file approval too.
+  doc.activeElement = { tagName: "BUTTON", dataset: { preview: "edit" },
+    closest: () => ({ dataset: { id: "edit", chat: "c1" } }) };
+  cards.querySelector = (/** @type {string} */ selector) =>
+    selector.endsWith("[data-preview]") && selector.includes('data-id="edit"')
+      ? { focus: () => { focused = "diff"; } } : null;
+  onMessage({ data: baseState({ runGrants: 1, approvals: [{ id: "edit", name: "edit_file", chatId: "c1",
+    label: "Edit", reason: "Ask", diff: true }] }) });
+  assert.equal(focused, "diff");
+  cards.querySelector = (/** @type {string} */ selector) =>
+    selector.endsWith(".allow") ? { focus: () => { focused = "allow"; } } : null;
+  onMessage({ data: baseState({ runGrants: 2, approvals: [{ id: "new-edit", name: "edit_file", chatId: "c1",
+    label: "Another edit", reason: "Ask" }] }) });
+  assert.equal(focused, "composer");
+  doc.activeElement = null;
+  Object.assign(cards, { contains, querySelector });
+  composer.focus = focus;
+  // Another chat on screen: none of this chat's cards or strips go with it.
+  onMessage({ data: baseState({ chat: { ...baseState().chat, id: "c2" }, approvals: [], runGrants: 0, testGrants: 0 }) });
+  assert.equal(elements.get("approvals").innerHTML, "");
 
   // Urgent state with an error also flushes an active fade-in immediately.
   onMessage({ data: { type: "live", text: "Partial reply before error." } });
