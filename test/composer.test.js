@@ -56,7 +56,7 @@ async function open(t) {
   return { panel, peer, chat, root, posted, ask, last, request, submit, settings };
 }
 
-for (const name of ["", "plan", "coordinate"]) for (const focused of [false, true]) {
+for (const name of ["", "plan", "direct", "coordinate"]) for (const focused of [false, true]) {
   test((name || "Send") + " refuses a peer recipient change, earlier focus refresh " + focused, async t => {
     const { panel, peer, chat, root, ask, last, request, submit } = await open(t);
     const first = request(name);
@@ -80,6 +80,29 @@ for (const name of ["", "plan", "coordinate"]) for (const focused of [false, tru
     assert.match(ask.mock.calls[0].arguments[2].context, /current attachment/);
   });
 }
+
+test("/direct binds a real draft, preserves Edit text and refuses an empty, nested or busy command", async t => {
+  const { panel, ask, last, request, submit } = await open(t);
+  for (const arg of ["", "/plan inspect", "/review", "/coordinate work", "busy"]) {
+    panel.isChatBusy = () => arg === "busy";
+    await submit({ ...request("direct"), arg });
+    assert.equal(last("draftResult").accepted, false);
+    assert.equal(panel.attachments.length, 1);
+    assert.equal(ask.mock.callCount(), 0);
+  }
+  panel.isChatBusy = () => false;
+  const command = request("direct");
+  await submit(command);
+  await submit(command);
+  assert.equal(last("draftResult").accepted, true);
+  assert.equal(ask.mock.callCount(), 1);
+  const [, text, extra] = ask.mock.calls[0].arguments;
+  assert.equal(text, "align");
+  assert.equal(extra.typed, "/direct align");
+  assert.equal(extra.direct, true);
+  assert.equal(extra.coordinate, undefined);
+  assert.match(extra.context, /current attachment/);
+});
 
 test("the actual scope, route, chips and transcript must match even without an intervening post", async t => {
   const { panel, chat, root, ask, last, request, submit, settings } = await open(t);
@@ -239,4 +262,18 @@ test("focus deletion sends the draft and chips to one reachable target before a 
   assert.equal(panel.attachments.length, 1);
   assert.equal(panel.attachments[0].text, "current attachment");
   assert.ok(!panel.drafts.has(chat.id));
+});
+
+test("/coordinate keeps the draft when a second task command conflicts, including after --review", async t => {
+  const { panel, last, request, submit, ask } = await open(t);
+  for (const arg of ["/direct edit", "--review /DIRECT keep it local", "/plan inspect", "/coordinate task", "--review /review"]) {
+    await submit({ ...request("coordinate"), arg });
+    assert.equal(last("draftResult").accepted, false);
+    assert.equal(ask.mock.callCount(), 0);
+    assert.equal(panel.attachments[0].text, "current attachment");
+  }
+  await submit({ ...request("coordinate"), arg: "--review /directives and /plans need work" });
+  assert.equal(last("draftResult").accepted, true);
+  assert.equal(ask.mock.callCount(), 1);
+  assert.equal(ask.mock.calls[0].arguments[1], "/directives and /plans need work");
 });

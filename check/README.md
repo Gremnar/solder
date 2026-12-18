@@ -6,11 +6,13 @@ reads it.
 
 `node check/run.js visual preview` checks Static Preview and Live Preview. The visual check compares model-bound PNGs with known HTML colors and SVG edges in Chromium. It also checks read-only commands, the frame limit, Stop, a parent edit and Undo. It uses a scripted client and makes no provider requests.
 
+Run `node check/run.js testing` with a standalone Node.js 24+ installation. A throwaway user profile points at that executable. The scripted client requests only local arithmetic tests. The check exercises policy, a failing workspace test, a saved fix, a remembered rerun, scratch creation, fresh approval, decline, revocation, step details and Undo. No provider is needed.
+
 `node --test test/visual-turn.test.js` checks authorization, retries and chat storage offline. To repeat the reopen, Edit and Resume cases with a previous build, point `SOLDER_VISUAL_BASE` at a trusted local archive containing that build's `src`, `media` and `package.json`. The test loads code from that folder. It uses temporary synthetic chats.
 
 ```
 node check/run.js              every check
-node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual)
+node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing)
 node check/run.js --keep       keep the logs and the throwaway folders
 ```
 

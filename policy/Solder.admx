@@ -29,6 +29,11 @@
       <enabledValue><decimal value="1" /></enabledValue>
       <disabledValue><decimal value="0" /></disabledValue>
     </policy>
+    <policy name="AllowTestRuns" class="Both" displayName="$(string.AllowTestRuns)" explainText="$(string.AllowTestRuns_Help)" key="Software\Policies\Gremnar\Solder" valueName="AllowTestRuns">
+      <parentCategory ref="Solder" /><supportedOn ref="SUPPORTED_Solder" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
     <policy name="NotifyWhenAway" class="Both" displayName="$(string.NotifyWhenAway)" explainText="$(string.NotifyWhenAway_Help)" key="Software\Policies\Gremnar\Solder" valueName="NotifyWhenAway">
       <parentCategory ref="Solder" /><supportedOn ref="SUPPORTED_Solder" />
       <enabledValue><decimal value="1" /></enabledValue>

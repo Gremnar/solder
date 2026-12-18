@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 (2026-12-17)
+
+Solder can run selected Node.js tests with your approval, use the failure details to fix the code and check the result again. It can also return to a worker that already knows part of your project.
+
+- **Run tests.** In a trusted local workspace, set `solder.nodeTestRunner` to the full path of a trusted Node.js 24 or newer executable outside your projects and scratch folder. In a writable Tool chat, try “Run `unit/add.test.cjs`, fix the implementation if it fails and run the test again.” The runner starts disabled. Administrators can block it with `AllowTestRuns`.
+- **Choose when to approve.** Solder shows the command and folder and asks before each run by default. You can allow repeats of the same command in this chat until reload. Changing a selected test requires fresh approval. Use **Forget** to clear remembered commands.
+- **Follow up across files.** Solder can start independent jobs in parallel and resume a worker when rebuilding its context would take several steps. It checks the files and permissions again before reuse. Routine changes can stay with the main model. Use `/direct` to keep a task and its resumes with the main model.
+- **Review each pass.** Review and Undo cover Solder’s edits separately for each pass. If an earlier edit or move could not run, Solder defers dependent changes. **Copy diagnostics** shows worker returns and reported cache use.
+
+**Run only trusted tests.** Review the tests and their imports before approving. Imported code can change between runs, access files in the selected folder and make network requests. Failed or incomplete runs can send up to 4,800 characters of output to the model. Undo cannot reverse the effects of running code.
+
 ## 0.6.0 (2026-12-14)
 
 Solder can inspect a saved HTML or SVG page, edit the source and check a new rendering in the same turn. You can ask it to look for clipped text or spacing problems without moving screenshots between windows.

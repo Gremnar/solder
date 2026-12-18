@@ -378,6 +378,7 @@ test("invalid contract, missing check and scout proposals are consumed once and 
   for (const opt of [{ contract: "ok" }, { contract: "Contract: return cents as an integer." },
     { contract: "Contract:   \nCheck: the API must return integer cents." },
     { contract: "Contract: the API must return integer cents.\nCheck:  " },
+    { jobs: [{ ...assignments[0], resume: "w0123456789" }, assignments[1]] },
     { jobs: [{ ...assignments[0], mode: "read" }, assignments[1]] }]) {
     const s = await scenario({ ...opt, coordinate: "review", repeat: true });
     assert.equal(s.parents.length, 2);
@@ -527,4 +528,10 @@ test("gateway completion variants and formatted verdicts are accepted, blocked a
     assert.equal(r.status, "review incomplete");
     assert.doesNotMatch(r.body, /CLEAR/);
   }
+});
+
+test("Empty optional resume fields leave coordinated editors fresh", async () => {
+  const s = await scenario({ coordinate: "review", jobs: [{ ...assignments[0], resume: "" }, { ...assignments[1], resume: null }] });
+  assert.ok(s.children.length >= 2);
+  assert.equal(s.reviews.length, 1);
 });

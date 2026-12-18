@@ -297,6 +297,7 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
   let inflight = 0;
   let maxDisjoint = 0;
   let maxOverlap = 0;
+  let retargeted = false;
   let saves = 0;
   let phase = "disjoint";
   const toolCalls = (list) => ({
@@ -330,7 +331,15 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
     host: {
       systemPrompt: async () => systemPrompt({ workspace: ROOT }),
       needsApproval: () => null,
-      resolveScope: (paths) => paths.map((p) => path.resolve(ROOT, p)),
+      resolveScope: (paths) => paths.map((p) => {
+        // The scopes are independent at admission. A folder retargets by the
+        // time the scheduler checks again. Preserve the serialization guard.
+        if (phase === "overlap" && p === "src" && !retargeted) {
+          retargeted = true;
+          return path.resolve(ROOT, "elsewhere");
+        }
+        return path.resolve(ROOT, p);
+      }),
       save: async () => { saves++; },
       async runTool(_name, args) {
         inflight++;
@@ -347,6 +356,7 @@ test("Engine parallelizes disjoint edit subagents, serializes overlapping ones, 
   const chat = Engine.newChat();
   await engine.ask(chat, "Update both modules.");
   assert.equal(maxDisjoint, 2, "disjoint edit subagents should run concurrently");
+  assert.equal(retargeted, true);
   assert.equal(maxOverlap, 1, "overlapping edit subagents must run sequentially");
   assert.ok(saves >= 4, "each delegated edit result carrying meta.changes must trigger an immediate save");
   const toolMsgs = chat.messages.filter((m) => m.role === "tool");
@@ -892,3 +902,72 @@ test("omitting routine observation rows does not turn a complete worker into par
   assert.equal(result.partial, false);
   assert.match(result.output, /2 results omitted/);
 });
+
+test("A worker waiting for a slot yields to a queued user message", async () => {
+  const pool = new SubagentPool({ toolLimit: 1 });
+  const release = await pool.acquire("tool");
+  let queued = false;
+  const pending = scriptedChild(() => assert.fail(), { pool, mayStart: () => !queued, createEngine: () => assert.fail() });
+  queued = true;
+  release();
+  const result = await pending;
+  assert.ok(result.failed);
+  assert.equal(result.output, SUBAGENT.queued);
+  assert.equal(result.workerTokens, 0);
+  assert.equal(pool.tool.active, 0);
+});
+
+for (const finishReason of ["max_tokens", "truncated", "error", "safety"]) {
+  test("An interrupted worker report is not complete: " + finishReason, async () => {
+    const result = await scriptedChild(async () => ({
+      content: "Looks complete", finishReason, calls: [], usage: { prompt_tokens: 55, completion_tokens: 12, total_tokens: 67 },
+    }));
+    assert.equal(result.failed, true);
+    assert.equal(result.workerTokens, 67);
+  });
+}
+
+for (const finishReason of ["length", "max_tokens", "max_output_tokens", "error", "safety", "truncated", "end_turn", "eos_token"]) {
+  test("A scout on either lane needs a complete answer, " + finishReason, async () => {
+    for (const assist of [false, true]) {
+      let replies = 0;
+      const result = await scriptedChild(() => {}, {
+        args: { role: "Scout", task: "Check" }, assistModel: assist ? "assist-a" : "",
+        createEngine: ({ onEvent }) => new Engine({
+          client: { reply: async () => {
+            replies++;
+            return { content: "Finding from this job", calls: [], finishReason };
+          } },
+          host: { save: async () => {}, systemPrompt: async () => "test", assistContext: async () => ({ workspace: ROOT }) },
+          settings: () => ({ model: "model-a", assistModels: ["assist-a"], isSubagent: true, readOnly: true, compactAt: 100000, maxRounds: 2 }),
+          onEvent,
+        }),
+      });
+      assert.equal(replies, 1);
+      assert.equal(!!result.failed, !["end_turn", "eos_token"].includes(finishReason));
+    }
+  });
+}
+
+for (const finishReason of ["stop", "length", "max_output_tokens", "content_filter", "safety", "error"]) {
+  test("Assist checks the end of a reply before acting on a write block, " + finishReason, async () => {
+    const chat = Object.assign(Engine.newChat(), { titleSource: "user" });
+    let runs = 0, replies = 0;
+    const errors = [];
+    const engine = new Engine({
+      client: { reply: async () => replies++ ? { content: "Done", calls: [], finishReason: "stop" } : {
+        content: 'Saving\n\n' + "\x60\x60\x60tool\n" + '{"tool":"write_file","path":"a.js","content":"ok"}' + "\n\x60\x60\x60", calls: [], finishReason,
+      } },
+      host: {
+        save: async () => {}, assistContext: async () => ({ workspace: ROOT }), needsApproval: () => null,
+        runTool: async () => { runs++; return { output: "ok", summary: "ok" }; },
+      },
+      settings: () => ({ model: "assist-a", assistModels: ["assist-a"], compactAt: 100000, maxRounds: 3 }),
+      onEvent: e => { if (e.type === "error") errors.push(e.message); },
+    });
+    await engine.ask(chat, "Save");
+    assert.equal(runs, finishReason === "stop" ? 1 : 0);
+    if (finishReason === "stop") assert.deepEqual(errors, []);
+    else assert.ok(errors.length || chat.messages.some(m => m.role === "tool" && m.meta?.failed));
+  });
+}

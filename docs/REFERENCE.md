@@ -4,7 +4,7 @@ Concise reference for Solder's features, tools, preview rules, workflows, and co
 
 ## Core Principles
 
-- **No general shell:** Solder reads and edits files through VS Code APIs and narrow direct programs (`git`, bundled `rg`). It never starts PowerShell, cmd, or bash. Tell the user what build/test command to run; shell code blocks offer **Paste in terminal** (which types without pressing Enter).
+- **No general shell.** Solder reads and edits files through VS Code and calls dedicated programs directly. Only named Node.js tests can be requested for execution. Use a copyable command for builds, app launches or unsupported tests. Mark tests unrun until you have results.
 - **Offline & private by default:** Solder contacts only the configured OpenAI-compatible gateway. No telemetry, no CDNs, and no external web fetches.
 - **Undoable edits:** Every `edit_file`, `write_file`, `move_item`, and `remove_item` keeps a backup behind **Review** (VS Code diff) and **Undo** (per step or per turn).
 
@@ -59,17 +59,36 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 | `move_item` | Renames/moves or copies (`copy: true`) without overwriting. Link and junction entries cannot be moved or copied. Lists up to 20 remaining references to the old name. |
 | `remove_item` | Deletes a file or folder (always asks for approval first; keeps a backup for Undo). |
 | `problems` | Reads VS Code diagnostics (errors and warnings) for the workspace or one path. |
+| `run_tests` | Optional. Request one to eight saved Node.js test files with relative paths. Use the chat scratch folder with `scratch: true`. |
+
+- **Testing.** Set `solder.nodeTestRunner` to the full path of a trusted Node.js 24+ executable outside your projects. Use a trusted local workspace and a writable Tool chat. Solder asks before each run. **Copy command** leaves the run pending. **Decline** stops further requests on the task. **Forget** clears remembered commands in that chat. Repeat permission lasts only in this window until reload, and changed test files require fresh approval. Imported implementation code may change. Run only trusted tests and imports. The runner grants folder reads, with no write or subprocess grants. It can send excerpts of failed or incomplete output to the model. Undo covers edits only.
 
 - **Approval prompts:** Required for `remove_item`, writes/edits/moves outside the workspace (except the chat's scratch folder), changes to instruction files (`AGENTS.md`, etc.), project `.solder/` files, `.git/` or `.vscode/` config files, files with unsaved editor changes, and reads/searches outside the workspace, docs folders, skills folders, attached paths, or `solder:help`.
 - **Network shares (`\\server\share`):** Only opened inside the workspace or configured docs/skills folders (compared as written) so fabricated paths cannot leak Windows credentials.
 
 ## Delegated work
 
+Use `/direct <task>` when you want the main model to handle the entire task. For example, `/direct Check the rounding rule in these four files` can use ordinary search and batched reads. The task keeps this restriction on Resume. The next new message restores normal delegation. Direct work still uses the selected model and can change files when permitted. Use `/plan` or `/review` for read-only tasks.
+
+Solder asks the main model to batch its own reads at each step when files answer the same question. One comparison across several projects can stay together. A compatibility check and a separate capacity investigation can use parallel scouts when each requires following several leads. The model can also honor an explicit request for workers. Batching can use fewer requests. Workers can keep long tool results out of the main chat, but their requests count toward usage too. An older chat may lose one cache hit when Solder updates these instructions.
+
+The model can start useful work immediately. Solder requires at least two distinct jobs of the same kind to start a fresh group. A label change alone does not make a second assignment. A worker with matching context can return alone or alongside a new worker. Editors need separate paths and must avoid changing files that a returning partner relied on. If a batch runs out of room for reports, Solder can ask for the remaining group again. A single fresh job goes back to the main model. When a proposal has no eligible group, the work stays with the main model. This can still cost a model request. Decisions about whether two different assignments are worth the work remain with the model.
+
+If the model only requests unavailable workers four replies in a row while delegation is disabled, Solder pauses to avoid further requests. Resume keeps task restrictions and checks current permissions. You can switch models first.
+
 A Tool chat can send a focused task to a separate worker. Read scouts prefer the paired Assist model, then another allowed Assist model. If neither is available or policy locks the Tool model, scouts use that Tool model. Edit workers use the Tool lane and need explicit files or folders below the workspace root or in the chat's scratch folder. Workers cannot delegate again, delete files or approve their own operations.
+
+The main chat keeps the worker's report and recorded changes. For ordinary follow-ups in the same chat and window, the model sees a list of eligible Tool workers, their assignments, files and edit boundaries. It can continue a worker's private conversation when the new task depends on that evidence. Each return needs fresh permission to edit within the original scope. The Resume button continues the main task. It does not require you to select workers.
+
+Solder keeps up to six completed Tool workers per chat and 24 per window in memory. Workers expire after two hours of inactivity. Reloading the extension clears them. If the model, connection, instructions, files or permissions change, the main model may need to read files again. Deleting an earlier assignment, undoing one of its changes or compacting past it can also retire a worker. The list can reflect a partial read. Assist scouts, explicit coordination, project note turns and inspection turns use fresh workers.
+
+The provider can discount repeated input on a worker's own requests. A stored conversation can increase input costs when cache hits are scarce. Copy diagnostics shows the worker runs, resumptions and reported cache hits included in the total. Each pass has its own Review and Undo history.
+
+Use one task command at a time. If a worker skips a change or updates only a companion file, Solder can defer a move or removal until the model checks the result. When a move is skipped, later writes to the source and destination in that reply also wait.
 
 Expand a worker step to see its report and a bounded list of observed results. A returned range can omit long lines or signatures. Search results and file lists do not prove that each matching file was read. Check incomplete steps before relying on their conclusions. Review and Undo include recorded changes even when the worker stopped early.
 
-The panel counts tool calls. One reply can request many calls. Read scouts may use 12 rounds of calls, edit workers 18, with a final answer allowed after the last round. The 240-second timeout includes queue time. Stop cancels queued writes and waits for launched workers to settle. A save already in progress can finish. The Tool worker budget estimates the next prompt against 250,000 cumulative input tokens. Reported usage replaces estimates when available, so the last request can exceed the estimate. Paid workers can cost more than direct reads.
+The panel counts tool calls. One reply can request many calls. Read scouts may use 12 rounds of calls, edit workers 18, with a final answer allowed after the last round. The 240-second timeout includes queue time. Stop cancels queued writes and waits for launched workers to settle. A save already in progress can finish. The Tool worker budget estimates the next prompt against 250,000 cumulative input tokens per worker per main task. Calling the same worker again or using Resume in that task keeps the limit. A new user task resets it. Reported usage replaces estimates when available, so the last request can exceed the estimate. Paid workers can cost more than direct reads.
 
 ### Coordinating edits
 
@@ -133,6 +152,7 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 | `/effort [low\|medium\|high\|xhigh]` | Set thinking effort for the current chat |
 | `/plan [task]` | Turn-scoped read-only planning pass (keeps Tool prompt cache warm) |
 | `/review [fork] [base]` | Read-only change review (optional `fork` and git `base` ref such as `main`) |
+| `/direct <task>` | Keep this task with the main model, including on Resume. |
 | `/coordinate [--review] <task>` | Share one edit plan across distinct files. Only `--review` permits an additional billed check. |
 | `/skill [topic]` | Save a reusable skill from the chat or open the new-skill form |
 | `/settings [tab]` | Open Settings (`connection`, `docs`, `skills`, `rules`, `advanced`) |
@@ -145,4 +165,4 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 
 - Administrators enforce settings under `HKLM\SOFTWARE\Policies\Gremnar\Solder` (computer policy wins) or `HKCU\SOFTWARE\Policies\Gremnar\Solder` using the ADMX/ADML templates shipped with releases.
 - Enforced values appear locked in Settings ("Set by your organization"). If policy cannot be read, Solder fails closed and refuses to connect.
-- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.
+- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `AllowTestRuns`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.

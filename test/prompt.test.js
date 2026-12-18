@@ -7,9 +7,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { TESTS, testSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "cfe762de7823a36c";
+const PINNED = "b24c555674ab9457";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -41,13 +41,16 @@ const RESULT_SAMPLES = {
 };
 
 const SUBAGENT_SAMPLES = {
+  roster: [[[{ id: "w1", mode: "read", role: "Scout", task: "Inspect", files: ["a.js"] },
+    { id: "w2", mode: "edit", role: "Editor", task: "Change", files: ["b.js"], paths: ["src"] }]]],
+  follow: [["Check a", []], ["Fix b", ["b.js"]]],
   readAssist: [["Auth audit", "Check src/auth."]],
   editSystem: [[["src/a.js", "src/b.js"]]],
   outsideScope: [["src/other.js", ["src/a.js"]]],
   needsParentApproval: [[".git/config", "Protected."]],
   invalidScope: [["../escape"]],
   omitted: [[123]],
-  report: [[{ role: "Audit", lane: "read", calls: 1, reason: "Stopped", rows: ["result"], total: 2, failed: 1, limited: 1, changed: "a.js" }]],
+  report: [[{ role: "Audit", lane: "read", calls: 1, worker: "w1", reason: "Stopped", rows: ["result"], total: 2, failed: 1, limited: 1, changed: "a.js" }]],
   observed: [[{ name: "read_file", observed: { path: "a.js", start: 1, end: 2, total: 5, partial: true, clipped: true } }],
     [{ name: "search", summary: "hits", failed: true, observed: { incomplete: true, resultCut: true } }]],
   cappedNote: [[12]],
@@ -80,6 +83,12 @@ function everything() {
     withScratch: systemPrompt({ workspace: "C:\\work", scratchFolder: "C:\\Scratch\\c1" }),
     readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
     tools: toolDefinitions(),
+    testTool: TESTS, testSystem: testSystem(systemPrompt({ workspace: "fixture" })),
+    testReports: [
+      TESTS.report({ issue: "", code: 0, passed: 2, failed: 0, skipped: 1, todo: 1, cancelled: 0, ok: true, complete: true, excerpt: "", clipped: false }),
+      TESTS.report({ issue: "", code: 1, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 0, ok: false, complete: true, excerpt: "FAIL", clipped: true }),
+      TESTS.report({ issue: "", code: null, passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0, ok: false, complete: false, excerpt: "", clipped: false }),
+    ],
     readOnlyTools: toolDefinitions(true),
     noDelegateTools: toolDefinitions(false, true, true, false),
     noDelegateSystem: systemPrompt({ workspace: "C:\\work", allowDelegate: false, subagentPrompt: SUBAGENT.readSystem }),

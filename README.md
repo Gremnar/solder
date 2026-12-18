@@ -1,6 +1,6 @@
 # Solder
 
-**A lean coding agent beside your editor.** Solder sits in VS Code's side bar and reads, searches and edits the code in your workspace. It talks to any OpenAI-compatible Chat Completions endpoint, such as your company's gateway or a server on your own PC, and to nothing else. Models with tool calling and models without it both work; Solder only needs to know which is which (see [Tool models and Assist models](#tool-models-and-assist-models)).
+**A lean coding agent beside your editor.** Solder sits in VS Code's side bar and reads, searches and edits the code in your workspace. It sends model requests only to the OpenAI-compatible Chat Completions endpoint you configure, such as your company's gateway or a server on your own PC. Models with tool calling and models without it both work; Solder only needs to know which is which (see [Tool models and Assist models](#tool-models-and-assist-models)).
 
 <p><img src="media/screenshots/finished-chat.png" width="380" alt="A finished chat: the steps Solder ran, Review and Undo on its edit, and its answer"></p>
 
@@ -13,7 +13,7 @@
 | **What it is** | A model the endpoint serves with tool calling (OpenAI-style function calling) | A model the endpoint serves for chat only, without tool calling |
 | **What Solder sends** | A system prompt, your messages, and its tools in the request's `tools` array | Your messages only: no `tools` array and no system prompt. Solder's tools and instructions are described in plain words inside your message |
 | **How it asks for a tool** | A native tool call in its reply (`tool_calls`) | A short request it writes as text in its reply, which Solder reads and runs |
-| **Can it use Solder's tools?** | Yes | **Yes, all of them.** Approvals, Review, Undo, read-only mode, skills and docs work exactly the same |
+| **Which tools can it use?** | Workspace tools, plus optional worker delegation, visual inspection and approved Node.js tests | Workspace tools, including search and edits. Approvals, Review, Undo, read-only mode, skills and docs also work. |
 | **Each step** | Faster; takes a thinking level | A few seconds slower; no thinking level |
 | **Typical** | Most OpenAI-compatible APIs, and local servers with function calling turned on | Models a gateway offers for chat without tool calling; some gateways don't count them against a daily allowance |
 
@@ -103,6 +103,7 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
   - **/compact** summarises the chat now to save tokens; add what matters most, as in `/compact the API names`;
   - **/rename**, **/model** and **/effort** change this chat's name, model or effort, as in `/effort high`;
   - **/review** reviews what's changed since the last commit;
+  - **/direct** keeps one task and any Resume with the main model. Try `/direct Rename total to cents in the four examples`. Regular tools and approvals still apply. The next new task can use workers again. Solder favors direct work for routine edits and repeated checks across files. Separate investigations can use parallel workers to keep detailed findings out of the main chat. Workers can cost more, especially when the main chat can reuse cached input. Switching the available tools can reduce prompt cache savings in a long chat.
   - **/coordinate** shares your task, a contract and the assignments with 2–3 Tool editors for substantial independent work across 4–12 files. Give the requirements in the command. Use a writable Tool chat with delegation enabled and no images. The request and shared context, including selections and attachments, must fit in 6,000 characters after JSON encoding. Small changes can stay direct. Editors can cost extra. Use `/coordinate --review <task>` to allow **one additional billed Tool request** to check their combined saved edits without tools. Expand the last editor step for gaps and findings. The check covers that batch at save time. Check later fixes separately. Resume never starts another group or review for this command.
     - Keep the request and attached context short. Above 6,000 encoded characters Solder restores the command before sending. The review uses excerpts from saved changes. Solder saves the reviewer's reply in the chat, including any code it quotes.
   - **/skill** saves how this chat's task was done as a skill, for next time; add what it's for to have one written from that, as in `/skill how we name branches` (see [Skills](#skills));
@@ -119,6 +120,18 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 
 <p><img src="media/screenshots/slash-commands.png" width="380" alt="Typing / in the box: the list of slash commands"> <img src="media/screenshots/chats-menu.png" width="380" alt="The chats list, grouped by project and then by age with pinned chats first, and the right-click menu on a chat"></p>
 
+## Following up across files
+
+When delegation is enabled, the Tool model can start workers immediately for independent jobs. Keep iterating in the same chat. For example, ask Solder to trace and fix a pricing rule and a separate notification bug. On the next pass, changing two known prices can be quicker for the main model to handle directly. If the follow-up needs the pricing investigation again, the main model can bring back just that worker. You never need to copy a worker ID.
+
+Solder asks the model to reconsider each follow-up. It should do routine work itself when the chat or one batch of reads and edits is enough. It should resume a worker when recovering that worker’s context would take several steps. A request to use parallel workers on the first pass applies to that pass. Ask for them on every pass if you want continued parallel work. These choices are up to the model. The files, permission and scope checks still apply.
+
+The main model gets a short list of eligible workers with their assignments, files and edit boundaries. A returning worker keeps its own conversation. It must have a fresh grant for the paths it will edit, within its original scope. Regular approvals, Review and Undo still apply. Use `/direct` to keep a task with the main model.
+
+- Same chat and VS Code window only. Solder keeps up to six recent Tool workers per chat and 24 per window in memory. They expire after two hours of inactivity or when the extension reloads. A fork starts without them.
+- Solder retires a worker if you remove one of its earlier assignments or undo its changes. Unsaved edits, changes to its files, compaction, a different connection or model, or new instructions can also prevent reuse. A search alone cannot establish current file contents. Assist workers and `/coordinate` editors start fresh. Turns sharing project notes or inspection frames keep worker histories separate.
+- The provider may discount repeated input. A long worker history can also cost more to resend. **Copy diagnostics** shows recorded Tool worker runs, resumptions, input tokens and reported cache hits. Those tokens already count toward the chat total.
+
 ## Inspecting a saved page
 
 For text alone, select a passage in Live Preview and choose **Add preview selection to Solder draft**. In Static Preview, use **Add selection to draft** for a marked area, a passage from **Page text** or both. The status says when text is included. Close **Page text** to leave the passage out. Review the chip before sending.
@@ -131,7 +144,7 @@ Use UTF-8 files up to 512 KB under a trusted local workspace or this chat's scra
 
 ## What it can do
 
-Solder has ten tools, and no shell. It never runs commands: when something needs building or testing, it says what to run, and you run it.
+Solder reads and edits code through dedicated tools. It can also run selected Node.js tests with your approval. Builds, apps, and other commands stay in your terminal.
 
 | Tool | What it does |
 |---|---|
@@ -144,6 +157,21 @@ Solder has ten tools, and no shell. It never runs commands: when something needs
 | `move_item` | Moves, renames or copies a file or folder, creating any folders it needs. It never overwrites, and lists the lines that still use the old path so they get fixed. It can be undone. |
 | `remove_item` | Deletes a file or folder, after asking. It can be undone. |
 | `problems` | Lists the errors and warnings VS Code shows. |
+| `run_tests` | Runs named Node.js tests in the working folder or the chat scratch folder. Off by default. |
+
+### Run selected tests
+
+In a trusted local workspace, set **Solder › Node Test Runner** (`solder.nodeTestRunner`) in your user settings to the full path of a trusted Node.js 24 or newer executable outside your projects. Use a Tool chat with changes enabled. Clear the setting to turn the runner off. Solder runs tests directly with Node, without a shell or package scripts. Your organization can disable it with [AllowTestRuns](docs/POLICY.md).
+
+Try asking **“Run `calc/add.test.cjs`, fix the addition bug if the test fails, then run the same file again.”**
+
+1. Check the working folder and command on the approval card. Review the named tests and their imports, including any code Solder wrote. **Run tests** approves one run. **Copy command** copies the command for manual use in that folder. On Windows, paste it into PowerShell. **Decline** leaves the tests unrun and stops further requests for the task.
+2. To allow repeats, tick the box before approving. The exception applies to this command in this chat and window until reload. A different test list, changed test contents or a different folder needs approval. Imported code can change between runs, which lets Solder fix the implementation and check it again. Use **Forget** to clear the chat's exceptions. If you select another chat, a new request waits for you to return and approve it. Hiding the sidebar with the same chat selected leaves repeat permission active.
+3. Expand the step to see the command, folder and counts. Solder can use a failure to revise the code and request a rerun. **Stop** interrupts a running check. Review and Undo cover Solder's edits. They cannot reverse effects of running code.
+
+Choose up to eight saved files such as `unit/price.test.js` or `sum.spec.mjs` for Node's built-in test runner. Each run uses one folder and one process. Scratch tests should be self-contained. Node gets permission to read that folder, with no grants for writes or child processes. Only run code you trust. These restrictions and the scratch folder provide no security isolation. Successful runs return counts. Failed or incomplete runs can send up to 4,800 characters of output to the model. See [Security](SECURITY.md).
+
+For other test frameworks, read-only work or a disabled runner, ask Solder to write or show the test, give you a command to copy and mark the result **unrun**. You can attach the terminal output to continue.
 
 ## Your docs
 
@@ -190,7 +218,7 @@ A skill is your instructions for a kind of task: how you write PowerShell script
 - **Saving one from a chat:** after a task you'll do again, type **/skill**. Solder writes up how the task was done as a skill, and asks before it saves the file. `/skill` followed by what it's for (`/skill how we name branches: feature/<ticket>-<slug>`) writes one from that instead. You can also just ask in your own words.
 - **The rules:**
   - one `.md` file per skill, directly in a skills folder (subfolders aren't read);
-  - no scripts or other files: Solder doesn't run anything, so a skill is instructions only;
+  - skills contain instructions only. Solder never runs scripts from a skill.
   - keep each to a page or two: the model reads up to 20,000 characters of one, and at most 50 skills are offered.
 - **How the model uses them:** it sees one line per skill (its name, file and when to use it). Before a task one covers, it reads that skill, and the skill then stays in the chat for the rest of the task, even when older results are cut. Reading your skills folders never needs your approval; changing a skill does. A file with no "When to use" line isn't offered to the model (so a README in the same folder isn't mistaken for a skill), and Settings says so.
 - **For organizations:** the `SkillsFolders` policy gives everyone the same skills, from a share if you like; `AllowUserSkills` lets users add folders of their own beside them. See the [admin guide](docs/POLICY.md).
@@ -291,7 +319,7 @@ The API key is set with **Solder: Set API key**, or in the guided setup. It's ne
 
 ## Privacy
 
-- **Network:** Solder contacts only the endpoint you set. There's no telemetry, no update check and no other network call, and the panel loads nothing from the internet. **⋯ → Send feedback…** opens your own email app, addressed to support (or to your organization's own address, when it sets one), with only the Solder and VS Code versions filled in.
+- **Network.** Solder sends model requests only to the endpoint you set. It has no telemetry or update check, and the panel loads nothing from the internet. Tests you approve and code they import can make network requests of their own. **⋯ → Send feedback…** opens your own email app, addressed to support (or to your organization's own address, when it sets one), with only the Solder and VS Code versions filled in.
 - **Your key:** kept in VS Code's secret storage, and sent only to the gateway it was saved for. Change the gateway's address and Solder asks for that gateway's key.
 - **Your chats and the docs index:** stay on your PC, in VS Code's storage for Solder.
 - **A project's rules, skills and skill switches:** are in the project's own folder, so they go wherever you copy it. Its chats don't.

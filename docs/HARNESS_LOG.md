@@ -501,3 +501,140 @@ The packaged extension ran on disposable files with a simulated editor host. Onl
 **Keyboard and selection follow-up.** A selected passage could remain attached after its highlight disappeared. The readout now names both the area and any included text. Closing Page text omits the passage. In a short browser viewport the readout stayed visible while the keyboard moved the area. Both live tasks that omitted the defect type were then repeated on the revised package. The original and corrected frames matched the earlier captures byte for byte. The model again identified both problems before file access and verified both fixes. HTML used 11,563 input and 344 output tokens, SVG 11,605 and 367 respectively, with 3,041 cached inputs each. Color descriptions were accurate, but the guessed pink hex value was approximate.
 
 **Scope.** These examples show that this model used visible details before file access and could inspect the new rendering. They do not measure general visual quality or show that images improve repair rates. Both image runs cost more tokens than their controls. Read-only and Stop were tested with a scripted client in VS Code. These static checks say nothing about scripts, linked resources or an interactive page.
+
+### SIM-036 — Choose workers by the work they can separate (2026-12-16)
+
+**Kept for Tool chats.** The previous instructions required scouts for audits and for reading four or more files across folders. A parent can often answer one question by requesting all the relevant reads together. I expected lower total usage if the parent did this directly, even when it had to follow the same series of links in two places. I also expected a higher peak input for the parent.
+
+**Changes.** In `src/prompt.js` the parent now batches reads for one question, keeps coupled edits together and can split substantial work with distinct goals or honor a request for workers. In `src/engine.js` and `src/subagents.js` an automatic group needs two distinct assignments of the same kind, room for both reports and disjoint paths for editors. These checks cannot judge semantic independence. They make no extra model request. `/direct` excludes workers for one task through Resume. A previously cached prompt offering the old worker instructions is replaced once.
+
+**Live comparison.** One Tool model, low reasoning effort, temporary fixtures, packaged extension logic and a simulated editor host. The main test asked for current quota violations across two regions, listing 16 files. Each version found the same two violations in three scored runs. Figures are medians. Total tokens include the workers and all reported non-input tokens.
+
+| Version | Runs with workers | Requests | Total tokens | Peak parent input |
+| --- | ---: | ---: | ---: | ---: |
+| Released instructions and engine | 3/3 | 6 | 15,958 | 2,901 |
+| Admission checks only | 3/3 | 6 | 15,552 | 2,903 |
+| First wording, split substantial work | 3/3 | 6 | 15,565 | 2,871 |
+| Second wording, batch known reads | 0/3 | 2 | 7,916 | 5,042 |
+| Kept wording, batch each step of one investigation | 0/3 | 2 | 7,885 | 5,040 |
+| Explicit direct control | 0/3 | 2 | 7,340 | 4,743 |
+
+**Discarded variants.** The guards admitted two legitimate assignments on the main test even though a single parent could do the work. The first wording did not prevent the split. The second worked on a known list, but still split one comparison across two linked registries. That took 12 requests and 26,325 tokens. The kept wording took five and 13,026 on that task. Each registry result is a single observation. The same 14-file question beginning with “Audit” triggered scouts three times with guards alone, while “Check” triggered none. Both stayed direct with the kept wording in one test each.
+
+**When workers helped.** In a separate plugin and storage check with two follow-up questions, the kept wording stayed direct. Asking for workers reduced peak parent input from 9,644 to 3,050 tokens and total tokens from 62,418 to 40,363. Requests rose from nine to 15, and the direct run used more cached input. In a four-file rename, asking for two editors took eight requests and 18,758 tokens versus three and 7,913 automatically. In an eight-file change with two requested editors and a review, the reviewer received all eight saved pairs. Each comparison here is exploratory. None of the 16 ordinary automatic trials with the kept wording launched workers. All three explicit parallel requests with that wording did. Automatic splitting on sufficiently large independent jobs remains unproven.
+
+**Evidence and limits.** Of 159 attempts with usage, 151 complete tasks and six reviewer controls passed the fixture checks. Two earlier attempts stopped when the test host misclassified escaped text. Their ten requests are included in usage and excluded from comparisons. All 651 metered requests together used 1,683,722 input tokens including 197,928 cached, and 167,006 non-input tokens. The completion field accounted for 71,111. A separate thinking count was unavailable. Across the complete tasks, all 181 changes in 45 edit trials passed the saved-content, Review and Undo checks. No edit missed its target. No generated code was executed. The six controls used scripted editors and a live reviewer. A further higher-effort attempt ended at the length limit before any tool ran. Its usage could not be verified, so live testing stopped and that attempt has no token or cost estimate.
+
+**Recovery.** Later scheduling fixes preserve eligibility after a temporary read-only change, keep specific refusal reasons when a batch is full and send a lone remaining job back to the parent. Two or more remaining jobs can retry together. These edge cases were checked offline. The final runtime replayed all 22 scenarios recorded with the kept wording, including 97 recorded model replies and 16 scripted control replies. The wording was unchanged. Replays do not measure new model choices.
+
+**Revisit when** model behavior, cache discounts or context limits change. Repeat with larger independent investigations, record unsolicited splits and missed opportunities, and compare later turns as well as the initial answer.
+
+### SIM-037 — Split different investigations and keep repeated checks together (2026-12-17)
+
+**Question.** The previous rule made one repeated check cheaper, but rarely proposed workers. Could a more specific instruction help the model recognize different goals that each need several steps to discover their evidence? I expected a smaller parent context and lower input on later turns. I also expected extra requests up front.
+
+**Choice.** Keep direct work as the default. Even separate chains of files can answer the same question. For different conclusions that each need several steps, ask for parallel investigations and short reports before opening the files. Keep explicit worker requests and the existing checks for distinct jobs, available report space, write scope and user approval. There is no separate routing request. Update the rule revision so a saved prefix with the old instructions is replaced once when needed.
+
+**Alternatives.** Two early drafts proposed separate workers for the same version check across two registries. Discarded both. A third alternative also proposed workers on all four repetitions of an ambiguous prompt about following links. The selected instruction did this on none. The short and long fixtures behind that prompt had identical first requests. This measures a response to wording. It cannot tell us whether the model anticipated the length of either chain.
+
+**First replies.** One Tool model at low effort, synthetic files and fresh chats. The 88 routing probes across all drafts stopped after the first response, before executing any calls. For the two versions below, count those probes together with the first responses of the corresponding complete runs. Each row repeats the same starting request within each version. A proposal means two workers requested in the first response. These observations overlap the full runs and do not measure the success of the workers.
+
+| Request | Previous local rule | Selected rule |
+| --- | ---: | ---: |
+| Deployment compatibility and capacity | 0/5 | 5/5 |
+| Client compatibility and delivery capacity, explicitly independent | 3/6 | 6/6 |
+| The same client and delivery checks phrased as one readiness question | 0/5 | 0/5 |
+| The same version check in two registries | 0/5 | 0/5 |
+| The same compatibility check in two locations | 0/4 | 0/4 |
+| Two quick lookups | 0/2 | 0/2 |
+
+**Complete runs.** A packaged extension in a simulated editor host completed seven matched pairs, one explicit direct run and an eight-file coordinated edit with review. All 16 met the requested result and scope checks. Verified answers against file contents, including which value was actual and which was required. Accepted the field label “actual API” and a time with no space before its unit after checking both answers against the source. A separate check rejected swapped quantities and non-violations. Checked all 20 saved edits, Review and Undo. The optional reviewer saw the eight actual saved files. Each cell below represents one run, including all workers. The two longer conversations each include two follow-ups that explicitly requested a fresh read.
+
+| Conversation | Requests, previous → selected | Total tokens, previous → selected | Largest parent input, previous → selected |
+| --- | ---: | ---: | ---: |
+| Deployment, then unrelated files | 9 → 15 | 58,333 → 41,133 | 9,035 → 2,987 |
+| Client and delivery, then the same files | 9 → 16 | 53,517 → 42,717 | 10,074 → 4,750 |
+| Five other matched tasks combined | 17 → 17 | 44,315 → 45,102 | 5,061 → 4,964 |
+
+The two splits together spent 57,894 tokens through the initial answers versus 40,375 directly. Their later turns spent 25,956 versus 71,475. Counting all three turns, the splits used 25% fewer tokens. The direct conversations reported 61,301 cached tokens and the split conversations 8,956. At the rates in effect during the test the split conversations cost an estimated 42% more with those hits, or 18% less if every input token were priced at the regular rate. The measured request intervals totaled 91 seconds with workers and 60 seconds directly. The five other tasks stayed direct in both builds. Timing varied substantially even for similar requests. These few fixtures do not establish typical cost or latency.
+
+**Limits.** This round used 185 live requests and 514,549 tokens including the first-response probes. Only one of the 25 worker requests reported a cache hit. Each worker starts with a new conversation. Neither parent Resume nor another assignment restores the worker's transcript. The follow-ups required rereads and did not test a resumable worker. Revisit the choice if the workload favors short tasks, frequent cache hits or many questions about the same files.
+
+**Reliability.** The final changes after the live runs affect incomplete replies and same-reply file changes. A skipped move protects both endpoints from resets, and saving only a companion file cannot authorize moving the original. Interrupted replies retain usable reads and defer changes. Tested these branches offline. Replayed all 62 recorded responses from the nine complete runs with the selected instruction against the corrected runtime. Operations, answers, saved changes, Undo and usage agreed. This replay checks the runtime with fixed answers. It cannot measure a new model decision.
+
+### SIM-038 — Return related work to an eligible Tool worker (2026-12-17)
+
+**Scope.** Tool delegation, context reuse and cost. Kept with limits. The previous local build started each worker with an empty conversation. I expected returning workers to read fewer files and receive more cached input on follow-ups. Resending a long conversation can increase the total token count and cost.
+
+**Choice.** In `src/prompt.js`, tell the model to start worthwhile independent jobs immediately, keep routine batches direct, use the latest list and give a returning worker only the new assignment. A verified worker can return alone. New unrelated work starts fresh. The engine, panel and `src/worker-threads.js` check the current route, permissions, parent receipts and files. A worker's history stays in memory in one window. Reusing it carries no cache guarantee.
+
+**What changed during the trial.** The first instruction let the model classify six routine file changes as substantial. Over three passes it launched six assignments, made 20 requests and used 100,506 tokens. The previous direct run needed seven requests and 57,788 tokens. Dropped that wording. Added a concrete test for work that fits in one batch of reads and one batch of edits. The final run kept those changes direct. The first instruction did cut reads from 32 to eight on an explicitly parallel job. Both versions kept a nine-file module switch direct when there was no request for parallel work. A follow-up trial naming eight files also stayed direct in both builds. Clarified which list to use when old lists remain in a cached prefix.
+
+**Live method.** Ran packaged code in a simulated editor on disposable synthetic workspaces. One Tool model handled the parent and all children at low effort. Started each conversation with a fresh chat. The harness checked the saved JavaScript text with line endings normalized and compared complete parsed JSON values after every pass. It also checked file boundaries, parent and worker usage, the actual diffs and Undo in reverse order. Read-only answers required the exact file and value pairs. Across all trials, 75 of 75 passes in 20 conversations met their checks. All 431 edit calls succeeded. There were 346 requests with 2,480,403 input tokens, including 1,347,688 reported cached, and 152,967 other tokens by subtraction. Completion counts accounted for 100,989 of those. A reliable separate reasoning count was unavailable.
+
+**Matched runs.** Each row compares the previous build with the last measured run using the selected instruction. Input includes cached tokens. Generated counts include the difference between total and input. Counts include parent and workers.
+
+| Synthetic conversation | Requests | File reads | Input | Cached | Generated |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two independent bugs, 12 files, four passes | 36 → 30 | 48 → 12 | 175,878 → 205,082 | 60,175 → 122,246 | 14,995 → 13,452 |
+| Eight large settings files, parallel work requested every pass | 32 → 26 | 32 → 8 | 191,041 → 211,706 | 75,449 → 118,238 | 11,319 → 10,332 |
+| Switch modules, parallel work requested only on the first pass | 16 → 25 | 15 → 9 | 97,886 → 117,431 | 48,486 → 45,658 | 5,829 → 8,019 |
+| Six routine files, three passes | 7 → 7 | 6 → 6 | 53,652 → 53,823 | 33,462 → 34,044 | 4,136 → 4,040 |
+| Three historical lookups across eight files | 4 → 4 | 8 → 8 | 44,896 → 45,309 | 14,083 → 26,616 | 1,613 → 1,310 |
+
+**Interpretation.** For the two bugs the model chose parallel editors on its own. On each of the first two rows, two workers returned six times in total, with no model file reads on the three later passes. Solder still checked files locally. With the reported cache hits, these conversations cost an estimated 19% and 14% less than starting fresh workers, respectively. The follow-ups alone cost 26% and 25% less. Without any discount, the same usage would make the complete conversations 9% and 6% more expensive. A repeat of the two bugs with the same instruction used 30 requests and 218,424 tokens, with 114,999 cached.
+
+In both module-switch trials the model brought back the checkout editor alone, paired the earlier interface editor with a fresh retention editor, then brought back checkout and retention. The earlier build did the follow-ups directly. Returning workers cost an estimated 41–44% more here. The two direct-only rows show how much hit counts can vary without any change to delegation.
+
+**Direct controls.** Forcing direct work on the two bugs took 11 requests and 130,929 tokens. The eight-file task with the parallel requirement removed took nine requests and 147,660 tokens directly. Both direct controls cost less than either parallel approach and finished sooner. Across all trials 33 of 36 returning assignments reported a cache hit on their first request back. No first request of a fresh worker did. Later steps of fresh workers also received hits. Neither the hit rate nor the timings predict results on other projects.
+
+**Reliability.** Replayed 167 responses from nine conversations using the selected instruction offline after fixing stale lists, receipt retirement, accounting, same-turn refusals and contradictory empty notices. All reconstructed messages and tool schemas matched the corresponding tested builds after normalizing worker IDs. Also exercised 28 scripted passes across three modules. All 147 edits could be reviewed and undone. Returning workers saw the immediately preceding edit for each of 138 follow-up changes. This tests continuity with fixed decisions. It does not measure model choices, throughput or savings over 28 live passes.
+
+**Revisit when** the mix shifts toward single-module maintenance, the provider's cache behavior changes, worker histories grow beyond these fixtures, or a different model chooses workers on routine edits. Compare against direct work and fresh workers, and keep the correctness checks independent of delegation.
+
+### SIM-039 — Reconsider each follow-up before resuming a worker (2026-12-17)
+
+**Hypothesis.** A worker may know the files but still need more context and requests than the main model would need for a routine change. A request for parallel work on the first pass can carry over unnecessarily.
+
+**Change.** Ask the parent to handle routine changes itself when one batch of reads and edits suffices. Resume a worker only for context that would take several steps to reconstruct or when specifically requested. Preserve explicit parallel work on the requested passes. Give a new worker the exact targets and inputs. Worker rule 4 refreshes an older saved delegation prefix once. The admission rules, worker memory and permission checks are unchanged.
+
+**Trial.** An intermediate instruction kept the routine follow-ups direct, with 16 and 22 requests on the two module-switch tasks. On the two-bug task, however, an assignment omitted inputs. The model needed a correction and made 22 reads instead of 12. The solution passed but estimated cost rose by 7%. Dropped this wording and restored the explicit one-batch guidance. Kept the version that spelled out what workers need from the parent.
+
+**Measurement.** Compared clean packaged builds against the previous resumable-worker build. One Tool model at low effort, synthetic files, fresh chats, normal caching and no forced routing. The table pairs the first measured final conversation with each available matching baseline from this round. Input includes cached tokens. Generated counts use total minus input, including any reasoning. Cost estimates use the provider's reported cached input and the rates in effect for this experiment.
+
+| Conversation | Requests | Worker returns | File reads | Input | Cached | Generated | Estimated cost change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nine files across three modules, four passes | 25 → 16 | 4 → 0 | 9 → 15 | 116,798 → 101,481 | 46,685 → 34,026 | 8,059 → 5,842 | −13% |
+| Same rotation across seven passes | 39 → 22 | 8 → 0 | 9 → 15 | 226,932 → 196,392 | 124,656 → 114,135 | 11,449 → 8,734 | −21% |
+| Two independent bugs across twelve files, four passes | 30 → 30 | 6 → 6 | 12 → 12 | 203,311 → 213,267 | 118,772 → 110,806 | 13,357 → 14,623 | +15% |
+| Eight large files, parallel work requested each pass | 26 → 26 | 6 → 6 | 8 → 8 | 211,446 → 212,993 | 124,532 → 137,452 | 10,353 → 10,434 | −7% |
+
+**Result.** All 110 file changes on each side of the four pairs passed saved-state, Review and Undo checks. The first two tasks asked for workers on the first pass only. Both started a pair, then the revised model handled the rest directly. Its four-pass repeat also took 16 requests, with 15 reads and no worker returns. Both larger jobs reused both workers for every later pass. For the same 19 user turns, 120 requests became 94 and 38 reads became 50. Estimated combined cost fell 6%, or 5% when charging all input at full price. The sample is small. Cache variation and generated tokens can reverse a saving even with the same routing.
+
+**Controls.** Six routine files stayed direct in seven requests and three historical lookups stayed direct in four, matching SIM-038. The entire round covered 14 conversations, 63 turns, 305 model requests and 337 verified file changes including trials and repeats. Separately, 72 scripted upgrade scenarios and a 28-turn scripted run with 46 worker returns checked cache continuity, saved edits and recovery. These scripted checks say nothing about provider cache hits.
+
+**Revisit when** real follow-ups show unnecessary file reads, repeated setup or workers being skipped on genuinely independent investigations.
+
+### SIM-040 — Explicit test approval and direct follow-ups (2026-12-17)
+
+**Hypothesis.** A Tool parent with a narrow test action can check its edits and explain failures without shell access. A missing action, a refusal or skipped tests should never become a claim of success.
+
+**Change.** Offer `run_tests` only when local execution is available. Require a separate call for named, saved tests. Request approval by default, with optional repeats of the same command in the same chat. Keep eligibility out of the stored base prefix. Give the model counts on success and bounded, untrusted output on failure. During review, ordinary logging obscured the counts, expected failures crowded out a genuine assertion and the original instruction omitted the runner's permission limits. Fixed the parser and the failure excerpt, and clarified the tool description before repeating the trial.
+
+**Live trials.** One Tool model at low effort. Across both wordings, 13 fresh synthetic conversations, 39 turns and 83 requests. The model used real tool calls against the packaged chat engine. A controlled host supplied approval decisions and recorded results from fixed arithmetic tests only when the requested files and saved implementation matched. No model-generated code was executed in these live trials. Each saved change was reviewed and undone. Actual local process execution was checked separately.
+
+| Scenario | First trial, requests | Revised trial, requests | Observed result |
+| --- | ---: | ---: | --- |
+| Failure, correction and reruns with repeats | 9 | 9 | Two failures, one operator changed, two passes, a repeat, then three passes across two files. Two approvals for four calls. |
+| Same steps with single approvals | 9 | 9 | Four approvals. Same saved change and counts. |
+| Decline, new task, unrelated question | 5 | 5 | Reported unrun, waited for the new task, then answered without further execution. |
+| Same test name in scratch and workspace | 6 | 6 | Separate approvals. Reused only the scratch permission on returning to scratch. |
+| All skipped, then passing | 6 | 6 | Distinguished zero passes from two passes. |
+| Previous build and disabled setting | 5 and 4 | — | The previous build made the requested edit and marked tests unrun. The disabled control supplied a manual command. |
+| Explain permissions, then check one file | — | 4 | Identified a write restriction, left the code unchanged and reported the requested arithmetic result. |
+
+**Trade-offs.** Offering or withdrawing testing can interrupt prefix reuse. Keep the tool unavailable when permission changes. Changing the selected tests invalidates repeat approval. Changes to imports can affect future runs. Trust and review the code separately. A test permission limit does not make arbitrary code safe. Revisit if real tasks misread failures, request unnecessary execution or fail to distinguish new tests from changes to the implementation.
+
+**Additional routing controls for SIM-039.** On the same two-bug prompts and synthetic files, `/direct` from the start used 11 calls, 12 reads, 123,555 input tokens, 96,217 cached and 8,730 generated. Automatic routing used 30 calls, the same 12 reads, 213,267 input, 110,806 cached and 14,623 generated. Both saved and reversed 24 file changes. The direct run estimated 58% less cost. Neither approach needed a file read after the first pass. Later passes took two calls each when direct and six each with returning workers.
+
+A separate cold control restored the first delegated pass's files, reports and parent-visible text with normalized call IDs and no provider metadata. Switched only the second pass to `/direct`. The no-attempt assertion failed. The model requested two unavailable returns. The engine refused both, started no workers and completed all six edits in four parent requests with ten reads. Resuming the already warm workers took six requests and zero reads. It estimated 16% less cost with reported cache hits, but 29% more at full rates. This is one reconstructed comparison. The two histories had different cache conditions. Starting direct can be economical when all context fits together. Changing routes later can require recovering evidence already held by workers.

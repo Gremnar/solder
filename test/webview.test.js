@@ -315,6 +315,8 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   /** @type {any[]} */
   const posted = [];
   let clickSend = () => {};
+  let clickDocument = (/** @type {any} */ _e) => {};
+  doc.addEventListener = (/** @type {string} */ name, /** @type {any} */ fn) => { if (name === "click") clickDocument = fn; };
   let savedDraft = /** @type {any} */ ({});
   doc.getElementById("send").addEventListener = (/** @type {string} */ type, /** @type {()=>void} */ fn) => { if (type === "click") clickSend = fn; };
   const sandbox = /** @type {any} */ ({
@@ -361,6 +363,29 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.equal(elements.get("model-tag").textContent, "", "urgent state applied immediately");
   assert.equal(elements.get("model-tag").classList.contains("hidden"), true);
 
+  // Exercise the actual document selector as well as the IPC handlers. Forget must be reachable.
+  onMessage({ data: baseState({ testGrants: 1, approvals: [{ id: "t1", label: "Workspace tests", command: "node <test>",
+    reason: "Ask", cwd: "one & two", chatId: "c1" }] }) });
+  const box = elements.get("approvals").innerHTML;
+  assert.match(box, /data-forget-tests="c1"/);
+  assert.match(box, /data-repeat-test>/);
+  assert.doesNotMatch(box, /data-repeat-test checked|<test>/);
+  assert.match(box, /node &lt;test&gt;/);
+  assert.match(box, /one &amp; two/);
+  for (const [data, value, selector] of [["forgetTests", "c1", "[data-forget-tests]"], ["decide", "allow", "[data-decide]"]]) {
+    const target = /** @type {any} */ (makeEl());
+    target.dataset = { [data]: value };
+    target.closest = (/** @type {string} */ s) => s.split(",").includes(selector) ? target
+      : s === ".approval" ? { dataset: { id: "t1", chat: "c1" }, querySelector: () => ({ checked: true }) } : null;
+    clickDocument({ target });
+    assert.equal(posted.at(-1).type, data);
+    assert.equal(posted.at(-1).chatId, "c1");
+    if (data === "decide") {
+      assert.equal(posted.at(-1).id, "t1");
+      assert.equal(posted.at(-1).remember, true);
+    }
+  }
+
   // Urgent state with an error also flushes an active fade-in immediately.
   onMessage({ data: { type: "live", text: "Partial reply before error." } });
   assert.ok(revealTimers.size > 0, "fade-in timer active again");
@@ -381,7 +406,7 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   assert.equal(elements.get("composer-shell").classList.contains("has-bar"), true);
 
   assert.ok(!posted.some(m => m.type === "send"));
-  for (const text of ["  my message  ", "/coordinate align", "/plan labels", "/review fork"]) {
+  for (const text of ["  my message  ", "/direct align", "/coordinate align", "/plan labels", "/review fork"]) {
     onMessage({ data: baseState({ busy: false, composer: "displayed" }) });
     onMessage({ data: { type: "editor", file: "active.js", selection: "2", version: "lines" } });
     elements.get("input").value = text;

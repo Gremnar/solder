@@ -1545,13 +1545,18 @@
 
   function renderComposer() {
     // approvals (announced through the status region, not as alerts)
-    const approvals = state.approvals.map((/** @type {any} */ a) => `<div class="approval" data-id="${escape(a.id)}" data-chat="${escape(a.chatId || state.chat.id)}" data-enter="a:${escape(a.id)}" role="region" aria-label="Approval needed">` +
+    const testStrip = state.testGrants ? `<div class="test-grants"><span>${ICONS.shield} ${Number(state.testGrants)} test command${state.testGrants === 1 ? "" : "s"} allowed in this chat</span>` +
+      `<button class="link-button" data-forget-tests="${escape(state.chat.id)}" title="Ask again before each test run">Forget</button></div>` : "";
+    const approvals = testStrip + state.approvals.map((/** @type {any} */ a) => `<div class="approval" data-id="${escape(a.id)}" data-chat="${escape(a.chatId || state.chat.id)}" data-enter="a:${escape(a.id)}" role="region" aria-label="Approval needed">` +
       `<div class="what" id="ap-what-${escape(a.id)}">${ICONS.shield}<span>${escape(a.label)}</span></div><div class="why" id="ap-why-${escape(a.id)}">${escape(a.reason)}</div>` +
       (a.content ? `<pre><code>${escape(a.content)}</code></pre>` : "") +
       (a.removed !== undefined ? `<pre class="change" aria-label="The text taken out, then the text put in"><code>${changeLines(a.removed, a.added)}${a.cut ? `\n<span class="grey">… (the start of each: Show diff has all of it)</span>` : ""}</code></pre>` : "") +
-      `<input type="text" aria-label="Note for the model" placeholder="A note for the model (optional)"><div class="buttons">` +
-      `<button class="allow" data-decide="allow" aria-describedby="ap-what-${escape(a.id)} ap-why-${escape(a.id)}">Allow</button>` +
+      (a.command ? `<div class="test-command" id="ap-test-${escape(a.id)}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><code dir="ltr" data-test-command>${escape(a.command)}</code></div>` +
+        `<label class="test-repeat"><input type="checkbox" data-repeat-test>Allow this command again in this chat until reload. Test changes require approval again. Imported code may change.</label>` :
+        `<input type="text" aria-label="Note for the model" placeholder="A note for the model (optional)">`) +
+      `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="ap-what-${escape(a.id)} ap-why-${escape(a.id)}${a.command ? ` ap-test-${escape(a.id)}` : ""}">${a.command ? "Run tests" : "Allow"}</button>` +
       `<button data-decide="decline" aria-describedby="ap-what-${escape(a.id)}">Decline</button>` +
+      (a.command ? `<button class="show" data-copy-test title="Copy the command for manual use in the working folder. This does not approve or run it.">Copy command</button>` : "") +
       (a.diff ? `<button class="show" data-preview="${escape(a.id)}" title="Open the file as it is beside the file as this change would leave it. Nothing is changed by looking.">Show diff</button>` : "") +
       `</div></div>`).join("");
     if (approvals !== shownApprovals) { // only when they change: a note you're typing stays put
@@ -2974,6 +2979,7 @@
     { name: "model", hint: "name", about: "Switch this chat's model" },
     { name: "effort", hint: "low, medium, high or xhigh", about: "How hard this chat thinks" },
     { name: "plan", hint: "task", about: "Plan read-only before editing (keeps prompt cache warm)" },
+    { name: "direct", hint: "task", about: "Do this task without subagents, including on Resume" },
     { name: "coordinate", hint: "[--review] task", about: "Share a plan for 4+ files. --review adds one billed Tool check" },
     { name: "review", hint: "[fork] [base]", about: "Review uncommitted changes, a base ref, or in a warm fork" },
     { name: "skill", hint: "what it's for", about: "Save how this was done as a skill, for next time" },
@@ -3031,7 +3037,7 @@
   function runCommand(name, arg) {
     if (name === "help") { clearBox(); vscode.postMessage({ type: "guide" }); return; }
     if (name === "model" && !arg) { clearBox(); if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (["plan", "review", "skill", "coordinate", "new", "fork"].includes(name)) stickToBottom = true;
+    if (["plan", "review", "skill", "direct", "coordinate", "new", "fork"].includes(name)) stickToBottom = true;
     submitDraft({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
   }
   function clearBox() {
@@ -3259,7 +3265,7 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
@@ -3349,10 +3355,19 @@
     else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
     else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
     else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer), chatId: state.chat.id });
-    else if (d.decide) {
+    else if (d.forgetTests) vscode.postMessage({ type: "forgetTests", chatId: d.forgetTests });
+    else if (d.copyTest !== undefined) {
+      const cmd = el.closest(".approval")?.querySelector("[data-test-command]")?.textContent;
+      if (cmd) navigator.clipboard.writeText(cmd).then(() => {
+        announce("Test command copied");
+        el.textContent = "Copied";
+        setTimeout(() => { el.textContent = "Copy command"; }, 1200);
+      }, () => announce("Select the command to copy it."));
+    } else if (d.decide) {
       const card = /** @type {HTMLElement} */ (el.closest(".approval"));
-      const note = /** @type {HTMLInputElement} */ (card.querySelector("input")).value;
-      vscode.postMessage({ type: "decide", id: card.dataset.id, chatId: card.dataset.chat || state.chat.id, decision: d.decide, note });
+      const repeat = /** @type {HTMLInputElement | null} */ (card.querySelector("[data-repeat-test]"));
+      const data = repeat ? { remember: repeat.checked } : { note: /** @type {HTMLInputElement} */ (card.querySelector("input")).value };
+      vscode.postMessage({ type: "decide", id: card.dataset.id, chatId: card.dataset.chat || state.chat.id, decision: d.decide, ...data });
     } else if (d.step) {
       if (open.has(d.step)) {
         open.delete(d.step);

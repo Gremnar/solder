@@ -2,7 +2,7 @@
 "use strict";
 /**
  * The engine, step 2: the Tool lane's cue to make independent changes together after a multi-file read; a change refused
- * before it ran stops what was built on it; an Assist reply cut off partway runs the requests that arrived whole; a
+ * before it ran stops what was built on it; an Assist reply cut off partway keeps complete reads; a
  * reply cut at the output limit is marked incomplete and ends with Resume.
  */
 const test = require("node:test");
@@ -274,4 +274,23 @@ test("assist: an answer cut at the output limit is kept as incomplete and ends w
   await e.resume(chat);
   assert.match(client.sent[1].at(-1).content, /Please carry on from where you stopped\.$/);
   assert.equal(chat.messages.at(-1).content, "Carried on: done.");
+});
+
+test("Assist recovers a complete read but defers writes after a stream interruption", async () => {
+  const host = fakeHost();
+  const partial = request({ tool: "read_file", path: "a.js" })
+    + request({ tool: "write_file", path: "b.js", content: "partial change" })
+    + "\n\n```tool\n{";
+  const client = fakeClient([cutError(partial), "Review the result before changing anything."]);
+  const chat = Engine.newChat();
+  const events = [];
+  await engine(client, host, events, ASSIST_LANE).ask(chat, "Read a and update b");
+  assert.deepEqual(host.ran.map(([name]) => name), ["read_file"]);
+  const results = chat.messages.filter(m => m.role === "tool");
+  assert.equal(results.length, 2);
+  assert.equal(results[1].content, TEXTS.interrupted);
+  assert.equal(results[1].meta.failed, true);
+  assert.equal(client.sent.length, 2);
+  assert.ok(client.sent[1].at(-1).content.includes(TEXTS.interrupted));
+  assert.equal(events.some(e => e.type === "error"), false);
 });
