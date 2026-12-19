@@ -2252,6 +2252,8 @@ class WorkspaceTools {
     if (rules) return rules;
     const { start, length, replaced } = found;
     const shiftNote = found.note;
+    const next = text.slice(0, start) + replaced + text.slice(start + length);
+    keepsText(document, next);
     const before = this.baseline(file, hint);
     const backup = await this.backup(chat, file, text);
     const change = { path: file.full, shown: file.shown, backup, created: false, after: "", afterCode: "" };
@@ -2260,7 +2262,7 @@ class WorkspaceTools {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
       await applyTextEdit(edit, file);
-      return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change, ctx.checkAdmission);
+      return committedAs(document, file, await saveOrRevert(document, file, text, next, change, ctx.checkAdmission));
     }, text);
     if (uncertain) return uncertain;
     const removed = lineCount(old);
@@ -2350,6 +2352,7 @@ class WorkspaceTools {
       await freshen(open, file, ctx.signal);
       if (open.isDirty || hash(open.getText()) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
     }
+    if (open) keepsText(open, content);
     const backup = exists ? await this.backup(chat, file, previous) : "";
     // A new file had no problems before: every one it has is this change's.
     const before = this.baseline(file, hint, !exists);
@@ -2377,7 +2380,7 @@ class WorkspaceTools {
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
         edit.replace(open.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
         await applyTextEdit(edit, file);
-        return saveOrRevert(open, file, current, next, change, ctx.checkAdmission);
+        return committedAs(open, file, await saveOrRevert(open, file, current, next, change, ctx.checkAdmission));
       }
       fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
       return content;
@@ -3462,6 +3465,38 @@ async function applyTextEdit(edit, file) {
   const before = disk();
   if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
   if (disk() !== before) throw new ToolError(TEXTS.targetChanged);
+}
+
+/** The encoding VS Code keeps an open document in, when it's a legacy one (not UTF-8 or UTF-16), else "".
+ * @param {any} document */
+function legacyEncodingOf(document) {
+  const name = typeof document?.encoding === "string" ? document.encoding.toLowerCase() : "";
+  return name && !/^utf(?:8|16)/.test(name) ? name : "";
+}
+
+/** Refuse, before anything is backed up or changed, text an open Windows-1252 document can't save as it is: VS Code
+ * would write another character in its place and go on showing it. @param {any} document @param {string} text */
+function keepsText(document, text) {
+  if (legacyEncodingOf(document) === "windows1252" && encodeWindows1252(text) === null) throw new ToolError(RESULTS.legacyEncoding);
+}
+
+/**
+ * The saved text, once the bytes on disk read back as it in the document's legacy encoding: a character that encoding
+ * hasn't got is written as another, while the editor still shows it. Line endings and a byte-order mark aren't
+ * differences. A mismatch fails the commit, so the backup stays and the change is one to check.
+ * @param {any} document @param {any} file @param {string} saved @returns {Promise<string>}
+ */
+async function committedAs(document, file, saved) {
+  const encoding = legacyEncodingOf(document);
+  const api = /** @type {any} */ (vscode.workspace);
+  if (!encoding || (encoding !== "windows1252" && typeof api.decode !== "function")) return saved;
+  const raw = fs.readFileSync(file.full);
+  const lines = (/** @type {string} */ text) => text.replace(/\r\n?/g, "\n");
+  const want = encoding === "windows1252" ? encodeWindows1252(saved) : null;
+  const same = encoding === "windows1252" ? !!want && lines(want.toString("latin1")) === lines(raw.toString("latin1"))
+    : hash(await api.decode(raw, { encoding })) === hash(saved);
+  if (!same) throw new ToolError(TEXTS.targetChanged);
+  return saved;
 }
 
 /** Save, or put the editor back as it was and say so: never revert over concurrent user typing after applyEdit. */

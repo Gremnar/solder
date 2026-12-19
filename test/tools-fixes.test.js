@@ -80,7 +80,7 @@ const load = /** @type {any} */ (Module)._load;
   return request === "vscode" ? vscodeStub : load.call(this, request, ...rest);
 };
 const { WorkspaceTools, ToolError, planEdit, parseStatus, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, runGit } = require("../src/tools.js");
-const { RESULTS } = require("../src/prompt.js");
+const { RESULTS, TEXTS } = require("../src/prompt.js");
 const NUL = String.fromCharCode(0);
 
 /** A workspace in a new folder, with no documents open. */
@@ -1275,6 +1275,95 @@ test("closed legacy writes refuse an intervening save or newly opened editor", a
       assert.deepEqual(fs.readFileSync(full), open ? original : Buffer.from("USER"));
       if (open) assert.equal(docs[0].text, "unsaved");
     } finally { done(); }
+  }
+});
+
+/** An open document VS Code holds in a legacy encoding. Its save writes what that encoding keeps, "?" for the rest,
+ * as VS Code's own encoder does. @param {string} full @param {string} [encoding] @param {string} [text] */
+function openLegacy(full, encoding = "windows1252", text = undefined) {
+  const { encodeWindows1252 } = require("../src/docs.js");
+  const doc = openDoc(full, text ?? fs.readFileSync(full, "latin1"));
+  Object.assign(doc, {
+    encoding, eol: doc.text.includes("\r\n") ? 2 : 1,
+    async save() {
+      fs.writeFileSync(full, Buffer.concat(Array.from(doc.text, (ch) => encodeWindows1252(ch) ?? Buffer.from("?"))));
+      doc.isDirty = false;
+      return true;
+    },
+  });
+  return doc;
+}
+
+test("an open Windows-1252 document refuses text it can't keep, before anything changes, and keeps what it can", async () => {
+  for (const name of ["write_file", "edit_file"]) {
+    const { top, tools, backups, done } = workspace("legacy-open");
+    try {
+      const full = path.join(top, "single.txt");
+      const original = Buffer.from("caf\xe9\r\n", "latin1");
+      fs.writeFileSync(full, original);
+      const doc = openLegacy(full);
+      const change = (/** @type {string} */ value) => tools.run(name, name === "write_file" ? { path: "single.txt", content: value + "\r\n" }
+        : { path: "single.txt", old_text: doc.text.replace(/\r\n$/, ""), new_text: value }, { chat });
+      const bad = await change("snow \u2603");
+      assert.ok(bad.failed && !bad.change && bad.output.includes(RESULTS.legacyEncoding), name + ": " + bad.output);
+      assert.deepEqual(fs.readFileSync(full), original, name);
+      assert.equal(doc.text, "caf\xe9\r\n", name);
+      assert.equal(doc.isDirty, false, name);
+      assert.deepEqual(backups(), [], name);
+      const good = await change("cr\xe8me \u20ac");
+      assert.ok(good.change && !good.failed && !good.change.uncertain, name + ": " + good.output);
+      assert.deepEqual(fs.readFileSync(full), Buffer.from("cr\xe8me \x80\r\n", "latin1"), name);
+    } finally { done(); }
+  }
+});
+
+test("a file VS Code opens as Windows-1252 though its bytes are plain ASCII is checked by the editor's encoding", async () => {
+  const { top, tools, backups, done } = workspace("legacy-ascii");
+  try {
+    const full = path.join(top, "plain.txt");
+    fs.writeFileSync(full, "plain\n");
+    openLegacy(full, "windows1252");
+    const bad = await tools.run("write_file", { path: "plain.txt", content: "snow \u2603\n" }, { chat });
+    assert.ok(bad.failed && bad.output.includes(RESULTS.legacyEncoding), bad.output);
+    assert.equal(fs.readFileSync(full, "utf8"), "plain\n");
+    assert.deepEqual(backups(), []);
+    // UTF-8 and UTF-16 documents keep any text.
+    for (const encoding of ["utf8", "utf8bom", "utf16le"]) {
+      const doc = docs[0];
+      doc.encoding = encoding;
+      doc.save = async function () { fs.writeFileSync(full, this.text, "utf8"); this.isDirty = false; return true; };
+      const text = `snow \u2603 ${encoding}\n`;
+      const ok = await tools.run("write_file", { path: "plain.txt", content: text }, { chat });
+      assert.ok(ok.change && !ok.failed, encoding + ": " + ok.output);
+      assert.equal(fs.readFileSync(full, "utf8"), text);
+    }
+  } finally { done(); }
+});
+
+test("a save in a legacy encoding that changed the text is reported as one to check, with its backup kept", async () => {
+  const api = /** @type {any} */ (vscodeStub.workspace);
+  for (const name of ["write_file", "edit_file"]) {
+    const { top, tools, backups, done } = workspace("legacy-verify");
+    // Another legacy encoding, whose text VS Code reads back through its own decoder.
+    api.decode = async (/** @type {Uint8Array} */ bytes, /** @type {any} */ options) => {
+      assert.equal(options.encoding, "windows1250");
+      return Buffer.from(bytes).toString("latin1");
+    };
+    try {
+      const full = path.join(top, "other.txt");
+      fs.writeFileSync(full, "abc\r\n");
+      const doc = openLegacy(full, "windows1250");
+      const result = await tools.run(name, name === "write_file" ? { path: "other.txt", content: "snow \u2603\r\n" }
+        : { path: "other.txt", old_text: "abc", new_text: "snow \u2603" }, { chat });
+      assert.ok(result.failed && result.change?.uncertain && result.output.includes(TEXTS.recovered), name + ": " + result.output);
+      assert.equal(fs.readFileSync(full, "latin1"), "snow ?\r\n");
+      assert.equal(backups().length, 1, name);
+      // A save that kept every character, with the document's own line endings, is a plain success.
+      doc.text = fs.readFileSync(full, "latin1");
+      const fine = await tools.run(name, name === "write_file" ? { path: "other.txt", content: "fine\n" }
+        : { path: "other.txt", old_text: "snow ?", new_text: "fine" }, { chat });
+      assert.ok(fine.change && !fine.failed && !fine.change.uncertain, name + ": " + fine.output);
+    } finally { delete api.decode; done(); }
   }
 });
 
