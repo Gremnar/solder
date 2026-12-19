@@ -229,6 +229,35 @@ test("store: a same-stamp edit elsewhere is seen when the delete is confirmed ag
   assert.equal(a.remove("a1", { revision: again }), true);
 });
 
+test("store: a same-stamp edit elsewhere is seen when the chat's interrupted batch is filled in on confirming", { timeout: 5000 }, async () => {
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const id = "1".repeat(32);
+  const chat = { ...make(), messages: [{ role: "user", content: "first" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } }] }],
+    batchOwner: { pid: process.pid, id, guard: "lock" } };
+  fs.mkdirSync(path.join(top, "chats"), { recursive: true });
+  const file = path.join(top, "chats", "a1.json");
+  fs.writeFileSync(file, JSON.stringify(chat));
+  // Another window's batch is running when this window opens the chat (its marker can't be read as a database, so it
+  // isn't known to be abandoned), and this window has seen the file's stamp.
+  const marker = path.join(top, "chats", id + ".batch");
+  fs.writeFileSync(marker, "held ".repeat(40));
+  const a = new ChatStore(top);
+  const mine = a.load("a1");
+  assert.equal(mine.batchOwner?.id, id);
+  fs.utimesSync(file, PINNED, PINNED);
+  a.revision(mine);
+  // That window stops (its batch is never finished) after a same-size edit that leaves the stamp as it was.
+  fs.writeFileSync(file, JSON.stringify({ ...chat, messages: [{ role: "user", content: "other" }, chat.messages[1]] }));
+  fs.utimesSync(file, PINNED, PINNED);
+  fs.rmSync(marker);
+  const shown = a.revision(mine);
+  assert.equal(mine.messages[0].content, "other", "read again, not only filled in");
+  assert.equal(mine.messages.length, 3, "with the interrupted call's result");
+  assert.equal(mine.batchOwner, undefined);
+  assert.equal(a.remove("a1", { revision: shown }), true);
+});
+
 test("store: revision is null once the chat's file was deleted elsewhere", { timeout: 5000 }, async () => {
   const { a, b, mine } = await twoWindows();
   assert.equal(b.remove("a1"), true);

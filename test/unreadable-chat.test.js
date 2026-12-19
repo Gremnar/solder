@@ -120,6 +120,55 @@ test("a damaged chat another window writes properly while the question is open i
   assert.ok(dialogs.told.some((t) => /can be read again/.test(t)), JSON.stringify(dialogs.told));
 });
 
+test("a damaged chat whose file can't be read or locked when deleting isn't deleted, and says so", async (t) => {
+  for (const fault of ["read", "lock"]) {
+    dialogs.asked.length = 0;
+    dialogs.told.length = 0;
+    const { store, file } = await folder();
+    const { panel, cleaned } = panelOver(store);
+    const done = panel.chatAction("delete", "bad1");
+    await settle();
+    // Busy once the question is answered (a virus scanner or backup holding it, say).
+    const read = fs.readFileSync, open = fs.openSync;
+    const busy = () => { throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" }); };
+    const readMock = t.mock.method(fs, "readFileSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) =>
+      fault === "read" && p === file ? busy() : read(p, ...rest));
+    const openMock = t.mock.method(fs, "openSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) =>
+      fault === "lock" && p === file + ".lock" ? busy() : open(p, ...rest));
+    dialogs.asked[0].answer("Delete");
+    await done;
+    readMock.mock.restore();
+    openMock.mock.restore();
+    assert.ok(fs.existsSync(file), fault);
+    assert.ok(!fs.existsSync(file + ".lock"), fault);
+    assert.deepEqual(cleaned, [], fault);
+    assert.deepEqual(store.list().map((c) => c.id), ["bad1", "good1"], fault);
+    assert.ok(dialogs.told.some((m) => /couldn't delete the chat "chat bad1" \(EBUSY\)/.test(m)), JSON.stringify(dialogs.told));
+  }
+});
+
+test("a chat whose file can't be read when deleting isn't deleted, and says so", async (t) => {
+  dialogs.asked.length = 0;
+  dialogs.told.length = 0;
+  const { store } = await folder();
+  const { panel, cleaned } = panelOver(store);
+  const chat = store.load("good1");
+  const file = store.file("good1");
+  const asking = panel.askDelete(chat);
+  await settle();
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, "readFileSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+    if (p === file) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    return read(p, ...rest);
+  });
+  dialogs.asked[0].answer("Delete");
+  assert.equal(await asking, false);
+  mock.mock.restore();
+  assert.ok(fs.existsSync(file));
+  assert.deepEqual(cleaned, []);
+  assert.ok(dialogs.told.some((m) => /couldn't delete the chat "chat good1" \(EACCES\)/.test(m)), JSON.stringify(dialogs.told));
+});
+
 test("clicking the damaged chat says why it won't open and how to remove it", async () => {
   dialogs.asked.length = 0;
   dialogs.told.length = 0;

@@ -4159,13 +4159,26 @@ class SolderPanel {
         ? `The chat "${chat.title}" changed in another window while you were deciding. Delete it as it is now?`
         : `Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
       if (pick !== "Delete" || this.isChatBusy(chat.id)) return false;
-      const removed = this.store.remove(chat.id, { revision: shown });
+      const removed = this.removeChat(chat.id, chat.title, { revision: shown });
       if (removed === "changed") continue;
       if (removed === false) vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
       return removed === true;
     }
     vscode.window.showInformationMessage("This chat keeps changing in another window. Try deleting it again once that window is done.");
     return false;
+  }
+
+  /**
+   * The store's remove, with a chat file it can't read or lock (busy, or not allowed) said so and left as it is: null
+   * then. @param {string} id @param {string} title @param {{revision?: string, unreadable?: boolean}} how
+   */
+  removeChat(id, title, how) {
+    try { return this.store.remove(id, how); }
+    catch (error) {
+      const code = /** @type {any} */ (error)?.code;
+      vscode.window.showWarningMessage(`Solder couldn't delete the chat "${title || "Untitled"}"${code ? ` (${code})` : ""}. Try again in a moment.`);
+      return null;
+    }
   }
 
   /**
@@ -4179,10 +4192,10 @@ class SolderPanel {
     const pick = await vscode.window.showWarningMessage(`Solder can't read the chat "${title}": its file is damaged. Delete it?`,
       { modal: true }, "Delete");
     if (pick !== "Delete") return;
-    const removed = this.store.remove(id, { unreadable: true });
+    const removed = this.removeChat(id, title, { unreadable: true });
     if (removed === false) vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
     else if (removed === "changed") vscode.window.showInformationMessage(`The chat "${title}" can be read again, so it wasn't deleted.`);
-    else {
+    else if (removed === true) {
       this.subagents?.threads?.clear(id);
       this.forgetGrants(id);
       this.tools.removeBackups(id);

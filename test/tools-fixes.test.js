@@ -1399,6 +1399,32 @@ test("a lossy legacy save is one to check even when its bytes are the old ones, 
   }
 });
 
+test("a legacy save whose bytes can't be read back in its encoding is one to check, even when they are the old ones", async () => {
+  const api = /** @type {any} */ (vscodeStub.workspace);
+  for (const name of ["write_file", "edit_file"]) {
+    const { top, tools, backups, done } = workspace("legacy-undecoded");
+    // VS Code's decoder works until the save, then fails on reading it back.
+    let saved = false;
+    api.decode = async (/** @type {Uint8Array} */ bytes) => {
+      if (saved) throw new Error("decoder failed");
+      return Buffer.from(bytes).toString("latin1");
+    };
+    try {
+      const full = path.join(top, "same.txt");
+      fs.writeFileSync(full, "snow ?\r\n");
+      const doc = openLegacy(full, "windows1250");
+      const save = doc.save;
+      doc.save = async function () { const ok = await save.call(this); saved = true; return ok; };
+      const result = await tools.run(name, name === "write_file" ? { path: "same.txt", content: "snow \u2603\r\n" }
+        : { path: "same.txt", old_text: "snow ?", new_text: "snow \u2603" }, { chat });
+      assert.ok(saved, name);
+      assert.ok(result.failed && result.change?.uncertain && result.output.includes(TEXTS.recovered), name + ": " + result.output);
+      assert.equal(fs.readFileSync(full, "latin1"), "snow ?\r\n", name);
+      assert.equal(backups().length, 1, name);
+    } finally { delete api.decode; done(); }
+  }
+});
+
 test("an open legacy document with characters outside ASCII is compared with the disk in its own encoding", async () => {
   const api = /** @type {any} */ (vscodeStub.workspace);
   // Enough of Windows-1250 for this file: its s with an acute accent is 0x9c, read by Solder's own decoder as another letter.

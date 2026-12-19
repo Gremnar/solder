@@ -3580,12 +3580,15 @@ async function committedAs(document, file, saved, expected) {
   const encoding = legacyEncodingOf(document);
   const api = /** @type {any} */ (vscode.workspace);
   if (!encoding || (encoding !== "windows1252" && typeof api.decode !== "function")) return saved;
-  const raw = fs.readFileSync(file.full);
   const given = document.isDirty ? expected : saved;
   const lines = (/** @type {string} */ text) => text.replace(/\r\n?/g, "\n");
   const want = encoding === "windows1252" ? encodeWindows1252(given) : null;
-  const same = encoding === "windows1252" ? !!want && lines(want.toString("latin1")) === lines(raw.toString("latin1"))
-    : hash(await api.decode(raw, { encoding })) === hash(given);
+  let same = false;
+  try {
+    const raw = fs.readFileSync(file.full);
+    same = encoding === "windows1252" ? !!want && lines(want.toString("latin1")) === lines(raw.toString("latin1"))
+      : hash(await api.decode(raw, { encoding })) === hash(given);
+  } catch { /* the save happened: what it wrote can't be read back, so it's one to check */ }
   if (!same) throw new SavedOtherwise(TEXTS.targetChanged);
   return saved;
 }

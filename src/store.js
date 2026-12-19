@@ -548,9 +548,12 @@ class ChatStore {
     const stamp = stampOf(file);
     if (stamp === null) return "same";
     const known = this.known.get(chat.id);
+    // An interrupted batch's results, filled in as a reader sees them: a change to the chat whatever the file says.
+    let filled = false;
     if (known && stamp === known.stamp) {
-      if (chat.batchOwner && !this.batchAlive(chat.batchOwner)) { this.view(chat); return "changed"; }
-      if (!force) return "same";
+      if (chat.batchOwner && !this.batchAlive(chat.batchOwner)) { this.view(chat); filled = true; }
+      // Forced, the file is read again: another window's edit can leave its stamp as it was.
+      if (!force) return filled ? "changed" : "same";
     }
     if (stamp === "") {
       if (!known || known.stamp === "") return "same";
@@ -564,7 +567,7 @@ class ChatStore {
     const hash = sha(text);
     if (known && hash === known.hash) {
       known.stamp = stamp;
-      return "same";
+      return filled ? "changed" : "same";
     }
     const parsed = this.view(parse(text));
     if (!parsed) return "same";
