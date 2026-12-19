@@ -14,6 +14,8 @@
  * @param {string} code
  */
 function bracesBalance(code) {
+  // PowerShell treats Unicode curly quotes as string delimiters: any snippet containing them is unsure -> false.
+  if (/[\u2018-\u201f]/.test(code)) return false;
   let depth = 0;
   let i = 0;
   const n = code.length;
@@ -21,12 +23,18 @@ function bracesBalance(code) {
   while (i < n) {
     const ch = code[i];
     if (ch === "`") { i += 2; continue; } // an escaped character, whatever it is
-    if (ch === "@" && (code[i + 1] === "'" || code[i + 1] === '"') && /^[ \t]*\r?\n/.test(code.slice(i + 2))) {
-      // A here-string: it ends at a line that starts with its closing quote and @.
-      const close = new RegExp(`\\n${code[i + 1]}@`, "g");
+    const openHere = ch === "@" && (code[i + 1] === "'" || code[i + 1] === '"') ? /^[ \t]*\r?\n/.exec(code.slice(i + 2)) : null;
+    if (openHere) {
+      // A here-string: it ends at a line that starts with its closing quote and @, followed only by a delimiter or EOL.
+      const quote = code[i + 1];
+      const close = new RegExp(`\\n${quote}@`, "g");
       close.lastIndex = i + 2;
       const end = close.exec(code);
       if (!end) return false;
+      const after = code.slice(end.index + 3);
+      if (!/^(?:$|\r?\n|[ \t;|)&}])/.test(after)) return false;
+      const bodyStart = i + 2 + openHere[0].length;
+      if (quote === '"' && code.slice(bodyStart, end.index).includes("$(")) return false; // subexpression: unsure
       i = end.index + 3;
       continue;
     }

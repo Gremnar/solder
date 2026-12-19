@@ -40,3 +40,27 @@ test("unsure means not wrapped: open strings and comments, subexpressions in dou
 test("a # inside a word is not a comment, so its braces still count", () => {
   assert.equal(bracesBalance("Write-Output a#}"), false);
 });
+
+test("H4: curly quotes and expandable here-strings with subexpressions or malformed closing lines return false", () => {
+  // PowerShell treats Unicode curly quotes as string delimiters: always fall back to confirmation.
+  assert.equal(bracesBalance("$a = \u201c{\u201d\n}\necho x"), false);
+  assert.equal(bracesBalance("$a = \u2018{\u2019\n}\necho x"), false);
+  assert.equal(bracesBalance("$a = \u201a{\u201b\n}\necho x"), false);
+  assert.equal(bracesBalance("$a = \u201e{\u201d\n}\necho x"), false);
+  assert.equal(bracesBalance("Write-Output \u201chello\u201d"), false);
+  assert.equal(bracesBalance("# comment with \u2019 curly quote\nGet-Date"), false);
+
+  // Expandable here-strings containing $(...) subexpressions are unsure -> false.
+  assert.equal(bracesBalance('$t = @"\n$(if ($x) { "a" })\n"@\n$t'), false);
+  assert.equal(bracesBalance('$t = @"\nhello $(Get-Date)\n"@'), false);
+  // Verbatim single-quoted here-strings do not expand $(...).
+  assert.equal(bracesBalance("$t = @'\n$(if ($x) { 'a' })\n'@\n$t"), true);
+
+  // Malformed here-string closing lines (non-delimiter trailing text on the closing line) -> false.
+  assert.equal(bracesBalance('$t = @"\nhi\n"@foo\n$t'), false);
+  assert.equal(bracesBalance('$t = @"\nhi\n"@foo\n"@'), false);
+  assert.equal(bracesBalance("$t = @'\nhi\n'@foo\n$t"), false);
+  // Valid closing delimiters still work.
+  assert.equal(bracesBalance('$t = @"\nhi\n"@; $t'), true);
+  assert.equal(bracesBalance('if ($true) {\n@"\nhi\n"@}'), true);
+});
