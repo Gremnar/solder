@@ -1424,6 +1424,12 @@ test("git is looked up on the trusted search path when VS Code's Git doesn't say
     assert.equal(tools.gitPath(), "");
     const result = await tools.run("changes", {}, { chat, signal: AbortSignal.timeout(15_000) });
     assert.ok(result.failed && result.output.includes(RESULTS.noGit), result.output);
+    // VS Code's Git is believed only for a whole path: a bare name is looked up as above.
+    const stub = /** @type {any} */ (vscodeStub);
+    for (const [given, expected] of [["git", ""], [".\\git.exe", ""], ["git.exe", ""], [path.join(path.parse(top).root, "Git", "git.exe"), path.join(path.parse(top).root, "Git", "git.exe")]]) {
+      stub.extensions = { getExtension: () => ({ exports: { getAPI: () => ({ git: { path: given } }) } }) };
+      try { assert.equal(tools.gitPath(), expected, given); } finally { delete stub.extensions; }
+    }
     process.env.PATH = [".", top, before].join(path.delimiter);
     const found = tools.gitPath();
     assert.ok(found === "" || (path.isAbsolute(found) && !found.toLowerCase().startsWith(top.toLowerCase())), found);

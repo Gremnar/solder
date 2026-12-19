@@ -1405,11 +1405,12 @@ class WorkspaceTools {
       summary: `Changes in ${target.shown} · ${entries.length} file${entries.length === 1 ? "" : "s"}` };
   }
 
-  /** The git VS Code itself uses (its git extension found it), or git on the PATH. */
+  /** The git VS Code itself uses (its git extension found it, as a whole path), or git on the trusted search path. */
   gitPath() {
     try {
       const api = vscode.extensions.getExtension("vscode.git")?.exports?.getAPI?.(1);
-      if (api?.git?.path) return String(api.git.path);
+      const git = String(api?.git?.path || "");
+      if (git && path.isAbsolute(git)) return git;
     } catch { /* not active yet, or turned off */ }
     // A bare name would let Windows start a git.exe in the folder git runs in: found as a command's program is instead.
     return trustedProgram("git", [...this.roots(), ...(this.scratchDir ? [this.scratchDir] : [])]);

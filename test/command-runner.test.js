@@ -824,6 +824,13 @@ test("A trusted program by name is found on the trusted search path only, never 
   fs.symlinkSync(root, path.join(other, "linked"), "junction");
   assert.equal(trustedProgram("tool", [root], envWith(path.join(other, "linked"))), "");
   for (const name of ["", "../tool", "con", "cmd", "a b"]) assert.equal(trustedProgram(name, [root], envWith(tools)), "", name);
+  // A refused program by any spelling Windows starts it by, or reached through an alias.
+  placeholder(tools, "cmd");
+  if (win) for (const name of ["CMD", "cmd.exe", "Cmd.EXE"]) assert.equal(trustedProgram(name, [root], envWith(tools)), "", name);
+  const alias = placeholder(tools, "alias"), target = placeholder(tools, "sudo"), real = fs.realpathSync.native;
+  assert.equal(trustedProgram("alias", [root], envWith(tools)), alias);
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === alias ? target : real(p));
+  assert.equal(trustedProgram("alias", [root], envWith(tools)), "");
 });
 
 test("Output that isn't UTF-8 keeps its last bytes as a replacement mark and is flagged; split UTF-8 is not", local, async t => {

@@ -199,20 +199,26 @@ function lookup(name, dirs) {
   return "";
 }
 
+/** A program's name as the refused list says it: on Windows in any case, without .exe or .com. @param {string} file */
+const programName = file => win ? path.basename(file).toLowerCase().replace(/\.(?:exe|com)$/, "") : path.basename(file);
+
 /**
  * A program found by its bare name as a command finds one: on the trusted search path only, never in the current
  * folder or a project, a local file that starts without a shell, whose real path is outside the projects too.
  * "" when there's none. @param {string} name @param {string[]} folders @param {NodeJS.ProcessEnv} [env]
  */
 function trustedProgram(name, folders, env = process.env) {
-  if (!NAME.test(name) || DEVICE.test(name) || REFUSED.test(name)) return "";
+  if (!NAME.test(name) || DEVICE.test(name) || REFUSED.test(programName(name))) return "";
   const roots = [];
   for (const folder of folders) {
     roots.push(folder);
     try { roots.push(fs.realpathSync.native(folder)); } catch { /* Not there. */ }
   }
   const found = lookup(win && !/\.(?:exe|com)$/i.test(name) ? name + ".exe" : name, trustedPath(env, roots));
-  try { return found && !roots.some(folder => under(fileStamp(found)[0], folder)) ? found : ""; } catch { return ""; }
+  try {
+    const real = found && fileStamp(found)[0];
+    return real && !REFUSED.test(programName(real)) && !roots.some(folder => under(real, folder)) ? found : "";
+  } catch { return ""; }
 }
 
 /** On Windows only .exe and .com start without a shell. @param {string} file */
@@ -310,8 +316,6 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       : validCommand({ program: args.program, args: [] }) ? "other" : "program");
   }
   if (!binding || typeof binding !== "string" || typeof dirty !== "function" || !Array.isArray(folders)) return refuse();
-  const programName = (/** @type {string} */ file) => win
-    ? path.basename(file).toLowerCase().replace(/\.(?:exe|com)$/, "") : path.basename(file);
   const tool = programName(args.program);
   // No other folder or path would make these run, so they are said before anything is looked up.
   if (REFUSED.test(tool)) return refuse("unsupported");
