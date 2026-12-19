@@ -4083,11 +4083,19 @@ class SolderPanel {
   /**
    * Ask before deleting a chat, and delete it only as it was when you said yes: one another window added to while
    * the question was open is shown as it is now and asked about again, never deleted unseen. A new title alone
-   * doesn't count. @param {any} chat @returns {Promise<boolean>} whether it was deleted
+   * doesn't count. One deleted in another window meanwhile isn't asked about (again).
+   * @param {any} chat @returns {Promise<boolean>} whether it's gone: deleted here, or already in another window
    */
   async askDelete(chat) {
     for (let asked = 0; asked < 3; asked++) {
+      // Read again even if the file's stamp looks the same (a reload brings new messages, so the transcript is sent
+      // again), and shown as it is now before asking again.
       const shown = this.store.revision(chat);
+      if (shown === null) {
+        // Deleted in another window: nothing to ask; it goes from here as if deleted here.
+        vscode.window.showInformationMessage(`The chat "${chat.title}" was deleted in another window.`);
+        return true;
+      }
       if (asked) this.post();
       const pick = await vscode.window.showWarningMessage(asked
         ? `The chat "${chat.title}" changed in another window while you were deciding. Delete it as it is now?`

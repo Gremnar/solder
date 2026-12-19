@@ -536,10 +536,11 @@ class ChatStore {
   /**
    * Brings the chat a window is showing up to date: "same" when its file is as this window left it; "changed" when
    * another window changed it since (the chat, the same object, now has the file's contents); "gone" when it was
-   * deleted there. Performs at most ONE disk read and ONE SHA pass.
-   * @param {any} chat @returns {"same" | "changed" | "gone"}
+   * deleted there. Performs at most ONE disk read and ONE SHA pass. With `force`, the file is read even when its stamp
+   * is as this window knew it: another window's same-size edit can leave the time and size as they were.
+   * @param {any} chat @param {{force?: boolean}} [options] @returns {"same" | "changed" | "gone"}
    */
-  refresh(chat) {
+  refresh(chat, { force = false } = {}) {
     if (this.removed.has(chat.id)) return "gone";
     // Not one of this store's (new, and not saved yet), or in this window's hands: as it is.
     if (this.cache.get(chat.id) !== chat || this.saving.has(chat.id) || ownsBatch(chat)) return "same";
@@ -548,9 +549,8 @@ class ChatStore {
     if (stamp === null) return "same";
     const known = this.known.get(chat.id);
     if (known && stamp === known.stamp) {
-      if (!chat.batchOwner || this.batchAlive(chat.batchOwner)) return "same";
-      this.view(chat);
-      return "changed";
+      if (chat.batchOwner && !this.batchAlive(chat.batchOwner)) { this.view(chat); return "changed"; }
+      if (!force) return "same";
     }
     if (stamp === "") {
       if (!known || known.stamp === "") return "same";
@@ -932,11 +932,12 @@ class ChatStore {
   }
 
   /**
-   * What's said in a chat as this window shows it, brought up to date first: what a delete is confirmed against
-   * (remove's `revision`). Its title isn't part of it, so a new automatic title doesn't ask again. @param {any} chat
+   * What's said in a chat as this window shows it, brought up to date first (its file read even if its stamp looks
+   * the same): what a delete is confirmed against (remove's `revision`). Its title isn't part of it, so a new automatic
+   * title doesn't ask again. null when its file was deleted elsewhere. @param {any} chat @returns {string | null}
    */
   revision(chat) {
-    this.refresh(chat);
+    if (this.refresh(chat, { force: true }) === "gone") return null;
     return bodyOf(chat);
   }
 
