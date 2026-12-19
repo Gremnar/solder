@@ -1370,6 +1370,32 @@ test("a save in a legacy encoding that changed the text is reported as one to ch
   }
 });
 
+test("a lossy legacy save is one to check even when its bytes are the old ones, or when typing came during it", async () => {
+  const api = /** @type {any} */ (vscodeStub.workspace);
+  for (const typing of [false, true]) {
+    for (const name of ["write_file", "edit_file"]) {
+      const { top, tools, backups, done } = workspace("legacy-same");
+      api.decode = async (/** @type {Uint8Array} */ bytes) => Buffer.from(bytes).toString("latin1");
+      try {
+        const full = path.join(top, "same.txt");
+        fs.writeFileSync(full, "snow ?\r\n");
+        const doc = openLegacy(full, "windows1250");
+        if (typing) {
+          // Someone types while VS Code saves: the editor is newer than the disk afterwards.
+          const save = doc.save;
+          doc.save = async function () { await save.call(this); this.text += "typed"; this.isDirty = true; return true; };
+        }
+        const result = await tools.run(name, name === "write_file" ? { path: "same.txt", content: "snow \u2603\r\n" }
+          : { path: "same.txt", old_text: "snow ?", new_text: "snow \u2603" }, { chat });
+        const what = `${name}${typing ? " with typing" : ""}: ${result.output}`;
+        assert.ok(result.failed && result.change?.uncertain && result.output.includes(TEXTS.recovered), what);
+        assert.equal(fs.readFileSync(full, "latin1"), "snow ?\r\n", what);
+        assert.equal(backups().length, 1, what);
+      } finally { delete api.decode; done(); }
+    }
+  }
+});
+
 test("the JavaScript search and find_files skip files reached through a link that leaves the folder", async (t) => {
   const { top, tools, done } = workspace("search-links");
   const api = /** @type {any} */ (vscodeStub.workspace), { findFiles } = api;

@@ -104,6 +104,9 @@ class ToolError extends Error {
   constructor(message, detail = "") { super(message); this.detail = detail; }
 }
 
+/** A save that went through, but the disk doesn't hold the text it was given: a commit to check, never one undone. */
+class SavedOtherwise extends ToolError {}
+
 /** A missed edit shows at most this many of the file's lines around where it was meant to go. */
 const MISS_LINES = 40;
 /** ... and old_text found in several places, this many of them, with a line either side. */
@@ -2237,7 +2240,8 @@ class WorkspaceTools {
       change.afterCode = hash(stripSignatureBlock(saved));
     } catch (error) {
       if (change.created && /** @type {any} */ (error)?.code === "EEXIST") throw new ToolError(TEXTS.targetChanged);
-      if (this.targetStamp([change.path]) === stamp) {
+      // A save that lost text may have written the very bytes that were there: it happened all the same.
+      if (this.targetStamp([change.path]) === stamp && !(error instanceof SavedOtherwise)) {
         if (!(error instanceof ToolError)) throw new ToolError(RESULTS.notWritable(change.shown));
         throw error;
       }
@@ -2275,7 +2279,7 @@ class WorkspaceTools {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
       await applyTextEdit(edit, file);
-      return committedAs(document, file, await saveOrRevert(document, file, text, next, change, ctx.checkAdmission));
+      return committedAs(document, file, await saveOrRevert(document, file, text, next, change, ctx.checkAdmission), next);
     }, text);
     if (uncertain) return uncertain;
     const removed = lineCount(old);
@@ -2393,7 +2397,7 @@ class WorkspaceTools {
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
         edit.replace(open.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
         await applyTextEdit(edit, file);
-        return committedAs(open, file, await saveOrRevert(open, file, current, next, change, ctx.checkAdmission));
+        return committedAs(open, file, await saveOrRevert(open, file, current, next, change, ctx.checkAdmission), next);
       }
       fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
       return content;
@@ -3534,21 +3538,24 @@ function keepsText(document, text) {
 }
 
 /**
- * The saved text, once the bytes on disk read back as it in the document's legacy encoding: a character that encoding
- * hasn't got is written as another, while the editor still shows it. Line endings and a byte-order mark aren't
- * differences. A mismatch fails the commit, so the backup stays and the change is one to check.
- * @param {any} document @param {any} file @param {string} saved @returns {Promise<string>}
+ * The saved text, once the bytes on disk read back in the document's legacy encoding as the text the save was given: a
+ * character that encoding hasn't got is written as another, while the editor still shows it. That is the editor's text
+ * when the save left it clean, and the text Solder put there when typing came during the save (what was read back from
+ * the disk then is no evidence). Line endings and a byte-order mark aren't differences. A mismatch fails the commit as
+ * one that happened, so the backup stays and the change is one to check.
+ * @param {any} document @param {any} file @param {string} saved @param {string} expected @returns {Promise<string>}
  */
-async function committedAs(document, file, saved) {
+async function committedAs(document, file, saved, expected) {
   const encoding = legacyEncodingOf(document);
   const api = /** @type {any} */ (vscode.workspace);
   if (!encoding || (encoding !== "windows1252" && typeof api.decode !== "function")) return saved;
   const raw = fs.readFileSync(file.full);
+  const given = document.isDirty ? expected : saved;
   const lines = (/** @type {string} */ text) => text.replace(/\r\n?/g, "\n");
-  const want = encoding === "windows1252" ? encodeWindows1252(saved) : null;
+  const want = encoding === "windows1252" ? encodeWindows1252(given) : null;
   const same = encoding === "windows1252" ? !!want && lines(want.toString("latin1")) === lines(raw.toString("latin1"))
-    : hash(await api.decode(raw, { encoding })) === hash(saved);
-  if (!same) throw new ToolError(TEXTS.targetChanged);
+    : hash(await api.decode(raw, { encoding })) === hash(given);
+  if (!same) throw new SavedOtherwise(TEXTS.targetChanged);
   return saved;
 }
 
