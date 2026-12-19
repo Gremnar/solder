@@ -40,6 +40,8 @@ const MAX_EXTRA_CHARS = 20_000;
 const NATIVE_MAX_TOKENS = 32_768;
 /** How long a reply may go quiet: a call that writes a big file arrives only once it's complete. */
 const TOOL_QUIET_MS = 480_000;
+/** How long reaching the gateway may take (name lookup, connection, TLS handshake): the quiet time starts only after. */
+const CONNECT_MS = 30_000;
 
 /** Rate-limit headers in the common x-ratelimit-{limit,remaining,reset}-<bucket> shape. */
 const RATE_HEADER = /^x-ratelimit-(limit|remaining|reset)-(.+)$/;
@@ -80,7 +82,8 @@ class Cancelled extends GatewayError {
  * @typedef {{content: string, calls: ToolCall[], finishReason: string, usage: any,
  *            credits: Credits | null, ms: number}} Reply
  * @typedef {{endpoint: string, apiKey: string, modelsEndpoint?: string, embeddingsEndpoint?: string, quietMs?: number,
- *            maxRetries?: number, maxResponseBytes?: number, maxOutputTokens?: number, checkRoute?: () => void}} Settings
+ *            connectMs?: number, maxRetries?: number, maxResponseBytes?: number, maxOutputTokens?: number,
+ *            checkRoute?: () => void}} Settings
  */
 
 /**
@@ -218,6 +221,30 @@ function callExtra(call) {
   } catch { return undefined; }
 }
 
+/**
+ * Give up on a request that hasn't reached the gateway within `ms`. A request's own timeout starts only once its
+ * socket has connected, so a name lookup or TLS handshake that never answers would wait for Stop. The timer stops
+ * once the socket is connected (and, for https, its handshake done; a socket reused or handed over ready counts at
+ * once), once the request has gone out or been answered, and when it ends. Nothing has gone out when it fires, so the
+ * failure is safe to send again. @param {import("node:http").ClientRequest} req @param {number} ms @param {boolean} tls
+ * @param {() => void} onTimeout @returns {() => void} stops the timer
+ */
+function connectWithin(req, ms, tls, onTimeout) {
+  /** @type {NodeJS.Timeout | null} */
+  let timer = setTimeout(() => { timer = null; onTimeout(); }, ms);
+  const done = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  req.on("socket", (socket) => {
+    // A TLS socket's handshake is done once it's established (or verified, or its verification failed and was let
+    // through): what a proxy hands over ready. Its protocol name is set before the handshake, so it can't tell.
+    const s = /** @type {any} */ (socket);
+    const handshaken = s._secureEstablished === true || s.authorized === true || !!s.authorizationError;
+    if (req.reusedSocket || (!socket.connecting && (!tls || handshaken))) done();
+    else socket.once(tls ? "secureConnect" : "connect", done);
+  });
+  for (const event of ["finish", "response", "close", "error"]) req.once(event, done);
+  return done;
+}
+
 /** Whether a streamed tool-call piece carries anything: an id, a name, arguments or extra content. @param {unknown} piece */
 function callPiece(piece) {
   if (!piece || typeof piece !== "object") return false;
@@ -241,6 +268,7 @@ class GatewayClient {
     }
     this.apiKey = key;
     this.quietMs = settings.quietMs ?? TOOL_QUIET_MS;
+    this.connectMs = settings.connectMs ?? CONNECT_MS;
     this.maxRetries = settings.maxRetries ?? 2;
     this.maxResponseBytes = settings.maxResponseBytes ?? 8 * 1024 * 1024;
     this.maxOutputTokens = settings.maxOutputTokens || NATIVE_MAX_TOKENS;
@@ -478,6 +506,9 @@ class GatewayClient {
       let sent = false;
       /** @type {ChatStream | null} */
       let reader = null;
+      // Reaching the gateway has its own limit; once connected, the quiet time below applies.
+      const connected = connectWithin(req, this.connectMs, url.protocol === "https:", () => fail(new GatewayError(
+        "Couldn't connect to the gateway in time.", { transient: true, uncertain: sent })));
       /**
        * Every failure carries what streamed before it (a reset, a timeout and Stop too), and the usage the gateway
        * already reported (billed, so counted, once: only where the error has none of its own). @param {any} error
@@ -485,6 +516,7 @@ class GatewayClient {
       const fail = (error) => {
         if (settled) return;
         settled = true;
+        connected();
         if (error instanceof GatewayError && reader && !error.partial) error.partial = reader.text;
         if (error instanceof GatewayError && reader && /** @type {any} */ (error).usage === undefined && Object.keys(reader.usage).length) {
           /** @type {any} */ (error).usage = reader.usage;
@@ -566,6 +598,9 @@ class GatewayClient {
       req.setTimeout(ms, () => req.destroy(new GatewayError("The gateway took too long to answer.", { transient: true, uncertain: !!body })));
       // Once a body has gone out, a connection that then fails may have been worked on (as _streamOnce tracks it).
       let sent = false;
+      // Reaching the gateway has its own limit (the timeout above starts once connected).
+      connectWithin(req, this.connectMs, url.protocol === "https:", () => req.destroy(new GatewayError(
+        "Couldn't connect to the gateway in time.", { transient: true, uncertain: sent && !!body })));
       req.on("finish", () => { sent = true; });
       req.on("error", (error) => reject(signal?.aborted ? new Cancelled()
         : error instanceof GatewayError ? error : this._transportFailure(error, sent && !!body)));
