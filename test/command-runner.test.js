@@ -816,6 +816,42 @@ test("F2: pytest and unittest repeat only with flags that take no value: any oth
   }
 });
 
+test("F2: every pytest or unittest word that is no flag must be a saved test file, named by a path that leads to it", t => {
+  const { root, tools, context } = fixture(t, {
+    "tests/test_a.py": "", "sub/evil.py": "", "sub.evil": "", "a.b/test_x.py": "", "a/b/test_x.py": "", "@args.txt": "-p evil\n",
+    "tests/test.x.py": "", "tests/doc.txt": "",
+  });
+  placeholder(tools, "python");
+  placeholder(tools, "pytest");
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "evil.py"), "");
+  fs.symlinkSync(out, path.join(root, "linkpkg"), "junction");
+  const unittest = (/** @type {string[]} */ args) => commandPlan(context, { program: "python", args: ["-m", "unittest", ...args] });
+  const pytest = (/** @type {string[]} */ args) => commandPlan(context, { program: "pytest", args });
+  // The recheck's lines: unittest imports sub/evil.py, or evil.py outside through the junction, beside the named file.
+  for (const args of [["tests/test_a.py", "sub.evil"], ["tests/test_a.py", "linkpkg.evil"]]) {
+    const before = unittest(args);
+    assert.equal(before?.repeatable, false, args.join(" "));
+    fs.writeFileSync(path.join(root, "sub", "evil.py"), "# Edit");
+    assert.equal(unittest(args)?.repeatable, false, args.join(" "));
+  }
+  // A word that names no file, a file unittest would import by another name (a file without .py is a module name to
+  // it, and a dot in a folder's name splits it), or pytest's file of more arguments.
+  for (const args of [["tests/test_a.py", "missing.py"], ["tests/test_a.py", "sub.evil"], ["tests/test_a.py", "a.b/test_x.py"],
+    ["discover"], ["tests.test_a"], ["tests/test_a.py::x"]]) assert.equal(unittest(args)?.repeatable, false, "unittest " + args.join(" "));
+  for (const args of [["tests/test_a.py", "missing.py"], ["tests/test_a.py", "@args.txt"], ["tests/test.x.py"], ["tests/doc.txt"],
+    ["tests/test_a.py", "missing.py::test"]]) assert.equal(pytest(args)?.repeatable, false, "pytest " + args.join(" "));
+  // Ordinary runs still repeat.
+  for (const args of [["tests/test_a.py"], ["./tests/test_a.py", "-v"], ["tests/test_a.py", "a/b/test_x.py"]]) {
+    assert.equal(unittest(args)?.repeatable, true, "unittest " + args.join(" "));
+  }
+  for (const args of [["tests/test_a.py::test_one"], ["a.b/test_x.py"], ["-q", "tests/test_a.py", "a/b/test_x.py::test_x"]]) {
+    assert.equal(pytest(args)?.repeatable, true, "pytest " + args.join(" "));
+  }
+});
+
 test("F2: cargo, go, dotnet and npm checks repeat only with options that name no file, folder, configuration or program", t => {
   const { root, tools, context } = fixture(t, {
     "crate/Cargo.toml": "", "crate/sub/Cargo.toml": "", "crate/cfg/extra.toml": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",

@@ -477,10 +477,14 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       // A run repeats only when it names its test files and carries no option but the flags in FLAGS: a folder, or no
       // target at all, collects files nothing stamps, and any other option, written apart or attached (`-c../x.ini`,
       // `--rootdir=cfg`, `-o addopts=…`), can name a configuration, folder or plugin that nothing here checks. A word
-      // after an option that may take a value is no target of its own. As with the manifests, a target that can't
-      // repeat doesn't end the stamping.
+      // after an option that may take a value is no target of its own. Every other word must be a saved test file: a
+      // word that names none can be a module name (`sub.evil`), and pytest reads `@file` as more arguments. Each
+      // imports the file by a module name made from its path, unittest from its folders and name joined by dots,
+      // pytest from its name, so a dot elsewhere than before "py" names another module, which a folder with that
+      // name, perhaps a link, would hold. As with the manifests, a target that can't repeat doesn't end the stamping.
       const seen = new Set();
       const words = RUNNER.test(tool) ? list.slice(2) : list;
+      const unittest = RUNNER.test(tool) && list[1] === "unittest";
       let named = false;
       for (const [at, arg] of words.entries()) {
         if (arg.startsWith("-")) {
@@ -488,13 +492,13 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
           continue;
         }
         const valued = at > 0 && /^-[^=]*$/.test(words[at - 1]) && !FLAGS.test(words[at - 1]);
-        const target = path.resolve(run, arg.split("::", 1)[0]);
-        if (!under(target, root)) { listed = false; continue; }
+        const target = path.resolve(run, unittest ? arg : arg.split("::", 1)[0]);
+        if (arg.startsWith("@") || !under(target, root)) { listed = false; continue; }
         const stat = fs.statSync(target, { throwIfNoEntry: false });
-        if (!stat) continue;
+        if (!stat) { listed = false; continue; }
         const real = fs.realpathSync.native(target);
         if (!under(real, root)) { listed = false; continue; }
-        if (!stat.isFile()) listed = false;
+        if (!stat.isFile() || !/^[^.]+\.py$/i.test(unittest ? path.relative(run, target) : path.basename(target))) listed = false;
         else if (!saved(target)) listed = false;
         else if (!valued) named = true;
         for (const name of [target, real]) {
