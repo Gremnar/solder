@@ -77,7 +77,7 @@ async function fixture(t) {
       removeBackups() {}, removeScratch() {} },
     settings: () => settings, updateStatusBar() {}, items: () => ({ items: [] }), scopedChats: () => [], projectsState: () => null,
     elsewhere: () => null, pet: () => null, useChat() {}, folderMissing: () => false, scratchNoteFor: () => "",
-    toolsFor: () => ({ attached: new Set() }), host: () => host, replyFor, testsOffered: () => null, commandsOffered: () => false,
+    toolsFor: () => ({ attached: new Set() }), host: () => host, replyFor,
     notifyAway() {}, postLive() {}, postEditor() {}, _resetPostedLive() {}, _clearLiveTimer() {},
     view: { visible: true, webview: { postMessage: () => true } },
   });
