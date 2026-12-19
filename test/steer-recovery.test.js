@@ -278,6 +278,15 @@ test("an unacknowledged recovery replayed to a new webview twice still lands onc
   assert.equal(ui.input.value, `${STEER}\n\nnewer words`);
 });
 
+test("deleting a chat drops its held automatic summary, and leaves another chat's", async t => {
+  const s = await fixture(t);
+  const hold = { attempt: "0:2:2:model-a", model: "model-a", tokens: 120_000 };
+  s.panel.compactHolds = new Map([[s.a.id, hold], [s.b.id, { ...hold }]]);
+  await s.panel.onMessage({ type: "delete" });
+  assert.equal(s.store.text(s.a.id), null);
+  assert.deepEqual([...s.panel.compactHolds.keys()], [s.b.id]);
+});
+
 test("a chat deleted before its webview comes back keeps nothing, and nothing goes to the next chat", async t => {
   const s = await fixture(t);
   const run = await s.start();

@@ -57,7 +57,7 @@ const engineFor = (client, holds, events, settings = {}) => new Engine({ client,
   settings: () => ({ model: "model-a", compactAt: 5000, maxRounds: 30, ...settings }),
   onEvent: (/** @type {any} */ e) => { events.push(e); } });
 
-/** A chat a little over a 5,000-token threshold. */
+/** A chat of about 7,500 tokens as sent: over a 5,000-token threshold by half, and a 7,000-token one by a little. */
 function bigChat() {
   const chat = Engine.newChat();
   chat.titleSource = "user";
@@ -70,62 +70,94 @@ test("after an automatic summary fails, the next messages don't ask for it again
   const holds = new Map();
   const client = fakeClient(["cut", "ok"]);
   const events = /** @type {any[]} */ ([]);
-  await engineFor(client, holds, events).ask(chat, "first question");
+  const settings = { compactAt: 7000 };
+  await engineFor(client, holds, events, settings).ask(chat, "first question");
   assert.deepEqual(client.log, ["summary model-a cut", "answer model-a"]);
   assert.equal(events.filter((e) => e.type === "compaction-failed").length, 1);
   // Small messages near the limit: answered with the whole chat, no summary asked for (or billed).
   client.log.length = 0;
   events.length = 0;
-  await engineFor(client, holds, events).ask(chat, "a small follow-up");
-  await engineFor(client, holds, events).ask(chat, "and another");
+  await engineFor(client, holds, events, settings).ask(chat, "a small follow-up");
+  await engineFor(client, holds, events, settings).ask(chat, "and another");
   assert.deepEqual(client.log, ["answer model-a", "answer model-a"]);
   assert.ok(!events.some((e) => e.type === "compacting" || e.type === "compaction-failed"));
   assert.equal(chat.compaction, null);
-  // Grown by more than 500 tokens since the failure: tried again, and this time it works.
+  // Grown by more than 700 tokens since the failure: tried again, and this time it works.
   client.log.length = 0;
-  await engineFor(client, holds, events).ask(chat, "w".repeat(2400));
+  await engineFor(client, holds, events, settings).ask(chat, "w".repeat(2800));
   assert.deepEqual(client.log, ["summary model-a ok", "answer model-a"]);
   assert.equal(chat.compaction?.summary, "RECAP");
   assert.equal(holds.size, 0, "a summary that worked clears the hold");
 });
 
-test("each failure in a row doubles the growth waited for; another model tries at once; /compact always tries", async () => {
+test("a held chat is tried again on a new message once it's a fifth past the threshold, however often its summaries failed", async () => {
   const chat = bigChat();
   const holds = new Map();
-  const client = fakeClient(["cut", "cut", "cut", "cut"]);
+  const client = fakeClient(["cut", "cut", "cut", "cut", "cut"]);
   const events = /** @type {any[]} */ ([]);
-  await engineFor(client, holds, events).ask(chat, "first question");
-  await engineFor(client, holds, events).ask(chat, "w".repeat(2400)); // +600 tokens: past the first wait (500)
-  assert.deepEqual(client.log.filter((l) => l.startsWith("summary")), ["summary model-a cut", "summary model-a cut"]);
+  const at = 7300, over = at * 1.2, tenth = at / 10;
+  const ask = (/** @type {string} */ text) => engineFor(client, holds, events, { compactAt: at }).ask(chat, text);
+  const summaries = () => client.log.filter((l) => l.startsWith("summary")).length;
+  const held = () => holds.get(chat.id).tokens;
+  await ask("first question");
+  assert.ok(held() > at && held() < at + tenth / 2, String(held()));
+  await ask("w".repeat(4 * (tenth + 10))); // past the first wait, a tenth grown
+  assert.equal(summaries(), 2);
+  const second = held();
+  assert.ok(second < over - 400, String(second));
+  // Short of a fifth past the threshold, and of another tenth grown since: held.
+  await ask("w".repeat(4 * 200));
+  assert.equal(summaries(), 2);
+  // Past a fifth over the threshold, though short of another tenth grown since the last failure: tried again.
+  await ask("w".repeat(4 * Math.ceil(over - second - 200 + 40)));
+  assert.equal(summaries(), 3);
+  assert.ok(held() >= over && held() < second + tenth, String(held()));
+  // Past it, every new message tries: the chat isn't left to grow on towards the model's window.
+  await ask("a small follow-up");
+  await ask("and another");
+  assert.equal(summaries(), 5);
+});
+
+test("another model's summary tries at once; /compact always tries", async () => {
+  const chat = bigChat();
+  const holds = new Map();
+  const client = fakeClient(["cut", "cut", "cut"]);
+  const events = /** @type {any[]} */ ([]);
+  await engineFor(client, holds, events, { compactAt: 7000 }).ask(chat, "first question");
   client.log.length = 0;
-  await engineFor(client, holds, events).ask(chat, "w".repeat(2400)); // +600: short of the second wait (1,000)
+  await engineFor(client, holds, events, { compactAt: 7000 }).ask(chat, "next");
   assert.deepEqual(client.log, ["answer model-a"]);
   client.log.length = 0;
   // Another model's summary isn't held back by this one's failures.
-  await engineFor(client, holds, events, { model: "model-b" }).ask(chat, "next");
+  await engineFor(client, holds, events, { model: "model-b", compactAt: 7000 }).ask(chat, "next");
   assert.deepEqual(client.log, ["summary model-b cut", "answer model-b"]);
   client.log.length = 0;
   // /compact is asked for by the person: never held.
-  assert.equal(await engineFor(client, holds, events, { model: "model-b" }).compactNow(chat), "failed");
+  assert.equal(await engineFor(client, holds, events, { model: "model-b", compactAt: 7000 }).compactNow(chat), "failed");
   assert.deepEqual(client.log, ["summary model-b cut"]);
 });
 
-test("within a task, a failed summary isn't asked for again before the next step, however much a tool result added", async () => {
+test("within a task, a failed summary isn't asked for again before the next step until the chat has grown by a fifth of the threshold", async () => {
   const chat = bigChat();
-  const client = fakeClient(["cut"]);
+  const client = fakeClient(["cut", "cut"]);
   let answers = 0;
   const reply = client.reply;
   client.reply = async (/** @type {any} */ request) => {
-    if (isSummary(request) || answers++) return reply(request);
+    if (isSummary(request) || answers >= 3) return reply(request);
     client.log.push("answer with a read");
-    return { content: "", calls: [{ id: "r1", name: "read_file", arguments: '{"path":"big.txt"}' }], finishReason: "tool_calls", usage: { total_tokens: 10 } };
+    answers++;
+    return { content: "", calls: [{ id: `r${answers}`, name: "read_file", arguments: `{"path":"part${answers}.txt"}` }], finishReason: "tool_calls", usage: { total_tokens: 10 } };
   };
-  const bigHost = { ...host(), async runTool() { return { output: "z".repeat(8000), summary: "Read big.txt" }; } };
+  // Each read adds about 700 tokens: a seventh of the threshold.
+  const bigHost = { ...host(), async runTool() { return { output: "z".repeat(2800), summary: "Read a part" }; } };
   const events = /** @type {any[]} */ ([]);
   const e = new Engine({ client, host: bigHost, retryDelays: [0, 0], now: () => new Date(2026, 10, 4, 14, 5),
     settings: () => ({ model: "model-a", compactAt: 5000, maxRounds: 30 }), onEvent: (/** @type {any} */ x) => { events.push(x); } });
   await e.ask(chat, "first question");
-  assert.deepEqual(client.log, ["summary model-a cut", "answer with a read", "answer model-a"], "no second summary in the same task");
+  // Not before the step after one read; again once two have added more than 1,000 tokens; and after that failure,
+  // not before the step after the third read, which is short of another 1,000.
+  assert.deepEqual(client.log, ["summary model-a cut", "answer with a read", "answer with a read", "summary model-a cut",
+    "answer with a read", "answer model-a"]);
 });
 
 test("the panel gives every run's engine the same holds, so they outlast the run", () => {

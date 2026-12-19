@@ -1956,6 +1956,7 @@ class SolderPanel {
 
   forgetDraft(id) {
     this.knowledge.pending.delete(id);
+    this.compactHolds?.delete(id);
     this.drafts.delete(id);
     this.draftChats?.delete(id);
     this.composerDrafts?.delete(id);

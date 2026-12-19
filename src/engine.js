@@ -62,10 +62,18 @@ const ASSIST_BATCH_RESULT_CHARS = 240_000;
 /** Compaction runs only when what it can summarise is at least this share of the limit. */
 const MIN_COMPACT_SHARE = 0.15;
 /**
- * After an automatic summary fails, the chat isn't summarised automatically again (on that model) until it has grown
- * by this share of the limit since; each further failure in a row doubles the share, up to the whole limit.
+ * After an automatic summary fails, the chat isn't summarised automatically again (on that model) until a new message
+ * finds it grown by this share of the limit since, or COMPACT_RETRY_OVER past the limit, whichever comes first.
  */
 const COMPACT_RETRY_GROWTH = 0.1;
+/**
+ * How far past the limit, as a share of it, a held chat can get before a new message tries again. Solder doesn't know
+ * the model's context window: the limit is what it's set to work within, so a held chat isn't left to grow on towards
+ * the window, however often its summaries failed. The summary request is no bigger than the chat (the cold one's
+ * transcript is cut to under the limit, and the warm one leaves out the newest turns). The same summary, in the same
+ * task, is tried again once the chat has grown by this share of the limit since it failed.
+ */
+const COMPACT_RETRY_OVER = 0.2;
 /** How often the panel hears that a tool call is still being written. */
 const DRAFTING_EVERY_MS = 400;
 /** The most of /compact's "what to keep" that goes into the summary request. */
@@ -162,9 +170,9 @@ function estimate(text) {
  */
 
 /**
- * A chat's last failed automatic summary: the range and model it was for, how big the chat was (in tokens, as
- * estimated), and how many failed in a row.
- * @typedef {{attempt: string, model: string, tokens: number, failures: number}} CompactHold
+ * A chat's last failed automatic summary: the range and model it was for, and how big the chat was (in tokens, as
+ * estimated).
+ * @typedef {{attempt: string, model: string, tokens: number}} CompactHold
  */
 
 class Engine {
@@ -1805,16 +1813,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // Summarising a sliver (a warm-up turn before a huge one) costs a request and saves nothing.
     const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, !preservePrefix, options.imageUrl), 0) * ratio;
     if (!force && summarisable < compactAt * MIN_COMPACT_SHARE) return "skipped";
-    // A summary that failed isn't asked for again before every step of the same task (once per task and model), nor
-    // billed again before every new message: not on that model until the chat has grown enough since. /compact always
-    // tries, and a summary that works clears the hold.
+    // A summary that failed isn't asked for again before every step of the same task, nor billed again before every
+    // new message: on that model, a new message waits until the chat has grown by a tenth of the limit since, or is a
+    // fifth past the limit; the same summary, in the same task, until the chat has grown by a fifth of the limit since.
+    // /compact always tries, and a summary that works clears the hold.
     const model = modelOf(chat, settings);
     const attempt = `${start}:${cut}:${limit}:${model}`;
     const hold = this.compactHolds.get(chat.id);
     const held = hold?.model === model ? hold : undefined;
-    if (!force && held && (held.attempt === attempt
-      || tokens < held.tokens + compactAt * Math.min(1, COMPACT_RETRY_GROWTH * 2 ** (held.failures - 1)))) return "skipped";
-    const holdBack = () => { if (!force) this.compactHolds.set(chat.id, { attempt, model, tokens, failures: (held?.failures || 0) + 1 }); };
+    if (!force && held && tokens < (held.attempt === attempt ? held.tokens + compactAt * COMPACT_RETRY_OVER
+      : Math.min(held.tokens + compactAt * COMPACT_RETRY_GROWTH, compactAt * (1 + COMPACT_RETRY_OVER)))) return "skipped";
+    const holdBack = () => { if (!force) this.compactHolds.set(chat.id, { attempt, model, tokens }); };
     const focus = String(options.focus || "").trim().slice(0, MAX_FOCUS_CHARS);
     this.emit({ type: "compacting", chat: chat.id });
     let reply;
