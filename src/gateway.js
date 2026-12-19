@@ -218,6 +218,16 @@ function callExtra(call) {
   } catch { return undefined; }
 }
 
+/** Whether a streamed tool-call piece carries anything: an id, a name, arguments or extra content. @param {unknown} piece */
+function callPiece(piece) {
+  if (!piece || typeof piece !== "object") return false;
+  const { id, function: fn, extra_content: extra } = /** @type {any} */ (piece);
+  const name = fn && typeof fn === "object" ? fn.name : undefined;
+  const args = fn && typeof fn === "object" ? fn.arguments : undefined;
+  return (typeof id === "string" && id !== "") || (typeof name === "string" && name !== "")
+    || (typeof args === "string" && args !== "") || (!!args && typeof args === "object") || (extra !== undefined && extra !== null);
+}
+
 class GatewayClient {
   /** @param {Settings} settings */
   constructor(settings) {
@@ -698,7 +708,13 @@ class ChatStream {
       if (!choice || typeof choice !== "object") continue;
       if ((choice.index ?? 0) !== 0) continue;
       const delta = choice.delta && typeof choice.delta === "object" ? choice.delta : {};
-      const pieces = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+      let pieces = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+      if (this.reason) {
+        // After the finish only trailers belong (usage, a session, an empty delta). A call or more of one there is
+        // refused before it touches the calls, so it can't run, and not retried: the reply was malformed.
+        if (pieces.some(callPiece)) throw new GatewayError("The gateway sent a tool call after finishing.");
+        pieces = [];
+      }
       for (let position = 0; position < pieces.length; position++) {
         const piece = pieces[position];
         if (!piece || typeof piece !== "object") continue;
