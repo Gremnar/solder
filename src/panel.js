@@ -3714,12 +3714,7 @@ class SolderPanel {
       case "delete": {
         const chat = this.chat; // the chat asked about
         if (this.isChatBusy(chat.id)) return;
-        const pick = await vscode.window.showWarningMessage(`Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
-        if (pick !== "Delete" || this.isChatBusy(chat.id)) return;
-        if (this.store.remove(chat.id) === false) {
-          vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
-          return;
-        }
+        if (!(await this.askDelete(chat))) return;
         this.subagents?.threads?.clear(chat.id);
         this.forgetGrants(chat.id);
         this.tools.removeBackups(chat.id);
@@ -4068,6 +4063,28 @@ class SolderPanel {
     }
   }
 
+  /**
+   * Ask before deleting a chat, and delete it only as it was when you said yes: one another window added to while
+   * the question was open is shown as it is now and asked about again, never deleted unseen. A new title alone
+   * doesn't count. @param {any} chat @returns {Promise<boolean>} whether it was deleted
+   */
+  async askDelete(chat) {
+    for (let asked = 0; asked < 3; asked++) {
+      const shown = this.store.revision(chat);
+      if (asked) this.post();
+      const pick = await vscode.window.showWarningMessage(asked
+        ? `The chat "${chat.title}" changed in another window while you were deciding. Delete it as it is now?`
+        : `Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
+      if (pick !== "Delete" || this.isChatBusy(chat.id)) return false;
+      const removed = this.store.remove(chat.id, { revision: shown });
+      if (removed === "changed") continue;
+      if (removed === false) vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
+      return removed === true;
+    }
+    vscode.window.showInformationMessage("This chat keeps changing in another window. Try deleting it again once that window is done.");
+    return false;
+  }
+
   /** Admission can replace the chat while the input box is open. Keep only
    * the requested ID and the dialog's initial text. @param {string} id @param {string} value */
   async renameChat(id, value) {
@@ -4125,12 +4142,7 @@ class SolderPanel {
       }
       case "delete": {
         if (this.isChatBusy(chat.id)) return busy();
-        const pick = await vscode.window.showWarningMessage(`Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
-        if (pick !== "Delete" || this.isChatBusy(chat.id)) return;
-        if (this.store.remove(chat.id) === false) {
-          vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
-          return;
-        }
+        if (!(await this.askDelete(chat))) return;
         this.subagents?.threads?.clear(chat.id);
         this.forgetGrants(chat.id);
         this.tools.removeBackups(chat.id);

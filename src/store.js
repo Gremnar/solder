@@ -844,8 +844,21 @@ class ChatStore {
     return true;
   }
 
-  /** @param {string} id */
-  remove(id) {
+  /**
+   * What's said in a chat as this window shows it, brought up to date first: what a delete is confirmed against
+   * (remove's `revision`). Its title isn't part of it, so a new automatic title doesn't ask again. @param {any} chat
+   */
+  revision(chat) {
+    this.refresh(chat);
+    return bodyOf(chat);
+  }
+
+  /**
+   * Delete a chat's file. With `revision` (see revision), only if what's said in it is still what was shown when
+   * the delete was confirmed: "changed" when another window added to it meanwhile, and nothing is deleted.
+   * @param {string} id @param {{revision?: string}} [options] @returns {boolean | "changed"}
+   */
+  remove(id, { revision } = {}) {
     // Share the writer's lock. Decline a busy delete instead of cleaning up a
     // live chat or deleting a new checkpoint between inspection and unlink.
     const target = this.file(id);
@@ -861,6 +874,8 @@ class ChatStore {
       try { current = parse(fs.readFileSync(target, "utf8")); }
       catch (error) { if (/** @type {any} */ (error).code !== "ENOENT") throw error; }
       if (this.batchAlive(current?.batchOwner) || ownsBatch(this.cache.get(id))) return false;
+      // Compared as a reader sees it (an interrupted batch's results filled in), as it was shown.
+      if (revision !== undefined && current && bodyOf(this.view(current)) !== revision) return "changed";
       fs.rmSync(target, { force: true });
     } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
     this.removed.add(id);
