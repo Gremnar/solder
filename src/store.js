@@ -141,6 +141,90 @@ function stampOf(file) {
   catch (error) { return /** @type {any} */ (error)?.code === "ENOENT" ? "" : null; }
 }
 
+/** How far into a chat file its list entry is looked for before the whole file is read instead. */
+const HEAD_MAX_BYTES = 256 * 1024;
+const HEAD_CHUNK_BYTES = 16 * 1024;
+/** How much of a file's end is looked at for its compaction: a little first, then enough for a long summary. */
+const TAIL_BYTES = [4 * 1024, 128 * 1024];
+const MESSAGES_KEY = Buffer.from('"messages"');
+const COMPACTION_KEY = Buffer.from(',"compaction":');
+
+/**
+ * A chat's outer fields, read from the start of its file without its messages: serializeChat writes every outer field
+ * before "messages", and a list entry needs nothing after it. null whenever the file isn't plainly in that shape, so
+ * the whole file is read as before: written by 0.3.26 or earlier (its usage and home come after its messages), named
+ * for another chat, not ending with its compaction, messages that aren't a list, no messages in the first 256 KB, or
+ * anything else unusual. @param {string} file @param {string} id the chat the file is named for @returns {any}
+ */
+function readHead(file, id) {
+  let fd;
+  try { fd = fs.openSync(file, "r"); } catch { return null; }
+  try {
+    const size = fs.fstatSync(fd).size;
+    // A whole file ends as serializeChat ends a chat: its compaction (null or an object) last, after its messages. Those
+    // bytes can't be inside a string, where a quote is always escaped, so a file cut short doesn't end that way.
+    let whole = false;
+    for (const want of TAIL_BYTES) {
+      const tail = Buffer.alloc(Math.min(want, size));
+      if (fs.readSync(fd, tail, 0, tail.length, size - tail.length) !== tail.length) return null; // cut while read
+      const key = tail.lastIndexOf(COMPACTION_KEY);
+      if (key < 0) { if (tail.length < size) continue; break; }
+      const rest = tail.subarray(key + COMPACTION_KEY.length).toString("utf8").trimEnd();
+      if (!rest.endsWith("}")) break;
+      const compaction = JSON.parse(rest.slice(0, -1));
+      whole = compaction === null || (typeof compaction === "object" && !Array.isArray(compaction));
+      break;
+    }
+    if (!whole) return null;
+    // JSON's structure is all ASCII, and no byte of a multi-byte UTF-8 character is, so the bytes are scanned as is.
+    // Only the bytes read so far (below `have`) are ever looked at.
+    const head = Buffer.allocUnsafe(Math.min(size, HEAD_MAX_BYTES));
+    let have = 0, depth = 0, inString = false, escaped = false, expectKey = false;
+    let keyStart = -1, keyEnd = -1, lastComma = -1, listAt = -1;
+    for (let at = 0; ; at++) {
+      if (at >= have) {
+        if (have >= head.length) return null;
+        const got = fs.readSync(fd, head, have, Math.min(HEAD_CHUNK_BYTES, head.length - have), have);
+        if (!got) return null;
+        have += got;
+      }
+      const byte = head[at];
+      if (listAt >= 0) {
+        if (byte !== 0x5b) return null; // "messages": [
+        const outer = JSON.parse(head.subarray(0, lastComma).toString("utf8") + "}");
+        const usage = outer?.usage;
+        if (outer?.id !== id || typeof outer.home !== "string" || !usage || typeof usage !== "object" || Array.isArray(usage)) return null;
+        return outer;
+      }
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (byte === 0x5c) escaped = true;
+        else if (byte === 0x22) { inString = false; if (keyStart >= 0 && keyEnd < 0) keyEnd = at + 1; }
+      } else if (byte === 0x22) {
+        inString = true;
+        if (depth === 1 && expectKey) { keyStart = at; keyEnd = -1; expectKey = false; }
+      } else if (byte === 0x7b || byte === 0x5b) {
+        if (depth === 0 && byte !== 0x7b) return null;
+        depth++;
+        if (depth === 1) expectKey = true;
+      } else if (byte === 0x7d || byte === 0x5d) {
+        if (--depth <= 0) return null; // the chat ended with no messages
+      } else if (depth === 1 && byte === 0x2c) {
+        lastComma = at;
+        expectKey = true;
+      } else if (depth === 1 && byte === 0x3a) {
+        if (keyStart >= 0 && keyEnd > keyStart && head.subarray(keyStart, keyEnd).equals(MESSAGES_KEY)) {
+          if (lastComma < 0) return null; // messages first: nothing to list it by
+          listAt = at + 1;
+        }
+        keyStart = -1;
+      } else if (depth === 0 && byte !== 0x20 && byte !== 0x0a && byte !== 0x0d && byte !== 0x09) return null;
+    }
+  } catch { return null; } finally {
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+  }
+}
+
 /** A home as it's compared: one form per folder, whatever the case or a trailing slash. @param {string | undefined} home */
 function homeKey(home) {
   return home ? path.resolve(home).toLowerCase() : "";
@@ -232,10 +316,12 @@ class ChatStore {
     const stamp = `${stat.mtimeMs}:${stat.size}`;
     const known = this.summaries.get(name);
     if (known && known.stamp === stamp) return known.summary;
-    // This window's own copy when the file is as it left it; the file's, when another window wrote it since.
+    // This window's own copy when the file is as it left it; the file's, when another window wrote it since. From a
+    // file, the fields before its messages are enough when it was written that way: every start lists every chat.
     const id = name.slice(0, -5);
     const mine = this.cache.get(id);
-    const chat = mine && (this.saving.has(id) || this.known.get(id)?.stamp === stamp) ? mine : this.read(id) ?? mine;
+    const chat = mine && (this.saving.has(id) || this.known.get(id)?.stamp === stamp) ? mine
+      : readHead(this.file(id), id) ?? this.read(id) ?? mine;
     const summary = chat ? { id: chat.id, title: chat.title, updated: chat.updated, pinned: !!chat.pinned, archived: !!chat.archived,
       home: chat.home ?? "", project: typeof chat.project === "string" ? chat.project : "" } : null;
     this.summaries.set(name, { stamp, summary });
@@ -828,7 +914,8 @@ class ChatStore {
       }
       copy.assist = { lost: true, why: "fork", since: Date.now() };
     }
-    const serializedCopy = JSON.stringify(copy);
+    // Laid out as every chat is saved (see readHead): a title source new to it would otherwise come last.
+    const serializedCopy = serializeChat(copy).text;
     const temporary = `${this.file(id)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     try {
       await fs.promises.writeFile(temporary, serializedCopy, "utf8");
