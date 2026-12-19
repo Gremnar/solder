@@ -48,10 +48,11 @@ const crlf = (data) => Buffer.from(lf(data).toString("latin1").replace(/\n/g, "\
  */
 
 /**
- * Reads a zip strictly: one entry after another from the first byte, the central directory right after the last,
- * its end record at the very end with no comment, local and central headers agreeing, names that read back as their
- * own bytes (a BOM kept; non-ASCII only when marked UTF-8), and no zip64, encryption, data descriptors, extra fields,
- * directories or unsafe or duplicate names. Throws on anything else.
+ * Reads a zip strictly, as no other reader could read differently: one entry after another from the first byte, each
+ * compressed stream ending exactly where its entry does, the central directory right after the last, its end record at
+ * the very end with no comment and no zip64 locator before it, local and central headers agreeing, names that read back
+ * as their own bytes (a BOM kept; non-ASCII only when marked UTF-8), and no zip64, encryption, data descriptors, extra
+ * fields, directories or unsafe or duplicate names. Throws on anything else.
  * @param {Buffer} buf
  * @returns {Member[]}
  */
@@ -65,6 +66,8 @@ function readZip(buf) {
     throw new Error("a split archive, a comment or inconsistent entry counts");
   }
   if (count === 0xffff || start + size !== end) throw new Error("the central directory doesn't end where the end record starts");
+  // A reader that finds a zip64 locator right before the end record goes by it instead.
+  if (end >= 20 && buf.readUInt32LE(end - 20) === 0x07064b50) throw new Error("a zip64 locator sits before the end record");
   // A leading BOM stays in the name (by default TextDecoder drops it, and other readers don't).
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   /** @type {Member[]} */
@@ -113,12 +116,19 @@ function readZip(buf) {
     local = from + fields.packed;
     if (local > start) throw new Error(`${shown(name)} runs into the central directory`);
     const stored = buf.subarray(from, local);
-    let data;
+    let data, used = stored.length;
     try {
-      data = fields.method === 0 ? Buffer.from(stored) : zlib.inflateRawSync(stored, { maxOutputLength: Math.max(1, fields.size) });
+      if (fields.method === 0) data = Buffer.from(stored);
+      else {
+        const inflated = /** @type {any} */ (zlib.inflateRawSync(stored, { info: true, maxOutputLength: Math.max(1, fields.size) }));
+        data = /** @type {Buffer} */ (inflated.buffer);
+        used = inflated.engine.bytesWritten;
+      }
     } catch (error) {
       throw new Error(`${shown(name)} doesn't inflate to its stated size (${/** @type {Error} */ (error).message})`);
     }
+    // Inflating stops at the stream's last block: bytes after it would be read by nobody, and checked by nothing.
+    if (used !== stored.length) throw new Error(`${shown(name)} has ${stored.length - used} bytes after its deflate stream`);
     if (data.length !== fields.size) throw new Error(`${shown(name)} is ${data.length} bytes, not the ${fields.size} its header says`);
     if ((zlib.crc32(data) >>> 0) !== fields.crc) throw new Error(`${shown(name)}'s CRC doesn't match its contents`);
     members.push({ name, method: fields.method, flags: fields.flags, time: fields.time, crc: fields.crc, size: fields.size,

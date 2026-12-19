@@ -232,6 +232,21 @@ test("Entry names are read as the Marketplace reads them: a leading BOM is kept,
   assert.throws(() => readZip(zipOf([{ name: "extension/caf\u00e9.js", data: Buffer.from("a"), flags: 0 }])), /isn't ASCII and isn't marked UTF-8/);
 });
 
+test("A member's compressed data is its deflate stream and nothing more, and no zip64 locator sits before the end record", (t) => {
+  const data = Buffer.from("exports.a = 1;\n");
+  assert.throws(() => readZip(zipOf([{ name: "extension/a.js", data, trailing: Buffer.from("SMUGGLED") }])), /extension\/a\.js has 8 bytes after its deflate stream/);
+  assert.throws(() => readZip(zipOf([{ name: "extension/a.js", data, trailing: zlib.deflateRawSync(data) }])), /bytes after its deflate stream/);
+  assert.throws(() => readZip(zipOf([{ name: "extension/a.js", data, method: 0, trailing: Buffer.from("x") }])), /not the 15 its header says/);
+  const r = release(t);
+  const members = readZip(fs.readFileSync(r.vsix()));
+  fs.writeFileSync(r.vsix(), zipOf(members.map((m) => m.name === "extension/package.json" ? { ...m, trailing: Buffer.alloc(4300, 65) } : m)));
+  fails(r.check(), /isn't a plain zip: extension\/package\.json has 4300 bytes after its deflate stream/);
+  // The last entry's external attributes spell a zip64 locator's signature 20 bytes before the end record.
+  const locator = zipOf([{ name: "extension/a1", data, external: 0x07064b50 }]);
+  assert.equal(locator.readUInt32LE(locator.length - 42), 0x07064b50);
+  assert.throws(() => readZip(locator), /zip64 locator/);
+});
+
 test("A checked tag needs the same member order and zip header fields; only the compressed bytes may differ", (t) => {
   const r = release(t);
   const members = readZip(fs.readFileSync(r.vsix()));
