@@ -749,7 +749,11 @@
     const before = transcript.scrollTop;
     keepFocus(transcript, () => { transcript.innerHTML = html; });
     for (const el of /** @type {NodeListOf<HTMLInputElement>} */ (transcript.querySelectorAll("[data-field], [data-sfield]"))) {
-      if (s.locked?.[String(el.dataset.field || el.dataset.sfield)]) { el.disabled = true; el.title = "Set by your organization"; }
+      const field = String(el.dataset.field || el.dataset.sfield);
+      if (s.locked?.[field]) {
+        el.disabled = true;
+        el.title = unreadLock(field) ? "Your organization's settings for Solder couldn't be read, so Solder stays read-only until they can be." : "Set by your organization";
+      }
     }
     // A new tab starts at its top; the same tab redrawn (a folder added, say) stays where you were.
     transcript.scrollTop = settingsTabShown === settingsTab ? before : 0;
@@ -816,7 +820,6 @@
     return `<label class="field-label" for="${id}"><span>${escape(text)}</span>${orgMark(field)}${extra}</label>`;
   }
 
-  /** "Set by your organization", for a field the policy enforces. @param {string} field */
   /** Settings' Default model choices: Tool models, then Assist models, each under its own heading when both are offered. @param {any} s */
   function modelOptions(s) {
     const option = (/** @type {any} */ m) => `<option value="${escape(m.id)}"${m.id === s.model ? " selected" : ""}>${escape(m.name)}${m.name !== m.id ? ` (${escape(m.id)})` : ""}</option>`;
@@ -828,8 +831,15 @@
       `<optgroup label="Assist models (free — depends on gateway)">${assists.map(option).join("")}</optgroup>`;
   }
 
+  /** "Set by your organization", for a field the policy enforces. @param {string} field */
   function orgMark(field) {
-    return state?.settings?.locked?.[field] ? `<span class="org">Set by your organization</span>` : "";
+    return state?.settings?.locked?.[field] ? `<span class="org">${unreadLock(field) ? "Your organization's settings couldn't be read" : "Set by your organization"}</span>` : "";
+  }
+
+  /** Whether a locked field is locked because the organization's settings couldn't be read: the access switch then
+   * stays on read-only, though nothing the organization set says so. @param {string} field */
+  function unreadLock(field) {
+    return field === "access" && !!state?.settings?.policyError;
   }
 
   /**
