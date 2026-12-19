@@ -1801,15 +1801,16 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         : this._patient(chat, { model: modelOf(chat, settings), signal, effort: "low", messages: [
           { role: "system", content: TEXTS.compactionSystem }, { role: "user", content: toolBudget === assistBudget && assistAsk ? assistAsk : askFor(toolBudget) }] }, true, reserve);
       for (const candidate of freeModels) {
+        let answer;
         try {
-          reply = await this._patient(chat, { model: candidate, signal, assist: true, stream: false, noUncertainRetry: true, messages: [{ role: "user", content: assistAsk }] }, true);
-          freeSide = true;
-          if (!String(reply.content || "").trim()) reply = null;
-          else break;
+          answer = await this._patient(chat, { model: candidate, signal, assist: true, stream: false, noUncertainRetry: true, messages: [{ role: "user", content: assistAsk }] }, true);
         } catch (error) {
           if (error instanceof Cancelled || signal.aborted) throw error;
-          reply = null;
+          continue;
         }
+        // A summary that didn't end normally is passed over, counted once (free), and the next writer tried.
+        if (signal.aborted || !summaryProblem(answer)) { reply = answer; freeSide = true; break; }
+        this._spend(chat, answer.usage, answer.credits, true, true);
       }
       if (!reply && !assistLane && preservePrefix && effective) {
         const prefixChat = /** @type {Chat} */ ({ ...chat, messages: chat.messages.slice(0, cut) });
@@ -1824,7 +1825,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
               messages: warmMessages, noUncertainRetry: true,
             }, true, reserve);
             this._spend(chat, warmReply.usage, warmReply.credits, false, true);
-            if (!warmReply.calls?.length && String(warmReply.content || "").trim()) {
+            if (signal.aborted || !summaryProblem(warmReply)) {
               reply = warmReply;
               freeSide = false;
               spent = true;
@@ -1835,7 +1836,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           }
         }
       }
-      if (!reply) { freeSide = assistLane; reply = await own(); }
+      if (!reply) {
+        if (signal.aborted) throw new Cancelled();
+        freeSide = assistLane;
+        reply = await own();
+      }
     } catch (error) {
       if (error instanceof Cancelled || signal.aborted) throw new Cancelled();
       this.emit({ type: "compaction-failed", chat: chat.id, message: error instanceof Error ? error.message : String(error) });
@@ -1843,7 +1848,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       return "failed";
     }
     if (!spent) this._spend(chat, reply.usage, reply.credits, freeSide, true); // free when an Assist model wrote it
-    if (!reply.content.trim()) { if (!force) failed.set(chat.id, attempt); return force ? "failed" : "skipped"; }
+    // Checked before anything changes: a summary cut off, filtered, asking for a tool, or arriving after Stop would
+    // stand in for the turns it covers for the rest of the chat. The previous recap and the turns stay as they are.
+    if (signal.aborted) throw new Cancelled();
+    const problem = summaryProblem(reply);
+    if (problem) {
+      this.emit({ type: "compaction-failed", chat: chat.id, message: problem });
+      if (!force) failed.set(chat.id, attempt);
+      return "failed";
+    }
     chat.compaction = { through: cut, summary: reply.content.trim() };
     pruneCompacted(chat);
     // New compaction epoch: release pinned prefix so the next Tool request snapshots fresh workspace instructions/rules.
@@ -2312,6 +2325,26 @@ function replyEnd(value) {
   if (["", "stop", "tool_calls", "tool_call", "function_call", "end_turn", "tool_use", "stop_sequence",
     "eos_token", "eos", "completed", "complete", "end_of_sequence"].includes(reason)) return "";
   return reason;
+}
+
+/** Finish reasons that mean the model wanted a tool, not that it had finished writing. */
+const TOOL_FINISH = new Set(["tool_calls", "tool_call", "function_call", "tool_use"]);
+
+/**
+ * Why a summary can't stand in for the turns it covers, for the person to read; "" when it can. A summary has to end
+ * normally: a stream always says how it finished, and an answer sent whole that doesn't say may have been cut short.
+ * @param {any} reply
+ */
+function summaryProblem(reply) {
+  if (!reply) return "no summary came back";
+  const raw = String(reply.finishReason ?? "").trim().toLowerCase();
+  if (reply.calls?.length || TOOL_FINISH.has(raw)) return "the summary asked to use a tool instead";
+  if (!raw) return "the summary didn't say it had finished";
+  const reason = replyEnd(raw);
+  if (reason === "length") return "the summary was cut off at the output limit";
+  if (reason) return `the summary ended early (${reason.replace(/[^\w -]/g, "").slice(0, 40)})`;
+  if (!String(reply.content || "").trim()) return "the summary was empty";
+  return "";
 }
 
 /**
