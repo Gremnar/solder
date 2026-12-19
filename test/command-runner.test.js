@@ -1354,6 +1354,8 @@ test("Ordinary test selections repeat: go's name patterns and -cpu list, cargo's
   fs.mkdirSync(out, { recursive: true });
   t.after(() => fs.rmSync(out, { recursive: true, force: true }));
   fs.symlinkSync(out, path.join(root, "outlink"), "junction");
+  // A link whose own name is a comma list of plain names that lead nowhere.
+  fs.symlinkSync(out, path.join(root, "x,y"), "junction");
   const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
   /** @type {[string, string[], string?][]} */
   const repeats = [
@@ -1424,7 +1426,9 @@ test("Ordinary test selections repeat: go's name patterns and -cpu list, cargo's
     // itself the name of something in the run folder.
     ["node", ["verify.cjs", "-n=5"]], ["node", ["verify.cjs", "-1"]], ["python", ["check.py", "-coutlink"]], ["python", ["check.py", "-voutlink"]],
     ["node", ["verify.cjs", "-v.x"]], ["node", ["verify.cjs", "-vx-y"]], ["node", ["verify.cjs", "-v_x"]], ["node", ["verify.cjs", "-v@x"]],
-    ["node", ["verify.cjs", "-vq"]], ["bash", ["run.sh", "-e:u"]],
+    ["node", ["verify.cjs", "-vq"]], ["bash", ["run.sh", "-e:u"]], ["node", ["verify.cjs", "-1x"]],
+    // A pattern starting with "-", which reads as an option; a comma list that, whole, names a link outside.
+    ["go", ["test", "-run", "-v", "./..."], "gomod"], ["node", ["verify.cjs", "x,y"]], ["node", ["verify.cjs", "--tags=x,y"]],
   ];
   for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
   // A name in a comma list or a short flag's ending that is a saved file is stamped, so editing it asks again.
