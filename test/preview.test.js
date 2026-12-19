@@ -726,6 +726,66 @@ test("S3: the panel opens a file outside the workspace only when asked to, stati
   }
 });
 
+// The preview's scope check and resolve()'s refusal of links to a network share came from separate branches: here they
+// meet with the real WorkspaceTools behind the panel, not a stand-in for shownChatPath.
+test("A chat link to a page through a workspace link to a share isn't previewed, and the share isn't reached: resolve() refuses it first", { skip: process.platform !== "win32" }, async (t) => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-preview-share-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const ws = path.join(tmp, "ws"), elsewhere = path.join(tmp, "elsewhere");
+  for (const d of [ws, elsewhere]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(ws, "index.html"), "<p>ws</p>");
+  fs.writeFileSync(path.join(elsewhere, "page.html"), "<p>share</p>");
+  const link = path.join(ws, "site");
+  fs.symlinkSync(elsewhere, link, "junction");
+  const state = { trusted: true, folders: [ws], panels: [], warnings: /** @type {any[]} */ ([]), infos: [], answer: undefined };
+  const fakeVscode = { ...stubPreviewVscode(state), languages: { onDidChangeDiagnostics: () => ({ dispose() {} }), getDiagnostics: () => [] } };
+  const [{ SolderPanel }, { WorkspaceTools }] = requireWith(fakeVscode, ["../src/panel.js", "../src/tools.js"]);
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(tmp, "store") }, subscriptions: [] }));
+  tools.roots = () => [ws];
+  tools.referenceFolders = () => [];
+  const panel = Object.create(SolderPanel.prototype);
+  panel.chat = { id: "c1" };
+  panel.tools = tools;
+  panel.useChat = () => {};
+  /** @type {[string, any][]} */
+  const opened = [];
+  panel.preview = { open: async (/** @type {string} */ p, /** @type {any} */ o) => { opened.push([p, o]); return { ok: true }; } };
+
+  // The junction's own text names a share (one made to a mapped drive's share reads so): read on this PC, never followed.
+  const readlink = fs.readlinkSync;
+  t.mock.method(fs, "readlinkSync", (/** @type {string} */ p, /** @type {any[]} */ ...rest) => p === link ? "\\\\server\\share\\site" : readlink(p, ...rest));
+  const unc = (/** @type {any} */ p) => /^[\\/]{2}/.test(String(p));
+  const lstat = fs.lstatSync, real = fs.realpathSync.native;
+  /** Paths that would reach the share: a network path, or one through the link (which leads there). @type {string[]} */
+  const reached = [];
+  const through = (/** @type {any} */ p) => String(p).toLowerCase().startsWith(link.toLowerCase() + path.sep);
+  t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => {
+    if (unc(p) || through(p)) reached.push(String(p));
+    return unc(p) ? undefined : lstat(p, o);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p, /** @type {any[]} */ ...rest) => {
+    if (unc(p) || through(p)) reached.push(String(p));
+    return unc(p) ? p : real(p, ...rest);
+  });
+
+  await panel.onMessage({ type: "previewFile", path: "site/page.html" });
+  await panel.pathAction("preview", "site/page.html", "site/page.html");
+  assert.deepEqual(opened, [], "nothing is previewed");
+  assert.deepEqual(reached, [], "nothing on the way to the share was looked at");
+  assert.deepEqual(state.warnings.map((w) => w[0]), ["Solder: couldn't preview site/page.html.", "Solder: site/page.html isn't a path that can be used here."]);
+
+  // The same chain previews a page that's really in the workspace, as before.
+  await panel.onMessage({ type: "previewFile", path: "index.html" });
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0][0], path.join(ws, "index.html"));
+  assert.equal(opened[0][1].scripts, undefined, "not pinned static");
+  assert.ok(opened[0][1].roots.includes(ws));
+  assert.equal(state.warnings.length, 2);
+});
+
 test("S3: the Preview command asks before opening a file outside the workspace, and says why an open failed", async () => {
   const state = { trusted: true, folders: ["C:\\work"], panels: [], warnings: /** @type {any[]} */ ([]), infos: /** @type {any[]} */ ([]), answer: /** @type {string | undefined} */ (undefined) };
   const [extension] = requireWith(stubPreviewVscode(state), ["../src/extension.js"], { "./panel.js": { SolderPanel: class {}, KEY: "solder.apiKey" } });
