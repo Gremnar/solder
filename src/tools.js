@@ -3957,15 +3957,16 @@ function networkLink(full, folders, walks) {
   const seen = (dir, last) => {
     if (!memo) return look(dir);
     if (last) {
-      // The folder's own entries: any reparse point is listed as a link, so a name listed as written, and not as a
-      // link, isn't one. Any other name is looked at itself: a link, a folder that can't be listed, and a name Windows
-      // finds that the listing doesn't give as written (a short 8.3 name, a trailing dot or space, another case or
-      // normal form).
+      // The folder's own entries: any reparse point is listed as a link, so a name listed as written as a plain file
+      // or folder isn't one. Any other name is looked at itself: a link, an entry listed with no type (as some file
+      // systems list every entry on POSIX), a folder that can't be listed, and a name Windows finds that the listing
+      // doesn't give as written (a short 8.3 name, a trailing dot or space, another case or normal form).
       const folder = path.dirname(dir);
       let plain = memo.plain.get(folder);
       if (plain === undefined) {
         try {
-          plain = new Set(fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => !entry.isSymbolicLink()).map((entry) => entry.name));
+          plain = new Set(fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isFile() || entry.isDirectory())
+            .map((entry) => entry.name));
         } catch { plain = null; }
         memo.plain.set(folder, plain);
       }

@@ -1616,10 +1616,11 @@ test("problems with no path looks at a file whose name its folder's listing does
     // entries stand in). Windows also finds them by names the listing doesn't give: a short 8.3 name, a trailing dot
     // or space, another case; and another normal form stands for a file system that folds those. A folder that tells
     // case apart can also hold a plain file whose name differs from a link's only in case: the link's own name, as
-    // listed, is still looked at.
+    // listed, is still looked at. So is a link listed with no type, as some file systems list every entry on POSIX.
     const share = "\\\\server\\share\\x.ts", nfd = "cafe\u0301.ts";
-    const aliases = ["link_to_share.ts", "LINK_T~1.TS", "link_to_share.ts.", "link_to_share.ts ", "Link_To_Share.ts", "caf\u00e9.ts"].map((name) => path.join(e2, name));
-    const link = (/** @type {string} */ p) => path.dirname(p) === e2 && ["link_to_share.ts", "link_t~1.ts", "caf\u00e9.ts"]
+    const aliases = ["link_to_share.ts", "LINK_T~1.TS", "link_to_share.ts.", "link_to_share.ts ", "Link_To_Share.ts", "caf\u00e9.ts",
+      "untyped.ts"].map((name) => path.join(e2, name));
+    const link = (/** @type {string} */ p) => path.dirname(p) === e2 && ["link_to_share.ts", "link_t~1.ts", "caf\u00e9.ts", "untyped.ts"]
       .includes(path.basename(p).normalize("NFC").replace(/[. ]+$/, "").toLowerCase());
     const shown = /** @type {any[]} */ ([...list(), ...aliases.map((full) => [{ fsPath: full, scheme: "file" },
       [{ severity: 0, message: "alias problem", range: { start: { line: 0, character: 0 } } }]])]);
@@ -1630,7 +1631,9 @@ test("problems with no path looks at a file whose name its folder's listing does
       const entries = readdir(dir, options);
       if (!options?.withFileTypes || dir !== e2) return entries;
       const fake = (/** @type {string} */ name, linked = true) => Object.assign(Object.create(entries[0]), { name, isSymbolicLink: () => linked, isFile: () => !linked });
-      return [...entries, fake("link_to_share.ts"), fake(nfd), fake("LINK_TO_SHARE.TS", false)];
+      const untyped = Object.assign(Object.create(entries[0]), { name: "untyped.ts", isSymbolicLink: () => false, isFile: () => false,
+        isDirectory: () => false });
+      return [...entries, fake("link_to_share.ts"), fake(nfd), fake("LINK_TO_SHARE.TS", false), untyped];
     });
     t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => {
       if (!link(p)) return lstat(p, o);
