@@ -3541,9 +3541,12 @@ function legacyEncodingOf(document) {
 }
 
 /** Refuse, before anything is backed up or changed, text an open Windows-1252 document can't save as it is: VS Code
- * would write another character in its place and go on showing it. @param {any} document @param {string} text */
+ * would write another character in its place and go on showing it. A NUL too, as for the file closed: Solder would
+ * read the file as binary afterwards. @param {any} document @param {string} text */
 function keepsText(document, text) {
-  if (legacyEncodingOf(document) === "windows1252" && encodeWindows1252(text) === null) throw new ToolError(RESULTS.legacyEncoding);
+  if (legacyEncodingOf(document) === "windows1252" && (encodeWindows1252(text) === null || text.includes("\0"))) {
+    throw new ToolError(RESULTS.legacyEncoding);
+  }
 }
 
 /**

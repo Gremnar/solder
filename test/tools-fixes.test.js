@@ -1307,12 +1307,15 @@ test("an open Windows-1252 document refuses text it can't keep, before anything 
       const doc = openLegacy(full);
       const change = (/** @type {string} */ value) => tools.run(name, name === "write_file" ? { path: "single.txt", content: value + "\r\n" }
         : { path: "single.txt", old_text: doc.text.replace(/\r\n$/, ""), new_text: value }, { chat });
-      const bad = await change("snow \u2603");
-      assert.ok(bad.failed && !bad.change && bad.output.includes(RESULTS.legacyEncoding), name + ": " + bad.output);
-      assert.deepEqual(fs.readFileSync(full), original, name);
-      assert.equal(doc.text, "caf\xe9\r\n", name);
-      assert.equal(doc.isDirty, false, name);
-      assert.deepEqual(backups(), [], name);
+      // A NUL too, as when the file is closed: Solder would read the file as binary afterwards.
+      for (const value of ["snow \u2603", "nul " + NUL]) {
+        const bad = await change(value);
+        assert.ok(bad.failed && !bad.change && bad.output.includes(RESULTS.legacyEncoding), name + ": " + bad.output);
+        assert.deepEqual(fs.readFileSync(full), original, name);
+        assert.equal(doc.text, "caf\xe9\r\n", name);
+        assert.equal(doc.isDirty, false, name);
+        assert.deepEqual(backups(), [], name);
+      }
       const good = await change("cr\xe8me \u20ac");
       assert.ok(good.change && !good.failed && !good.change.uncertain, name + ": " + good.output);
       assert.deepEqual(fs.readFileSync(full), Buffer.from("cr\xe8me \x80\r\n", "latin1"), name);
