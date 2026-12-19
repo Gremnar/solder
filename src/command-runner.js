@@ -522,14 +522,22 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // Windows walks into junctions. Names go skips (".x", "_x", testdata) don't count. An import path that isn't local
     // (`fmt`, `all`, `example.com/x`) is found through the module, GOPATH or GOROOT, outside the working folder, and a
     // "..." anywhere but as a whole last part matches names nothing here lists. A folder named as Windows wouldn't keep
-    // it (`asWritten`), too much to read, or any error, asks.
-    const goPackages = (/** @type {string} */ word) => {
+    // it (`asWritten`), too much to read, or any error, asks. `goPackage` checks a package's name and where it leads,
+    // and gives its folder; `goFolders` reads that folder, and below it for "/...".
+    /** @param {string} word @returns {{dir: string, all: boolean} | undefined} */
+    const goPackage = word => {
       try {
         const slashed = win ? word.replace(/\\/g, "/") : word;
-        if (!/^\.\.?(?:\/|$)/.test(slashed) && !path.isAbsolute(word)) return false;
+        if (!/^\.\.?(?:\/|$)/.test(slashed) && !path.isAbsolute(word)) return;
         const all = /(?:^|\/)\.\.\.$/.test(slashed), fixed = all ? slashed.slice(0, -3) || "." : slashed;
         const dir = path.resolve(run, fixed);
-        if (fixed.includes("...") || !under(dir, root) || !asWritten(dir) || !under(nearestReal(dir), root)) return false;
+        if (fixed.includes("...") || !under(dir, root) || !asWritten(dir) || !under(nearestReal(dir), root)) return;
+        return { dir, all };
+      } catch { return; }
+    };
+    /** @param {{dir: string, all: boolean}} found */
+    const goFolders = ({ dir, all }) => {
+      try {
         const stat = fs.statSync(dir, { throwIfNoEntry: false });
         if (!stat) return true;
         if (!stat.isDirectory()) return false;
@@ -618,8 +626,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       // none: cargo test hands one such word to the test binaries, which libtest matches against test names, so one
       // test name (`TEST_NAME`) may come before "--", and any number after it. After "--" come the test binary's,
       // compiler's or script's own words: cargo test's may be libtest's options and test names, clippy's lint levels,
-      // npm's saved files; dotnet's change the test settings, so they ask, as cargo build's and go's "--" do. go's "-args", after which the words reach the
-      // test binary, is no listed option, so it asks.
+      // npm's saved files; dotnet's change the test settings, so they ask, as cargo build's and go's "--" do. go's
+      // "-args", after which the words reach the test binary, is no listed option, so it asks.
       const words = list.slice(kind === "npm" && !/^t(?:est)?$/.test(list[0]) ? 2 : 1);
       /** dotnet's named project or solution, and go's packages. @type {string[]} */
       const projects = [], packages = [];
@@ -652,8 +660,12 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         if (!assigned && set.valued.test(word) && plainValue(words[at + 1], set, word)) { at++; continue; }
         listed = false;
       }
-      // go's packages are read last, and only while the command can still repeat: a large tree takes time to read.
-      if (listed && !packages.every(goPackages)) listed = false;
+      // go's packages are read last, and only while the command can still repeat: a large tree takes time to read. Every
+      // package's name is checked before any folder is read.
+      if (listed) {
+        const found = packages.map(goPackage);
+        if (found.includes(undefined) || !found.every(one => one && goFolders(one))) listed = false;
+      }
       // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
       for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
     }

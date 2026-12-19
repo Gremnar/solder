@@ -1253,6 +1253,14 @@ test("A go check reads its packages' folders last, only while it can still repea
     assert.equal(plan(args)?.repeatable, false, args.join(" "));
     assert.equal(reads, 0, args.join(" "));
   }
+  // Nor does a package that asks by its name alone, before or after one that would be read: every package's name is
+  // checked before any folder is read.
+  for (const args of [["test", "./...", "./away/../../.."], ["test", "./...", "fmt"], ["test", "./...", "./pk..."], ["test", "fmt", "./..."],
+    ["test", "./many/...", "./pkg", "example.invalid/x"]]) {
+    reads = 0;
+    assert.equal(plan(args)?.repeatable, false, args.join(" "));
+    assert.equal(reads, 0, args.join(" "));
+  }
   reads = 0;
   assert.equal(plan(["test", "./..."])?.repeatable, true);
   assert.ok(reads > 0);
