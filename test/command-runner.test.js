@@ -718,6 +718,24 @@ test("Run stamps include conftest along each named pytest file, node and folder"
   }
 });
 
+test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {
+  const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/test_a.py": "" });
+  placeholder(tools, "python");
+  fs.writeFileSync(path.join(tools, "x.py"), "");
+  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
+  for (const first of ["../outside.py", "linked/x.py"]) {
+    const plan = () => commandPlan(context, { program: "python", args: ["-m", "pytest", first, "tests/test_a.py::test_x"] });
+    for (const name of ["tests/conftest.py", "tests/test_a.py"]) {
+      for (const value of ["first", "other"]) {
+        const before = plan();
+        assert.equal(before?.repeatable, false, first);
+        fs.writeFileSync(path.join(root, name), value);
+        assert.notEqual(plan()?.stamp, before.stamp, first + " then " + name);
+      }
+    }
+  }
+});
+
 test("Run follows manifest links for stamps and disables repeats for outside targets", t => {
   const { root, tools, context } = fixture(t, { "package.json": "{}", "check.js": "" });
   placeholder(tools, "node");

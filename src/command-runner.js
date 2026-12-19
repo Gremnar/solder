@@ -411,15 +411,16 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       }
     }
     if (kind === "pytest") {
+      // As with the manifests, a target that can't repeat doesn't end the stamping of the others.
       const seen = new Set();
       for (const arg of list) {
         if (arg.startsWith("-")) continue;
         const target = path.resolve(run, arg.split("::", 1)[0]);
-        if (!under(target, root)) { listed = false; break; }
+        if (!under(target, root)) { listed = false; continue; }
         const stat = fs.statSync(target, { throwIfNoEntry: false });
         if (!stat) continue;
         const real = fs.realpathSync.native(target);
-        if (!under(real, root)) { listed = false; break; }
+        if (!under(real, root)) { listed = false; continue; }
         if (stat.isFile() && !saved(target)) listed = false;
         for (const name of [target, real]) {
           let dir = stat.isDirectory() ? name : path.dirname(name);
