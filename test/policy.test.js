@@ -301,3 +301,156 @@ test("H2: malformed security-relevant policy values fail closed, stay locked, an
   await wrapped.update("embedDailyBudget", 500_000, 1);
   assert.deepEqual(user.updates, []);
 });
+
+test("S3: refresh reads both hives in parallel, keeps HKLM-over-HKCU merge order, and fails closed on either error", async () => {
+  const started = [];
+  /** @type {Record<string, () => void>} */
+  const release = {};
+  const policy = new Policy({
+    platform: "win32",
+    read: (key) => new Promise((resolve) => {
+      started.push(key);
+      release[key] = () => resolve(/^HKLM/.test(key)
+        ? new Map([["MaxRounds", 12]])
+        : new Map([["MaxRounds", 99], ["Model", "model-a"]]));
+    }),
+  });
+  const pending = policy.refresh();
+  // Both hives must be launched concurrently before either settles.
+  assert.equal(started.length, 2, "expected HKCU and HKLM reads to start in parallel");
+  // Resolve HKLM before HKCU to confirm merge order still puts HKLM over HKCU.
+  release["HKLM\\SOFTWARE\\Policies\\Gremnar\\Solder"]();
+  await new Promise((r) => setImmediate(r));
+  release["HKCU\\SOFTWARE\\Policies\\Gremnar\\Solder"]();
+  await pending;
+  assert.equal(policy.error, "");
+  assert.equal(policy.wrap(userConfig({})).get("maxRounds", 30), 12, "HKLM must override HKCU regardless of completion order");
+  assert.equal(policy.wrap(userConfig({})).get("model", ""), "model-a");
+
+  // If either hive fails, refresh fails closed.
+  for (const failPrefix of ["HKLM", "HKCU"]) {
+    const failing = new Policy({
+      platform: "win32",
+      read: async (key) => {
+        if (key.startsWith(failPrefix)) throw new Error(`${failPrefix} denied`);
+        return new Map([["ReadOnly", 0]]);
+      },
+    });
+    await failing.refresh();
+    assert.match(failing.error, new RegExp(`${failPrefix} denied`));
+    assert.equal(failing.values.size, 0);
+  }
+});
+
+test("S3: readKey parent-first shortcut with injected execFile handles absent, present, query failure, access denied, and unexpected output", async () => {
+  const fs = require("node:fs");
+  const { readKey, KEYS } = require("../src/policy.js");
+  const key = KEYS[0]; // HKLM\SOFTWARE\Policies\Gremnar\Solder
+  const fullKey = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\\Solder";
+
+  // 1. Parent does not list vendor key: settles in one query, never exports.
+  {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      if (args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n", "");
+        return;
+      }
+      cb(new Error("unexpected call"));
+    };
+    const res = await readKey(key, { exec });
+    assert.equal(res, null);
+    assert.equal(calls.length, 1, "absent vendor key should take a single reg query");
+    assert.deepEqual(calls[0], ["query", "HKLM\\SOFTWARE\\Policies", "/reg:64"]);
+  }
+
+  // 2. Parent lists the vendor key: takes full export path and parses values.
+  {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      if (args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n", "");
+        return;
+      }
+      if (args[0] === "export" && args[1] === key) {
+        const regText = `\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[${fullKey}]\r\n"ReadOnly"=dword:00000001\r\n`;
+        fs.writeFileSync(args[2], Buffer.from(regText, "utf16le"));
+        cb(null, "", "");
+        return;
+      }
+      cb(new Error("unexpected call"));
+    };
+    const res = await readKey(key, { exec });
+    assert.ok(res instanceof Map);
+    assert.equal(res.get("ReadOnly"), 1);
+    assert.equal(calls[0][0], "query");
+    assert.equal(calls[1][0], "export");
+  }
+
+  // 3. Parent query fails (e.g. spawn/EACCES error): takes full path and fails closed.
+  {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      const err = Object.assign(new Error("spawn EACCES"), { code: "EACCES" });
+      cb(err, "", "");
+    };
+    await assert.rejects(readKey(key, { exec }), /reg\.exe couldn't run: EACCES/);
+    assert.equal(calls[0][0], "query");
+    assert.equal(calls[1][0], "export");
+  }
+
+  // 4a. Access denied on parent Policies key (exit 1 on every query/export): fails closed.
+  {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      const err = Object.assign(new Error("Command failed"), { code: 1 });
+      cb(err, "", "ERROR: Access is denied.\r\n");
+    };
+    await assert.rejects(readKey(key, { exec }), /reg\.exe couldn't verify the policy key/);
+    assert.ok(calls.some((a) => a[0] === "export"));
+  }
+
+  // 4b. Access denied on vendor/policy subkey (parent lists Gremnar, but export & query of Solder/Gremnar fail): fails closed.
+  {
+    const exec = (_cmd, args, _opts, cb) => {
+      if (args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\r\n", "");
+        return;
+      }
+      const err = Object.assign(new Error("Command failed"), { code: 1 });
+      cb(err, "", "ERROR: Access is denied.\r\n");
+    };
+    await assert.rejects(readKey(key, { exec }), /the policy key is there, but couldn't be read/);
+  }
+
+  // 5. Unexpected output on parent query (empty stdout, unrelated output, or stderr with exit 0): falls through to full path.
+  for (const [stdout, stderr] of [
+    ["", ""],
+    ["   \r\n", ""],
+    ["Access is denied\r\n", ""],
+    ["HKEY_LOCAL_MACHINE\\SOFTWARE\\Other\r\n", ""],
+    ["\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n", "WARNING: partial\r\n"],
+  ]) {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      if (calls.length === 1 && args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, stdout, stderr);
+        return;
+      }
+      const err = Object.assign(new Error("Command failed"), { code: 1 });
+      cb(err, "", "ERROR: Access is denied.\r\n");
+    };
+    await assert.rejects(readKey(key, { exec }), /couldn't verify/, `unexpected parent output must take full fail-closed path: ${JSON.stringify([stdout, stderr])}`);
+    assert.equal(calls[1][0], "export");
+  }
+});

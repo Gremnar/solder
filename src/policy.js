@@ -124,11 +124,11 @@ function fullKeyName(key) {
  * Positively confirm that `key` does not exist by walking up to the nearest readable ancestor via `reg query`
  * and verifying the missing child segment is absent from its enumerated subkeys (locale-independent; fails closed
  * on Access Denied or arbitrary reg.exe failures).
- * @param {string} reg @param {string} key @returns {Promise<void>} resolves if confirmed absent, rejects otherwise
+ * @param {string} reg @param {string} key @param {typeof execFile} [exec] @returns {Promise<void>} resolves if confirmed absent, rejects otherwise
  */
-async function confirmKeyAbsent(reg, key) {
+async function confirmKeyAbsent(reg, key, exec = execFile) {
   const execQuery = (/** @type {string} */ target) => new Promise((resolve, reject) => {
-    execFile(reg, ["query", target, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (err, stdout) => {
+    exec(reg, ["query", target, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (err, stdout) => {
       if (!err) resolve(String(stdout || ""));
       else reject(err);
     });
@@ -162,14 +162,56 @@ function unescapeReg(/** @type {string} */ text) {
 }
 
 /**
- * One key's values, by exporting it with reg.exe. null when the key isn't there.
- * @param {string} key @returns {Promise<Map<string, string | number | string[]> | null>}
+ * Whether a `reg query <policies> /reg:64` result cleanly confirms `vendor` is absent.
+ * Any error, stderr output, empty stdout, or unexpected line returns false so the caller takes the full fail-closed path.
+ * @param {string} policies @param {string} vendor lowercased full key name @param {any} err @param {any} stdout @param {any} stderr
  */
-function readKey(key) {
+function parentConfirmsAbsent(policies, vendor, err, stdout, stderr) {
+  if (err || String(stderr || "").trim()) return false;
+  const fullPolicies = fullKeyName(policies).toLowerCase();
+  const childPrefix = fullPolicies + "\\";
+  const lines = String(stdout || "").split(/\r?\n/);
+  let inHeader = false;
+  let sawValid = false;
+  for (const raw of lines) {
+    if (!raw.trim()) { inHeader = false; continue; }
+    if (inHeader && /^\s{4}\S/.test(raw)) continue;
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed === fullPolicies) { inHeader = true; sawValid = true; continue; }
+    inHeader = false;
+    if (!trimmed.startsWith(childPrefix) || trimmed.length === childPrefix.length) return false;
+    if (trimmed === vendor) return false;
+    sawValid = true;
+  }
+  return sawValid;
+}
+
+/**
+ * One key's values, by exporting it with reg.exe. null when the key isn't there.
+ * Checks the parent `...\Policies` listing first for the common case where no vendor key exists at all;
+ * any error, denial, vendor presence, or unexpected output falls through to the full fail-closed export path.
+ * @param {string} key @param {{exec?: typeof execFile}} [options] @returns {Promise<Map<string, string | number | string[]> | null>}
+ */
+function readKey(key, { exec = execFile } = {}) {
   const reg = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+  const parts = key.split("\\").filter(Boolean);
+  if (parts.length < 4) return readKeyFully(reg, key, exec);
+  const policies = parts.slice(0, 3).join("\\");
+  const vendor = fullKeyName(parts.slice(0, 4).join("\\")).toLowerCase();
+  return new Promise((resolve) => {
+    try {
+      exec(reg, ["query", policies, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (err, stdout, stderr) => {
+        resolve(parentConfirmsAbsent(policies, vendor, err, stdout, stderr));
+      });
+    } catch { resolve(false); }
+  }).then((absent) => absent ? null : readKeyFully(reg, key, exec));
+}
+
+/** @param {string} reg @param {string} key @param {typeof execFile} exec @returns {Promise<Map<string, string | number | string[]> | null>} */
+function readKeyFully(reg, key, exec) {
   const file = path.join(os.tmpdir(), `solder-policy-${crypto.randomBytes(6).toString("hex")}.reg`);
   return new Promise((resolve, reject) => {
-    execFile(reg, ["export", key, file, "/y", "/reg:64"], { windowsHide: true, timeout: READ_MS }, (error) => {
+    exec(reg, ["export", key, file, "/y", "/reg:64"], { windowsHide: true, timeout: READ_MS }, (error) => {
       const done = (/** @type {() => void} */ then) => { fs.rm(file, { force: true }, () => {}); then(); };
       try {
         if (error && /** @type {any} */ (error).killed) { done(() => reject(new Error("reg.exe took too long"))); return; }
@@ -178,12 +220,12 @@ function readKey(key) {
         if (error || !fs.existsSync(file)) {
           // The export failed. That's "nothing enforced" ONLY if `reg query` fails AND a readable ancestor positively
           // confirms the key is absent: access denied or transient reg.exe failures always fail closed.
-          execFile(reg, ["query", key, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (queryError) => {
+          exec(reg, ["query", key, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (queryError) => {
             if (!queryError) { done(() => reject(new Error("the policy key is there, but reg.exe couldn't export it"))); return; }
             if (/** @type {any} */ (queryError).killed || typeof /** @type {any} */ (queryError).code === "string") {
               done(() => reject(new Error("reg.exe couldn't check the policy key"))); return;
             }
-            confirmKeyAbsent(reg, key).then(() => done(() => resolve(null)), (verifyErr) => done(() => reject(verifyErr)));
+            confirmKeyAbsent(reg, key, exec).then(() => done(() => resolve(null)), (verifyErr) => done(() => reject(verifyErr)));
           });
           return;
         }
@@ -233,11 +275,9 @@ class Policy {
     try {
       /** @type {Map<string, any>} */
       const merged = new Map();
-      // User policy first, computer policy over it.
-      for (const key of [...KEYS].reverse()) {
-        const found = await this.read(key);
-        for (const [name, value] of found || []) merged.set(name.toLowerCase(), value);
-      }
+      // Both hives at once; merged in the same order (user policy first, computer policy over it).
+      const found = await Promise.all([...KEYS].reverse().map((key) => this.read(key)));
+      for (const values of found) for (const [name, value] of values || []) merged.set(name.toLowerCase(), value);
       this.apply(merged, "");
     } catch (error) {
       this.apply(new Map(), `Your organization's settings for Solder couldn't be read (${/** @type {any} */ (error)?.message || error}), so Solder won't connect until they can be. Ask your IT team.`);
