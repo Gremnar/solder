@@ -616,6 +616,31 @@ test("the diagnostics waits are the real ones unless a test passes shorter", () 
   assert.deepEqual([quick.waits.edit, quick.waits.cold], [5, 4000]);
 });
 
+test("a problems check that ends at its full wait leaves no settle timer behind", async (t) => {
+  const { ws, tools, done } = workspace("settle");
+  const real = { set: globalThis.setTimeout, clear: globalThis.clearTimeout };
+  /** @type {any[]} */
+  const settles = [];
+  try {
+    const full = path.join(ws, "a.ts");
+    fs.writeFileSync(full, "");
+    /** @type {any} */ (tools).waits = { ...tools.waits, settle: 60_000 };
+    const cleared = new Set();
+    t.mock.method(globalThis, "setTimeout", (/** @type {any} */ fn, /** @type {number} */ ms, /** @type {any[]} */ ...rest) => {
+      const handle = real.set(fn, ms, ...rest);
+      if (ms === 60_000) settles.push(handle);
+      return handle;
+    });
+    t.mock.method(globalThis, "clearTimeout", (/** @type {any} */ handle) => { cleared.add(handle); return real.clear(handle); });
+    // A change heard at once starts the pause to let more come, and the full wait (50 ms) ends first.
+    const heard = tools.diagnosticsFor({ full }, 50, "typescript");
+    report(full, []);
+    assert.equal(await heard, true);
+    assert.equal(settles.length, 1);
+    assert.ok(cleared.has(settles[0]), "the pause's timer is cleared");
+  } finally { for (const handle of settles) real.clear(handle); done(); }
+});
+
 test("problems checks after a save are timed per language for Copy diagnostics: how soon a change came, and how often none did", async () => {
   const { ws, tools, done } = workspace("timed");
   try {

@@ -2475,12 +2475,13 @@ class WorkspaceTools {
     const started = Date.now();
     return new Promise((resolve) => {
       let heard = false, after = 0, settled = false;
-      /** @type {ReturnType<typeof setTimeout> | undefined} */
-      let timer;
+      /** The full wait, and the pause after a first change for more to come. @type {ReturnType<typeof setTimeout> | undefined} */
+      let timer, pause;
       const done = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearTimeout(pause);
         listener.dispose();
         if (language) this.timedDiagnostics(language, heard ? after : -1, ms);
         resolve(heard);
@@ -2489,7 +2490,7 @@ class WorkspaceTools {
         if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) {
           heard = true;
           after = Date.now() - started;
-          setTimeout(done, this.waits.settle);
+          pause = setTimeout(done, this.waits.settle);
         }
       });
       timer = setTimeout(done, ms);
