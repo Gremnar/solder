@@ -3921,20 +3921,19 @@ const PART = { plain: 0, missing: 1, unknown: 2, refused: 3, volume: 4 };
  * that can't be read, or too many links, count too: where following them would lead can't be told.
  *
  * `walks` is one problems() call's memo, never kept past it: each part is looked at once for all the files below it,
- * and a file's own entry is told by its folder's listing, read once. A part that couldn't be looked at refuses every
- * file below it in that call (elsewhere it isn't known to be a link, and the real path decides).
+ * and a file's own entry is told by its folder's listing, read once. It changes how often a part is looked at, never
+ * what comes of it: a part that couldn't be looked at isn't known to be a link, as without it, and the real path decides.
  * @param {string} full @param {string[]} folders @param {Map<string, any>} [walks]
  */
 function networkLink(full, folders, walks) {
   const shares = folders.filter(isNetwork);
-  /** @type {{parts: Map<string, number | string>, links: Map<string, Set<string> | null>} | null} */
+  /** @type {{parts: Map<string, number | string>, plain: Map<string, Set<string> | null>} | null} */
   let memo = null;
   if (walks) {
     const key = folders.join("\n");
     memo = walks.get(key) ?? null;
-    if (!memo) walks.set(key, memo = { parts: new Map(), links: new Map() });
+    if (!memo) walks.set(key, memo = { parts: new Map(), plain: new Map() });
   }
-  const named = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
   /** @param {string} dir @returns {number | string} */
   const look = (dir) => {
     let st;
@@ -3951,17 +3950,19 @@ function networkLink(full, folders, walks) {
   const seen = (dir, last) => {
     if (!memo) return look(dir);
     if (last) {
-      // The folder's own entries: any reparse point is listed as a link, so one that isn't listed so isn't one. A
-      // folder that can't be listed is asked file by file.
+      // The folder's own entries: any reparse point is listed as a link, so a name listed as written, and not as a
+      // link, isn't one. Any other name is looked at itself: a link, a folder that can't be listed, and a name Windows
+      // finds that the listing doesn't give as written (a short 8.3 name, a trailing dot or space, another case or
+      // normal form).
       const folder = path.dirname(dir);
-      let links = memo.links.get(folder);
-      if (links === undefined) {
+      let plain = memo.plain.get(folder);
+      if (plain === undefined) {
         try {
-          links = new Set(fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => named(entry.name)));
-        } catch { links = null; }
-        memo.links.set(folder, links);
+          plain = new Set(fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => !entry.isSymbolicLink()).map((entry) => entry.name));
+        } catch { plain = null; }
+        memo.plain.set(folder, plain);
       }
-      if (links && !links.has(named(path.basename(dir)))) return PART.plain;
+      if (plain?.has(path.basename(dir))) return PART.plain;
     }
     let kind = memo.parts.get(dir);
     if (kind === undefined) memo.parts.set(dir, kind = look(dir));
@@ -3977,8 +3978,7 @@ function networkLink(full, folders, walks) {
       dir = path.join(dir, parts[i]);
       const kind = seen(dir, i === parts.length - 1);
       if (kind === PART.plain) continue;
-      if (kind === PART.unknown) return !!memo;
-      if (kind === PART.missing || kind === PART.volume) return false;
+      if (kind === PART.unknown || kind === PART.missing || kind === PART.volume) return false;
       if (kind === PART.refused || ++hops > 40) return true;
       next = path.join(/** @type {string} */ (kind), ...parts.slice(i + 1));
     }

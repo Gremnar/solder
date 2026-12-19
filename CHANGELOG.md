@@ -23,7 +23,7 @@ This release follows 0.9.0. Version 0.9.1 was skipped and never published.
 
 - The chat list reads only the start of each saved chat, so a window with many long chats opens its panel about three times faster.
 - Indexing docs is about three times faster: each file's commit no longer waits for the disk.
-- **Problems** with no path checks the links on the way to the workspace's files once per folder, not once per file, so a workspace on a network share answers much sooner.
+- **Problems** with no path checks the links on the way to the workspace's files once per folder, not once per file, so a workspace on a network share answers much sooner. It still lists the problems in a folder it can't read.
 - Solder reads the computer and user policy at the same time, and stops early when neither has a Solder policy.
 
 **Fewer cache misses.** `run` and `run_tests` now stay listed on `/plan` and review turns, notes, inspections, coordinated work and after you decline a command, and are refused there instead. Before, each of those turns cost the whole chat's cache going in and again coming out. An existing cached chat can still miss once, on its first request after the update.

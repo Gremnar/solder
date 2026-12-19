@@ -1537,7 +1537,7 @@ test("problems with no path walks each folder's links once for all its files", a
   } finally { api.getDiagnostics = getDiagnostics; done(); }
 });
 
-test("problems with no path refuses every file below a folder whose walk refused, in that call", { skip: process.platform !== "win32" }, async (t) => {
+test("problems with no path refuses every file below a link whose walk refused, and lists those below a folder it can't look at", { skip: process.platform !== "win32" }, async (t) => {
   const { top, tools, done } = workspace("problems-link");
   const api = /** @type {any} */ (vscodeStub.languages), { getDiagnostics } = api;
   const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "solder-problems-elsewhere-"));
@@ -1567,15 +1567,59 @@ test("problems with no path refuses every file below a folder whose walk refused
     });
     t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => /^[\\/]{2}/.test(p) ? p : real(p));
     const result = await tools.run("problems", {}, { chat });
-    // Only e2's and e3's files but the file link: 99 of them, none from the link or the folder that couldn't be looked at.
-    assert.match(result.summary, /99 errors/);
-    assert.doesNotMatch(result.output, /\/e[01]\/|file2\.ts/);
+    // All but e0's and the file link's: 149 of them. A folder that can't be looked at isn't known to be a link, as it
+    // isn't to a call about one of its files: its real path decides, and its files are inside.
+    assert.match(result.summary, /149 errors/);
+    assert.doesNotMatch(result.output, /\/e0\/|file2\.ts/);
+    assert.match(result.output, /\/e1\/file1\.ts:1:1 error/);
     assert.deepEqual(reads, [e0, files[2]], "each link is read once");
     assert.equal(looks.filter((p) => p === e1).length, 1, "the folder is looked at once");
-    // Other callers keep their own walk: a folder that can't be looked at isn't a link to them.
+    // The same as a call about one file, which has no memo.
     assert.equal(tools.resolve(files[1]).inside, true);
     assert.throws(() => tools.resolve(files[0]), /Network paths/);
   } finally { api.getDiagnostics = getDiagnostics; fs.rmSync(elsewhere, { recursive: true, force: true }); done(); }
+});
+
+test("problems with no path looks at a file whose name its folder's listing doesn't give as written", { skip: process.platform !== "win32" }, async (t) => {
+  const { top, tools, done } = workspace("problems-alias");
+  const api = /** @type {any} */ (vscodeStub.languages), { getDiagnostics } = api;
+  try {
+    const { files, list } = deepProblems(top);
+    const e2 = path.dirname(files[2]);
+    // e2 holds two file links to a share (directory entries Windows won't let a test make: its listing and their own
+    // entries stand in). Windows also finds them by names the listing doesn't give: a short 8.3 name, a trailing dot
+    // or space, another case; and another normal form stands for a file system that folds those.
+    const share = "\\\\server\\share\\x.ts", nfd = "cafe\u0301.ts";
+    const aliases = ["LINK_T~1.TS", "link_to_share.ts.", "link_to_share.ts ", "Link_To_Share.ts", "caf\u00e9.ts"].map((name) => path.join(e2, name));
+    const link = (/** @type {string} */ p) => path.dirname(p) === e2 && ["link_to_share.ts", "link_t~1.ts", "caf\u00e9.ts"]
+      .includes(path.basename(p).normalize("NFC").replace(/[. ]+$/, "").toLowerCase());
+    const shown = /** @type {any[]} */ ([...list(), ...aliases.map((full) => [{ fsPath: full, scheme: "file" },
+      [{ severity: 0, message: "alias problem", range: { start: { line: 0, character: 0 } } }]])]);
+    api.getDiagnostics = () => shown;
+    const looks = /** @type {string[]} */ ([]), reals = /** @type {string[]} */ ([]);
+    const lstat = fs.lstatSync, read = fs.readlinkSync, real = fs.realpathSync.native, readdir = fs.readdirSync;
+    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+      const entries = readdir(dir, options);
+      if (!options?.withFileTypes || dir !== e2) return entries;
+      const fake = (/** @type {string} */ name) => Object.assign(Object.create(entries[0]), { name, isSymbolicLink: () => true, isFile: () => false });
+      return [...entries, fake("link_to_share.ts"), fake(nfd)];
+    });
+    t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => {
+      if (!link(p)) return lstat(p, o);
+      looks.push(p);
+      return { isSymbolicLink: () => true };
+    });
+    t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) => link(p) ? share : read(p));
+    // Following one of them (as a real path does) would reach the share.
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => link(p) ? (reals.push(p), share) : /^[\\/]{2}/.test(p) ? p : real(p));
+    const result = await tools.run("problems", {}, { chat });
+    assert.match(result.summary, /200 errors/);
+    assert.doesNotMatch(result.output, /alias problem/);
+    // Each is told a link by its own entry, before anything follows it (a space at the end of a whole path is trimmed
+    // off first, which leaves the listed name).
+    for (const alias of aliases) assert.ok(looks.includes(alias.trimEnd()), `${JSON.stringify(path.basename(alias))} is looked at`);
+    assert.deepEqual(reals, []);
+  } finally { api.getDiagnostics = getDiagnostics; done(); }
 });
 
 test("git is looked up on the trusted search path when VS Code's Git doesn't say, never in the workspace", async () => {
