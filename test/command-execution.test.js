@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Engine, pinnedPrefixOf, parseArguments, labelOf } = require("../src/engine.js");
-const { RUN, TESTS, TEXTS, systemPrompt, toolDefinitions, testSystem, runSystem, ASSIST } = require("../src/prompt.js");
+const { RUN, TESTS, systemPrompt, toolDefinitions, testSystem, runSystem, ASSIST } = require("../src/prompt.js");
 
 const args = { program: "npm", args: ["test"] };
 const runCall = { name: "run", arguments: JSON.stringify(args), id: "same-id" };
@@ -138,35 +138,31 @@ for (const cacheDiscount of ["off", "on"]) {
     assert.deepEqual(f.events.filter(e => e.type === "error"), []);
   });
 
-  test("A declined command refuses run and run_tests for the task through Resume, both still offered, cache " + cacheDiscount, async () => {
+  test("A declined command closes run and run_tests through Resume, cache " + cacheDiscount, async () => {
     const f = fixture({ settings: { cacheDiscount, testRunner: true }, answer: { decision: "decline", remember: true }, calls: [[runCall], [runCall], [testCall], []] });
     await f.engine.ask(f.chat, "Check");
     assert.equal(f.cards().length, 1);
     assert.deepEqual(f.launches, []);
-    // The cached prefix holds: the same system prompt and tools after the decline as before it.
-    assert.ok(f.requests.every(x => offered(x) && offered(x, "run_tests")));
-    assert.ok(f.requests.every(x => x.messages[0].content === runSystem(base(), true)));
-    assert.ok(f.requests.every(x => JSON.stringify(x.tools) === JSON.stringify(f.requests[0].tools)));
-    assert.deepEqual(f.steps().map(m => m.content.split("\n")[0]), [RUN.declined, RUN.declined, TESTS.declined]);
+    assert.ok(f.requests.slice(1).every(x => !offered(x) && !offered(x, "run_tests")));
+    assert.ok(f.requests.slice(1).every(x => x.messages[0].content === base()));
+    assert.deepEqual(f.steps().map(m => m.content.split("\n")[0]), [RUN.declined, RUN.unavailable, TESTS.unavailable]);
     const saved = JSON.parse(JSON.stringify(f.chat));
     f.calls.push([runCall], []);
     await f.engine.resume(saved);
     assert.equal(f.cards().length, 1);
     assert.deepEqual(f.launches, []);
-    assert.equal(saved.messages.filter((/** @type {any} */ m) => m.role === "tool").at(-1).content, RUN.declined, "still refused after Resume");
     f.calls.push([runCall], []);
     await f.engine.ask(saved, "A new task");
     assert.equal(f.cards().length, 2);
   });
 
-  test("Declined tests refuse run for the task too, both still offered, cache " + cacheDiscount, async () => {
+  test("Declined tests close run for the task too, cache " + cacheDiscount, async () => {
     const f = fixture({ settings: { cacheDiscount, testRunner: true }, testAnswer: { decision: "decline" }, calls: [[testCall], [runCall], []] });
     await f.engine.ask(f.chat, "Check");
     assert.deepEqual(f.cards().map(c => c.name), ["run_tests"]);
     assert.deepEqual(f.launches, []);
-    assert.ok(offered(f.requests[1]) && offered(f.requests[1], "run_tests"));
-    assert.equal(f.requests[1].messages[0].content, f.requests[0].messages[0].content);
-    assert.equal(f.steps()[1].content, RUN.declined);
+    assert.ok(!offered(f.requests[1]) && !offered(f.requests[1], "run_tests"));
+    assert.equal(f.steps()[1].content, RUN.unavailable);
   });
 }
 
@@ -175,10 +171,9 @@ for (const [what, opt] of Object.entries({
   "a worker": { settings: { isSubagent: true } },
   "read-only mode": { settings: { readOnly: true } },
   "an Assist model's lane": { settings: { toolModels: "^tools-" } },
-  "a plan": { extra: { readOnlyTurn: true }, says: TEXTS.readOnlyTurn },
-  "coordinated work": { extra: { coordinate: /** @type {const} */ ("plan") }, says: RUN.unavailable },
-  "a personal note": { extra: { personalNote: true }, says: RUN.unavailable },
-  "an inspection": { extra: { visualFrame: { visual: /** @type {const} */ (true), name: "frame.png" } }, says: RUN.unavailable },
+  "a plan": { extra: { readOnlyTurn: true } },
+  "coordinated work": { extra: { coordinate: /** @type {const} */ ("plan") } },
+  "a personal note": { extra: { personalNote: true } },
   "an unavailable plan": { noPlan: true, says: RUN.changed },
   "a shell flag": { calls: [[{ ...runCall, arguments: JSON.stringify({ ...args, shell: true }) }], []], says: RUN.invalid },
   "a command line": { calls: [[{ ...runCall, arguments: JSON.stringify({ program: "npm test", args: "--watch" }) }], []], says: RUN.invalid },

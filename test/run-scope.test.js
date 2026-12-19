@@ -1110,8 +1110,6 @@ test("Read-only, inactive runs and organisation restrictions never prepare a com
   for (const k of ["note", "visual", "readOnly"]) {
     run[k] = true;
     assert.equal(plan(), null);
-    // Still offered, so the cached prefix holds: the engine refuses a call on such a turn, and nothing is prepared.
-    assert.equal(panel.createEngine(run).settings().testRunner, true, k + ": offered");
     delete run[k];
   }
   run.interactive = false;

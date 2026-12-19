@@ -80,10 +80,7 @@ for (const cacheDiscount of ["off", "on"]) {
     await f.engine.ask(f.chat, "Check");
     assert.equal(f.cards().length, 1);
     assert.equal(f.launches.length, 0);
-    // Still offered, so the cached prefix holds; asked for again, it's refused with the decline's own words.
-    assert.ok(offered(f.requests[1]));
-    assert.equal(f.requests[1].messages[0].content, f.requests[0].messages[0].content);
-    assert.deepEqual(f.chat.messages.filter((/** @type {any} */ m) => m.role === "tool").map((/** @type {any} */ m) => m.content), [TESTS.declined, TESTS.declined]);
+    assert.ok(!offered(f.requests[1]));
     const saved = JSON.parse(JSON.stringify(f.chat));
     f.calls.push([runCall], []);
     await f.engine.resume(saved);
