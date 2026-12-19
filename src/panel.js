@@ -626,7 +626,7 @@ class SolderPanel {
     return new Engine({
       client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
       host: this.host(run),
-      settings: () => ({ ...this.settings(), testRunner: !!this.testRuntime(run), runEnabled: this.commandsAllowed(run) }),
+      settings: () => ({ ...this.settings(), testRunner: !!this.testsOffered(run), runEnabled: this.commandsOffered(run) }),
       onEvent: (event) => this.onEvent(event, run),
       compactHolds: this.compactHolds,
     });
@@ -860,6 +860,14 @@ class SolderPanel {
     return this.testProgram(run.tools);
   }
 
+  /** Whether this run's requests offer run_tests: as testRuntime, but the same for every turn of the chat, so a /plan or
+   * review, a note or an inspection leaves the cached prefix as it was. The engine refuses a call on such a turn, and
+   * testRuntime still decides whether tests may be planned. @param {any} run */
+  testsOffered(run) {
+    if (!run?.interactive || run.testsMoved || this.runs.get(run.id) !== run) return "";
+    return this.testProgram(run.tools);
+  }
+
   /** @param {any} tools */
   testProgram(tools) {
     try {
@@ -949,6 +957,13 @@ class SolderPanel {
    */
   commandsAllowed(run) {
     if (!run?.interactive || run.readOnly || run.note || run.visual || run.testsMoved || this.runs.get(run.id) !== run) return false;
+    return this.commandsEnabled(run.tools);
+  }
+
+  /** Whether this run's requests offer `run`: as commandsAllowed, but the same for every turn of the chat (see
+   * testsOffered). commandsAllowed still decides whether a command may be planned. @param {any} run @returns {boolean} */
+  commandsOffered(run) {
+    if (!run?.interactive || run.testsMoved || this.runs.get(run.id) !== run) return false;
     return this.commandsEnabled(run.tools);
   }
 
@@ -4883,8 +4898,8 @@ class SolderPanel {
       ? this.cacheDiscount.state.share : null;
     const liveSystem = systemPrompt(this.promptContext());
     const active = this.runs?.get(this.chat.id);
-    const enabled = this.testPermissions && (active ? this.testRuntime(active) : this.testProgram(this.toolsFor(this.chat)));
-    const commands = active ? this.commandsAllowed(active) : this.commandsEnabled(this.toolsFor(this.chat));
+    const enabled = this.testPermissions && (active ? this.testsOffered(active) : this.testProgram(this.toolsFor(this.chat)));
+    const commands = active ? this.commandsOffered(active) : this.commandsEnabled(this.toolsFor(this.chat));
     const effective = pinnedPrefixOf(this.chat, liveSystem, { ...settings, testRunner: !!enabled, runEnabled: commands });
     const term = this.terminalShellStatus();
     const lastTerm = this.lastTerminal

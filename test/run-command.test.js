@@ -278,6 +278,9 @@ test("An interactive, writable Tool chat in a trusted local window is offered ru
     run[k] = true;
     assert.equal(panel.commandsAllowed(run), false, k);
     assert.equal(plan(), null, k);
+    // A note, an inspection or a /plan is still offered run (the cached prefix holds; the engine refuses the call);
+    // a run whose chat moved folder isn't.
+    assert.equal(panel.createEngine(run).settings().runEnabled, k !== "testsMoved", k + ": offered");
     delete run[k];
   }
   run.interactive = false;
@@ -299,16 +302,31 @@ test("An interactive, writable Tool chat in a trusted local window is offered ru
   assert.deepEqual(machine.writes, [], "the retired setting is never written, nor any other");
 });
 
-test("Copy diagnostics reports how the problems checks after saves went, per language", async t => {
-  const { panel } = await fixture(t);
+test("Copy diagnostics reports the prefix a /plan, note or inspection run really sends: run still offered", async t => {
+  const { panel, run } = await fixture(t);
   Object.assign(panel, { context: {}, log: { event() {}, recent: () => [] }, terminalShellStatus: () => ({ open: 0, withIntegration: 0 }),
     skillsOffered: () => [], projectOf: () => null });
   Object.assign(panel.tools, { docsState: () => ({ folders: 0, indexed: 0, active: false, available: true }), skills: () => [],
     pruneBackups: () => ({ bytes: 0 }), skillsFolders: () => [], _diagnosticTimes: new Map() });
   /** The tool definitions' line of "the next request as it stands". */
   const toolsLine = () => panel.diagnostics().split("\n").find((/** @type {string} */ l) => l.includes("the tool definitions")) || "";
+  /** What the run's own engine offers. */
+  const offered = () => panel.createEngine(run).settings().runEnabled;
   const normal = toolsLine();
   assert.ok(normal, "the tool definitions are reported");
+  assert.equal(offered(), true);
+  for (const k of ["note", "visual", "readOnly"]) {
+    run[k] = true;
+    assert.equal(offered(), true, k);
+    assert.equal(toolsLine(), normal, k + ": the same prefix as a normal turn");
+    delete run[k];
+  }
+  // A run whose chat moved folder isn't offered run: there the report shows the smaller prefix, as the engine sends.
+  run.testsMoved = true;
+  assert.equal(offered(), false);
+  assert.notEqual(toolsLine(), normal, "the report follows what's offered");
+  delete run.testsMoved;
+  // The same report carries the problems checks' timings (another change in this release), beside the prefix it doesn't move.
   assert.match(panel.diagnostics(), /^Problems checks after saves: none yet$/m);
   panel.tools.timedDiagnostics("typescript", 450, 2000);
   assert.match(panel.diagnostics(), /^Problems checks after saves: typescript 1 check, 0 to the full wait \(0 ms\), first change after 450 ms on average, 450 ms at most$/m);

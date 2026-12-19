@@ -162,7 +162,7 @@ test("within a task, a failed summary isn't asked for again before the next step
 
 test("the panel gives every run's engine the same holds, so they outlast the run", () => {
   const panel = Object.assign(Object.create(SolderPanel.prototype), {
-    compactHolds: new Map(), host: () => host(), settings: () => ({}),
+    compactHolds: new Map(), host: () => host(), settings: () => ({}), testsOffered: () => false, commandsOffered: () => false,
   });
   const one = panel.createEngine({ id: "c1" }), two = panel.createEngine({ id: "c1" });
   assert.ok(one.compactHolds instanceof Map);
