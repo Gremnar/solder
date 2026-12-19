@@ -600,6 +600,21 @@ test("F1: on every page shape, nothing Chromium reads as the page's base, script
   }
 });
 
+test("F1: a <base> after a text-only element whose end tag has attributes or a slash (</title x>, </script/>) is still found", () => {
+  const { opts, cspMeta } = headCase(true);
+  // HTML ends a title or script at such an end tag, so what follows is markup: an outside base there is removed...
+  for (const close of ["</title x>", "</title/>", "</TITLE\tx>"]) {
+    const out = preparePreviewHtml(`<!doctype html><html><head><title>T${close}<base href="https://example.invalid/"><body>`, opts);
+    assert.ok(!out.includes("example.invalid"), close);
+  }
+  // ...and a relative one is the base Solder writes after its policy.
+  for (const close of ["</script/>", "</script x>", "</style\n>"]) {
+    const open = close.startsWith("</style") ? "<style>" : "<script>";
+    const out = preparePreviewHtml(`<!doctype html><html><head>${open}1${close}<base href="sub/"><body>`, opts);
+    assert.ok(out.includes(cspMeta + `<base href="${opts.cspSource}/c%3A/ws/sub/">`), close);
+  }
+});
+
 test("F1: the second reading of HTML in the tests finds what it should", () => {
   const { cspMeta, ownBase } = headCase(true);
   const own = cspMeta + ownBase;

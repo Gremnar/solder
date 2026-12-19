@@ -247,6 +247,8 @@ const SHAPES = [
   ['<head ="> (a name that starts with =)', (P) => `<!doctype html><html><head =">${P}<meta a="">`, "own"],
   ['<head a="b"="> (no space after a value)', (P) => `<!doctype html><html><head a="b"=">${P}<meta a="">`, "own"],
   ['<head a"b="> (a quote in a name)', (P) => `<!doctype html><html><head a"b=">${P}<meta a="">`, "own"],
+  ["<head =x> (a name that starts with =, and nothing else odd)", (P) => `<!doctype html><html><head =x>${P}`, "own"],
+  ['<head a="b"c="d"> (no space after a value, and nothing else odd)', (P) => `<!doctype html><html><head a="b"c="d">${P}`, "own"],
   ["<html a'b=c>", (P) => `<!doctype html><html a'b=c><head>${P}`, "own"],
   ["<head title=x`>", (P) => `<!doctype html><html><head title=x\`>${P}`, "own"],
   ["<html lang=> (no value)", (P) => `<!doctype html><html lang=><head>${P}`, "own"],
@@ -268,6 +270,7 @@ const SHAPES = [
   ["a second byte-order mark", (P) => `\ufeff\ufeff<html><head>${P}`, "own"],
   ["line separator before <head>", (P) => `<html>\u2028<head>${P}`, "own"],
   ["NUL before <head>", (P) => `<html>\0<head>${P}`, "own"],
+  ["one byte-order mark, which Solder drops", (P) => `\ufeff<!doctype html><html><head>${P}`, "page"],
   // Comments.
   ["<!-->", (P) => `<!-->${P}<!-- --><html><head>`, "own"],
   ["<!--->", (P) => `<!--->${P}<!-- --><html><head>`, "own"],
@@ -311,6 +314,10 @@ const SHAPES = [
   ['a quote in the doctype', (P) => `<!DOCTYPE html PUBLIC "x>${P}"><html><head>`, "own"],
   ["< in the doctype", (P) => `<!doctype html <x><html><head>${P}`, "own"],
   ["two doctypes", (P) => `<!doctype html><!doctype html><html><head>${P}`, "own"],
+  ["two <html> tags", (P) => `<!doctype html><html><html><head>${P}`, "own"],
+  ["a doctype the text ends in", (P) => `<!-- ${P} --><!doctype html`, "own"],
+  // A page's <base> before <head> that Solder removes leaves nothing before it, so the page keeps its head.
+  ["an outside <base> before <head>", (P) => `<!doctype html><html><base href="https://example.invalid/"><head>${P}`, "page"],
   // The text ends inside a tag.
   ["the text ends inside <html>", (P) => `<!doctype html><html lang="${P}`, "own"],
   ["the text ends inside <head>", (P) => `<!doctype html><html><head title='${P}`, "own"],
