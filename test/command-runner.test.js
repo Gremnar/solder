@@ -704,6 +704,27 @@ test("Run stamps include Cargo configuration and build scripts from the run fold
   }
 });
 
+test("Run stamps include the package files dotnet restores by, from the run folder through the root, in each spelling", t => {
+  const { root, tools, context } = fixture(t, { "app/src/App.csproj": "" });
+  placeholder(tools, "dotnet");
+  const plan = () => commandPlan(context, { program: "dotnet", args: ["test"], cwd: "app/src" });
+  // A project with none of them repeats as before.
+  assert.equal(plan()?.repeatable, true);
+  // Central package versions and NuGet's sources decide which packages restore, and so what code a build or test runs.
+  // NuGet reads nuget.config, NuGet.config and NuGet.Config; one folder can hold only one of them on Windows.
+  for (const name of ["Directory.Packages.props", "app/src/Directory.Packages.props", "nuget.config", "app/NuGet.config",
+    "app/src/NuGet.Config", "Directory.Build.props", "app/src/Directory.Build.targets"]) {
+    const file = path.join(root, name);
+    for (const value of ["<Project />", "<Project>\n</Project>"]) {
+      const before = plan();
+      assert.equal(before?.repeatable, true, name);
+      fs.writeFileSync(file, value);
+      assert.notEqual(plan()?.stamp, before.stamp, name);
+    }
+  }
+  assert.equal(plan()?.repeatable, true);
+});
+
 test("Run stamps include conftest along each named pytest file, node and folder", t => {
   const { root, tools, context } = fixture(t, { "pytest.ini": "", "a/b/test_x.py": "", "c/test_y.py": "", "d/test_z.py": "" });
   placeholder(tools, "python");

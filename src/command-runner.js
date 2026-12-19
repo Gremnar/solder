@@ -42,14 +42,18 @@ const REFUSED = /^(?:cmd|sudo|su|doas|pkexec|runas|gsudo)$/;
 /** Programs whose first argument can be a saved script. */
 const RUNNER = /^(?:node|python(?:3(?:\.\d+)?)?|py|bash|sh)$/;
 const POWERSHELL = /^(?:pwsh|powershell)$/;
-/** Files in the run folder and above it, up to the working folder, that decide what a named command does. */
+/**
+ * Files in the run folder and above it, up to the working folder, that decide what a named command does. dotnet's
+ * include the central package versions and NuGet's settings (nuget.config, NuGet.config or NuGet.Config), which decide
+ * which packages restore and so what code a build or test runs.
+ */
 const MANIFESTS = new Map([
   ["node", /^package\.json$/i],
   ["npm", /^(?:package\.json|\.npmrc)$/i],
   ["npx", /^(?:package\.json|\.npmrc)$/i],
   ["cargo", /^(?:Cargo\.toml|build\.rs)$/i],
   ["go", /^go\.(?:mod|work)$/i],
-  ["dotnet", /\.(?:sln|slnx|[cfv][sb]proj)$|^(?:global\.json|Directory\.Build\.(?:props|targets))$/i],
+  ["dotnet", /\.(?:sln|slnx|[cfv][sb]proj)$|^(?:global\.json|Directory\.(?:Build\.(?:props|targets)|Packages\.props)|nuget\.config)$/i],
   ["pytest", /^(?:pyproject\.toml|\.?pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],
 ]);
 /** What pytest reads from a test file's folder and those above it. */
