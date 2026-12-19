@@ -111,8 +111,7 @@ const LIST = new RegExp(`^${PART}(?:,${PART})+$`);
 const GO = { flags: /^-(?:v|race|short|cover|failfast|json|benchmem)$/, valued: /^-(?:run|skip|count|timeout|parallel|p|tags|bench|benchtime|cpu|shuffle|covermode)$/,
   more: [[/^-tags$/, NAMES]] };
 /** @type {OptionSet} */
-const DOTNET = { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/,
-  more: [[/^--filter$/, FILTER]] };
+const DOTNET = { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity))$/ };
 /** @type {Map<string, OptionSet>} */
 const CHECK_OPTIONS = new Map([
   ["cargo", {
@@ -124,7 +123,9 @@ const CHECK_OPTIONS = new Map([
   ["go", GO],
   ["go test", { ...GO, more: [...(GO.more || []), [/^-(?:run|skip|bench)$/, PATTERN], [/^-cpu$/, CPUS]] }],
   ["dotnet", DOTNET],
-  ["dotnet test", { ...DOTNET, more: [...(DOTNET.more || []), [/^--filter$/, WRITTEN_FILTER]] }],
+  // --filter is test's own: dotnet build hands it to MSBuild, which knows no such switch.
+  ["dotnet test", { ...DOTNET, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/,
+    more: [[/^--filter$/, FILTER], [/^--filter$/, WRITTEN_FILTER]] }],
   ["npm", { flags: /^(?:-s|--silent|--if-present)$/, valued: /^(?!)/ }],
 ]);
 /** What a remembered `cargo clippy` may pass the compiler after "--": lint levels only. @type {OptionSet} */

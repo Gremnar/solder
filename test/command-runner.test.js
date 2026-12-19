@@ -1018,6 +1018,8 @@ test("F2: a valued option's value is a plain name or number, written after = or 
     ["dotnet", ["test", "--configuration=@x.rsp"], "app"], ["dotnet", ["test", "--filter", "a\\b"], "app"], ["dotnet", ["test", "-c:Release"], "app"],
     ["go", ["test", "-run", "-exec=x", "./..."], "gomod"], ["go", ["test", "./...", "-count"], "gomod"],
     ["go", ["test", "-tags=a/b", "./..."], "gomod"], ["go", ["test", "-run=@x", "./..."], "gomod"], ["go", ["test", "-v=true", "./..."], "gomod"],
+    // --filter is dotnet test's: dotnet build hands it to MSBuild, which knows no such switch.
+    ["dotnet", ["build", "--filter", "Name~X"], "app"], ["dotnet", ["build", "--no-restore", "--filter=Name=X"], "app"],
     // After cargo test's "--" only libtest's own options; after clippy's only lint levels; after npm's only saved files.
     ["cargo", ["test", "--", "--logfile", "x.log"], "crate"], ["cargo", ["test", "--", "-Z", "unstable-options"], "crate"],
     ["cargo", ["test", "--", "--test-threads", "-q"], "crate"],
