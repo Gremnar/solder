@@ -80,42 +80,71 @@ const LINT = shape("|::");
 /** dotnet test's filter: a property, an operator (=, !=, ~ or !~) and a value, joined by | and &, and grouped in
  * parentheses. dotnet gives MSBuild the whole filter as one property's value: none of these characters splits it. */
 const FILTER = shape("|[=!~|&()]");
+/** dotnet test's filter as people write it: the same, with spaces between its parts and a parenthesis at either end,
+ * which vstest reads (`Name=A | Name=B`, `(Category=Unit)`). The whole value still reaches MSBuild as the one property.
+ * A leading "!" isn't vstest's syntax, so it asks. */
+const WRITTEN_FILTER = /^[A-Za-z0-9_(](?:[A-Za-z0-9_.+=!~|&() -]*[A-Za-z0-9_)])?$/;
+/** go test's -run, -skip and -bench: a regular expression the test binary matches test names with, split at "/" for
+ * subtests (`^TestX$`, `TestA|TestB`, `.`, `TestX/sub`). go reads no file, setting or option from it. Letters, digits,
+ * "_" and `. - + ^ $ | * ? ( ) [ ] /`, not starting with "-". */
+const PATTERN = /^[A-Za-z0-9_.+^$|*?()[\]/][A-Za-z0-9_.+^$|*?()[\]/-]*$/;
+/** go test's -cpu: GOMAXPROCS values, numbers with a comma between them. */
+const CPUS = /^[0-9]+(?:,[0-9]+)+$/;
+/** A Rust test's name for libtest, which matches it against test names: names joined by "::" (`tests::slow`). Never
+ * a drive (`C::x`). */
+const TEST_NAME = new RegExp(String.raw`^(?![A-Za-z]:)` + LINT.source.slice(1));
+/** One plain name, as `shape` has it, for building the sets below. */
+const PART = String.raw`[A-Za-z0-9_](?:[A-Za-z0-9_.+-]*[A-Za-z0-9_])?`;
+/** cargo's -p and --package as name@version, which cargo matches against the packages it has resolved. */
+const PACKAGE = new RegExp(`^${PART}@[0-9](?:[A-Za-z0-9_.+-]*[A-Za-z0-9_])?$`);
+/** A script's comma list: plain names with a comma between them, each checked as a word of its own. */
+const LIST = new RegExp(`^${PART}(?:,${PART})+$`);
 /**
- * The options a remembered cargo, go, dotnet or npm check may carry, by kind: `flags` take no value and are written
- * exactly, and `valued` take a plain value (see `plainValue`), as the next word or after "=" (or, for `attached`, in the
- * same word, as `-p name` may be `-pname`). `more` names the options whose value may hold more, and how. None names a
- * file, folder, configuration or program. Any other option makes the command ask each time.
- * @typedef {{flags: RegExp, valued: RegExp, attached?: RegExp, more?: [RegExp, RegExp]}} OptionSet
- * @type {Map<string, OptionSet>}
+ * The options a remembered cargo, go, dotnet or npm check may carry, by kind, or by kind and verb (`go test`), which
+ * comes first: `flags` take no value and are written exactly, and `valued` take a plain value (see `plainValue`), as the
+ * next word or after "=" (or, for `attached`, in the same word, as `-p name` may be `-pname`). `more` names the options
+ * whose value may also take another shape, and which. None names a file, folder, configuration or program. Any other
+ * option makes the command ask each time.
+ * @typedef {{flags: RegExp, valued: RegExp, attached?: RegExp, more?: [RegExp, RegExp][]}} OptionSet
+ * @type {OptionSet}
  */
+const GO = { flags: /^-(?:v|race|short|cover|failfast|json|benchmem)$/, valued: /^-(?:run|skip|count|timeout|parallel|p|tags|bench|benchtime|cpu|shuffle|covermode)$/,
+  more: [[/^-tags$/, NAMES]] };
+/** @type {OptionSet} */
+const DOTNET = { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/,
+  more: [[/^--filter$/, FILTER]] };
+/** @type {Map<string, OptionSet>} */
 const CHECK_OPTIONS = new Map([
   ["cargo", {
     flags: /^(?:-[qvr]+|--(?:quiet|verbose|release|workspace|all|lib|bins|tests|benches|examples|all-targets|doc|no-run|no-fail-fast|all-features|no-default-features|locked|frozen|offline|keep-going|ignore-rust-version))$/,
     valued: /^(?:-[pFj]|--(?:package|exclude|bin|test|example|bench|features|jobs|profile|message-format|color))$/,
     attached: /^-[pFj]./,
-    more: [/^(?:-F|--features)$/, NAMES],
+    more: [[/^(?:-F|--features)$/, NAMES], [/^(?:-p|--package)$/, PACKAGE]],
   }],
-  ["go", { flags: /^-(?:v|race|short|cover|failfast|json|benchmem)$/, valued: /^-(?:run|skip|count|timeout|parallel|p|tags|bench|benchtime|cpu|shuffle|covermode)$/, more: [/^-tags$/, NAMES] }],
-  ["dotnet", { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/, more: [/^--filter$/, FILTER] }],
+  ["go", GO],
+  ["go test", { ...GO, more: [...(GO.more || []), [/^-(?:run|skip|bench)$/, PATTERN], [/^-cpu$/, CPUS]] }],
+  ["dotnet", DOTNET],
+  ["dotnet test", { ...DOTNET, more: [...(DOTNET.more || []), [/^--filter$/, WRITTEN_FILTER]] }],
   ["npm", { flags: /^(?:-s|--silent|--if-present)$/, valued: /^(?!)/ }],
 ]);
 /** What a remembered `cargo clippy` may pass the compiler after "--": lint levels only. @type {OptionSet} */
 const LINT_OPTIONS = { flags: /^(?!)/, valued: /^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn|cap-lints))$/, attached: /^-[DWAF]./,
-  more: [/^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn))$/, LINT] };
-/** What a remembered `cargo test` may pass the test binary after "--": libtest's own options, never a filter, a log
- * file or an unstable option. @type {OptionSet} */
+  more: [[/^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn))$/, LINT]] };
+/** What a remembered `cargo test` may pass the test binary after "--": libtest's own options and test names to match,
+ * never a log file or an unstable option. @type {OptionSet} */
 const LIBTEST_OPTIONS = {
   flags: /^(?:-q|--(?:quiet|include-ignored|ignored|exact|nocapture|no-capture|show-output|list|test|bench|fail-fast|force-run-in-process|exclude-should-panic|report-time|shuffle))$/,
   valued: /^--(?:test-threads|skip|color|format|shuffle-seed)$/,
+  more: [[/^--skip$/, TEST_NAME]],
 };
 /** After npm's "--" the script's own words: saved files only. @type {OptionSet} */
 const NO_OPTIONS = { flags: /^(?!)/, valued: /^(?!)/ };
-/** Whether `value` is a plain value (`shape`) of at most 256 characters, or for option `name` of `set`, one with the
- * option's own extra characters. A word cargo would read as a flag (when its option's value is optional) is none, nor
+/** Whether `value` is a plain value (`shape`) of at most 256 characters, or for option `name` of `set`, one of the
+ * option's own other shapes. A word cargo would read as a flag (when its option's value is optional) is none, nor
  * is anything else a check could take for more than a name.
  * @param {string | undefined} value @param {OptionSet} [set] @param {string} [name] */
-const plainValue = (value, set, name = "") =>
-  typeof value === "string" && value.length <= 256 && (set?.more?.[0].test(name) ? set.more[1] : PLAIN).test(value);
+const plainValue = (value, set, name = "") => typeof value === "string" && value.length <= 256
+  && (PLAIN.test(value) || !!set?.more?.some(([names, more]) => names.test(name) && more.test(value)));
 /** Common checks that may repeat, by their first argument. */
 const VERBS = new Map([
   ["npm", /^(?:test|t|run|run-script)$/],
@@ -577,7 +606,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       }
       if (!named) listed = false;
     }
-    const options = CHECK_OPTIONS.get(kind);
+    const options = CHECK_OPTIONS.get(kind + " " + list[0]) ?? CHECK_OPTIONS.get(kind);
     if (options && VERBS.get(kind)?.test(list[0] ?? "")) {
       // A remembered check repeats only when every word after the verb is accounted for: a flag in CHECK_OPTIONS
       // written exactly, or an option there with a plain value (`plainValue`) after "=" or as the next word. Any other
@@ -585,9 +614,10 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       // npm's `--prefix`) can name a configuration, manifest, folder or program that nothing here stamps. A word that is
       // no option is a target, which must be a saved file in the working folder that the tool reads as one: dotnet's
       // project or solution, a file an npm script is given; go's packages stay inside the working folder. cargo reads
-      // none, so its test-name filter asks, after "--" too. After "--" come the test binary's, compiler's or script's
-      // own words: cargo test's may be libtest's options, clippy's lint levels, npm's saved files; dotnet's change the
-      // test settings, so they ask, as cargo build's and go's "--" do. go's "-args", after which the words reach the
+      // none: cargo test hands one such word to the test binaries, which libtest matches against test names, so one
+      // test name (`TEST_NAME`) may come before "--", and any number after it. After "--" come the test binary's,
+      // compiler's or script's own words: cargo test's may be libtest's options and test names, clippy's lint levels,
+      // npm's saved files; dotnet's change the test settings, so they ask, as cargo build's and go's "--" do. go's "-args", after which the words reach the
       // test binary, is no listed option, so it asks.
       const words = list.slice(kind === "npm" && !/^t(?:est)?$/.test(list[0]) ? 2 : 1);
       /** dotnet's named project or solution, and go's packages. @type {string[]} */
@@ -598,7 +628,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         if (kind === "dotnet") projects.push(path.resolve(run, word));
         return true;
       };
-      let set = options;
+      let set = options, names = 0;
+      /** A test name cargo test hands on: one before "--", any number after it. @param {string} word */
+      const testName = word => list[0] === "test" && word.length <= 256 && TEST_NAME.test(word) && (set === LIBTEST_OPTIONS || ++names === 1);
       for (let at = 0; at < words.length; at++) {
         const word = words[at];
         if (set === options && word === "--") {
@@ -610,7 +642,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         }
         if (!word.startsWith("-")) {
           if (kind === "go" && !/\.go$/i.test(word)) packages.push(word);
-          else if (kind === "cargo" || !target(word)) listed = false;
+          else if (kind === "cargo" ? !testName(word) : !target(word)) listed = false;
           continue;
         }
         const assigned = /^(-[^=]+)=([^]*)$/.exec(word);
@@ -625,26 +657,37 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
     }
 
-    // A script's own arguments, which its saved code reads. Each must be a flag, a plain value, or a saved file, and so
-    // must a flag's value: a word that names something, a plain one in the run folder, must be inside the working folder
-    // once links are followed. A flag is `--name`, perhaps with "=" and a value, or `-x`: a script may read a longer
-    // word after one dash as a letter with its value attached (`-ccfg`). PowerShell's -File reads `-Name` as a
-    // parameter's name, whose value is the next word. A path outside, a response file or anything else asks.
+    // A script's own arguments, which its saved code reads. Each must be a flag, a plain value, a comma list of plain
+    // values or a saved file, and so must a flag's value: a word that names something, a plain one in the run folder,
+    // must be inside the working folder once links are followed. A flag is `--name`, perhaps with "=" and a value, or
+    // `-x`. A script may read a longer word after one dash as flags run together (`-vx`) or as a letter with its value
+    // attached (`-ccfg`, `-n5`): with only letters and digits after a letter, every ending of it is checked as a plain
+    // value, and the word itself must name nothing in the run folder. PowerShell's -File reads `-Name` as a parameter's
+    // name, whose value is the next word. A path outside, a response file or anything else asks.
     const inside = (/** @type {string} */ word) => {
       const full = path.resolve(run, word);
       try { return under(full, root) && under(nearestReal(full), root); } catch { return false; }
     };
-    const scriptWord = (/** @type {string} */ word) => (plainValue(word) && inside(word)) || (!/^[@/\\]/.test(word) && saved(word));
-    const scriptWords = (/** @type {string[]} */ words, /** @type {RegExp} */ flags) => words.every(word => {
+    // A plain name the script may read as a path on its own: inside, and stamped when it is a saved file.
+    const plainName = (/** @type {string} */ word) => plainValue(word) && inside(word) && (saved(word), true);
+    const scriptWord = (/** @type {string} */ word) => (plainValue(word) && inside(word))
+      || (word.length <= 256 && LIST.test(word) && inside(word) && word.split(",").every(plainName))
+      || (!/^[@/\\]/.test(word) && saved(word));
+    const short = (/** @type {string} */ word) => {
+      if (!/^-[a-z][a-z0-9]{1,255}$/i.test(word)) return false;
+      try { if (fs.lstatSync(path.resolve(run, word), { throwIfNoEntry: false })) return false; } catch { return false; }
+      return [...word.slice(1)].every((_, at) => plainName(word.slice(1 + at)));
+    };
+    const scriptWords = (/** @type {string[]} */ words, /** @type {RegExp} */ flags, together = false) => words.every(word => {
       const flag = flags.exec(word);
-      return flag ? flag[1] === undefined || scriptWord(flag[1]) : scriptWord(word);
+      return flag ? flag[1] === undefined || scriptWord(flag[1]) : (together && short(word)) || scriptWord(word);
     });
     let repeatable = false;
     if (POWERSHELL.test(tool)) {
       const at = list.findIndex(a => !/^-(?:NoProfile|NoLogo|NonInteractive)$/i.test(a));
       repeatable = at >= 0 && /^-File$/i.test(list[at]) && hits[at + 1] === true
         && scriptWords(list.slice(at + 2), /^--?[a-z][\w-]*(?:=([^]*))?$/i);
-    } else if (RUNNER.test(tool) && kind === tool) repeatable = hits[0] === true && scriptWords(list.slice(1), /^-[a-z]$|^--[a-z][\w-]*(?:=([^]*))?$/i);
+    } else if (RUNNER.test(tool) && kind === tool) repeatable = hits[0] === true && scriptWords(list.slice(1), /^-[a-z]$|^--[a-z][\w-]*(?:=([^]*))?$/i, true);
     else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
     repeatable &&= listed;
 

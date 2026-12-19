@@ -1020,8 +1020,8 @@ test("F2: a valued option's value is a plain name or number, written after = or 
     ["go", ["test", "-tags=a/b", "./..."], "gomod"], ["go", ["test", "-run=@x", "./..."], "gomod"], ["go", ["test", "-v=true", "./..."], "gomod"],
     // After cargo test's "--" only libtest's own options; after clippy's only lint levels; after npm's only saved files.
     ["cargo", ["test", "--", "--logfile", "x.log"], "crate"], ["cargo", ["test", "--", "-Z", "unstable-options"], "crate"],
-    ["cargo", ["test", "--", "name_filter"], "crate"], ["cargo", ["test", "--", "--test-threads", "-q"], "crate"],
-    ["cargo", ["test", "--", "@x.args"], "crate"], ["cargo", ["test", "name_filter"], "crate"],
+    ["cargo", ["test", "--", "--test-threads", "-q"], "crate"],
+    ["cargo", ["test", "--", "@x.args"], "crate"],
     ["cargo", ["clippy", "--", "-D"], "crate"], ["cargo", ["clippy", "--", "-D", "../x"], "crate"],
     ["cargo", ["clippy", "--", "-D", "warnings", "--", "x"], "crate"], ["cargo", ["clippy", "--", "-D@x.rsp"], "crate"],
     // A second "--", with nothing after it that asks of itself.
@@ -1074,7 +1074,7 @@ test("A plain value is ASCII letters, digits and _ at both ends and . - + betwee
     ["dotnet", ["test", "--framework", "net8.0;X=1"], "app"],
     // A trailing dot or space, or a leading dot, which Windows drops or reads apart from the name.
     ["dotnet", ["test", "-c", "Release."], "app"], ["dotnet", ["test", "-c", "Release "], "app"], ["dotnet", ["test", "-c", ".Release"], "app"],
-    ["cargo", ["test", "-p", "core."], "crate"], ["cargo", ["test", "--features", "a,b "], "crate"], ["go", ["test", "-run", "TestX.", "./..."], "gomod"],
+    ["cargo", ["test", "-p", "core."], "crate"], ["cargo", ["test", "--features", "a,b "], "crate"], ["go", ["test", "-timeout", "30s.", "./..."], "gomod"],
     // A colon anywhere: a drive (C:x), a stream (a.txt:s), PowerShell's -Name:value; a lint name's colons come in twos.
     ["dotnet", ["test", "-c", "C:x"], "app"], ["dotnet", ["test", "-c", "a:b"], "app"], ["cargo", ["test", "--profile=a:b"], "crate"],
     ["dotnet", ["test", "-f", "net8.0:x"], "app"], ["cargo", ["clippy", "--", "-W", "clippy:pedantic"], "crate"],
@@ -1085,9 +1085,10 @@ test("A plain value is ASCII letters, digits and _ at both ends and . - + betwee
     ["go", ["test", "-run", "Test\u0130", "./..."], "gomod"], ["cargo", ["test", "-p", "\uff43ore"], "crate"],
     // A space between names.
     ["dotnet", ["test", "-c", "Release X"], "app"], ["cargo", ["test", "--features", "a b"], "crate"],
-    // Any other character: a regular expression, a package's version, a variable, a glob.
-    ["go", ["test", "-run", "^TestX$", "./..."], "gomod"], ["go", ["test", "-run", "TestA|TestB", "./..."], "gomod"],
-    ["cargo", ["test", "-p", "core@1.0"], "crate"], ["dotnet", ["test", "-c", "$(X)"], "app"], ["dotnet", ["test", "-c", "%X%"], "app"],
+    // Any other character: a regular expression, a package's version, a variable, a glob (outside the options whose own
+    // sets take a pattern or a version).
+    ["go", ["test", "-count", "^1$", "./..."], "gomod"], ["go", ["test", "-timeout", "1s|2s", "./..."], "gomod"],
+    ["cargo", ["test", "--bin", "core@1.0"], "crate"], ["dotnet", ["test", "-c", "$(X)"], "app"], ["dotnet", ["test", "-c", "%X%"], "app"],
     ["cargo", ["test", "--test", "a*"], "crate"],
     // Each extra set belongs to its options only: a comma for features and tags, "::" for lint names, the filter's
     // operators for --filter.
@@ -1096,7 +1097,7 @@ test("A plain value is ASCII letters, digits and _ at both ends and . - + betwee
     ["dotnet", ["test", "-c", "Release|x"], "app"], ["cargo", ["test", "--features", "a=b"], "crate"], ["go", ["test", "-tags", "a|b", "./..."], "gomod"],
     ["cargo", ["clippy", "--", "--cap-lints", "clippy::x"], "crate"], ["cargo", ["clippy", "--", "-D", "a,b"], "crate"],
     // The extras sit between the ends.
-    ["cargo", ["test", "--features", ",a"], "crate"], ["cargo", ["test", "-F", "a,"], "crate"], ["dotnet", ["test", "--filter", "(Name=X)"], "app"],
+    ["cargo", ["test", "--features", ",a"], "crate"], ["cargo", ["test", "-F", "a,"], "crate"], ["dotnet", ["test", "--filter", "|Name=X"], "app"],
     ["dotnet", ["test", "--filter", "Name="], "app"], ["dotnet", ["test", "--filter", "!Name=X"], "app"],
   ];
   for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
@@ -1128,7 +1129,7 @@ test("A plain value is ASCII letters, digits and _ at both ends and . - + betwee
     ["pwsh", ["-File", "build.ps1", "\u2014Path", "x"]], ["pwsh", ["-File", "build.ps1", "\u2015Path", "x"]],
     ["pwsh", ["-File", "build.ps1", "-Name", "C:x"]], ["node", ["verify.cjs", "na\u00efve"]], ["python", ["check.py", "a\u2010b"]],
     ["node", ["verify.cjs", "key=value"]], ["node", ["verify.cjs", "a b"]], ["node", ["verify.cjs", "x."]], ["node", ["verify.cjs", "x "]],
-    ["node", ["verify.cjs", "a:b"]], ["node", ["verify.cjs", "--name=a;b"]], ["python", ["check.py", "--n", "a,b"]],
+    ["node", ["verify.cjs", "a:b"]], ["node", ["verify.cjs", "--name=a;b"]], ["python", ["check.py", "--n", "a,,b"]],
   ];
   for (const [program, args] of scripts) assert.equal(plan(program, args)?.repeatable, false, program + " " + JSON.stringify(args));
   for (const args of [["verify.cjs", "name", "--n=3", "x_1.2-b+c"], ["verify.cjs", "--mode", "fast"]]) {
@@ -1306,12 +1307,13 @@ test("A script's single-dash word is one letter, which takes no value in the sam
   t.after(() => fs.rmSync(out, { recursive: true, force: true }));
   fs.symlinkSync(out, path.join(root, "outlink"), "junction");
   const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
-  // The third recheck's lines: a script reads -ccfg as -c with the value cfg, a saved file nothing stamped, and
-  // -coutlink as -c with a junction to a folder outside.
+  // The third recheck's lines: a script reads -coutlink as -c with a junction to a folder outside. It reads -ccfg as -c
+  // with the value cfg, a saved file, which is now stamped as every ending of a short flag is (the test of short flags
+  // run together, below).
   /** @type {[string, string[]][]} */
   const asks = [
-    ["python", ["script.py", "-ccfg"]], ["node", ["verify.cjs", "-ccfg"]], ["python", ["script.py", "-coutlink"]], ["node", ["verify.cjs", "-coutlink"]],
-    ["bash", ["run.sh", "-ccfg"]], ["sh", ["run.sh", "-coutlink"]], ["python", ["script.py", "-vv"]], ["node", ["verify.cjs", "-c=cfg"]],
+    ["python", ["script.py", "-coutlink"]], ["node", ["verify.cjs", "-coutlink"]],
+    ["sh", ["run.sh", "-coutlink"]], ["node", ["verify.cjs", "-c=cfg"]],
     ["python", ["script.py", "-c", "outlink"]], ["node", ["verify.cjs", "-1"]],
   ];
   for (const [program, args] of asks) assert.equal(plan(program, args)?.repeatable, false, program + " " + args.join(" "));
@@ -1325,6 +1327,98 @@ test("A script's single-dash word is one letter, which takes no value in the sam
   for (const args of [["verify.cjs", "-c", "cfg"], ["verify.cjs", "cfg"]]) {
     const before = plan("node", args);
     fs.writeFileSync(path.join(root, "cfg"), "V2" + args.length);
+    assert.notEqual(plan("node", args)?.stamp, before?.stamp, args.join(" "));
+  }
+});
+
+test("Ordinary test selections repeat: go's name patterns and -cpu list, cargo's test names and name@version, dotnet's filter as written, a script's comma lists and short flags; the nearest shapes still ask", t => {
+  const { root, tools, context } = fixture(t, {
+    "crate/Cargo.toml": "", "app/App.csproj": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
+    "verify.cjs": "", "check.py": "", "run.sh": "", "build.ps1": "", "cfg": "V1", "-vq": "",
+  });
+  for (const name of ["cargo", "go", "dotnet", "node", "python", "bash", "sh", "pwsh"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.symlinkSync(out, path.join(root, "outlink"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  /** @type {[string, string[], string?][]} */
+  const repeats = [
+    // go test gives -run, -skip and -bench to the test binary as a regular expression over test names, "/" splitting
+    // subtests; -cpu is a list of GOMAXPROCS numbers. go reads no file, setting or option from either.
+    ["go", ["test", "-run", "^TestX$", "./..."], "gomod"], ["go", ["test", "-run", "TestA|TestB", "./..."], "gomod"],
+    ["go", ["test", "-bench", ".", "./..."], "gomod"], ["go", ["test", "-run", "TestX/sub_case", "./pkg"], "gomod"],
+    ["go", ["test", "-run=^(TestA|TestB)$", "-skip", "TestSlow.*", "./..."], "gomod"], ["go", ["test", "-run", "TestX.", "./..."], "gomod"],
+    ["go", ["test", "-bench=Benchmark[AB]+", "-benchtime", "100x", "-benchmem", "./..."], "gomod"],
+    ["go", ["test", "-cpu", "1,2,4", "./..."], "gomod"], ["go", ["test", "-cpu=8", "-count", "3", "-timeout", "30s", "./..."], "gomod"],
+    // libtest reads a test name, before "--" (cargo hands it on) or after it, and --skip's value, as a part of test names.
+    ["cargo", ["test", "tests::slow"], "crate"], ["cargo", ["test", "name_filter"], "crate"],
+    ["cargo", ["test", "--lib", "tests::slow", "--", "--nocapture"], "crate"], ["cargo", ["test", "--", "name_filter"], "crate"],
+    ["cargo", ["test", "--", "--skip", "tests::slow"], "crate"], ["cargo", ["test", "--", "--skip=tests::slow", "tests::fast", "mod_a::b::c"], "crate"],
+    // cargo matches name@version against the packages it has resolved.
+    ["cargo", ["test", "-p", "serde@1.0"], "crate"], ["cargo", ["test", "--package=c@0.1.0"], "crate"],
+    ["cargo", ["test", "-pc@0.1.0-alpha.1+b2"], "crate"], ["cargo", ["check", "-p", "c@1", "--package", "core"], "crate"],
+    // dotnet test hands MSBuild the whole filter as one property; vstest reads spaces and an outer pair of parentheses.
+    ["dotnet", ["test", "--filter", "Name=A | Name=B"], "app"], ["dotnet", ["test", "--filter", "(Category=Unit)"], "app"],
+    ["dotnet", ["test", "--filter=( Name=A | Name=B ) & Priority=1"], "app"], ["dotnet", ["test", "--filter", "Priority=1&(Name=A|Name=B)"], "app"],
+    ["dotnet", ["test", "--filter", "Name = A"], "app"],
+    // A script's comma list, each name checked as a word of its own.
+    ["node", ["verify.cjs", "--tags=a,b"]], ["python", ["check.py", "--items", "a,b"]], ["pwsh", ["-File", "build.ps1", "-Tags", "a,b"]],
+    ["node", ["verify.cjs", "a,b,c_1.2"]], ["node", ["verify.cjs", "cfg,x"]],
+    // A script's short flags run together, or with a value attached: every ending is checked as a plain word.
+    ["python", ["check.py", "-vx"]], ["bash", ["run.sh", "-eu"]], ["node", ["verify.cjs", "-n5"]], ["python", ["check.py", "-vv"]],
+    ["sh", ["run.sh", "-ccfg"]],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
+  /** @type {[string, string[], string?][]} */
+  const asks = [
+    // Patterns belong to go test's -run, -skip and -bench only, with nothing else: no space, backslash, colon, "=", comma
+    // or quote, and no leading "-" or "@". -fuzz and -list are no options a remembered check carries.
+    ["go", ["test", "-run", "-exec=x", "./..."], "gomod"], ["go", ["test", "-run", "@x", "./..."], "gomod"],
+    ["go", ["test", "-run", "Test X", "./..."], "gomod"], ["go", ["test", "-run", "TestX\\d", "./..."], "gomod"],
+    ["go", ["test", "-run", "Test:X", "./..."], "gomod"], ["go", ["test", "-run", "TestX/n=1", "./..."], "gomod"],
+    ["go", ["test", "-skip", "TestA,TestB", "./..."], "gomod"], ["go", ["test", "-bench", "'.'", "./..."], "gomod"],
+    ["go", ["build", "-run", "^TestX$", "./..."], "gomod"], ["go", ["vet", "-run", "TestA|TestB", "./..."], "gomod"],
+    ["go", ["test", "-timeout", "^1s$", "./..."], "gomod"], ["go", ["test", "-tags", "a|b", "./..."], "gomod"],
+    ["go", ["test", "-fuzz", "FuzzX", "./pkg"], "gomod"], ["go", ["test", "-run", "TestX", "-fuzz=Fuzz.*", "./pkg"], "gomod"],
+    ["go", ["test", "-list", ".", "./..."], "gomod"],
+    // -cpu's list is numbers and commas, and the comma belongs to -cpu (and -tags) only.
+    ["go", ["test", "-cpu", "1,,2", "./..."], "gomod"], ["go", ["test", "-cpu", ",1", "./..."], "gomod"], ["go", ["test", "-cpu", "1,2,", "./..."], "gomod"],
+    ["go", ["test", "-cpu", "1;2", "./..."], "gomod"], ["go", ["test", "-cpu", "a,b", "./..."], "gomod"], ["go", ["test", "-count", "1,2", "./..."], "gomod"],
+    // One test name before "--", only for cargo test; names joined by "::" alone, never a drive, path, stream or file.
+    ["cargo", ["test", "a", "b"], "crate"], ["cargo", ["test", "C::x"], "crate"], ["cargo", ["test", "--", "a::b"], "crate"], ["cargo", ["test", "tests:slow"], "crate"],
+    ["cargo", ["test", "tests:::slow"], "crate"], ["cargo", ["test", "::slow"], "crate"], ["cargo", ["test", "tests::"], "crate"],
+    ["cargo", ["test", "../x"], "crate"], ["cargo", ["test", "tests/slow"], "crate"], ["cargo", ["test", "@x"], "crate"],
+    ["cargo", ["check", "tests::slow"], "crate"], ["cargo", ["build", "slow"], "crate"], ["cargo", ["clippy", "slow"], "crate"],
+    ["cargo", ["clippy", "--", "slow"], "crate"], ["cargo", ["test", "--", "--skip", "C::x"], "crate"], ["cargo", ["test", "--", "x:y"], "crate"],
+    ["cargo", ["test", "--", "--skip", "a,b"], "crate"], ["cargo", ["test", "--test", "tests::slow"], "crate"],
+    // name@version for -p and --package only, the version starting with a digit; no URL, path or older "name:version".
+    ["cargo", ["test", "-p", "serde@"], "crate"], ["cargo", ["test", "-p", "@1.0"], "crate"], ["cargo", ["test", "-p", "serde@x"], "crate"],
+    ["cargo", ["test", "-p", "serde@1.0@2"], "crate"], ["cargo", ["test", "-p", "serde@1.0/x"], "crate"], ["cargo", ["test", "-p", "serde:1.0"], "crate"],
+    ["cargo", ["test", "-p", "https://example.invalid/x#serde@1.0"], "crate"], ["cargo", ["test", "--bin", "c@1.0"], "crate"],
+    ["cargo", ["test", "--features", "a@1"], "crate"], ["cargo", ["test", "--exclude", "c@1.0", "--workspace"], "crate"],
+    // dotnet's written filter: no space or parenthesis the wrong way round at an end; vstest refuses a leading "!".
+    ["dotnet", ["test", "--filter", "!Category=Slow"], "app"], ["dotnet", ["test", "--filter", "!(Name=A)"], "app"],
+    ["dotnet", ["test", "--filter", " Name=A"], "app"], ["dotnet", ["test", "--filter", "Name=A "], "app"],
+    ["dotnet", ["test", "--filter", ")Name=A("], "app"], ["dotnet", ["test", "--filter", "Name=A | Name:B"], "app"],
+    ["dotnet", ["test", "-c", "(Release)"], "app"], ["dotnet", ["test", "-c", "Release X"], "app"],
+    // A comma list's every name is plain and stays inside; a colon (a stream, a drive, host:port, a time) still asks.
+    ["node", ["verify.cjs", "a,,b"]], ["node", ["verify.cjs", ",a"]], ["node", ["verify.cjs", "a,"]], ["node", ["verify.cjs", "a,.."]],
+    ["node", ["verify.cjs", "a,../x"]], ["node", ["verify.cjs", "a,b c"]], ["node", ["verify.cjs", "a,outlink"]], ["node", ["verify.cjs", "--tags=a,outlink"]],
+    ["pwsh", ["-File", "build.ps1", "-Tags", "a,outlink"]], ["node", ["verify.cjs", "a;b"]], ["node", ["verify.cjs", "localhost:3000"]],
+    ["node", ["verify.cjs", "--host=localhost:3000"]], ["node", ["verify.cjs", "--date=2026-12-19T10:00:00Z"]], ["node", ["verify.cjs", "a,C:x"]],
+    // Short flags: letters and digits only after a letter; an ending that leads outside asks, and so does a word that is
+    // itself the name of something in the run folder.
+    ["node", ["verify.cjs", "-n=5"]], ["node", ["verify.cjs", "-1"]], ["python", ["check.py", "-coutlink"]], ["python", ["check.py", "-voutlink"]],
+    ["node", ["verify.cjs", "-v.x"]], ["node", ["verify.cjs", "-vx-y"]], ["node", ["verify.cjs", "-v_x"]], ["node", ["verify.cjs", "-v@x"]],
+    ["node", ["verify.cjs", "-vq"]], ["bash", ["run.sh", "-e:u"]],
+  ];
+  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
+  // A name in a comma list or a short flag's ending that is a saved file is stamped, so editing it asks again.
+  for (const args of [["verify.cjs", "cfg,x"], ["verify.cjs", "--tags=x,cfg"], ["verify.cjs", "-vcfg"], ["verify.cjs", "-ccfg"]]) {
+    const before = plan("node", args);
+    assert.equal(before?.repeatable, true, args.join(" "));
+    fs.writeFileSync(path.join(root, "cfg"), "V" + Math.random());
     assert.notEqual(plan("node", args)?.stamp, before?.stamp, args.join(" "));
   }
 });
