@@ -2117,7 +2117,7 @@ class WorkspaceTools {
     try { new RegExp(pat, flags); } catch { throw new ToolError(RESULTS.badRegex); }
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const one = options.text ? options.text.file : options.target && options.target !== "." ? path.join(root, options.target) : "";
-    const files = one ? [{ fsPath: one }] : await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000);
+    const files = one ? [{ fsPath: one }] : filesWithin(root, await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000));
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const items = files.map((uri) => (options.text
       ? { shown: options.shownAs || this.shown(uri.fsPath), text: options.text.text }
@@ -2424,7 +2424,11 @@ class WorkspaceTools {
         if (!this._diagnosed.has(doc.languageId)) return { observed: { path: file.shown, incomplete: true }, output: RESULTS.notReported(file.shown), summary: `Problems · ${file.shown} maybe not checked` };
       }
     } else {
-      list = vscode.languages.getDiagnostics().filter(([uri]) => uri?.scheme === "file");
+      // The workspace's files and this chat's scratch folder's: an open tab elsewhere isn't the model's to see.
+      const mine = (/** @type {string} */ full) => {
+        try { const file = this.resolve(full); return !file.builtin && (file.inside || this.inScratch(file.full)); } catch { return false; }
+      };
+      list = vscode.languages.getDiagnostics().filter(([uri]) => uri?.scheme === "file" && mine(uri.fsPath));
     }
     /** @type {{severity: number, line: string}[]} */
     const items = [];
@@ -4162,6 +4166,32 @@ function walkFiles(root, pattern, max) {
     }
   }
   return found.sort();
+}
+
+/**
+ * The files whose real path stays in the folder, as ripgrep's and the walk's do: VS Code's file search follows links,
+ * which can lead anywhere. Each folder's real path and its links are looked up once.
+ * @param {string} root @param {{fsPath: string}[]} files
+ */
+function filesWithin(root, files) {
+  const realRoot = realPath(root);
+  const key = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
+  /** @type {Map<string, {inside: boolean, links: Set<string>}>} */
+  const folders = new Map();
+  return files.filter(({ fsPath }) => {
+    const dir = path.dirname(fsPath);
+    let folder = folders.get(dir);
+    if (!folder) {
+      /** @type {Set<string>} */
+      let links = new Set();
+      try {
+        links = new Set(fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => key(entry.name)));
+      } catch { /* Not listed: none known. */ }
+      folder = { inside: within(dir, root) && within(realPath(dir), realRoot), links };
+      folders.set(dir, folder);
+    }
+    return folder.inside && (!folder.links.has(key(path.basename(fsPath))) || within(realPath(fsPath), realRoot));
+  });
 }
 
 function globOf(glob) {

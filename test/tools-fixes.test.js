@@ -1367,6 +1367,48 @@ test("a save in a legacy encoding that changed the text is reported as one to ch
   }
 });
 
+test("the JavaScript search skips files reached through a link that leaves the folder", async (t) => {
+  const { top, tools, done } = workspace("search-links");
+  const api = /** @type {any} */ (vscodeStub.workspace), { findFiles } = api;
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "solder-search-outside-"));
+  try {
+    fs.writeFileSync(path.join(outside, "secret.txt"), "needle outside\n");
+    fs.writeFileSync(path.join(top, "mine.txt"), "needle inside\n");
+    fs.writeFileSync(path.join(top, "alias.txt"), "needle alias\n");
+    fs.symlinkSync(outside, path.join(top, "linked"), "junction");
+    // VS Code's file search follows links. A file link is a directory entry Windows won't let a test make: stood in for.
+    api.findFiles = async () => ["mine.txt", "alias.txt", "linked/secret.txt"].map((name) => ({ fsPath: path.join(top, name), scheme: "file" }));
+    const readdir = fs.readdirSync, real = fs.realpathSync.native;
+    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+      const list = readdir(dir, options);
+      return options?.withFileTypes && dir === top
+        ? list.map((/** @type {any} */ entry) => entry.name === "alias.txt" ? Object.assign(Object.create(entry), { isSymbolicLink: () => true, isFile: () => false }) : entry)
+        : list;
+    });
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
+    /** @type {any} */ (tools)._rg = null;
+    const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
+    assert.match(result.output, /needle inside/);
+    assert.doesNotMatch(result.output, /needle (outside|alias)/);
+  } finally { api.findFiles = findFiles; fs.rmSync(outside, { recursive: true, force: true }); done(); }
+});
+
+test("problems with no path reports only the workspace's files", async () => {
+  const { top, tools, done } = workspace("problems-scope");
+  const api = /** @type {any} */ (vscodeStub.languages), { getDiagnostics } = api;
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "solder-problems-outside-"));
+  try {
+    fs.symlinkSync(outside, path.join(top, "linked"), "junction");
+    const at = (/** @type {string} */ full, /** @type {string} */ message) => [{ fsPath: full, scheme: "file" },
+      [{ severity: 0, message, range: { start: { line: 0, character: 0 } } }]];
+    api.getDiagnostics = () => [at(path.join(top, "mine.ts"), "inside problem"), at(path.join(outside, "private.ts"), "outside problem"),
+      at(path.join(top, "linked", "other.ts"), "linked problem"), at("\\\\server\\share\\remote.ts", "remote problem")];
+    const result = await tools.run("problems", {}, { chat });
+    assert.match(result.output, /mine\.ts:1:1 error: inside problem/);
+    assert.doesNotMatch(result.output, /outside problem|linked problem|remote problem|private\.ts/);
+  } finally { api.getDiagnostics = getDiagnostics; fs.rmSync(outside, { recursive: true, force: true }); done(); }
+});
+
 test("move refuses a destination junction redirected while preparing the parent", async () => {
   const { top, tools, done } = workspace("move-redirect");
   const api = vscodeStub.workspace.fs, { createDirectory } = api;
