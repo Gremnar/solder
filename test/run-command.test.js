@@ -307,7 +307,7 @@ test("Copy diagnostics reports the prefix a /plan, note or inspection run really
   Object.assign(panel, { context: {}, log: { event() {}, recent: () => [] }, terminalShellStatus: () => ({ open: 0, withIntegration: 0 }),
     skillsOffered: () => [], projectOf: () => null });
   Object.assign(panel.tools, { docsState: () => ({ folders: 0, indexed: 0, active: false, available: true }), skills: () => [],
-    pruneBackups: () => ({ bytes: 0 }), skillsFolders: () => [] });
+    pruneBackups: () => ({ bytes: 0 }), skillsFolders: () => [], _diagnosticTimes: new Map() });
   /** The tool definitions' line of "the next request as it stands". */
   const toolsLine = () => panel.diagnostics().split("\n").find((/** @type {string} */ l) => l.includes("the tool definitions")) || "";
   /** What the run's own engine offers. */
@@ -326,6 +326,11 @@ test("Copy diagnostics reports the prefix a /plan, note or inspection run really
   assert.equal(offered(), false);
   assert.notEqual(toolsLine(), normal, "the report follows what's offered");
   delete run.testsMoved;
+  // The same report carries the problems checks' timings (another change in this release), beside the prefix it doesn't move.
+  assert.match(panel.diagnostics(), /^Problems checks after saves: none yet$/m);
+  panel.tools.timedDiagnostics("typescript", 450, 2000);
+  assert.match(panel.diagnostics(), /^Problems checks after saves: typescript 1 check, 0 to the full wait \(0 ms\), first change after 450 ms on average, 450 ms at most$/m);
+  assert.equal(toolsLine(), normal, "the timings don't change the reported prefix");
 });
 
 test("Unset and enabled execution policies leave every guard in place, whatever the retired setting says", async t => {
