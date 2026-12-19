@@ -338,12 +338,14 @@ class GatewayClient {
       } catch (error) {
         if (error instanceof Cancelled || !(error instanceof GatewayError)) throw error;
         const limit = error.status === 429 && /** @type {any} */ (error).retryAfterMs !== undefined && retries > 0 ? retries + 1 : retries;
+        const wait = /** @type {any} */ (error).retryAfterMs ?? BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+        // A busy 429 holds every chat on this model for its wait, whether or not this caller has a retry left (a used-up
+        // allowance isn't transient, and is reported instead).
+        if (error.status === 429 && error.transient && !error.exhausted) this._noteCooldown(model, wait);
         // Never resend once words have reached the user, or when the model may have seen it.
         // Fast-fail expired/small Assist sessions on 502 so the engine carries over immediately instead of waiting out a retry.
         if (!error.transient || error.uncertain || streamed || error.exhausted || attempt >= limit
           || (fastFail502 && assist && session && error.status === 502)) throw error;
-        const wait = /** @type {any} */ (error).retryAfterMs ?? BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
-        if (error.status === 429) this._noteCooldown(model, wait);
         onRetry({ waitMs: wait, status: error.status, attempt: attempt + 1 });
         await sleep(wait, signal);
         // Only an eligible retry can wait here. Cooldown and every final
