@@ -545,6 +545,33 @@ test("a name ending in a dot or a space (.vscode./tasks.json, AGENTS.md.) is sti
   }
 });
 
+test("asked first: toolchain settings that start programs (.cargo, .devcontainer, .npmrc, .envrc, Directory.Build.props)", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-toolchain-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    for (const given of [".cargo/config.toml", "crate/.cargo/config", ".devcontainer/devcontainer.json", ".npmrc", "sub/.yarnrc",
+      ".yarnrc.yml", ".envrc", "Directory.Build.props", "src/directory.build.targets"]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: ".npmrc" })), /\.npmrc, where/);
+    assert.match(String(ask("move_item", { from: "src", to: ".devcontainer" })), /\.devcontainer, where/);
+    // Everyday build files stay free: Run's own approval rechecks them.
+    for (const given of ["package.json", "Makefile", "pyproject.toml", "build.rs", ".github/workflows/ci.yml", "src/npmrc.md", "cargo/config.toml"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+    assert.equal(runsPrograms(path.join(ws, ".Cargo", "config.toml")), ".cargo");
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test("asked first: a change to a rules file, to a project's .solder folder, or to a workspace file", () => {
   const { WorkspaceTools, followedLater, runsPrograms } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rules-"));

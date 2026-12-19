@@ -3714,9 +3714,12 @@ function emptyDocument(file) {
   return previewDocument(file, "");
 }
 
-/** Where a change can make programs run: git's settings, hooks and filters, and VS Code's tasks and settings. */
-const PROGRAM_FOLDERS = [".git", ".vscode"];
-const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig"];
+/** Where a change can make programs run: git's settings, hooks and filters, VS Code's tasks and settings, and the
+ * toolchain settings that name programs to start (Cargo's wrappers and runners, a dev container's commands, npm's and
+ * Yarn's script shells, direnv, MSBuild's targets for every project below). Lower case. */
+const PROGRAM_FOLDERS = [".git", ".vscode", ".cargo", ".devcontainer"];
+const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig", ".npmrc", ".yarnrc", ".yarnrc.yml", ".envrc",
+  "directory.build.props", "directory.build.targets"];
 const WORKSPACE_FILE = ".code-workspace";
 const RUNS_PROGRAMS = (/** @type {string} */ what) =>
   `It changes ${what}, where a change can make programs run (git's hooks and filters, VS Code's tasks and settings).`;
