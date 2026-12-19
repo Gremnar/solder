@@ -43,15 +43,16 @@ const REFUSED = /^(?:cmd|sudo|su|doas|pkexec|runas|gsudo)$/;
 const RUNNER = /^(?:node|python(?:3(?:\.\d+)?)?|py|bash|sh)$/;
 const POWERSHELL = /^(?:pwsh|powershell)$/;
 /**
- * Files in the run folder and above it, up to the working folder, that decide what a named command does. dotnet's
- * include the central package versions and NuGet's settings (nuget.config, NuGet.config or NuGet.Config), which decide
- * which packages restore and so what code a build or test runs.
+ * Files in the run folder and above it, up to the working folder, that decide what a named command does. cargo's
+ * include rustup's toolchain file, which picks the cargo and compiler that run (by name, or any folder's by path).
+ * dotnet's include the central package versions and NuGet's settings (nuget.config, NuGet.config or NuGet.Config),
+ * which decide which packages restore and so what code a build or test runs.
  */
 const MANIFESTS = new Map([
   ["node", /^package\.json$/i],
   ["npm", /^(?:package\.json|\.npmrc)$/i],
   ["npx", /^(?:package\.json|\.npmrc)$/i],
-  ["cargo", /^(?:Cargo\.toml|build\.rs)$/i],
+  ["cargo", /^(?:Cargo\.toml|build\.rs|rust-toolchain(?:\.toml)?)$/i],
   ["go", /^go\.(?:mod|work)$/i],
   ["dotnet", /\.(?:sln|slnx|[cfv][sb]proj)$|^(?:global\.json|Directory\.(?:Build\.(?:props|targets)|Packages\.props)|nuget\.config)$/i],
   ["pytest", /^(?:pyproject\.toml|\.?pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],

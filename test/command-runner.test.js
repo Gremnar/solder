@@ -694,7 +694,8 @@ test("Run stamps include Cargo configuration and build scripts from the run fold
   const { root, tools, context } = fixture(t, { "crate/Cargo.toml": "" });
   placeholder(tools, "cargo");
   const plan = () => commandPlan(context, { program: "cargo", args: ["test"], cwd: "crate" });
-  for (const name of [".cargo/config.toml", "crate/.cargo/config", "build.rs", "crate/build.rs"]) {
+  // rustup picks the toolchain, which may be any folder's, by the toolchain file nearest the run folder.
+  for (const name of [".cargo/config.toml", "crate/.cargo/config", "build.rs", "crate/build.rs", "rust-toolchain.toml", "crate/rust-toolchain"]) {
     const file = path.join(root, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     for (const value of ["first", "other"]) {
