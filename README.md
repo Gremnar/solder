@@ -92,7 +92,7 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 - **It asks first** before:
   - deleting anything;
   - changing a file outside the workspace, or one with unsaved changes;
-  - changing git's or VS Code's own files (`.git`, `.vscode`, `.gitattributes`, a `.code-workspace` file), where a change can make programs run;
+  - changing git's or VS Code's own files (`.git`, `.vscode`, `.gitattributes`, a `.code-workspace` file), or the settings of tools that start programs (`.cargo`, `.devcontainer`, `.devcontainer.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.envrc`, `Directory.Build.props`, `Directory.Build.targets`), where a change can make programs run;
   - changing a rules file (`AGENTS.md`) or anything in a project's `.solder` folder, which later chats follow;
   - reading a file outside the workspace and your docs and skills folders.
 
@@ -168,7 +168,7 @@ In a trusted local workspace, use a Tool chat with changes enabled. There's noth
 Try asking **“Reproduce the invoice bug with `python verify.py`, fix the calculation, run the check again and document the result.”**
 
 1. Review the program, arguments and working folder on the card. Check any scripts and tests it loads, including code Solder just wrote. **Run command** approves this invocation. **Copy** copies the command for manual use in that folder, in PowerShell on Windows or a POSIX shell elsewhere. **Decline** closes both execution tools for the task, including Resume.
-2. For an eligible command, you can allow exact repeats in this chat. For example, approving `python verify.py` this way lets Solder fix the imported code and repeat the check. Changing `verify.py` itself requires approval again. Reloading the window clears permission. **Forget** clears repeat permissions, including any waiting for a folder. An explicit approval still covers its single run. New commands need separate approval.
+2. For an eligible command, you can allow exact repeats in this chat. For example, approving `python verify.py` this way lets Solder fix the imported code and repeat the check. Changing `verify.py` itself requires approval again. A pytest command can be remembered only when it names its test files, as in `python -m pytest tests/test_invoice.py`: with no target, a folder, or a path outside the working folder, it asks each time, as `python -m unittest` without a test file does. Reloading the window clears permission. **Forget** clears repeat permissions, including any waiting for a folder. An explicit approval still covers its single run. New commands need separate approval.
 3. Once you approve a command, you can switch chats even while it waits for its folder. Its output goes back to the original chat. A new request from a background chat waits for approval there, even if you previously allowed repeats. Sending a new instruction while a card is open withdraws it. Commands in separate working folders can run concurrently. Solder queues overlapping edits and commands within one window.
 4. Expand a step for the command, working folder, exit status and captured output. Solder gets up to 6,000 characters of output per command. Runs stop after 10 minutes or 2 MiB of output. Use your terminal for interactive sessions and long-running servers.
 
