@@ -786,6 +786,9 @@ class DocsIndex {
           CREATE TABLE IF NOT EXISTS owners(sid INTEGER PRIMARY KEY, key TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS owners_key ON owners(key);
           CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+        // Each file's commit doesn't wait for the disk: with WAL a power cut can lose the last few commits (the index
+        // reads those files again) but never spoil the file. Only with WAL: without it, it could.
+        if (String(db.prepare("PRAGMA journal_mode").get()?.journal_mode).toLowerCase() === "wal") db.exec("PRAGMA synchronous = NORMAL;");
         // Serialize owners backfill and user_version migrations in one BEGIN IMMEDIATE transaction.
         db.exec("BEGIN IMMEDIATE");
         try {
