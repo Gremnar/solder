@@ -228,6 +228,7 @@ test("A working folder named by its 8.3 short name runs by its real path; one re
   told.length = 0;
   assert.equal(testPlan({ ...context, cwd: short, problem }, { files: ["missing.test.js"] }), null);
   assert.equal(testPlan({ ...context, cwd: path.join(cwd, "missing"), problem }, input), null);
+  assert.equal(testPlan({ ...context, cwd: path.join(long, input.files[0]), problem }, input), null, "a file is no folder");
   assert.deepEqual(told, []);
 });
 
