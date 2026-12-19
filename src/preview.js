@@ -631,7 +631,8 @@ function errorBridgeScript(reloadToken = "1") {
 /**
  * Forward-only structural scan for top-level HTML insertion points (`<head>`, `<html>`, `<!doctype>`, `<base>`)
  * skipping HTML comments (`<!-- ... -->`) and raw-text elements (`<script>`, `<style>`, `<textarea>`) so CSP and
- * the error bridge are never injected inside inert comments or JS strings.
+ * the error bridge are never injected inside inert comments or JS strings. A `<base>` before `<head>` counts as an
+ * unsafe prefix, so Solder's own head (CSP and base) is put in front of it.
  * @param {string} html
  */
 function scanHtmlStructure(html) {
@@ -693,8 +694,10 @@ function scanHtmlStructure(html) {
     if (tag === "!doctype" && doctypeEnd < 0) doctypeEnd = i;
     else if (tag === "html" && htmlEnd < 0) htmlEnd = i;
     else if (tag === "head" && headEnd < 0) headEnd = i;
-    else if (tag === "base") baseTags.push({ start: lt, end: i, tag: rawTag });
-    else if (headEnd < 0) unsafePrefix = true;
+    else if (tag === "base") {
+      baseTags.push({ start: lt, end: i, tag: rawTag });
+      if (headEnd < 0) unsafePrefix = true;
+    } else if (headEnd < 0) unsafePrefix = true;
   }
   return { headEnd, htmlEnd, doctypeEnd, baseTags, unsafePrefix };
 }
@@ -711,13 +714,17 @@ function localOriginOf(raw) {
 /**
  * Resolve a document's own relative `<base href="...">` against `baseHref`; strip any external or non-local `<base>`
  * whose resolved origin does not match `baseHref`/`cspSource` so an HTML file cannot redirect relative loads offsite.
+ * An href is found after a space, a slash or a closing quote, as HTML reads it (`<base/href=…>`, `title="x"href=…`);
+ * a tag that names href without a value that can be read is stripped. `href` is the first resolved one, for a usable tag.
  * @param {string} tag @param {string} baseHref @param {string} [cspSource]
+ * @returns {{tag: string, usable: boolean, href?: string}}
  */
 function resolveRelativeBaseTag(tag, baseHref, cspSource = "") {
   const allowedOrigins = new Set([localOriginOf(baseHref), localOriginOf(cspSource)].filter(Boolean));
-  const attrRe = /((?:^|\s)href\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+  const attrRe = /((?:^|[\s/"'])href\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
   let sawHref = false;
   let invalid = false;
+  let first = "";
   const rewritten = tag.replace(attrRe, (whole, prefix, dq, sq, uq) => {
     sawHref = true;
     const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '"';
@@ -732,11 +739,12 @@ function resolveRelativeBaseTag(tag, baseHref, cspSource = "") {
       invalid = true;
       return whole;
     }
+    if (!first) first = resolved.href;
     return `${prefix}${quote}${escapeAttr(resolved.href)}${quote}`;
   });
-  if (!sawHref) return { tag, usable: false };
+  if (!sawHref) return /href/i.test(tag.slice(5)) ? { tag: "", usable: false } : { tag, usable: false };
   if (invalid) return { tag: "", usable: false };
-  return { tag: rewritten, usable: true };
+  return { tag: rewritten, usable: true, href: first };
 }
 
 /**
@@ -825,18 +833,21 @@ function preparePreviewHtml(source, { kind, baseHref, cspSource, reloadToken = "
 
   let html = bustLocalAssetUrls(String(source ?? "").replace(/^\uFEFF/, ""), reloadToken);
   const struct = scanHtmlStructure(html);
-  let hasBase = false;
+  // Solder's own base always comes first, right after its CSP, so no <base> in the document decides where relative
+  // links go: it carries the document's first usable base, resolved against the file's folder, or the folder itself.
+  let docBase = "";
   if (struct.baseTags.length) {
     for (let k = struct.baseTags.length - 1; k >= 0; k--) {
       const bt = struct.baseTags[k];
       const resolvedBase = resolveRelativeBaseTag(bt.tag, baseHref, cspSource);
-      if (resolvedBase.usable) hasBase = true;
+      if (resolvedBase.usable && resolvedBase.href) docBase = resolvedBase.href;
       if (resolvedBase.tag !== bt.tag) {
         html = html.slice(0, bt.start) + resolvedBase.tag + html.slice(bt.end);
       }
     }
   }
-  const inject = `${cspMeta}${hasBase ? "" : baseTagHtml}${bridgeTag}`;
+  const ownBase = docBase ? `<base href="${escapeAttr(docBase)}">` : baseTagHtml;
+  const inject = `${cspMeta}${ownBase}${bridgeTag}`;
   const updatedStruct = struct.baseTags.length ? scanHtmlStructure(html) : struct;
 
   // If non-whitespace text or unexpected markup precedes `<head>`, prepend a real `<head>` wrapper so Chromium always applies CSP.

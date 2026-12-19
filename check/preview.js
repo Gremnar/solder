@@ -13,9 +13,26 @@ const check = (name, ok, detail = "") => log(ok ? "PASS" : "FAIL", name, typeof 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(fn, ms) { const end = Date.now() + ms; while (Date.now() < end) { const v = fn(); if (v) return v; await sleep(150); } return fn(); }
 
+// A page for the asset checks: a relative stylesheet, script and images (one in a sibling folder), and a script that
+// reports what loaded, and the page's base, by throwing "RESULT {...}" for the preview's error bridge to capture.
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+const REPORT = `<script>window.addEventListener("load",()=>{const q=(s)=>document.querySelector(s);` +
+  `throw new Error("RESULT "+JSON.stringify({base:document.baseURI,` +
+  `css:q("#d")?getComputedStyle(q("#d")).color:"",app:window.APPJS===1,i:q("#i")?q("#i").naturalWidth:-1,j:q("#j")?q("#j").naturalWidth:-1}));});</script>`;
+const assetPage = (beforeHead, inHead) => `<!doctype html><html>${beforeHead}<head>${inHead}<link rel="stylesheet" href="style.css"><script src="app.js"></script></head>` +
+  `<body><div id="d">x</div><img id="i" src="img/a.png"><img id="j" src="../shared/b.png">${REPORT}</body></html>`;
+function writeAssets(dir) {
+  fs.mkdirSync(path.join(dir, "img"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "..", "shared"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "style.css"), "#d{color:rgb(1, 2, 3)}");
+  fs.writeFileSync(path.join(dir, "app.js"), "window.APPJS=1;");
+  fs.writeFileSync(path.join(dir, "img", "a.png"), PNG);
+  fs.writeFileSync(path.join(dir, "..", "shared", "b.png"), PNG);
+}
+
 exports.run = async function () {
   fs.writeFileSync(LOG, `=== preview ${new Date().toISOString()}\n`);
-  try { await Promise.race([main(), sleep(90000).then(() => log("!!! timed out"))]); } catch (e) { log("!!! harness", String(e && e.stack || e)); }
+  try { await Promise.race([main(), sleep(150000).then(() => log("!!! timed out"))]); } catch (e) { log("!!! harness", String(e && e.stack || e)); }
   log("=== end");
 };
 
@@ -230,6 +247,38 @@ async function main() {
     const clearedOnSwitch = await until(() => !panel.attachments.some((a) => a.kind === "preview" && a.failed), 3000);
     check("switching Live Preview to clean.html clears prior broken.html error chip", !!clearedOnSwitch, panel.attachments.map((a) => a.label));
 
+    // 5c. Relative scripts, styles and images load from the file's folder (a workspace subfolder, with the document's
+    // own relative <base>, and this chat's scratch area), and a <base> that hides its href after a slash or a quote,
+    // before <head> or inside it, doesn't move the page offsite.
+    const assetReport = async (file) => {
+      const opened = await panel.openPreviewFile(file, { focus: false });
+      const res = await until(() => panel.preview._current?.errors?.find((e) => /RESULT/.test(e.message)), 10000);
+      try { return { opened, seen: JSON.parse(String(res?.message || "").replace(/^.*?RESULT /, "")) }; } catch { return { opened, seen: null }; }
+    };
+    const loads = (r) => r.opened && r.seen && r.seen.css === "rgb(1, 2, 3)" && r.seen.app && r.seen.i === 1 && r.seen.j === 1;
+    const site = path.join(ws, "site", "sub");
+    writeAssets(site);
+    fs.writeFileSync(path.join(site, "index.html"), assetPage("", ""));
+    let seen = await assetReport(path.join(site, "index.html"));
+    check("workspace subfolder HTML loads its relative CSS, JS and images (one in ../shared)", loads(seen), seen);
+    fs.writeFileSync(path.join(site, "relbase.html"), assetPage("", '<base href="./">'));
+    seen = await assetReport(path.join(site, "relbase.html"));
+    check("a document's own relative <base href=\"./\"> keeps its assets loading", loads(seen), seen);
+    const scratchSite = path.join(scratchDir, "site", "inner");
+    writeAssets(scratchSite);
+    fs.writeFileSync(path.join(scratchSite, "page.html"), assetPage("", ""));
+    seen = await assetReport(path.join(scratchSite, "page.html"));
+    check("scratch HTML loads its relative CSS, JS and images", loads(seen), seen);
+    for (const [label, tag] of [["base/href", '<base/href="https://example.invalid/">'], ["title=\"x\"href", '<base title="x"href="https://example.invalid/">']]) {
+      for (const where of ["before <head>", "inside <head>"]) {
+        const file = path.join(site, `evil-${label.replace(/\W+/g, "-")}-${where.replace(/\W+/g, "-")}.html`);
+        fs.writeFileSync(file, where === "before <head>" ? assetPage(tag, "") : assetPage("", tag));
+        seen = await assetReport(file);
+        check(`external <${label}=…> ${where} is neutralised: the base stays the file's folder and its assets load`,
+          loads(seen) && /vscode-resource|vscode-cdn/i.test(seen.seen.base) && /\/site\/sub\/$/i.test(seen.seen.base), seen);
+      }
+    }
+
     // 6. Live localhost dev-server detection from Terminal Bridge streaming chunks + strict URL validation.
     let release;
     const gate = new Promise((r) => { release = r; });
@@ -274,5 +323,6 @@ async function main() {
     for (const f of ["existing.txt", "demo.html", "vite-index.html", "quiet.html", "broken.html", "clean.html", "report.md", "AGENTS.md"]) {
       try { fs.rmSync(path.join(ws, f), { force: true }); } catch {}
     }
+    try { fs.rmSync(path.join(ws, "site"), { recursive: true, force: true }); } catch {}
   }
 }

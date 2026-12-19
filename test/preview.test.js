@@ -126,14 +126,14 @@ test("preparePreviewHtml injects local-only CSP, base href, and error bridge cle
   assert.match(html, /href="a\.css\?solder_r=7"/);
   assert.match(html, /<!-- solder-preview:7 -->/);
 
-  // Existing <base> is respected rather than duplicated
+  // An existing <base> is respected: Solder's own, which comes first, carries it, and no base points elsewhere
   const withBase = preparePreviewHtml("<html><head><base href=\"./sub/\"></head><body>x</body></html>", {
     kind: "html",
     baseHref: "https://file+.vscode-resource.vscode-cdn.net/c%3A/work/",
     cspSource: "https://file+.vscode-resource.vscode-cdn.net",
     reloadToken: "8",
   });
-  assert.equal((withBase.match(/<base\b/gi) || []).length, 1);
+  assert.deepEqual([...withBase.matchAll(/<base\b[^>]*>/gi)].map((m) => m[0]), Array(2).fill('<base href="https://file+.vscode-resource.vscode-cdn.net/c%3A/work/sub/">'));
 
   // SVG renders in a centered responsive wrapper
   const svg = preparePreviewHtml("<svg width='20' height='20'><rect width='20' height='20'/></svg>", {
@@ -183,7 +183,7 @@ test("Phase 2 preview hardening: comment/script-safe HTML injection, relative <b
   const relBase = '<!doctype html><html><head><base href="./sub/"></head><body>Hi</body></html>';
   const resolved = preparePreviewHtml(relBase, { cspSource: "https://csp.local", baseHref: "https://res.local/app/" });
   assert.ok(resolved.includes('href="https://res.local/app/sub/"'), "relative <base> resolved against baseHref");
-  assert.equal((resolved.match(/<base\b/gi) || []).length, 1, "does not duplicate existing <base>");
+  assert.deepEqual([...resolved.matchAll(/<base\b[^>]*\bhref="([^"]*)"/gi)].map((m) => m[1]), ["https://res.local/app/sub/", "https://res.local/app/sub/"], "Solder's base carries the document's; none points elsewhere");
 
   // 3. extractLocalhostUrls rejects lookalike hosts (localhost.evil.com) and respects completeOnly for streaming chunks.
   assert.deepEqual(extractLocalhostUrls("See http://localhost.evil.com:3000/app"), [], "rejects localhost.evil.com");
@@ -496,5 +496,52 @@ test("H6: preview CSP includes form-action/base-uri, strips external <base>, dis
     assert.match(warnings.at(-1) || "", /only previews files inside the workspace or scratch/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("S2: a <base> whose href hides after a slash or a quote, or can't be parsed, is stripped, and Solder's own head and base always come first", () => {
+  const cspSrc = "https://file+.vscode-resource.vscode-cdn.net";
+  const opts = { kind: /** @type {"html"} */ ("html"), baseHref: `${cspSrc}/c%3A/work/`, cspSource: cspSrc, reloadToken: "30" };
+  const own = `<base href="${cspSrc}/c%3A/work/">`;
+  /** Solder's CSP comes before every <base>, and the first <base> is `first`. @param {string} out @param {string} first @param {string} label */
+  const solderFirst = (out, first, label) => {
+    const bases = [...out.matchAll(/<base\b[^>]*>/gi)];
+    const csp = out.indexOf("Content-Security-Policy");
+    assert.ok(bases.length >= 1, `${label}: a base is present`);
+    assert.ok(csp >= 0 && csp < /** @type {number} */ (bases[0].index), `${label}: the CSP comes before every <base>`);
+    assert.equal(bases[0][0], first, `${label}: Solder's base is the first`);
+    assert.ok(/** @type {number} */ (bases[0].index) < out.indexOf("acquireVsCodeApi"), `${label}: its base comes before the bridge`);
+  };
+  const evil = [
+    '<base/href="https://example.invalid/">',
+    '<base title="x"href="https://example.invalid/">',
+    "<base title='x'href='https://example.invalid/'>",
+    "<base/href=https://example.invalid/>",
+    '<base target="_blank"/href="https://example.invalid/">',
+    "<BASE/HREF='//example.invalid/'>",
+  ];
+  for (const tag of evil) {
+    for (const page of [`${tag}<html><head><title>T</title></head><body>Hi</body></html>`, `<!doctype html><html><head>${tag}<title>T</title></head><body>Hi</body></html>`]) {
+      const out = preparePreviewHtml(page, opts);
+      assert.doesNotMatch(out, /example\.invalid/i, `stripped: ${page}`);
+      solderFirst(out, own, page);
+    }
+  }
+  // A base that names href but has no value that can be read is stripped too.
+  for (const tag of ["<base href>", "<base href=>", "<base/href/>", '<base data-x="1" href = >']) {
+    const out = preparePreviewHtml(`<!doctype html><html><head>${tag}</head><body>Hi</body></html>`, opts);
+    assert.equal(out.includes(tag), false, `unreadable href stripped: ${tag}`);
+    solderFirst(out, own, tag);
+  }
+  // A base with no href at all (only a target) stays where it is, after Solder's.
+  const target = preparePreviewHtml('<!doctype html><html><head><base target="_blank"></head><body>x</body></html>', opts);
+  assert.ok(target.includes('<base target="_blank">'));
+  solderFirst(target, own, "target only");
+  // A document's own relative base, even before <head>, still decides where its relative links go: Solder's base,
+  // which comes first, carries it resolved against the file's folder.
+  for (const page of ['<base href="./sub/"><html><head></head><body>x</body></html>', '<!doctype html><html><head><title>T</title><base href="./sub/"></head><body>x</body></html>']) {
+    const out = preparePreviewHtml(page, opts);
+    solderFirst(out, `<base href="${cspSrc}/c%3A/work/sub/">`, page);
+    for (const m of out.matchAll(/<base\b[^>]*\bhref="([^"]*)"/gi)) assert.equal(m[1], `${cspSrc}/c%3A/work/sub/`, page);
   }
 });
