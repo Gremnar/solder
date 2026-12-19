@@ -23,7 +23,8 @@ function fixture(t) {
   /** @param {string} eol */
   function write(eol) {
     fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(pkg) + eol);
-    for (const file of ["README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md", "docs/REFERENCE.md", "src/z.js", "src/a.js", "media/a.svg"]) {
+    // B.js sorts before a.js by code unit, but NTFS lists it after: the order must come from the sort, not the disk.
+    for (const file of ["README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md", "docs/REFERENCE.md", "src/z.js", "src/a.js", "src/B.js", "media/a.svg"]) {
       fs.writeFileSync(path.join(root, file), "line" + eol);
     }
   }
@@ -61,7 +62,7 @@ test("VSIX bytes, member order, digests and DOS dates are independent of checkou
     else assert.ok(!bytes.includes(13), name);
     assert.equal(log.shift(), createHash("sha256").update(bytes).digest("hex") + "  " + name);
   }
-  assert.deepEqual(names.filter(n => n.endsWith(".js")), ["extension/src/a.js", "extension/src/z.js"]);
+  assert.deepEqual(names.filter(n => n.endsWith(".js")), ["extension/src/B.js", "extension/src/a.js", "extension/src/z.js"]);
   assert.ok(names.includes("extension/media/icon.png"));
   assert.equal(log.shift(), createHash("sha256").update(data).digest("hex") + "  " + f.name);
   assert.equal(f.build("Asia/Tokyo", "946684800").status, 0);
