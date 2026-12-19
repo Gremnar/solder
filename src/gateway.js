@@ -993,9 +993,13 @@ function spoken(seconds) {
   return minutes < 90 ? `${minutes} minute${minutes === 1 ? "" : "s"}` : `${Math.round(minutes / 60)} hours`;
 }
 
-/** A wait that Stop ends early; its listener goes when the wait ends either way. @param {number} ms @param {AbortSignal} [signal] */
+/**
+ * A wait that Stop ends early (at once if Stop came before it began); its listener goes when the wait ends either way.
+ * @param {number} ms @param {AbortSignal} [signal]
+ */
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Cancelled()); return; }
     const onAbort = () => { clearTimeout(timer); reject(new Cancelled()); };
     const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(undefined); }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });

@@ -59,6 +59,21 @@ test("retry waits that ran their course leave no abort listeners; a success afte
   } finally { gw.stop(); }
 });
 
+test("a retry wait whose signal is already aborted ends at once with Cancelled, not after the wait", async () => {
+  const slow = (/** @type {any} */ res) => { res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "5" }); res.end("{}"); };
+  const gw = /** @type {any} */ (await gateway([slow, fine]));
+  try {
+    const client = new GatewayClient({ endpoint: gw.endpoint, apiKey: "", maxRetries: 2 });
+    const controller = new AbortController();
+    const started = Date.now();
+    // Stop pressed as the retry is announced: the signal is aborted before the wait begins.
+    await assert.rejects(client.reply({ model: "model-b", messages: [{ role: "user", content: "hi" }], signal: controller.signal,
+      onRetry: () => controller.abort() }), (/** @type {any} */ error) => error?.constructor?.name === "Cancelled");
+    assert.ok(Date.now() - started < 2000, `returned after ${Date.now() - started} ms`);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  } finally { gw.stop(); }
+});
+
 test("failed whole answers (embeddings) leave no abort listeners either", async () => {
   const bad = (/** @type {any} */ res) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end("not json"); };
   const gw = /** @type {any} */ (await gateway([bad, bad, bad]));
