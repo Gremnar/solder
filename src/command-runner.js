@@ -58,10 +58,10 @@ const MANIFESTS = new Map([
   ["cargo", /^(?:Cargo\.toml|build\.rs|rust-toolchain(?:\.toml)?)$/i],
   ["go", /^go\.(?:mod|work)$/i],
   ["dotnet", /\.(?:sln[xf]?|[^.]*proj(?:\.user)?)$|^(?:global\.json|MSBuild\.rsp|Directory\.(?:Build\.(?:props|targets|rsp)|Packages\.props|Solution\.(?:props|targets))|nuget\.config|(?:before|after)\..+\.slnx?\.targets)$/i],
-  ["pytest", /^(?:pyproject\.toml|\.?pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],
+  ["pytest", /^(?:pyproject\.toml|\.?pytest\.(?:ini|toml)|tox\.ini|setup\.cfg|conftest\.py)$/i],
 ]);
-/** What pytest reads from a test file's folder and those above it. */
-const PYTEST_FILES = ["conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"];
+/** What pytest reads from a test file's folder and those above it: pytest 9 reads pytest.toml and .pytest.toml first. */
+const PYTEST_FILES = ["conftest.py", "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"];
 /** pytest's common options that take no value, so a word after them can be a target. The only options a remembered
  * pytest or unittest run may carry. */
 const FLAGS = /^(?:-[qvxsl]+|--(?:quiet|verbose|exitfirst|showlocals|lf|last-failed|ff|failed-first|sw|stepwise|nf|new-first|no-header|strict-markers|disable-warnings|runxfail))$/;

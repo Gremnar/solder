@@ -821,8 +821,10 @@ test("Run repeats pytest only for named test files, with the config files on the
     ["-qx", "--strict-markers", "tests/test_b.py", "tests/sub/test_a.py"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
   assert.equal(plan(["tests/test_b.py"], "pytest")?.repeatable, true);
   assert.equal(plan([], "pytest")?.repeatable, false);
-  // Config files between a named file and the working folder, created or changed, change the stamp.
-  for (const name of ["tests/pytest.ini", "tests/sub/.pytest.ini", "tests/sub/pyproject.toml", "tests/tox.ini", "tests/sub/setup.cfg"]) {
+  // Config files between a named file and the working folder, created or changed, change the stamp. pytest 9 reads
+  // pytest.toml and .pytest.toml before all the others.
+  for (const name of ["tests/pytest.ini", "tests/sub/.pytest.ini", "tests/sub/pyproject.toml", "tests/tox.ini", "tests/sub/setup.cfg",
+    "pytest.toml", ".pytest.toml", "tests/pytest.toml", "tests/sub/.pytest.toml"]) {
     for (const value of ["first", "other"]) {
       const before = plan(["tests/sub/test_a.py"]);
       assert.equal(before?.repeatable, true, name);
