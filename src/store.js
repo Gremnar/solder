@@ -1087,9 +1087,52 @@ function settable(chat) {
 }
 
 /**
- * Chats a workspace kept in its own storage (Solder 0.1.3 and before), copied into the store once and marked as
- * `home`'s. The old files stay where they were. @param {string} old the workspace's storage @param {ChatStore} store
- * @param {string} home @returns {number} how many were copied
+ * A chat file as found before a copy is put in its place: "valid" (a chat, never written over), "missing", "invalid"
+ * (not a chat: what an interrupted copy leaves), or "unknown" (it couldn't be read just now). @param {string} file
+ */
+function chatFileState(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); }
+  catch (error) { return /** @type {any} */ (error)?.code === "ENOENT" ? "missing" : "unknown"; }
+  return parse(text) ? "valid" : "invalid";
+}
+
+/**
+ * Put `text` in place as the chat file `target`, never over a chat already there: written to a temporary file, read
+ * back and compared, then linked in (a link fails if the name is taken; where links aren't supported, it's moved in
+ * after one more look). A file there that isn't a chat (an interrupted copy) is moved aside first, kept but out of
+ * the list. True when put in place, false when a chat got there first; throws when it couldn't be done.
+ * @param {string} target @param {string} text
+ */
+function publishChat(target, text) {
+  const temporary = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(temporary, text, "utf8");
+    if (fs.readFileSync(temporary, "utf8") !== text) throw new Error("The copy didn't read back the same.");
+    const state = chatFileState(target);
+    if (state === "valid") return false;
+    if (state === "unknown") throw new Error(`Couldn't look at ${path.basename(target)} before copying.`);
+    if (state === "invalid") fs.renameSync(target, `${target}.${Date.now().toString(36)}.unreadable`);
+    try { fs.linkSync(temporary, target); } catch (error) {
+      if (fs.existsSync(target)) {
+        if (chatFileState(target) === "valid") return false;
+        throw error;
+      }
+      fs.renameSync(temporary, target);
+    }
+    return true;
+  } finally {
+    try { fs.rmSync(temporary, { force: true }); } catch { /* a temporary file left over is ignored by the list */ }
+  }
+}
+
+/**
+ * Chats a workspace kept in its own storage (Solder 0.1.3 and before), copied into the store and marked as `home`'s.
+ * The old files stay where they were. They're marked moved only once every chat among them is in the store: one
+ * whose copy couldn't be made (or checked) is tried again at the next start; a file that isn't a chat is left out for
+ * good; a chat already in the store under its name is never written over.
+ * @param {string} old the workspace's storage @param {ChatStore} store @param {string} home
+ * @returns {number} how many were copied
  */
 function adoptChats(old, store, home) {
   const from = path.join(old, "chats");
@@ -1097,19 +1140,26 @@ function adoptChats(old, store, home) {
   if (!home || path.resolve(from).toLowerCase() === path.resolve(store.folder).toLowerCase()) return 0;
   if (!fs.existsSync(from) || fs.existsSync(marker)) return 0;
   let copied = 0;
+  let incomplete = false;
   for (const name of fs.readdirSync(from)) {
     if (!/^[a-z0-9]+\.json$/i.test(name)) continue;
     const target = path.join(store.folder, name);
-    if (fs.existsSync(target)) continue;
-    try {
-      const chat = JSON.parse(fs.readFileSync(path.join(from, name), "utf8"));
-      if (!chat || !Array.isArray(chat.messages)) continue;
-      if (chat.home === undefined) chat.home = home;
-      fs.writeFileSync(target, JSON.stringify(chat), "utf8");
-      copied++;
-    } catch { /* unreadable: left where it is */ }
+    const state = chatFileState(target);
+    if (state === "valid") continue; // already in
+    if (state === "unknown") { incomplete = true; continue; }
+    let text;
+    try { text = fs.readFileSync(path.join(from, name), "utf8"); } catch (error) {
+      if (/** @type {any} */ (error)?.code !== "ENOENT") incomplete = true; // can't be read just now: next time
+      continue;
+    }
+    let chat;
+    try { chat = JSON.parse(text); } catch { continue; } // not a chat: left where it is, for good
+    if (!chat || typeof chat !== "object" || !Array.isArray(chat.messages)) continue;
+    if (chat.home === undefined) chat.home = home;
+    try { if (publishChat(target, JSON.stringify(chat))) copied++; }
+    catch { incomplete = true; }
   }
-  fs.writeFileSync(marker, "Solder copied these chats to its global storage, where it keeps them now. These files are left as they were.\n");
+  if (!incomplete) fs.writeFileSync(marker, "Solder copied these chats to its global storage, where it keeps them now. These files are left as they were.\n");
   return copied;
 }
 
