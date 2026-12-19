@@ -877,7 +877,8 @@ test("F2: every pytest or unittest word that is no flag must be a saved test fil
 test("F2: cargo, go, dotnet and npm checks repeat only with options that name no file, folder, configuration or program", t => {
   const { root, tools, context } = fixture(t, {
     "crate/Cargo.toml": "", "crate/sub/Cargo.toml": "", "crate/cfg/extra.toml": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
-    "app/App.sln": "", "app/App.csproj": "", "app/sub/Other.csproj": "", "app/x.rsp": "",
+    // dotnet reads `@x.rsp` as the response file x.rsp, even beside a file named "@x.rsp", which a saved target would be.
+    "app/App.sln": "", "app/App.csproj": "", "app/sub/Other.csproj": "", "app/x.rsp": "", "app/@x.rsp": "",
     "package.json": JSON.stringify({ scripts: { test: "node t.js", lint: "node l.js" } }), "other/package.json": "{}",
   });
   for (const name of ["cargo", "go", "dotnet", "npm"]) placeholder(tools, name);
