@@ -521,6 +521,30 @@ test("a stream suffix on git's files (.gitattributes::$DATA) is still asked abou
   }
 });
 
+test("a name ending in a dot or a space (.vscode./tasks.json, AGENTS.md.) is still asked about: Windows drops those", () => {
+  const { WorkspaceTools, runsPrograms, followedLater } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-dots-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    for (const [given, why] of [[".vscode./tasks.json", /\.vscode, where/], [".vscode /tasks.json", /\.vscode, where/],
+      [".gitattributes.", /\.gitattributes, where/], [".git./hooks/pre-commit", /\.git, where/], ["app.code-workspace. ", /programs run/],
+      ["AGENTS.md.", /AGENTS\.md, rules/], [".solder./skills/evil.md", /\.solder, a project/], [".gitmodules.::$DATA", /\.gitmodules/]]) {
+      assert.match(String(ask("write_file", { path: given })), why, given);
+    }
+    assert.match(String(ask("move_item", { from: "src", to: ".vscode." })), /programs run/);
+    assert.equal(ask("write_file", { path: "src/notes.txt." }), null, "an ordinary name stays ordinary");
+    assert.equal(runsPrograms(path.join(ws, ".vscode. .", "settings.json")), ".vscode");
+    assert.equal(followedLater(path.join(ws, "src", "agents.md "), ["AGENTS.md"]), "AGENTS.md");
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test("asked first: a change to a rules file, to a project's .solder folder, or to a workspace file", () => {
   const { WorkspaceTools, followedLater, runsPrograms } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rules-"));

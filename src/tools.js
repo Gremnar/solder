@@ -3743,9 +3743,10 @@ function runsPrograms(full) {
   return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
 }
 
-/** A path's parts, lower-cased, each without a stream suffix. @param {string} full */
+/** A path's parts, lower-cased, each without a stream suffix or the dots and spaces Windows drops from a name's end.
+ * @param {string} full */
 function nameParts(full) {
-  return path.resolve(full).split(/[\\/]/).map((part) => part.replace(/:.*$/, "").toLowerCase());
+  return path.resolve(full).split(/[\\/]/).map((part) => part.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase());
 }
 
 /** A project's own folder: its name, its skills and its skill switches. */
