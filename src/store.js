@@ -722,10 +722,10 @@ class ChatStore {
     const own = ownsBatch(chat);
     const claiming = own && !batches.get(chat.batchOwner.id)?.close;
     const foreign = !own && !!chat.batchOwner;
-    // An equal-length peer rename can reuse the stamp. Check actual bytes
-    // under the lock before committing a changed title or its source.
+    // A peer's same-length edit can reuse the stamp (a coarse or time-keeping file system), so a matching stamp
+    // isn't taken as "unchanged": the file's text is hashed under the lock below, before anything is written over it.
+    // Lists still go by the stamp alone (summary).
     const renamed = () => known && (chat.title !== known.set.title || chat.titleSource !== known.set.titleSource);
-    if (known && known === base && stamp === known.stamp && !renamed() && !claiming && !foreign) return true;
     if (stamp === null) {
       if (!known?.stamp && !claiming && !foreign) return true;
       const err = new Error(`Couldn't inspect ${path.basename(target)} before saving.`);
