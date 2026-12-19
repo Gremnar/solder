@@ -639,6 +639,12 @@ class SolderPanel {
    */
   beginRun(chat, opts = {}) {
     if (!chat?.id || this.runs.has(chat.id) || this.editing?.has(chat.id)) return null;
+    // Every run starts here: none for a chat deleted in this window or found deleted in another, whatever asked for it
+    // after a wait (a queued message, Resume, a summary before a switch).
+    if (this.store?.removed?.has(chat.id)) {
+      if (opts.interactive !== false) vscode.window.showInformationMessage(`The chat "${chat.title || "Untitled"}" was deleted, so it can't run.`);
+      return null;
+    }
     if (chat.batchOwner && this.store.batchAlive(chat.batchOwner)) {
       vscode.window.showInformationMessage("Another window is still working on this batch.");
       return null;
@@ -4500,7 +4506,8 @@ class SolderPanel {
 
   /** A queued message that never went with a step: now as a message of its own in that same chat. @param {any} target @param {any} queued */
   async sendQueued(target, queued) {
-    if (!target?.id) return;
+    // Deleted between the end of its reply and now: nothing is sent, and there's no box to put it back in.
+    if (!target?.id || this.store?.removed?.has(target.id)) return;
     const active = this.runs.get(target.id);
     if (active) { active.engine.steer(queued.text, { context: queued.context, chips: queued.chips, restore: queued.restore }); this.post(); return; }
     const run = this.beginRun(target);

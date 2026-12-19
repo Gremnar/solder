@@ -334,3 +334,66 @@ test("an attachment added again since isn't doubled, and a full box keeps the ne
   assert.match(notices[0], /cart\.js:1–2/);
   assert.equal(s.ui.input.value, `${STEER}\n\nnewer words`);
 });
+
+test("F3: a chat deleted after its reply ends, before the queued message goes, sends nothing and starts no run", async t => {
+  const s = await fixture(t);
+  const run = await s.start();
+  await s.steer(run);
+  s.replies[0].settle("answer");
+  await run.completion;
+  // The reply has ended and its queued message waits for the next turn of the event loop: the chat is deleted now.
+  assert.equal(s.panel.runs.size, 0);
+  await s.panel.onMessage({ type: "delete" });
+  assert.ok(s.store.removed.has(s.a.id));
+  for (let i = 0; i < 6; i++) await tick();
+  assert.equal(s.replies.length, 1, "no request for the deleted chat");
+  assert.equal(s.panel.runs.size, 0, "no run for the deleted chat");
+  assert.equal(s.store.text(s.a.id), null, "nothing written back");
+  assert.equal(s.panel.drafts.get(s.a.id), undefined);
+  assert.equal(s.panel.draftReplies.size, 0);
+  assert.ok(s.edits.every(m => m.chatId !== s.a.id || m.text !== STEER), "nothing put back into a deleted chat's box");
+});
+
+test("F3: sendQueued doesn't try to start a run for a deleted chat", async t => {
+  const s = await fixture(t);
+  assert.equal(s.store.remove(s.a.id), true);
+  const begin = t.mock.method(s.panel, "beginRun");
+  await s.panel.sendQueued(s.a, { text: STEER, restore: [{ typed: STEER }] });
+  assert.equal(begin.mock.callCount(), 0);
+  assert.equal(s.replies.length, 0);
+  assert.deepEqual(s.panel.drafts.get(s.a.id) ?? [], []);
+  assert.equal(s.panel.draftReplies.size, 0);
+});
+
+test("F3: no run starts for a deleted chat, whichever way it's asked for", async t => {
+  const s = await fixture(t);
+  assert.equal(s.store.remove(s.a.id), true);
+  assert.equal(s.panel.beginRun(s.a), null);
+  assert.equal(s.panel.beginRun(s.a, { interactive: false }), null);
+  assert.equal(s.panel.runs.size, 0);
+  assert.equal(notices.filter(m => /was deleted, so it can't run/.test(m)).length, 1, "only the asking one says why");
+  // A caller that reaches beginRun without the panel's message check for a chat deleted elsewhere, as /compact does
+  // when called directly. A request that slipped through is answered, so nothing waits, and counted.
+  s.panel.chat = s.a;
+  const compact = s.panel.command("compact", "", {});
+  for (let i = 0; i < 6; i++) await tick();
+  const asked = s.replies.length;
+  for (const reply of s.replies) reply.settle("answer");
+  await compact;
+  assert.equal(asked, 0, "no request for the deleted chat");
+  assert.equal(s.panel.runs.size, 0);
+});
+
+test("F3: a deleted chat's steering isn't put back, even when recovered after the delete", async t => {
+  const s = await fixture(t);
+  assert.equal(s.store.remove(s.a.id), true);
+  const attachment = { id: "late", kind: "file", full: path.join(s.root, "notes.txt"), name: "notes.txt", lines: 2, text: "keep this\nand this\n" };
+  s.panel.recoverSteering(s.a, { text: STEER, restore: [{ typed: STEER, attachments: [attachment] }] });
+  await s.ui.flush();
+  assert.deepEqual(s.panel.drafts.get(s.a.id) ?? [], [], "nothing attached to a deleted chat");
+  assert.equal(s.panel.draftReplies.size, 0);
+  assert.equal(s.edits.filter(m => m.chatId === s.a.id).length, 0);
+  await s.show(s.b);
+  assert.equal(s.ui.input.value, "B's words");
+  assert.deepEqual(s.panel.drafts.get(s.b.id), [s.bAttachment]);
+});
