@@ -3849,10 +3849,20 @@ function emptyDocument(file) {
 
 /** Where a change can make programs run: git's settings, hooks and filters, VS Code's tasks and settings, and the
  * toolchain settings that name programs to start (Cargo's wrappers and runners, a dev container's commands, npm's and
- * Yarn's script shells, direnv, MSBuild's targets for every project below). Lower case. */
+ * Yarn's script shells, direnv, MSBuild's targets for every project below). Also the tool settings a remembered command
+ * watches that are no everyday project file: rustup's toolchain file and global.json pick the compiler or SDK that
+ * runs; MSBuild reads its response files as more of its command line and imports the solution files, the central
+ * package versions and a project's .user file; NuGet's settings, a solution filter and go.work decide which packages
+ * and projects build; pytest reads its own settings files and tox.ini. The everyday ones (package.json, Cargo.toml,
+ * build.rs, go.mod, project and solution files, pyproject.toml, setup.cfg, conftest.py) stay free: the next run of a
+ * remembered command asks again after a change to any of them. Lower case. */
 const PROGRAM_FOLDERS = [".git", ".vscode", ".cargo", ".devcontainer"];
 const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig", ".npmrc", ".yarnrc", ".yarnrc.yml", ".envrc",
-  "directory.build.props", "directory.build.targets", ".devcontainer.json"];
+  "directory.build.props", "directory.build.targets", ".devcontainer.json", "rust-toolchain", "rust-toolchain.toml",
+  "global.json", "msbuild.rsp", "directory.build.rsp", "directory.packages.props", "directory.solution.props",
+  "directory.solution.targets", "nuget.config", "go.work", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini"];
+/** The same by shape: a project's .user file, a solution filter, a solution's before and after targets. Lower case. */
+const PROGRAM_NAMES = /\.[^.]*proj\.user$|\.slnf$|^(?:before|after)\..+\.slnx?\.targets$/;
 const WORKSPACE_FILE = ".code-workspace";
 const RUNS_PROGRAMS = (/** @type {string} */ what) =>
   `It changes ${what}, where a change can make programs run (git's hooks and filters, VS Code's tasks and settings).`;
@@ -3876,7 +3886,7 @@ function runsPrograms(full) {
   if (folder) return folder;
   const last = parts[parts.length - 1];
   // A workspace file (name.code-workspace) holds the same settings and tasks as .vscode does.
-  return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
+  return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || PROGRAM_NAMES.test(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
 }
 
 /** A path's parts, lower-cased, each without a stream suffix or the dots and spaces Windows drops from a name's end.

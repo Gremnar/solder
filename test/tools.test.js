@@ -573,6 +573,42 @@ test("asked first: toolchain settings that start programs (.cargo, .devcontainer
   }
 });
 
+test("asked first: the tool settings a remembered command watches (toolchain, MSBuild and NuGet files, pytest's own settings); everyday project files stay free", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-watched-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // rustup's toolchain file picks the cargo and compiler that run; MSBuild reads its response files as more of its
+    // command line and imports the solution files, the central package versions and a project's .user file; NuGet's
+    // settings and global.json decide which packages and SDK run; a solution filter and go.work which projects build;
+    // pytest reads its own settings files and tox.ini.
+    for (const given of ["rust-toolchain", "crate/rust-toolchain.toml", "MSBuild.rsp", "app/msbuild.rsp", "Directory.Build.rsp",
+      "Directory.Packages.props", "Directory.Solution.props", "sln/Directory.Solution.targets", "before.App.sln.targets",
+      "sln/after.App.slnx.targets", "nuget.config", "app/NuGet.Config", "global.json", "App.slnf", "app/App.csproj.user",
+      "dirs.proj.user", "go.work", "gomod/go.work", "pytest.ini", ".pytest.ini", "tests/pytest.toml", ".pytest.toml", "tox.ini",
+      "app/MSBUILD.RSP", "App.SLNF"]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "Directory.Packages.props" })), /Directory\.Packages\.props, where/i);
+    assert.equal(runsPrograms(path.join(ws, "app", "App.csproj.user")), "app.csproj.user");
+    assert.equal(runsPrograms(path.join(ws, "global.json:x")), "global.json");
+    // Files edited in ordinary work stay free: a remembered command watches them too, and asks again after a change.
+    for (const given of ["package.json", "Cargo.toml", "build.rs", "go.mod", "App.csproj", "app/Lib.fsproj", "dirs.proj", "App.sln",
+      "App.slnx", "pyproject.toml", "setup.cfg", "conftest.py", "tests/conftest.py", "App.csproj.bak", "user", "notes.user",
+      "before.App.txt", "after.sln.targets", "pytest.txt", "nuget.config.md", "global.json.bak", "go.work.sum", "rust-toolchain.md"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test("asked first: a change to a rules file, to a project's .solder folder, or to a workspace file", () => {
   const { WorkspaceTools, followedLater, runsPrograms } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rules-"));

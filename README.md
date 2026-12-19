@@ -92,7 +92,7 @@ See the [admin guide](docs/POLICY.md) for every setting and how to deploy it.
 - **It asks first** before:
   - deleting anything;
   - changing a file outside the workspace, or one with unsaved changes;
-  - changing git's or VS Code's own files (`.git`, `.vscode`, `.gitattributes`, a `.code-workspace` file), or the settings of tools that start programs (`.cargo`, `.devcontainer`, `.devcontainer.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.envrc`, `Directory.Build.props`, `Directory.Build.targets`), where a change can make programs run;
+  - changing git's or VS Code's own files (`.git`, `.vscode`, `.gitattributes`, a `.code-workspace` file), or the settings of tools that start programs (`.cargo`, `.devcontainer`, `.devcontainer.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.envrc`, `Directory.Build.props`, `Directory.Build.targets`), or the tool settings a remembered command watches that aren't everyday project files (`rust-toolchain` and `rust-toolchain.toml`, `global.json`, `nuget.config`, `MSBuild.rsp`, `Directory.Build.rsp`, `Directory.Packages.props`, `Directory.Solution.props` and `.targets`, a solution's `before.` and `after.` targets, a project's `.user` file, a `.slnf` solution filter, `go.work`, `pytest.ini`, `pytest.toml` and their dotted forms, `tox.ini`), where a change can make programs run;
   - changing a rules file (`AGENTS.md`) or anything in a project's `.solder` folder, which later chats follow;
   - reading a file outside the workspace and your docs and skills folders.
 
