@@ -181,7 +181,7 @@ The scope of the check is the batch at save time. For each of up to 12 targets, 
 
 ### System prompt
 
-The base `RULES` in `src/prompt.js` leave commands to the user. When tests are available, `testPrefix` replaces only that sentence on the outgoing request and appends the tool. The stored base prefix stays unchanged. Diagnostics and compaction use the same eligibility check. Switching test availability can lose provider cache reuse: a change of policy, trust or test program, or the chat moving folder. Cache diagnostics treat such a switch as a deliberate tool change. Entering a read-only task (a `/plan` or review, a note or an inspection) or declining a run does not switch it, because the tools stay listed and a call on such a task is refused.
+The base `RULES` in `src/prompt.js` leave commands to the user. When tests are available, `testPrefix` replaces only that sentence on the outgoing request and appends the tool. The stored base prefix stays unchanged. Diagnostics and compaction use the same eligibility check. Switching test availability can lose provider cache reuse, including when entering a read-only task or declining a run. Cache diagnostics treat this as a deliberate tool change.
 
 ## The panel
 
