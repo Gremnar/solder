@@ -29,7 +29,7 @@ function isReadOnlyCall(name, args) {
 const { beginBatch, endBatch, batchAlive } = require("./store.js");
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
-const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
+const { sessionPlan, holdSession, heldThroughCut, stoppedInSession, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
   requestBlock } = require("./assist.js");
 
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
@@ -61,6 +61,11 @@ const CACHED_BATCH_RESULT_CHARS = 180_000;
 const ASSIST_BATCH_RESULT_CHARS = 240_000;
 /** Compaction runs only when what it can summarise is at least this share of the limit. */
 const MIN_COMPACT_SHARE = 0.15;
+/**
+ * After an automatic summary fails, the chat isn't summarised automatically again (on that model) until it has grown
+ * by this share of the limit since; each further failure in a row doubles the share, up to the whole limit.
+ */
+const COMPACT_RETRY_GROWTH = 0.1;
 /** How often the panel hears that a tool call is still being written. */
 const DRAFTING_EVERY_MS = 400;
 /** The most of /compact's "what to keep" that goes into the summary request. */
@@ -156,13 +161,21 @@ function estimate(text) {
  *   readOnly: Solder's read-only mode: the tools that change files are neither offered nor run
  */
 
+/**
+ * A chat's last failed automatic summary: the range and model it was for, how big the chat was (in tokens, as
+ * estimated), and how many failed in a row.
+ * @typedef {{attempt: string, model: string, tokens: number, failures: number}} CompactHold
+ */
+
 class Engine {
   /**
    * @param {{client: any, host: Host, settings: () => Settings, onEvent: (event: any) => void,
-   *          retryDelays?: number[], now?: () => Date}} options
+   *          retryDelays?: number[], now?: () => Date, compactHolds?: Map<string, CompactHold>}} options
+   *   compactHolds: failed automatic summaries by chat, kept by whoever outlives this engine (the panel, across runs)
    */
-  constructor({ client, host, settings, onEvent, retryDelays = RETRY_DELAYS_MS, now = () => new Date() }) {
+  constructor({ client, host, settings, onEvent, retryDelays = RETRY_DELAYS_MS, now = () => new Date(), compactHolds = new Map() }) {
     this.client = client;
+    this.compactHolds = compactHolds;
     this.host = host;
     this.settings = settings;
     this.emit = onEvent;
@@ -267,7 +280,7 @@ class Engine {
    *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, direct?: boolean, coordinate?: "plan" | "review",
    *          coordinationContext?: string, personalNote?: boolean}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
-   *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review). Hiding optional tests and run changes the outgoing prefix.
+   *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review). run and run_tests stay offered (the prefix holds) and are refused.
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
    */
   async ask(chat, text, extra = {}) {
@@ -763,16 +776,29 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // An idle (>12h) or small (<15k tok) Assist session that answers 502 is carried over immediately without a 6-12s retry.
     const fastFail = (/** @type {any} */ p) => p.kind === "stateful"
       && (Date.now() - (chat.assist?.usedAt || 0) >= 12 * 3600_000 || estimateMessages(chat.messages) < 15_000);
-    const send = (/** @type {any} */ p) => this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p), noUncertainRetry: p.kind === "stateful", signal });
+    // Whether this request has been handed to the connection: a Stop before that leaves the session as it was.
+    let dispatched = false;
+    const send = (/** @type {any} */ p) => {
+      dispatched = false;
+      return this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p),
+        noUncertainRetry: p.kind === "stateful", signal, onDispatch: () => { dispatched = true; } });
+    };
     this.emit({ type: "thinking", chat: chat.id, assistKind: plan.kind });
     /** @type {any} */
     let reply;
     // A reply cut off partway in the session: the session has what was sent, so a carry-on sends only what's new (it
     // used to send the results it had already been given again).
     const before = chat.messages.length;
+    // Stopped once it may have reached the session (handed over, or words came back): the session is given up, and the
+    // next request you make carries the conversation over instead of saying it again in the session.
     const cut = (/** @type {any} */ error) => {
       const last = chat.messages[chat.messages.length - 1];
-      if (!(error instanceof Cancelled) && chat.messages.length === before + 1 && last.role === "assistant" && last.meta?.incomplete) heldThroughCut(chat, plan, before);
+      const partial = chat.messages.length === before + 1 && last.role === "assistant" && last.meta?.incomplete;
+      if (error instanceof Cancelled || signal.aborted) {
+        if (dispatched || partial) stoppedInSession(chat, plan);
+        return;
+      }
+      if (partial) heldThroughCut(chat, plan, before);
     };
     try {
       reply = await send(plan);
@@ -1040,8 +1066,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: TEXTS.interrupted, summary: "Not run (interrupted reply): " + label, failed: true };
         } else if (name === "run_tests") {
           // Never use the generic tool dispatcher, look-ahead or change approvals for execution.
-          if (!offeredTests || !offeredWrites || assistLane || this.steers.length || !allowsTests(chat, this.settings())) {
+          const now = this.settings();
+          if (!offeredTests || !offeredWrites || assistLane || this.steers.length || !allowsTests(chat, now)) {
+            // Still offered to this chat, but not for this task (a plan, a note, a decline...): told why.
             result = this.steers.length ? { output: TESTS.steered, summary: "Tests skipped after your message", failed: true }
+              : offeredTests && offeredWrites && !assistLane && now.testRunner === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
               : { output: TESTS.unavailable, summary: "Tests not run", failed: true };
           } else if (calls.length !== 1 || parsed.problem) {
             result = { output: calls.length !== 1 ? TESTS.separate : TESTS.invalid, summary: "Tests not run", failed: true };
@@ -1051,8 +1080,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           }
         } else if (name === "run") {
           // As run_tests: its own path, never the generic dispatcher, look-ahead or change approvals.
-          if (!offeredRun || !offeredWrites || assistLane || this.steers.length || !allowsRun(chat, this.settings())) {
+          const now = this.settings();
+          if (!offeredRun || !offeredWrites || assistLane || this.steers.length || !allowsRun(chat, now)) {
             result = this.steers.length ? { output: RUN.steered, summary: "Command not run after your message", failed: true }
+              : offeredRun && offeredWrites && !assistLane && now.runEnabled === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
               : { output: RUN.unavailable, summary: "Command not run", failed: true };
           } else if (calls.length !== 1 || parsed.problem) {
             result = { output: calls.length !== 1 ? RUN.separate : RUN.invalid, summary: "Command not run", failed: true };
@@ -1737,13 +1768,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const liveSystem = options.system !== undefined ? options.system
       : (!assistLane && !effectivePre?.pinned ? await this.host.systemPrompt(chat) : "");
     const effective = !assistLane ? (effectivePre?.pinned ? effectivePre : pinnedPrefixOf(chat, liveSystem, settings)) : null;
+    let tokens = 0; // the chat as it would go, in tokens as estimated (automatic checks only)
     if (!force) {
       trim(chat, compactAt, cacheOpts);
       const sys = effective ? effective.system : liveSystem;
       const built = outbound(chat, sys, options.imageUrl, options.reuse ? { ...cacheOpts, lockFold: true } : cacheOpts);
       const size = estimateMessages(built) + (options.workerTokens || 0)
         + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false, offersDelegation(chat, settings))));
-      if (size * ratio < compactAt) {
+      tokens = size * ratio;
+      if (tokens < compactAt) {
         if (options.reuse) {
           options.reuse.messages = built;
           options.reuse.system = sys;
@@ -1766,14 +1799,21 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // Summarising a sliver (a warm-up turn before a huge one) costs a request and saves nothing.
     const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, !preservePrefix, options.imageUrl), 0) * ratio;
     if (!force && summarisable < compactAt * MIN_COMPACT_SHARE) return "skipped";
-    // A summary that failed isn't asked for again before every step of the same task: once per task and model.
-    const attempt = `${start}:${cut}:${limit}:${modelOf(chat, settings)}`;
-    const failed = (this._compactFailed ??= new Map());
-    if (!force && failed.get(chat.id) === attempt) return "skipped";
+    // A summary that failed isn't asked for again before every step of the same task (once per task and model), nor
+    // billed again before every new message: not on that model until the chat has grown enough since. /compact always
+    // tries, and a summary that works clears the hold.
+    const model = modelOf(chat, settings);
+    const attempt = `${start}:${cut}:${limit}:${model}`;
+    const hold = this.compactHolds.get(chat.id);
+    const held = hold?.model === model ? hold : undefined;
+    if (!force && held && (held.attempt === attempt
+      || tokens < held.tokens + compactAt * Math.min(1, COMPACT_RETRY_GROWTH * 2 ** (held.failures - 1)))) return "skipped";
+    const holdBack = () => { if (!force) this.compactHolds.set(chat.id, { attempt, model, tokens, failures: (held?.failures || 0) + 1 }); };
     const focus = String(options.focus || "").trim().slice(0, MAX_FOCUS_CHARS);
     this.emit({ type: "compacting", chat: chat.id });
     let reply;
     let freeSide = assistLane; // what wrote it was an Assist model (free)
+    let whole = false; // it was asked for whole (stream: false), not streamed
     let spent = false;
     try {
       const rawBudget = Math.floor(compactAt * CHARS_PER_TOKEN * 0.8);
@@ -1801,15 +1841,16 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         : this._patient(chat, { model: modelOf(chat, settings), signal, effort: "low", messages: [
           { role: "system", content: TEXTS.compactionSystem }, { role: "user", content: toolBudget === assistBudget && assistAsk ? assistAsk : askFor(toolBudget) }] }, true, reserve);
       for (const candidate of freeModels) {
+        let answer;
         try {
-          reply = await this._patient(chat, { model: candidate, signal, assist: true, stream: false, noUncertainRetry: true, messages: [{ role: "user", content: assistAsk }] }, true);
-          freeSide = true;
-          if (!String(reply.content || "").trim()) reply = null;
-          else break;
+          answer = await this._patient(chat, { model: candidate, signal, assist: true, stream: false, noUncertainRetry: true, messages: [{ role: "user", content: assistAsk }] }, true);
         } catch (error) {
           if (error instanceof Cancelled || signal.aborted) throw error;
-          reply = null;
+          continue;
         }
+        // A summary that didn't end normally is passed over, counted once (free), and the next writer tried.
+        if (signal.aborted || !summaryProblem(answer, true)) { reply = answer; freeSide = true; whole = true; break; }
+        this._spend(chat, answer.usage, answer.credits, true, true);
       }
       if (!reply && !assistLane && preservePrefix && effective) {
         const prefixChat = /** @type {Chat} */ ({ ...chat, messages: chat.messages.slice(0, cut) });
@@ -1824,7 +1865,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
               messages: warmMessages, noUncertainRetry: true,
             }, true, reserve);
             this._spend(chat, warmReply.usage, warmReply.credits, false, true);
-            if (!warmReply.calls?.length && String(warmReply.content || "").trim()) {
+            if (signal.aborted || !summaryProblem(warmReply)) {
               reply = warmReply;
               freeSide = false;
               spent = true;
@@ -1835,16 +1876,30 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           }
         }
       }
-      if (!reply) { freeSide = assistLane; reply = await own(); }
+      if (!reply) {
+        if (signal.aborted) throw new Cancelled();
+        freeSide = assistLane;
+        whole = assistLane; // an Assist chat's own summary goes whole; a Tool model's streams
+        reply = await own();
+      }
     } catch (error) {
       if (error instanceof Cancelled || signal.aborted) throw new Cancelled();
       this.emit({ type: "compaction-failed", chat: chat.id, message: error instanceof Error ? error.message : String(error) });
-      if (!force) failed.set(chat.id, attempt);
+      holdBack();
       return "failed";
     }
     if (!spent) this._spend(chat, reply.usage, reply.credits, freeSide, true); // free when an Assist model wrote it
-    if (!reply.content.trim()) { if (!force) failed.set(chat.id, attempt); return force ? "failed" : "skipped"; }
+    // Checked before anything changes: a summary cut off, filtered, asking for a tool, or arriving after Stop would
+    // stand in for the turns it covers for the rest of the chat. The previous recap and the turns stay as they are.
+    if (signal.aborted) throw new Cancelled();
+    const problem = summaryProblem(reply, whole);
+    if (problem) {
+      this.emit({ type: "compaction-failed", chat: chat.id, message: problem });
+      holdBack();
+      return "failed";
+    }
     chat.compaction = { through: cut, summary: reply.content.trim() };
+    this.compactHolds.delete(chat.id);
     pruneCompacted(chat);
     // New compaction epoch: release pinned prefix so the next Tool request snapshots fresh workspace instructions/rules.
     delete /** @type {any} */ (chat).cachePrefix;
@@ -2312,6 +2367,28 @@ function replyEnd(value) {
   if (["", "stop", "tool_calls", "tool_call", "function_call", "end_turn", "tool_use", "stop_sequence",
     "eos_token", "eos", "completed", "complete", "end_of_sequence"].includes(reason)) return "";
   return reason;
+}
+
+/** Finish reasons that mean the model wanted a tool, not that it had finished writing. */
+const TOOL_FINISH = new Set(["tool_calls", "tool_call", "function_call", "tool_use"]);
+
+/**
+ * Why a summary can't stand in for the turns it covers, for the person to read; "" when it can. A summary has to end
+ * normally. A stream always says how it finished, so one that doesn't may have been cut short. An answer sent whole
+ * (stream: false) came back complete, and some gateways leave its finish out: with words and no tool calls it stands,
+ * unless it says it ended some other way.
+ * @param {any} reply @param {boolean} [whole] the answer came back whole, not streamed
+ */
+function summaryProblem(reply, whole = false) {
+  if (!reply) return "no summary came back";
+  const raw = String(reply.finishReason ?? "").trim().toLowerCase();
+  if (reply.calls?.length || TOOL_FINISH.has(raw)) return "the summary asked to use a tool instead";
+  if (!raw && !whole) return "the summary didn't say it had finished";
+  const reason = replyEnd(raw);
+  if (reason === "length") return "the summary was cut off at the output limit";
+  if (reason) return `the summary ended early (${reason.replace(/[^\w -]/g, "").slice(0, 40)})`;
+  if (!String(reply.content || "").trim()) return "the summary was empty";
+  return "";
 }
 
 /**
@@ -2963,11 +3040,31 @@ function declineExecution(chat, flag) {
   start.meta = { ...start.meta, [flag]: true };
 }
 
+/** Who is offered run and run_tests: decided by the chat alone (a writable Tool parent), never by the task, so a /plan
+ * or review, a note, an inspection, coordinated work or a decline leaves the cached prefix as it was. Whether a call
+ * may start is still decided for each task (mayExecute), and refused when it may not (taskRefusal). @param {Chat} chat @param {any} settings */
+function offersExecution(chat, settings) {
+  return !settings?.readOnly && !settings?.isSubagent && laneOf(modelOf(chat, settings), settings) === "tool";
+}
+
+/** What the model is told when it asks to start something its task may not, though the tool was offered: a decline's
+ * own refusal, a /plan or review's, or (a note, an inspection, coordinated work) the usual one, never "changed".
+ * @param {Chat} chat @param {"run" | "run_tests"} name @param {string} label @returns {ToolResult} */
+function taskRefusal(chat, name, label) {
+  const task = chat?.messages?.[taskStart(chat)]?.meta;
+  const texts = name === "run" ? RUN : TESTS;
+  const summary = name === "run" ? "Command not run" : "Tests not run";
+  if (task?.runDeclined || task?.testsDeclined) return { output: texts.declined, summary: summary + " (declined on this task)", failed: true };
+  if (task?.readOnlyTurn) return { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
+  return { output: texts.unavailable, summary, failed: true };
+}
+
 /** Transient capabilities, identical in the preview and actual request. Never write them to the chat's pinned prefix.
  * A prefix saved by another version (its first line differs) offers neither.
  * @template {{system:string, tools:any[]}} T @param {Chat} chat @param {any} settings @param {T} prefix */
 function executionPrefix(chat, settings, prefix) {
-  const tests = allowsTests(chat, settings), run = allowsRun(chat, settings);
+  const offer = offersExecution(chat, settings);
+  const tests = settings?.testRunner === true && offer, run = settings?.runEnabled === true && offer;
   const system = run ? runSystem(prefix.system, tests) : tests && testSystem(prefix.system);
   return system ? { ...prefix, system, tools: [...prefix.tools, ...(tests ? [TESTS.tool] : []), ...(run ? [RUN.tool(tests)] : [])] } : prefix;
 }

@@ -278,6 +278,9 @@ test("An interactive, writable Tool chat in a trusted local window is offered ru
     run[k] = true;
     assert.equal(panel.commandsAllowed(run), false, k);
     assert.equal(plan(), null, k);
+    // A note, an inspection or a /plan is still offered run (the cached prefix holds; the engine refuses the call);
+    // a run whose chat moved folder isn't.
+    assert.equal(panel.createEngine(run).settings().runEnabled, k !== "testsMoved", k + ": offered");
     delete run[k];
   }
   run.interactive = false;
@@ -297,6 +300,32 @@ test("An interactive, writable Tool chat in a trusted local window is offered ru
   assert.equal(fake.started.length, 0);
   assert.equal(panel.runPermissions.count(run.id), 0);
   assert.deepEqual(machine.writes, [], "the retired setting is never written, nor any other");
+});
+
+test("Copy diagnostics reports the prefix a /plan, note or inspection run really sends: run still offered", async t => {
+  const { panel, run } = await fixture(t);
+  Object.assign(panel, { context: {}, log: { event() {}, recent: () => [] }, terminalShellStatus: () => ({ open: 0, withIntegration: 0 }),
+    skillsOffered: () => [], projectOf: () => null });
+  Object.assign(panel.tools, { docsState: () => ({ folders: 0, indexed: 0, active: false, available: true }), skills: () => [],
+    pruneBackups: () => ({ bytes: 0 }), skillsFolders: () => [] });
+  /** The tool definitions' line of "the next request as it stands". */
+  const toolsLine = () => panel.diagnostics().split("\n").find((/** @type {string} */ l) => l.includes("the tool definitions")) || "";
+  /** What the run's own engine offers. */
+  const offered = () => panel.createEngine(run).settings().runEnabled;
+  const normal = toolsLine();
+  assert.ok(normal, "the tool definitions are reported");
+  assert.equal(offered(), true);
+  for (const k of ["note", "visual", "readOnly"]) {
+    run[k] = true;
+    assert.equal(offered(), true, k);
+    assert.equal(toolsLine(), normal, k + ": the same prefix as a normal turn");
+    delete run[k];
+  }
+  // A run whose chat moved folder isn't offered run: there the report shows the smaller prefix, as the engine sends.
+  run.testsMoved = true;
+  assert.equal(offered(), false);
+  assert.notEqual(toolsLine(), normal, "the report follows what's offered");
+  delete run.testsMoved;
 });
 
 test("Unset and enabled execution policies leave every guard in place, whatever the retired setting says", async t => {

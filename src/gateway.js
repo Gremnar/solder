@@ -40,6 +40,8 @@ const MAX_EXTRA_CHARS = 20_000;
 const NATIVE_MAX_TOKENS = 32_768;
 /** How long a reply may go quiet: a call that writes a big file arrives only once it's complete. */
 const TOOL_QUIET_MS = 480_000;
+/** How long reaching the gateway may take (name lookup, connection, TLS handshake): the quiet time starts only after. */
+const CONNECT_MS = 30_000;
 
 /** Rate-limit headers in the common x-ratelimit-{limit,remaining,reset}-<bucket> shape. */
 const RATE_HEADER = /^x-ratelimit-(limit|remaining|reset)-(.+)$/;
@@ -80,7 +82,8 @@ class Cancelled extends GatewayError {
  * @typedef {{content: string, calls: ToolCall[], finishReason: string, usage: any,
  *            credits: Credits | null, ms: number}} Reply
  * @typedef {{endpoint: string, apiKey: string, modelsEndpoint?: string, embeddingsEndpoint?: string, quietMs?: number,
- *            maxRetries?: number, maxResponseBytes?: number, maxOutputTokens?: number, checkRoute?: () => void}} Settings
+ *            connectMs?: number, maxRetries?: number, maxResponseBytes?: number, maxOutputTokens?: number,
+ *            checkRoute?: () => void}} Settings
  */
 
 /**
@@ -218,6 +221,43 @@ function callExtra(call) {
   } catch { return undefined; }
 }
 
+/**
+ * Give up on a request that hasn't reached the gateway within `ms`. A request's own timeout starts only once its
+ * socket has connected, so a name lookup or TLS handshake that never answers would wait for Stop. The timer stops
+ * once the socket is connected (and, for https, its handshake done; a socket reused or handed over ready counts at
+ * once), once the request has gone out or been answered, and when it ends. Nothing has gone out when it fires, so the
+ * failure is safe to send again. @param {import("node:http").ClientRequest} req @param {number} ms @param {boolean} tls
+ * @param {() => void} onTimeout @returns {() => void} stops the timer
+ */
+function connectWithin(req, ms, tls, onTimeout) {
+  /** @type {NodeJS.Timeout | null} */
+  let timer = setTimeout(() => { timer = null; onTimeout(); }, ms);
+  const done = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  req.on("socket", (socket) => {
+    // A TLS socket's handshake is done once it's established (or verified, or its verification failed and was let
+    // through): what a proxy hands over ready. Its protocol name is set before the handshake, so it can't tell.
+    const s = /** @type {any} */ (socket);
+    const handshaken = s._secureEstablished === true || s.authorized === true || !!s.authorizationError;
+    if (req.reusedSocket || (!socket.connecting && (!tls || handshaken))) done();
+    else socket.once(tls ? "secureConnect" : "connect", done);
+  });
+  for (const event of ["finish", "response", "close", "error"]) req.once(event, done);
+  return done;
+}
+
+/**
+ * Whether a streamed tool-call piece carries anything: an id, a name, arguments or extra content (judged as callExtra
+ * keeps it, so an empty object is nothing). @param {unknown} piece
+ */
+function callPiece(piece) {
+  if (!piece || typeof piece !== "object") return false;
+  const { id, function: fn } = /** @type {any} */ (piece);
+  const name = fn && typeof fn === "object" ? fn.name : undefined;
+  const args = fn && typeof fn === "object" ? fn.arguments : undefined;
+  return (typeof id === "string" && id !== "") || (typeof name === "string" && name !== "")
+    || (typeof args === "string" && args !== "") || (!!args && typeof args === "object") || callExtra(piece) !== undefined;
+}
+
 class GatewayClient {
   /** @param {Settings} settings */
   constructor(settings) {
@@ -231,6 +271,7 @@ class GatewayClient {
     }
     this.apiKey = key;
     this.quietMs = settings.quietMs ?? TOOL_QUIET_MS;
+    this.connectMs = settings.connectMs ?? CONNECT_MS;
     this.maxRetries = settings.maxRetries ?? 2;
     this.maxResponseBytes = settings.maxResponseBytes ?? 8 * 1024 * 1024;
     this.maxOutputTokens = settings.maxOutputTokens || NATIVE_MAX_TOKENS;
@@ -328,12 +369,14 @@ class GatewayClient {
       } catch (error) {
         if (error instanceof Cancelled || !(error instanceof GatewayError)) throw error;
         const limit = error.status === 429 && /** @type {any} */ (error).retryAfterMs !== undefined && retries > 0 ? retries + 1 : retries;
+        const wait = /** @type {any} */ (error).retryAfterMs ?? BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+        // A busy 429 holds every chat on this model for its wait, whether or not this caller has a retry left (a used-up
+        // allowance isn't transient, and is reported instead).
+        if (error.status === 429 && error.transient && !error.exhausted) this._noteCooldown(model, wait);
         // Never resend once words have reached the user, or when the model may have seen it.
         // Fast-fail expired/small Assist sessions on 502 so the engine carries over immediately instead of waiting out a retry.
         if (!error.transient || error.uncertain || streamed || error.exhausted || attempt >= limit
           || (fastFail502 && assist && session && error.status === 502)) throw error;
-        const wait = /** @type {any} */ (error).retryAfterMs ?? BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
-        if (error.status === 429) this._noteCooldown(model, wait);
         onRetry({ waitMs: wait, status: error.status, attempt: attempt + 1 });
         await sleep(wait, signal);
         // Only an eligible retry can wait here. Cooldown and every final
@@ -373,8 +416,12 @@ class GatewayClient {
         const { status, headers, text } = await this._request(endpoint, body, signal, 120_000);
         if (status === 200) {
           const value = parseJson(text);
+          const usage = value.usage || {};
+          const tokens = Number(usage.prompt_tokens ?? usage.total_tokens ?? 0) || 0;
+          // What came back can't be used, but was worked on (and billed): the refusal carries what it cost.
+          const refuse = (/** @type {string} */ message) => Object.assign(new GatewayError(message), { tokens });
           const data = Array.isArray(value.data) ? value.data : null;
-          if (!data || data.length !== input.length) throw new GatewayError("The embeddings didn't come back one for each text.");
+          if (!data || data.length !== input.length) throw refuse("The embeddings didn't come back one for each text.");
           // Each vector in its text's place: by its index (in range, once each, every place filled), else in order.
           /** @type {any[]} */
           const vectors = new Array(input.length).fill(null);
@@ -384,11 +431,13 @@ class GatewayClient {
             if (slot < 0 || slot >= input.length || vectors[slot] !== null) placed = false;
             else vectors[slot] = item?.embedding;
           });
-          if (!placed || vectors.some((vector) => !Array.isArray(vector) || !vector.length || typeof vector[0] !== "number")) {
-            throw new GatewayError("The embeddings didn't come back as lists of numbers.");
+          // Every number finite, also as the 32-bit float it's stored as, and every vector the same size.
+          if (!placed || vectors.some((vector) => !Array.isArray(vector) || !vector.length
+            || !vector.every((x) => typeof x === "number" && Number.isFinite(Math.fround(x))))) {
+            throw refuse("The embeddings didn't come back as lists of numbers.");
           }
-          const usage = value.usage || {};
-          return { vectors, tokens: Number(usage.prompt_tokens ?? usage.total_tokens ?? 0) || 0, credits: allowanceOf(headers) };
+          if (vectors.some((vector) => vector.length !== vectors[0].length)) throw refuse("The embeddings didn't all come back the same size.");
+          return { vectors, tokens, credits: allowanceOf(headers) };
         }
         failure = this._httpFailure(status, headers, text);
       } catch (error) {
@@ -438,13 +487,19 @@ class GatewayClient {
     const content = typeof choice?.message?.content === "string" ? choice.message.content : "";
     const finishReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : "";
     const usage = value?.usage && typeof value.usage === "object" ? value.usage : {};
+    // Side requests offer no tools and nothing here runs a call, but one that came back is reported: an answer that
+    // asked for a tool isn't a finished one, whether or not it says how it finished.
+    const calls = (Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [])
+      .filter((/** @type {any} */ call) => call && typeof call === "object")
+      .map((/** @type {any} */ call, /** @type {number} */ n) => ({ id: callId(call) || `call_${n}`, name: String(call.function?.name ?? "").trim(),
+        arguments: typeof call.function?.arguments === "string" ? call.function.arguments : JSON.stringify(call.function?.arguments ?? {}) }));
     if (!content.trim()) {
       const error = new GatewayError("The model sent an empty reply.", { transient: finishReason !== "length", uncertain: true });
       /** @type {any} */ (error).empty = true;
       /** @type {any} */ (error).usage = usage;
       throw error;
     }
-    return { content, calls: [], finishReason, usage, session: block ? sessionOf(value, block) : null, credits: allowanceOf(headers) };
+    return { content, calls, finishReason, usage, session: block ? sessionOf(value, block) : null, credits: allowanceOf(headers) };
   }
 
   /**
@@ -466,6 +521,9 @@ class GatewayClient {
       let sent = false;
       /** @type {ChatStream | null} */
       let reader = null;
+      // Reaching the gateway has its own limit; once connected, the quiet time below applies.
+      const connected = connectWithin(req, this.connectMs, url.protocol === "https:", () => fail(new GatewayError(
+        "Couldn't connect to the gateway in time.", { transient: true, uncertain: sent })));
       /**
        * Every failure carries what streamed before it (a reset, a timeout and Stop too), and the usage the gateway
        * already reported (billed, so counted, once: only where the error has none of its own). @param {any} error
@@ -473,6 +531,8 @@ class GatewayClient {
       const fail = (error) => {
         if (settled) return;
         settled = true;
+        connected();
+        signal?.removeEventListener("abort", onAbort); // a turn's signal outlives many failed requests
         if (error instanceof GatewayError && reader && !error.partial) error.partial = reader.text;
         if (error instanceof GatewayError && reader && /** @type {any} */ (error).usage === undefined && Object.keys(reader.usage).length) {
           /** @type {any} */ (error).usage = reader.usage;
@@ -554,6 +614,9 @@ class GatewayClient {
       req.setTimeout(ms, () => req.destroy(new GatewayError("The gateway took too long to answer.", { transient: true, uncertain: !!body })));
       // Once a body has gone out, a connection that then fails may have been worked on (as _streamOnce tracks it).
       let sent = false;
+      // Reaching the gateway has its own limit (the timeout above starts once connected).
+      connectWithin(req, this.connectMs, url.protocol === "https:", () => req.destroy(new GatewayError(
+        "Couldn't connect to the gateway in time.", { transient: true, uncertain: sent && !!body })));
       req.on("finish", () => { sent = true; });
       req.on("error", (error) => reject(signal?.aborted ? new Cancelled()
         : error instanceof GatewayError ? error : this._transportFailure(error, sent && !!body)));
@@ -698,7 +761,13 @@ class ChatStream {
       if (!choice || typeof choice !== "object") continue;
       if ((choice.index ?? 0) !== 0) continue;
       const delta = choice.delta && typeof choice.delta === "object" ? choice.delta : {};
-      const pieces = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+      let pieces = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+      if (this.reason) {
+        // After the finish only trailers belong (usage, a session, an empty delta). A call or more of one there is
+        // refused before it touches the calls, so it can't run, and not retried: the reply was malformed.
+        if (pieces.some(callPiece)) throw new GatewayError("The gateway sent a tool call after finishing.");
+        pieces = [];
+      }
       for (let position = 0; position < pieces.length; position++) {
         const piece = pieces[position];
         if (!piece || typeof piece !== "object") continue;
@@ -930,11 +999,16 @@ function spoken(seconds) {
   return minutes < 90 ? `${minutes} minute${minutes === 1 ? "" : "s"}` : `${Math.round(minutes / 60)} hours`;
 }
 
-/** @param {number} ms @param {AbortSignal} [signal] */
+/**
+ * A wait that Stop ends early (at once if Stop came before it began); its listener goes when the wait ends either way.
+ * @param {number} ms @param {AbortSignal} [signal]
+ */
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Cancelled()); }, { once: true });
+    if (signal?.aborted) { reject(new Cancelled()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(new Cancelled()); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(undefined); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 

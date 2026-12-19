@@ -185,6 +185,9 @@ function visibleItemsSlice(allItems, extraShown = 0) {
 
 /** How often the organisation's policy is read again. */
 const POLICY_MS = 30 * 60_000;
+/** The least time a failed automatic summary's notice stays up before thinking or the reply's words replace it. */
+const COMPACT_NOTICE_MS = 5_000;
+const COMPACT_FAILED_STATUS = "Couldn't summarise the older part of this chat; sending it as it is.";
 
 class SolderPanel {
   /** @param {vscode.ExtensionContext} context */
@@ -225,6 +228,8 @@ class SolderPanel {
     this.lastAnswers = new Map();
     /** @type {Map<string, "done" | "error">} away chats that finished or failed since you last opened them */
     this.unreadChats = new Map();
+    /** Failed automatic summaries by chat, kept across runs (each run has its own engine). @type {Map<string, any>} */
+    this.compactHolds = new Map();
     /** Monotonic counter bumped on in-place transcript changes (undo, sync, edits, engine events) for `items()` caching. */
     this._itemsGen = 0;
     /** Last built `items()` payload keyed by transcript fingerprint. @type {{key: string, items: any[]}} */
@@ -368,10 +373,7 @@ class SolderPanel {
     // Idle Engine helper used for read-only calculations such as switchAdvice(); active turns run on per-chat Engines.
     this.engine = new Engine({ client: { reply: (/** @type {any} */ request) => this.replyFor(null, request) },
       host: this.host(), settings: () => this.settings(), onEvent: (event) => this.onEvent(event) });
-    if (!this.consumePendingChat()) {
-      const last = this.store.list().find((c) => !c.archived);
-      if (last) this.chat = this.store.load(last.id) ?? this.chat;
-    }
+    if (!this.consumePendingChat()) this.chat = this.firstReadableChat() ?? this.chat;
     this.useChat(this.chat);
     context.subscriptions.push(
       vscode.window.onDidChangeActiveTextEditor(() => this.postEditor()),
@@ -551,6 +553,19 @@ class SolderPanel {
     return this.runs.get(id)?.chat || this.store.load(id) || this.draftChats?.get(id) || null;
   }
 
+  /**
+   * The newest chat in the list that isn't archived and opens, other than `skip`: what's shown at startup and after the
+   * open chat goes. One whose file is damaged is listed but passed over. @param {string} [skip] @returns {any}
+   */
+  firstReadableChat(skip = "") {
+    for (const listed of this.store.list()) {
+      if (listed.archived || listed.id === skip) continue;
+      const chat = this.chatById(listed.id);
+      if (chat) return chat;
+    }
+    return null;
+  }
+
   /** Whether a run for `chat` (or `overrideModel`) counts toward `MAX_CONCURRENT_RUNS` (Assist-lane runs do not). @param {any} chat @param {string} [overrideModel] */
   countsTowardCap(chat, overrideModel = "") {
     if (overrideModel) return laneOf(overrideModel, this.settings()) === "tool";
@@ -611,8 +626,9 @@ class SolderPanel {
     return new Engine({
       client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
       host: this.host(run),
-      settings: () => ({ ...this.settings(), testRunner: !!this.testRuntime(run), runEnabled: this.commandsAllowed(run) }),
+      settings: () => ({ ...this.settings(), testRunner: !!this.testsOffered(run), runEnabled: this.commandsOffered(run) }),
       onEvent: (event) => this.onEvent(event, run),
+      compactHolds: this.compactHolds,
     });
   }
 
@@ -838,6 +854,14 @@ class SolderPanel {
     return this.testProgram(run.tools);
   }
 
+  /** Whether this run's requests offer run_tests: as testRuntime, but the same for every turn of the chat, so a /plan or
+   * review, a note or an inspection leaves the cached prefix as it was. The engine refuses a call on such a turn, and
+   * testRuntime still decides whether tests may be planned. @param {any} run */
+  testsOffered(run) {
+    if (!run?.interactive || run.testsMoved || this.runs.get(run.id) !== run) return "";
+    return this.testProgram(run.tools);
+  }
+
   /** @param {any} tools */
   testProgram(tools) {
     try {
@@ -927,6 +951,13 @@ class SolderPanel {
    */
   commandsAllowed(run) {
     if (!run?.interactive || run.readOnly || run.note || run.visual || run.testsMoved || this.runs.get(run.id) !== run) return false;
+    return this.commandsEnabled(run.tools);
+  }
+
+  /** Whether this run's requests offer `run`: as commandsAllowed, but the same for every turn of the chat (see
+   * testsOffered). commandsAllowed still decides whether a command may be planned. @param {any} run @returns {boolean} */
+  commandsOffered(run) {
+    if (!run?.interactive || run.testsMoved || this.runs.get(run.id) !== run) return false;
     return this.commandsEnabled(run.tools);
   }
 
@@ -3070,18 +3101,21 @@ class SolderPanel {
     const interactive = active.interactive !== false;
     const title = active.chat?.title || (isViewed ? this.chat.title : "another chat");
     const clearWait = () => { active.statusUntil = 0; active.statusKind = ""; };
+    // A failed automatic summary's notice isn't replaced at once by the thinking that follows it, or the first words.
+    const noticeUp = active.status === COMPACT_FAILED_STATUS && Date.now() < (active.noticeUntil || 0);
     switch (event.type) {
       case "delta":
         active.live += event.text;
-        active.status = "";
+        if (!noticeUp) active.status = "";
         clearWait();
         if (isViewed) this.postLive();
         return;
       case "thinking":
         clearWait();
+        active.running = "";
+        if (noticeUp) break;
         active.status = event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
           : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…";
-        active.running = "";
         break;
       case "assist":
         if (event.kind === "ended") { clearWait(); active.status = "Assist session expired; carrying chat over…"; break; }
@@ -3111,7 +3145,12 @@ class SolderPanel {
         if (isViewed) this.sendStepOutput(event.id);
         return;
       case "compacting": clearWait(); active.status = "Summarising the older part of this chat to save tokens…"; break;
-      case "compaction-failed": clearWait(); active.status = "Couldn't summarise the older part of this chat; sending it as it is."; active.compactProblem = event.message || ""; break;
+      case "compaction-failed":
+        clearWait();
+        active.status = COMPACT_FAILED_STATUS;
+        active.noticeUntil = Date.now() + COMPACT_NOTICE_MS;
+        active.compactProblem = event.message || "";
+        break;
       case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
       case "command-queued": active.running = ""; active.status = "Waiting for the command folder…"; clearWait(); if (isViewed) this._itemsGen++; break;
       case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
@@ -3121,8 +3160,10 @@ class SolderPanel {
         if (interactive) {
           if (!isViewed) {
             // You're reading or working in another chat: a banner there, and a notification (the task waits for you).
-            vscode.window.showInformationMessage(`Solder is waiting for your approval in "${title}".`, "Go back")
-              .then((pick) => { if (pick) this.onMessage({ type: "open", id: active.id }); });
+            // A notification that can't be shown, or a "Go back" that can't open the chat, leaves the approval waiting.
+            Promise.resolve(vscode.window.showInformationMessage(`Solder is waiting for your approval in "${title}".`, "Go back"))
+              .then((pick) => pick ? this.onMessage({ type: "open", id: active.id }) : undefined)
+              .catch(() => { /* the banner in the chat still asks */ });
           } else {
             this.notifyAway("approval", active.id, title);
           }
@@ -3264,8 +3305,7 @@ class SolderPanel {
       this.subagents?.threads?.clear(gone.id);
       const pending = this.knowledge.pending.get(gone.id);
       const recover = pending || recoverSend || this.hasDraft(gone.id);
-      const next = !recover && this.store.list().find((c) => !c.archived && c.id !== gone.id);
-      this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+      this.chat = (!recover && this.firstReadableChat(gone.id)) || Engine.newChat();
       if (recover) this.redirectDraft(gone.id, this.chat);
       if (pending) {
         vscode.window.showWarningMessage("This chat was deleted elsewhere. Its note was removed. Review your draft in the new chat before sending.");
@@ -3717,7 +3757,12 @@ class SolderPanel {
       case "open": {
         // Any chat can be read or worked in concurrently; reattach to the live in-memory copy while a run is active.
         const chat = this.chatById(message.id);
-        if (!chat) return;
+        if (!chat) {
+          if (this.store.unreadable(String(message.id || ""))) {
+            vscode.window.showWarningMessage("Solder can't read this chat: its file is damaged. You can delete it from the chats list.");
+          }
+          return;
+        }
         const switched = this.chat?.id !== chat.id;
         this.chat = chat;
         if (switched) {
@@ -3740,12 +3785,7 @@ class SolderPanel {
       case "delete": {
         const chat = this.chat; // the chat asked about
         if (this.isChatBusy(chat.id)) return;
-        const pick = await vscode.window.showWarningMessage(`Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
-        if (pick !== "Delete" || this.isChatBusy(chat.id)) return;
-        if (this.store.remove(chat.id) === false) {
-          vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
-          return;
-        }
+        if (!(await this.askDelete(chat))) return;
         this.subagents?.threads?.clear(chat.id);
         this.forgetGrants(chat.id);
         this.tools.removeBackups(chat.id);
@@ -3756,8 +3796,7 @@ class SolderPanel {
         this.errors.delete(chat.id);
         this.lastAnswers.delete(chat.id);
         if (this.chat === chat) {
-          const next = this.store.list().find((c) => !c.archived && c.id !== chat.id);
-          this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+          this.chat = this.firstReadableChat(chat.id) || Engine.newChat();
           this._resetPostedLive();
           this.useChat(this.chat);
         }
@@ -4094,6 +4133,64 @@ class SolderPanel {
     }
   }
 
+  /**
+   * Ask before deleting a chat, and delete it only as it was when you said yes: one another window added to while
+   * the question was open is shown as it is now and asked about again, never deleted unseen. A new title alone
+   * doesn't count. One deleted in another window meanwhile isn't asked about (again).
+   * @param {any} chat @returns {Promise<boolean>} whether it's gone: deleted here, or already in another window
+   */
+  async askDelete(chat) {
+    for (let asked = 0; asked < 3; asked++) {
+      // Read again even if the file's stamp looks the same (a reload brings new messages, so the transcript is sent
+      // again), and shown as it is now before asking again.
+      const shown = this.store.revision(chat);
+      if (shown === null) {
+        // Deleted in another window: nothing to ask; it goes from here as if deleted here.
+        vscode.window.showInformationMessage(`The chat "${chat.title}" was deleted in another window.`);
+        return true;
+      }
+      if (asked) this.post();
+      const pick = await vscode.window.showWarningMessage(asked
+        ? `The chat "${chat.title}" changed in another window while you were deciding. Delete it as it is now?`
+        : `Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
+      if (pick !== "Delete" || this.isChatBusy(chat.id)) return false;
+      const removed = this.store.remove(chat.id, { revision: shown });
+      if (removed === "changed") continue;
+      if (removed === false) vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
+      return removed === true;
+    }
+    vscode.window.showInformationMessage("This chat keeps changing in another window. Try deleting it again once that window is done.");
+    return false;
+  }
+
+  /**
+   * A listed chat whose file is damaged can't be opened, so it's deleted from the list: asked first, and deleted only
+   * while its file still can't be read. @param {string} id
+   */
+  async deleteUnreadable(id) {
+    const listed = this.store.list().find((c) => c.id === id);
+    if (!listed || this.runs.has(id) || !this.store.unreadable(id)) return;
+    const title = listed.title || "Untitled";
+    const pick = await vscode.window.showWarningMessage(`Solder can't read the chat "${title}": its file is damaged. Delete it?`,
+      { modal: true }, "Delete");
+    if (pick !== "Delete") return;
+    const removed = this.store.remove(id, { unreadable: true });
+    if (removed === false) vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
+    else if (removed === "changed") vscode.window.showInformationMessage(`The chat "${title}" can be read again, so it wasn't deleted.`);
+    else {
+      this.subagents?.threads?.clear(id);
+      this.forgetGrants(id);
+      this.tools.removeBackups(id);
+      this.tools.removeScratch(id);
+      this.forgetDraft(id);
+      this._removeAwayDone(id);
+      this.unreadChats.delete(id);
+      this.errors.delete(id);
+      this.lastAnswers.delete(id);
+    }
+    this.post();
+  }
+
   /** Admission can replace the chat while the input box is open. Keep only
    * the requested ID and the dialog's initial text. @param {string} id @param {string} value */
   async renameChat(id, value) {
@@ -4117,7 +4214,7 @@ class SolderPanel {
     const current = id === this.chat.id;
     // Prefer the open copy or active running copy: editing a disk reload would be overwritten on its next save.
     const chat = this.chatById(id);
-    if (!chat) return;
+    if (!chat) return action === "delete" ? this.deleteUnreadable(id) : undefined;
     const busy = () => vscode.window.showInformationMessage("Solder is working on a reply. That can wait until it's done, or press Stop first.");
     switch (action) {
       case "pin": chat.pinned = true; chat.archived = false; break;
@@ -4151,12 +4248,7 @@ class SolderPanel {
       }
       case "delete": {
         if (this.isChatBusy(chat.id)) return busy();
-        const pick = await vscode.window.showWarningMessage(`Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
-        if (pick !== "Delete" || this.isChatBusy(chat.id)) return;
-        if (this.store.remove(chat.id) === false) {
-          vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
-          return;
-        }
+        if (!(await this.askDelete(chat))) return;
         this.subagents?.threads?.clear(chat.id);
         this.forgetGrants(chat.id);
         this.tools.removeBackups(chat.id);
@@ -4167,8 +4259,7 @@ class SolderPanel {
         this.errors.delete(chat.id);
         this.lastAnswers.delete(chat.id);
         if (this.chat.id === chat.id) {
-          const next = this.store.list().find((c) => !c.archived && c.id !== chat.id);
-          this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+          this.chat = this.firstReadableChat(chat.id) || Engine.newChat();
           this._resetPostedLive();
           this.useChat(this.chat);
         }
@@ -4743,8 +4834,8 @@ class SolderPanel {
       ? this.cacheDiscount.state.share : null;
     const liveSystem = systemPrompt(this.promptContext());
     const active = this.runs?.get(this.chat.id);
-    const enabled = this.testPermissions && (active ? this.testRuntime(active) : this.testProgram(this.toolsFor(this.chat)));
-    const commands = active ? this.commandsAllowed(active) : this.commandsEnabled(this.toolsFor(this.chat));
+    const enabled = this.testPermissions && (active ? this.testsOffered(active) : this.testProgram(this.toolsFor(this.chat)));
+    const commands = active ? this.commandsOffered(active) : this.commandsEnabled(this.toolsFor(this.chat));
     const effective = pinnedPrefixOf(this.chat, liveSystem, { ...settings, testRunner: !!enabled, runEnabled: commands });
     const term = this.terminalShellStatus();
     const lastTerm = this.lastTerminal
@@ -5099,9 +5190,11 @@ class SolderPanel {
     const show = kind === "error" ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
     Promise.resolve(show(text, "Open Solder")).then((pick) => {
       if (!pick) return;
-      vscode.commands.executeCommand("solder.focus");
-      if (chatId && chatId !== this.chat.id) this.onMessage({ type: "open", id: chatId });
-    }, () => {});
+      return Promise.all([
+        Promise.resolve(vscode.commands.executeCommand("solder.focus")),
+        chatId && chatId !== this.chat.id ? this.onMessage({ type: "open", id: chatId }) : undefined,
+      ]);
+    }).catch(() => { /* a notification is a convenience: failing to show or follow it changes nothing */ });
   }
 
   /** Whether at least one interactive task is running in a chat other than the one shown. */

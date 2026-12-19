@@ -141,6 +141,90 @@ function stampOf(file) {
   catch (error) { return /** @type {any} */ (error)?.code === "ENOENT" ? "" : null; }
 }
 
+/** How far into a chat file its list entry is looked for before the whole file is read instead. */
+const HEAD_MAX_BYTES = 256 * 1024;
+const HEAD_CHUNK_BYTES = 16 * 1024;
+/** How much of a file's end is looked at for its compaction: a little first, then enough for a long summary. */
+const TAIL_BYTES = [4 * 1024, 128 * 1024];
+const MESSAGES_KEY = Buffer.from('"messages"');
+const COMPACTION_KEY = Buffer.from(',"compaction":');
+
+/**
+ * A chat's outer fields, read from the start of its file without its messages: serializeChat writes every outer field
+ * before "messages", and a list entry needs nothing after it. null whenever the file isn't plainly in that shape, so
+ * the whole file is read as before: written by 0.3.26 or earlier (its usage and home come after its messages), named
+ * for another chat, not ending with its compaction, messages that aren't a list, no messages in the first 256 KB, or
+ * anything else unusual. @param {string} file @param {string} id the chat the file is named for @returns {any}
+ */
+function readHead(file, id) {
+  let fd;
+  try { fd = fs.openSync(file, "r"); } catch { return null; }
+  try {
+    const size = fs.fstatSync(fd).size;
+    // A whole file ends as serializeChat ends a chat: its compaction (null or an object) last, after its messages. Those
+    // bytes can't be inside a string, where a quote is always escaped, so a file cut short doesn't end that way.
+    let whole = false;
+    for (const want of TAIL_BYTES) {
+      const tail = Buffer.alloc(Math.min(want, size));
+      if (fs.readSync(fd, tail, 0, tail.length, size - tail.length) !== tail.length) return null; // cut while read
+      const key = tail.lastIndexOf(COMPACTION_KEY);
+      if (key < 0) { if (tail.length < size) continue; break; }
+      const rest = tail.subarray(key + COMPACTION_KEY.length).toString("utf8").trimEnd();
+      if (!rest.endsWith("}")) break;
+      const compaction = JSON.parse(rest.slice(0, -1));
+      whole = compaction === null || (typeof compaction === "object" && !Array.isArray(compaction));
+      break;
+    }
+    if (!whole) return null;
+    // JSON's structure is all ASCII, and no byte of a multi-byte UTF-8 character is, so the bytes are scanned as is.
+    // Only the bytes read so far (below `have`) are ever looked at.
+    const head = Buffer.allocUnsafe(Math.min(size, HEAD_MAX_BYTES));
+    let have = 0, depth = 0, inString = false, escaped = false, expectKey = false;
+    let keyStart = -1, keyEnd = -1, lastComma = -1, listAt = -1;
+    for (let at = 0; ; at++) {
+      if (at >= have) {
+        if (have >= head.length) return null;
+        const got = fs.readSync(fd, head, have, Math.min(HEAD_CHUNK_BYTES, head.length - have), have);
+        if (!got) return null;
+        have += got;
+      }
+      const byte = head[at];
+      if (listAt >= 0) {
+        if (byte !== 0x5b) return null; // "messages": [
+        const outer = JSON.parse(head.subarray(0, lastComma).toString("utf8") + "}");
+        const usage = outer?.usage;
+        if (outer?.id !== id || typeof outer.home !== "string" || !usage || typeof usage !== "object" || Array.isArray(usage)) return null;
+        return outer;
+      }
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (byte === 0x5c) escaped = true;
+        else if (byte === 0x22) { inString = false; if (keyStart >= 0 && keyEnd < 0) keyEnd = at + 1; }
+      } else if (byte === 0x22) {
+        inString = true;
+        if (depth === 1 && expectKey) { keyStart = at; keyEnd = -1; expectKey = false; }
+      } else if (byte === 0x7b || byte === 0x5b) {
+        if (depth === 0 && byte !== 0x7b) return null;
+        depth++;
+        if (depth === 1) expectKey = true;
+      } else if (byte === 0x7d || byte === 0x5d) {
+        if (--depth <= 0) return null; // the chat ended with no messages
+      } else if (depth === 1 && byte === 0x2c) {
+        lastComma = at;
+        expectKey = true;
+      } else if (depth === 1 && byte === 0x3a) {
+        if (keyStart >= 0 && keyEnd > keyStart && head.subarray(keyStart, keyEnd).equals(MESSAGES_KEY)) {
+          if (lastComma < 0) return null; // messages first: nothing to list it by
+          listAt = at + 1;
+        }
+        keyStart = -1;
+      } else if (depth === 0 && byte !== 0x20 && byte !== 0x0a && byte !== 0x0d && byte !== 0x09) return null;
+    }
+  } catch { return null; } finally {
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+  }
+}
+
 /** A home as it's compared: one form per folder, whatever the case or a trailing slash. @param {string | undefined} home */
 function homeKey(home) {
   return home ? path.resolve(home).toLowerCase() : "";
@@ -232,10 +316,12 @@ class ChatStore {
     const stamp = `${stat.mtimeMs}:${stat.size}`;
     const known = this.summaries.get(name);
     if (known && known.stamp === stamp) return known.summary;
-    // This window's own copy when the file is as it left it; the file's, when another window wrote it since.
+    // This window's own copy when the file is as it left it; the file's, when another window wrote it since. From a
+    // file, the fields before its messages are enough when it was written that way: every start lists every chat.
     const id = name.slice(0, -5);
     const mine = this.cache.get(id);
-    const chat = mine && (this.saving.has(id) || this.known.get(id)?.stamp === stamp) ? mine : this.read(id) ?? mine;
+    const chat = mine && (this.saving.has(id) || this.known.get(id)?.stamp === stamp) ? mine
+      : readHead(this.file(id), id) ?? this.read(id) ?? mine;
     const summary = chat ? { id: chat.id, title: chat.title, updated: chat.updated, pinned: !!chat.pinned, archived: !!chat.archived,
       home: chat.home ?? "", project: typeof chat.project === "string" ? chat.project : "" } : null;
     this.summaries.set(name, { stamp, summary });
@@ -450,10 +536,11 @@ class ChatStore {
   /**
    * Brings the chat a window is showing up to date: "same" when its file is as this window left it; "changed" when
    * another window changed it since (the chat, the same object, now has the file's contents); "gone" when it was
-   * deleted there. Performs at most ONE disk read and ONE SHA pass.
-   * @param {any} chat @returns {"same" | "changed" | "gone"}
+   * deleted there. Performs at most ONE disk read and ONE SHA pass. With `force`, the file is read even when its stamp
+   * is as this window knew it: another window's same-size edit can leave the time and size as they were.
+   * @param {any} chat @param {{force?: boolean}} [options] @returns {"same" | "changed" | "gone"}
    */
-  refresh(chat) {
+  refresh(chat, { force = false } = {}) {
     if (this.removed.has(chat.id)) return "gone";
     // Not one of this store's (new, and not saved yet), or in this window's hands: as it is.
     if (this.cache.get(chat.id) !== chat || this.saving.has(chat.id) || ownsBatch(chat)) return "same";
@@ -462,9 +549,8 @@ class ChatStore {
     if (stamp === null) return "same";
     const known = this.known.get(chat.id);
     if (known && stamp === known.stamp) {
-      if (!chat.batchOwner || this.batchAlive(chat.batchOwner)) return "same";
-      this.view(chat);
-      return "changed";
+      if (chat.batchOwner && !this.batchAlive(chat.batchOwner)) { this.view(chat); return "changed"; }
+      if (!force) return "same";
     }
     if (stamp === "") {
       if (!known || known.stamp === "") return "same";
@@ -548,6 +634,15 @@ class ChatStore {
   /** A chat's file as text, or null. @param {string} id */
   text(id) {
     try { return fs.readFileSync(this.file(id), "utf8"); } catch { return null; }
+  }
+
+  /**
+   * Whether a chat's file is there but isn't a chat Solder can read (damaged): the list can still show it from its
+   * head and end, but it won't open. A file that's gone or won't read just now isn't damaged. @param {string} id
+   */
+  unreadable(id) {
+    const text = this.text(id);
+    return text !== null && !parse(text);
   }
 
   /** @param {string} id */
@@ -722,10 +817,10 @@ class ChatStore {
     const own = ownsBatch(chat);
     const claiming = own && !batches.get(chat.batchOwner.id)?.close;
     const foreign = !own && !!chat.batchOwner;
-    // An equal-length peer rename can reuse the stamp. Check actual bytes
-    // under the lock before committing a changed title or its source.
+    // A peer's same-length edit can reuse the stamp (a coarse or time-keeping file system), so a matching stamp
+    // isn't taken as "unchanged": the file's text is hashed under the lock below, before anything is written over it.
+    // Lists still go by the stamp alone (summary).
     const renamed = () => known && (chat.title !== known.set.title || chat.titleSource !== known.set.titleSource);
-    if (known && known === base && stamp === known.stamp && !renamed() && !claiming && !foreign) return true;
     if (stamp === null) {
       if (!known?.stamp && !claiming && !foreign) return true;
       const err = new Error(`Couldn't inspect ${path.basename(target)} before saving.`);
@@ -828,7 +923,8 @@ class ChatStore {
       }
       copy.assist = { lost: true, why: "fork", since: Date.now() };
     }
-    const serializedCopy = JSON.stringify(copy);
+    // Laid out as every chat is saved (see readHead): a title source new to it would otherwise come last.
+    const serializedCopy = serializeChat(copy).text;
     const temporary = `${this.file(id)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     try {
       await fs.promises.writeFile(temporary, serializedCopy, "utf8");
@@ -844,8 +940,23 @@ class ChatStore {
     return true;
   }
 
-  /** @param {string} id */
-  remove(id) {
+  /**
+   * What's said in a chat as this window shows it, brought up to date first (its file read even if its stamp looks
+   * the same): what a delete is confirmed against (remove's `revision`). Its title isn't part of it, so a new automatic
+   * title doesn't ask again. null when its file was deleted elsewhere. @param {any} chat @returns {string | null}
+   */
+  revision(chat) {
+    if (this.refresh(chat, { force: true }) === "gone") return null;
+    return bodyOf(chat);
+  }
+
+  /**
+   * Delete a chat's file. With `revision` (see revision), only if what's said in it is still what was shown when
+   * the delete was confirmed: "changed" when another window added to it meanwhile, and nothing is deleted. With
+   * `unreadable`, only while its file still isn't a chat Solder can read: "changed" once it reads again.
+   * @param {string} id @param {{revision?: string, unreadable?: boolean}} [options] @returns {boolean | "changed"}
+   */
+  remove(id, { revision, unreadable = false } = {}) {
     // Share the writer's lock. Decline a busy delete instead of cleaning up a
     // live chat or deleting a new checkpoint between inspection and unlink.
     const target = this.file(id);
@@ -861,6 +972,9 @@ class ChatStore {
       try { current = parse(fs.readFileSync(target, "utf8")); }
       catch (error) { if (/** @type {any} */ (error).code !== "ENOENT") throw error; }
       if (this.batchAlive(current?.batchOwner) || ownsBatch(this.cache.get(id))) return false;
+      if (unreadable && current) return "changed";
+      // Compared as a reader sees it (an interrupted batch's results filled in), as it was shown.
+      if (revision !== undefined && current && bodyOf(this.view(current)) !== revision) return "changed";
       fs.rmSync(target, { force: true });
     } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
     this.removed.add(id);
@@ -888,61 +1002,110 @@ class ChatStore {
 const CHAT_LOCK_STALE_MS = 15_000;
 const CHAT_LOCK_WAIT_MS = 3_000;
 
-/** Acquire a recoverable per-file lockfile so cross-window settle -> rename/delete runs atomically. @param {string} target */
-async function acquireFileLock(target) {
+/** The wait between tries for a chat lock that's taken or can't be had just now. */
+const CHAT_LOCK_SLEEP_MS = 25;
+/** Tries at once, before waiting, after a lock went away (removed as stale, or gone as it was looked at). */
+const CHAT_LOCK_QUICK_TRIES = 3;
+/** Errors creating a lock file that pass on Windows (a lock being deleted, a scanner holding it): tried until the deadline. */
+const CHAT_LOCK_PASSING = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/**
+ * Acquire a recoverable per-file lockfile so cross-window settle -> rename/delete runs atomically. Every way of not
+ * getting it waits (a few quick tries only for a lock that just went away) and gives up at the deadline, naming the
+ * last I/O error met on the way, so a lock that can't be cleared never spins or hangs a save.
+ * @param {string} target @param {{waitMs?: number}} [options]
+ */
+async function acquireFileLock(target, { waitMs = CHAT_LOCK_WAIT_MS } = {}) {
   const lock = `${target}.lock`;
   const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const payload = JSON.stringify({ pid: process.pid, token, at: Date.now() });
-  const deadline = Date.now() + CHAT_LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
+  /** @type {any} the last I/O failure met while trying, reported if the wait runs out */
+  let problem = null;
+  let quick = 0;
+  /** Not this time: past the deadline, give up saying why; else wait a moment, or try at once after a lock went away. */
+  const again = async (/** @type {boolean} */ gone = false) => {
+    if (Date.now() >= deadline) {
+      const why = problem ? `: ${problem.code || problem.message}` : "";
+      const busyErr = new Error(`Timed out waiting for chat lock on ${path.basename(target)}${why}.`);
+      /** @type {any} */ (busyErr).code = "EBUSY";
+      if (problem) /** @type {any} */ (busyErr).cause = problem;
+      throw busyErr;
+    }
+    if (gone && quick < CHAT_LOCK_QUICK_TRIES) { quick++; return; }
+    quick = 0;
+    await new Promise((resolve) => setTimeout(resolve, CHAT_LOCK_SLEEP_MS));
+  };
   for (;;) {
-    try {
-      const fh = await fs.promises.open(lock, "wx");
-      try { await fh.writeFile(payload, "utf8"); } finally { await fh.close(); }
+    let fh;
+    try { fh = await fs.promises.open(lock, "wx"); } catch (error) {
+      const code = /** @type {any} */ (error)?.code;
+      if (code !== "EEXIST") {
+        if (!CHAT_LOCK_PASSING.has(code)) throw error;
+        problem = error;
+        await again();
+        continue;
+      }
+    }
+    if (fh) {
+      try { await fh.writeFile(payload, "utf8"); await fh.close(); } catch (error) {
+        // Ours, and empty or half written: removed, so nobody waits on it.
+        await fh.close().catch(() => {});
+        await fs.promises.rm(lock, { force: true }).catch(() => {});
+        throw error;
+      }
       return () => {
         try {
           const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
           if (cur?.token === token) fs.rmSync(lock, { force: true });
         } catch { /* already gone */ }
       };
-    } catch (error) {
-      if (/** @type {any} */ (error)?.code !== "EEXIST") throw error;
-      let stale = false;
-      let prevRaw = "";
-      try {
-        const st = await fs.promises.stat(lock);
-        const age = Date.now() - st.mtimeMs;
-        if (age > CHAT_LOCK_STALE_MS) stale = true;
-        else {
-          prevRaw = await fs.promises.readFile(lock, "utf8");
-          if (!prevRaw.trim()) {
-            if (age > 2_000) stale = true; // creator just opened with "wx" and hasn't finished writing payload
-          } else {
-            const info = JSON.parse(prevRaw);
-            const pid = Number(info?.pid);
-            if (pid && pid !== process.pid) {
-              try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
-            }
+    }
+    let stale = false;
+    let prevRaw = "";
+    try {
+      const st = await fs.promises.stat(lock);
+      const age = Date.now() - st.mtimeMs;
+      if (age > CHAT_LOCK_STALE_MS) stale = true;
+      else {
+        prevRaw = await fs.promises.readFile(lock, "utf8");
+        if (!prevRaw.trim()) {
+          if (age > 2_000) stale = true; // creator just opened with "wx" and hasn't finished writing payload
+        } else {
+          const info = JSON.parse(prevRaw);
+          const pid = Number(info?.pid);
+          if (pid && pid !== process.pid) {
+            try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
           }
         }
-      } catch (e) {
-        if (/** @type {any} */ (e)?.code === "ENOENT") continue;
-        try { if (Date.now() - (await fs.promises.stat(lock)).mtimeMs > 2_000) stale = true; } catch { continue; }
       }
-      if (stale) {
-        try {
-          if (!prevRaw || (await fs.promises.readFile(lock, "utf8")) === prevRaw) {
-            await fs.promises.rm(lock, { force: true });
-          }
-        } catch { /* another contender removed or replaced it */ }
+    } catch (e) {
+      if (/** @type {any} */ (e)?.code === "ENOENT") { await again(true); continue; }
+      if (/** @type {any} */ (e)?.code) problem = e;
+      let age = 0;
+      try { age = Date.now() - (await fs.promises.stat(lock)).mtimeMs; } catch (statError) {
+        if (/** @type {any} */ (statError)?.code === "ENOENT") { await again(true); continue; }
+        problem = statError;
+        await again();
         continue;
       }
-      if (Date.now() >= deadline) {
-        const busyErr = new Error(`Timed out waiting for chat lock on ${path.basename(target)}.`);
-        /** @type {any} */ (busyErr).code = "EBUSY";
-        throw busyErr;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      if (age > 2_000) stale = true;
     }
+    if (stale) {
+      let cleared = false;
+      try {
+        if (!prevRaw || (await fs.promises.readFile(lock, "utf8")) === prevRaw) {
+          await fs.promises.rm(lock, { force: true });
+        }
+        cleared = true; // removed, or another contender replaced it: try again at once
+      } catch (e) {
+        if (/** @type {any} */ (e)?.code === "ENOENT") cleared = true; // another contender removed it
+        else problem = e; // it can't be cleared just now: wait, and say so if the wait runs out
+      }
+      await again(cleared);
+      continue;
+    }
+    await again();
   }
 }
 
@@ -1023,9 +1186,52 @@ function settable(chat) {
 }
 
 /**
- * Chats a workspace kept in its own storage (Solder 0.1.3 and before), copied into the store once and marked as
- * `home`'s. The old files stay where they were. @param {string} old the workspace's storage @param {ChatStore} store
- * @param {string} home @returns {number} how many were copied
+ * A chat file as found before a copy is put in its place: "valid" (a chat, never written over), "missing", "invalid"
+ * (not a chat: what an interrupted copy leaves), or "unknown" (it couldn't be read just now). @param {string} file
+ */
+function chatFileState(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); }
+  catch (error) { return /** @type {any} */ (error)?.code === "ENOENT" ? "missing" : "unknown"; }
+  return parse(text) ? "valid" : "invalid";
+}
+
+/**
+ * Put `text` in place as the chat file `target`, never over a chat already there: written to a temporary file, read
+ * back and compared, then linked in (a link fails if the name is taken; where links aren't supported, it's moved in
+ * after one more look). A file there that isn't a chat (an interrupted copy) is moved aside first, kept but out of
+ * the list. True when put in place, false when a chat got there first; throws when it couldn't be done.
+ * @param {string} target @param {string} text
+ */
+function publishChat(target, text) {
+  const temporary = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(temporary, text, "utf8");
+    if (fs.readFileSync(temporary, "utf8") !== text) throw new Error("The copy didn't read back the same.");
+    const state = chatFileState(target);
+    if (state === "valid") return false;
+    if (state === "unknown") throw new Error(`Couldn't look at ${path.basename(target)} before copying.`);
+    if (state === "invalid") fs.renameSync(target, `${target}.${Date.now().toString(36)}.unreadable`);
+    try { fs.linkSync(temporary, target); } catch (error) {
+      if (fs.existsSync(target)) {
+        if (chatFileState(target) === "valid") return false;
+        throw error;
+      }
+      fs.renameSync(temporary, target);
+    }
+    return true;
+  } finally {
+    try { fs.rmSync(temporary, { force: true }); } catch { /* a temporary file left over is ignored by the list */ }
+  }
+}
+
+/**
+ * Chats a workspace kept in its own storage (Solder 0.1.3 and before), copied into the store and marked as `home`'s.
+ * The old files stay where they were. They're marked moved only once every chat among them is in the store: one
+ * whose copy couldn't be made (or checked) is tried again at the next start; a file that isn't a chat is left out for
+ * good; a chat already in the store under its name is never written over.
+ * @param {string} old the workspace's storage @param {ChatStore} store @param {string} home
+ * @returns {number} how many were copied
  */
 function adoptChats(old, store, home) {
   const from = path.join(old, "chats");
@@ -1033,20 +1239,27 @@ function adoptChats(old, store, home) {
   if (!home || path.resolve(from).toLowerCase() === path.resolve(store.folder).toLowerCase()) return 0;
   if (!fs.existsSync(from) || fs.existsSync(marker)) return 0;
   let copied = 0;
+  let incomplete = false;
   for (const name of fs.readdirSync(from)) {
     if (!/^[a-z0-9]+\.json$/i.test(name)) continue;
     const target = path.join(store.folder, name);
-    if (fs.existsSync(target)) continue;
-    try {
-      const chat = JSON.parse(fs.readFileSync(path.join(from, name), "utf8"));
-      if (!chat || !Array.isArray(chat.messages)) continue;
-      if (chat.home === undefined) chat.home = home;
-      fs.writeFileSync(target, JSON.stringify(chat), "utf8");
-      copied++;
-    } catch { /* unreadable: left where it is */ }
+    const state = chatFileState(target);
+    if (state === "valid") continue; // already in
+    if (state === "unknown") { incomplete = true; continue; }
+    let text;
+    try { text = fs.readFileSync(path.join(from, name), "utf8"); } catch (error) {
+      if (/** @type {any} */ (error)?.code !== "ENOENT") incomplete = true; // can't be read just now: next time
+      continue;
+    }
+    let chat;
+    try { chat = JSON.parse(text); } catch { continue; } // not a chat: left where it is, for good
+    if (!chat || typeof chat !== "object" || !Array.isArray(chat.messages)) continue;
+    if (chat.home === undefined) chat.home = home;
+    try { if (publishChat(target, JSON.stringify(chat))) copied++; }
+    catch { incomplete = true; }
   }
-  fs.writeFileSync(marker, "Solder copied these chats to its global storage, where it keeps them now. These files are left as they were.\n");
+  if (!incomplete) fs.writeFileSync(marker, "Solder copied these chats to its global storage, where it keeps them now. These files are left as they were.\n");
   return copied;
 }
 
-module.exports = { beginBatch, endBatch, batchAlive, ChatStore, adoptChats, homeKey, serializeChat, bodyOf };
+module.exports = { beginBatch, endBatch, batchAlive, ChatStore, adoptChats, homeKey, serializeChat, bodyOf, acquireFileLock };

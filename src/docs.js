@@ -243,10 +243,12 @@ function sqliteOverview(full) {
   /** @type {any} */
   let db = null;
   const uri = pathToFileURL(path.resolve(full)).href + "?mode=ro&immutable=1";
-  for (const target of [full, uri]) {
+  // Immutable first, so nothing beside the file (a -wal or -shm someone left there) is read or locked; the plain path
+  // only for a file that won't open that way. Its schema isn't trusted to run functions while it's looked at.
+  for (const target of [uri, full]) {
     try {
       db = new DatabaseSync(target, { readOnly: true });
-      db.exec("PRAGMA busy_timeout = 250; PRAGMA query_only = ON;");
+      db.exec("PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 250; PRAGMA query_only = ON;");
       db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
       break;
     } catch {
@@ -267,6 +269,12 @@ function sqliteOverview(full) {
         // Never execute arbitrary views (recursive CTEs or cross joins can stall indefinitely).
         parts.push(`\n## view ${obj.name} · view`);
         if (obj.sql) parts.push(String(obj.sql).trim());
+        continue;
+      }
+      if (/^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(String(obj.sql || ""))) {
+        // Nor virtual tables: reading one runs its module's code over whatever the file holds. Shown as views are.
+        parts.push(`\n## table ${obj.name} · virtual table`);
+        parts.push(String(obj.sql).trim());
         continue;
       }
       const ident = quoteSqliteIdent(obj.name);
@@ -377,10 +385,11 @@ function decodeText(data) {
 }
 
 /**
- * The entries of a zip whose names pass `wanted`, unpacked (stored or deflated; no zip64, no
- * encryption: those throw). @param {Buffer} data @param {(name: string) => boolean} wanted @returns {Map<string, Buffer>}
+ * The entries of a zip whose names pass `wanted`, unpacked (stored or deflated; no zip64, no encryption: those
+ * throw). What they unpack to in all may not pass `max`: counted as they really unpack, not as their headers claim.
+ * @param {Buffer} data @param {(name: string) => boolean} wanted @param {number} [max] @returns {Map<string, Buffer>}
  */
-function unzip(data, wanted) {
+function unzip(data, wanted, max = MAX_UNZIPPED_BYTES) {
   let end = -1;
   for (let at = data.length - 22; at >= Math.max(0, data.length - 65_557); at--) {
     if (data.readUInt32LE(at) === 0x06054b50) { end = at; break; }
@@ -406,13 +415,24 @@ function unzip(data, wanted) {
     at += 46 + nameLength + extraLength + commentLength;
     if (!wanted(name)) continue;
     if (flags & 1) throw new Error("an encrypted file");
-    total += size;
-    if (total > MAX_UNZIPPED_BYTES) throw new Error("too large unpacked");
+    if (total + size > max) throw new Error("too large unpacked"); // what it claims, before unpacking any of it
     if (local + 30 > data.length || data.readUInt32LE(local) !== 0x04034b50) throw new Error("a damaged zip file");
     const start = local + 30 + data.readUInt16LE(local + 26) + data.readUInt16LE(local + 28);
     const body = data.subarray(start, start + packed);
-    if (method === 0) out.set(name, body);
-    else if (method === 8) out.set(name, zlib.inflateRawSync(body, { maxOutputLength: Math.max(size, 1) + 1024 }));
+    let unpacked;
+    if (method === 0) unpacked = body;
+    else if (method === 8) {
+      // Never past what's left of the allowance, however little the entry claims.
+      const left = max - total;
+      const limit = Math.min(Math.max(size, 1) + 1024, left + 1);
+      try { unpacked = zlib.inflateRawSync(body, { maxOutputLength: Math.max(limit, 1) }); } catch (error) {
+        if (limit > left && /** @type {any} */ (error)?.code === "ERR_BUFFER_TOO_LARGE") throw new Error("too large unpacked");
+        throw error;
+      }
+    } else continue;
+    total += unpacked.length;
+    if (total > max) throw new Error("too large unpacked");
+    out.set(name, unpacked);
   }
   return out;
 }
@@ -766,6 +786,9 @@ class DocsIndex {
           CREATE TABLE IF NOT EXISTS owners(sid INTEGER PRIMARY KEY, key TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS owners_key ON owners(key);
           CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+        // Each file's commit doesn't wait for the disk: with WAL a power cut can lose the last few commits (the index
+        // reads those files again) but never spoil the file. Only with WAL: without it, it could.
+        if (String(db.prepare("PRAGMA journal_mode").get()?.journal_mode).toLowerCase() === "wal") db.exec("PRAGMA synchronous = NORMAL;");
         // Serialize owners backfill and user_version migrations in one BEGIN IMMEDIATE transaction.
         db.exec("BEGIN IMMEDIATE");
         try {
@@ -1129,6 +1152,20 @@ class DocsIndex {
     /** @type {Set<number>} passages that caused HTTP 400 on their own (skipped for this run so the rest keep going) */
     const skipped = new Set();
     let afterSid = 0;
+    // The size of this model's vectors already stored: new ones must match it, or search by meaning skips them.
+    const some = db.prepare("SELECT length(vec) AS bytes FROM vectors WHERE model = ? LIMIT 1").get(embed.model);
+    let dims = some ? Number(some.bytes) / 4 : 0;
+    /**
+     * What a batch cost, counted once: the gateway's count, else (when `estimate`) one made from its texts.
+     * @param {number} tokens @param {string[]} texts @param {boolean} [estimate]
+     */
+    const charge = (tokens, texts, estimate = true) => {
+      this.embedding.tokens += tokens;
+      this.embedding.runTokens += tokens;
+      const used = tokens > 0 ? tokens : estimate ? Math.ceil(texts.reduce((sum, text) => sum + text.length, 0) / 4) : 0;
+      if (used > 0) embed.spend?.(used);
+      return used;
+    };
     /** Save one completed sub-batch to SQLite, revalidating each sid's file+content identity before inserting. @param {any[]} chunk @param {string[]} texts @param {any} answer @param {number} began */
     const commitChunk = async (chunk, texts, answer, began) => {
       const inserted = await this._writeTx(db, () => {
@@ -1147,10 +1184,7 @@ class DocsIndex {
         return count;
       }, signal);
       this.embedding.done += inserted;
-      this.embedding.tokens += answer.tokens;
-      this.embedding.runTokens += answer.tokens;
-      const used = answer.tokens > 0 ? answer.tokens : Math.ceil(texts.reduce((sum, text) => sum + text.length, 0) / 4);
-      embed.spend?.(used);
+      const used = charge(answer.tokens, texts);
       embed.onBatch?.(inserted, answer.tokens);
       const rate = embed.perMinute ? Number(embed.perMinute()) : 0;
       if (rate > 0) {
@@ -1176,10 +1210,22 @@ class DocsIndex {
       const texts = chunk.map(passageText);
       try {
         const answer = await embed.fn(texts, signal);
+        // Vectors that can't be searched are never stored: none of the batch is, what the index had stays, the run
+        // stops with the reason shown (the next refresh tries again), and what the batch cost is still counted.
+        const problem = vectorProblem(answer?.vectors, chunk.length, dims);
+        if (problem) {
+          charge(Number(answer?.tokens) || 0, texts);
+          this.embedding.error = problem;
+          return false;
+        }
+        dims ||= answer.vectors[0].length;
         await commitChunk(chunk, texts, answer, began);
         return true;
       } catch (error) {
         if (signal?.aborted) return false;
+        // A gateway that refused what came back says what it used: counted, never estimated.
+        const reported = Number(/** @type {any} */ (error)?.tokens) || 0;
+        if (reported > 0) charge(reported, texts, false);
         const status = Number(/** @type {any} */ (error)?.status || 0);
         if (status === 400 && chunk.length > 1) {
           const mid = Math.ceil(chunk.length / 2);
@@ -1566,6 +1612,25 @@ function normalised(vector) {
   const length = Math.sqrt(sum) || 1;
   for (let i = 0; i < out.length; i++) out[i] /= length;
   return out;
+}
+
+/**
+ * Why a batch of vectors can't be stored ("" when it can): one per text, each a list of numbers that are finite as
+ * the 32-bit floats they're stored as, all of one size, and of `dims` (the model's stored ones) when that's known.
+ * @param {unknown} vectors @param {number} count @param {number} dims
+ */
+function vectorProblem(vectors, count, dims) {
+  if (!Array.isArray(vectors) || vectors.length !== count) return "The embeddings didn't come back one for each text.";
+  for (const vector of vectors) {
+    if (!Array.isArray(vector) || !vector.length || !vector.every((x) => typeof x === "number" && Number.isFinite(Math.fround(x)))) {
+      return "The embeddings didn't come back as lists of numbers.";
+    }
+  }
+  const size = dims || vectors[0].length;
+  const odd = vectors.find((vector) => vector.length !== size);
+  if (!odd) return "";
+  return dims ? `The embeddings came back with ${odd.length} numbers each, where this model's stored ones have ${dims}.`
+    : "The embeddings didn't all come back the same size.";
 }
 
 /** A vector as stored: normalised 32-bit floats. @param {number[]} vector */
