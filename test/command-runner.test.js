@@ -730,7 +730,7 @@ test("Run stamps include the package files dotnet restores by, from the run fold
 });
 
 test("Run stamps the files dotnet reads from a named project's or solution's folder up, not only from the run folder", t => {
-  const { root, tools, context } = fixture(t, { "sub/sub.csproj": "", "a/b/c/C.csproj": "", "sln/App.sln": "" });
+  const { root, tools, context } = fixture(t, { "sub/sub.csproj": "", "a/b/c/C.csproj": "", "sln/App.sln": "", "sln/App.slnx": "" });
   placeholder(tools, "dotnet");
   const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "dotnet", args });
   // MSBuild, NuGet and the SDK resolver look from the named project's folder up to the drive's root.
@@ -742,6 +742,7 @@ test("Run stamps the files dotnet reads from a named project's or solution's fol
     // for it beside it.
     [["test", "sln/App.sln"], ["sln/Directory.Build.props", "sln/Directory.Build.targets", "sln/Directory.Solution.props",
       "Directory.Solution.targets", "sln/before.App.sln.targets", "sln/after.App.sln.targets", "sln/Directory.Build.rsp"]],
+    [["test", "sln/App.slnx"], ["sln/before.App.slnx.targets", "sln/after.App.slnx.targets"]],
   ])) {
     for (const name of names) {
       for (const value of ["<Project />", "<Project>\n</Project>"]) {
@@ -750,6 +751,19 @@ test("Run stamps the files dotnet reads from a named project's or solution's fol
         fs.writeFileSync(path.join(root, name), value);
         assert.notEqual(plan(args)?.stamp, before.stamp, args.join(" ") + ": " + name);
       }
+    }
+  }
+  // A project named through a link is also walked from where it really is: here a junction to a folder deeper in the
+  // working folder, whose folders above it aren't the link's.
+  fs.mkdirSync(path.join(root, "deep", "er", "real"), { recursive: true });
+  fs.writeFileSync(path.join(root, "deep", "er", "real", "R.csproj"), "");
+  fs.symlinkSync(path.join(root, "deep", "er", "real"), path.join(root, "linked"), "junction");
+  for (const name of ["deep/Directory.Build.props", "deep/er/global.json"]) {
+    for (const value of ["<Project />", "<Project>\n</Project>"]) {
+      const before = plan(["build", "linked/R.csproj"]);
+      assert.equal(before?.repeatable, true, name);
+      fs.writeFileSync(path.join(root, name), value);
+      assert.notEqual(plan(["build", "linked/R.csproj"])?.stamp, before.stamp, "linked/R.csproj: " + name);
     }
   }
 });
@@ -1010,6 +1024,8 @@ test("F2: a valued option's value is a plain name or number, written after = or 
     ["cargo", ["test", "--", "@x.args"], "crate"], ["cargo", ["test", "name_filter"], "crate"],
     ["cargo", ["clippy", "--", "-D"], "crate"], ["cargo", ["clippy", "--", "-D", "../x"], "crate"],
     ["cargo", ["clippy", "--", "-D", "warnings", "--", "x"], "crate"], ["cargo", ["clippy", "--", "-D@x.rsp"], "crate"],
+    // A second "--", with nothing after it that asks of itself.
+    ["cargo", ["test", "--", "--nocapture", "--", "--nocapture"], "crate"], ["cargo", ["clippy", "--", "-D", "warnings", "--"], "crate"],
     ["npm", ["test", "foo"], ""], ["npm", ["test", "--sil"], ""], ["npm", ["test", "--", "--silent"], ""], ["npm", ["run", "lint", "@x"], ""],
     ["npm", ["test", "--", "missing.js"], ""],
   ];
@@ -1098,6 +1114,13 @@ test("A plain value is ASCII letters, digits and _ at both ends and . - + betwee
     ["cargo", ["clippy", "--", "-Wclippy::pedantic", "-D", "clippy::all", "--allow=clippy::needless_return", "-A", "dead_code"], "crate"],
   ];
   for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
+  // At most 256 characters, in either form and in a script's words.
+  for (const [args, repeatable] of /** @type {[string[], boolean][]} */ ([[["-p", "a".repeat(256)], true], [["-p", "a".repeat(257)], false],
+    [["--profile=" + "b".repeat(256)], true], [["--profile=" + "b".repeat(257)], false]])) {
+    assert.equal(plan("cargo", ["test", ...args], "crate")?.repeatable, repeatable, args[0] + " " + args.join("").length);
+  }
+  assert.equal(plan("node", ["verify.cjs", "c".repeat(256)])?.repeatable, true);
+  assert.equal(plan("node", ["verify.cjs", "c".repeat(257)])?.repeatable, false);
   // A script's own words are held to the same rule when they name no saved file.
   /** @type {[string, string[]][]} */
   const scripts = [
@@ -1238,7 +1261,8 @@ test("A go check reads its packages' folders last, only while it can still repea
 });
 
 test("A script's own arguments repeat as flags, plain values and saved files; a path outside the working folder or a response file asks", t => {
-  const { root, tools, context } = fixture(t, { "verify.cjs": "", "data/in.json": "{}", "build.ps1": "", "check.py": "" });
+  // "@args" is also a saved file, which the script would get as a response file.
+  const { root, tools, context } = fixture(t, { "verify.cjs": "", "data/in.json": "{}", "build.ps1": "", "check.py": "", "@args": "" });
   for (const name of ["node", "pwsh", "python"]) placeholder(tools, name);
   const away = path.basename(root) + " outside";
   const out = path.join(path.dirname(root), away);
