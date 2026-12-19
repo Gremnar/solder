@@ -373,10 +373,7 @@ class SolderPanel {
     // Idle Engine helper used for read-only calculations such as switchAdvice(); active turns run on per-chat Engines.
     this.engine = new Engine({ client: { reply: (/** @type {any} */ request) => this.replyFor(null, request) },
       host: this.host(), settings: () => this.settings(), onEvent: (event) => this.onEvent(event) });
-    if (!this.consumePendingChat()) {
-      const last = this.store.list().find((c) => !c.archived);
-      if (last) this.chat = this.store.load(last.id) ?? this.chat;
-    }
+    if (!this.consumePendingChat()) this.chat = this.firstReadableChat() ?? this.chat;
     this.useChat(this.chat);
     context.subscriptions.push(
       vscode.window.onDidChangeActiveTextEditor(() => this.postEditor()),
@@ -554,6 +551,19 @@ class SolderPanel {
     if (!id) return null;
     if (this.chat?.id === id) return this.chat;
     return this.runs.get(id)?.chat || this.store.load(id) || this.draftChats?.get(id) || null;
+  }
+
+  /**
+   * The newest chat in the list that isn't archived and opens, other than `skip`: what's shown at startup and after the
+   * open chat goes. One whose file is damaged is listed but passed over. @param {string} [skip] @returns {any}
+   */
+  firstReadableChat(skip = "") {
+    for (const listed of this.store.list()) {
+      if (listed.archived || listed.id === skip) continue;
+      const chat = this.chatById(listed.id);
+      if (chat) return chat;
+    }
+    return null;
   }
 
   /** Whether a run for `chat` (or `overrideModel`) counts toward `MAX_CONCURRENT_RUNS` (Assist-lane runs do not). @param {any} chat @param {string} [overrideModel] */
@@ -3273,8 +3283,7 @@ class SolderPanel {
       this.subagents?.threads?.clear(gone.id);
       const pending = this.knowledge.pending.get(gone.id);
       const recover = pending || recoverSend || this.hasDraft(gone.id);
-      const next = !recover && this.store.list().find((c) => !c.archived && c.id !== gone.id);
-      this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+      this.chat = (!recover && this.firstReadableChat(gone.id)) || Engine.newChat();
       if (recover) this.redirectDraft(gone.id, this.chat);
       if (pending) {
         vscode.window.showWarningMessage("This chat was deleted elsewhere. Its note was removed. Review your draft in the new chat before sending.");
@@ -3722,7 +3731,12 @@ class SolderPanel {
       case "open": {
         // Any chat can be read or worked in concurrently; reattach to the live in-memory copy while a run is active.
         const chat = this.chatById(message.id);
-        if (!chat) return;
+        if (!chat) {
+          if (this.store.unreadable(String(message.id || ""))) {
+            vscode.window.showWarningMessage("Solder can't read this chat: its file is damaged. You can delete it from the chats list.");
+          }
+          return;
+        }
         const switched = this.chat?.id !== chat.id;
         this.chat = chat;
         if (switched) {
@@ -3756,8 +3770,7 @@ class SolderPanel {
         this.errors.delete(chat.id);
         this.lastAnswers.delete(chat.id);
         if (this.chat === chat) {
-          const next = this.store.list().find((c) => !c.archived && c.id !== chat.id);
-          this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+          this.chat = this.firstReadableChat(chat.id) || Engine.newChat();
           this._resetPostedLive();
           this.useChat(this.chat);
         }
@@ -4124,6 +4137,34 @@ class SolderPanel {
     return false;
   }
 
+  /**
+   * A listed chat whose file is damaged can't be opened, so it's deleted from the list: asked first, and deleted only
+   * while its file still can't be read. @param {string} id
+   */
+  async deleteUnreadable(id) {
+    const listed = this.store.list().find((c) => c.id === id);
+    if (!listed || this.runs.has(id) || !this.store.unreadable(id)) return;
+    const title = listed.title || "Untitled";
+    const pick = await vscode.window.showWarningMessage(`Solder can't read the chat "${title}": its file is damaged. Delete it?`,
+      { modal: true }, "Delete");
+    if (pick !== "Delete") return;
+    const removed = this.store.remove(id, { unreadable: true });
+    if (removed === false) vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
+    else if (removed === "changed") vscode.window.showInformationMessage(`The chat "${title}" can be read again, so it wasn't deleted.`);
+    else {
+      this.subagents?.threads?.clear(id);
+      this.forgetGrants(id);
+      this.tools.removeBackups(id);
+      this.tools.removeScratch(id);
+      this.forgetDraft(id);
+      this._removeAwayDone(id);
+      this.unreadChats.delete(id);
+      this.errors.delete(id);
+      this.lastAnswers.delete(id);
+    }
+    this.post();
+  }
+
   /** Admission can replace the chat while the input box is open. Keep only
    * the requested ID and the dialog's initial text. @param {string} id @param {string} value */
   async renameChat(id, value) {
@@ -4147,7 +4188,7 @@ class SolderPanel {
     const current = id === this.chat.id;
     // Prefer the open copy or active running copy: editing a disk reload would be overwritten on its next save.
     const chat = this.chatById(id);
-    if (!chat) return;
+    if (!chat) return action === "delete" ? this.deleteUnreadable(id) : undefined;
     const busy = () => vscode.window.showInformationMessage("Solder is working on a reply. That can wait until it's done, or press Stop first.");
     switch (action) {
       case "pin": chat.pinned = true; chat.archived = false; break;
@@ -4192,8 +4233,7 @@ class SolderPanel {
         this.errors.delete(chat.id);
         this.lastAnswers.delete(chat.id);
         if (this.chat.id === chat.id) {
-          const next = this.store.list().find((c) => !c.archived && c.id !== chat.id);
-          this.chat = (next && this.chatById(next.id)) || Engine.newChat();
+          this.chat = this.firstReadableChat(chat.id) || Engine.newChat();
           this._resetPostedLive();
           this.useChat(this.chat);
         }

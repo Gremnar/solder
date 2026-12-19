@@ -636,6 +636,15 @@ class ChatStore {
     try { return fs.readFileSync(this.file(id), "utf8"); } catch { return null; }
   }
 
+  /**
+   * Whether a chat's file is there but isn't a chat Solder can read (damaged): the list can still show it from its
+   * head and end, but it won't open. A file that's gone or won't read just now isn't damaged. @param {string} id
+   */
+  unreadable(id) {
+    const text = this.text(id);
+    return text !== null && !parse(text);
+  }
+
   /** @param {string} id */
   read(id) {
     const text = this.text(id);
@@ -943,10 +952,11 @@ class ChatStore {
 
   /**
    * Delete a chat's file. With `revision` (see revision), only if what's said in it is still what was shown when
-   * the delete was confirmed: "changed" when another window added to it meanwhile, and nothing is deleted.
-   * @param {string} id @param {{revision?: string}} [options] @returns {boolean | "changed"}
+   * the delete was confirmed: "changed" when another window added to it meanwhile, and nothing is deleted. With
+   * `unreadable`, only while its file still isn't a chat Solder can read: "changed" once it reads again.
+   * @param {string} id @param {{revision?: string, unreadable?: boolean}} [options] @returns {boolean | "changed"}
    */
-  remove(id, { revision } = {}) {
+  remove(id, { revision, unreadable = false } = {}) {
     // Share the writer's lock. Decline a busy delete instead of cleaning up a
     // live chat or deleting a new checkpoint between inspection and unlink.
     const target = this.file(id);
@@ -962,6 +972,7 @@ class ChatStore {
       try { current = parse(fs.readFileSync(target, "utf8")); }
       catch (error) { if (/** @type {any} */ (error).code !== "ENOENT") throw error; }
       if (this.batchAlive(current?.batchOwner) || ownsBatch(this.cache.get(id))) return false;
+      if (unreadable && current) return "changed";
       // Compared as a reader sees it (an interrupted batch's results filled in), as it was shown.
       if (revision !== undefined && current && bodyOf(this.view(current)) !== revision) return "changed";
       fs.rmSync(target, { force: true });
