@@ -1042,6 +1042,37 @@ test("F2: a remembered go check names local packages whose folders, and all belo
   assert.equal(plan(["test", "./pkg/..."])?.repeatable, true);
 });
 
+test("A script's own arguments repeat as flags, plain values and saved files; a path outside the working folder or a response file asks", t => {
+  const { root, tools, context } = fixture(t, { "verify.cjs": "", "data/in.json": "{}", "build.ps1": "", "check.py": "" });
+  for (const name of ["node", "pwsh", "python"]) placeholder(tools, name);
+  const away = path.basename(root) + " outside";
+  const out = path.join(path.dirname(root), away);
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "x.json"), "{}");
+  fs.symlinkSync(out, path.join(root, "linked"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  /** @type {[string, string[], string?][]} */
+  const repeats = [
+    ["node", ["verify.cjs", "--fast"]], ["node", ["verify.cjs", "--n=3", "name"]], ["node", ["verify.cjs", "data/in.json"]],
+    ["node", ["verify.cjs", "data", "."]], ["node", ["../verify.cjs", ".."], "data"], ["pwsh", ["-File", "build.ps1", "-Fast"]],
+    ["pwsh", ["-NoProfile", "-File", "build.ps1", "-Name", "x"]], ["python", ["check.py", "-v", "--count=2"]],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
+  /** @type {[string, string[], string?][]} */
+  const asks = [
+    ["node", ["verify.cjs", "../" + away + "/x.json"]], ["node", ["verify.cjs", path.join(out, "x.json")]], ["node", ["verify.cjs", "@args"]],
+    ["node", ["verify.cjs", "--config=../" + away + "/x.json"]], ["node", ["verify.cjs", "--config", "../" + away + "/x.json"]],
+    ["node", ["verify.cjs", "linked"]], ["node", ["verify.cjs", "linked/x.json"]], ["node", ["verify.cjs", "data/missing.json"]],
+    ["node", ["verify.cjs", ".."]], ["pwsh", ["-File", "build.ps1", "-Path", "../x"]], ["pwsh", ["-File", "build.ps1", "-Name:x"]],
+    ["python", ["check.py", "C:x"]],
+  ];
+  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
+  const before = plan("node", ["verify.cjs", "data/in.json"]);
+  fs.writeFileSync(path.join(root, "data", "in.json"), "[]");
+  assert.notEqual(plan("node", ["verify.cjs", "data/in.json"])?.stamp, before?.stamp);
+});
+
 test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {
   const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/test_a.py": "" });
   placeholder(tools, "python");
