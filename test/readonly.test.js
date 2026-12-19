@@ -230,3 +230,106 @@ test("S1: a profile with nothing to keep settles at its first start even when th
     fs.rmSync(storage, { recursive: true, force: true });
   }
 });
+
+test("Minor 2: while the organisation's settings can't be read, Settings locks the access switch, and Settings, setup and Enable tools say why", async () => {
+  const Module = require("node:module");
+  const path = require("node:path");
+  const { policy } = require("../src/policy.js");
+  const settings = new Map(), updates = /** @type {[string, any, any][]} */ ([]), told = /** @type {string[]} */ ([]);
+  const fakeVscode = {
+    ConfigurationTarget: { Global: 1 }, ViewColumn: { Active: 1 }, StatusBarAlignment: { Right: 2 },
+    EventEmitter: class { fire() {} event() { return { dispose() {} }; } },
+    Uri: { file: (/** @type {string} */ p) => ({ fsPath: p, scheme: "file", toString: () => `file://${p}` }),
+      joinPath: (/** @type {any} */ b, /** @type {string[]} */ ...parts) => ({ fsPath: path.join(b.fsPath, ...parts) }) },
+    commands: { getCommands: async () => [], executeCommand: async () => {} },
+    env: { openExternal: async () => true },
+    workspace: {
+      isTrusted: true, workspaceFolders: [], textDocuments: [],
+      getConfiguration: () => ({
+        get: (/** @type {string} */ k, /** @type {any} */ d) => (settings.has(k) ? settings.get(k) : d),
+        inspect: (/** @type {string} */ k) => ({ globalValue: settings.get(k) }),
+        update: async (/** @type {string} */ k, /** @type {any} */ v, /** @type {any} */ t) => { updates.push([k, v, t]); settings.set(k, v); },
+      }),
+      onDidChangeConfiguration: () => ({ dispose() {} }), onDidSaveTextDocument: () => ({ dispose() {} }),
+    },
+    window: {
+      showInformationMessage: async (/** @type {string} */ text) => { told.push(text); return undefined; },
+      showWarningMessage: async (/** @type {string} */ text) => { told.push(text); return undefined; },
+      createStatusBarItem: () => ({ show() {}, dispose() {} }), createOutputChannel: () => ({ appendLine() {}, show() {} }),
+    },
+  };
+  const files = ["../src/config.js", "../src/settings.js", "../src/setup.js", "../src/panel.js", "../src/tools.js"].map((f) => require.resolve(f));
+  for (const p of files) delete require.cache[p];
+  const origLoad = Module._load;
+  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => (name === "vscode" ? fakeVscode : origLoad.call(Module, name, ...rest));
+  /** @type {any} */ let SettingsScreen, SetupWizard, SolderPanel;
+  try {
+    ({ SettingsScreen } = require(files[1]));
+    ({ SetupWizard } = require(files[2]));
+    ({ SolderPanel } = require(files[3]));
+  } finally {
+    Module._load = origLoad;
+    for (const p of files) delete require.cache[p];
+  }
+  const { read, platform } = policy;
+  const key = { get: async () => "", elsewhere: async () => false };
+  /** @type {any} */ let screen = null;
+  try {
+    // A read that fails, as reg.exe's would, then kept: opening Settings reads the policy again.
+    Object.assign(policy, { platform: "win32", read: async () => { throw new Error("reg.exe couldn't run: ENOENT"); } });
+    await policy.refresh();
+    policy.refresh = async () => false;
+    const unread = /organization's settings for Solder couldn't be read/;
+
+    // Settings: the access switch is locked, a click says why (not "Your organization sets this"), nothing is saved,
+    // and the screen's notice says Solder stays read-only.
+    screen = new SettingsScreen({ globalStorageUri: { fsPath: path.join(require("node:os").tmpdir(), "solder-minor2") } }, key, {
+      models: () => [], docs: () => ({}), skills: () => [], skillsHome: () => "", orgSkillsFolders: () => [],
+      instructions: () => ({ folder: "", name: "AGENTS.md", found: [] }), cacheDiscount: () => null,
+    }, () => {});
+    await screen.open();
+    assert.equal(screen.view.access, "read");
+    assert.equal(screen.view.locked.access, true, "the access switch is locked");
+    assert.match(screen.view.policyError, unread);
+    assert.match(screen.view.policyError, /read-only/, "Settings says Solder stays read-only");
+    await screen.handle({ action: "set", field: "access", value: "change" });
+    assert.match(screen.view.notice, unread);
+    assert.match(screen.view.notice, /read-only/);
+    assert.deepEqual(updates, []);
+    screen.close();
+
+    // Setup: Enable tools says why and stays on the step; Keep read-only goes on.
+    const wizard = new SetupWizard({}, key, () => {});
+    await wizard.start();
+    assert.ok(wizard.view.steps.includes("changes"));
+    wizard.view.step = "changes";
+    await wizard.handle({ action: "allowChanges" });
+    assert.equal(wizard.view.step, "changes", "setup stays on the step");
+    assert.match(wizard.view.error, unread);
+    assert.equal(wizard.view.readOnly, true);
+    await wizard.handle({ action: "next" });
+    assert.notEqual(wizard.view.step, "changes");
+    assert.deepEqual(updates, []);
+
+    // The panel's Enable tools.
+    await SolderPanel.prototype.allowChanges.call({ post() {} });
+    assert.match(told.at(-1) || "", unread);
+    assert.doesNotMatch(told.at(-1) || "", /keeps Solder in read-only mode/);
+    assert.deepEqual(updates, []);
+
+    // An organisation that enforces read-only mode still says so, as before.
+    policy.apply(new Map([["readonly", 1]]), "");
+    await SolderPanel.prototype.allowChanges.call({ post() {} });
+    assert.match(told.at(-1) || "", /keeps Solder in read-only mode/);
+    await screen.open();
+    await screen.handle({ action: "set", field: "access", value: "change" });
+    assert.match(screen.view.notice, /Your organization sets this/);
+    screen.close();
+    assert.deepEqual(updates, []);
+  } finally {
+    screen?.close(); // its poll timer would keep the test running
+    delete (/** @type {any} */ (policy)).refresh; // back to the class's own
+    Object.assign(policy, { read, platform });
+    policy.apply(new Map(), "");
+  }
+});

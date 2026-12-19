@@ -54,6 +54,7 @@ const CACHE_DISCOUNT_KEY = "solder.cacheDiscount";
 const MAX_CONCURRENT_RUNS = 4;
 
 const READ_ONLY_LOCKED = "Your organization keeps Solder in read-only mode, so it can't change files.";
+const { READ_ONLY_UNREAD } = require("./config.js"); // while the organization's settings can't be read
 /** An image with an Assist model: they read text only. */
 const IMAGES_NEED_TOOLS = "This chat's model is an Assist model, which reads text only: switch to a Tool model to send an image.";
 const IMAGES_NEED_TOOLS_SHORT = "images need a Tool model (Assist models read text only)";
@@ -2756,7 +2757,7 @@ class SolderPanel {
 
   /** The panel's Enable tools: read-only mode off, for good (only you, in Settings, can turn it on again). */
   async allowChanges() {
-    if (!(await allowChanges())) { vscode.window.showInformationMessage(READ_ONLY_LOCKED); return; }
+    if (!(await allowChanges())) { vscode.window.showInformationMessage(policy.error ? READ_ONLY_UNREAD : READ_ONLY_LOCKED); return; }
     this.post();
   }
 

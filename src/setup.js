@@ -6,7 +6,7 @@
  * "Set API key" would put it: user settings, and VS Code's secret storage for the key.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, allowChanges, modelAllowed, MODEL_FILTER_BROKEN } = require("./config.js");
+const { config: solderSettings, policy, readOnly, allowChanges, modelAllowed, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD } = require("./config.js");
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { laneOf, bestModel, probeTools, withAssist } = require("./lanes.js");
 
@@ -232,9 +232,11 @@ class SetupWizard {
         return;
       }
       case "changes": {
-        // Enable tools turns read-only mode off for good; Keep read-only leaves it as it is.
-        if (action === "allowChanges") await allowChanges();
+        // Enable tools turns read-only mode off for good; Keep read-only leaves it as it is. While the organisation's
+        // settings can't be read it can't be turned off: said here, and setup stays on this step.
+        const allowed = action === "allowChanges" ? await allowChanges() : true;
         view.readOnly = readOnly();
+        if (!allowed && policy.error) { if (current()) view.error = READ_ONLY_UNREAD; changed(); return; }
         go(after("changes"));
         return;
       }

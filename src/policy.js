@@ -280,7 +280,7 @@ class Policy {
       for (const values of found) for (const [name, value] of values || []) merged.set(name.toLowerCase(), value);
       this.apply(merged, "");
     } catch (error) {
-      this.apply(new Map(), `Your organization's settings for Solder couldn't be read (${/** @type {any} */ (error)?.message || error}), so Solder won't connect until they can be. Ask your IT team.`);
+      this.apply(new Map(), `Your organization's settings for Solder couldn't be read (${/** @type {any} */ (error)?.message || error}), so Solder won't connect, and stays read-only, until they can be. Ask your IT team.`);
     }
     return before !== snapshot();
   }

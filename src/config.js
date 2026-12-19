@@ -41,6 +41,9 @@ async function allowChanges() {
   return true;
 }
 
+/** What's shown when changes can't be turned on because the organization's settings couldn't be read (policy.error). */
+const READ_ONLY_UNREAD = "Your organization's settings for Solder couldn't be read, so Solder stays read-only until they can be. Ask your IT team.";
+
 /** What's shown when your organization's model filter won't read: no model is offered, or sent to. */
 const MODEL_FILTER_BROKEN = "Your organization's model filter isn't a valid pattern, so no model can be offered. Ask your IT team.";
 
@@ -63,4 +66,4 @@ function isConfigured(name) {
   return !!(inspected && (inspected.globalValue !== undefined || inspected.workspaceValue !== undefined || inspected.workspaceFolderValue !== undefined));
 }
 
-module.exports = { config, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN };
+module.exports = { config, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD };
