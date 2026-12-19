@@ -1792,6 +1792,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     this.emit({ type: "compacting", chat: chat.id });
     let reply;
     let freeSide = assistLane; // what wrote it was an Assist model (free)
+    let whole = false; // it was asked for whole (stream: false), not streamed
     let spent = false;
     try {
       const rawBudget = Math.floor(compactAt * CHARS_PER_TOKEN * 0.8);
@@ -1827,7 +1828,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           continue;
         }
         // A summary that didn't end normally is passed over, counted once (free), and the next writer tried.
-        if (signal.aborted || !summaryProblem(answer)) { reply = answer; freeSide = true; break; }
+        if (signal.aborted || !summaryProblem(answer, true)) { reply = answer; freeSide = true; whole = true; break; }
         this._spend(chat, answer.usage, answer.credits, true, true);
       }
       if (!reply && !assistLane && preservePrefix && effective) {
@@ -1857,6 +1858,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (!reply) {
         if (signal.aborted) throw new Cancelled();
         freeSide = assistLane;
+        whole = assistLane; // an Assist chat's own summary goes whole; a Tool model's streams
         reply = await own();
       }
     } catch (error) {
@@ -1869,7 +1871,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // Checked before anything changes: a summary cut off, filtered, asking for a tool, or arriving after Stop would
     // stand in for the turns it covers for the rest of the chat. The previous recap and the turns stay as they are.
     if (signal.aborted) throw new Cancelled();
-    const problem = summaryProblem(reply);
+    const problem = summaryProblem(reply, whole);
     if (problem) {
       this.emit({ type: "compaction-failed", chat: chat.id, message: problem });
       if (!force) failed.set(chat.id, attempt);
@@ -2350,14 +2352,16 @@ const TOOL_FINISH = new Set(["tool_calls", "tool_call", "function_call", "tool_u
 
 /**
  * Why a summary can't stand in for the turns it covers, for the person to read; "" when it can. A summary has to end
- * normally: a stream always says how it finished, and an answer sent whole that doesn't say may have been cut short.
- * @param {any} reply
+ * normally. A stream always says how it finished, so one that doesn't may have been cut short. An answer sent whole
+ * (stream: false) came back complete, and some gateways leave its finish out: with words and no tool calls it stands,
+ * unless it says it ended some other way.
+ * @param {any} reply @param {boolean} [whole] the answer came back whole, not streamed
  */
-function summaryProblem(reply) {
+function summaryProblem(reply, whole = false) {
   if (!reply) return "no summary came back";
   const raw = String(reply.finishReason ?? "").trim().toLowerCase();
   if (reply.calls?.length || TOOL_FINISH.has(raw)) return "the summary asked to use a tool instead";
-  if (!raw) return "the summary didn't say it had finished";
+  if (!raw && !whole) return "the summary didn't say it had finished";
   const reason = replyEnd(raw);
   if (reason === "length") return "the summary was cut off at the output limit";
   if (reason) return `the summary ended early (${reason.replace(/[^\w -]/g, "").slice(0, 40)})`;

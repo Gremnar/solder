@@ -487,13 +487,19 @@ class GatewayClient {
     const content = typeof choice?.message?.content === "string" ? choice.message.content : "";
     const finishReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : "";
     const usage = value?.usage && typeof value.usage === "object" ? value.usage : {};
+    // Side requests offer no tools and nothing here runs a call, but one that came back is reported: an answer that
+    // asked for a tool isn't a finished one, whether or not it says how it finished.
+    const calls = (Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [])
+      .filter((/** @type {any} */ call) => call && typeof call === "object")
+      .map((/** @type {any} */ call, /** @type {number} */ n) => ({ id: callId(call) || `call_${n}`, name: String(call.function?.name ?? "").trim(),
+        arguments: typeof call.function?.arguments === "string" ? call.function.arguments : JSON.stringify(call.function?.arguments ?? {}) }));
     if (!content.trim()) {
       const error = new GatewayError("The model sent an empty reply.", { transient: finishReason !== "length", uncertain: true });
       /** @type {any} */ (error).empty = true;
       /** @type {any} */ (error).usage = usage;
       throw error;
     }
-    return { content, calls: [], finishReason, usage, session: block ? sessionOf(value, block) : null, credits: allowanceOf(headers) };
+    return { content, calls, finishReason, usage, session: block ? sessionOf(value, block) : null, credits: allowanceOf(headers) };
   }
 
   /**
