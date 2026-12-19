@@ -46,7 +46,9 @@ const POWERSHELL = /^(?:pwsh|powershell)$/;
  * Files in the run folder and above it, up to the working folder, that decide what a named command does. cargo's
  * include rustup's toolchain file, which picks the cargo and compiler that run (by name, or any folder's by path).
  * dotnet's include the central package versions and NuGet's settings (nuget.config, NuGet.config or NuGet.Config),
- * which decide which packages restore and so what code a build or test runs.
+ * which decide which packages restore and so what code a build or test runs; Directory.Build.rsp, whose words MSBuild
+ * reads as more of its command line; and what a solution's build imports (Directory.Solution.props and .targets, and
+ * before.<name>.sln.targets and after.<name>.sln.targets).
  */
 const MANIFESTS = new Map([
   ["node", /^package\.json$/i],
@@ -54,7 +56,7 @@ const MANIFESTS = new Map([
   ["npx", /^(?:package\.json|\.npmrc)$/i],
   ["cargo", /^(?:Cargo\.toml|build\.rs|rust-toolchain(?:\.toml)?)$/i],
   ["go", /^go\.(?:mod|work)$/i],
-  ["dotnet", /\.(?:sln|slnx|[cfv][sb]proj)$|^(?:global\.json|Directory\.(?:Build\.(?:props|targets)|Packages\.props)|nuget\.config)$/i],
+  ["dotnet", /\.(?:sln|slnx|[cfv][sb]proj)$|^(?:global\.json|Directory\.(?:Build\.(?:props|targets|rsp)|Packages\.props|Solution\.(?:props|targets))|nuget\.config|(?:before|after)\..+\.slnx?\.targets)$/i],
   ["pytest", /^(?:pyproject\.toml|\.?pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],
 ]);
 /** What pytest reads from a test file's folder and those above it. */

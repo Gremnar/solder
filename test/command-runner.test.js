@@ -715,8 +715,9 @@ test("Run stamps include the package files dotnet restores by, from the run fold
   assert.equal(plan()?.repeatable, true);
   // Central package versions and NuGet's sources decide which packages restore, and so what code a build or test runs.
   // NuGet reads nuget.config, NuGet.config and NuGet.Config; one folder can hold only one of them on Windows.
+  // MSBuild reads Directory.Build.rsp's words as more of its command line.
   for (const name of ["Directory.Packages.props", "app/src/Directory.Packages.props", "nuget.config", "app/NuGet.config",
-    "app/src/NuGet.Config", "Directory.Build.props", "app/src/Directory.Build.targets"]) {
+    "app/src/NuGet.Config", "Directory.Build.props", "app/src/Directory.Build.targets", "Directory.Build.rsp", "app/src/Directory.Build.rsp"]) {
     const file = path.join(root, name);
     for (const value of ["<Project />", "<Project>\n</Project>"]) {
       const before = plan();
@@ -737,7 +738,10 @@ test("Run stamps the files dotnet reads from a named project's or solution's fol
     [["build", "sub/sub.csproj"], ["sub/Directory.Build.props", "sub/Directory.Build.targets", "sub/Directory.Packages.props",
       "sub/NuGet.Config", "sub/global.json"]],
     [["test", "a/b/c/C.csproj", "--no-restore"], ["a/b/c/Directory.Build.props", "a/Directory.Packages.props", "a/b/nuget.config"]],
-    [["test", "sln/App.sln"], ["sln/Directory.Build.props", "sln/Directory.Build.targets"]],
+    // A solution's build also imports Directory.Solution.props and .targets from its folder up, and the files named
+    // for it beside it.
+    [["test", "sln/App.sln"], ["sln/Directory.Build.props", "sln/Directory.Build.targets", "sln/Directory.Solution.props",
+      "Directory.Solution.targets", "sln/before.App.sln.targets", "sln/after.App.sln.targets", "sln/Directory.Build.rsp"]],
   ])) {
     for (const name of names) {
       for (const value of ["<Project />", "<Project>\n</Project>"]) {
