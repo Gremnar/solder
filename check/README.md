@@ -4,7 +4,7 @@
 the Settings screen's actions, editors and tabs, the language services, and the organization policy as the extension
 reads it.
 
-`node check/run.js visual preview` checks Static Preview and Live Preview. The visual check compares model-bound PNGs with known HTML colors and SVG edges in Chromium. It also checks read-only commands, the frame limit, Stop, a parent edit and Undo. It uses a scripted client and makes no provider requests.
+`node check/run.js visual preview` checks Static Preview and Live Preview. The visual check compares model-bound PNGs with known HTML colors and SVG edges in Chromium. It also checks read-only commands, the frame limit, Stop, a parent edit and Undo. It uses a scripted client and makes no provider requests. The preview check also has Chromium's own parser read the page shapes in `test/preview-shapes.js`, Solder's output for each and the suite's second reading of HTML, so that reading can't drift from Chromium unnoticed.
 
 Run `node check/run.js testing` with a standalone Node.js 24+ installation. A throwaway user profile points at that executable. The scripted client requests only local arithmetic tests. The check exercises policy, a failing workspace test, a saved fix, a remembered rerun, scratch creation, fresh approval, decline, revocation, step details and Undo. Project commands are offered beside the runner, as they are by default, until `AllowRun=0` leaves the runner alone. No provider is needed.
 

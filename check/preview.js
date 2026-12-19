@@ -18,7 +18,8 @@ async function until(fn, ms) { const end = Date.now() + ms; while (Date.now() < 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const REPORT = `<script>window.addEventListener("load",()=>{const q=(s)=>document.querySelector(s);` +
   `throw new Error("RESULT "+JSON.stringify({base:document.baseURI,` +
-  `css:q("#d")?getComputedStyle(q("#d")).color:"",app:window.APPJS===1,i:q("#i")?q("#i").naturalWidth:-1,j:q("#j")?q("#j").naturalWidth:-1}));});</script>`;
+  `css:q("#d")?getComputedStyle(q("#d")).color:"",app:window.APPJS===1,i:q("#i")?q("#i").naturalWidth:-1,j:q("#j")?q("#j").naturalWidth:-1,` +
+  `early:window.EARLY}));});</script>`;
 const assetPage = (beforeHead, inHead) => `<!doctype html><html>${beforeHead}<head>${inHead}<link rel="stylesheet" href="style.css"><script src="app.js"></script></head>` +
   `<body><div id="d">x</div><img id="i" src="img/a.png"><img id="j" src="../shared/b.png">${REPORT}</body></html>`;
 function writeAssets(dir) {
@@ -325,6 +326,72 @@ async function main() {
           loads(seen) && /vscode-resource|vscode-cdn/i.test(seen.seen.base) && /\/site\/sub\/$/i.test(seen.seen.base), seen);
       }
     }
+
+    // 5d. The review's probe: an unquoted value holding =" in <head> (`<head title=x=">`) ends the tag where Chromium
+    // ends it, so a base, script or stylesheet straight after it still comes after Solder's policy and base.
+    const probeHead = '<head title=x=">';
+    const probePage = (payload) => `<!doctype html><html>${probeHead}${payload}<meta a=""><link rel="stylesheet" href="style.css">` +
+      `<script src="app.js"></script></head><body><div id="d">x</div><img id="i" src="img/a.png"><img id="j" src="../shared/b.png">${REPORT}</body></html>`;
+    fs.writeFileSync(path.join(site, "probe-base.html"), probePage('<base href="https://example.invalid/">'));
+    seen = await assetReport(path.join(site, "probe-base.html"));
+    check(`${probeHead} then an external <base>: the base stays the file's folder and its assets load`,
+      loads(seen) && /vscode-resource|vscode-cdn/i.test(seen.seen.base) && /\/site\/sub\/$/i.test(seen.seen.base), seen);
+    fs.writeFileSync(path.join(site, "probe-script.html"), probePage(
+      "<script>window.EARLY=document.querySelector('meta[http-equiv=Content-Security-Policy]')&&/vscode-resource|vscode-cdn/i.test(document.baseURI)?1:0;</script>"));
+    seen = await assetReport(path.join(site, "probe-script.html"));
+    check(`${probeHead} then a script: the script runs after Solder's policy and base are in place`, loads(seen) && seen.seen.early === 1, seen);
+    fs.writeFileSync(path.join(site, "probe-link.html"), probePage('<link rel="stylesheet" href="https://example.invalid/x.css">'));
+    seen = await assetReport(path.join(site, "probe-link.html"));
+    const blocked = await until(() => panel.preview._current?.errors?.find((e) => e.kind === "csp" && /example\.invalid/.test(e.message)), 5000);
+    check(`${probeHead} then an external stylesheet: Solder's policy blocks it, and local assets still load`, loads(seen) && !!blocked,
+      { seen, errors: panel.preview._current?.errors?.map((e) => e.message.slice(0, 120)) });
+
+    // 5e. The test suite's page shapes (test/preview-shapes.js), read by this Chromium's own parser (DOMParser, which
+    // fetches nothing): Solder's output always has its policy in the head and its policy and base before any of the
+    // page's base, script, link, style or meta. The suite's second reading of HTML is held to Chromium too, on pages
+    // with Solder's head put naively after the first "<head…>": wherever it passes one, Chromium must as well.
+    const shapes = require(path.join(REPO, "test", "preview-shapes.js"));
+    const previewLib = require(path.join(REPO, "src", "preview.js"));
+    const cspSrc = "https://file+.vscode-resource.vscode-cdn.net";
+    const esc = (t) => t.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/'/g, "&#39;");
+    const csp = previewLib.buildPreviewCsp(cspSrc, { allowScripts: false });
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${esc(csp)}">`;
+    const ownHref = `${cspSrc}/c%3A/ws/`;
+    const ownBase = `<base href="${ownHref}">`;
+    const cases = [];
+    for (const [label, shape] of shapes.SHAPES) {
+      for (const what of ["base", "script", "link"]) {
+        const page = shape(shapes.PAYLOADS[what]);
+        const out = previewLib.preparePreviewHtml(page, { kind: "html", baseHref: ownHref, cspSource: cspSrc, reloadToken: "5", allowScripts: false });
+        const at = page.search(/<head/i);
+        const gt = at < 0 ? -1 : page.indexOf(">", at);
+        const naive = gt < 0 ? "" : page.slice(0, gt + 1) + cspMeta + ownBase + page.slice(gt + 1);
+        cases.push({ label: `${label} + ${what}`, out, naive, ref: naive ? shapes.solderHeadFirst(naive, cspMeta, ownBase) === "" : null });
+      }
+    }
+    const verdict = `function verdict(out){if(!out)return null;const d=new DOMParser().parseFromString(out,"text/html");` +
+      `const policy=[...d.querySelectorAll("meta")].find((m)=>(m.getAttribute("http-equiv")||"").toLowerCase()==="content-security-policy"&&m.getAttribute("content")===CSP);` +
+      `if(!policy||!d.head||!d.head.contains(policy))return false;const els=[...d.querySelectorAll("base,script,link,style,meta")];let k=0;` +
+      `if(out.startsWith(OWN)){const c=els[0];if(!c||c.localName!=="meta"||c.getAttribute("charset")!=="utf-8"||c.parentNode!==d.head)return false;k=1;}` +
+      `const b=els[k+1];return els[k]===policy&&!!b&&b.localName==="base"&&b.getAttribute("href")===HREF&&d.querySelector("base[href]")===b;}`;
+    const data = JSON.stringify({ CSP: csp, OWN: shapes.OWN_HEAD, HREF: ownHref, outs: cases.map((c) => c.out), naives: cases.map((c) => c.naive) }).replace(/</g, "\\u003c");
+    fs.writeFileSync(path.join(site, "shapes.html"), `<!doctype html><html><head><title>shapes</title></head><body><script>` +
+      `const D=${data};const CSP=D.CSP,OWN=D.OWN,HREF=D.HREF;${verdict}` +
+      `window.addEventListener("load",()=>{const bad=[];D.outs.forEach((o,i)=>{if(verdict(o)!==true)bad.push(i);});` +
+      `const naive=D.naives.map((o)=>{const v=verdict(o);return v===null?"-":v?"1":"0";}).join("");` +
+      `throw new Error("SHAPES "+JSON.stringify({n:D.outs.length,bad,naive}));});</script></body></html>`);
+    await panel.openPreviewFile(path.join(site, "shapes.html"), { focus: false });
+    const shaped = await until(() => panel.preview._current?.errors?.find((e) => /SHAPES/.test(e.message)), 15000);
+    let got = null;
+    try { got = JSON.parse(String(shaped?.message || "").replace(/^.*?SHAPES /, "")); } catch { got = null; }
+    check(`Chromium reads all ${cases.length} shaped pages with Solder's policy in the head, and its policy and base before the page's`,
+      !!got && got.n === cases.length && got.bad.length === 0, got ? { n: got.n, bad: got.bad.map((i) => cases[i].label) } : shaped);
+    const unsafe = got ? cases.filter((c, i) => c.ref === true && got.naive[i] === "0").map((c) => c.label) : ["no answer"];
+    const stricter = got ? cases.filter((c, i) => c.ref === false && got.naive[i] === "1").map((c) => c.label) : [];
+    const caught = got ? cases.filter((c, i) => c.ref === false && got.naive[i] === "0").length : 0;
+    check("the suite's second reading of HTML never passes a naive page that Chromium fails", !!got && unsafe.length === 0 && caught > 0,
+      { unsafe, caught, stricter });
+    if (got && stricter.length) log("NOTE", `the suite's reading is stricter than Chromium on ${stricter.length} naive pages:`, stricter.join("; "));
 
     // 6. Live localhost dev-server detection from Terminal Bridge streaming chunks + strict URL validation.
     let release;

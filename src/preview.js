@@ -628,11 +628,124 @@ function errorBridgeScript(reloadToken = "1") {
   `})();`;
 }
 
+/** HTML's spaces: tab, LF, form feed, CR (which becomes a LF before tokenizing) and space. Not \v, NBSP or U+FEFF. */
+const HTML_SPACE = new Set(["\t", "\n", "\f", "\r", " "]);
+/** Elements whose content is text up to their own end tag: Solder skips it to look for later `<base>` tags. */
+const TEXT_ONLY_TAGS = new Set(["script", "style", "textarea", "title", "xmp", "noscript", "iframe", "noembed", "noframes"]);
+/** An unquoted attribute value holding a quote, "=", "<" or "`". Read on its own, apart from the tag reader below. */
+const ODD_UNQUOTED_VALUE = /=[\t\n\f\r ]*[^\t\n\f\r "'>][^\t\n\f\r >]*["'=<`]/;
+
+/** @param {string | undefined} ch */
+const isAsciiAlpha = (ch) => ch !== undefined && ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z"));
+
 /**
- * Forward-only structural scan for top-level HTML insertion points (`<head>`, `<html>`, `<!doctype>`, `<base>`)
- * skipping HTML comments (`<!-- ... -->`) and raw-text elements (`<script>`, `<style>`, `<textarea>`) so CSP and
- * the error bridge are never injected inside inert comments or JS strings. A `<base>` before `<head>` counts as an
- * unsafe prefix, so Solder's own head (CSP and base) is put in front of it.
+ * One start or end tag, read from its `<` by the states of HTML's tokenizer (tag name to self-closing start tag), so it
+ * ends where Chromium ends it: once an unquoted value starts it runs to a space or `>`, and quotes and `=` inside it are
+ * ordinary characters. `odd` is set by anything the tokenizer reports as a parse error (a quote, `<`, `=` or a backtick
+ * in an unquoted value, a quote or `<` in a name, a name that starts with `=`, a missing value, no space after a
+ * value, a stray `/`, NUL), and `selfClosing` by `/>`.
+ * @param {string} s @param {number} lt
+ * @returns {{end: number, name: string, odd: boolean, selfClosing: boolean}} `end` is just past the `>`, or -1 when the
+ * text ends inside the tag, which HTML then drops.
+ */
+function readHtmlTag(s, lt) {
+  const n = s.length;
+  let j = s[lt + 1] === "/" ? lt + 2 : lt + 1;
+  let name = "";
+  let odd = false;
+  let state = "name";
+  /** @param {boolean} selfClosing */
+  const done = (selfClosing) => ({ end: j + 1, name: name.replace(/[A-Z]/g, (c) => c.toLowerCase()), odd, selfClosing });
+  while (j < n) {
+    const ch = s[j];
+    const space = HTML_SPACE.has(ch);
+    if (ch === "\0") odd = true;
+    switch (state) {
+      case "name":
+        if (space) state = "beforeName";
+        else if (ch === "/") state = "selfClosing";
+        else if (ch === ">") return done(false);
+        else name += ch;
+        break;
+      case "beforeName":
+        if (space) break;
+        if (ch === "/" || ch === ">") { state = "afterName"; continue; }
+        state = "attrName";
+        if (ch === "=") { odd = true; break; } // an attribute whose name starts with "="
+        continue;
+      case "attrName":
+        if (space || ch === "/" || ch === ">") { state = "afterName"; continue; }
+        if (ch === "=") state = "beforeValue";
+        else if (ch === '"' || ch === "'" || ch === "<") odd = true;
+        break;
+      case "afterName":
+        if (space) break;
+        if (ch === "/") state = "selfClosing";
+        else if (ch === "=") state = "beforeValue";
+        else if (ch === ">") return done(false);
+        else { state = "attrName"; continue; }
+        break;
+      case "beforeValue":
+        if (space) break;
+        if (ch === '"') state = "double";
+        else if (ch === "'") state = "single";
+        else if (ch === ">") { odd = true; return done(false); }
+        else { state = "unquoted"; continue; }
+        break;
+      case "double":
+        if (ch === '"') state = "afterValue";
+        break;
+      case "single":
+        if (ch === "'") state = "afterValue";
+        break;
+      case "unquoted":
+        if (space) state = "beforeName";
+        else if (ch === ">") return done(false);
+        else if (ch === '"' || ch === "'" || ch === "<" || ch === "=" || ch === "`") odd = true;
+        break;
+      case "afterValue":
+        if (space) state = "beforeName";
+        else if (ch === "/") state = "selfClosing";
+        else if (ch === ">") return done(false);
+        else { odd = true; state = "beforeName"; continue; }
+        break;
+      case "selfClosing":
+        if (ch === ">") return done(true);
+        odd = true;
+        state = "beforeName";
+        continue;
+    }
+    j++;
+  }
+  return { end: -1, name: "", odd: true, selfClosing: false };
+}
+
+/**
+ * Where a comment that opens at `lt` with `<!--` ends, as HTML's tokenizer reads it: `<!-->` and `<!--->` end at once,
+ * otherwise the first `-->` or `--!>`, or the end of the text. `odd` marks the forms the tokenizer reports as errors.
+ * @param {string} s @param {number} lt
+ */
+function htmlCommentEnd(s, lt) {
+  const k = lt + 4;
+  if (s[k] === ">") return { end: k + 1, odd: true };
+  if (s[k] === "-" && s[k + 1] === ">") return { end: k + 2, odd: true };
+  const plain = s.indexOf("-->", k);
+  const bang = s.indexOf("--!>", k);
+  if (bang >= 0 && (plain < 0 || bang < plain)) return { end: bang + 4, odd: true };
+  if (plain < 0) return { end: s.length, odd: true };
+  return { end: plain + 3, odd: false };
+}
+
+/**
+ * Forward-only scan for the places Solder can put its head (`<head>`, `<html>`, `<!doctype>`) and the document's own
+ * `<base>` tags, reading tags, comments and the doctype the way HTML's tokenizer does, and skipping the text of
+ * text-only elements (`<script>`, `<style>`, `<textarea>`, `<title>` and the like).
+ *
+ * Solder's policy and base may go after the page's own `<head>` only when what comes before it is plain: HTML's
+ * spaces, well-formed comments, one doctype and one `<html>` start tag, with nothing in the doctype, `<html>` or
+ * `<head>` tag that HTML reports as an error or that holds `<`. Anything else before it (text, any other tag, an end
+ * tag, a bogus comment, `<!-->`, a self-closing `<head/>`, an unquoted value holding a quote or `=`) sets
+ * `unsafePrefix`, and Solder's own head goes first at byte 0, where no reading of the page can come before it.
  * @param {string} html
  */
 function scanHtmlStructure(html) {
@@ -643,61 +756,65 @@ function scanHtmlStructure(html) {
   /** @type {{start: number, end: number, tag: string}[]} */
   const baseTags = [];
   let unsafePrefix = false;
+  const unsafe = () => { if (headEnd < 0) unsafePrefix = true; };
   let i = 0;
   const n = s.length;
-  const RAW_TAGS = new Set(["script", "style", "textarea", "title", "xmp", "noscript", "iframe"]);
   while (i < n) {
     const lt = s.indexOf("<", i);
+    if (headEnd < 0 && !unsafePrefix && /[^\t\n\f\r ]/.test(s.slice(i, lt < 0 ? n : lt))) unsafePrefix = true;
     if (lt < 0) break;
-    if (headEnd < 0 && /\S/.test(s.slice(i, lt))) unsafePrefix = true;
+    const next = s[lt + 1];
     if (s.startsWith("<!--", lt)) {
-      const close = s.indexOf("-->", lt + 4);
-      i = close < 0 ? n : close + 3;
+      const comment = htmlCommentEnd(s, lt);
+      if (comment.odd) unsafe();
+      i = comment.end;
       continue;
     }
-    // Find closing `>` respecting HTML5 quoted attribute values (quotes only open right after `=`).
-    let j = lt + 1;
-    let quote = "";
-    let expectAttrVal = false;
-    while (j < n) {
-      const ch = s[j];
-      if (quote) {
-        if (ch === quote) quote = "";
-      } else if (expectAttrVal && (ch === '"' || ch === "'")) {
-        quote = ch;
-        expectAttrVal = false;
-      } else if (ch === "=") {
-        expectAttrVal = true;
-      } else if (ch === ">") {
-        break;
-      } else if (!/\s/.test(ch)) {
-        expectAttrVal = false;
-      }
-      j++;
-    }
-    if (j >= n) break;
-    const rawTag = s.slice(lt, j + 1);
-    const nameMatch = /^<(!doctype|[a-z][a-z0-9-]*)(?=[\s/>])/i.exec(rawTag);
-    i = j + 1;
-    if (!nameMatch) {
-      if (headEnd < 0 && !rawTag.startsWith("</") && !rawTag.startsWith("<!")) unsafePrefix = true;
+    if (next === "!" && /^doctype$/i.test(s.slice(lt + 2, lt + 9))) {
+      // Every doctype state ends the doctype at its first ">", quotes or not.
+      const gt = s.indexOf(">", lt + 9);
+      i = gt < 0 ? n : gt + 1;
+      if (gt < 0 || doctypeEnd >= 0 || /[<=]/.test(s.slice(lt + 1, i))) unsafe();
+      if (doctypeEnd < 0) doctypeEnd = i;
       continue;
     }
-    const tag = nameMatch[1].toLowerCase();
-    if (RAW_TAGS.has(tag)) {
-      if (headEnd < 0) unsafePrefix = true;
-      const closeRe = new RegExp(`</${tag}\\s*>`, "i");
-      const m = closeRe.exec(s.slice(i));
-      i = m ? i + m.index + m[0].length : n;
+    if (next === "!" || next === "?" || (next === "/" && !isAsciiAlpha(s[lt + 2]))) {
+      // A bogus comment, which ends at the first ">" (CDATA too, outside SVG and MathML), "</>", which is nothing,
+      // or "</" at the end, which is text.
+      unsafe();
+      const gt = s.indexOf(">", lt + 2);
+      i = next === "/" && s[lt + 2] === undefined ? n : gt < 0 ? n : gt + 1;
       continue;
     }
-    if (tag === "!doctype" && doctypeEnd < 0) doctypeEnd = i;
-    else if (tag === "html" && htmlEnd < 0) htmlEnd = i;
-    else if (tag === "head" && headEnd < 0) headEnd = i;
-    else if (tag === "base") {
-      baseTags.push({ start: lt, end: i, tag: rawTag });
-      if (headEnd < 0) unsafePrefix = true;
-    } else if (headEnd < 0) unsafePrefix = true;
+    if (next !== "/" && !isAsciiAlpha(next)) {
+      unsafe(); // the "<" is text
+      i = lt + 1;
+      continue;
+    }
+    const tag = readHtmlTag(s, lt);
+    if (tag.end < 0) { unsafe(); break; }
+    const rawTag = s.slice(lt, tag.end);
+    i = tag.end;
+    if (next === "/") { unsafe(); continue; } // an end tag before the head can end it, or start a body
+    if (TEXT_ONLY_TAGS.has(tag.name)) {
+      unsafe();
+      const close = new RegExp(`</${tag.name}[\\t\\n\\f\\r />]`, "i").exec(s.slice(i));
+      if (!close) { i = n; continue; }
+      const end = readHtmlTag(s, i + close.index);
+      i = end.end < 0 ? n : end.end;
+      continue;
+    }
+    if (tag.name === "plaintext") { unsafe(); break; }
+    if (tag.name === "html" || tag.name === "head") {
+      if (tag.odd || tag.selfClosing || rawTag.includes("<", 1) || ODD_UNQUOTED_VALUE.test(rawTag)) unsafe();
+      if (tag.name === "html") {
+        if (htmlEnd >= 0) unsafe();
+        else htmlEnd = i;
+      } else if (headEnd < 0) headEnd = i;
+      continue;
+    }
+    if (tag.name === "base") baseTags.push({ start: lt, end: i, tag: rawTag });
+    unsafe();
   }
   return { headEnd, htmlEnd, doctypeEnd, baseTags, unsafePrefix };
 }

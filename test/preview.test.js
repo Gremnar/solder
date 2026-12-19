@@ -546,6 +546,75 @@ test("S2: a <base> whose href hides after a slash or a quote, or can't be parsed
   }
 });
 
+const { htmlTokens, solderHeadFirst, OWN_HEAD, PAYLOADS, SHAPES } = require("./preview-shapes.js");
+
+/** Live Preview's options for scripts allowed or not, and the policy meta and base Solder should put first. @param {boolean} allowScripts */
+function headCase(allowScripts) {
+  const cspSrc = "https://file+.vscode-resource.vscode-cdn.net";
+  const opts = { kind: /** @type {"html"} */ ("html"), baseHref: `${cspSrc}/c%3A/ws/`, cspSource: cspSrc, reloadToken: "41", allowScripts };
+  const esc = (/** @type {string} */ t) => t.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/'/g, "&#39;");
+  return { opts, cspMeta: `<meta http-equiv="Content-Security-Policy" content="${esc(buildPreviewCsp(cspSrc, { allowScripts }))}">`, ownBase: `<base href="${cspSrc}/c%3A/ws/">` };
+}
+
+test("F1: the review's four probe pages, with a base, a script or a stylesheet after an unquoted value holding =\", get Solder's policy and base first, with scripts and without", () => {
+  const probes = [
+    (/** @type {string} */ P) => `<!doctype html><html><head title=x=">${P}<meta a="><body><img src="a.png"></body></html>`,
+    (/** @type {string} */ P) => `<!doctype html><html lang=en=">${P}<head></head><body><img src="a.png"></body></html>`,
+    (/** @type {string} */ P) => `<!doctype html><html lang=en=">${P}<body><img src="a.png"></body></html>`,
+    (/** @type {string} */ P) => `<!doctype html x=">${P}<body><img src="a.png"></body></html>`,
+  ];
+  for (const allowScripts of [true, false]) {
+    const { opts, cspMeta, ownBase } = headCase(allowScripts);
+    for (const probe of probes) {
+      for (const P of [PAYLOADS.base, PAYLOADS.script, PAYLOADS.link]) {
+        const page = probe(P);
+        const out = preparePreviewHtml(page, opts);
+        const label = `${allowScripts ? "scripts" : "static"}: ${page}`;
+        const own = out.indexOf(cspMeta + ownBase);
+        assert.ok(out.startsWith(OWN_HEAD + cspMeta + ownBase), `${label}: Solder's head comes first, at byte 0`);
+        const evil = out.indexOf("example.invalid");
+        assert.ok(evil < 0 || evil > own + cspMeta.length + ownBase.length, `${label}: nothing of the page's comes before Solder's policy and base`);
+        assert.equal(solderHeadFirst(out, cspMeta, ownBase), "", label);
+      }
+    }
+  }
+});
+
+test("F1: on every page shape, nothing Chromium reads as the page's base, script, link, style or meta comes before Solder's policy meta and base, which land in the head", () => {
+  for (const allowScripts of [true, false]) {
+    const { opts, cspMeta, ownBase } = headCase(allowScripts);
+    for (const [label, shape, path] of SHAPES) {
+      for (const [what, P] of Object.entries(PAYLOADS)) {
+        const page = shape(P);
+        const out = preparePreviewHtml(page, opts);
+        const where = `${label} + ${what}, ${allowScripts ? "scripts" : "static"}`;
+        assert.equal(solderHeadFirst(out, cspMeta, ownBase), "", where);
+        if (path === "own") {
+          assert.ok(out.startsWith(OWN_HEAD + cspMeta + ownBase), `${where}: Solder's own head goes first`);
+        } else {
+          const head = htmlTokens(out).find((t) => t.type === "start" && t.name === "head");
+          assert.ok(!out.startsWith(OWN_HEAD) && head && out.startsWith(cspMeta + ownBase, head.end), `${where}: the page keeps its own head, with Solder's policy and base straight after it`);
+        }
+      }
+    }
+  }
+});
+
+test("F1: the second reading of HTML in the tests finds what it should", () => {
+  const { cspMeta, ownBase } = headCase(true);
+  const own = cspMeta + ownBase;
+  assert.equal(solderHeadFirst(`<!doctype html><html lang=en><head>${own}`, cspMeta, ownBase), "");
+  assert.match(solderHeadFirst(`<!doctype html><html><head title=x="><base href=x><meta a="">${own}`, cspMeta, ownBase), /<base> at 37/);
+  assert.match(solderHeadFirst(`<!--><script>x</script><!-- --><head>${own}`, cspMeta, ownBase), /<script> at 5/);
+  assert.match(solderHeadFirst(`<!-- a --!><link rel=x><!-- --><head>${own}`, cspMeta, ownBase), /<link>/);
+  assert.match(solderHeadFirst(`<html></html><head>${own}`, cspMeta, ownBase), /end tag <\/html>/);
+  assert.match(solderHeadFirst(`<html><head\vx>${own}`, cspMeta, ownBase), /<head\u000bx>/);
+  assert.match(solderHeadFirst(`\u00a0<head>${own}`, cspMeta, ownBase), /text/);
+  assert.match(solderHeadFirst(`<html>${own}`, cspMeta, ownBase), /before any <head>/);
+  assert.match(solderHeadFirst(`<head><!-- ${own} -->`, cspMeta, ownBase), /never read/);
+  assert.equal(solderHeadFirst(`<!-- <!-- --><!----><![if x]><head x=">">${own}`, cspMeta, ownBase), "");
+});
+
 /** A stand-in vscode for PreviewHost and SolderPanel, with its folders, trust and messages kept in `state`. @param {any} state */
 function stubPreviewVscode(state) {
   const cspSrc = "https://file+.vscode-resource.vscode-cdn.net";
