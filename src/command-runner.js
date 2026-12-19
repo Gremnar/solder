@@ -485,19 +485,26 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     };
     // Every manifest is stamped even once the command can't repeat: the approval card's plan must still match at the
     // start. Only a folder too big to list ends the walk.
-    for (let up = 0, dir = run, budget = 4096; manifests && budget >= 0 && up <= parts.length; up++, dir = path.dirname(dir)) {
-      const entries = fs.opendirSync(dir);
-      try {
-        for (let entry; budget >= 0 && (entry = entries.readSync());) {
-          if (!budget--) listed = false;
-          else if (manifests.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
+    const walked = new Set();
+    /** Stamp the manifests in each folder from `from` up to the working folder that no walk has listed yet.
+     * @param {string} from @param {RegExp} names */
+    const walk = (from, names) => {
+      for (let dir = from, budget = 4096; budget >= 0 && under(dir, root) && !walked.has(dir); dir = path.dirname(dir)) {
+        walked.add(dir);
+        const entries = fs.opendirSync(dir);
+        try {
+          for (let entry; budget >= 0 && (entry = entries.readSync());) {
+            if (!budget--) listed = false;
+            else if (names.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
+          }
+        } finally { entries.closeSync(); }
+        if (kind === "cargo") {
+          optional(path.join(dir, ".cargo", "config.toml"));
+          optional(path.join(dir, ".cargo", "config"));
         }
-      } finally { entries.closeSync(); }
-      if (kind === "cargo") {
-        optional(path.join(dir, ".cargo", "config.toml"));
-        optional(path.join(dir, ".cargo", "config"));
       }
-    }
+    };
+    if (manifests) walk(run, manifests);
     if (kind === "pytest") {
       // A run repeats only when it names its test files and carries no option but the flags in FLAGS: a folder, or no
       // target at all, collects files nothing stamps, and any other option, written apart or attached (`-c../x.ini`,
@@ -549,8 +556,14 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       // cargo test's may be libtest's options, clippy's lint levels, npm's saved files; dotnet's change the test
       // settings and go's (after "-args") reach the test binary, so they ask, as cargo build's and go's "--" do.
       const words = list.slice(kind === "npm" && !/^t(?:est)?$/.test(list[0]) ? 2 : 1);
+      /** dotnet's named project or solution. @type {string[]} */
+      const projects = [];
       // A saved file with a name no tool reads as a response file or a switch.
-      const target = (/** @type {string} */ word) => !/^[@/\\]/.test(word) && saved(word);
+      const target = (/** @type {string} */ word) => {
+        if (/^[@/\\]/.test(word) || !saved(word)) return false;
+        if (kind === "dotnet") projects.push(path.resolve(run, word));
+        return true;
+      };
       let set = options;
       for (let at = 0; at < words.length; at++) {
         const word = words[at];
@@ -572,6 +585,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         if (!assigned && set.valued.test(word) && plainValue(words[at + 1])) { at++; continue; }
         listed = false;
       }
+      // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
+      for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
     }
 
     let repeatable = false;

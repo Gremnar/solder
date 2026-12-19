@@ -727,6 +727,28 @@ test("Run stamps include the package files dotnet restores by, from the run fold
   assert.equal(plan()?.repeatable, true);
 });
 
+test("Run stamps the files dotnet reads from a named project's or solution's folder up, not only from the run folder", t => {
+  const { root, tools, context } = fixture(t, { "sub/sub.csproj": "", "a/b/c/C.csproj": "", "sln/App.sln": "" });
+  placeholder(tools, "dotnet");
+  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "dotnet", args });
+  // MSBuild, NuGet and the SDK resolver look from the named project's folder up to the drive's root.
+  for (const [args, names] of /** @type {[string[], string[]][]} */ ([
+    [["build", "sub/sub.csproj"], ["sub/Directory.Build.props", "sub/Directory.Build.targets", "sub/Directory.Packages.props",
+      "sub/NuGet.Config", "sub/global.json"]],
+    [["test", "a/b/c/C.csproj", "--no-restore"], ["a/b/c/Directory.Build.props", "a/Directory.Packages.props", "a/b/nuget.config"]],
+    [["test", "sln/App.sln"], ["sln/Directory.Build.props", "sln/Directory.Build.targets"]],
+  ])) {
+    for (const name of names) {
+      for (const value of ["<Project />", "<Project>\n</Project>"]) {
+        const before = plan(args);
+        assert.equal(before?.repeatable, true, name);
+        fs.writeFileSync(path.join(root, name), value);
+        assert.notEqual(plan(args)?.stamp, before.stamp, args.join(" ") + ": " + name);
+      }
+    }
+  }
+});
+
 test("Run stamps include conftest along each named pytest file, node and folder", t => {
   const { root, tools, context } = fixture(t, { "pytest.ini": "", "a/b/test_x.py": "", "c/test_y.py": "", "d/test_z.py": "" });
   placeholder(tools, "python");
