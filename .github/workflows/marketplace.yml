@@ -12,6 +12,8 @@
 #     1. GitHub Actions gives this job an OIDC token for the audience marketplace.visualstudio.com;
 #     2. the Marketplace exchanges it (POST _apis/gallery/token) for a credential that lasts 15 minutes;
 #     3. the package is uploaded with it (PUT _apis/gallery/publishers/gremnar/extensions/solder).
+#   The tokens stay in that one step's shell and reach curl on its standard input (--config -): never on a command
+#   line, in a file or in GITHUB_ENV.
 #
 # The Marketplace accepts the exchange only for a Trusted Publishing policy on the gremnar publisher
 # (marketplace.visualstudio.com/manage → gremnar → Trusted Publishing) naming this repository and this workflow
@@ -150,47 +152,51 @@ jobs:
           fi
           ls -l "out/$VSIX"
 
-      - name: Get a Marketplace credential (Trusted Publishing)
+      - name: Publish it to the Marketplace (Trusted Publishing)
         run: |
           set -euo pipefail
-          oidc=$(curl --silent --show-error --fail-with-body --max-time 60 \
-            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" --header "Accept: application/json" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=marketplace.visualstudio.com" | jq -r '.value // empty')
-          if [ -z "$oidc" ]; then echo "::error::GitHub gave no OIDC token (the job needs id-token: write)."; exit 1; fi
+          gallery="https://marketplace.visualstudio.com/_apis/gallery"
+          # Tokens stay in this shell and reach curl on its standard input (printf is a shell builtin): never on a
+          # command line, in a file or in GITHUB_ENV. Each must be plain token characters to go in a curl config line.
+          plain() { [[ "$1" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; }
+          if ! plain "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"; then echo "::error::GitHub gave no OIDC request token (the job needs id-token: write)."; exit 1; fi
+          oidc=$(printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+            curl --config - --silent --show-error --fail-with-body --max-time 60 --header "Accept: application/json" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=marketplace.visualstudio.com" | jq -r '.value // empty')
+          if ! plain "$oidc"; then echo "::error::GitHub gave no usable OIDC token (the job needs id-token: write)."; exit 1; fi
           echo "::add-mask::$oidc"
-          status=$(curl --silent --show-error --max-time 60 --output exchange.json --write-out "%{http_code}" \
-            --request POST --header "Authorization: FederatedToken $oidc" \
-            --header "Content-Type: application/json" --header "Accept: application/json" --header "User-Agent: vsce" \
-            --data '{"publisherName":"gremnar"}' \
-            "https://marketplace.visualstudio.com/_apis/gallery/token?api-version=7.2-preview.1")
-          credential=$(jq -r '.credential // empty' exchange.json 2>/dev/null || true)
-          if [ "$status" -lt 200 ] || [ "$status" -ge 300 ] || [ -z "$credential" ]; then
+
+          answer=$(printf 'header = "Authorization: FederatedToken %s"\n' "$oidc" |
+            curl --config - --silent --show-error --max-time 60 --write-out '\n%{http_code}' \
+              --request POST --header "Content-Type: application/json" --header "Accept: application/json" --header "User-Agent: vsce" \
+              --data '{"publisherName":"gremnar"}' "$gallery/token?api-version=7.2-preview.1")
+          status=${answer##*$'\n'}
+          answer=${answer%$'\n'*}
+          if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
             echo "::error::The Marketplace refused the exchange (HTTP $status). Is there a Trusted Publishing policy for this repository and marketplace.yml?"
-            # The answer holds no secret (the token went the other way): shown whole, so a refusal says why.
-            head -c 1500 exchange.json || true; echo
+            # A refusal holds no secret (the token went the other way): shown, so it says why.
+            printf '%s\n' "${answer:0:1500}"
             exit 1
           fi
+          credential=$(printf '%s' "$answer" | jq -r '.credential // empty' 2>/dev/null || true)
+          unset answer oidc
+          if ! plain "$credential"; then echo "::error::The Marketplace accepted the exchange (HTTP $status) but gave no usable credential."; exit 1; fi
           echo "::add-mask::$credential"
-          echo "MARKETPLACE_CREDENTIAL=$credential" >> "$GITHUB_ENV"
-          rm -f exchange.json
 
-      - name: Upload it to the Marketplace
-        run: |
-          set -euo pipefail
           version="7.2-preview.2"
-          status=$(curl --silent --show-error --max-time 300 --output response.json --write-out "%{http_code}" \
-            --request PUT --user "OAuth:$MARKETPLACE_CREDENTIAL" \
-            --header "Content-Type: application/octet-stream" \
-            --header "Accept: application/json;api-version=$version" \
-            --header "X-Market-CI-Provider: github-actions" \
-            --data-binary "@out/$VSIX" \
-            "https://marketplace.visualstudio.com/_apis/gallery/publishers/gremnar/extensions/solder?api-version=$version")
+          answer=$(printf 'user = "OAuth:%s"\n' "$credential" |
+            curl --config - --silent --show-error --max-time 300 --write-out '\n%{http_code}' \
+              --request PUT --header "Content-Type: application/octet-stream" \
+              --header "Accept: application/json;api-version=$version" --header "X-Market-CI-Provider: github-actions" \
+              --data-binary "@out/$VSIX" "$gallery/publishers/gremnar/extensions/solder?api-version=$version")
+          unset credential
+          status=${answer##*$'\n'}
+          answer=${answer%$'\n'*}
           echo "The Marketplace answered HTTP $status."
           if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
             # Its message says why (such as a version that's already there).
-            msg=$(jq -r '.message // empty' response.json 2>/dev/null || true)
-            if [ -n "$msg" ]; then printf '%s' "$msg" | head -c 2000; else head -c 2000 response.json; fi
-            echo
+            msg=$(printf '%s' "$answer" | jq -r '.message // empty' 2>/dev/null || true)
+            if [ -n "$msg" ]; then printf '%s\n' "${msg:0:2000}"; else printf '%s\n' "${answer:0:2000}"; fi
             exit 1
           fi
           echo "Published $VSIX. The Marketplace verifies it before it's live, usually within minutes."

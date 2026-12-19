@@ -24,11 +24,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # The commit being tested, without actions/checkout: a plain git fetch of this one commit.
+          # The commit being tested, without actions/checkout: a plain git fetch of this one commit. The token reaches
+          # git in its environment for this fetch only, so nothing holds it once the tests run.
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
           git init -q .
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
+            git fetch -q --depth 1 origin "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
+          if grep -qiE 'x-access-token|extraheader|authorization' .git/config; then echo "::error::A credential is in .git/config."; exit 1; fi
 
       - name: Node
         run: node --version
@@ -36,7 +41,7 @@ jobs:
       - name: Syntax
         run: |
           set -euo pipefail
-          for file in src/*.js media/panel.js media/pet.js build/vsix.js; do node --check "$file"; done
+          for file in src/*.js media/*.js build/*.js check/*.js; do node --check "$file"; done
 
       - name: Tests
         run: node --test --test-timeout=60000
@@ -67,11 +72,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # The commit being tested, without actions/checkout: a plain git fetch of this one commit.
+          # As in the test job: the token reaches git in its environment for this fetch only.
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
           git init -q .
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
+            git fetch -q --depth 1 origin "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
+          if grep -qiE 'x-access-token|extraheader|authorization' .git/config; then echo "::error::A credential is in .git/config."; exit 1; fi
 
       - name: Node.js, checked against its published SHA-256
         run: |
