@@ -8,7 +8,7 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
 
 - **Public repo hygiene:** Never write company names, gateway addresses, model IDs, pricing, or private share paths here. Use generic labels (`Model A`, `thinking model`, `Tool lane`, `Assist lane`).
 - **Log failures and reverts too:** Failed experiments are as valuable as kept ones so future tuning does not repeat them.
-- **Record predicted vs. measured outcomes:** Include pass rates, token counts (input / cached / output / thinking where known), request counts, and edit-miss rates from `live/run.js`.
+- **Record predicted vs. measured outcomes:** Include pass rates, token counts (input / cached / output / thinking where known), request counts, and edit-miss rates from `live/run.js` when a live run was made. When the check was offline (unit tests or scripted sessions), say so and give what it measured. When no live run was made, say so. A live run is recommended when a change alters what the model is asked to do, but it isn't required.
 - **Mark revisit triggers:** State what would invalidate a decision (for example, a gateway beginning to discount cached prefix tokens, or a model family change).
 
 ## Entry template
@@ -20,7 +20,7 @@ A structured notebook of every deliberate change to Solder's agent harness (prom
 - **Status:** Kept | Reverted | Marginal / Re-evaluate
 - **Failure mode:** What went wrong or wasted tokens/latency.
 - **Change & rationale:** What was changed (with file pointers) and why.
-- **Predicted vs. measured:** Expected effect vs. actual numbers from unit/live runs.
+- **Predicted vs. measured:** Expected effect vs. actual numbers from unit, scripted or live runs, saying which, and whether a live run was made.
 - **Revisit when:** Conditions under which this should be re-tested or removed.
 ```
 

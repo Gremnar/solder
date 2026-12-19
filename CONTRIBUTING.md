@@ -10,7 +10,7 @@ Start with [AGENTS.md](AGENTS.md), which has the hard rules and the layout. Then
   - those go in user settings or org policy.
 - **Contact only the configured endpoint.** No telemetry and no other network calls.
 - **Native tools first.** Use direct program launches with separate arguments. Preserve policy, workspace trust, read-only mode, per-chat approvals and the Node.js test runner's opt-in. Never run text from the model through an implicit shell.
-- **Every model-facing text** lives in `src/prompt.js` and is pinned by `test/prompt.test.js`. Live-test any change to it.
+- **Every model-facing text** lives in `src/prompt.js` and is pinned by `test/prompt.test.js`. Change it deliberately, and record the hypothesis and what was measured in `docs/HARNESS_LOG.md`, saying so when no live run was made. A live test is recommended when a change alters what the model is asked to do.
 
 ## Build and test
 

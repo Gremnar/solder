@@ -1,8 +1,8 @@
 // @ts-check
 "use strict";
 /**
- * Pins every fixed text the model sees (src/prompt.js). If you changed one on purpose, live-test it
- * against real models, then put the new fingerprint printed by the failing test into PINNED.
+ * Pins every fixed text the model sees (src/prompt.js). If you changed one on purpose, record it in docs/HARNESS_LOG.md
+ * (the hypothesis and what was measured, if anything), then put the new fingerprint printed by the failing test into PINNED.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -127,7 +127,7 @@ function everything() {
 test("the model-facing texts match the pinned fingerprint", () => {
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify(everything())).digest("hex").slice(0, 16);
   assert.equal(fingerprint, PINNED,
-    `src/prompt.js changed. If that was deliberate, live-test it, then set PINNED to "${fingerprint}".`);
+    `src/prompt.js changed. If that was deliberate, record it in docs/HARNESS_LOG.md, then set PINNED to "${fingerprint}".`);
 });
 
 test("the tools: a fixed order, every argument described and typed, required ones defined", () => {
@@ -226,7 +226,7 @@ function assistEverything() {
 
 test("the Assist lane's texts match their own pinned fingerprint", () => {
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify(assistEverything())).digest("hex").slice(0, 16);
-  assert.equal(fingerprint, ASSIST_PINNED, `The Assist texts changed. If that was deliberate, live-test them, then set ASSIST_PINNED to "${fingerprint}".`);
+  assert.equal(fingerprint, ASSIST_PINNED, `The Assist texts changed. If that was deliberate, record it in docs/HARNESS_LOG.md, then set ASSIST_PINNED to "${fingerprint}".`);
 });
 
 test("every shared text, as the Assist lane says it, is in first person: none says \"the user\"", () => {
