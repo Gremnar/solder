@@ -1099,6 +1099,9 @@ test("A plain value is ASCII letters, digits and _ at both ends and . - + betwee
     // The extras sit between the ends.
     ["cargo", ["test", "--features", ",a"], "crate"], ["cargo", ["test", "-F", "a,"], "crate"], ["dotnet", ["test", "--filter", "|Name=X"], "app"],
     ["dotnet", ["test", "--filter", "Name="], "app"], ["dotnet", ["test", "--filter", "!Name=X"], "app"],
+    // A semicolon isn't one of the filter's operators, so it asks, like every character outside the filter's set.
+    ["dotnet", ["test", "--filter", "Name~X;Y"], "app"], ["dotnet", ["test", "--filter=Name~X;Configuration=Debug"], "app"],
+    ["dotnet", ["test", "--filter", "Name~X ; Y"], "app"],
   ];
   for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
   // Control characters aren't plain either, and no command with one in a word is planned at all.
