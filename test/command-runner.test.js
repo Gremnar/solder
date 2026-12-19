@@ -846,7 +846,7 @@ test("F2: pytest and unittest repeat only with flags that take no value: any oth
 test("F2: every pytest or unittest word that is no flag must be a saved test file, named by a path that leads to it", t => {
   const { root, tools, context } = fixture(t, {
     "tests/test_a.py": "", "sub/evil.py": "", "sub.evil": "", "a.b/test_x.py": "", "a/b/test_x.py": "", "@args.txt": "-p evil\n",
-    "tests/test.x.py": "", "tests/doc.txt": "",
+    "tests/test.x.py": "", "tests/doc.txt": "", "x.py": "-p evil\n", "@x.py": "",
   });
   placeholder(tools, "python");
   placeholder(tools, "pytest");
@@ -868,8 +868,9 @@ test("F2: every pytest or unittest word that is no flag must be a saved test fil
   // it, and a dot in a folder's name splits it), or pytest's file of more arguments.
   for (const args of [["tests/test_a.py", "missing.py"], ["tests/test_a.py", "sub.evil"], ["tests/test_a.py", "a.b/test_x.py"],
     ["discover"], ["tests.test_a"], ["tests/test_a.py::x"]]) assert.equal(unittest(args)?.repeatable, false, "unittest " + args.join(" "));
-  for (const args of [["tests/test_a.py", "missing.py"], ["tests/test_a.py", "@args.txt"], ["tests/test.x.py"], ["tests/doc.txt"],
-    ["tests/test_a.py", "missing.py::test"]]) assert.equal(pytest(args)?.repeatable, false, "pytest " + args.join(" "));
+  // pytest reads `@x.py` as the file of arguments x.py, even beside a file named "@x.py", which a saved test file would be.
+  for (const args of [["tests/test_a.py", "missing.py"], ["tests/test_a.py", "@args.txt"], ["tests/test_a.py", "@x.py"], ["tests/test.x.py"],
+    ["tests/doc.txt"], ["tests/test_a.py", "missing.py::test"]]) assert.equal(pytest(args)?.repeatable, false, "pytest " + args.join(" "));
   // Ordinary runs still repeat.
   for (const args of [["tests/test_a.py"], ["./tests/test_a.py", "-v"], ["tests/test_a.py", "a/b/test_x.py"]]) {
     assert.equal(unittest(args)?.repeatable, true, "unittest " + args.join(" "));
