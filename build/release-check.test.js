@@ -55,23 +55,25 @@ function build(root, TZ = "America/Los_Angeles") {
 }
 
 /**
- * A zip from members, laid out as build/vsix.js lays them out.
- * @param {{name: string, data: Buffer, time?: number, flags?: number}[]} entries @param {number} [level]
+ * A zip from members, laid out as build/vsix.js lays them out, with any header field or the raw name, and bytes after
+ * the deflate stream (trailing), set by hand.
+ * @param {{name: string, data: Buffer, raw?: Buffer, time?: number, flags?: number, method?: number, made?: number,
+ *   needed?: number, internal?: number, external?: number, trailing?: Buffer}[]} entries @param {number} [level]
  */
 function zipOf(entries, level = 9) {
   const locals = [], centrals = [];
   let offset = 0;
-  for (const { name, data, time = 0x00210000, flags = 0x0800 } of entries) {
-    const raw = Buffer.from(name, "utf8");
-    const packed = zlib.deflateRawSync(data, { level });
+  for (const { name, data, raw = Buffer.from(name, "utf8"), time = 0x00210000, flags = 0x0800, method = 8, made = 20, needed = 20,
+    internal = 0, external = 0, trailing = Buffer.alloc(0) } of entries) {
+    const packed = Buffer.concat([method === 8 ? zlib.deflateRawSync(data, { level }) : data, trailing]);
     const local = Buffer.alloc(30), central = Buffer.alloc(46);
-    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(flags, 6); local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(needed, 4); local.writeUInt16LE(flags, 6); local.writeUInt16LE(method, 8);
     local.writeUInt32LE(time, 10); local.writeUInt32LE(zlib.crc32(data) >>> 0, 14); local.writeUInt32LE(packed.length, 18);
     local.writeUInt32LE(data.length, 22); local.writeUInt16LE(raw.length, 26);
-    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(flags, 8);
-    central.writeUInt16LE(8, 10); central.writeUInt32LE(time, 12); central.writeUInt32LE(zlib.crc32(data) >>> 0, 16);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(made, 4); central.writeUInt16LE(needed, 6); central.writeUInt16LE(flags, 8);
+    central.writeUInt16LE(method, 10); central.writeUInt32LE(time, 12); central.writeUInt32LE(zlib.crc32(data) >>> 0, 16);
     central.writeUInt32LE(packed.length, 20); central.writeUInt32LE(data.length, 24); central.writeUInt16LE(raw.length, 28);
-    central.writeUInt32LE(offset, 42);
+    central.writeUInt16LE(internal, 36); central.writeUInt32LE(external >>> 0, 38); central.writeUInt32LE(offset, 42);
     locals.push(local, raw, packed);
     centrals.push(central, raw);
     offset += 30 + raw.length + packed.length;
@@ -207,6 +209,27 @@ test("Only a strictly plain zip is read: no junk before, between or after entrie
   const gap = Buffer.from(zip);
   gap.writeUInt32LE(gap.readUInt32LE(gap.length - 6) - 1, gap.length - 6);
   assert.throws(() => readZip(gap), /central directory doesn't end where the end record starts/);
+});
+
+test("Entry names are read as the Marketplace reads them: a leading BOM is kept, and a name not marked UTF-8 must be ASCII", (t) => {
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const [member] = readZip(zipOf([{ name: "", raw: Buffer.concat([bom, Buffer.from("extension/a.js")]), data: Buffer.from("a") }]));
+  assert.equal(member.name, "\ufeffextension/a.js");
+  assert.ok(Buffer.from(member.name, "utf8").equals(Buffer.concat([bom, Buffer.from("extension/a.js")])));
+  // extension/package.json behind a BOM, in a release checked in full: another name, so refused.
+  const r = release(t);
+  const members = readZip(fs.readFileSync(r.vsix()));
+  fs.writeFileSync(r.vsix(), zipOf(members.map((m) => m.name === "extension/package.json" ? { ...m, raw: Buffer.concat([bom, Buffer.from(m.name)]) } : m)));
+  const result = r.check();
+  fails(result, /lacks 1 member\(s\) a clean build of the tag has: extension\/package\.json\./);
+  fails(result, /has 1 member\(s\) a clean build of the tag hasn't: \\ufeffextension\/package\.json\./); // shown, not invisible
+  fails(result, /no readable extension\/package\.json/);
+  // A direction mark can't hide in a name either: it's shown escaped.
+  fs.writeFileSync(r.vsix(), zipOf([...members, { name: "extension/media/evil\u202esj.css", data: Buffer.from("a {}\n") }]));
+  fails(r.check(), /hasn't: extension\/media\/evil\\u202esj\.css\./);
+  // Without the UTF-8 flag other readers take a name in their code page: only ASCII reads the same either way.
+  assert.deepEqual(readZip(zipOf([{ name: "extension/a.js", data: Buffer.from("a"), flags: 0 }])).map((m) => m.name), ["extension/a.js"]);
+  assert.throws(() => readZip(zipOf([{ name: "extension/caf\u00e9.js", data: Buffer.from("a"), flags: 0 }])), /isn't ASCII and isn't marked UTF-8/);
 });
 
 test("A checked tag needs the same member order and zip header fields; only the compressed bytes may differ", (t) => {

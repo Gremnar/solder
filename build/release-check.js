@@ -33,6 +33,8 @@ const MARKER = "build/release-check.js";
 // Members compared with line endings normalised for older tags: what build/vsix.js treats as text, and its generated XML.
 const TEXT = /\.(js|json|css|html|md|svg|txt|xml|vsixmanifest)$/i;
 
+/** A name as printed: anything but printable ASCII escaped, so a BOM or a direction mark can't hide. @param {string} name */
+const shown = (name) => name.replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 /** @param {Buffer} data */
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 /** @param {Buffer} data */
@@ -47,8 +49,9 @@ const crlf = (data) => Buffer.from(lf(data).toString("latin1").replace(/\n/g, "\
 
 /**
  * Reads a zip strictly: one entry after another from the first byte, the central directory right after the last,
- * its end record at the very end with no comment, local and central headers agreeing, no zip64, encryption, data
- * descriptors, extra fields, directories or unsafe or duplicate names. Throws on anything else.
+ * its end record at the very end with no comment, local and central headers agreeing, names that read back as their
+ * own bytes (a BOM kept; non-ASCII only when marked UTF-8), and no zip64, encryption, data descriptors, extra fields,
+ * directories or unsafe or duplicate names. Throws on anything else.
  * @param {Buffer} buf
  * @returns {Member[]}
  */
@@ -62,7 +65,8 @@ function readZip(buf) {
     throw new Error("a split archive, a comment or inconsistent entry counts");
   }
   if (count === 0xffff || start + size !== end) throw new Error("the central directory doesn't end where the end record starts");
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  // A leading BOM stays in the name (by default TextDecoder drops it, and other readers don't).
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   /** @type {Member[]} */
   const members = [];
   const seen = new Set();
@@ -87,33 +91,36 @@ function readZip(buf) {
     if (central > end) throw new Error(`central entry ${i + 1} runs past the directory`);
     let name;
     try { name = decoder.decode(rawName); } catch { throw new Error(`entry ${i + 1}'s name isn't UTF-8`); }
+    if (!Buffer.from(name, "utf8").equals(rawName)) throw new Error(`entry ${i + 1}'s name doesn't read back as its own bytes`);
+    // Without the UTF-8 flag, other readers take a name in their code page: only ASCII reads the same either way.
+    if (!(fields.flags & 0x0800) && rawName.some((byte) => byte > 0x7f)) throw new Error(`"${shown(name)}" isn't ASCII and isn't marked UTF-8`);
     if (!name || /[\\:\0-\x1f]/.test(name) || name.startsWith("/") || name.split("/").some((part) => !part || part === "." || part === "..")) {
-      throw new Error(`unsafe or directory entry name ${JSON.stringify(name)}`);
+      throw new Error(`unsafe or directory entry name "${shown(name)}"`);
     }
-    if (seen.has(name.toLowerCase())) throw new Error(`${name} is in the archive twice`);
+    if (seen.has(name.toLowerCase())) throw new Error(`${shown(name)} is in the archive twice`);
     seen.add(name.toLowerCase());
-    if (fields.flags & ~0x0800) throw new Error(`${name} has flags ${fields.flags} (encryption, data descriptors and the like aren't expected)`);
-    if (fields.method !== 0 && fields.method !== 8) throw new Error(`${name} uses compression method ${fields.method}`);
-    if (offset !== local) throw new Error(`${name} doesn't start where the entry before it ends`);
-    if (local + 30 > start || buf.readUInt32LE(local) !== 0x04034b50) throw new Error(`${name} has no local header`);
+    if (fields.flags & ~0x0800) throw new Error(`${shown(name)} has flags ${fields.flags} (encryption, data descriptors and the like aren't expected)`);
+    if (fields.method !== 0 && fields.method !== 8) throw new Error(`${shown(name)} uses compression method ${fields.method}`);
+    if (offset !== local) throw new Error(`${shown(name)} doesn't start where the entry before it ends`);
+    if (local + 30 > start || buf.readUInt32LE(local) !== 0x04034b50) throw new Error(`${shown(name)} has no local header`);
     const same = buf.readUInt16LE(local + 4) === fields.needed && buf.readUInt16LE(local + 6) === fields.flags &&
       buf.readUInt16LE(local + 8) === fields.method && buf.readUInt32LE(local + 10) === fields.time &&
       buf.readUInt32LE(local + 14) === fields.crc && buf.readUInt32LE(local + 18) === fields.packed &&
       buf.readUInt32LE(local + 22) === fields.size && buf.readUInt16LE(local + 26) === nameLength && buf.readUInt16LE(local + 28) === 0 &&
       buf.subarray(local + 30, local + 30 + nameLength).equals(rawName);
-    if (!same) throw new Error(`${name}'s local header doesn't match its central entry`);
+    if (!same) throw new Error(`${shown(name)}'s local header doesn't match its central entry`);
     const from = local + 30 + nameLength;
     local = from + fields.packed;
-    if (local > start) throw new Error(`${name} runs into the central directory`);
+    if (local > start) throw new Error(`${shown(name)} runs into the central directory`);
     const stored = buf.subarray(from, local);
     let data;
     try {
       data = fields.method === 0 ? Buffer.from(stored) : zlib.inflateRawSync(stored, { maxOutputLength: Math.max(1, fields.size) });
     } catch (error) {
-      throw new Error(`${name} doesn't inflate to its stated size (${/** @type {Error} */ (error).message})`);
+      throw new Error(`${shown(name)} doesn't inflate to its stated size (${/** @type {Error} */ (error).message})`);
     }
-    if (data.length !== fields.size) throw new Error(`${name} is ${data.length} bytes, not the ${fields.size} its header says`);
-    if ((zlib.crc32(data) >>> 0) !== fields.crc) throw new Error(`${name}'s CRC doesn't match its contents`);
+    if (data.length !== fields.size) throw new Error(`${shown(name)} is ${data.length} bytes, not the ${fields.size} its header says`);
+    if ((zlib.crc32(data) >>> 0) !== fields.crc) throw new Error(`${shown(name)}'s CRC doesn't match its contents`);
     members.push({ name, method: fields.method, flags: fields.flags, time: fields.time, crc: fields.crc, size: fields.size,
       made: fields.made, needed: fields.needed, internal, external, data });
   }
@@ -150,8 +157,8 @@ function checkIdentity(members, version, problems) {
 function compareMembers(release, clean, full, problems) {
   const names = new Set(release.map((m) => m.name));
   const cleanNames = new Set(clean.map((m) => m.name));
-  const missing = clean.filter((m) => !names.has(m.name)).map((m) => m.name);
-  const extra = release.filter((m) => !cleanNames.has(m.name)).map((m) => m.name);
+  const missing = clean.filter((m) => !names.has(m.name)).map((m) => shown(m.name));
+  const extra = release.filter((m) => !cleanNames.has(m.name)).map((m) => shown(m.name));
   const list = (/** @type {string[]} */ items) => items.slice(0, 10).join(", ") + (items.length > 10 ? ` and ${items.length - 10} more` : "");
   if (missing.length) problems.push(`The .vsix lacks ${missing.length} member(s) a clean build of the tag has: ${list(missing)}.`);
   if (extra.length) problems.push(`The .vsix has ${extra.length} member(s) a clean build of the tag hasn't: ${list(extra)}.`);
@@ -164,10 +171,10 @@ function compareMembers(release, clean, full, problems) {
     if (!c) continue;
     const text = !full && TEXT.test(m.name);
     if (!(text ? lf(m.data).equals(lf(c.data)) : m.data.equals(c.data))) {
-      changed.push(`${m.name} (release ${sha256(m.data).slice(0, 12)}, tag ${sha256(c.data).slice(0, 12)})`);
+      changed.push(`${shown(m.name)} (release ${sha256(m.data).slice(0, 12)}, tag ${sha256(c.data).slice(0, 12)})`);
     } else if (full && ["method", "flags", "time", "made", "needed", "internal", "external"].some((key) =>
       /** @type {any} */ (m)[key] !== /** @type {any} */ (c)[key])) {
-      changed.push(`${m.name} (same bytes, different zip header fields)`);
+      changed.push(`${shown(m.name)} (same bytes, different zip header fields)`);
     }
   }
   if (changed.length) problems.push(`${changed.length} member(s) of the .vsix differ from a clean build of the tag: ${list(changed)}.`);
