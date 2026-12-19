@@ -1478,7 +1478,7 @@ test("the JavaScript search checks every file's real path in a folder it can't l
   } finally { api.findFiles = findFiles; fs.rmSync(outside, { recursive: true, force: true }); done(); }
 });
 
-test("problems with no path reports only the workspace's files", async () => {
+test("problems with no path reports only the workspace's files", async (t) => {
   const { top, tools, done } = workspace("problems-scope");
   const api = /** @type {any} */ (vscodeStub.languages), { getDiagnostics } = api;
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "solder-problems-outside-"));
@@ -1486,11 +1486,25 @@ test("problems with no path reports only the workspace's files", async () => {
     fs.symlinkSync(outside, path.join(top, "linked"), "junction");
     const at = (/** @type {string} */ full, /** @type {string} */ message) => [{ fsPath: full, scheme: "file" },
       [{ severity: 0, message, range: { start: { line: 0, character: 0 } } }]];
-    api.getDiagnostics = () => [at(path.join(top, "mine.ts"), "inside problem"), at(path.join(outside, "private.ts"), "outside problem"),
+    api.getDiagnostics = () => [at(path.join(top, "mine.ts"), "inside problem"), at(path.join(top, "more.ts"), "inside problem"),
+      at(path.join(outside, "private.ts"), "outside problem"),
       at(path.join(top, "linked", "other.ts"), "linked problem"), at("\\\\server\\share\\remote.ts", "remote problem")];
+    for (const name of ["mine.ts", "more.ts"]) fs.writeFileSync(path.join(top, name), "");
+    // A file outside the workspace as written is left out before anything about it is looked up.
+    const looked = /** @type {string[]} */ ([]);
+    const lstat = fs.lstatSync, real = fs.realpathSync.native, stat = fs.statSync;
+    t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => (looked.push(String(p)), lstat(p, o)));
+    t.mock.method(fs, "statSync", (/** @type {string} */ p, /** @type {any} */ o) => (looked.push(String(p)), stat(p, o)));
+    const reals = /** @type {string[]} */ ([]);
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => (looked.push(String(p)), reals.push(String(p).toLowerCase()), real(p)));
     const result = await tools.run("problems", {}, { chat });
     assert.match(result.output, /mine\.ts:1:1 error: inside problem/);
     assert.doesNotMatch(result.output, /outside problem|linked problem|remote problem|private\.ts/);
+    // (The link inside it is followed to where it leads, as it must be: only the files outside as written are left alone.)
+    const leftAlone = path.join(outside, "private.ts").toLowerCase();
+    assert.deepEqual(looked.filter((p) => p.toLowerCase() === leftAlone || /^[\\/]{2}/.test(p)), []);
+    // The workspace's own real path is looked up once for all its files.
+    assert.equal(reals.filter((p) => p === top.toLowerCase()).length, 1);
   } finally { api.getDiagnostics = getDiagnostics; fs.rmSync(outside, { recursive: true, force: true }); done(); }
 });
 

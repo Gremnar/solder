@@ -502,8 +502,9 @@ class WorkspaceTools {
     return path.relative(base, full).split(path.sep).join("/") || ".";
   }
 
-  /** @param {string} given */
-  resolve(given) {
+  /** @param {string} given @param {Map<string, string>} [reals] the configured folders' real paths, looked up once in
+   * one call (problems() resolves many files in one go); a new lookup each time otherwise */
+  resolve(given, reals = new Map()) {
     const root = this.root();
     const raw = String(given ?? "").trim().replace(/^["']|["']$/g, "");
     if (!raw) throw new ToolError(RESULTS.noPath);
@@ -521,16 +522,24 @@ class WorkspaceTools {
     // folders is looked up only when the workspace's alone don't account for a network link.
     const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
     if (networkLink(full, near) && networkLink(full, [...near, ...this.referenceFolders()])) throw new ToolError(RESULTS.networkPath);
+    // The path's real path once, and each folder's once, however many folders it's compared with.
+    /** @type {string | undefined} */
+    let realFull;
+    const real = () => realFull ??= realPath(full);
+    const realOf = (/** @type {string} */ folder) => {
+      let found = reals.get(folder);
+      if (found === undefined) reals.set(folder, found = realPath(folder));
+      return found;
+    };
     // Inside means inside one of the workspace's folders once links are followed: a link in it can point anywhere.
-    const inside = !!root && roots.some((folder) => within(full, folder) && within(realPath(full), realPath(folder)));
+    const inside = !!root && roots.some((folder) => within(full, folder) && within(real(), realOf(folder)));
     if (!inside && isNetwork(full) && !shared()) throw new ToolError(RESULTS.networkPath);
     if (!inside) {
       // Where a path really is can still be a network path that no link showed (a link to a mapped drive's letter).
       // A drive you mapped yourself keeps its own paths, as do the folders you set up.
-      const real = realPath(full);
       const drive = path.parse(full).root;
-      if (isNetwork(real) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
-        .some((folder) => within(real, realPath(folder)))) throw new ToolError(RESULTS.networkPath);
+      if (isNetwork(real()) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
+        .some((folder) => within(real(), realOf(folder)))) throw new ToolError(RESULTS.networkPath);
     }
     return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
@@ -2441,9 +2450,15 @@ class WorkspaceTools {
         if (!this._diagnosed.has(doc.languageId)) return { observed: { path: file.shown, incomplete: true }, output: RESULTS.notReported(file.shown), summary: `Problems · ${file.shown} maybe not checked` };
       }
     } else {
-      // The workspace's files and this chat's scratch folder's: an open tab elsewhere isn't the model's to see.
+      // The workspace's files and this chat's scratch folder's: an open tab elsewhere isn't the model's to see. One
+      // outside them as written is dropped before anything is looked up (a share's least of all), and each folder's real
+      // path is looked up once for the lot.
+      const near = [...this.roots(), ...(this.scratchDir ? [this.scratchDir] : [])];
+      /** @type {Map<string, string>} */
+      const reals = new Map();
       const mine = (/** @type {string} */ full) => {
-        try { const file = this.resolve(full); return !file.builtin && (file.inside || this.inScratch(file.full)); } catch { return false; }
+        if (!near.some((folder) => within(full, folder))) return false;
+        try { const file = this.resolve(full, reals); return !file.builtin && (file.inside || this.inScratch(file.full)); } catch { return false; }
       };
       list = vscode.languages.getDiagnostics().filter(([uri]) => uri?.scheme === "file" && mine(uri.fsPath));
     }
