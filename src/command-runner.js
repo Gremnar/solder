@@ -54,8 +54,27 @@ const MANIFESTS = new Map([
 ]);
 /** What pytest reads from a test file's folder and those above it. */
 const PYTEST_FILES = ["conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"];
-/** pytest's common options that take no value, so a word after them can be a target. */
+/** pytest's common options that take no value, so a word after them can be a target. The only options a remembered
+ * pytest or unittest run may carry. */
 const FLAGS = /^(?:-[qvxsl]+|--(?:quiet|verbose|exitfirst|showlocals|lf|last-failed|ff|failed-first|sw|stepwise|nf|new-first|no-header|strict-markers|disable-warnings|runxfail))$/;
+/**
+ * The options a remembered cargo, go, dotnet or npm check may carry, by kind: `flags` take no value, and `valued` take
+ * a name or a number, as the next word or after "=" (or, for `attached`, in the same word, as `-p name` may be
+ * `-pname`). None names a file, folder, configuration or program. Any other option makes the command ask each time.
+ * @type {Map<string, {flags: RegExp, valued: RegExp, attached?: RegExp}>}
+ */
+const CHECK_OPTIONS = new Map([
+  ["cargo", {
+    flags: /^(?:-[qvr]+|--(?:quiet|verbose|release|workspace|all|lib|bins|tests|benches|examples|all-targets|doc|no-run|no-fail-fast|all-features|no-default-features|locked|frozen|offline|keep-going|ignore-rust-version))$/,
+    valued: /^(?:-[pFj]|--(?:package|exclude|bin|test|example|bench|features|jobs|profile|message-format|color))$/,
+    attached: /^-[pFj]./,
+  }],
+  ["go", { flags: /^-(?:v|race|short|cover|failfast|json|benchmem)$/, valued: /^-(?:run|skip|count|timeout|parallel|p|tags|bench|benchtime|cpu|shuffle|covermode)$/ }],
+  ["dotnet", { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/ }],
+  ["npm", { flags: /^(?:-s|--silent|--if-present)$/, valued: /^(?!)/ }],
+]);
+/** What a remembered `cargo clippy` may pass the compiler after "--": lint levels only. */
+const LINT_OPTIONS = { flags: /^(?:-[DWAF].+|--(?:deny|warn|allow|forbid|force-warn|cap-lints)=.+)$/, valued: /^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn|cap-lints))$/ };
 /** Common checks that may repeat, by their first argument. */
 const VERBS = new Map([
   ["npm", /^(?:test|t|run|run-script)$/],
@@ -437,16 +456,19 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       }
     }
     if (kind === "pytest") {
-      // A run repeats only when it names its test files: a folder, or no target at all, collects files nothing stamps,
-      // and an option's path outside the working folder can load anything. A word after an option that may take a
-      // value is no target of its own. As with the manifests, a target that can't repeat doesn't end the stamping.
+      // A run repeats only when it names its test files and carries no option but the flags in FLAGS: a folder, or no
+      // target at all, collects files nothing stamps, and any other option, written apart or attached (`-c../x.ini`,
+      // `--rootdir=cfg`, `-o addopts=…`), can name a configuration, folder or plugin that nothing here checks. A word
+      // after an option that may take a value is no target of its own. As with the manifests, a target that can't
+      // repeat doesn't end the stamping.
       const seen = new Set();
       const words = RUNNER.test(tool) ? list.slice(2) : list;
       let named = false;
       for (const [at, arg] of words.entries()) {
-        const option = /^--?[^=]+=(.*)$/s.exec(arg);
-        if (option && leaves(option[1])) listed = false;
-        if (arg.startsWith("-")) continue;
+        if (arg.startsWith("-")) {
+          if (!FLAGS.test(arg)) listed = false;
+          continue;
+        }
         const valued = at > 0 && /^-[^=]*$/.test(words[at - 1]) && !FLAGS.test(words[at - 1]);
         const target = path.resolve(run, arg.split("::", 1)[0]);
         if (!under(target, root)) { listed = false; continue; }
@@ -467,6 +489,33 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         }
       }
       if (!named) listed = false;
+    }
+    const options = CHECK_OPTIONS.get(kind);
+    if (options && VERBS.get(kind)?.test(list[0] ?? "")) {
+      // A remembered check repeats only with the options in CHECK_OPTIONS: any other (`--config`, `--manifest-path`,
+      // `-C`, `-Z`, `--target`, go's `-modfile` and `-exec`, dotnet's `-p:`, npm's `--prefix`) can name a
+      // configuration, manifest, folder or program that nothing here stamps. Its targets stay checked: go's packages
+      // inside the working folder, dotnet's project or solution a saved file there. After "--" (go: "-args") come the
+      // test binary's or the script's own words, as a script's arguments do, except clippy's, which reach the
+      // compiler and may only set lint levels, and dotnet's, which change the test settings.
+      const words = list.slice(kind === "npm" && !/^t(?:est)?$/.test(list[0]) ? 2 : 1);
+      let set = options;
+      for (let at = 0; at < words.length; at++) {
+        const word = words[at];
+        if (set === options && (word === "--" || (kind === "go" && word === "-args"))) {
+          if (kind === "cargo" && list[0] === "clippy") { set = LINT_OPTIONS; continue; }
+          if (kind === "dotnet" || (kind === "cargo" && list[0] !== "test") || (kind === "go" && word === "--")) listed = false;
+          break;
+        }
+        if (!word.startsWith("-")) {
+          if (set === LINT_OPTIONS || (kind === "go" && leaves(word)) || (kind === "dotnet" && (/^[/@]/.test(word) || !saved(word)))) listed = false;
+          continue;
+        }
+        const assigned = /^(-[^=]+)=/.exec(word);
+        if (set.flags.test(word) || (assigned ? set.valued.test(assigned[1]) : "attached" in set && set.attached?.test(word))) continue;
+        if (!assigned && set.valued.test(word)) { at++; continue; }
+        listed = false;
+      }
     }
 
     let repeatable = false;

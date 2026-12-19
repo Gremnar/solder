@@ -730,9 +730,10 @@ test("Run repeats pytest only for named test files, with the config files on the
   // the working folder can load anything.
   for (const args of [[], ["-q"], ["tests"], ["-q", "tests/sub/test_a.py", "tests"], ["--ignore", "tests/test_b.py"],
     ["-k", "tests/test_b.py"], ["-c=../evil.ini", "tests/test_b.py"], ["--rootdir=linked", "tests/test_b.py"],
-    ["--confcutdir=" + path.dirname(root), "tests/test_b.py"]]) assert.equal(plan(args)?.repeatable, false, args.join(" "));
-  for (const args of [["tests/test_b.py"], ["-q", "tests/test_b.py"], ["-x", "-k", "fast", "tests/test_b.py::test_b"],
-    ["--tb=short", "-W=error::DeprecationWarning", "tests/test_b.py"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
+    ["--confcutdir=" + path.dirname(root), "tests/test_b.py"], ["-x", "-k", "fast", "tests/test_b.py::test_b"],
+    ["--tb=short", "-W=error::DeprecationWarning", "tests/test_b.py"]]) assert.equal(plan(args)?.repeatable, false, args.join(" "));
+  for (const args of [["tests/test_b.py"], ["-q", "tests/test_b.py"], ["-x", "-vv", "--lf", "tests/test_b.py::test_b"],
+    ["-qx", "--strict-markers", "tests/test_b.py", "tests/sub/test_a.py"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
   assert.equal(plan(["tests/test_b.py"], "pytest")?.repeatable, true);
   assert.equal(plan([], "pytest")?.repeatable, false);
   // Config files between a named file and the working folder, created or changed, change the stamp.
@@ -744,6 +745,97 @@ test("Run repeats pytest only for named test files, with the config files on the
       assert.notEqual(plan(["tests/sub/test_a.py"])?.stamp, before.stamp, name);
     }
   }
+});
+
+test("F2: pytest and unittest repeat only with flags that take no value: any other option, attached or apart, asks each time", t => {
+  const { root, tools, context } = fixture(t, { "tests/test_a.py": "def test_one(): pass\n", "cfg/other.ini": "[pytest]\n", "cfg/pytest.ini": "[pytest]\n" });
+  placeholder(tools, "python");
+  placeholder(tools, "pytest");
+  const out = path.join(path.dirname(root), path.basename(root) + " out");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  const evil = path.join(out, "evil.ini");
+  fs.writeFileSync(evil, "[pytest]\n");
+  const outside = "../" + path.basename(out) + "/evil.ini";
+  const plan = (/** @type {string[]} */ args, program = "pytest") =>
+    commandPlan(context, { program, args: program === "python" ? ["-m", "pytest", ...args] : args });
+  // The review's probe lines, with the file each one names: neither was stamped, and each stayed repeatable.
+  for (const [args, file] of /** @type {[string[], string][]} */ ([
+    [["tests/test_a.py", "-c" + outside], evil],
+    [["-c" + outside, "-q", "tests/test_a.py"], evil],
+    [["tests/test_a.py", "-ccfg/other.ini"], path.join(root, "cfg", "other.ini")],
+    [["tests/test_a.py", "--rootdir=cfg"], path.join(root, "cfg", "pytest.ini")],
+    [["-o=addopts=tests", "tests/test_a.py"], path.join(root, "cfg", "pytest.ini")],
+    [["-o", "addopts=-c" + outside, "tests/test_a.py"], evil],
+    [["-c=" + outside, "tests/test_a.py"], evil],
+    [["-c", outside, "tests/test_a.py"], evil],
+    [["-k", "expr", "tests/test_a.py"], evil],
+    [["--", "tests/test_a.py"], evil],
+    [["-p", "plugin", "tests/test_a.py"], evil],
+    [["-qc", "cfg/other.ini", "tests/test_a.py"], evil],
+  ])) {
+    const before = plan(args);
+    assert.equal(before?.repeatable, false, args.join(" "));
+    fs.writeFileSync(file, "[pytest]\naddopts = -p evil\n");
+    assert.equal(plan(args)?.repeatable, false, args.join(" "));
+    fs.writeFileSync(file, "[pytest]\n");
+  }
+  assert.equal(plan(["tests/test_a.py", "-c" + outside], "python")?.repeatable, false);
+  // Ordinary runs, with flags alone or clustered, still repeat, through either program and unittest too.
+  for (const args of [["tests/test_a.py"], ["-q", "tests/test_a.py"], ["tests/test_a.py::test_one", "-vv", "-x"], ["-qx", "--lf", "tests/test_a.py"],
+    ["--quiet", "--exitfirst", "--strict-markers", "--disable-warnings", "tests/test_a.py"]]) {
+    for (const program of ["pytest", "python"]) assert.equal(plan(args, program)?.repeatable, true, program + " " + args.join(" "));
+  }
+  const unittest = (/** @type {string[]} */ args) => commandPlan(context, { program: "python", args: ["-m", "unittest", ...args] });
+  assert.equal(unittest(["-v", "tests/test_a.py"])?.repeatable, true);
+  for (const args of [["-k", "one", "tests/test_a.py"], ["-b", "tests/test_a.py"], ["--durations", "3", "tests/test_a.py"]]) {
+    assert.equal(unittest(args)?.repeatable, false, "unittest " + args.join(" "));
+  }
+});
+
+test("F2: cargo, go, dotnet and npm checks repeat only with options that name no file, folder, configuration or program", t => {
+  const { root, tools, context } = fixture(t, {
+    "crate/Cargo.toml": "", "crate/sub/Cargo.toml": "", "crate/cfg/extra.toml": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
+    "app/App.sln": "", "app/App.csproj": "", "app/sub/Other.csproj": "", "app/x.rsp": "",
+    "package.json": JSON.stringify({ scripts: { test: "node t.js", lint: "node l.js" } }), "other/package.json": "{}",
+  });
+  for (const name of ["cargo", "go", "dotnet", "npm"]) placeholder(tools, name);
+  const away = path.join(path.dirname(root), path.basename(root) + " elsewhere");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  /** @type {[string, string[], string][]} */
+  const repeats = [
+    ["cargo", ["test"], "crate"], ["cargo", ["test", "--release", "-q", "--workspace", "--all-features", "--locked"], "crate"],
+    ["cargo", ["test", "-p", "core", "--features", "a,b/c", "-j4", "--test=api", "name_filter"], "crate"],
+    ["cargo", ["test", "--", "--nocapture", "--test-threads=1", "../anything"], "crate"], ["cargo", ["check", "--all-targets"], "crate"],
+    ["cargo", ["clippy", "--all-targets", "--", "-D", "warnings", "-Wclippy::pedantic", "--allow=dead_code"], "crate"],
+    ["cargo", ["build", "-r", "--message-format", "short"], "crate"],
+    ["go", ["test", "./..."], "gomod"], ["go", ["test", "-v", "-race", "-count=1", "-run", "TestX", "./pkg"], "gomod"],
+    ["go", ["vet", "./..."], "gomod"], ["go", ["test", "./...", "-args", "-update", "../x"], "gomod"],
+    ["dotnet", ["test"], "app"], ["dotnet", ["test", "App.sln", "-c", "Release", "--no-restore", "--filter", "Name~X"], "app"],
+    ["dotnet", ["build", "App.csproj", "--configuration=Debug", "-v", "q", "--nologo"], "app"],
+    ["npm", ["test"], ""], ["npm", ["test", "--", "--watch=false", "--prefix=x"], ""], ["npm", ["run", "lint", "--silent"], ""],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
+  /** @type {[string, string[], string][]} */
+  const asks = [
+    ["cargo", ["test", "--config", away + "/evil.toml"], "crate"], ["cargo", ["test", "--config=cfg/extra.toml"], "crate"],
+    ["cargo", ["test", "--config", "build.rustc-wrapper='w.exe'"], "crate"], ["cargo", ["test", "--manifest-path", "sub/Cargo.toml"], "crate"],
+    ["cargo", ["test", "--manifest-path=" + away + "/Cargo.toml"], "crate"], ["cargo", ["test", "-Zunstable-options", "-C", "sub"], "crate"],
+    ["cargo", ["test", "-C../elsewhere"], "crate"], ["cargo", ["test", "--target", "x.json"], "crate"],
+    ["cargo", ["test", "--target-dir", away], "crate"], ["cargo", ["build", "--", "x"], "crate"],
+    ["cargo", ["clippy", "--", "--extern", "m=x.dll"], "crate"], ["cargo", ["clippy", "--", "-Clinker=x.exe"], "crate"],
+    ["go", ["test", "-C", away, "./..."], "gomod"], ["go", ["test", "-modfile=" + away + "/go.mod", "./..."], "gomod"],
+    ["go", ["test", "-exec", "x.exe", "./..."], "gomod"], ["go", ["test", "-toolexec=x", "./..."], "gomod"],
+    ["go", ["test", away + "/..."], "gomod"], ["go", ["test", "-overlay", "o.json", "./..."], "gomod"],
+    ["go", ["vet", "-vettool=x", "./..."], "gomod"],
+    ["dotnet", ["test", "sub"], "app"], ["dotnet", ["test", away + "/X.csproj"], "app"], ["dotnet", ["build", "-p:Imp=x.targets"], "app"],
+    ["dotnet", ["build", "/p:Imp=x.targets"], "app"], ["dotnet", ["build", "@x.rsp"], "app"], ["dotnet", ["test", "--settings", "s.runsettings"], "app"],
+    ["dotnet", ["test", "--", "RunConfiguration.TestAdaptersPaths=x"], "app"], ["dotnet", ["test", "--logger", "x"], "app"],
+    ["npm", ["test", "--prefix", "other"], ""], ["npm", ["test", "--prefix=" + away], ""], ["npm", ["test", "-C", "other"], ""],
+    ["npm", ["run", "lint", "--userconfig", away + "/.npmrc"], ""], ["npm", ["test", "--script-shell=x.exe"], ""],
+    ["npm", ["test", "-w", "other"], ""], ["npm", ["test", "--workspaces"], ""],
+  ];
+  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
 });
 
 test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {
