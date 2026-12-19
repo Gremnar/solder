@@ -36,12 +36,22 @@ test("The tests' and the release check's standalone Node.js are one pinned 24.x,
   assert.equal(step(tests, "node24", name), step(market, "check", name));
   assert.match(step(tests, "node24", name), /if \[ "\$digest" != "\$NODE_SHA256" \]/);
   // The node24 job fails on the skip reason the standalone-runtime tests give.
+  const run = step(tests, "node24", "Tests, with none skipped for want of a standalone Node.js");
+  const failOn = /^if grep -E '([^']+)' tap\.txt > \/dev\/null; then$/m.exec(run)?.[1] ?? "";
+  const skipLine = new RegExp(failOn); // the ERE is the same in JavaScript
   const skip = /skip: !\w+ && "(Needs a standalone Node\.js[^"]*)"/;
   for (const file of ["test-runner.test.js", "run-scope.test.js", "command-runner.test.js"]) {
     const reason = skip.exec(fs.readFileSync(path.join(__dirname, "..", "test", file), "utf8"))?.[1] ?? "";
     assert.ok(reason.startsWith("Needs a standalone Node.js"), file);
+    assert.match(`ok 12 - runs a named test # SKIP ${reason}`, skipLine, file);
+    assert.match(`    ok 3 - in a suite # SKIP ${reason}`, skipLine, file);
+    // Only a result line's directive counts: a # in a test's output or name is written \#.
+    assert.doesNotMatch(`# \\# SKIP ${reason}`, skipLine, file);
+    assert.doesNotMatch(`ok 4 - a name with \\# SKIP ${reason} in it`, skipLine, file);
   }
-  assert.match(step(tests, "node24", "Tests, with none skipped for want of a standalone Node.js"), /# SKIP Needs a standalone Node\\\.js/);
+  // With tap.txt missing, empty or cut short, there would be no skips to see: that fails first.
+  const guard = /^if ! test -s tap\.txt \|\| ! grep -qE '\^# tests \[1-9\]\[0-9\]\*\$' tap\.txt; then\n {2}echo "::error::[^\n]+"\n {2}exit 1\nfi$/m.exec(run);
+  assert.ok(guard && guard.index < run.indexOf(failOn), "tap.txt is checked before its skips are read");
 });
 
 test("Workflow tokens stay out of .git/config, GITHUB_ENV and command lines; every media script is syntax-checked", () => {

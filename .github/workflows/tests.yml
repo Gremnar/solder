@@ -107,9 +107,14 @@ jobs:
           if [ "$version" != "v$NODE_VERSION" ]; then echo "::error::node on PATH is $version, not the checked v$NODE_VERSION."; exit 1; fi
           node --test --test-timeout=60000 --test-reporter=tap --test-reporter-destination=stdout \
             --test-reporter=tap --test-reporter-destination=tap.txt
+          if ! test -s tap.txt || ! grep -qE '^# tests [1-9][0-9]*$' tap.txt; then
+            echo "::error::tap.txt is missing, empty or has no test count: the skips can't be checked."
+            exit 1
+          fi
+          # A skip is a result line's " # SKIP" (a # in a test's name or output is written \#).
           # Other skips (POSIX-only signals, VS Code's own ripgrep) are listed, not failed.
-          grep -E '^ *ok [0-9]+ .*# SKIP' tap.txt || true
-          if grep -E '# SKIP Needs a standalone Node\.js' tap.txt > /dev/null; then
+          grep -E '^ *ok [0-9]+ - .* # SKIP' tap.txt || true
+          if grep -E '^ *ok [0-9]+ - .* # SKIP Needs a standalone Node\.js' tap.txt > /dev/null; then
             echo "::error::Tests skipped for want of a standalone Node.js on v$NODE_VERSION: the runtime check is wrong or the job's Node isn't standalone."
             exit 1
           fi
