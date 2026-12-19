@@ -261,6 +261,35 @@ test("An older tag's package has only its dates relaxed: method, flags, made-by,
   }
 });
 
+test("The manifest's identity is read strictly: one Identity element, no comments, each attribute once", (t) => {
+  const r = release(t);
+  const members = readZip(fs.readFileSync(r.vsix()));
+  const text = members.find((m) => m.name === "extension.vsixmanifest")?.data.toString("utf8") || "";
+  const identity = /<Identity [^>]*\/>/.exec(text)?.[0] || "";
+  assert.ok(identity);
+  for (const variant of [
+    text.replace(identity, `<!-- ${identity} -->\n    ${identity.replace('Id="solder"', 'Id="other"')}`),
+    text.replace(identity, `${identity}\n    ${identity.replace('Id="solder"', 'Id="other"')}`),
+    text.replace('Publisher="gremnar"', 'Publisher="gremnar" Publisher="other"'),
+  ]) {
+    fs.writeFileSync(r.vsix(), zipOf(members.map((m) => m.name === "extension.vsixmanifest" ? { ...m, data: Buffer.from(variant) } : m)));
+    fails(r.check(), /extension\.vsixmanifest must have one plain Identity element/);
+  }
+});
+
+test("package.json and the manifest are read as strict UTF-8", (t) => {
+  const r = release(t);
+  const members = readZip(fs.readFileSync(r.vsix()));
+  for (const name of ["extension/package.json", "extension.vsixmanifest"]) {
+    const data = members.find((m) => m.name === name)?.data || Buffer.alloc(0);
+    const at = data.indexOf("Solder");
+    assert.ok(at > 0);
+    const broken = Buffer.concat([data.subarray(0, at), Buffer.from([0xff]), data.subarray(at)]);
+    fs.writeFileSync(r.vsix(), zipOf(members.map((m) => m.name === name ? { ...m, data: broken } : m)));
+    fails(r.check(), name === "extension/package.json" ? /no readable extension\/package\.json/ : /extension\.vsixmanifest isn't UTF-8/);
+  }
+});
+
 test("A checked tag needs the same member order and zip header fields; only the compressed bytes may differ", (t) => {
   const r = release(t);
   const members = readZip(fs.readFileSync(r.vsix()));

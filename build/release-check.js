@@ -146,7 +146,12 @@ function readZip(buf) {
  * @param {Member[]} members @param {string} version @param {string[]} problems
  */
 function checkIdentity(members, version, problems) {
-  const get = (/** @type {string} */ name) => members.find((m) => m.name === name)?.data.toString("utf8");
+  // Strict UTF-8, BOM kept: invalid bytes aren't turned into U+FFFD and read on.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const get = (/** @type {string} */ name) => {
+    const data = members.find((m) => m.name === name)?.data;
+    try { return data && decoder.decode(data); } catch { return null; }
+  };
   const want = `${PUBLISHER}.${NAME} ${version}`;
   let pkg;
   try { pkg = JSON.parse(get("extension/package.json") ?? ""); } catch { pkg = null; }
@@ -154,11 +159,20 @@ function checkIdentity(members, version, problems) {
   else if (`${pkg.publisher}.${pkg.name} ${pkg.version}` !== want) {
     problems.push(`The .vsix's extension/package.json is ${pkg.publisher}.${pkg.name} ${pkg.version}, not ${want}.`);
   }
-  const identity = /<Identity\s([^>]*)\/>/.exec(get("extension.vsixmanifest") ?? "")?.[1] ?? "";
-  const attr = (/** @type {string} */ key) => new RegExp(`\\b${key}="([^"]*)"`).exec(identity)?.[1];
-  if (!identity) problems.push("The .vsix's extension.vsixmanifest has no Identity.");
-  else if (`${attr("Publisher")}.${attr("Id")} ${attr("Version")}` !== want) {
-    problems.push(`The .vsix's extension.vsixmanifest is ${attr("Publisher")}.${attr("Id")} ${attr("Version")}, not ${want}.`);
+  // Read as an XML reader would see it, or refused: one self-closing Identity, no comment or CDATA that could hide
+  // another, and each attribute once in name="value" form.
+  const text = get("extension.vsixmanifest");
+  if (text === null) { problems.push("The .vsix's extension.vsixmanifest isn't UTF-8."); return; }
+  const manifest = text ?? "";
+  const elements = manifest.match(/<Identity\b[^>]*>/g) || [];
+  const plain = elements.length === 1 && !/<!--|<!\[CDATA\[/.test(manifest) ? /^<Identity((?:\s+[A-Za-z][\w.:-]*="[^"<&]*")*)\s*\/>$/.exec(elements[0]) : null;
+  /** @type {Record<string, string>} */
+  const attrs = {};
+  const unique = !!plain && [...plain[1].matchAll(/([\w.:-]+)="([^"]*)"/g)].every(([, key, value]) => !(key in attrs) && (attrs[key] = value, true));
+  if (!unique) {
+    problems.push(`The .vsix's extension.vsixmanifest must have one plain Identity element (found ${elements.length} Identity element(s)${/<!--|<!\[CDATA\[/.test(manifest) ? " and a comment or CDATA" : ""}).`);
+  } else if (`${attrs.Publisher}.${attrs.Id} ${attrs.Version}` !== want) {
+    problems.push(`The .vsix's extension.vsixmanifest is ${attrs.Publisher}.${attrs.Id} ${attrs.Version}, not ${want}.`);
   }
 }
 
