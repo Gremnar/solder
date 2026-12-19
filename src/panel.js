@@ -3473,7 +3473,8 @@ class SolderPanel {
     const sameChat = message.chatId === this.chat.id;
     if (sameChat && this.syncChat(true) === "gone") message.restoreTarget = this.chat.id;
     if (!sameChat) message.restoreTarget = this.recoverOffscreen(message.chatId);
-    const waiting = [...(this.draftReplies?.values() || [])].filter(reply => reply.chatId === message.chatId);
+    // Held for the chat whose box the returned text goes to: a moved draft's new chat, though its receipt names the old one.
+    const waiting = [...(this.draftReplies?.values() || [])].filter(reply => (reply.target || reply.chatId) === message.chatId);
     const pendingEdit = waiting.length > 0;
     if (sameChat && this.chat.id === message.chatId && this.view && this.view.visible !== false &&
         !this.editing?.has(message.chatId) && !pendingEdit &&

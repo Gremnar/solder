@@ -367,3 +367,45 @@ for (const [name, before, chip, after, kept] of /** @type {[string, number[], st
   else if (kept) assert.doesNotMatch(context, /let sum/, "the selection stays out");
   else assert.match(context, after[0] ? /```javascript\ntotal\n```/ : /```javascript\nsum =\n```/, "a new selection's chip is on, as always");
 });
+
+for (const lost of ["delivery", "acknowledgement"]) test(`a chat deleted elsewhere: the new chat's Send waits for the draft it takes over, with its first ${lost} late`, async t => {
+  const { panel, peer, chat, ask, submit } = await open(t);
+  panel.unreadChats = new Map();
+  panel.awayDone = [];
+  panel.attachments[0].name = "Pasted";
+  const ui = composer(panel);
+  panel.deliverDraftReply({ type: "editText", chatId: chat.id, text: "include earlier text" });
+  await ui.flush();
+  assert.equal(panel.draftReplies.size, 0);
+  const post = panel.view.webview.postMessage;
+  let dropped = 0;
+  panel.view.webview.postMessage = (/** @type {any} */ m) => {
+    if (lost === "delivery" && m.type === "moveDraft" && !dropped++) return false;
+    return post(m);
+  };
+  // Deleted in another window: the draft and the paste move to a new chat, and the receipt still names the old one.
+  assert.ok(peer.remove(chat.id));
+  assert.equal(panel.syncChat(), "gone");
+  const target = panel.chat.id;
+  assert.notEqual(target, chat.id);
+  panel.post();
+  if (lost === "delivery") await ui.flush();
+  const [move] = panel.draftReplies.values();
+  assert.equal(move.type, "moveDraft");
+  assert.equal(move.chatId, chat.id);
+  assert.equal(move.target, target);
+  // Typed and sent in the new chat, without passing the webview's messages on.
+  ui.input.value += (ui.input.value ? " " : "") + "new text";
+  ui.input.emit("input");
+  await submit(ui.click());
+  assert.equal(ask.mock.callCount(), 0, "nothing goes before the returned text is in the box");
+  await ui.flush();
+  assert.equal(panel.draftReplies.size, 0, "the receipt is settled by the old chat's name");
+  await submit(ui.click());
+  assert.equal(ask.mock.callCount(), 1);
+  const [, text, extra] = ask.mock.calls[0].arguments;
+  // Each once. After a late delivery the returned text follows what was typed, as when an Edit's text arrives late.
+  assert.equal(text.split("include earlier text").length, 2, "the returned text goes once");
+  assert.equal(text.split("new text").length, 2, "what was typed goes once");
+  assert.match(extra.context, /current attachment/);
+});
