@@ -754,6 +754,41 @@ test("Run stamps the files dotnet reads from a named project's or solution's fol
   }
 });
 
+test("Run stamps MSBuild.rsp, every project file MSBuild picks up and a project's .user file, from the run folder and a named project's folder up, in any case", t => {
+  const { root, tools, context } = fixture(t, { "app/App.csproj": "", "sub/Sub.csproj": "" });
+  placeholder(tools, "dotnet");
+  const plan = (/** @type {string[]} */ args, cwd = "app") => commandPlan(context, { program: "dotnet", args, cwd });
+  // The third recheck's ordinary commands, and a project with none of these files: each repeats.
+  /** @type {[string[], string, string[]][]} */
+  const cases = [
+    // MSBuild reads MSBuild.rsp beside the project as more of its command line, and imports App.csproj.user. With no
+    // project named, it builds whichever file in the folder has an extension ending in "proj", or a solution or a
+    // solution filter.
+    [["build", "--no-restore"], "app", ["app/MSBuild.rsp", "app/App.csproj.user", "app/dirs.proj", "app/app.esproj", "app/db.sqlproj",
+      "app/native.vcxproj", "app/app.msbuildproj", "app/x.v2proj", "app/x.my-proj", "app/App.slnf", "app/dirs.proj.user", "msbuild.rsp"]],
+    [["test", "--no-restore"], "app", ["app/MSBUILD.RSP", "app/APP.CSPROJ.USER", "app/Build.PROJ"]],
+    [["build", "sub/Sub.csproj", "--no-restore"], "", ["sub/MSBuild.rsp", "sub/Sub.csproj.user", "sub/dirs.proj", "MSBuild.rsp"]],
+  ];
+  for (const [args, cwd, names] of cases) {
+    assert.equal(plan(args, cwd)?.repeatable, true, args.join(" "));
+    for (const name of names) {
+      for (const value of ["<Project />", "<Project>\n</Project>"]) {
+        const before = plan(args, cwd);
+        assert.equal(before?.repeatable, true, name);
+        fs.writeFileSync(path.join(root, name), value);
+        assert.notEqual(plan(args, cwd)?.stamp, before.stamp, args.join(" ") + ": " + name);
+      }
+      fs.rmSync(path.join(root, name));
+    }
+  }
+  // Names MSBuild doesn't pick up change nothing.
+  for (const name of ["app/x.projx", "app/x.proj2", "app/App.csproj.bak", "app/notes.txt"]) {
+    const before = plan(["build", "--no-restore"]);
+    fs.writeFileSync(path.join(root, name), "x");
+    assert.equal(plan(["build", "--no-restore"])?.stamp, before?.stamp, name);
+  }
+});
+
 test("Run stamps include conftest along each named pytest file, node and folder", t => {
   const { root, tools, context } = fixture(t, { "pytest.ini": "", "a/b/test_x.py": "", "c/test_y.py": "", "d/test_z.py": "" });
   placeholder(tools, "python");
