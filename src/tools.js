@@ -3915,13 +3915,30 @@ function networkLink(full, folders) {
       if (!st) return false;
       if (!st.isSymbolicLink()) continue;
       let target;
-      try { target = path.resolve(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
-      if (++hops > 40 || (isNetwork(target) && !shares.some((share) => within(target, share)))) return true;
+      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
+      if (target === "") return false;
+      if (++hops > 40 || target === null || (isNetwork(target) && !shares.some((share) => within(target, share)))) return true;
       next = path.join(target, ...parts.slice(i + 1));
     }
     if (!next) return false;
     at = next;
   }
+}
+
+/**
+ * Where a link's text leads from its folder, with Windows' namespace prefixes read: \??\UNC\, \\?\UNC\ and \\.\UNC\ start
+ * network paths (given back as \\server\share), and before a drive letter they start local paths. "" for a volume of
+ * this PC (\\?\Volume{…}\), which only its real path can follow; null for any other namespace path (a device, the
+ * network redirector's), where it leads can't be told. @param {string} from @param {string} text
+ * @returns {string | null}
+ */
+function linkTarget(from, text) {
+  const named = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(text);
+  if (!named) return path.resolve(from, text);
+  const rest = named[1];
+  if (/^UNC\\/i.test(rest)) return "\\\\" + rest.slice(4);
+  if (/^[a-z]:\\/i.test(rest)) return path.resolve(rest);
+  return /^Volume\{[0-9a-f-]+\}(?:\\|$)/i.test(rest) ? "" : null;
 }
 
 /**

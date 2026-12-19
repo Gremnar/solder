@@ -1002,3 +1002,25 @@ test("resolve refuses a link to a mapped drive's network path but keeps that dri
   assert.equal(tools.resolve("Q:\\specs\\a.txt").inside, false);
   assert.throws(() => tools.resolve("data/a.txt"), /Network paths/);
 });
+
+test("resolve reads Windows' namespace prefixes in a link's target: NT network paths refused, local drives and volumes kept", { skip: process.platform !== "win32" }, t => {
+  const ws = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-links-")));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const tools = pathTools(ws);
+  fs.mkdirSync(path.join(ws, "sub"));
+  // What each link's reparse data could say. The junctions themselves lead back into the workspace.
+  /** @type {Record<string, string>} */
+  const said = {
+    "nt-unc": "\\??\\UNC\\server\\share", "long-unc": "\\\\?\\UNC\\server\\share", "device-unc": "\\\\.\\UNC\\server\\share",
+    "redirector": "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share",
+    "long-local": "\\\\?\\" + path.join(ws, "sub"), "nt-local": "\\??\\" + path.join(ws, "sub"),
+    "volume": "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\",
+  };
+  for (const name of Object.keys(said)) fs.symlinkSync(ws, path.join(ws, name), "junction");
+  const read = fs.readlinkSync;
+  t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) => said[path.relative(ws, p)] ?? read(p));
+  const calls = noServer(t);
+  for (const name of ["nt-unc", "long-unc", "device-unc", "redirector"]) assert.throws(() => tools.resolve(name + "/x.txt"), /Network paths/, name);
+  assert.equal(calls.mock.callCount(), 0, "refused before anything follows a link");
+  for (const name of ["long-local", "nt-local", "volume"]) assert.equal(tools.resolve(name + "/x.txt").inside, true, name);
+});
