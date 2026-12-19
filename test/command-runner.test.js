@@ -824,6 +824,8 @@ test("F2: cargo, go, dotnet and npm checks repeat only with options that name no
     ["cargo", ["test", "-C../elsewhere"], "crate"], ["cargo", ["test", "--target", "x.json"], "crate"],
     ["cargo", ["test", "--target-dir", away], "crate"], ["cargo", ["build", "--", "x"], "crate"],
     ["cargo", ["clippy", "--", "--extern", "m=x.dll"], "crate"], ["cargo", ["clippy", "--", "-Clinker=x.exe"], "crate"],
+    // A word after clippy's "--" that no lint level takes is a file the compiler reads.
+    ["cargo", ["clippy", "--", "-D", "warnings", "x.rs"], "crate"], ["cargo", ["clippy", "--", away + "/x.rs"], "crate"],
     ["go", ["test", "-C", away, "./..."], "gomod"], ["go", ["test", "-modfile=" + away + "/go.mod", "./..."], "gomod"],
     ["go", ["test", "-exec", "x.exe", "./..."], "gomod"], ["go", ["test", "-toolexec=x", "./..."], "gomod"],
     ["go", ["test", away + "/..."], "gomod"], ["go", ["test", "-overlay", "o.json", "./..."], "gomod"],
