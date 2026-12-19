@@ -968,6 +968,52 @@ test("F2: a valued option's value is a plain name or number, written after = or 
   assert.notEqual(plan("npm", ["test", "--", "tests/a.test.js"])?.stamp, before?.stamp);
 });
 
+test("F2: a remembered go check names local packages whose folders, and all below a /..., stay inside the working folder", t => {
+  const { root, tools, context } = fixture(t, { "gomod/go.mod": "", "gomod/pkg/a.go": "", "gomod/pkg/deep/b.go": "", "gomod/main_test.go": "" });
+  placeholder(tools, "go");
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "a.go"), "");
+  const plan = (/** @type {string[]} */ args, cwd = "gomod") => commandPlan(context, { program: "go", args, cwd });
+  for (const args of [["test", "./..."], ["test", "./pkg/..."], ["vet", "./pkg"], ["build", ".", "./pkg/deep"], ["test", "main_test.go"]]) {
+    assert.equal(plan(args)?.repeatable, true, args.join(" "));
+  }
+  // The recheck's lines: a junction to a folder outside, reached by a pattern. go 1.23 and later on Windows walks into
+  // junctions below a /..., so one anywhere there asks too, but not where go never looks.
+  fs.symlinkSync(out, path.join(root, "gomod", "link"), "junction");
+  fs.symlinkSync(out, path.join(root, "gomod", "pkg", "_skipped"), "junction");
+  fs.symlinkSync(out, path.join(root, "gomod", "pkg", "testdata"), "junction");
+  for (const args of [["test", "./link/..."], ["build", "./link/..."], ["vet", "./link/..."], ["test", "./link"], ["test", "./..."],
+    ["test", ".\\link\\..."], ["test", "./link/a.go"], ["test", path.join(root, "gomod", "link", "...")]]) {
+    const before = plan(args);
+    assert.equal(before?.repeatable, false, args.join(" "));
+    fs.writeFileSync(path.join(out, "a.go"), "package outside\n");
+    assert.equal(plan(args)?.repeatable, false, args.join(" "));
+  }
+  for (const args of [["test", "./pkg/..."], ["test", "./pkg"], ["test", path.join(root, "gomod", "pkg", "...")]]) {
+    assert.equal(plan(args)?.repeatable, true, args.join(" "));
+  }
+  // Import paths that aren't local are found through the module, GOPATH or GOROOT; a ... anywhere but as a whole last
+  // part matches names nothing here lists.
+  for (const args of [["test", "fmt"], ["test", "all"], ["test", "std"], ["test", "example.invalid/x/..."], ["test", "..."],
+    ["test", "./pk..."], ["test", "./pkg/.../deep"], ["test", "@x"], ["test", "pkg"]]) assert.equal(plan(args)?.repeatable, false, args.join(" "));
+  // A link anywhere below a /... asks, and so does a folder too big to read through.
+  fs.rmSync(path.join(root, "gomod", "link"));
+  fs.symlinkSync(out, path.join(root, "gomod", "pkg", "deep", "inner"), "junction");
+  assert.equal(plan(["test", "./pkg/..."])?.repeatable, false);
+  assert.equal(plan(["test", "./pkg"])?.repeatable, true);
+  fs.rmSync(path.join(root, "gomod", "pkg", "deep", "inner"));
+  assert.equal(plan(["test", "./pkg/..."])?.repeatable, true);
+  const many = path.join(root, "gomod", "many"), list = fs.readdirSync;
+  fs.mkdirSync(many);
+  const file = { isDirectory: () => false, isFile: () => true };
+  t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => dir === many
+    ? Array.from({ length: 20001 }, (_, i) => ({ ...file, name: i + ".txt" })) : list(dir, options));
+  assert.equal(plan(["test", "./..."])?.repeatable, false);
+  assert.equal(plan(["test", "./pkg/..."])?.repeatable, true);
+});
+
 test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {
   const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/test_a.py": "" });
   placeholder(tools, "python");

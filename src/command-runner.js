@@ -102,6 +102,8 @@ const VERBS = new Map([
   ["pytest", /^/],
 ]);
 const CHECK = /^(?:test|lint|build|check|typecheck|compile|verify)(?:[:._-][\w:.-]*)?$/;
+/** How many files and folders a remembered go check's "/..." may read through before it asks instead. */
+const GO_BUDGET = 20000;
 
 const INDENT = String.raw`(?:[ \t]|\x1b\[[0-9;]{0,16}m){0,80}`;
 /** The start of the first line that begins, after indentation and colour, in one of the first ways or holds one of
@@ -452,11 +454,34 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const optional = (/** @type {string} */ file) => {
       if (fs.lstatSync(file, { throwIfNoEntry: false }) && !saved(file)) listed = false;
     };
-    // A path that leads out of the working folder, as written or once its links are followed.
-    const leaves = (/** @type {string} */ text) => {
-      const file = path.resolve(run, text.split("::", 1)[0]);
-      if (!under(file, root)) return true;
-      try { return !!fs.statSync(file, { throwIfNoEntry: false }) && !under(fs.realpathSync.native(file), root); } catch { return false; }
+    // go's packages, named by a local path (".", "..", "./…", "../…") or a full one, perhaps ending in "/..." for every
+    // package below it. Their folder must be inside the working folder once links are followed, through its nearest
+    // existing folder, and nothing go reads there or below a "/..." may be a link or anything odd: go 1.23 and later on
+    // Windows walks into junctions. Names go skips (".x", "_x", testdata) don't count. An import path that isn't local
+    // (`fmt`, `all`, `example.com/x`) is found through the module, GOPATH or GOROOT, outside the working folder, and a
+    // "..." anywhere but as a whole last part matches names nothing here lists. Too much to read, or any error, asks.
+    const goPackages = (/** @type {string} */ word) => {
+      try {
+        const slashed = win ? word.replace(/\\/g, "/") : word;
+        if (!/^\.\.?(?:\/|$)/.test(slashed) && !path.isAbsolute(word)) return false;
+        const all = /(?:^|\/)\.\.\.$/.test(slashed), fixed = all ? slashed.slice(0, -3) || "." : slashed;
+        const dir = path.resolve(run, fixed);
+        if (fixed.includes("...") || !under(dir, root) || !under(nearestReal(dir), root)) return false;
+        const stat = fs.statSync(dir, { throwIfNoEntry: false });
+        if (!stat) return true;
+        if (!stat.isDirectory()) return false;
+        const dirs = [dir];
+        for (let at = 0, budget = GO_BUDGET; at < dirs.length; at++) {
+          const entries = fs.readdirSync(dirs[at], { withFileTypes: true });
+          if ((budget -= entries.length) < 0) return false;
+          for (const entry of entries) {
+            if (/^[._]|^testdata$/.test(entry.name)) continue;
+            if (entry.isDirectory()) { if (all) dirs.push(path.join(dirs[at], entry.name)); }
+            else if (!entry.isFile()) return false;
+          }
+        }
+        return true;
+      } catch { return false; }
     };
     // Every manifest is stamped even once the command can't repeat: the approval card's plan must still match at the
     // start. Only a folder too big to list ends the walk.
@@ -537,7 +562,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
           break;
         }
         if (!word.startsWith("-")) {
-          if (set === LINT_OPTIONS || set === LIBTEST_OPTIONS || kind === "cargo" || (kind === "go" ? leaves(word) : !target(word))) listed = false;
+          if (set === LINT_OPTIONS || set === LIBTEST_OPTIONS || kind === "cargo"
+            || !(kind === "go" && !/\.go$/i.test(word) ? goPackages(word) : target(word))) listed = false;
           continue;
         }
         const assigned = /^(-[^=]+)=([^]*)$/.exec(word);
