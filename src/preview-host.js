@@ -15,7 +15,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { digest, sameLocalPath } = require("./visual.js");
-const { within } = require("./tools.js");
+const { within, realPath } = require("./tools.js");
 const {
   MAX_PREVIEW_ERRORS,
   isPreviewablePath,
@@ -45,7 +45,7 @@ class PreviewHost {
     this._panel = null;
     /** @type {import("./visual-preview.js").VisualPreview | null} */
     this.visual = null;
-    /** @type {{full: string, shown: string, dir: string, kind: "html" | "svg" | "md", roots: string[], snippet?: string, errors: any[], token: string, cleanTimer: any} | null} */
+    /** @type {{full: string, shown: string, dir: string, kind: "html" | "svg" | "md", scripts: boolean, roots: string[], snippet?: string, errors: any[], token: string, cleanTimer: any} | null} */
     this._current = null;
     this.renderedHash = "";
     /** Lowercased full paths whose preview tab the user explicitly closed (muted for auto-open this session). @type {Set<string>} */
@@ -88,11 +88,30 @@ class PreviewHost {
     return this._current?.full || "";
   }
 
+  /** Scripts run only for HTML in a trusted workspace; SVG, Markdown, and untrusted workspaces stay static. @param {"html" | "svg" | "md"} kind */
+  _scriptsAllowed(kind) {
+    return kind === "html" && !!vscode.workspace.isTrusted;
+  }
+
+  /** Allowed root folders for previewed files (caller-supplied roots, or workspace folders when omitted). @param {string[]} roots */
+  _allowedRoots(roots) {
+    const list = Array.isArray(roots) && roots.length
+      ? roots
+      : (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+    return list.filter(Boolean);
+  }
+
+  /** @param {string} full @param {string[]} roots */
+  _withinRoots(full, roots) {
+    const realFull = realPath(full);
+    return roots.some((root) => within(full, root) && within(realFull, realPath(root)));
+  }
+
   /** Read only on an explicit editor-title action. A page can influence the text, never the path or action.
    * @returns {Promise<{text: string, current: () => boolean} | null>} */
   async selection() {
     const panel = this._panel, target = this._current;
-    if (!panel?.visible || !target?.full || this.visual || target.kind === "md") return null;
+    if (!panel?.visible || !target?.full || this.visual || target.kind === "md" || !target.scripts) return null;
     const token = target.token, id = crypto.randomBytes(24).toString("hex");
     const current = () => panel === this._panel && this._current === target && token === target.token;
     return new Promise(resolve => {
@@ -143,6 +162,8 @@ class PreviewHost {
     const kind = previewKind(fullPath);
     if (!kind) return false;
     const full = path.resolve(fullPath);
+    const allowedRoots = this._allowedRoots(roots);
+    if (!allowedRoots.length || !this._withinRoots(full, allowedRoots)) return false;
     const key = full.toLowerCase();
     if (auto && this._dismissed.has(key)) return false;
     if (!auto) this._dismissed.delete(key);
@@ -159,7 +180,7 @@ class PreviewHost {
     const dir = path.dirname(full);
     const validRoots = [];
     const seen = new Set();
-    for (const candidate of [dir, ...(roots || [])]) {
+    for (const candidate of allowedRoots) {
       if (!candidate) continue;
       const resolved = path.resolve(candidate);
       const rkey = resolved.toLowerCase();
@@ -168,6 +189,7 @@ class PreviewHost {
       seen.add(rkey);
       validRoots.push(resolved);
     }
+    if (!validRoots.length) return false;
     if (this._disposed || seq !== this._openSeq) return false;
 
     await this.browserCapabilities();
@@ -181,13 +203,15 @@ class PreviewHost {
     if (prev && prev.full && prev.full.toLowerCase() !== key) {
       this.onClean({ full: prev.full, shown: prev.shown });
     }
-    const panel = this._ensurePanel(validRoots, focus, kind !== "md");
+    const allowScripts = this._scriptsAllowed(kind);
+    const panel = this._ensurePanel(validRoots, focus, allowScripts);
     const token = String(++this._reloadSeq);
     this._current = {
       full,
       shown: shown || path.basename(full),
       dir,
       kind,
+      scripts: allowScripts,
       roots: validRoots,
       errors: [],
       token,
@@ -222,10 +246,11 @@ class PreviewHost {
     this._reloadTimer = null;
     this._clearCleanTimer();
     if (prev) this.onClean({ full: prev.full, shown: prev.shown });
-    const panel = this._ensurePanel([], true, kind !== "md");
+    const allowScripts = this._scriptsAllowed(kind);
+    const panel = this._ensurePanel([], true, allowScripts);
     const token = String(++this._reloadSeq);
     const shown = label || (kind === "svg" ? "SVG snippet" : kind === "md" ? "Markdown snippet" : "HTML snippet");
-    this._current = { full: "", shown, dir: "", kind, roots: [], snippet: text, errors: [], token, cleanTimer: null };
+    this._current = { full: "", shown, dir: "", kind, scripts: allowScripts, roots: [], snippet: text, errors: [], token, cleanTimer: null };
     this._setContext("solder.previewHasFile", false);
     this._setContext("solder.previewCanOpenBrowser", false);
     this._setContext("solder.previewHasErrors", false);
@@ -298,6 +323,11 @@ class PreviewHost {
     this._clearCleanTimer();
     target.errors = [];
     target.token = String(++this._reloadSeq);
+    const allowScripts = this._scriptsAllowed(target.kind);
+    if (target.scripts !== allowScripts) {
+      target.scripts = allowScripts;
+      this._panel.webview.options = { enableScripts: allowScripts, localResourceRoots: target.roots.map((d) => vscode.Uri.file(d)) };
+    }
     this._setContext("solder.previewHasErrors", false);
     this._render(this._panel, source);
     return true;
@@ -367,7 +397,7 @@ class PreviewHost {
     this.visual = visual;
     const { full, shown } = visual;
     this._current = { full, shown, dir: path.dirname(full), roots: [], kind: /\.svg$/i.test(full) ? "svg" : "html",
-      errors: [], token: String(++this._reloadSeq), cleanTimer: null };
+      scripts: false, errors: [], token: String(++this._reloadSeq), cleanTimer: null };
     this._setContext("solder.previewHasFile", true);
     this._setContext("solder.previewCanOpenBrowser", false);
     this._setContext("solder.previewHasErrors", false);
@@ -432,6 +462,7 @@ class PreviewHost {
       baseHref,
       cspSource: panel.webview.cspSource,
       reloadToken: this._current.token,
+      allowScripts: this._current.scripts,
     });
   }
 

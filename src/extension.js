@@ -10,6 +10,7 @@ const { config: solderSettings, policy, modelAllowed, MODEL_FILTER_BROKEN } = re
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { laneOf, probeTools, withAssist } = require("./lanes.js");
 const { SolderPanel, KEY } = require("./panel.js");
+const { isPreviewablePath } = require("./preview.js");
 const os = require("node:os");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -131,8 +132,9 @@ async function activate(context) {
       const target = uri?.scheme === "file" ? uri : vscode.window.activeTextEditor?.document?.uri?.scheme === "file"
         ? vscode.window.activeTextEditor.document.uri : null;
       if (!target) { vscode.window.showInformationMessage("Open an HTML, SVG, or Markdown file first to preview it in Solder."); return; }
+      if (!isPreviewablePath(target.fsPath)) { vscode.window.showInformationMessage("Solder Live Preview supports .html, .htm, .svg, and .md files."); return; }
       const ok = await panel.openPreviewFile(target.fsPath, { focus: true });
-      if (!ok) vscode.window.showInformationMessage("Solder Live Preview supports .html, .htm, .svg, and .md files.");
+      if (!ok) vscode.window.showWarningMessage("Solder only previews files inside the workspace or scratch folder.");
     }),
     vscode.commands.registerCommand("solder.preview.reload", () => { panel.preview.reload(); }),
     vscode.commands.registerCommand("solder.preview.selection", () => panel.addPreviewSelection()),

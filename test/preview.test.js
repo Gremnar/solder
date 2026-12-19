@@ -276,3 +276,225 @@ test("Markdown preview: auto-open exclusions, GFM rendering, strict XSS escaping
   assert.match(page, /<base href="https:\/\/file\+\.vscode-resource\.vscode-cdn\.net\/c%3A\/work\/">/);
   assert.match(page, /<main class="md-doc"><h1 id="hello">Hello<\/h1><\/main>/);
 });
+
+test("H6: preview CSP includes form-action/base-uri, strips external <base>, disables scripts for SVG and untrusted workspaces, and scopes preview files", async () => {
+  const cspSrc = "https://file+.vscode-resource.vscode-cdn.net";
+  const htmlCsp = buildPreviewCsp(cspSrc);
+  assert.match(htmlCsp, /\bform-action 'none'/);
+  assert.match(htmlCsp, /\bbase-uri https:\/\/file\+\.vscode-resource\.vscode-cdn\.net/);
+
+  const mdCsp = buildMarkdownPreviewCsp(cspSrc);
+  assert.match(mdCsp, /\bform-action 'none'/);
+  assert.match(mdCsp, /\bbase-uri https:\/\/file\+\.vscode-resource\.vscode-cdn\.net/);
+
+  // External <base href> (https, protocol-relative, duplicate) is stripped and replaced with safe local base.
+  for (const bad of [
+    '<html><head><base href="https://example.invalid/app/"></head><body>Hi</body></html>',
+    '<html><head><base href="//example.invalid/app/"></head><body>Hi</body></html>',
+    '<html><head><base target="_blank"><base href="https://example.invalid/app/"></head><body>Hi</body></html>',
+    '<html><head><base href="blob:https://file+.vscode-resource.vscode-cdn.net/123"></head><body>Hi</body></html>',
+  ]) {
+    const out = preparePreviewHtml(bad, {
+      kind: "html",
+      baseHref: `${cspSrc}/c%3A/work/`,
+      cspSource: cspSrc,
+      reloadToken: "20",
+    });
+    assert.doesNotMatch(out, /example\.invalid|<base\b[^>]*blob:/i, `external base must be stripped for: ${bad}`);
+    assert.match(out, /<base href="https:\/\/file\+\.vscode-resource\.vscode-cdn\.net\/c%3A\/work\/">/);
+  }
+
+  // SVG preview always disables scripts (script-src 'none', no injected bridge script).
+  const svg = preparePreviewHtml('<svg onload="alert(1)"><script>alert(2)</script><rect width="10" height="10"/></svg>', {
+    kind: "svg",
+    baseHref: `${cspSrc}/c%3A/work/`,
+    cspSource: cspSrc,
+    reloadToken: "21",
+  });
+  assert.match(svg, /script-src (?:&#39;|')none(?:&#39;|')/);
+  assert.doesNotMatch(svg, /script-src[^"]*unsafe-inline/);
+  assert.doesNotMatch(svg, /acquireVsCodeApi/);
+
+  // HTML preview with allowScripts: false (untrusted workspace) disables scripts and omits bridge.
+  const untrustedHtml = preparePreviewHtml("<!doctype html><html><body><script>alert(1)</script></body></html>", {
+    kind: "html",
+    baseHref: `${cspSrc}/c%3A/work/`,
+    cspSource: cspSrc,
+    reloadToken: "22",
+    allowScripts: false,
+  });
+  assert.match(untrustedHtml, /script-src (?:&#39;|')none(?:&#39;|')/);
+  assert.doesNotMatch(untrustedHtml, /script-src[^"]*unsafe-inline/);
+  assert.doesNotMatch(untrustedHtml, /acquireVsCodeApi/);
+
+  // PreviewHost: enforces scripts-off for SVG & untrusted workspaces, and refuses files outside workspace/scratch roots.
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const Module = require("node:module");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solder-h6-"));
+  const ws = path.join(tmp, "ws");
+  const scratch = path.join(tmp, "scratch");
+  const outside = path.join(tmp, "outside");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(scratch, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const wsHtml = path.join(ws, "index.html");
+  const wsSvg = path.join(ws, "icon.svg");
+  const scratchSvg = path.join(scratch, "chart.svg");
+  const extHtml = path.join(outside, "evil.html");
+  fs.writeFileSync(wsHtml, "<!doctype html><html><body><h1>WS</h1></body></html>");
+  fs.writeFileSync(wsSvg, "<svg><rect width='10' height='10'/></svg>");
+  fs.writeFileSync(scratchSvg, "<svg><circle r='5'/></svg>");
+  fs.writeFileSync(extHtml, "<!doctype html><html><body><h1>Evil</h1></body></html>");
+
+  let trusted = true;
+  /** @type {any[]} */
+  const createdPanels = [];
+  const fakeVscode = {
+    ViewColumn: { Active: 1 },
+    Uri: {
+      file: (/** @type {string} */ p) => ({ fsPath: p, scheme: "file", toString: () => `file://${p}` }),
+      joinPath: (/** @type {any} */ base, .../** @type {string[]} */ parts) => ({ fsPath: path.join(base.fsPath, ...parts) }),
+    },
+    commands: { getCommands: async () => [], executeCommand: async () => {} },
+    workspace: {
+      get isTrusted() { return trusted; },
+      workspaceFolders: [{ uri: { fsPath: ws } }],
+      textDocuments: [],
+    },
+    window: {
+      createWebviewPanel: (_type, title, _col, opts) => {
+        const panel = {
+          title,
+          visible: true,
+          webview: {
+            options: opts,
+            html: "",
+            cspSource: cspSrc,
+            asWebviewUri: (/** @type {any} */ u) => ({ toString: () => `${cspSrc}/${encodeURIComponent(u.fsPath)}` }),
+            onDidReceiveMessage: () => ({ dispose() {} }),
+            postMessage: async () => true,
+          },
+          reveal() {},
+          onDidDispose: () => ({ dispose() {} }),
+          dispose() {},
+        };
+        createdPanels.push(panel);
+        return panel;
+      },
+    },
+    env: { openExternal: async () => true },
+  };
+  const origLoad = Module._load;
+  const hostPath = require.resolve("../src/preview-host.js");
+  const toolsPath = require.resolve("../src/tools.js");
+  delete require.cache[hostPath];
+  delete require.cache[toolsPath];
+  /** @type {any} */
+  let PreviewHost;
+  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => name === "vscode" ? fakeVscode : origLoad.call(Module, name, ...rest);
+  try {
+    ({ PreviewHost } = require(hostPath));
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[hostPath];
+    delete require.cache[toolsPath];
+  }
+
+  try {
+    const host = new PreviewHost();
+    // 1. Trusted HTML in workspace -> scripts on.
+    assert.equal(await host.openFile(wsHtml, { roots: [ws, scratch] }), true);
+    assert.equal(createdPanels[0].webview.options.enableScripts, true);
+    assert.match(createdPanels[0].webview.html, /script-src [^"]*unsafe-inline/);
+
+    // 2. SVG in trusted workspace -> scripts OFF.
+    assert.equal(await host.openFile(wsSvg, { roots: [ws, scratch] }), true);
+    assert.equal(createdPanels[0].webview.options.enableScripts, false);
+    assert.match(createdPanels[0].webview.html, /script-src (?:&#39;|')none(?:&#39;|')/);
+
+    // 3. Untrusted workspace -> HTML scripts OFF (and snippets too).
+    trusted = false;
+    assert.equal(await host.openFile(wsHtml, { roots: [ws, scratch] }), true);
+    assert.equal(createdPanels[0].webview.options.enableScripts, false);
+    assert.match(createdPanels[0].webview.html, /script-src (?:&#39;|')none(?:&#39;|')/);
+    assert.equal(await host.openSnippet("<div>hi</div>", "html"), true);
+    assert.equal(createdPanels[0].webview.options.enableScripts, false);
+
+    // 4. Scratch file allowed; outside file refused.
+    trusted = true;
+    assert.equal(await host.openFile(scratchSvg, { roots: [ws, scratch] }), true);
+    assert.equal(await host.openFile(extHtml, { roots: [ws, scratch] }), false, "file outside workspace and scratch must be refused");
+    assert.equal(await host.openFile(extHtml), false, "file outside workspaceFolders must be refused when roots omitted");
+    host.dispose();
+
+    // 5. Panel preview-opening paths (openPreviewFile, previewFile message, pathAction preview) refuse outside files and allow workspace/scratch.
+    const warnings = [];
+    const panelVscode = {
+      ...fakeVscode,
+      window: {
+        ...fakeVscode.window,
+        showWarningMessage: (/** @type {string} */ msg) => { warnings.push(msg); return Promise.resolve(undefined); },
+        showInformationMessage: () => Promise.resolve(undefined),
+        createStatusBarItem: () => ({ show() {}, dispose() {} }),
+      },
+      workspace: {
+        ...fakeVscode.workspace,
+        getConfiguration: () => ({ get: (_k, d) => d, inspect: () => undefined, update: async () => {} }),
+        onDidChangeConfiguration: () => ({ dispose() {} }),
+        onDidSaveTextDocument: () => ({ dispose() {} }),
+      },
+      StatusBarAlignment: { Right: 2 },
+      ConfigurationTarget: { Global: 1 },
+      EventEmitter: class { fire() {} event() { return { dispose() {} }; } },
+    };
+    const panelPath = require.resolve("../src/panel.js");
+    delete require.cache[panelPath];
+    let SolderPanel;
+    Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => name === "vscode" ? panelVscode : origLoad.call(Module, name, ...rest);
+    try {
+      ({ SolderPanel } = require(panelPath));
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[panelPath];
+    }
+    /** @type {string[]} */
+    const opened = [];
+    const fakePanel = Object.create(SolderPanel.prototype);
+    fakePanel.chat = { id: "c1" };
+    fakePanel.preview = { openFile: async (/** @type {string} */ p) => { opened.push(p); return true; } };
+    fakePanel.tools = {
+      roots: () => [ws],
+      root: () => ws,
+      rootOf: (/** @type {string} */ p) => p.toLowerCase().startsWith(ws.toLowerCase()) ? ws : "",
+      scratchDir: scratch,
+      scratchPath: () => scratch,
+      scratchRoot: () => tmp === scratch ? "" : path.dirname(scratch),
+      inScratch: (/** @type {string} */ p) => p.toLowerCase().startsWith(scratch.toLowerCase() + path.sep),
+      shown: (/** @type {string} */ p) => path.basename(p),
+    };
+    fakePanel.tools.scratchRoot = () => scratch;
+    fakePanel.shownChatPath = (/** @type {string} */ file) => {
+      const full = path.resolve(ws, file);
+      const inside = full.toLowerCase().startsWith(ws.toLowerCase() + path.sep);
+      const inSc = full.toLowerCase().startsWith(scratch.toLowerCase() + path.sep);
+      return { uri: fakeVscode.Uri.file(full), full, inside, scratch: inSc };
+    };
+
+    assert.equal(await fakePanel.openPreviewFile(wsHtml), true);
+    assert.equal(await fakePanel.openPreviewFile(scratchSvg), true);
+    assert.equal(await fakePanel.openPreviewFile(extHtml), false, "openPreviewFile must refuse external file");
+    assert.deepEqual(opened, [wsHtml, scratchSvg]);
+
+    await fakePanel.onMessage({ type: "previewFile", path: extHtml });
+    assert.equal(opened.length, 2, "previewFile message must not open external file");
+    assert.match(warnings.at(-1) || "", /only previews files inside the workspace or scratch/);
+
+    await fakePanel.pathAction("preview", extHtml, "evil.html");
+    assert.equal(opened.length, 2, "pathAction preview must not open external file");
+    assert.match(warnings.at(-1) || "", /only previews files inside the workspace or scratch/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

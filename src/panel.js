@@ -1619,13 +1619,25 @@ class SolderPanel {
     return [this.tools.rootOf(fullPath), this.tools.root(), scratch].filter(Boolean);
   }
 
-  /** Open a local HTML or SVG file in Solder's Managed Live Preview. @param {string} fullPath @param {{focus?: boolean}} [options] */
+  /** Open a local HTML, SVG, or Markdown file in Solder's Managed Live Preview (workspace or scratch area only). @param {string} fullPath @param {{focus?: boolean}} [options] */
   openPreviewFile(fullPath, { focus = true } = {}) {
-    return this.preview.openFile(fullPath, {
-      shown: this.tools.shown(fullPath),
+    if (!isPreviewablePath(fullPath)) return Promise.resolve(false);
+    const full = path.resolve(fullPath);
+    const realFull = realPath(full);
+    const roots = this.previewRootsFor(full);
+    const wsRoots = this.tools.roots();
+    const scratchAreas = [this.tools.scratchDir, this.chat?.id ? this.tools.scratchPath(this.chat.id) : "", this.tools.scratchRoot()].filter(Boolean);
+    const inWorkspace = wsRoots.some((root) => within(full, root) && within(realFull, realPath(root)));
+    const inScratch = scratchAreas.some((root) => within(full, root) && within(realFull, realPath(root)));
+    if (!inWorkspace && !inScratch) return Promise.resolve(false);
+    if (inScratch && !roots.some((root) => within(full, root) && within(realFull, realPath(root)))) {
+      roots.push(path.dirname(full));
+    }
+    return this.preview.openFile(full, {
+      shown: this.tools.shown(full),
       focus,
       auto: false,
-      roots: this.previewRootsFor(fullPath),
+      roots,
     });
   }
 
@@ -3633,6 +3645,10 @@ class SolderPanel {
         let target;
         try { target = this.shownChatPath(file); } catch { vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`); return; }
         if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
+        if (!target.inside && !target.scratch && !this.tools.inScratch(target.full)) {
+          vscode.window.showWarningMessage("Solder only previews files inside the workspace or scratch folder.");
+          return;
+        }
         const ok = await this.openPreviewFile(target.full, { focus: true });
         if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`);
         return;
@@ -4988,6 +5004,10 @@ class SolderPanel {
     if (action === "copyPath") { await vscode.env.clipboard.writeText(target.full); return; }
     if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
     if (action === "preview") {
+      if (!target.inside && !target.scratch && !this.tools.inScratch(target.full)) {
+        vscode.window.showWarningMessage("Solder only previews files inside the workspace or scratch folder.");
+        return;
+      }
       const ok = await this.openPreviewFile(target.full, { focus: true });
       if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`);
       return;

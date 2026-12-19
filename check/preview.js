@@ -157,12 +157,21 @@ async function main() {
     // 5. Scratch SVG preview via previewFile + fenced code snippet preview via previewCode.
     const scratchDir = panel.tools.scratchPath(panel.chat.id);
     fs.mkdirSync(scratchDir, { recursive: true });
-    fs.writeFileSync(path.join(scratchDir, "chart.svg"), "<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='8'/></svg>");
+    fs.writeFileSync(path.join(scratchDir, "chart.svg"), "<svg viewBox='0 0 20 20' onload=\"throw new Error('svg-script-ran')\"><circle cx='10' cy='10' r='8'/></svg>");
     await panel.onMessage({ type: "previewFile", path: "scratch/chart.svg" });
     await sleep(400);
-    check("scratch SVG opens in Live Preview via relative scratch/ path",
-      panel.preview.currentFile().toLowerCase().endsWith("chart.svg"),
-      panel.preview.currentFile());
+    check("scratch SVG opens in Live Preview via relative scratch/ path with scripts off",
+      panel.preview.currentFile().toLowerCase().endsWith("chart.svg")
+        && panel.preview._panel?.webview?.options?.enableScripts === false
+        && !panel.attachments.some((a) => a.kind === "preview" && /svg-script-ran/.test(a.text)),
+      { file: panel.preview.currentFile(), scripts: panel.preview._panel?.webview?.options?.enableScripts });
+
+    const outsideHtml = path.join(T, "outside-preview.html");
+    fs.writeFileSync(outsideHtml, "<!doctype html><html><body><h1>Outside</h1></body></html>");
+    const outsideOk = await panel.openPreviewFile(outsideHtml, { focus: false });
+    check("openPreviewFile refuses files outside workspace and scratch",
+      outsideOk === false && panel.preview.currentFile().toLowerCase().endsWith("chart.svg"),
+      { outsideOk, current: panel.preview.currentFile() });
 
     await panel.onMessage({ type: "previewCode", lang: "html", text: "<!doctype html><html><body><h2>Snippet</h2></body></html>" });
     await sleep(400);
