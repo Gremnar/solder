@@ -997,6 +997,85 @@ test("F2: a valued option's value is a plain name or number, written after = or 
   assert.notEqual(plan("npm", ["test", "--", "tests/a.test.js"])?.stamp, before?.stamp);
 });
 
+test("A plain value is ASCII letters, digits and _ at both ends and . - + between; only cargo's features, go's tags, clippy's lint names and dotnet's filter take more", t => {
+  const { root, tools, context } = fixture(t, {
+    "crate/Cargo.toml": "", "app/App.csproj": "", "app/evil.props": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
+    "verify.cjs": "", "build.ps1": "", "check.py": "",
+  });
+  for (const name of ["cargo", "go", "dotnet", "node", "pwsh", "python"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  /** @type {[string, string[], string][]} */
+  const asks = [
+    // The third recheck's lines: dotnet gives -c and -f to MSBuild as properties, which ";" and "," separate, so a second
+    // property can import a file nothing stamps or set a command to run.
+    ["dotnet", ["build", "--no-restore", "-c", "Release;_DirectoryBuildPropsFile=evil.props"], "app"],
+    ["dotnet", ["test", "--no-restore", "-c", "Release;_DirectoryBuildPropsFile=evil.props"], "app"],
+    ["dotnet", ["build", "--no-restore", "-c", "Release,_DirectoryBuildPropsFile=evil.props"], "app"],
+    ["dotnet", ["build", "--no-restore", "-f", "net10.0;_DirectoryBuildPropsFile=evil.props"], "app"],
+    ["dotnet", ["test", "--no-restore", "-f", "net10.0;_DirectoryBuildPropsFile=evil.props"], "app"],
+    ["dotnet", ["build", "--no-restore", "-c", "Release;PreBuildEvent=echo x"], "app"],
+    ["dotnet", ["build", "--no-restore", "-c=Release;CustomProp=x"], "app"],
+    // ";", "," or "=" in -c, -f or -v, written either way.
+    ["dotnet", ["test", "-c", "Release=x"], "app"], ["dotnet", ["test", "-f", "net8.0,x"], "app"], ["dotnet", ["test", "-f=net8.0=x"], "app"],
+    ["dotnet", ["test", "-v", "q;x"], "app"], ["dotnet", ["test", "--configuration=Release,X=1"], "app"],
+    ["dotnet", ["test", "--framework", "net8.0;X=1"], "app"],
+    // A trailing dot or space, or a leading dot, which Windows drops or reads apart from the name.
+    ["dotnet", ["test", "-c", "Release."], "app"], ["dotnet", ["test", "-c", "Release "], "app"], ["dotnet", ["test", "-c", ".Release"], "app"],
+    ["cargo", ["test", "-p", "core."], "crate"], ["cargo", ["test", "--features", "a,b "], "crate"], ["go", ["test", "-run", "TestX.", "./..."], "gomod"],
+    // A colon anywhere: a drive (C:x), a stream (a.txt:s), PowerShell's -Name:value; a lint name's colons come in twos.
+    ["dotnet", ["test", "-c", "C:x"], "app"], ["dotnet", ["test", "-c", "a:b"], "app"], ["cargo", ["test", "--profile=a:b"], "crate"],
+    ["dotnet", ["test", "-f", "net8.0:x"], "app"], ["cargo", ["clippy", "--", "-W", "clippy:pedantic"], "crate"],
+    ["cargo", ["clippy", "--", "-W", "clippy:::pedantic"], "crate"], ["cargo", ["clippy", "--", "-D", "::warnings"], "crate"],
+    // Anything not ASCII, such as the dashes PowerShell reads as "-" (U+2013, U+2014, U+2015) at the start of a word.
+    ["dotnet", ["test", "-c", "Rel\u00e9ase"], "app"], ["dotnet", ["test", "-c", "\u2013Release"], "app"],
+    ["dotnet", ["test", "-c", "\u2014Release"], "app"], ["dotnet", ["test", "-c", "\u2015Release"], "app"],
+    ["go", ["test", "-run", "Test\u0130", "./..."], "gomod"], ["cargo", ["test", "-p", "\uff43ore"], "crate"],
+    // A space between names.
+    ["dotnet", ["test", "-c", "Release X"], "app"], ["cargo", ["test", "--features", "a b"], "crate"],
+    // Any other character: a regular expression, a package's version, a variable, a glob.
+    ["go", ["test", "-run", "^TestX$", "./..."], "gomod"], ["go", ["test", "-run", "TestA|TestB", "./..."], "gomod"],
+    ["cargo", ["test", "-p", "core@1.0"], "crate"], ["dotnet", ["test", "-c", "$(X)"], "app"], ["dotnet", ["test", "-c", "%X%"], "app"],
+    ["cargo", ["test", "--test", "a*"], "crate"],
+    // Each extra set belongs to its options only: a comma for features and tags, "::" for lint names, the filter's
+    // operators for --filter.
+    ["cargo", ["test", "-p", "a,b"], "crate"], ["go", ["test", "-run", "TestA,TestB", "./..."], "gomod"], ["dotnet", ["test", "-c", "Release,Debug"], "app"],
+    ["dotnet", ["test", "--filter", "Name~X,Y"], "app"], ["cargo", ["test", "-p", "clippy::x"], "crate"], ["dotnet", ["test", "--filter", "Ns::X"], "app"],
+    ["dotnet", ["test", "-c", "Release|x"], "app"], ["cargo", ["test", "--features", "a=b"], "crate"], ["go", ["test", "-tags", "a|b", "./..."], "gomod"],
+    ["cargo", ["clippy", "--", "--cap-lints", "clippy::x"], "crate"], ["cargo", ["clippy", "--", "-D", "a,b"], "crate"],
+    // The extras sit between the ends.
+    ["cargo", ["test", "--features", ",a"], "crate"], ["cargo", ["test", "-F", "a,"], "crate"], ["dotnet", ["test", "--filter", "(Name=X)"], "app"],
+    ["dotnet", ["test", "--filter", "Name="], "app"], ["dotnet", ["test", "--filter", "!Name=X"], "app"],
+  ];
+  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
+  // Control characters aren't plain either, and no command with one in a word is planned at all.
+  for (const value of ["Rel\u0001ease", "Release\t", "Rele\u007fase", "Rel\u200eease"]) assert.equal(plan("dotnet", ["test", "-c", value], "app"), null);
+  /** @type {[string, string[], string][]} */
+  const repeats = [
+    ["dotnet", ["test", "-c", "Release", "-f", "net8.0-windows10.0.19041.0", "-v", "minimal"], "app"], ["dotnet", ["build", "-c=Release_x64"], "app"],
+    ["dotnet", ["test", "--filter", "FullyQualifiedName~Ns.Class"], "app"], ["dotnet", ["test", "--filter", "Name=X|Name=Y"], "app"],
+    ["dotnet", ["test", "--filter=Category=Unit&Priority!=1"], "app"], ["dotnet", ["test", "--filter", "Name!~Slow"], "app"],
+    ["dotnet", ["test", "--filter", "Priority=1&(Name=A|Name=B)&Category=C"], "app"],
+    ["cargo", ["test", "--features", "a,b", "-Fserde,derive", "--features=x_y,z-w"], "crate"],
+    ["cargo", ["test", "-p", "my-crate", "--profile", "release-lto", "-j", "4", "--test=api_v2"], "crate"],
+    ["go", ["test", "-tags", "a,b", "-run", "Test_X", "./..."], "gomod"], ["go", ["test", "-tags=integration,linux", "-timeout=1m30s", "./..."], "gomod"],
+    ["cargo", ["clippy", "--", "-Wclippy::pedantic", "-D", "clippy::all", "--allow=clippy::needless_return", "-A", "dead_code"], "crate"],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
+  // A script's own words are held to the same rule when they name no saved file.
+  /** @type {[string, string[]][]} */
+  const scripts = [
+    ["pwsh", ["-File", "build.ps1", "\u2013Path:linked"]], ["pwsh", ["-File", "build.ps1", "\u2013Path", "x"]],
+    ["pwsh", ["-File", "build.ps1", "\u2014Path", "x"]], ["pwsh", ["-File", "build.ps1", "\u2015Path", "x"]],
+    ["pwsh", ["-File", "build.ps1", "-Name", "C:x"]], ["node", ["verify.cjs", "na\u00efve"]], ["python", ["check.py", "a\u2010b"]],
+    ["node", ["verify.cjs", "key=value"]], ["node", ["verify.cjs", "a b"]], ["node", ["verify.cjs", "x."]], ["node", ["verify.cjs", "x "]],
+    ["node", ["verify.cjs", "a:b"]], ["node", ["verify.cjs", "--name=a;b"]], ["python", ["check.py", "--n", "a,b"]],
+  ];
+  for (const [program, args] of scripts) assert.equal(plan(program, args)?.repeatable, false, program + " " + JSON.stringify(args));
+  for (const args of [["verify.cjs", "name", "--n=3", "x_1.2-b+c"], ["verify.cjs", "--mode", "fast"]]) {
+    assert.equal(plan("node", args)?.repeatable, true, args.join(" "));
+  }
+});
+
 test("F2: a remembered go check names local packages whose folders, and all below a /..., stay inside the working folder", t => {
   const { root, tools, context } = fixture(t, { "gomod/go.mod": "", "gomod/pkg/a.go": "", "gomod/pkg/deep/b.go": "", "gomod/main_test.go": "" });
   placeholder(tools, "go");
@@ -1056,7 +1135,7 @@ test("A script's own arguments repeat as flags, plain values and saved files; a 
   /** @type {[string, string[], string?][]} */
   const repeats = [
     ["node", ["verify.cjs", "--fast"]], ["node", ["verify.cjs", "--n=3", "name"]], ["node", ["verify.cjs", "data/in.json"]],
-    ["node", ["verify.cjs", "data", "."]], ["node", ["../verify.cjs", ".."], "data"], ["pwsh", ["-File", "build.ps1", "-Fast"]],
+    ["node", ["verify.cjs", "data"]], ["node", ["../verify.cjs", "in.json"], "data"], ["pwsh", ["-File", "build.ps1", "-Fast"]],
     ["pwsh", ["-NoProfile", "-File", "build.ps1", "-Name", "x"]], ["python", ["check.py", "-v", "--count=2"]],
     ["node", ["verify.cjs", "--input=data/in.json"]],
   ];
@@ -1069,6 +1148,8 @@ test("A script's own arguments repeat as flags, plain values and saved files; a 
     ["node", ["verify.cjs", ".."]], ["pwsh", ["-File", "build.ps1", "-Path", "../x"]], ["pwsh", ["-File", "build.ps1", "-Name:x"]],
     ["python", ["check.py", "C:x"]], ["node", ["verify.cjs", "--input=data/missing.json"]], ["node", ["verify.cjs", "--input=linked/x.json"]],
     ["node", ["verify.cjs", "--input=@x"]],
+    // "." and ".." are no plain names, and name folders, not saved files.
+    ["node", ["verify.cjs", "."]], ["node", ["../verify.cjs", ".."], "data"],
   ];
   for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
   const before = plan("node", ["verify.cjs", "data/in.json"]);

@@ -65,11 +65,26 @@ const PYTEST_FILES = ["conftest.py", "pytest.ini", ".pytest.ini", "pyproject.tom
  * pytest or unittest run may carry. */
 const FLAGS = /^(?:-[qvxsl]+|--(?:quiet|verbose|exitfirst|showlocals|lf|last-failed|ff|failed-first|sw|stepwise|nf|new-first|no-header|strict-markers|disable-warnings|runxfail))$/;
 /**
+ * A plain value, the only kind a remembered command's options may take: ASCII letters, digits and "_" at both ends,
+ * and between them only those, ".", "-" and "+". It is no flag, response file (`@x`) or switch (`/p:`), names no path,
+ * drive or stream (no separator, no colon, no dot or space at the end, which Windows drops), and holds nothing a tool
+ * splits a value at (";", ",", "=", a space). `more` is what a few options' values may also hold between the ends.
+ * @param {string} [more] another alternative for the middle */
+const shape = (more = "") => new RegExp(String.raw`^[A-Za-z0-9_](?:(?:[A-Za-z0-9_.+-]${more})*[A-Za-z0-9_])?$`);
+const PLAIN = shape();
+/** cargo's features and go's build tags: names with a comma between them. */
+const NAMES = shape("|,");
+/** clippy's lint names: a tool's lints are `tool::name`. */
+const LINT = shape("|::");
+/** dotnet test's filter: a property, an operator (=, !=, ~ or !~) and a value, joined by | and &, and grouped in
+ * parentheses. dotnet gives MSBuild the whole filter as one property's value: none of these characters splits it. */
+const FILTER = shape("|[=!~|&()]");
+/**
  * The options a remembered cargo, go, dotnet or npm check may carry, by kind: `flags` take no value and are written
- * exactly, and `valued` take a plain name or number (see `plainValue`), as the next word or after "=" (or, for
- * `attached`, in the same word, as `-p name` may be `-pname`). None names a file, folder, configuration or program. Any
- * other option makes the command ask each time.
- * @typedef {{flags: RegExp, valued: RegExp, attached?: RegExp}} OptionSet
+ * exactly, and `valued` take a plain value (see `plainValue`), as the next word or after "=" (or, for `attached`, in the
+ * same word, as `-p name` may be `-pname`). `more` names the options whose value may hold more, and how. None names a
+ * file, folder, configuration or program. Any other option makes the command ask each time.
+ * @typedef {{flags: RegExp, valued: RegExp, attached?: RegExp, more?: [RegExp, RegExp]}} OptionSet
  * @type {Map<string, OptionSet>}
  */
 const CHECK_OPTIONS = new Map([
@@ -77,13 +92,15 @@ const CHECK_OPTIONS = new Map([
     flags: /^(?:-[qvr]+|--(?:quiet|verbose|release|workspace|all|lib|bins|tests|benches|examples|all-targets|doc|no-run|no-fail-fast|all-features|no-default-features|locked|frozen|offline|keep-going|ignore-rust-version))$/,
     valued: /^(?:-[pFj]|--(?:package|exclude|bin|test|example|bench|features|jobs|profile|message-format|color))$/,
     attached: /^-[pFj]./,
+    more: [/^(?:-F|--features)$/, NAMES],
   }],
-  ["go", { flags: /^-(?:v|race|short|cover|failfast|json|benchmem)$/, valued: /^-(?:run|skip|count|timeout|parallel|p|tags|bench|benchtime|cpu|shuffle|covermode)$/ }],
-  ["dotnet", { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/ }],
+  ["go", { flags: /^-(?:v|race|short|cover|failfast|json|benchmem)$/, valued: /^-(?:run|skip|count|timeout|parallel|p|tags|bench|benchtime|cpu|shuffle|covermode)$/, more: [/^-tags$/, NAMES] }],
+  ["dotnet", { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/, more: [/^--filter$/, FILTER] }],
   ["npm", { flags: /^(?:-s|--silent|--if-present)$/, valued: /^(?!)/ }],
 ]);
 /** What a remembered `cargo clippy` may pass the compiler after "--": lint levels only. @type {OptionSet} */
-const LINT_OPTIONS = { flags: /^(?!)/, valued: /^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn|cap-lints))$/, attached: /^-[DWAF]./ };
+const LINT_OPTIONS = { flags: /^(?!)/, valued: /^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn|cap-lints))$/, attached: /^-[DWAF]./,
+  more: [/^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn))$/, LINT] };
 /** What a remembered `cargo test` may pass the test binary after "--": libtest's own options, never a filter, a log
  * file or an unstable option. @type {OptionSet} */
 const LIBTEST_OPTIONS = {
@@ -92,10 +109,12 @@ const LIBTEST_OPTIONS = {
 };
 /** After npm's "--" the script's own words: saved files only. @type {OptionSet} */
 const NO_OPTIONS = { flags: /^(?!)/, valued: /^(?!)/ };
-/** A value that names nothing: not empty, not a flag (a word cargo would read as one when its option's value is
- * optional), not a response file (`@file`, which dotnet and the compiler read as more options), not a switch (`/p:`) and
- * no path, absolute, drive-relative or with a folder in it. @param {string | undefined} value */
-const plainValue = value => !!value && value.length <= 256 && !/^[-@]|^[a-z]:|[/\\\x00-\x1f\x7f]/i.test(value);
+/** Whether `value` is a plain value (`shape`) of at most 256 characters, or for option `name` of `set`, one with the
+ * option's own extra characters. A word cargo would read as a flag (when its option's value is optional) is none, nor
+ * is anything else a check could take for more than a name.
+ * @param {string | undefined} value @param {OptionSet} [set] @param {string} [name] */
+const plainValue = (value, set, name = "") =>
+  typeof value === "string" && value.length <= 256 && (set?.more?.[0].test(name) ? set.more[1] : PLAIN).test(value);
 /** Common checks that may repeat, by their first argument. */
 const VERBS = new Map([
   ["npm", /^(?:test|t|run|run-script)$/],
@@ -583,9 +602,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
           continue;
         }
         const assigned = /^(-[^=]+)=([^]*)$/.exec(word);
-        if (assigned ? set.valued.test(assigned[1]) && plainValue(assigned[2]) : set.flags.test(word)) continue;
-        if (!assigned && set.attached?.test(word) && plainValue(word.slice(2))) continue;
-        if (!assigned && set.valued.test(word) && plainValue(words[at + 1])) { at++; continue; }
+        if (assigned ? set.valued.test(assigned[1]) && plainValue(assigned[2], set, assigned[1]) : set.flags.test(word)) continue;
+        if (!assigned && set.attached?.test(word) && plainValue(word.slice(2), set, word.slice(0, 2))) continue;
+        if (!assigned && set.valued.test(word) && plainValue(words[at + 1], set, word)) { at++; continue; }
         listed = false;
       }
       // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
