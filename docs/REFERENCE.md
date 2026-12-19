@@ -12,7 +12,7 @@ Concise reference for Solder's features, tools, preview rules, workflows, and co
 
 Solder ships a built-in Live Preview tab that opens in the user's **active editor group** (reusing one tab without splitting the editor layout).
 
-- **Supported file types:** `.html`, `.htm`, `.svg`, `.md`, and `.markdown` (workspace files, per-chat scratch files, or fenced `html`/`svg`/`md`/`markdown` code blocks in chat).
+- **Supported file types:** `.html`, `.htm`, `.svg`, `.md`, and `.markdown` (workspace files, per-chat scratch files, or fenced `html`/`svg`/`md`/`markdown` code blocks in chat). HTML previews in a trusted workspace run their scripts; SVG and Markdown previews are static (no scripts).
 - **Offline local-only CSP (important when writing HTML/SVG):**
   - HTML/SVG previews block all outbound network requests (`connect-src 'none'`) and external CDN scripts/styles/images.
   - When generating standalone HTML prototypes, charts, or UI demos meant to be previewed, **inline CSS and JavaScript** (or reference sibling local files) instead of loading CDN URLs.
@@ -21,12 +21,12 @@ Solder ships a built-in Live Preview tab that opens in the user's **active edito
 - **Auto-open behavior (`solder.autoPreview`, default on, policy `AutoPreview`):**
   - Automatically opens and live-reloads when Solder writes or edits renderable HTML, SVG, or Markdown files.
   - Automatically skips server-side templates (Jinja, Handlebars, ERB, Razor, Thymeleaf), unbuilt SPA bundler shells (`src/main.tsx`, `.ts`, `.jsx`, `.vue`, `.svelte`), and internal Markdown files (`AGENTS.md`, `CLAUDE.md`, `CHANGELOG.md`, `SKILL.md`, and files under `.solder/`, `.github/`, `.claude/`, `.cursor/`, `.vscode/`). Users can still open any supported file manually via **Preview in Solder**.
-- **Runtime error capture:** HTML/SVG previews capture uncaught runtime errors, unhandled promise rejections, `console.error`, failed local assets, and CSP blocks into a removable **Preview** composer chip with one-click **Fix** / **Explain** actions. Fixing the file clears the chip automatically on clean reload.
+- **Runtime error capture:** HTML previews in a trusted workspace capture uncaught runtime errors, unhandled promise rejections, `console.error`, failed local assets, and CSP blocks into a removable **Preview** composer chip with one-click **Fix** / **Explain** actions. Fixing the file clears the chip automatically on clean reload.
 - **Localhost dev servers:** When a dev server prints `http://localhost:<port>` or `http://127.0.0.1:<port>` (`0.0.0.0:<port>` normalized to `localhost`), Solder surfaces an **Open localhost** button above the composer and routes localhost chat links to VS Code's Integrated Browser.
 
 ### Visual inspection
 
-In Live Preview, select a passage of HTML or SVG and choose **Add preview selection to Solder draft**. The file name and up to 2,000 characters appear in a removable chip alongside your draft. Save and reload first if the buffer or file has changed. Selection requires the same local, saved source as inspection. Click the chip to check it before sending. Treat text from a scripted page as untrusted. Markdown keeps its script-free viewer.
+In Live Preview of HTML in a trusted workspace, select a passage and choose **Add preview selection to Solder draft**. The file name and up to 2,000 characters appear in a removable chip alongside your draft. Save and reload first if the buffer or file has changed. Selection requires the same local, saved source as inspection. Click the chip to check it before sending. Treat text from a scripted page as untrusted. SVG and Markdown previews are static and offer no selection.
 
 To inspect pixels, save a self-contained HTML or SVG file. Right-click in the source editor and choose **Open Static Preview for visual inspection**, or use the camera on Live Preview. This replaces Live Preview with a fresh, isolated view in the same editor group. It pins that file until you close the view, open another preview or switch chats.
 
