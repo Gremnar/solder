@@ -26,6 +26,8 @@ This release follows 0.9.0. Version 0.9.1 was skipped and never published.
 - **Problems** with no path checks the links on the way to the workspace's files once per folder, not once per file, so a workspace on a network share answers much sooner.
 - Solder reads the computer and user policy at the same time, and stops early when neither has a Solder policy.
 
+**Fewer cache misses.** `run` and `run_tests` now stay listed on `/plan` and review turns, notes, inspections, coordinated work and after you decline a command, and are refused there instead. Before, each of those turns cost the whole chat's cache going in and again coming out. An existing cached chat can still miss once, on its first request after the update.
+
 **Reliability.**
 
 - **Chats.** A summary that was cut off, filtered or empty no longer replaces the chat's history: the chat keeps everything and says the summary failed. The notice stays up long enough to read, and a failed automatic summary isn't requested (and billed) again on every message. It waits until the chat has grown by a tenth of the compaction threshold, and twice that after each further failure. `/compact` always tries. An Assist summary sent whole without a finish reason is used when it's complete.
