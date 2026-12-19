@@ -555,9 +555,10 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       // npm's `--prefix`) can name a configuration, manifest, folder or program that nothing here stamps. A word that is
       // no option is a target, which must be a saved file in the working folder that the tool reads as one: dotnet's
       // project or solution, a file an npm script is given; go's packages stay inside the working folder. cargo reads
-      // none, so its test-name filter asks. After "--" come the test binary's, compiler's or script's own words:
-      // cargo test's may be libtest's options, clippy's lint levels, npm's saved files; dotnet's change the test
-      // settings and go's (after "-args") reach the test binary, so they ask, as cargo build's and go's "--" do.
+      // none, so its test-name filter asks, after "--" too. After "--" come the test binary's, compiler's or script's
+      // own words: cargo test's may be libtest's options, clippy's lint levels, npm's saved files; dotnet's change the
+      // test settings, so they ask, as cargo build's and go's "--" do. go's "-args", after which the words reach the
+      // test binary, is no listed option, so it asks.
       const words = list.slice(kind === "npm" && !/^t(?:est)?$/.test(list[0]) ? 2 : 1);
       /** dotnet's named project or solution. @type {string[]} */
       const projects = [];
@@ -570,7 +571,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       let set = options;
       for (let at = 0; at < words.length; at++) {
         const word = words[at];
-        if (set === options && (word === "--" || (kind === "go" && word === "-args"))) {
+        if (set === options && word === "--") {
           set = kind === "cargo" && list[0] === "clippy" ? LINT_OPTIONS : kind === "cargo" && list[0] === "test" ? LIBTEST_OPTIONS
             : kind === "npm" ? NO_OPTIONS : set;
           if (set !== options) continue;
@@ -578,8 +579,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
           break;
         }
         if (!word.startsWith("-")) {
-          if (set === LINT_OPTIONS || set === LIBTEST_OPTIONS || kind === "cargo"
-            || !(kind === "go" && !/\.go$/i.test(word) ? goPackages(word) : target(word))) listed = false;
+          if (kind === "cargo" || !(kind === "go" && !/\.go$/i.test(word) ? goPackages(word) : target(word))) listed = false;
           continue;
         }
         const assigned = /^(-[^=]+)=([^]*)$/.exec(word);
