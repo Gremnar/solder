@@ -10,6 +10,7 @@ const { config: solderSettings, policy, modelAllowed, MODEL_FILTER_BROKEN } = re
 const { GatewayClient, GatewayError } = require("./gateway.js");
 const { laneOf, probeTools, withAssist } = require("./lanes.js");
 const { SolderPanel, KEY } = require("./panel.js");
+const { isPreviewablePath } = require("./preview.js");
 const os = require("node:os");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -35,9 +36,45 @@ async function keepChanges(context) {
     let chats = false;
     try { chats = fs.readdirSync(path.join(context.globalStorageUri.fsPath, "chats")).some((name) => name.endsWith(".json")); } catch { chats = false; }
     const before = chats || !!(await context.secrets.get(KEY));
-    if (!chosen && before && !policy.locked("readOnly")) await raw.update("readOnly", false, vscode.ConfigurationTarget.Global);
+    // Nothing to keep (a fresh install, or a choice already made) is settled at the first start, policy read or not:
+    // a key saved later must not turn changes on at the next start. Something to keep waits, with nothing written,
+    // while the organisation's policy can't be read, since it may lock read-only mode.
+    if (chosen || !before) {
+      await context.globalState.update(DONE, true);
+      return;
+    }
+    if (policy.error) return;
+    if (!policy.locked("readOnly")) await raw.update("readOnly", false, vscode.ConfigurationTarget.Global);
   } catch { /* left as it is: read-only */ }
+  if (policy.error) return;
   await context.globalState.update(DONE, true);
+}
+
+/**
+ * The Preview command, from the user's own editor or Explorer. A file outside the workspace (or any file, in a window
+ * with no folder) is asked about first, then opens static: its scripts off and only its own folder readable. Paths
+ * from chat or the model don't come this way, and stay refused outside the workspace and scratch area.
+ * @param {{previewFileOutcome: (full: string, options: {focus?: boolean, outside?: boolean}) => Promise<{ok: boolean, problem?: string}>}} panel
+ * @param {vscode.Uri | undefined} uri
+ */
+async function previewFromCommand(panel, uri) {
+  const target = uri?.scheme === "file" ? uri : vscode.window.activeTextEditor?.document?.uri?.scheme === "file"
+    ? vscode.window.activeTextEditor.document.uri : null;
+  if (!target) { vscode.window.showInformationMessage("Open an HTML, SVG, or Markdown file first to preview it in Solder."); return; }
+  if (!isPreviewablePath(target.fsPath)) { vscode.window.showInformationMessage("Solder Live Preview supports .html, .htm, .svg, and .md files."); return; }
+  const name = path.basename(target.fsPath);
+  let outcome = await panel.previewFileOutcome(target.fsPath, { focus: true });
+  if (outcome.problem === "outside") {
+    const pick = await vscode.window.showWarningMessage(`Preview ${name}? It isn't in this workspace.`, { modal: true,
+      detail: `${target.fsPath}\n\nIt opens static: its scripts don't run, and it can show only files from its own folder.` }, "Preview");
+    if (pick !== "Preview") return;
+    outcome = await panel.previewFileOutcome(target.fsPath, { focus: true, outside: true });
+  }
+  if (outcome.ok || outcome.problem === "superseded" || outcome.problem === "closed") return;
+  // MAX_PREVIEW_BYTES in preview-host.js.
+  vscode.window.showWarningMessage(outcome.problem === "tooLarge" ? `Solder can't preview ${name}: it's larger than 5 MB.`
+    : outcome.problem === "unreadable" ? `Solder couldn't read ${name}.`
+    : `Solder couldn't preview ${name}.`);
 }
 
 /** @param {vscode.ExtensionContext} context */
@@ -125,13 +162,7 @@ async function activate(context) {
       panel.focusInput();
     }),
     vscode.commands.registerCommand("solder.generateCommitMessage", (/** @type {any} */ scmArg) => panel.generateCommitMessage(scmArg)),
-    vscode.commands.registerCommand("solder.previewFile", async (/** @type {vscode.Uri | undefined} */ uri) => {
-      const target = uri?.scheme === "file" ? uri : vscode.window.activeTextEditor?.document?.uri?.scheme === "file"
-        ? vscode.window.activeTextEditor.document.uri : null;
-      if (!target) { vscode.window.showInformationMessage("Open an HTML, SVG, or Markdown file first to preview it in Solder."); return; }
-      const ok = await panel.openPreviewFile(target.fsPath, { focus: true });
-      if (!ok) vscode.window.showInformationMessage("Solder Live Preview supports .html, .htm, .svg, and .md files.");
-    }),
+    vscode.commands.registerCommand("solder.previewFile", (/** @type {vscode.Uri | undefined} */ uri) => previewFromCommand(panel, uri)),
     vscode.commands.registerCommand("solder.preview.reload", () => { panel.preview.reload(); }),
     vscode.commands.registerCommand("solder.preview.selection", () => panel.addPreviewSelection()),
     vscode.commands.registerCommand("solder.preview.inspect", (/** @type {vscode.Uri | undefined} */ uri) => {
@@ -276,4 +307,4 @@ function deactivate() {
   try { require("./worker.js").disposeWorkers(); } catch { /* ignore */ }
 }
 
-module.exports = { activate, deactivate, keepChanges };
+module.exports = { activate, deactivate, keepChanges, previewFromCommand };

@@ -13,9 +13,26 @@ const check = (name, ok, detail = "") => log(ok ? "PASS" : "FAIL", name, typeof 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(fn, ms) { const end = Date.now() + ms; while (Date.now() < end) { const v = fn(); if (v) return v; await sleep(150); } return fn(); }
 
+// A page for the asset checks: a relative stylesheet, script and images (one in a sibling folder), and a script that
+// reports what loaded, and the page's base, by throwing "RESULT {...}" for the preview's error bridge to capture.
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+const REPORT = `<script>window.addEventListener("load",()=>{const q=(s)=>document.querySelector(s);` +
+  `throw new Error("RESULT "+JSON.stringify({base:document.baseURI,` +
+  `css:q("#d")?getComputedStyle(q("#d")).color:"",app:window.APPJS===1,i:q("#i")?q("#i").naturalWidth:-1,j:q("#j")?q("#j").naturalWidth:-1}));});</script>`;
+const assetPage = (beforeHead, inHead) => `<!doctype html><html>${beforeHead}<head>${inHead}<link rel="stylesheet" href="style.css"><script src="app.js"></script></head>` +
+  `<body><div id="d">x</div><img id="i" src="img/a.png"><img id="j" src="../shared/b.png">${REPORT}</body></html>`;
+function writeAssets(dir) {
+  fs.mkdirSync(path.join(dir, "img"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "..", "shared"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "style.css"), "#d{color:rgb(1, 2, 3)}");
+  fs.writeFileSync(path.join(dir, "app.js"), "window.APPJS=1;");
+  fs.writeFileSync(path.join(dir, "img", "a.png"), PNG);
+  fs.writeFileSync(path.join(dir, "..", "shared", "b.png"), PNG);
+}
+
 exports.run = async function () {
   fs.writeFileSync(LOG, `=== preview ${new Date().toISOString()}\n`);
-  try { await Promise.race([main(), sleep(90000).then(() => log("!!! timed out"))]); } catch (e) { log("!!! harness", String(e && e.stack || e)); }
+  try { await Promise.race([main(), sleep(150000).then(() => log("!!! timed out"))]); } catch (e) { log("!!! harness", String(e && e.stack || e)); }
   log("=== end");
 };
 
@@ -157,12 +174,68 @@ async function main() {
     // 5. Scratch SVG preview via previewFile + fenced code snippet preview via previewCode.
     const scratchDir = panel.tools.scratchPath(panel.chat.id);
     fs.mkdirSync(scratchDir, { recursive: true });
-    fs.writeFileSync(path.join(scratchDir, "chart.svg"), "<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='8'/></svg>");
+    fs.writeFileSync(path.join(scratchDir, "chart.svg"), "<svg viewBox='0 0 20 20' onload=\"throw new Error('svg-script-ran')\"><circle cx='10' cy='10' r='8'/></svg>");
     await panel.onMessage({ type: "previewFile", path: "scratch/chart.svg" });
     await sleep(400);
-    check("scratch SVG opens in Live Preview via relative scratch/ path",
-      panel.preview.currentFile().toLowerCase().endsWith("chart.svg"),
-      panel.preview.currentFile());
+    // Scripts off, shown by what VS Code was given: an SVG page has no error bridge, so a chip could never tell. The
+    // webview won't run scripts, the page's own CSP refuses them, nothing of the bridge is in it, and Add preview
+    // selection (which needs the bridge) has nothing to read.
+    const svgHtml = panel.preview._panel?.webview?.html || "";
+    const svgSelection = await panel.preview.selection();
+    check("scratch SVG opens in Live Preview via relative scratch/ path with scripts off",
+      panel.preview.currentFile().toLowerCase().endsWith("chart.svg")
+        && panel.preview._panel?.webview?.options?.enableScripts === false
+        && /script-src (?:&#39;|')none(?:&#39;|')/.test(svgHtml) && !/script-src[^;"]*unsafe-inline/.test(svgHtml)
+        && !/acquireVsCodeApi/.test(svgHtml) && svgHtml.includes("svg-script-ran") && svgSelection === null,
+      { file: panel.preview.currentFile(), scripts: panel.preview._panel?.webview?.options?.enableScripts,
+        csp: (/script-src[^;"]*/.exec(svgHtml) || [""])[0], bridge: /acquireVsCodeApi/.test(svgHtml), selection: svgSelection });
+
+    const outsideHtml = path.join(T, "outside-preview.html");
+    fs.writeFileSync(outsideHtml, "<!doctype html><html><body><h1>Outside</h1></body></html>");
+    const outsideOk = await panel.openPreviewFile(outsideHtml, { focus: false });
+    check("openPreviewFile refuses files outside workspace and scratch",
+      outsideOk === false && panel.preview.currentFile().toLowerCase().endsWith("chart.svg"),
+      { outsideOk, current: panel.preview.currentFile() });
+
+    // 5-. The user's own Preview command asks before a file outside the workspace, then opens it static, limited to its
+    // folder; a file too large says so. Solder's own window is answered here, as the user would.
+    const own = require("node:module").createRequire(path.join(REPO, "src", "panel.js"))("vscode");
+    const { previewFromCommand } = require(path.join(REPO, "src", "extension.js"));
+    const asked = [];
+    const oldWarning = own.window.showWarningMessage;
+    const answer = (yes) => { own.window.showWarningMessage = async (text, options, ...buttons) => {
+      asked.push({ text: String(text), modal: !!options?.modal, buttons }); return yes && buttons.includes("Preview") ? "Preview" : undefined; }; };
+    const outsideTabs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => /Preview: outside-preview\.html/.test(t.label));
+    const big = path.join(ws, "big-preview.html");
+    try {
+      answer(false);
+      await vscode.commands.executeCommand("solder.previewFile", vscode.Uri.file(outsideHtml));
+      await sleep(500);
+      check("the Preview command asks, in a modal, before a file outside the workspace, and No opens nothing",
+        asked.length === 1 && asked[0].modal && asked[0].buttons.join() === "Preview" && /outside-preview\.html/.test(asked[0].text) && !outsideTabs().length,
+        { asked, tabs: outsideTabs().length });
+      answer(true);
+      await vscode.commands.executeCommand("solder.previewFile", vscode.Uri.file(outsideHtml));
+      check("after Yes, the Preview command opens the outside file", !!(await until(() => outsideTabs().length, 5000)) && asked.length === 2, { asked });
+      await previewFromCommand(panel, vscode.Uri.file(outsideHtml));
+      await sleep(300);
+      const shownOptions = panel.preview._panel?.webview?.options;
+      const shownHtml = panel.preview._panel?.webview?.html || "";
+      check("it opens static: scripts off, only its own folder readable, no bridge",
+        panel.preview.currentFile().toLowerCase() === path.resolve(outsideHtml).toLowerCase() && shownOptions?.enableScripts === false
+          && (shownOptions?.localResourceRoots || []).map((u) => u.fsPath.toLowerCase()).join() === T.toLowerCase()
+          && /script-src (?:&#39;|')none(?:&#39;|')/.test(shownHtml) && !/acquireVsCodeApi/.test(shownHtml),
+        { file: panel.preview.currentFile(), scripts: shownOptions?.enableScripts, roots: (shownOptions?.localResourceRoots || []).map((u) => u.fsPath) });
+      fs.writeFileSync(big, "x".repeat(5 * 1024 * 1024 + 1));
+      answer(false);
+      await vscode.commands.executeCommand("solder.previewFile", vscode.Uri.file(big));
+      check("a workspace file too large to preview says so, not the workspace message",
+        /big-preview\.html.*larger than 5 MB/.test(asked.at(-1)?.text || "") && !/workspace or scratch/.test(asked.at(-1)?.text || ""), asked.at(-1));
+    } finally {
+      own.window.showWarningMessage = oldWarning;
+      for (const tab of outsideTabs()) { try { await vscode.window.tabGroups.close(tab); } catch {} }
+      fs.rmSync(big, { force: true });
+    }
 
     await panel.onMessage({ type: "previewCode", lang: "html", text: "<!doctype html><html><body><h2>Snippet</h2></body></html>" });
     await sleep(400);
@@ -221,6 +294,38 @@ async function main() {
     const clearedOnSwitch = await until(() => !panel.attachments.some((a) => a.kind === "preview" && a.failed), 3000);
     check("switching Live Preview to clean.html clears prior broken.html error chip", !!clearedOnSwitch, panel.attachments.map((a) => a.label));
 
+    // 5c. Relative scripts, styles and images load from the file's folder (a workspace subfolder, with the document's
+    // own relative <base>, and this chat's scratch area), and a <base> that hides its href after a slash or a quote,
+    // before <head> or inside it, doesn't move the page offsite.
+    const assetReport = async (file) => {
+      const opened = await panel.openPreviewFile(file, { focus: false });
+      const res = await until(() => panel.preview._current?.errors?.find((e) => /RESULT/.test(e.message)), 10000);
+      try { return { opened, seen: JSON.parse(String(res?.message || "").replace(/^.*?RESULT /, "")) }; } catch { return { opened, seen: null }; }
+    };
+    const loads = (r) => r.opened && r.seen && r.seen.css === "rgb(1, 2, 3)" && r.seen.app && r.seen.i === 1 && r.seen.j === 1;
+    const site = path.join(ws, "site", "sub");
+    writeAssets(site);
+    fs.writeFileSync(path.join(site, "index.html"), assetPage("", ""));
+    let seen = await assetReport(path.join(site, "index.html"));
+    check("workspace subfolder HTML loads its relative CSS, JS and images (one in ../shared)", loads(seen), seen);
+    fs.writeFileSync(path.join(site, "relbase.html"), assetPage("", '<base href="./">'));
+    seen = await assetReport(path.join(site, "relbase.html"));
+    check("a document's own relative <base href=\"./\"> keeps its assets loading", loads(seen), seen);
+    const scratchSite = path.join(scratchDir, "site", "inner");
+    writeAssets(scratchSite);
+    fs.writeFileSync(path.join(scratchSite, "page.html"), assetPage("", ""));
+    seen = await assetReport(path.join(scratchSite, "page.html"));
+    check("scratch HTML loads its relative CSS, JS and images", loads(seen), seen);
+    for (const [label, tag] of [["base/href", '<base/href="https://example.invalid/">'], ["title=\"x\"href", '<base title="x"href="https://example.invalid/">']]) {
+      for (const where of ["before <head>", "inside <head>"]) {
+        const file = path.join(site, `evil-${label.replace(/\W+/g, "-")}-${where.replace(/\W+/g, "-")}.html`);
+        fs.writeFileSync(file, where === "before <head>" ? assetPage(tag, "") : assetPage("", tag));
+        seen = await assetReport(file);
+        check(`external <${label}=…> ${where} is neutralised: the base stays the file's folder and its assets load`,
+          loads(seen) && /vscode-resource|vscode-cdn/i.test(seen.seen.base) && /\/site\/sub\/$/i.test(seen.seen.base), seen);
+      }
+    }
+
     // 6. Live localhost dev-server detection from Terminal Bridge streaming chunks + strict URL validation.
     let release;
     const gate = new Promise((r) => { release = r; });
@@ -265,5 +370,6 @@ async function main() {
     for (const f of ["existing.txt", "demo.html", "vite-index.html", "quiet.html", "broken.html", "clean.html", "report.md", "AGENTS.md"]) {
       try { fs.rmSync(path.join(ws, f), { force: true }); } catch {}
     }
+    try { fs.rmSync(path.join(ws, "site"), { recursive: true, force: true }); } catch {}
   }
 }

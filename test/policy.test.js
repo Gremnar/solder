@@ -257,3 +257,258 @@ test("Project commands need no setting of the user's, only an independent policy
   assert.deepEqual([policy.wrap(stale).get("allowRun", 0), policy.wrap(stale).get("allowTestRuns", 0)], [1, 1]);
   assert.deepEqual(stale.updates, []);
 });
+
+test("H2: malformed security-relevant policy values fail closed, stay locked, and still record diagnostics", async () => {
+  const policy = await policyWith({
+    ReadOnly: "true",
+    AllowRun: "true",
+    AllowTestRuns: "false",
+    DocsSearch: "keywords",
+    EmbedDailyBudget: "none",
+  });
+  const user = userConfig({
+    readOnly: false,
+    allowRun: 1,
+    allowTestRuns: 1,
+    docsSearch: "hybrid",
+    embedDailyBudget: 250_000,
+  });
+  const wrapped = policy.wrap(user);
+
+  assert.equal(policy.locked("readOnly"), true);
+  assert.equal(wrapped.get("readOnly", false), 1);
+  assert.equal(policy.locked("allowRun"), true);
+  assert.equal(wrapped.get("allowRun", 1), 0);
+  assert.equal(policy.locked("allowTestRuns"), true);
+  assert.equal(wrapped.get("allowTestRuns", 1), 0);
+  assert.equal(policy.locked("docsSearch"), true);
+  assert.equal(wrapped.get("docsSearch", "hybrid"), "keyword");
+  assert.equal(policy.locked("embedDailyBudget"), true);
+  assert.equal(wrapped.get("embedDailyBudget", 250_000), 0);
+
+  // Problems are still recorded for diagnostics and ADMX remains the single source of truth ("false" is not accepted).
+  for (const prefix of ["ReadOnly:", "AllowRun:", "AllowTestRuns:", "DocsSearch:", "EmbedDailyBudget:"]) {
+    assert.ok(policy.problems.some((p) => p.startsWith(prefix)), `expected diagnostic problem for ${prefix}`);
+  }
+  const falseReadOnly = await policyWith({ ReadOnly: "false" });
+  assert.equal(falseReadOnly.locked("readOnly"), true);
+  assert.equal(falseReadOnly.wrap(user).get("readOnly", false), 1, '"false" string must fail closed, not disable ReadOnly');
+  assert.ok(falseReadOnly.problems.some((p) => p.startsWith("ReadOnly:")));
+
+  // Locked fail-closed settings reject user updates.
+  await wrapped.update("readOnly", false, 1);
+  await wrapped.update("docsSearch", "hybrid", 1);
+  await wrapped.update("embedDailyBudget", 500_000, 1);
+  assert.deepEqual(user.updates, []);
+});
+
+test("S3: refresh reads both hives in parallel, keeps HKLM-over-HKCU merge order, and fails closed on either error", async () => {
+  const started = [];
+  /** @type {Record<string, () => void>} */
+  const release = {};
+  const policy = new Policy({
+    platform: "win32",
+    read: (key) => new Promise((resolve) => {
+      started.push(key);
+      release[key] = () => resolve(/^HKLM/.test(key)
+        ? new Map([["MaxRounds", 12]])
+        : new Map([["MaxRounds", 99], ["Model", "model-a"]]));
+    }),
+  });
+  const pending = policy.refresh();
+  // Both hives must be launched concurrently before either settles.
+  assert.equal(started.length, 2, "expected HKCU and HKLM reads to start in parallel");
+  // Resolve HKLM before HKCU to confirm merge order still puts HKLM over HKCU.
+  release["HKLM\\SOFTWARE\\Policies\\Gremnar\\Solder"]();
+  await new Promise((r) => setImmediate(r));
+  release["HKCU\\SOFTWARE\\Policies\\Gremnar\\Solder"]();
+  await pending;
+  assert.equal(policy.error, "");
+  assert.equal(policy.wrap(userConfig({})).get("maxRounds", 30), 12, "HKLM must override HKCU regardless of completion order");
+  assert.equal(policy.wrap(userConfig({})).get("model", ""), "model-a");
+
+  // If either hive fails, refresh fails closed.
+  for (const failPrefix of ["HKLM", "HKCU"]) {
+    const failing = new Policy({
+      platform: "win32",
+      read: async (key) => {
+        if (key.startsWith(failPrefix)) throw new Error(`${failPrefix} denied`);
+        return new Map([["ReadOnly", 0]]);
+      },
+    });
+    await failing.refresh();
+    assert.match(failing.error, new RegExp(`${failPrefix} denied`));
+    assert.equal(failing.values.size, 0);
+  }
+});
+
+test("S3: readKey parent-first shortcut with injected execFile handles absent, present, query failure, access denied, and unexpected output", async () => {
+  const fs = require("node:fs");
+  const { readKey, KEYS } = require("../src/policy.js");
+  const key = KEYS[0]; // HKLM\SOFTWARE\Policies\Gremnar\Solder
+  const fullKey = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\\Solder";
+
+  // 1. Parent does not list vendor key: settles in one query, never exports.
+  {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      if (args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n", "");
+        return;
+      }
+      cb(new Error("unexpected call"));
+    };
+    const res = await readKey(key, { exec });
+    assert.equal(res, null);
+    assert.equal(calls.length, 1, "absent vendor key should take a single reg query");
+    assert.deepEqual(calls[0], ["query", "HKLM\\SOFTWARE\\Policies", "/reg:64"]);
+  }
+
+  // 2. Parent lists the vendor key: takes full export path and parses values.
+  {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      if (args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n", "");
+        return;
+      }
+      if (args[0] === "export" && args[1] === key) {
+        const regText = `\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[${fullKey}]\r\n"ReadOnly"=dword:00000001\r\n`;
+        fs.writeFileSync(args[2], Buffer.from(regText, "utf16le"));
+        cb(null, "", "");
+        return;
+      }
+      cb(new Error("unexpected call"));
+    };
+    const res = await readKey(key, { exec });
+    assert.ok(res instanceof Map);
+    assert.equal(res.get("ReadOnly"), 1);
+    assert.equal(calls[0][0], "query");
+    assert.equal(calls[1][0], "export");
+  }
+
+  // 3. Parent query fails (e.g. spawn/EACCES error): takes full path and fails closed.
+  {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      const err = Object.assign(new Error("spawn EACCES"), { code: "EACCES" });
+      cb(err, "", "");
+    };
+    await assert.rejects(readKey(key, { exec }), /reg\.exe couldn't run: EACCES/);
+    assert.equal(calls[0][0], "query");
+    assert.equal(calls[1][0], "export");
+  }
+
+  // 4a. Access denied on parent Policies key (exit 1 on every query/export): fails closed.
+  {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      const err = Object.assign(new Error("Command failed"), { code: 1 });
+      cb(err, "", "ERROR: Access is denied.\r\n");
+    };
+    await assert.rejects(readKey(key, { exec }), /reg\.exe couldn't verify the policy key/);
+    assert.ok(calls.some((a) => a[0] === "export"));
+  }
+
+  // 4b. Access denied on vendor/policy subkey (parent lists Gremnar, but export & query of Solder/Gremnar fail): fails closed.
+  {
+    const exec = (_cmd, args, _opts, cb) => {
+      if (args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\r\n", "");
+        return;
+      }
+      const err = Object.assign(new Error("Command failed"), { code: 1 });
+      cb(err, "", "ERROR: Access is denied.\r\n");
+    };
+    await assert.rejects(readKey(key, { exec }), /the policy key is there, but couldn't be read/);
+  }
+
+  // 5. Unexpected output on parent query (empty stdout, unrelated output, or stderr with exit 0): falls through to full path.
+  for (const [stdout, stderr] of [
+    ["", ""],
+    ["   \r\n", ""],
+    ["Access is denied\r\n", ""],
+    ["HKEY_LOCAL_MACHINE\\SOFTWARE\\Other\r\n", ""],
+    ["\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n", "WARNING: partial\r\n"],
+  ]) {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (_cmd, args, _opts, cb) => {
+      calls.push(args);
+      if (calls.length === 1 && args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, stdout, stderr);
+        return;
+      }
+      const err = Object.assign(new Error("Command failed"), { code: 1 });
+      cb(err, "", "ERROR: Access is denied.\r\n");
+    };
+    await assert.rejects(readKey(key, { exec }), /couldn't verify/, `unexpected parent output must take full fail-closed path: ${JSON.stringify([stdout, stderr])}`);
+    assert.equal(calls[1][0], "export");
+  }
+});
+
+test("Minor 3: ReadOnly, AllowRun, AllowTestRuns, DocsSearch and EmbedDailyBudget outside the ADMX's range fail closed like any malformed value", async () => {
+  const user = userConfig({ readOnly: false, allowRun: 1, allowTestRuns: 1, docsSearch: "hybrid", embedDailyBudget: 250_000 });
+  // Out of range, as a DWORD (reg.exe's export gives numbers) or as a REG_SZ of digits.
+  for (const [label, values] of /** @type {[string, Record<string, any>][]} */ ([
+    ["dword", { ReadOnly: 2, AllowRun: 2, AllowTestRuns: 7, DocsSearch: "semantic", EmbedDailyBudget: 100_000_001 }],
+    ["string", { ReadOnly: "2", AllowRun: "4294967295", AllowTestRuns: "10", DocsSearch: "", EmbedDailyBudget: "4294967295" }],
+  ])) {
+    const policy = await policyWith(values);
+    const wrapped = policy.wrap(user);
+    assert.equal(wrapped.get("readOnly", false), 1, `${label}: ReadOnly stays on`);
+    assert.equal(wrapped.get("allowRun", 1), 0, `${label}: AllowRun off`);
+    assert.equal(wrapped.get("allowTestRuns", 1), 0, `${label}: AllowTestRuns off`);
+    assert.equal(wrapped.get("docsSearch", "hybrid"), "keyword", `${label}: DocsSearch keyword`);
+    assert.equal(wrapped.get("embedDailyBudget", 250_000), 0, `${label}: EmbedDailyBudget 0`);
+    for (const name of ["readOnly", "allowRun", "allowTestRuns", "docsSearch", "embedDailyBudget"]) assert.ok(policy.locked(name), `${label}: ${name} locked`);
+    for (const prefix of ["ReadOnly:", "AllowRun:", "AllowTestRuns:", "DocsSearch:", "EmbedDailyBudget:"]) {
+      assert.ok(policy.problems.some((p) => p.startsWith(prefix)), `${label}: a problem is recorded for ${prefix}`);
+    }
+  }
+  // The ends of each range are used as given.
+  const low = (await policyWith({ ReadOnly: 0, AllowRun: 0, AllowTestRuns: 0, DocsSearch: "keyword", EmbedDailyBudget: 0 })).wrap(user);
+  assert.deepEqual(["readOnly", "allowRun", "allowTestRuns", "docsSearch", "embedDailyBudget"].map((n) => low.get(n, "unset")), [0, 0, 0, "keyword", 0]);
+  const highPolicy = await policyWith({ ReadOnly: 1, AllowRun: "1", AllowTestRuns: 1, DocsSearch: "HYBRID", EmbedDailyBudget: "100000000" });
+  const high = highPolicy.wrap(user);
+  assert.deepEqual(["readOnly", "allowRun", "allowTestRuns", "docsSearch", "embedDailyBudget"].map((n) => high.get(n, "unset")), [1, 1, 1, "hybrid", 100_000_000]);
+  assert.deepEqual(highPolicy.problems, []);
+  // Other numbers keep their own handling (no range of the ADMX's is enforced here for them).
+  assert.equal((await policyWith({ MaxRounds: 500 })).wrap(user).get("maxRounds", 30), 500);
+});
+
+test("Minor 8: a line under the vendor key in the parent listing counts as the vendor being there (the key is read in full)", async () => {
+  const fs = require("node:fs");
+  const { readKey, KEYS } = require("../src/policy.js");
+  const key = KEYS[0]; // HKLM\SOFTWARE\Policies\Gremnar\Solder
+  const fullKey = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\\Solder";
+  for (const under of [fullKey, `${fullKey}\\Extra`, "hkey_local_machine\\software\\policies\\GREMNAR\\solder"]) {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (/** @type {any} */ _cmd, /** @type {string[]} */ args, /** @type {any} */ _opts, /** @type {Function} */ cb) => {
+      calls.push(args);
+      if (args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n${under}\r\n`, "");
+        return;
+      }
+      if (args[0] === "export" && args[1] === key) {
+        fs.writeFileSync(args[2], Buffer.from(`\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[${fullKey}]\r\n"AllowRun"=dword:00000000\r\n`, "utf16le"));
+        cb(null, "", "");
+        return;
+      }
+      cb(new Error("unexpected call"));
+    };
+    const res = await readKey(key, { exec: /** @type {any} */ (exec) });
+    assert.ok(res instanceof Map, `${under}: read in full, not taken as absent`);
+    assert.equal(res.get("AllowRun"), 0);
+    assert.deepEqual(calls.map((c) => c[0]), ["query", "export"]);
+  }
+});

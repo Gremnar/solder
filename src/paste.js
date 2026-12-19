@@ -1,74 +1,39 @@
 // @ts-check
 "use strict";
 /**
- * Paste in terminal's check before several lines go into PowerShell as one command, `. { … }` (no `vscode`, tested
- * under node). The wrapper keeps every line waiting for Enter only while the code's own braces balance: a stray `}`
- * would close the wrapper early, and PowerShell would run what follows line by line as it arrives. So the code is
- * wrapped only when this says its braces balance; anything it can't be sure of is pasted the old way, after asking.
+ * Paste in terminal's wrapper for several lines going into PowerShell as one command (no `vscode`, tested under node).
+ *
+ * The code goes in as the text of a single-quoted here-string handed to Invoke-Expression:
+ *
+ *     Invoke-Expression @'
+ *     <the code, unchanged>
+ *     '@
+ *
+ * PowerShell reads a single-quoted here-string as plain text up to its closing line: nothing in it is a brace, a
+ * quote, an escape, a comment or a variable, so whatever the code holds, the input stays unfinished (and nothing runs)
+ * until the wrapper's own last line, which is typed without Enter and waits for yours. Then Invoke-Expression parses
+ * the code as a whole (a syntax error runs none of it) and runs it in the session's own scope, so its variables and
+ * functions stay, as a dot-sourced script's would. It works in Windows PowerShell 5.1 and PowerShell 7, in Constrained
+ * Language Mode too (a script block made with [scriptblock]::Create doesn't: method calls are refused there).
+ *
+ * Only a line of the code itself can close the here-string early: one that starts with a single quote PowerShell
+ * accepts (' ‘ ’ ‚ ‛) followed by `@`. Such code isn't wrapped, nor is code holding a character a PowerShell might take
+ * for a line break (CR, U+0085, U+2028, U+2029): it's pasted the old way, after asking.
  */
+
+/** A line that would close the wrapper's here-string: a single quote of any spelling PowerShell accepts, then @. */
+const CLOSES_HERE_STRING = /(?:^|\n)['\u2018\u2019\u201a\u201b]@/;
+/** Characters that some PowerShell host might read as a line break inside the here-string. */
+const LINE_BREAK_LIKE = /[\r\u0085\u2028\u2029]/;
 
 /**
- * Whether PowerShell code's braces balance, outside its strings and comments: never more closed than opened, all
- * closed at the end, and no string, here-string or comment left open. Conservative: a double-quoted string holding a
- * subexpression (`$(…)`, which can hold quotes of its own) counts as unsure, and unsure is false.
- * @param {string} code
+ * The command to type for several lines of PowerShell, or null when the code can't be wrapped safely.
+ * @param {string} code @returns {string | null}
  */
-function bracesBalance(code) {
-  let depth = 0;
-  let i = 0;
-  const n = code.length;
-  const lineStart = (at) => at === 0 || code[at - 1] === "\n";
-  while (i < n) {
-    const ch = code[i];
-    if (ch === "`") { i += 2; continue; } // an escaped character, whatever it is
-    if (ch === "@" && (code[i + 1] === "'" || code[i + 1] === '"') && /^[ \t]*\r?\n/.test(code.slice(i + 2))) {
-      // A here-string: it ends at a line that starts with its closing quote and @.
-      const close = new RegExp(`\\n${code[i + 1]}@`, "g");
-      close.lastIndex = i + 2;
-      const end = close.exec(code);
-      if (!end) return false;
-      i = end.index + 3;
-      continue;
-    }
-    if (ch === "'") {
-      let j = i + 1;
-      for (;;) {
-        if (j >= n) return false;
-        if (code[j] === "'") { if (code[j + 1] === "'") { j += 2; continue; } break; }
-        j++;
-      }
-      i = j + 1;
-      continue;
-    }
-    if (ch === '"') {
-      let j = i + 1;
-      for (;;) {
-        if (j >= n) return false;
-        if (code[j] === "`") { j += 2; continue; }
-        if (code[j] === "$" && code[j + 1] === "(") return false; // a subexpression: unsure
-        if (code[j] === '"') { if (code[j + 1] === '"') { j += 2; continue; } break; }
-        j++;
-      }
-      i = j + 1;
-      continue;
-    }
-    if (ch === "<" && code[i + 1] === "#") {
-      const end = code.indexOf("#>", i + 2);
-      if (end < 0) return false;
-      i = end + 2;
-      continue;
-    }
-    // A comment starts after whitespace or PowerShell expression delimiters, not mid-word (`a#b` stays one word).
-    if (ch === "#" && (lineStart(i) || /[\s;({\[|)=,\]]/.test(code[i - 1]))) {
-      const end = code.indexOf("\n", i);
-      i = end < 0 ? n : end;
-      continue;
-    }
-    if (ch === "{") depth++;
-    else if (ch === "}" && --depth < 0) return false;
-    i++;
-  }
-  return depth === 0;
+function powershellWrap(code) {
+  const text = String(code ?? "");
+  if (!text || CLOSES_HERE_STRING.test(text) || LINE_BREAK_LIKE.test(text)) return null;
+  return `Invoke-Expression @'\n${text}\n'@`;
 }
 
-module.exports = { bracesBalance };
+module.exports = { powershellWrap };

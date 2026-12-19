@@ -17,6 +17,7 @@ function config() {
  * or Settings), and nothing turns them off again but you, or your organization's ReadOnly policy (a number: 0 or 1).
  */
 function readOnly() {
+  if (policy.error) return true;
   const value = config().get("readOnly", true);
   return typeof value === "number" ? value !== 0 : value !== false;
 }
@@ -35,10 +36,13 @@ function autoPreview() {
 
 /** Turns changes on (read-only mode off), unless the organization sets it. @returns {Promise<boolean>} whether it could */
 async function allowChanges() {
-  if (policy.locked("readOnly")) return false;
+  if (policy.error || policy.locked("readOnly")) return false;
   await config().update("readOnly", false, vscode.ConfigurationTarget.Global);
   return true;
 }
+
+/** What's shown when changes can't be turned on because the organization's settings couldn't be read (policy.error). */
+const READ_ONLY_UNREAD = "Your organization's settings for Solder couldn't be read, so Solder stays read-only until they can be. Ask your IT team.";
 
 /** What's shown when your organization's model filter won't read: no model is offered, or sent to. */
 const MODEL_FILTER_BROKEN = "Your organization's model filter isn't a valid pattern, so no model can be offered. Ask your IT team.";
@@ -62,4 +66,4 @@ function isConfigured(name) {
   return !!(inspected && (inspected.globalValue !== undefined || inspected.workspaceValue !== undefined || inspected.workspaceFolderValue !== undefined));
 }
 
-module.exports = { config, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN };
+module.exports = { config, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD };

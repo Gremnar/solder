@@ -1,8 +1,8 @@
 // @ts-nocheck
 "use strict";
 // One of Solder's checks inside a real VS Code: run with `node check/run.js terminal` (see check/README.md).
-// Paste in terminal into a real Windows PowerShell: several lines go in as one command (`. { … }`), wait for Enter,
-// and run as a script would, an `else` on its own line included. Pasted line by line, PowerShell runs the `if { }`
+// Paste in terminal into a real Windows PowerShell: several lines go in as one command (`Invoke-Expression @'…'@`),
+// wait for Enter, and run as a script would, an `else` on its own line included. Pasted line by line, PowerShell runs the `if { }`
 // as soon as its line ends, and the `else` line then fails on its own.
 const vscode = require("vscode");
 const fs = require("node:fs");
@@ -62,16 +62,26 @@ async function main() {
     check("... in your session, so its variables are still there afterwards", await until(() => read(kept), 8000) === "still here", String(read(kept)));
 
     const here = path.join(T, "here.txt");
-    await panel.onMessage({ type: "pasteInTerminal", text: `$text = @'\nline one\n\n    line three\n'@\n$text | Set-Content '${here}'` });
+    await panel.onMessage({ type: "pasteInTerminal", text: `$text = @"\nline one\n\n    line three \`$x\n"@\n$text | Set-Content '${here}'` });
     enter();
-    check("... a here-string keeps its blank line and indent", await until(() => read(here), 8000) === "line one\n\n    line three", String(read(here)));
+    check("... a here-string keeps its blank line, indent and escapes", await until(() => read(here), 8000) === "line one\n\n    line three $x", String(read(here)));
 
-    // A stray } would close the wrapper early, and the lines after it would run as they arrive, with no Enter: code
-    // whose braces don't balance isn't wrapped, and is asked about first (no answer here: nothing goes in).
+    // Braces, comments and quotes can't end the wrapper early: it's a single-quoted here-string. Here a } closes
+    // nothing PowerShell can see before Enter (the old `. { }` wrapper closed early on `}#{`, and the next line ran
+    // as it arrived); after Enter the code is parsed whole, and its stray } runs none of it.
     const early = path.join(T, "early.txt");
-    await panel.onMessage({ type: "pasteInTerminal", text: `Get-Date\n}\n'ran early' | Set-Content '${early}'\n{` });
+    await panel.onMessage({ type: "pasteInTerminal", text: `if ($true) {}#{\n}\n'ran early' | Set-Content '${early}'\nGet-Date` });
     await sleep(2500);
-    check("code with a stray } isn't wrapped: it's asked about first, and nothing runs", warned.length === 1 && read(early) === null, [warned, read(early)]);
+    check("code that ended the old wrapper early (}#{) is wrapped, not asked about, and nothing runs before Enter", warned.length === 0 && read(early) === null, [warned, read(early)]);
+    enter();
+    await sleep(2500);
+    check("... after Enter its syntax error (the stray }) runs none of it", read(early) === null, String(read(early)));
+
+    // A line starting with '@ would close the here-string early: such code is asked about first (no answer here).
+    const closer = path.join(T, "closer.txt");
+    await panel.onMessage({ type: "pasteInTerminal", text: `$t = @'\nx\n'@\n'ran early' | Set-Content '${closer}'` });
+    await sleep(2500);
+    check("code with its own '@ line isn't wrapped: it's asked about first, and nothing runs", warned.length === 1 && read(closer) === null, [warned, read(closer)]);
 
     // Terminal Bridge Phase 1: auto-capture after Paste in terminal (exit 0) and on failed commands (exit != 0), replacing prior auto-chip.
     panel.attachments = [];

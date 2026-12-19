@@ -15,7 +15,7 @@ const workerRoutes = new WeakMap();
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { exportGuard } = require("./export-guard.js");
-const { bracesBalance } = require("./paste.js");
+const { powershellWrap } = require("./paste.js");
 const { stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
 const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel, previewChipLabel, formatPreviewErrors } = require("./preview.js");
 const { PreviewHost } = require("./preview-host.js");
@@ -54,6 +54,7 @@ const CACHE_DISCOUNT_KEY = "solder.cacheDiscount";
 const MAX_CONCURRENT_RUNS = 4;
 
 const READ_ONLY_LOCKED = "Your organization keeps Solder in read-only mode, so it can't change files.";
+const { READ_ONLY_UNREAD } = require("./config.js"); // while the organization's settings can't be read
 /** An image with an Assist model: they read text only. */
 const IMAGES_NEED_TOOLS = "This chat's model is an Assist model, which reads text only: switch to a Tool model to send an image.";
 const IMAGES_NEED_TOOLS_SHORT = "images need a Tool model (Assist models read text only)";
@@ -1255,16 +1256,16 @@ class SolderPanel {
     terminal.show(false);
     const notePasted = () => { this._pastedTerminal = { terminal, at: Date.now(), code }; };
     if (!code.includes("\n")) { terminal.sendText(code, false); notePasted(); return; }
-    // Several lines into PowerShell go in as one command, inside `. { … }`. Line by line, PowerShell runs each
-    // statement as soon as its line ends: an `if { }` runs before the `else` on the next line arrives, and that line
-    // then fails on its own (so does a `catch`, or a `|` or `.Method()` starting a line). Inside the braces nothing is
-    // finished until the last one, so it all waits for your Enter and runs as one, as a script would; the dot runs it
-    // in your session, so its variables stay. Only where VS Code says the terminal is PowerShell (a terminal just
-    // made gets a moment to say). `using` must start a script, so code with it goes in as before, and so does code
-    // whose braces don't balance (or can't be told to): a stray `}` would close the wrapper early, and PowerShell
-    // would then run what follows as it arrives.
-    if (PWSH.has(await terminalShell(terminal, !open)) && !/^\s*using\s/im.test(code) && bracesBalance(code)) {
-      terminal.sendText(`. {\n${code}\n}`, false);
+    // Several lines into PowerShell go in as one command, `Invoke-Expression @'…'@` (paste.js). Line by line,
+    // PowerShell runs each statement as soon as its line ends: an `if { }` runs before the `else` on the next line
+    // arrives, and that line then fails on its own (so does a `catch`, or a `|` or `.Method()` starting a line). Inside
+    // the single-quoted here-string nothing is code until its closing line, so it all waits for your Enter and runs as
+    // one, as a script would, in your session, so its variables stay. Only where VS Code says the terminal is
+    // PowerShell (a terminal just made gets a moment to say). Code with `using` goes in as before, and so does code
+    // with a line that would close the here-string early.
+    const wrapped = PWSH.has(await terminalShell(terminal, !open)) && !/^\s*using\s/im.test(code) ? powershellWrap(code) : null;
+    if (wrapped) {
+      terminal.sendText(wrapped, false);
       notePasted();
       return;
     }
@@ -1619,14 +1620,36 @@ class SolderPanel {
     return [this.tools.rootOf(fullPath), this.tools.root(), scratch].filter(Boolean);
   }
 
-  /** Open a local HTML or SVG file in Solder's Managed Live Preview. @param {string} fullPath @param {{focus?: boolean}} [options] */
-  openPreviewFile(fullPath, { focus = true } = {}) {
-    return this.preview.openFile(fullPath, {
-      shown: this.tools.shown(fullPath),
-      focus,
-      auto: false,
-      roots: this.previewRootsFor(fullPath),
-    });
+  /** Open a local HTML, SVG, or Markdown file in Solder's Managed Live Preview (workspace or scratch area only). @param {string} fullPath @param {{focus?: boolean}} [options] */
+  async openPreviewFile(fullPath, { focus = true } = {}) {
+    return (await this.previewFileOutcome(fullPath, { focus })).ok;
+  }
+
+  /**
+   * Open a local HTML, SVG, or Markdown file in Live Preview, and say why not when it can't. A file in the workspace or
+   * a scratch area opens as usual. `outside` is passed only by the user's own Preview command, once they've agreed: a
+   * file elsewhere (or any file, in a window with no folder) then opens static, its scripts off and only its folder readable.
+   * @param {string} fullPath @param {{focus?: boolean, outside?: boolean}} [options]
+   * @returns {Promise<{ok: boolean, problem?: import("./preview-host.js").PreviewProblem}>}
+   */
+  async previewFileOutcome(fullPath, { focus = true, outside = false } = {}) {
+    if (!isPreviewablePath(fullPath)) return { ok: false, problem: "unsupported" };
+    const full = path.resolve(fullPath);
+    const realFull = realPath(full);
+    const roots = this.previewRootsFor(full);
+    const wsRoots = this.tools.roots();
+    const scratchAreas = [this.tools.scratchDir, this.chat?.id ? this.tools.scratchPath(this.chat.id) : "", this.tools.scratchRoot()].filter(Boolean);
+    const inWorkspace = wsRoots.some((root) => within(full, root) && within(realFull, realPath(root)));
+    const inScratch = scratchAreas.some((root) => within(full, root) && within(realFull, realPath(root)));
+    const shown = this.tools.shown(full);
+    if (!inWorkspace && !inScratch) {
+      if (!outside) return { ok: false, problem: "outside" };
+      return this.preview.open(full, { shown, focus, auto: false, roots: [path.dirname(full)], scripts: false });
+    }
+    if (inScratch && !roots.some((root) => within(full, root) && within(realFull, realPath(root)))) {
+      roots.push(path.dirname(full));
+    }
+    return this.preview.open(full, { shown, focus, auto: false, roots });
   }
 
   /** @param {string} full */
@@ -2734,7 +2757,7 @@ class SolderPanel {
 
   /** The panel's Enable tools: read-only mode off, for good (only you, in Settings, can turn it on again). */
   async allowChanges() {
-    if (!(await allowChanges())) { vscode.window.showInformationMessage(READ_ONLY_LOCKED); return; }
+    if (!(await allowChanges())) { vscode.window.showInformationMessage(policy.error ? READ_ONLY_UNREAD : READ_ONLY_LOCKED); return; }
     this.post();
   }
 
@@ -3633,6 +3656,10 @@ class SolderPanel {
         let target;
         try { target = this.shownChatPath(file); } catch { vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`); return; }
         if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
+        if (!target.inside && !target.scratch && !this.tools.inScratch(target.full)) {
+          vscode.window.showWarningMessage("Solder only previews files inside the workspace or scratch folder.");
+          return;
+        }
         const ok = await this.openPreviewFile(target.full, { focus: true });
         if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`);
         return;
@@ -4989,6 +5016,10 @@ class SolderPanel {
     if (action === "copyPath") { await vscode.env.clipboard.writeText(target.full); return; }
     if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
     if (action === "preview") {
+      if (!target.inside && !target.scratch && !this.tools.inScratch(target.full)) {
+        vscode.window.showWarningMessage("Solder only previews files inside the workspace or scratch folder.");
+        return;
+      }
       const ok = await this.openPreviewFile(target.full, { focus: true });
       if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`);
       return;

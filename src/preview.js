@@ -174,6 +174,8 @@ function buildMarkdownPreviewCsp(cspSource) {
   const src = String(cspSource || "").trim() || "'self'";
   return [
     "default-src 'none'",
+    `base-uri ${src}`,
+    "form-action 'none'",
     `img-src ${src} data: blob:`,
     "style-src 'unsafe-inline'",
     `font-src ${src} data:`,
@@ -526,17 +528,20 @@ function bustLocalAssetUrls(html, reloadToken) {
 
 /**
  * Local-only Content-Security-Policy for Solder Live Preview:
- * allows local webview assets + inline scripts/styles (required for standalone prototypes and onclick handlers),
- * while blocking outbound network fetches and external CDN loads so prototypes stay offline/proxy-safe.
- * @param {string} cspSource
+ * allows local webview assets + inline scripts/styles when `allowScripts` is true (required for standalone HTML
+ * prototypes and onclick handlers), while blocking outbound network fetches, external `<base>`, form submissions,
+ * and external CDN loads so prototypes stay offline/proxy-safe. SVGs and untrusted workspaces pass `allowScripts: false`.
+ * @param {string} cspSource @param {{allowScripts?: boolean}} [options]
  */
-function buildPreviewCsp(cspSource) {
+function buildPreviewCsp(cspSource, { allowScripts = true } = {}) {
   const src = String(cspSource || "").trim() || "'self'";
   return [
     "default-src 'none'",
+    `base-uri ${src}`,
+    "form-action 'none'",
     `img-src ${src} data: blob:`,
     `style-src ${src} 'unsafe-inline'`,
-    `script-src ${src} 'unsafe-inline'`,
+    allowScripts ? `script-src ${src} 'unsafe-inline'` : "script-src 'none'",
     `font-src ${src} data:`,
     `media-src ${src} data: blob:`,
     "connect-src 'none'",
@@ -626,7 +631,8 @@ function errorBridgeScript(reloadToken = "1") {
 /**
  * Forward-only structural scan for top-level HTML insertion points (`<head>`, `<html>`, `<!doctype>`, `<base>`)
  * skipping HTML comments (`<!-- ... -->`) and raw-text elements (`<script>`, `<style>`, `<textarea>`) so CSP and
- * the error bridge are never injected inside inert comments or JS strings.
+ * the error bridge are never injected inside inert comments or JS strings. A `<base>` before `<head>` counts as an
+ * unsafe prefix, so Solder's own head (CSP and base) is put in front of it.
  * @param {string} html
  */
 function scanHtmlStructure(html) {
@@ -634,8 +640,8 @@ function scanHtmlStructure(html) {
   let headEnd = -1;
   let htmlEnd = -1;
   let doctypeEnd = -1;
-  /** @type {{start: number, end: number, tag: string} | null} */
-  let baseTag = null;
+  /** @type {{start: number, end: number, tag: string}[]} */
+  const baseTags = [];
   let unsafePrefix = false;
   let i = 0;
   const n = s.length;
@@ -688,42 +694,68 @@ function scanHtmlStructure(html) {
     if (tag === "!doctype" && doctypeEnd < 0) doctypeEnd = i;
     else if (tag === "html" && htmlEnd < 0) htmlEnd = i;
     else if (tag === "head" && headEnd < 0) headEnd = i;
-    else if (tag === "base" && !baseTag) baseTag = { start: lt, end: i, tag: rawTag };
-    else if (headEnd < 0) unsafePrefix = true;
+    else if (tag === "base") {
+      baseTags.push({ start: lt, end: i, tag: rawTag });
+      if (headEnd < 0) unsafePrefix = true;
+    } else if (headEnd < 0) unsafePrefix = true;
   }
-  return { headEnd, htmlEnd, doctypeEnd, baseTag, unsafePrefix };
+  return { headEnd, htmlEnd, doctypeEnd, baseTags, unsafePrefix };
 }
 
-/** Resolve a document's own relative `<base href="...">` against `baseHref`; report whether a usable href is present. @param {string} tag @param {string} baseHref */
-function resolveRelativeBaseTag(tag, baseHref) {
-  let usable = false;
-  const rewritten = tag.replace(/((?:^|\s)href\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i, (whole, prefix, dq, sq, uq) => {
+/** Extract a non-opaque origin (`https:`/`http:`/`vscode-resource:`) from a URL, or "". @param {string} raw */
+function localOriginOf(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    if (u.protocol !== "https:" && u.protocol !== "http:" && u.protocol !== "vscode-resource:") return "";
+    return u.origin && u.origin !== "null" ? u.origin : "";
+  } catch { return ""; }
+}
+
+/**
+ * Resolve a document's own relative `<base href="...">` against `baseHref`; strip any external or non-local `<base>`
+ * whose resolved origin does not match `baseHref`/`cspSource` so an HTML file cannot redirect relative loads offsite.
+ * An href is found after a space, a slash or a closing quote, as HTML reads it (`<base/href=…>`, `title="x"href=…`);
+ * a tag that names href without a value that can be read is stripped. `href` is the first resolved one, for a usable tag.
+ * @param {string} tag @param {string} baseHref @param {string} [cspSource]
+ * @returns {{tag: string, usable: boolean, href?: string}}
+ */
+function resolveRelativeBaseTag(tag, baseHref, cspSource = "") {
+  const allowedOrigins = new Set([localOriginOf(baseHref), localOriginOf(cspSource)].filter(Boolean));
+  const attrRe = /((?:^|[\s/"'])href\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+  let sawHref = false;
+  let invalid = false;
+  let first = "";
+  const rewritten = tag.replace(attrRe, (whole, prefix, dq, sq, uq) => {
+    sawHref = true;
     const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '"';
     const val = dq ?? sq ?? uq ?? "";
     const trimmed = String(val).trim();
-    if (!trimmed) return whole;
-    if (/^(?:https?:|vscode-resource:|data:|blob:)/i.test(trimmed)) {
-      usable = true;
+    if (!trimmed) { invalid = true; return whole; }
+    /** @type {URL | null} */
+    let resolved = null;
+    try { resolved = baseHref ? new URL(trimmed, baseHref) : new URL(trimmed); } catch { resolved = null; }
+    const okProtocol = !!resolved && (resolved.protocol === "https:" || resolved.protocol === "http:" || resolved.protocol === "vscode-resource:");
+    if (!okProtocol || !resolved || !resolved.origin || resolved.origin === "null" || !allowedOrigins.has(resolved.origin)) {
+      invalid = true;
       return whole;
     }
-    if (!baseHref) return whole;
-    try {
-      const resolved = new URL(trimmed, baseHref).href;
-      usable = true;
-      return `${prefix}${quote}${escapeAttr(resolved)}${quote}`;
-    } catch { return whole; }
+    if (!first) first = resolved.href;
+    return `${prefix}${quote}${escapeAttr(resolved.href)}${quote}`;
   });
-  return { tag: rewritten, usable };
+  if (!sawHref) return /href/i.test(tag.slice(5)) ? { tag: "", usable: false } : { tag, usable: false };
+  if (invalid) return { tag: "", usable: false };
+  return { tag: rewritten, usable: true, href: first };
 }
 
 /**
  * Transform raw HTML, SVG, or Markdown source into ready-to-render webview HTML with local-only CSP,
- * `<base href>` for relative local assets, cache-busted asset links, and (for HTML/SVG) the error-capture bridge.
- * Leaves HTML layouts 100% full-bleed with zero injected visible DOM/chrome; renders Markdown with strict zero-JS CSP.
+ * `<base href>` for relative local assets, cache-busted asset links, and (for trusted HTML) the error-capture bridge.
+ * Leaves HTML layouts 100% full-bleed with zero injected visible DOM/chrome; renders Markdown, SVG, and untrusted
+ * workspaces with strict zero-JS CSP.
  * @param {string} source
- * @param {{kind: "html" | "svg" | "md", baseHref: string, cspSource: string, reloadToken?: string}} options
+ * @param {{kind?: "html" | "svg" | "md", baseHref: string, cspSource: string, reloadToken?: string, allowScripts?: boolean}} options
  */
-function preparePreviewHtml(source, { kind, baseHref, cspSource, reloadToken = "1" }) {
+function preparePreviewHtml(source, { kind, baseHref, cspSource, reloadToken = "1", allowScripts = true }) {
   const baseTagHtml = baseHref ? `<base href="${escapeAttr(baseHref)}">` : "";
   const marker = `<!-- solder-preview:${escapeAttr(String(reloadToken))} -->`;
 
@@ -779,13 +811,14 @@ function preparePreviewHtml(source, { kind, baseHref, cspSource, reloadToken = "
       `</style></head><body><main class="md-doc">${body}</main>${marker}</body></html>`;
   }
 
-  const csp = buildPreviewCsp(cspSource);
+  const scripts = kind !== "svg" && kind !== "md" && allowScripts !== false;
+  const csp = buildPreviewCsp(cspSource, { allowScripts: scripts });
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(csp)}">`;
-  const bridgeTag = `<script>${errorBridgeScript(reloadToken)}</script>`;
+  const bridgeTag = scripts ? `<script>${errorBridgeScript(reloadToken)}</script>` : "";
 
   if (kind === "svg") {
     const body = String(source ?? "").trim();
-    return `<!doctype html><html><head><meta charset="utf-8">${cspMeta}${baseTagHtml}${bridgeTag}<style>` +
+    return `<!doctype html><html><head><meta charset="utf-8">${cspMeta}${baseTagHtml}<style>` +
       `html,body{margin:0;padding:0;width:100%;height:100%;overflow:auto;display:grid;place-items:center;` +
       `background:var(--vscode-editor-background,#1e1e1e);color:var(--vscode-editor-foreground,#d4d4d4);}` +
       `body{background-image:linear-gradient(45deg,rgba(128,128,128,.08) 25%,transparent 25%),` +
@@ -800,16 +833,22 @@ function preparePreviewHtml(source, { kind, baseHref, cspSource, reloadToken = "
 
   let html = bustLocalAssetUrls(String(source ?? "").replace(/^\uFEFF/, ""), reloadToken);
   const struct = scanHtmlStructure(html);
-  let hasBase = false;
-  if (struct.baseTag) {
-    const resolvedBase = resolveRelativeBaseTag(struct.baseTag.tag, baseHref);
-    hasBase = resolvedBase.usable;
-    if (resolvedBase.tag !== struct.baseTag.tag) {
-      html = html.slice(0, struct.baseTag.start) + resolvedBase.tag + html.slice(struct.baseTag.end);
+  // Solder's own base always comes first, right after its CSP, so no <base> in the document decides where relative
+  // links go: it carries the document's first usable base, resolved against the file's folder, or the folder itself.
+  let docBase = "";
+  if (struct.baseTags.length) {
+    for (let k = struct.baseTags.length - 1; k >= 0; k--) {
+      const bt = struct.baseTags[k];
+      const resolvedBase = resolveRelativeBaseTag(bt.tag, baseHref, cspSource);
+      if (resolvedBase.usable && resolvedBase.href) docBase = resolvedBase.href;
+      if (resolvedBase.tag !== bt.tag) {
+        html = html.slice(0, bt.start) + resolvedBase.tag + html.slice(bt.end);
+      }
     }
   }
-  const inject = `${cspMeta}${hasBase ? "" : baseTagHtml}${bridgeTag}`;
-  const updatedStruct = struct.baseTag ? scanHtmlStructure(html) : struct;
+  const ownBase = docBase ? `<base href="${escapeAttr(docBase)}">` : baseTagHtml;
+  const inject = `${cspMeta}${ownBase}${bridgeTag}`;
+  const updatedStruct = struct.baseTags.length ? scanHtmlStructure(html) : struct;
 
   // If non-whitespace text or unexpected markup precedes `<head>`, prepend a real `<head>` wrapper so Chromium always applies CSP.
   if (updatedStruct.unsafePrefix) {

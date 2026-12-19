@@ -21,8 +21,10 @@ const KEYS = ["HKLM\\SOFTWARE\\Policies\\Gremnar\\Solder", "HKCU\\SOFTWARE\\Poli
 const READ_MS = 10_000;
 
 /**
- * Each setting's policy value: its registry name and what it holds.
- * @type {Record<string, {value: string, kind: "text" | "number" | "list" | "docs" | "folders" | "names" | "choice", choices?: string[]}>}
+ * Each setting's policy value: its registry name, what it holds, and (for security-relevant policies) the safe value
+ * enforced and locked when the registry value is present but malformed. `range` is the ADMX's for a number: one
+ * outside it counts as malformed.
+ * @type {Record<string, {value: string, kind: "text" | "number" | "list" | "docs" | "folders" | "names" | "choice", choices?: string[], failClosed?: string | number, range?: [number, number]}>}
  */
 const SETTINGS = {
   endpoint: { value: "Endpoint", kind: "text" },
@@ -42,16 +44,16 @@ const SETTINGS = {
   instructionFiles: { value: "InstructionFiles", kind: "list" },
   storageLimitGB: { value: "StorageLimitGB", kind: "number" },
   scratchFolder: { value: "ScratchFolder", kind: "text" },
-  docsSearch: { value: "DocsSearch", kind: "choice", choices: ["keyword", "hybrid"] },
+  docsSearch: { value: "DocsSearch", kind: "choice", choices: ["keyword", "hybrid"], failClosed: "keyword" },
   embeddingModel: { value: "EmbeddingModel", kind: "text" },
-  embedDailyBudget: { value: "EmbedDailyBudget", kind: "number" },
+  embedDailyBudget: { value: "EmbedDailyBudget", kind: "number", failClosed: 0, range: [0, 100_000_000] },
   embedTokensPerMinute: { value: "EmbedTokensPerMinute", kind: "number" },
   embeddingsCache: { value: "EmbeddingsCache", kind: "text" },
   docsFolders: { value: "DocsFolders", kind: "docs" },
   skillsFolders: { value: "SkillsFolders", kind: "folders" },
-  readOnly: { value: "ReadOnly", kind: "number" },
-  allowTestRuns: { value: "AllowTestRuns", kind: "number" },
-  allowRun: { value: "AllowRun", kind: "number" },
+  readOnly: { value: "ReadOnly", kind: "number", failClosed: 1, range: [0, 1] },
+  allowTestRuns: { value: "AllowTestRuns", kind: "number", failClosed: 0, range: [0, 1] },
+  allowRun: { value: "AllowRun", kind: "number", failClosed: 0, range: [0, 1] },
   notifyWhenAway: { value: "NotifyWhenAway", kind: "number" },
   autoPreview: { value: "AutoPreview", kind: "number" },
 };
@@ -123,11 +125,11 @@ function fullKeyName(key) {
  * Positively confirm that `key` does not exist by walking up to the nearest readable ancestor via `reg query`
  * and verifying the missing child segment is absent from its enumerated subkeys (locale-independent; fails closed
  * on Access Denied or arbitrary reg.exe failures).
- * @param {string} reg @param {string} key @returns {Promise<void>} resolves if confirmed absent, rejects otherwise
+ * @param {string} reg @param {string} key @param {typeof execFile} [exec] @returns {Promise<void>} resolves if confirmed absent, rejects otherwise
  */
-async function confirmKeyAbsent(reg, key) {
+async function confirmKeyAbsent(reg, key, exec = execFile) {
   const execQuery = (/** @type {string} */ target) => new Promise((resolve, reject) => {
-    execFile(reg, ["query", target, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (err, stdout) => {
+    exec(reg, ["query", target, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (err, stdout) => {
       if (!err) resolve(String(stdout || ""));
       else reject(err);
     });
@@ -161,14 +163,57 @@ function unescapeReg(/** @type {string} */ text) {
 }
 
 /**
- * One key's values, by exporting it with reg.exe. null when the key isn't there.
- * @param {string} key @returns {Promise<Map<string, string | number | string[]> | null>}
+ * Whether a `reg query <policies> /reg:64` result cleanly confirms `vendor` is absent.
+ * Any error, stderr output, empty stdout, or unexpected line returns false so the caller takes the full fail-closed path.
+ * @param {string} policies @param {string} vendor lowercased full key name @param {any} err @param {any} stdout @param {any} stderr
  */
-function readKey(key) {
+function parentConfirmsAbsent(policies, vendor, err, stdout, stderr) {
+  if (err || String(stderr || "").trim()) return false;
+  const fullPolicies = fullKeyName(policies).toLowerCase();
+  const childPrefix = fullPolicies + "\\";
+  const lines = String(stdout || "").split(/\r?\n/);
+  let inHeader = false;
+  let sawValid = false;
+  for (const raw of lines) {
+    if (!raw.trim()) { inHeader = false; continue; }
+    if (inHeader && /^\s{4}\S/.test(raw)) continue;
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed === fullPolicies) { inHeader = true; sawValid = true; continue; }
+    inHeader = false;
+    if (!trimmed.startsWith(childPrefix) || trimmed.length === childPrefix.length) return false;
+    // The vendor key, or a key under it (as a listing that goes deeper would show), means it's there: read it in full.
+    if (trimmed === vendor || trimmed.startsWith(vendor + "\\")) return false;
+    sawValid = true;
+  }
+  return sawValid;
+}
+
+/**
+ * One key's values, by exporting it with reg.exe. null when the key isn't there.
+ * Checks the parent `...\Policies` listing first for the common case where no vendor key exists at all;
+ * any error, denial, vendor presence, or unexpected output falls through to the full fail-closed export path.
+ * @param {string} key @param {{exec?: typeof execFile}} [options] @returns {Promise<Map<string, string | number | string[]> | null>}
+ */
+function readKey(key, { exec = execFile } = {}) {
   const reg = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+  const parts = key.split("\\").filter(Boolean);
+  if (parts.length < 4) return readKeyFully(reg, key, exec);
+  const policies = parts.slice(0, 3).join("\\");
+  const vendor = fullKeyName(parts.slice(0, 4).join("\\")).toLowerCase();
+  return new Promise((resolve) => {
+    try {
+      exec(reg, ["query", policies, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (err, stdout, stderr) => {
+        resolve(parentConfirmsAbsent(policies, vendor, err, stdout, stderr));
+      });
+    } catch { resolve(false); }
+  }).then((absent) => absent ? null : readKeyFully(reg, key, exec));
+}
+
+/** @param {string} reg @param {string} key @param {typeof execFile} exec @returns {Promise<Map<string, string | number | string[]> | null>} */
+function readKeyFully(reg, key, exec) {
   const file = path.join(os.tmpdir(), `solder-policy-${crypto.randomBytes(6).toString("hex")}.reg`);
   return new Promise((resolve, reject) => {
-    execFile(reg, ["export", key, file, "/y", "/reg:64"], { windowsHide: true, timeout: READ_MS }, (error) => {
+    exec(reg, ["export", key, file, "/y", "/reg:64"], { windowsHide: true, timeout: READ_MS }, (error) => {
       const done = (/** @type {() => void} */ then) => { fs.rm(file, { force: true }, () => {}); then(); };
       try {
         if (error && /** @type {any} */ (error).killed) { done(() => reject(new Error("reg.exe took too long"))); return; }
@@ -177,12 +222,12 @@ function readKey(key) {
         if (error || !fs.existsSync(file)) {
           // The export failed. That's "nothing enforced" ONLY if `reg query` fails AND a readable ancestor positively
           // confirms the key is absent: access denied or transient reg.exe failures always fail closed.
-          execFile(reg, ["query", key, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (queryError) => {
+          exec(reg, ["query", key, "/reg:64"], { windowsHide: true, timeout: READ_MS }, (queryError) => {
             if (!queryError) { done(() => reject(new Error("the policy key is there, but reg.exe couldn't export it"))); return; }
             if (/** @type {any} */ (queryError).killed || typeof /** @type {any} */ (queryError).code === "string") {
               done(() => reject(new Error("reg.exe couldn't check the policy key"))); return;
             }
-            confirmKeyAbsent(reg, key).then(() => done(() => resolve(null)), (verifyErr) => done(() => reject(verifyErr)));
+            confirmKeyAbsent(reg, key, exec).then(() => done(() => resolve(null)), (verifyErr) => done(() => reject(verifyErr)));
           });
           return;
         }
@@ -232,14 +277,12 @@ class Policy {
     try {
       /** @type {Map<string, any>} */
       const merged = new Map();
-      // User policy first, computer policy over it.
-      for (const key of [...KEYS].reverse()) {
-        const found = await this.read(key);
-        for (const [name, value] of found || []) merged.set(name.toLowerCase(), value);
-      }
+      // Both hives at once; merged in the same order (user policy first, computer policy over it).
+      const found = await Promise.all([...KEYS].reverse().map((key) => this.read(key)));
+      for (const values of found) for (const [name, value] of values || []) merged.set(name.toLowerCase(), value);
       this.apply(merged, "");
     } catch (error) {
-      this.apply(new Map(), `Your organization's settings for Solder couldn't be read (${/** @type {any} */ (error)?.message || error}), so Solder won't connect until they can be. Ask your IT team.`);
+      this.apply(new Map(), `Your organization's settings for Solder couldn't be read (${/** @type {any} */ (error)?.message || error}), so Solder won't connect, and stays read-only, until they can be. Ask your IT team.`);
     }
     return before !== snapshot();
   }
@@ -249,13 +292,21 @@ class Policy {
     this.error = error;
     this.values = new Map();
     this.problems = [];
-    for (const [setting, { value, kind, choices }] of Object.entries(SETTINGS)) {
+    for (const [setting, { value, kind, choices, failClosed, range }] of Object.entries(SETTINGS)) {
       if (!raw.has(value.toLowerCase())) continue;
       const given = raw.get(value.toLowerCase());
       // Legacy GPO value "default" now maps to "low" so existing deployments stay enforced cleanly.
-      const read = setting === "effort" && String(given).trim().toLowerCase() === "default" ? "low" : coerce(given, kind, choices);
+      let read = setting === "effort" && String(given).trim().toLowerCase() === "default" ? "low" : coerce(given, kind, choices);
+      // A number outside the ADMX's range is malformed too (AllowRun 2 doesn't turn commands on).
+      const outside = !!range && typeof read === "number" && (read < range[0] || read > range[1]);
+      if (outside) read = undefined;
       // The gateway is enforced even when it's malformed: connecting then fails, rather than falling back to the user's.
-      if (read === undefined && setting !== "endpoint") { this.problems.push(`${value}: not a usable ${kind}`); continue; }
+      // Security-relevant settings fail closed and stay locked while still recording the problem for diagnostics.
+      if (read === undefined && setting !== "endpoint") {
+        this.problems.push(outside && range ? `${value}: outside ${range[0]} to ${range[1]}` : `${value}: not a usable ${kind}`);
+        if (failClosed !== undefined) this.values.set(setting, failClosed);
+        continue;
+      }
       this.values.set(setting, read === undefined ? String(given) : read);
       // A pattern that won't read is still enforced (it then matches nothing), and reported.
       if ((setting === "modelFilter" || setting === "toolModels") && typeof read === "string" && read) {
@@ -355,7 +406,7 @@ function coerce(given, kind, choices) {
     case "text": return text.trim();
     case "number": {
       const n = typeof given === "number" ? given : /^\s*\d+\s*$/.test(text) ? Number(text) : NaN;
-      return Number.isFinite(n) ? n : undefined;
+      return Number.isFinite(n) && n >= 0 ? n : undefined;
     }
     case "choice": { const choice = text.trim().toLowerCase(); return choices?.includes(choice) ? choice : undefined; }
     case "list": {

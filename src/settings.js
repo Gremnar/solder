@@ -5,7 +5,7 @@
  * API key (secret storage) and the docs index's state, so the everyday ones are a click away.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, isConfigured } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, isConfigured, READ_ONLY_UNREAD } = require("./config.js");
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
@@ -156,12 +156,13 @@ class SettingsScreen {
       scratchDefault: path.join(this.context.globalStorageUri.fsPath, "scratch"),
       notifyWhenAway: notifyWhenAway() ? "on" : "off",
       autoPreview: autoPreview() ? "on" : "off",
-      // What the organisation enforces: those fields are shown locked.
+      // What the organisation enforces: those fields are shown locked. While its settings can't be read, Solder stays
+      // read-only, so the access switch is locked too.
       locked: Object.fromEntries([["endpoint", "endpoint"], ["model", "model"], ["effort", "effort"], ["rules", "rules"], ["instructionFiles", "instructionFiles"],
         ["promptCaching", "promptCaching"], ["compactAt", "compactAtTokens"], ["maxRounds", "maxRounds"], ["assistMaxRounds", "assistMaxRounds"], ["assistCarryTokens", "assistCarryTokens"], ["docsSearch", "docsSearch"], ["embeddingModel", "embeddingModel"], ["embedBudget", "embedDailyBudget"], ["embedRate", "embedTokensPerMinute"], ["embeddingsCache", "embeddingsCache"], ["modelFilter", "modelFilter"],
         ["toolModels", "toolModels"], ["assistSessionBlock", "assistSessionBlock"], ["kinds", "assistModels"], ["storageLimit", "storageLimitGB"], ["scratchFolder", "scratchFolder"],
         ["access", "readOnly"], ["notifyWhenAway", "notifyWhenAway"], ["autoPreview", "autoPreview"]]
-        .map(([field, name]) => [field, policy.locked(name)])),
+        .map(([field, name]) => [field, policy.locked(name) || (field === "access" && !!policy.error)])),
       orgDocs: policy.orgDocs(), docsLocked: policy.locked("docsFolders"), orgRules: policy.orgRules, policyError: policy.error,
       version: String(this.context.extension?.packageJSON?.version ?? ""),
       skillsFolders: (config.own("skillsFolders", []) || []).map((/** @type {any} */ item) => String(typeof item === "string" ? item : item?.path ?? "")).filter(Boolean),
@@ -238,6 +239,7 @@ class SettingsScreen {
         const value = message.value;
         const policyMap = /** @type {Record<string, string>} */ ({ compactAt: "compactAtTokens", embedBudget: "embedDailyBudget", embedRate: "embedTokensPerMinute", kinds: "assistModels", storageLimit: "storageLimitGB", access: "readOnly" });
         const policyField = policyMap[field] || field;
+        if (field === "access" && policy.error) { note(READ_ONLY_UNREAD, "bad"); return; }
         if (view.locked?.[field] || policy.locked(policyField)) { note("Your organization sets this.", "bad"); return; }
         if (field === "endpoint") {
           const endpoint = String(value || "").trim();

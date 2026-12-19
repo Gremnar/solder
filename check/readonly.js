@@ -105,9 +105,43 @@ async function main() {
     await panel.setup.start();
     check("... and the setup doesn't ask", !panel.setup.view.steps.includes("changes"));
     await panel.setup.handle({ action: "cancel" });
+
+    // A policy that can't be read: read-only, the access switch locked, and Settings, setup and Enable tools say why.
+    const realRead = policy.read;
+    policy.read = async () => { throw new Error("a check's stand-in failure"); };
+    await Object.getPrototypeOf(policy).refresh.call(policy);
+    policy.read = realRead;
+    told.length = 0;
+    await panel.onMessage({ type: "allowChanges" });
+    check("A policy that can't be read: Enable tools says the organization's settings couldn't be read, and changes nothing",
+      /settings for Solder couldn't be read/.test(told[0] || "") && readOnly() === true && raw().inspect("readOnly").globalValue === false, told);
+    await panel.onMessage({ type: "settings" });
+    await panel.onMessage({ type: "settingsScreen", action: "set", field: "access", value: "change" });
+    const unreadView = panel.settingsScreen.view;
+    check("... Settings' switch is locked, and Settings says why and that Solder stays read-only",
+      unreadView.locked.access === true && /couldn't be read/.test(unreadView.notice) && /stays read-only/.test(unreadView.policyError || ""),
+      { notice: unreadView.notice, policyError: unreadView.policyError });
+    await panel.onMessage({ type: "settingsScreen", action: "close" });
+    await panel.setup.start();
+    panel.setup.go("changes");
+    await panel.setup.handle({ action: "allowChanges" });
+    check("... and setup's Enable tools says why and stays on the step",
+      panel.setup.view.step === "changes" && /couldn't be read/.test(panel.setup.view.error) && readOnly() === true, panel.setup.view);
+    await panel.setup.handle({ action: "cancel" });
     policy.apply(new Map([["readonly", 0]]), "");
     await raw().update("readOnly", true, vscode.ConfigurationTarget.Global);
     check("ReadOnly 0 keeps changes on, whatever your setting", readOnly() === false);
+    policy.apply(new Map([["readonly", "false"]]), "");
+    await raw().update("readOnly", false, vscode.ConfigurationTarget.Global);
+    check("malformed ReadOnly fails closed and stays locked", readOnly() === true && policy.locked("readOnly") && policy.problems.some((p) => p.startsWith("ReadOnly:")));
+    policy.apply(new Map(), "policy unreadable");
+    check("unreadable policy (policy.error) fails closed in readOnly() and allowChanges()",
+      readOnly() === true && (await require(path.join(REPO, "src", "config.js")).allowChanges()) === false);
+    const errState = new Map();
+    await raw().update("readOnly", undefined, vscode.ConfigurationTarget.Global);
+    await keepChanges({ globalState: { get: (k) => errState.get(k), update: async (k, v) => { errState.set(k, v); } }, secrets: { get: async () => "a-key" }, globalStorageUri: vscode.Uri.file(path.join(T, "gs-readonly")) });
+    check("keepChanges() does not write readOnly=false or mark settled while policy.error is set",
+      raw().inspect("readOnly").globalValue === undefined && errState.get("readOnlySettled") === undefined);
     policy.apply(new Map(), "");
     policy.refresh = refresh;
     await raw().update("readOnly", undefined, vscode.ConfigurationTarget.Global);
