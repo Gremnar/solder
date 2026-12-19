@@ -50,8 +50,12 @@ const MANIFESTS = new Map([
   ["cargo", /^(?:Cargo\.toml|build\.rs)$/i],
   ["go", /^go\.(?:mod|work)$/i],
   ["dotnet", /\.(?:sln|slnx|[cfv][sb]proj)$|^(?:global\.json|Directory\.Build\.(?:props|targets))$/i],
-  ["pytest", /^(?:pyproject\.toml|pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],
+  ["pytest", /^(?:pyproject\.toml|\.?pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],
 ]);
+/** What pytest reads from a test file's folder and those above it. */
+const PYTEST_FILES = ["conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"];
+/** pytest's common options that take no value, so a word after them can be a target. */
+const FLAGS = /^(?:-[qvxsl]+|--(?:quiet|verbose|exitfirst|showlocals|lf|last-failed|ff|failed-first|sw|stepwise|nf|new-first|no-header|strict-markers|disable-warnings|runxfail))$/;
 /** Common checks that may repeat, by their first argument. */
 const VERBS = new Map([
   ["npm", /^(?:test|t|run|run-script)$/],
@@ -395,6 +399,12 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const optional = (/** @type {string} */ file) => {
       if (fs.lstatSync(file, { throwIfNoEntry: false }) && !saved(file)) listed = false;
     };
+    // A path that leads out of the working folder, as written or once its links are followed.
+    const leaves = (/** @type {string} */ text) => {
+      const file = path.resolve(run, text.split("::", 1)[0]);
+      if (!under(file, root)) return true;
+      try { return !!fs.statSync(file, { throwIfNoEntry: false }) && !under(fs.realpathSync.native(file), root); } catch { return false; }
+    };
     // Every manifest is stamped even once the command can't repeat: the approval card's plan must still match at the
     // start. Only a folder too big to list ends the walk.
     for (let up = 0, dir = run, budget = 4096; manifests && budget >= 0 && up <= parts.length; up++, dir = path.dirname(dir)) {
@@ -411,26 +421,36 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       }
     }
     if (kind === "pytest") {
-      // As with the manifests, a target that can't repeat doesn't end the stamping of the others.
+      // A run repeats only when it names its test files: a folder, or no target at all, collects files nothing stamps,
+      // and an option's path outside the working folder can load anything. A word after an option that may take a
+      // value is no target of its own. As with the manifests, a target that can't repeat doesn't end the stamping.
       const seen = new Set();
-      for (const arg of list) {
+      const words = RUNNER.test(tool) ? list.slice(2) : list;
+      let named = false;
+      for (const [at, arg] of words.entries()) {
+        const option = /^--?[^=]+=(.*)$/s.exec(arg);
+        if (option && leaves(option[1])) listed = false;
         if (arg.startsWith("-")) continue;
+        const valued = at > 0 && /^-[^=]*$/.test(words[at - 1]) && !FLAGS.test(words[at - 1]);
         const target = path.resolve(run, arg.split("::", 1)[0]);
         if (!under(target, root)) { listed = false; continue; }
         const stat = fs.statSync(target, { throwIfNoEntry: false });
         if (!stat) continue;
         const real = fs.realpathSync.native(target);
         if (!under(real, root)) { listed = false; continue; }
-        if (stat.isFile() && !saved(target)) listed = false;
+        if (!stat.isFile()) listed = false;
+        else if (!saved(target)) listed = false;
+        else if (!valued) named = true;
         for (const name of [target, real]) {
           let dir = stat.isDirectory() ? name : path.dirname(name);
           while (path.relative(root, dir) && !seen.has(dir)) {
             seen.add(dir);
-            optional(path.join(dir, "conftest.py"));
+            for (const file of PYTEST_FILES) optional(path.join(dir, file));
             dir = path.dirname(dir);
           }
         }
       }
+      if (!named) listed = false;
     }
 
     let repeatable = false;

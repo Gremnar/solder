@@ -710,10 +710,38 @@ test("Run stamps include conftest along each named pytest file, node and folder"
   const plan = () => commandPlan(context, { program: "python", args: ["-m", "pytest", "-q", "a/b/test_x.py::test_x", "c", "d/test_z.py"] });
   for (const name of ["a", "a/b", "c", "d"]) {
     for (const value of ["first", "other"]) {
+      // The folder collects files nothing stamps, so the run can't repeat, but its card's plan must still match at the start.
       const before = plan();
-      assert.ok(before?.repeatable);
+      assert.equal(before?.repeatable, false);
       fs.writeFileSync(path.join(root, name, "conftest.py"), value);
       assert.notEqual(plan()?.stamp, before.stamp, name);
+    }
+  }
+});
+
+test("Run repeats pytest only for named test files, with the config files on their way stamped", t => {
+  const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/sub/test_a.py": "", "tests/test_b.py": "" });
+  placeholder(tools, "python");
+  placeholder(tools, "pytest");
+  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
+  const plan = (/** @type {string[]} */ args, program = "python") =>
+    commandPlan(context, { program, args: program === "python" ? ["-m", "pytest", ...args] : args });
+  // No target or a folder collects files nothing stamps. A path an option may take isn't a target, and one outside
+  // the working folder can load anything.
+  for (const args of [[], ["-q"], ["tests"], ["-q", "tests/sub/test_a.py", "tests"], ["--ignore", "tests/test_b.py"],
+    ["-k", "tests/test_b.py"], ["-c=../evil.ini", "tests/test_b.py"], ["--rootdir=linked", "tests/test_b.py"],
+    ["--confcutdir=" + path.dirname(root), "tests/test_b.py"]]) assert.equal(plan(args)?.repeatable, false, args.join(" "));
+  for (const args of [["tests/test_b.py"], ["-q", "tests/test_b.py"], ["-x", "-k", "fast", "tests/test_b.py::test_b"],
+    ["--tb=short", "-W=error::DeprecationWarning", "tests/test_b.py"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
+  assert.equal(plan(["tests/test_b.py"], "pytest")?.repeatable, true);
+  assert.equal(plan([], "pytest")?.repeatable, false);
+  // Config files between a named file and the working folder, created or changed, change the stamp.
+  for (const name of ["tests/pytest.ini", "tests/sub/.pytest.ini", "tests/sub/pyproject.toml", "tests/tox.ini", "tests/sub/setup.cfg"]) {
+    for (const value of ["first", "other"]) {
+      const before = plan(["tests/sub/test_a.py"]);
+      assert.equal(before?.repeatable, true, name);
+      fs.writeFileSync(path.join(root, name), value);
+      assert.notEqual(plan(["tests/sub/test_a.py"])?.stamp, before.stamp, name);
     }
   }
 });
