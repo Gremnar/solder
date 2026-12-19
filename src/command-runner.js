@@ -395,10 +395,12 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const optional = (/** @type {string} */ file) => {
       if (fs.lstatSync(file, { throwIfNoEntry: false }) && !saved(file)) listed = false;
     };
-    for (let up = 0, dir = run, budget = 4096; manifests && listed && up <= parts.length; up++, dir = path.dirname(dir)) {
+    // Every manifest is stamped even once the command can't repeat: the approval card's plan must still match at the
+    // start. Only a folder too big to list ends the walk.
+    for (let up = 0, dir = run, budget = 4096; manifests && budget >= 0 && up <= parts.length; up++, dir = path.dirname(dir)) {
       const entries = fs.opendirSync(dir);
       try {
-        for (let entry; listed && (entry = entries.readSync());) {
+        for (let entry; budget >= 0 && (entry = entries.readSync());) {
           if (!budget--) listed = false;
           else if (manifests.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
         }

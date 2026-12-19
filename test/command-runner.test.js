@@ -802,3 +802,25 @@ test("Output at the 2 MiB limit decodes whole, and past it stops without a mark 
   const over = await run("a".repeat(limit - 1) + "\u00e9", 0);
   assert.deepEqual([over.issue, over.lossy, over.excerpt.includes("\ufffd")], ["limit", undefined, false]);
 });
+
+test("Run still stamps the manifests of a command that can't repeat, so the approval card's plan must still match at the start", t => {
+  const { root, tools, context } = fixture(t, { "package.json": "{}", "crate/Cargo.toml": "" });
+  placeholder(tools, "node");
+  placeholder(tools, "cargo");
+  fs.writeFileSync(path.join(tools, "check.js"), "");
+  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
+  // A named script whose real path leaves the working folder: never repeatable, yet its package.json still counts.
+  const node = () => commandPlan(context, { program: "node", args: ["linked/check.js"] });
+  const before = node();
+  assert.equal(before?.repeatable, false);
+  fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
+  assert.notEqual(node()?.stamp, before.stamp);
+  // A Cargo configuration that is a dangling link makes cargo unrepeatable, and the build script beside it still counts.
+  const cargo = () => commandPlan(context, { program: "cargo", args: ["test"], cwd: "crate" });
+  fs.mkdirSync(path.join(root, "crate", ".cargo"));
+  fs.symlinkSync(path.join(tools, "gone"), path.join(root, "crate", ".cargo", "config.toml"), "junction");
+  const first = cargo();
+  assert.equal(first?.repeatable, false);
+  fs.writeFileSync(path.join(root, "crate", "Cargo.toml"), "[package]\n");
+  assert.notEqual(cargo()?.stamp, first.stamp);
+});
