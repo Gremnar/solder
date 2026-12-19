@@ -27,7 +27,7 @@ This release follows 0.9.0. Version 0.9.1 was skipped and never published.
 - Solder reads the computer and user policy at the same time, and stops early when neither has a Solder policy.
 - Saving a very large chat takes slightly longer, because Solder now rechecks the whole file before writing.
 
-**Fewer cache misses.** `run` and `run_tests` now stay listed on `/plan` and review turns, notes, inspections, coordinated work and after you decline a command, and are refused there instead. Before, each of those turns cost the whole chat's cache going in and again coming out. An existing cached chat can still miss once, on its first request after the update.
+**Fewer cache misses.** `run` and `run_tests` now stay listed on `/plan` and review turns, notes, inspections, coordinated work and after you decline a command, and are refused there instead. Before, each of those turns cost the whole chat's cache going in and again coming out. An existing cached chat can still miss once, on its first request after the update. This change was checked with scripted offline sessions only, and hasn't yet been tried with live models.
 
 **Reliability.**
 
