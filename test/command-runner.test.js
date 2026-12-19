@@ -779,3 +779,26 @@ test("A trusted program by name is found on the trusted search path only, never 
   assert.equal(trustedProgram("tool", [root], envWith(path.join(other, "linked"))), "");
   for (const name of ["", "../tool", "con", "cmd", "a b"]) assert.equal(trustedProgram(name, [root], envWith(tools)), "", name);
 });
+
+test("Output that isn't UTF-8 keeps its last bytes as a replacement mark and is flagged; split UTF-8 is not", local, async t => {
+  const run = printer(t);
+  // A legacy tool's "café" with no line end: the last byte starts a sequence that never ends.
+  assert.deepEqual(await run(/** @type {any} */ (Buffer.from("caf\xe9", "latin1")), 0), { code: 0, issue: "", excerpt: "caf\ufffd", clipped: false, lossy: true });
+  assert.deepEqual(await run(/** @type {any} */ (Buffer.from("a\xe9b\n", "latin1")), 1), { code: 1, issue: "", excerpt: "a\ufffdb", clipped: false, lossy: true });
+  // A replacement mark the program wrote itself is text, not a loss.
+  assert.deepEqual(await run("already \ufffd here\n", 0), { code: 0, issue: "", excerpt: "already \ufffd here", clipped: false });
+  const { context } = fixture(t, { "split.cjs": 'process.stdout.write(Buffer.from([0x63, 0xc3]));\n'
+    + 'setTimeout(() => process.stderr.write("e\\n"), 30);\nsetTimeout(() => process.stdout.write(Buffer.from([0xa9, 0x0a])), 60);' });
+  const plan = commandPlan(context, { program: "node", args: ["split.cjs"] });
+  assert.ok(plan);
+  assert.deepEqual(await executeCommand(plan, new AbortController().signal), { code: 0, issue: "", excerpt: "ce\n\u00e9", clipped: false });
+});
+
+test("Output at the 2 MiB limit decodes whole, and past it stops without a mark for the cut", local, async t => {
+  const run = printer(t);
+  const limit = 2 * 1024 * 1024;
+  const whole = await run("a".repeat(limit - 2) + "\u00e9", 0);
+  assert.deepEqual([whole.code, whole.issue, whole.lossy, whole.excerpt.endsWith("a\u00e9")], [0, "", undefined, true]);
+  const over = await run("a".repeat(limit - 1) + "\u00e9", 0);
+  assert.deepEqual([over.issue, over.lossy, over.excerpt.includes("\ufffd")], ["limit", undefined, false]);
+});

@@ -524,14 +524,16 @@ function killTree(child, gone) {
  * One non-interactive child with no input and the plan's environment, never this session's. Output is read to the
  * end, a stop, the time limit (ten minutes at most) or 2 MiB, whichever comes first. A number for code means the
  * command itself exited and issue is empty. Otherwise code is null and issue says why: start, stopped, timeout,
- * limit, capture or interrupted. A stop is never a success.
+ * limit, capture or interrupted. A stop is never a success. Output is read as UTF-8: bytes that aren't, a legacy
+ * tool's say, become replacement marks, and lossy is then true. No other encoding is guessed.
  * @param {NonNullable<ReturnType<typeof commandPlan>>} plan @param {AbortSignal} signal
  * @param {number} [timeoutMs]
- * @returns {Promise<{code:number|null, issue:string, excerpt:string, clipped:boolean}>}
+ * @returns {Promise<{code:number|null, issue:string, excerpt:string, clipped:boolean, lossy?:true}>}
  */
 function executeCommand(plan, signal, timeoutMs = DEADLINE) {
+  let lossy = false;
   const report = (/** @type {number|null} */ code, /** @type {string} */ issue, text = "") =>
-    ({ code: issue ? null : code, issue, ...excerptOf(text, !issue && !!code) });
+    ({ code: issue ? null : code, issue, ...excerptOf(text, !issue && !!code), ...(lossy ? { lossy: true } : {}) });
   if (signal.aborted) return Promise.resolve(report(null, "stopped"));
   return new Promise(resolve => {
     /** @type {ReturnType<typeof spawn>} */
@@ -552,8 +554,25 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
     let settle;
     /** @type {string[]} */
     const text = [];
+    /** Each stream's decoder for the text, and a strict one that only tells whether the bytes were UTF-8. */
+    const streams = [child.stdout, child.stderr].map(stream => ({ stream, text: new StringDecoder("utf8"),
+      strict: new TextDecoder("utf-8", { fatal: true }), open: true }));
+    const strictly = (/** @type {typeof streams[number]} */ s, /** @type {Buffer | undefined} */ buffer = undefined) => {
+      if (lossy) return;
+      try { buffer ? s.strict.decode(buffer, { stream: true }) : s.strict.decode(); } catch { lossy = true; }
+    };
+    // A sequence left incomplete at the end of a stream is its last bytes: kept, as a replacement mark. A stop or
+    // the size limit cut it, which is said already.
+    const flush = (/** @type {typeof streams[number]} */ s) => {
+      if (!s.open) return;
+      s.open = false;
+      if (reason) return;
+      text.push(s.text.end());
+      strictly(s);
+    };
     const finish = () => {
       if (done) return;
+      for (const s of streams) flush(s);
       done = true;
       clearTimeout(timer);
       clearTimeout(settle);
@@ -573,15 +592,18 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
     const abort = () => stop("stopped");
     const timer = setTimeout(() => stop("timeout"), timeoutMs > 0 && timeoutMs < DEADLINE ? timeoutMs : DEADLINE);
     signal.addEventListener("abort", abort, { once: true });
-    for (const stream of [child.stdout, child.stderr]) {
-      const decoder = new StringDecoder("utf8");
-      stream?.on("data", (/** @type {Buffer} */ buffer) => {
+    for (const s of streams) {
+      s.stream?.on("data", (/** @type {Buffer} */ buffer) => {
         if (done || reason) return;
         size += buffer.length;
         if (size > MAX_BYTES) stop("limit");
-        else text.push(decoder.write(buffer));
+        else {
+          text.push(s.text.write(buffer));
+          strictly(s, buffer);
+        }
       });
-      stream?.on("error", () => stop("capture"));
+      s.stream?.on("end", () => { if (!done) flush(s); });
+      s.stream?.on("error", () => stop("capture"));
     }
     child.once("error", () => {
       // No running child to wait for on a failed start. Later errors come from stopping one that has gone.
