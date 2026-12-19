@@ -1,11 +1,54 @@
 # Changelog
 
+## 0.9.2 (2026-12-19)
+
+This release follows 0.9.0. Version 0.9.1 was skipped and never published.
+
+**Where Solder now asks or refuses.** Some steps that went ahead in 0.9.0 now ask first or are refused:
+
+- **Remembered commands ask again sooner.** A pytest or `python -m unittest` command is remembered only when it names its test files, as in `python -m pytest tests/test_invoice.py`. With no target, a folder, or an option path outside the working folder, it asks each time. A remembered test command also asks again after a change to `conftest.py`, `pytest.ini`, `pyproject.toml`, `tox.ini` or `setup.cfg` in the folders above a named test. A remembered `cargo` command asks again after a change to `build.rs` or `.cargo/config.toml`. A command whose project file, such as `package.json` or `Cargo.toml`, is a link to somewhere outside the workspace asks each time.
+- **Settings files of tools that start programs ask first.** Changes to `.cargo`, `.devcontainer`, `.devcontainer.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.envrc`, `Directory.Build.props` and `Directory.Build.targets` now wait for your approval, as `.git` and `.vscode` do. A protected name written with a trailing dot or space, such as `.vscode./tasks.json`, counts too.
+- **Links to network shares are refused.** A link or junction in the workspace that points to a network share now gets the same refusal as a typed `\\server\share` path, before anything reaches that server. Workspace, docs and skills folders set up on a share, and mapped drives, keep working.
+- **Writes that would lose text in a legacy encoding are refused.** An edit to an open Windows-1252 file with characters that encoding can't hold is refused, instead of saving "?" in their place and reporting success. After a save in any legacy encoding, Solder reads the file back and asks you to check it if anything was lost.
+- **Previews outside the workspace ask first.** The **Preview** command can now open a file outside the workspace, or in a window with no folder, after asking. Such a preview is static: its scripts don't run and it shows only files from its own folder. A link in a chat to a page outside the workspace still isn't previewed.
+- **PowerShell paste uses a new wrapper.** Several lines pasted into PowerShell now go in as `Invoke-Expression @'…'@`, with your code unchanged between the quotes. Nothing runs until you press **Enter**. Variables and functions it defines stay in your session, and it works under Constrained Language Mode. Code with its own single-quoted here-string (a line starting with `'@`) isn't wrapped: it's pasted as before, after the usual question.
+- **Run checks the program a link leads to.** `cmd` and elevation tools such as `sudo` or `runas` are refused also when a link or another name leads to them. A toolchain home such as `CARGO_HOME` or `GOPATH` that links into the workspace, or doesn't exist yet, is no longer passed to the program.
+
+**For administrators: policy values that now fail closed.**
+
+- A `ReadOnly`, `EmbedDailyBudget` or `DocsSearch` value that isn't usable no longer leaves the setting to the user. Solder enforces and locks the safe value: read-only mode, no embedding, or keyword search. A `ReadOnly` other than `0` or `1`, an `EmbedDailyBudget` above 100,000,000 and a negative number all count as unusable. A malformed `AllowRun` or `AllowTestRuns` still blocks the tools it covers, as in 0.9.0. Check these values before deploying this version.
+- When the organization's settings can't be read, Solder doesn't connect and stays read-only until they can be. Settings locks its access switch, and Settings, **Enable tools** and the setup say the organization's settings couldn't be read. A fresh install whose first start can't read them starts read-only, as any fresh install does.
+
+**Speed.**
+
+- The chat list reads only the start of each saved chat, so a window with many long chats opens its panel about three times faster.
+- Indexing docs is about three times faster: each file's commit no longer waits for the disk.
+- **Problems** with no path checks the links on the way to the workspace's files once per folder, not once per file, so a workspace on a network share answers much sooner.
+- Solder reads the computer and user policy at the same time, and stops early when neither has a Solder policy.
+
+**Reliability.**
+
+- **Chats.** A summary that was cut off, filtered or empty no longer replaces the chat's history: the chat keeps everything and says the summary failed. The notice stays up long enough to read, and a failed automatic summary isn't requested (and billed) again on every message. It waits until the chat has grown by a tenth of the compaction threshold, and twice that after each further failure. `/compact` always tries. An Assist summary sent whole without a finish reason is used when it's complete.
+- **Saving and deleting.** Saving a chat gives up after three seconds when its lock file can't be removed, instead of hanging. Two windows saving one chat at the same moment no longer lose one window's turns. Deleting a chat that changed in another window while you were confirming asks again, showing the chat as it is now, instead of deleting turns you hadn't seen. A chat whose file is damaged no longer stops Solder opening the next chat at startup, and you can delete it from the chats list. Chats from 0.1.3 and earlier are marked as moved only once every copy has been checked.
+- **Messages typed while Solder works.** A queued message that never goes, because you stopped the reply, it failed, you took the message back, or it couldn't start as a message of its own, returns once to its own chat's box, ahead of anything you've typed since. Its attachments come back, and the editor selection returns as an attachment you can review. Solder names anything it couldn't keep and never sends it again by itself. Before, it could be lost, and its attachments and selection always were.
+- **Gateway.** Reaching the gateway has its own 30-second limit, covering name lookup and the secure handshake. A rate limit on the last retry holds every chat on that model for the wait the gateway asked for. A tool call that arrives after the gateway said a reply had finished is refused, not run. Stop during a retry wait ends it at once. After you stop an Assist reply, Resume no longer sends your last message to the gateway's session a second time: it carries the conversation over instead. Abort listeners no longer pile up after failed requests, and dismissing an approval notification no longer causes an error.
+- **Files.** An open file in another legacy encoding, such as Windows-1250, with letters outside ASCII is no longer refused as changed on disk: Solder compares it in the file's own encoding. Search without ripgrep, and `find_files`, no longer follow links out of the folder they search, and **Problems** with no path lists only the workspace's files. With VS Code's Git extension off or still starting, Solder finds git on the trusted search path, never in the workspace. Run keeps the last bytes of output that isn't UTF-8, shown as �, instead of dropping them.
+- **Docs.** Embeddings that come back broken (the wrong size, or not numbers) are refused instead of being stored and counted as indexed. A SQLite database in the workspace is opened read-only with its schema untrusted, and its virtual tables are listed but never queried. Office files are measured by what they really unpack to.
+- **Live Preview.** A `<base>` tag that hides its address or has no readable one is removed, and Solder's own base always comes first, so a page can't point its relative links elsewhere. When a preview can't open, it says why, such as "larger than 5 MB". SVG previews no longer offer **Add preview selection**.
+- **Copy diagnostics** shows, per language, how soon problems checks after a save heard back and how often they waited the full time.
+
+**Release and CI.**
+
+- Before uploading to the Marketplace, the publish workflow checks the release's `.vsix`, `Solder.admx` and `Solder.adml` against a clean build of the tag, also when run by hand. It reads the package as a strict reader would. Releases made before these checks need **older** ticked to publish again.
+- Publishing no longer passes its Marketplace credential or tokens through the workflow environment or command lines, and sends them over HTTPS only, with TLS 1.2 or later. The test jobs no longer write the GitHub token into the checkout's git config.
+- The tests that need a standalone Node.js 24 run on a pinned, checksum-verified Node.js 24.24.0. The job fails if they skip, or if its test results are missing or empty. `media/visual.js` is syntax-checked.
+
 ## 0.9.0 (2026-12-18)
 
 - **Project commands need no setup.** In a trusted local workspace, a Tool chat with changes enabled can ask to run tests, builds, linters, scripts and short app checks without a setting to turn on. Each new command still waits for your approval on its card, apart from an exact repeat you allowed in that chat. **Decline**, **Forget**, **Stop**, read-only mode and every other limit work as before. The separate Node.js test runner still needs `solder.nodeTestRunner`.
 - **`solder.enableRun` is retired.** Solder no longer reads it in user, workspace or folder settings, and never changes or removes it. A leftover `true` changes nothing, and a leftover `false` no longer keeps commands unavailable. To keep them off, keep Solder in read-only mode or ask your administrator to set `AllowRun` to `0`. VS Code may mark the leftover entry as an unknown setting. You can delete it.
 - **For administrators.** With `AllowRun` unset or `1`, commands are now available without a user opt-in. Neither value grants approval or lifts another limit. Set `AllowRun` to `0` before deploying this version if commands must stay off. `AllowRun=0`, or a malformed `AllowRun`, blocks project commands only and leaves the Node.js test runner available. `AllowTestRuns=0` or a malformed `AllowTestRuns`, enforced read-only mode and a policy that can't be read still block both execution tools. The Group Policy template describes the change.
-- **Token use.** Each eligible request now carries the command tool and its instruction, about 350 tokens at four characters a token. In an existing chat that uses prompt caching, the first such request can cost one cache miss.
+- **Token use.** Each eligible request now carries the command tool and its instruction, about 350 tokens at four characters a token. In an existing chat that uses prompt caching, the first such request can cost one cache miss. So can each turn that leaves the tool out (a /plan or review, a note, an inspection, coordinated work, or the rest of a task after you decline a command), once going in and again coming out.
 
 ## 0.8.1 (2026-12-17)
 
