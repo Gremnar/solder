@@ -229,7 +229,11 @@ function childEnv(env, dirs, roots) {
   }
   for (const name of HOMES) {
     const value = read(env, name);
-    if (typeof value === "string" && localPath(value) && !roots.some(folder => under(value, folder))) out[name] = value;
+    if (typeof value !== "string" || !localPath(value)) continue;
+    try {
+      const real = fs.realpathSync.native(value);
+      if (localPath(real) && !roots.some(folder => under(value, folder) || under(real, folder))) out[name] = value;
+    } catch { /* No verified local toolchain home. */ }
   }
   // Always set, even when empty: Windows gives a child without one this session's whole search path.
   out[win ? "Path" : "PATH"] = dirs.join(path.delimiter);
@@ -286,8 +290,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       : validCommand({ program: args.program, args: [] }) ? "other" : "program");
   }
   if (!binding || typeof binding !== "string" || typeof dirty !== "function" || !Array.isArray(folders)) return refuse();
-  const base = path.basename(args.program);
-  const tool = win ? base.toLowerCase().replace(/\.(?:exe|com)$/, "") : base;
+  const programName = (/** @type {string} */ file) => win
+    ? path.basename(file).toLowerCase().replace(/\.(?:exe|com)$/, "") : path.basename(file);
+  const tool = programName(args.program);
   // No other folder or path would make these run, so they are said before anything is looked up.
   if (REFUSED.test(tool)) return refuse("unsupported");
   if (batch) return refuse("batch");
@@ -330,6 +335,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     }
     if (!program) return refuse();
     const runtime = [program, ...lead].map(fileStamp);
+    if (REFUSED.test(programName(runtime[0][0]))) return refuse("unsupported");
     problem = "program";
     // A name finds only programs outside the projects. A path below the run folder stays inside the working folder.
     if (named ? !fixed && !under(runtime[0][0], root) : runtime.some(r => roots.some(folder => under(r[0], folder)))) return refuse();

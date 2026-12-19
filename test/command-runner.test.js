@@ -742,3 +742,26 @@ test("Run follows manifest links for stamps and disables repeats for outside tar
   t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === file ? path.join(tools, "external") : real(p));
   assert.equal(plan()?.repeatable, false);
 });
+
+test("Run excludes external scripts reached through junctions and tool homes that lead back inside", t => {
+  const { root, tools, context } = fixture(t, { "package.json": "{}" });
+  placeholder(tools, "node");
+  fs.writeFileSync(path.join(tools, "check.js"), "");
+  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
+  context.env.CARGO_HOME = path.join(tools, "alias");
+  fs.symlinkSync(root, context.env.CARGO_HOME, "junction");
+  const plan = commandPlan(context, { program: "node", args: ["linked/check.js"] });
+  assert.equal(plan?.repeatable, false);
+  assert.equal(plan.env.CARGO_HOME, undefined);
+});
+
+test("Run checks the refused program name after following an alias", t => {
+  const { tools, context } = fixture(t);
+  const alias = placeholder(tools, "alias"), target = placeholder(tools, "sudo");
+  const real = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === alias ? target : real(p));
+  /** @type {string[]} */
+  const reasons = [];
+  assert.equal(commandPlan(context, { program: "alias", args: [] }, reason => reasons.push(reason)), null);
+  assert.deepEqual(reasons, ["unsupported"]);
+});
