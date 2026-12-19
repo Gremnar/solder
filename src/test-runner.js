@@ -66,29 +66,55 @@ function identity(full) {
 }
 
 /**
- * Capture the exact targets for the approval card. Repeat under the project lock before spawn.
- * @param {{program:string, cwd:string, folders:string[], binding:string, dirty:(file:string)=>boolean}} context
+ * The working folder by its real path, when the name it was given differs only in how its folders are spelled (an 8.3
+ * short name such as RUNNER~1): on Windows, the same drive, as many folders, none of them a link or junction, and each
+ * the same folder as the real path's at the same depth. Node's read permission is matched against real paths, so the
+ * tests run there. Anything else, such as a link, a junction or a substituted drive on the way, gives "".
+ * @param {string} cwd @param {string} real
+ */
+function sameFolder(cwd, real) {
+  if (!path.relative(real, cwd)) return real;
+  if (process.platform !== "win32") return "";
+  const given = cwd.split(path.sep), found = real.split(path.sep);
+  if (given.length !== found.length || given[0].toLowerCase() !== found[0].toLowerCase()) return "";
+  for (let at = 2; at <= given.length; at++) {
+    const named = given.slice(0, at).join(path.sep), actual = found.slice(0, at).join(path.sep);
+    if (fs.lstatSync(named).isSymbolicLink() || fs.lstatSync(actual).isSymbolicLink()
+      || identity(named).join() !== identity(actual).join()) return "";
+  }
+  return real;
+}
+
+/**
+ * Capture the exact targets for the approval card. Repeat under the project lock before spawn. `problem("folder")`
+ * is told when the working folder is refused only because it isn't the same folder as its real path.
+ * @param {{program:string, cwd:string, folders:string[], binding:string, dirty:(file:string)=>boolean, problem?:(what:"folder")=>void}} context
  * @param {any} args
  */
-function testPlan({ program, cwd, folders, binding, dirty }, args) {
+function testPlan({ program, cwd, folders, binding, dirty, problem }, args) {
   const files = testFiles(args);
   if (!files || !binding || !localPath(cwd) || cwd === path.parse(cwd).root || !trustedRuntime(program, folders)) return null;
   try {
-    const base = fs.realpathSync.native(cwd);
-    if (!localPath(base) || path.relative(base, cwd) || !fs.statSync(base).isDirectory()) return null;
+    const folder = fs.realpathSync.native(cwd);
+    const base = localPath(folder) && fs.statSync(folder).isDirectory() ? sameFolder(cwd, folder) : "";
+    if (!base) {
+      if (localPath(folder) && path.relative(folder, cwd)) problem?.("folder");
+      return null;
+    }
     const real = fs.realpathSync.native(program);
     if (under(real, base) || under(program, base)) return null;
     const binary = fs.statSync(real, { bigint: true });
     const runtime = [real, ...identity(real), String(binary.size), String(binary.mtimeNs), String(binary.ctimeNs)];
     const targets = [];
     for (const name of files) {
-      let full = cwd;
+      let full = base;
       for (const part of name.split("/")) {
         full = path.join(full, part);
         if (fs.lstatSync(full).isSymbolicLink()) return null;
       }
       const st = fs.statSync(full);
-      if (!st.isFile() || st.nlink !== 1 || st.size > 1024 * 1024 || dirty(full)
+      // An editor may hold the file by either name.
+      if (!st.isFile() || st.nlink !== 1 || st.size > 1024 * 1024 || dirty(full) || dirty(path.join(cwd, ...name.split("/")))
         || path.relative(full, fs.realpathSync.native(full))) return null;
       targets.push(hash(fs.readFileSync(full)));
     }
@@ -99,8 +125,9 @@ function testPlan({ program, cwd, folders, binding, dirty }, args) {
       : "'" + program.replaceAll("'", "'\\''") + "'";
     const command = display + " "
       + argv.map(a => a.includes(" ") ? "'" + a + "'" : a).join(" ");
-    const key = hash(JSON.stringify([binding, program, runtime, cwd, identity(cwd), !!args.scratch, argv]));
-    return { program, cwd, argv, command, key, stamp: hash(JSON.stringify([key, targets])), files };
+    const key = hash(JSON.stringify([binding, program, runtime, base, identity(base), !!args.scratch, argv]));
+    // `cwd` is where the tests run; `folder` is the name the working folder was given, for locking it by both.
+    return { program, cwd: base, folder: cwd, argv, command, key, stamp: hash(JSON.stringify([key, targets])), files };
   } catch { return null; }
 }
 

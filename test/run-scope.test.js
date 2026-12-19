@@ -1071,6 +1071,47 @@ test("Approved workspace and scratch tests use different exact commands, with ch
   assert.equal(panel.testPermissions.count(chat.id), 0);
 });
 
+test("A working folder named by its 8.3 short name runs its tests, locked by both names; one through a junction is refused and told once",
+  { skip: testHost.skip || (process.platform !== "win32" && "Windows short names and junctions") }, async t => {
+  const { panel, run, chat, args, a, root, source } = await testScope(t);
+  /** @type {string[]} */
+  const warned = [];
+  const window = /** @type {any} */ (api.window);
+  window.showWarningMessage = async (/** @type {string} */ text) => { warned.push(text); };
+  t.after(() => { delete window.showWarningMessage; });
+  /** @type {string[][]} */
+  const locked = [];
+  const withPaths = panel.pathLock.withPaths.bind(panel.pathLock);
+  panel.pathLock.withPaths = (/** @type {string[]} */ paths, /** @type {any} */ fn, /** @type {any} */ signal) => { locked.push(paths); return withPaths(paths, fn, signal); };
+  const long = path.join(a, "Long Folder Name");
+  fs.mkdirSync(long);
+  fs.writeFileSync(path.join(long, "price.test.cjs"), source);
+  const { execFileSync } = require("node:child_process");
+  const short = execFileSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `for %I in ("${long}") do @echo %~sI`],
+    { encoding: "utf8", windowsVerbatimArguments: true }).trim();
+  if (short.toLowerCase() !== long.toLowerCase()) {
+    // A workspace opened by its short name has its folders spelled that way too.
+    const rootOf = run.tools.rootOf.bind(run.tools);
+    run.tools.rootOf = (/** @type {string} */ full) => full === short ? root : rootOf(full);
+    run.tools.base = () => short;
+    const plan = panel.prepareTests(run, chat, args);
+    assert.ok(plan);
+    assert.equal(plan.cwd, long, "the card shows the real path the tests run in");
+    const result = await plan.execute(false, new AbortController().signal, () => true);
+    assert.equal(result.failed, false, result.output);
+    assert.deepEqual(locked.at(-1)?.map(p => p.toLowerCase()).sort(), [long, short].map(p => p.toLowerCase()).sort());
+  } else t.diagnostic("This volume keeps no 8.3 short names: the short-name half is skipped");
+  // Through a junction: no card, the tests don't run, and the user is told why, once for the folder.
+  const linked = path.join(root, "linked");
+  fs.symlinkSync(long, linked, "junction");
+  run.tools.base = () => linked;
+  assert.equal(panel.prepareTests(run, chat, args), null);
+  assert.equal(panel.prepareTests(run, chat, args), null);
+  assert.equal(warned.length, 1);
+  assert.equal(warned[0], `Tests didn't run. The Node.js test runner runs tests only in a folder opened by its real path, and ${linked} `
+    + `leads to ${long} through a link, a junction or another drive. Open ${long} as the workspace folder to run tests there.`);
+});
+
 for (const change of ["trust", "workspace", "runtime", "mode", "dirty", "connection", "delete", "contents", "switch", "config", "stop"]) {
   test("Pending Node test approval is rechecked after the lock for " + change, testHost, async t => {
     const { root, a, b, panel, chat, workspace, settings, target, plan } = await testScope(t);

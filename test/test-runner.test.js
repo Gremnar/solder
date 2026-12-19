@@ -181,6 +181,56 @@ test("Apostrophes and brackets in working folders stay outside the arguments and
   assert.equal(result.passed, 1);
 });
 
+/** The 8.3 short spelling Windows gives a path, or the path itself where the volume keeps none. @param {string} full */
+function shortName(full) {
+  const { execFileSync } = require("node:child_process");
+  return execFileSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `for %I in ("${full}") do @echo %~sI`],
+    { encoding: "utf8", windowsVerbatimArguments: true }).trim();
+}
+
+test("A working folder named by its 8.3 short name runs by its real path; one reached through a link is refused, saying so",
+  { skip: local.skip || (process.platform !== "win32" && "Windows short names") }, async t => {
+  const { cwd, context } = fixture(t);
+  const long = path.join(cwd, "Long Folder Name", "inner project");
+  fs.mkdirSync(long, { recursive: true });
+  fs.copyFileSync(path.join(cwd, input.files[0]), path.join(long, input.files[0]));
+  const short = shortName(long);
+  if (short.toLowerCase() === long.toLowerCase()) return t.skip("This volume keeps no 8.3 short names");
+  /** @type {string[]} */
+  const told = [];
+  const problem = (/** @type {string} */ what) => { told.push(what); };
+  const real = testPlan({ ...context, cwd: long, problem }, input);
+  const plan = testPlan({ ...context, cwd: short, problem }, input);
+  assert.ok(real && plan, "the short name names the same folder");
+  assert.equal(plan.cwd, long, "it runs by its real path, which Node's read permission matches");
+  assert.equal(plan.folder, short, "and is locked by the name it was given too");
+  assert.equal(real.folder, long);
+  assert.equal(plan.key, real.key);
+  assert.equal(plan.stamp, real.stamp);
+  assert.deepEqual(told, []);
+  // An editor holding the test unsaved by the short name still stops it.
+  const unsaved = path.join(short, input.files[0]).toLowerCase();
+  assert.equal(testPlan({ ...context, cwd: short, dirty: file => file.toLowerCase() === unsaved }, input), null);
+  const result = await executeTests(plan, new AbortController().signal);
+  assert.equal(result.ok, true, result.excerpt);
+  assert.equal(result.passed, 1);
+  // A junction, even one to the same folder at the same depth, can be pointed elsewhere: refused, and the reason told.
+  const linked = path.join(cwd, "Linked Folder Name");
+  fs.symlinkSync(path.join(cwd, "Long Folder Name"), linked, "junction");
+  const direct = path.join(cwd, "inner");
+  fs.symlinkSync(long, direct, "junction");
+  for (const through of [path.join(linked, "inner project"), shortName(path.join(linked, "inner project")), direct]) {
+    told.length = 0;
+    assert.equal(testPlan({ ...context, cwd: through, problem }, input), null, through);
+    assert.deepEqual(told, ["folder"], through);
+  }
+  // Nothing is told for any other refusal.
+  told.length = 0;
+  assert.equal(testPlan({ ...context, cwd: short, problem }, { files: ["missing.test.js"] }), null);
+  assert.equal(testPlan({ ...context, cwd: path.join(cwd, "missing"), problem }, input), null);
+  assert.deepEqual(told, []);
+});
+
 test("Retiring one remembered command preserves other approvals in the same chat", () => {
   const p = new TestPermissions();
   const a = { key: "one", stamp: "first" }, b = { key: "two", stamp: "second" };

@@ -293,6 +293,8 @@ class SolderPanel {
     this.projectNames = new Map();
     this.testPermissions = new TestPermissions();
     this.testEpoch = 0;
+    /** Working folders, in lower case, whose refusal by the test runner was already explained. @type {Set<string>} */
+    this.testFolderWarned = new Set();
     /** @type {AbortController | undefined} */
     this.runningTest = undefined;
     /** General commands remembered per chat, separately from tests: one never stands in for the other. In memory only. */
@@ -891,7 +893,7 @@ class SolderPanel {
   /** Bind a test approval to this chat, connection, directory, runtime and exact test inputs.
    * @param {any} run @param {any} chat @param {any} args */
   prepareTests(run, chat, args) {
-    const describe = () => {
+    const describe = (/** @type {boolean} */ planning = false) => {
       const program = this.testRuntime(run);
       if (!program || chat !== run.chat || chat.id !== run.id || !run.route || run.route !== this._client) return null;
       const tools = run.tools;
@@ -905,16 +907,18 @@ class SolderPanel {
       const binding = JSON.stringify([this.testEpoch, run.id, model, workerRoutes.get(run.route), tools.location.binding, chat.project || ""]);
       const dirty = (/** @type {string} */ file) => vscode.workspace.textDocuments.some(d =>
         d.isDirty && d.uri.scheme === "file" && !path.relative(d.uri.fsPath, file));
-      return testPlan({ program, cwd, folders: [...tools.roots(), scratch], binding, dirty }, args);
+      const problem = planning ? () => this.warnTestFolder(cwd) : undefined;
+      return testPlan({ program, cwd, folders: [...tools.roots(), scratch], binding, dirty, problem }, args);
     };
-    const plan = describe();
+    const plan = describe(true);
     if (!plan) return null;
     // Background work must wait for a card in its own chat, even with a prior exception.
     const allowed = this.testPermissions.allows(run.id, plan) && this.chat?.id === run.id;
     if (!allowed) this.testPermissions.revoke(run.id, plan);
     return { command: plan.command, cwd: plan.cwd, allowed,
       execute: (/** @type {boolean} */ remember, /** @type {AbortSignal} */ signal, /** @type {()=>boolean} */ current) =>
-        this.pathLock.withPaths([plan.cwd], async () => {
+        // By the name the working folder was given and by the real path the tests run in.
+        this.pathLock.withPaths([...new Set([plan.cwd, plan.folder])], async () => {
           await this.store.saving.get(run.id);
           if (!current() || this.chat?.id !== run.id || this.runningTest || !this.store.atKnownRevision(run.id)
             || describe()?.stamp !== plan.stamp || (allowed && !this.testPermissions.allows(run.id, plan))) {
@@ -930,6 +934,17 @@ class SolderPanel {
           } finally { this.runningTest = undefined; }
         }, signal),
     };
+  }
+
+  /** Say why the Node.js test runner refused a working folder that leads elsewhere, once a window for each folder. The
+   * model is told only that the tests didn't run. @param {string} cwd */
+  warnTestFolder(cwd) {
+    const key = cwd.toLowerCase(), real = realPath(cwd);
+    if ((this.testFolderWarned ??= new Set()).has(key)) return;
+    this.testFolderWarned.add(key);
+    void vscode.window.showWarningMessage(`Tests didn't run. The Node.js test runner runs tests only in a folder opened by its `
+      + `real path, and ${cwd} leads to ${real} through a link, a junction or another drive. Open ${real} as the workspace `
+      + "folder to run tests there.");
   }
 
   /** Revoke every remembered command and stop any command still running, in every chat. */
