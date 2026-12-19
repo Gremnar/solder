@@ -216,6 +216,52 @@ async function main() {
     check("a summarised message can't be changed", panel.chat.messages.length === 8 && asked.length === 0);
     await panel.onMessage({ type: "deleteMessage", index: 1 });
     check("... nor a reply (only your messages)", panel.chat.messages.length === 8);
+
+    // ---- a message put back in the box that the page never acknowledges: Send waits and says why; on the second try
+    // Reload panel is offered, and loading the page again brings the message in and lets Send through. The panel's
+    // real page, in a tab of its own; its acknowledgements are dropped until the page has loaded a second time.
+    const told = [], warned = [];
+    const quiet = stub(own.window, "showInformationMessage", async (text) => { told.push(String(text)); return undefined; });
+    const offer = stub(own.window, "showWarningMessage", async (text, ...buttons) => { warned.push({ text: String(text), buttons }); return "Reload panel"; });
+    const tab = vscode.window.createWebviewPanel("solder.check", "Solder check", vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true });
+    const receive = panel.receiveMessage;
+    try {
+      const until = async (fn, ms = 10000) => { const end = Date.now() + ms; while (!fn() && Date.now() < end) await sleep(100); return fn(); };
+      let readies = 0, dropped = 0;
+      panel.receiveMessage = async (view, m) => {
+        if (m?.type === "ready") readies++;
+        if (m?.type === "draftReceived" && readies < 2) { dropped++; return; }
+        return receive.call(panel, view, m);
+      };
+      panel.chat.compaction = null;
+      panel.draftReplies.clear(); // the stand-in view above acknowledged nothing
+      panel.resolveWebviewView({ webview: tab.webview, get visible() { return tab.visible; }, onDidChangeVisibility: () => ({ dispose() {} }) });
+      await until(() => readies === 1);
+      panel.deliverDraftReply({ type: "editText", chatId: panel.chat.id, text: "returned words" });
+      await until(() => dropped > 0);
+      const held = () => panel.checkComposer({ type: "send", chatId: panel.chat.id, composer: panel.composerVersion(panel.settings()) });
+      let seen = dropped;
+      const first = held();
+      check("Send waits for a message put back in the box, and says so", readies === 1 && first === false && panel.draftReplies.size === 1
+        && told.at(-1) === "Solder is putting a message back in this chat's box. Check the box, then send again." && !warned.length, { readies, dropped, first, told, replies: panel.draftReplies.size, warned });
+      await until(() => dropped > seen);
+      seen = dropped;
+      const second = held();
+      await until(() => readies === 2);
+      await until(() => panel.draftReplies.size === 0);
+      check("... the replay went unanswered too: Reload panel is offered, and the page loads again and takes the message",
+        second === false && warned.length === 1 && warned[0].buttons.join() === "Reload panel" && /hasn't arrived/.test(warned[0].text) && readies === 2
+          && panel.draftReplies.size === 0, { second, warned, readies, dropped, replies: panel.draftReplies.size });
+      await until(() => panel.composerDrafts?.has(panel.chat.id));
+      const after = held();
+      check("... with the message in the box, and Send no longer waits", panel.composerDrafts?.has(panel.chat.id) && after === true,
+        { drafts: [...(panel.composerDrafts || [])], after, told: told.slice(-2) });
+    } finally {
+      panel.receiveMessage = receive;
+      offer?.();
+      quiet?.();
+      tab.dispose();
+    }
   } finally {
     for (const back of undo) back?.();
   }

@@ -278,6 +278,70 @@ test("an unacknowledged recovery replayed to a new webview twice still lands onc
   assert.equal(ui.input.value, `${STEER}\n\nnewer words`);
 });
 
+test("a returned message the webview never takes holds Send in its chat and says why; Reload panel brings it in with the draft kept", async t => {
+  const s = await fixture(t);
+  const run = await s.start();
+  await s.steer(run);
+  s.dispose();
+  await endings.stop(s, run);
+  // A new webview takes the returned text, but its acknowledgements never reach the host.
+  const stored = s.ui.saved();
+  s.panel.view = { visible: true, webview: { postMessage: () => true } };
+  const ui = composer(s.panel, stored);
+  await s.panel.onMessage({ type: "ready" });
+  assert.equal(s.panel.draftReplies.size, 1);
+  assert.equal(ui.input.value, `${STEER}\n\nnewer words`);
+  /** @type {{text: string, buttons: string[]}[]} */
+  const warned = [];
+  let answer = /** @type {string | undefined} */ (undefined);
+  const warning = api.window.showWarningMessage;
+  api.window.showWarningMessage = async (/** @type {string} */ text, /** @type {string[]} */ ...buttons) => { warned.push({ text, buttons }); return answer; };
+  t.after(() => { api.window.showWarningMessage = warning; });
+  // Typed without passing the old webview's messages on: none of its acknowledgements arrives.
+  const send = async () => {
+    ui.input.value += " and send";
+    ui.input.emit("input");
+    const message = ui.click();
+    assert.equal(ui.input.value, "", "the box clears while the host decides");
+    await s.panel.receiveMessage(s.panel.view, message);
+    await tick();
+    return message;
+  };
+  notices.length = 0;
+  const before = s.panel.chat.messages.length;
+  await send();
+  assert.equal(s.panel.chat.messages.length, before, "nothing was sent");
+  assert.match(ui.input.value, /Use the second total instead/, "the draft is back in the box");
+  assert.deepEqual(notices, ["Solder is putting a message back in this chat's box. Check the box, then send again."]);
+  assert.equal(warned.length, 0);
+  // The replay went unanswered too: the webview missed it. Send still waits, and the way forward is offered.
+  await send();
+  assert.equal(s.panel.chat.messages.length, before);
+  assert.match(ui.input.value, /Use the second total instead/);
+  assert.equal(notices.length, 1);
+  assert.deepEqual(warned, [{ text: "A message Solder put back in this chat's box hasn't arrived, so Send waits for it. "
+    + "Reload the panel to bring it in. What's in the box stays.", buttons: ["Reload panel"] }]);
+  // Reload panel loads the page again; the new page gets the text once, keeps what the old one saved, and Send works.
+  answer = "Reload panel";
+  let loads = 0;
+  s.panel._media = /** @type {any} */ ({ fsPath: "media" });
+  s.panel.html = () => `<page ${++loads}>`;
+  const old = s.panel.view;
+  await send();
+  await tick();
+  assert.equal(old.webview.html, "<page 1>");
+  const kept = ui.saved();
+  ui.dispose();
+  s.panel.view = { visible: true, webview: { postMessage: () => true } };
+  const fresh = composer(s.panel, kept);
+  await s.panel.onMessage({ type: "ready" });
+  await fresh.flush();
+  assert.equal(s.panel.draftReplies.size, 0);
+  assert.equal(fresh.input.value.split(STEER).length, 2, "the returned text is there once");
+  assert.match(fresh.input.value, /and send and send and send$/);
+  assert.equal(s.panel.checkComposer({ type: "send", chatId: s.a.id, composer: s.panel.composerVersion(s.panel.settings()) }), true);
+});
+
 test("deleting a chat drops its held automatic summary, and leaves another chat's", async t => {
   const s = await fixture(t);
   const hold = { attempt: "0:2:2:model-a", model: "model-a", tokens: 120_000 };

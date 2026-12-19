@@ -320,6 +320,10 @@ class SolderPanel {
     this.composerDrafts = new Set();
     /** @type {Map<string, any>} */
     this.draftReplies = new Map();
+    /** Returned messages replayed after a held Send, so a second held Send can tell the webview missed them. @type {WeakSet<object>} */
+    this.replayedReplies = new WeakSet();
+    /** The panel page's folder, for loading the page again. @type {vscode.Uri | undefined} */
+    this._media = undefined;
     /** Your key, which goes only to the gateway it was saved for (your organization's address takes it along). */
     this.savedKey = new SavedKey(context.secrets, KEY, () => ({ endpoint: String(solderSettings().get("endpoint", "") || ""), trusted: policy.locked("endpoint") }));
     this.setup = new SetupWizard(context, this.savedKey, () => this.post(), { skills: () => this.skillsOffered().length,
@@ -466,6 +470,7 @@ class SolderPanel {
     this._lastEditorKey = "\0";
     this._resetPostedLive();
     const media = vscode.Uri.joinPath(this.context.extensionUri, "media");
+    this._media = media;
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
     view.webview.html = this.html(view.webview, media);
     view.webview.onDidReceiveMessage((message) => this.receiveMessage(view, message).catch((error) =>
@@ -1955,6 +1960,22 @@ class SolderPanel {
     if (this.view) for (const reply of this.draftReplies?.values() || []) void this.tryPost(this.view, reply);
   }
 
+  /** Offered when Send was held for a returned message, its replay went unanswered, and Send was pressed again. */
+  async offerPanelReload() {
+    const choice = await vscode.window.showWarningMessage("A message Solder put back in this chat's box hasn't arrived, so Send waits for it. "
+      + "Reload the panel to bring it in. What's in the box stays.", "Reload panel");
+    if (choice === "Reload panel") this.reloadView();
+  }
+
+  /** Load the panel's page again, as VS Code does when it restores the view. The new page starts from what the old one
+   * saved (its boxes and the returned messages it already took), says it's ready, and is sent the state and every
+   * returned message not yet taken. @returns {boolean} */
+  reloadView() {
+    if (!this.view || !this._media) return false;
+    this.view.webview.html = this.html(this.view.webview, this._media);
+    return true;
+  }
+
   forgetDraft(id) {
     this.knowledge.pending.delete(id);
     this.compactHolds?.delete(id);
@@ -3437,7 +3458,8 @@ class SolderPanel {
     const sameChat = message.chatId === this.chat.id;
     if (sameChat && this.syncChat(true) === "gone") message.restoreTarget = this.chat.id;
     if (!sameChat) message.restoreTarget = this.recoverOffscreen(message.chatId);
-    const pendingEdit = [...(this.draftReplies?.values() || [])].some(reply => reply.chatId === message.chatId);
+    const waiting = [...(this.draftReplies?.values() || [])].filter(reply => reply.chatId === message.chatId);
+    const pendingEdit = waiting.length > 0;
     if (sameChat && this.chat.id === message.chatId && this.view && this.view.visible !== false &&
         !this.editing?.has(message.chatId) && !pendingEdit &&
         message.composer === this.composerVersion(this.settings()) &&
@@ -3456,7 +3478,17 @@ class SolderPanel {
     this._lastEditorKey = "\0";
     this.post();
     this.postEditor();
-    if (pendingEdit) this.replayDraftReplies();
+    if (pendingEdit) {
+      // Send waits until the webview takes what came back to this chat's box (an Edit's text, or a message typed while
+      // a reply worked that never went), so nothing goes without it. When an earlier refusal's replay went unanswered
+      // too, the webview missed it: reloading the panel is offered, which loses nothing.
+      const missed = waiting.some(reply => this.replayedReplies?.has(reply));
+      for (const reply of waiting) (this.replayedReplies ??= new WeakSet()).add(reply);
+      this.replayDraftReplies();
+      if (missed) void this.offerPanelReload();
+      else vscode.window.showInformationMessage("Solder is putting a message back in this chat's box. Check the box, then send again.");
+      return false;
+    }
     vscode.window.showInformationMessage("The conversation, recipient or attachments changed. Check the draft and send again.");
     return false;
   }
