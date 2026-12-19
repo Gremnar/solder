@@ -1076,6 +1076,49 @@ test("A plain value is ASCII letters, digits and _ at both ends and . - + betwee
   }
 });
 
+test("A path a command names asks when any of its names ends in a dot or a space or holds a colon, which Windows reads apart from Node.js", t => {
+  const { root, tools, context } = fixture(t, {
+    "verify.cjs": "", "check.py": "", "readfile.py": "", "check.ps1": "", "readfile.ps1": "", "foo.txt": "FOO", "sub/x.json": "{}",
+    "App.csproj": "", "package.json": JSON.stringify({ scripts: { test: "node verify.cjs" } }), "gomod/go.mod": "", "gomod/pkg/a.go": "",
+  });
+  for (const name of ["node", "python", "pwsh", "dotnet", "npm", "go"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "secret.txt"), "");
+  for (const link of ["outlink", "long_junction_name", "gomod/linkdir"]) fs.symlinkSync(out, path.join(root, link), "junction");
+  // Node.js reads "foo.txt." as a file of that name, which here is another file; Windows programs read foo.txt. A colon
+  // names a stream of foo.txt.
+  const odd = (/** @type {string} */ name) => (win ? "\\\\?\\" : "") + path.join(root, name);
+  fs.writeFileSync(odd("foo.txt."), "ODD");
+  fs.writeFileSync(odd("App.csproj."), "");
+  fs.mkdirSync(odd("sub."));
+  fs.writeFileSync(odd("sub./x.json"), "{}");
+  fs.writeFileSync(path.join(root, "foo.txt:stream"), "");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  /** @type {[string, string[], string?][]} */
+  const asks = [
+    // The third recheck's lines: outlink and long_junction_name are junctions to a folder outside the working folder.
+    ["python", ["check.py", "outlink."]], ["python", ["check.py", "outlink "]], ["pwsh", ["-NoProfile", "-File", "check.ps1", "outlink."]],
+    ["python", ["readfile.py", "foo.txt."]], ["python", ["readfile.py", "foo.txt "]], ["pwsh", ["-NoProfile", "-File", "readfile.ps1", "foo.txt."]],
+    ["node", ["verify.cjs", "foo.txt:stream"]], ["python", ["readfile.py", "foo.txt:stream"]],
+    ["go", ["test", "./linkdir."], "gomod"], ["go", ["test", "./linkdir./..."], "gomod"], ["go", ["test", "./linkdir /..."], "gomod"],
+    // The same in a folder's name, a flag's value, a target, and the other ways a go pattern names a folder.
+    ["node", ["verify.cjs", "sub./x.json"]], ["node", ["verify.cjs", "--input=foo.txt."]], ["dotnet", ["build", "App.csproj."]],
+    ["npm", ["test", "--", "foo.txt."]], ["npm", ["test", "--", "foo.txt:stream"]], ["go", ["test", "./pkg:x"], "gomod"],
+    ["go", ["test", "./pkg./..."], "gomod"], ["go", ["test", ".\\linkdir.\\..."], "gomod"],
+    ["go", ["test", path.join(root, "gomod", "linkdir.") + path.sep + "..."], "gomod"],
+  ];
+  // Where the volume keeps short names, the junction's 8.3 name, which leads outside with or without the dot.
+  if (fs.existsSync(path.join(root, "LONG_J~1"))) asks.push(["python", ["check.py", "LONG_J~1."]], ["python", ["check.py", "LONG_J~1"]]);
+  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
+  for (const [program, args, cwd] of /** @type {[string, string[], string?][]} */ ([
+    ["python", ["readfile.py", "foo.txt"]], ["node", ["verify.cjs", "sub/x.json"]], ["dotnet", ["build", "App.csproj"]],
+    ["npm", ["test", "--", "foo.txt"]], ["go", ["test", "./pkg"], "gomod"], ["go", ["test", "./pkg/..."], "gomod"],
+    ["go", ["test", "./pkg/../pkg"], "gomod"],
+  ])) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
+});
+
 test("F2: a remembered go check names local packages whose folders, and all below a /..., stay inside the working folder", t => {
   const { root, tools, context } = fixture(t, { "gomod/go.mod": "", "gomod/pkg/a.go": "", "gomod/pkg/deep/b.go": "", "gomod/main_test.go": "" });
   placeholder(tools, "go");

@@ -446,13 +446,19 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // A saved file in the working folder that the command names. The process reads the copy on disk, so unsaved
     // edits stop the run.
     let listed = true;
+    // Every name a path has below the working folder must be one Windows keeps as written (`plain`). Node.js reads "a."
+    // and "a " as names of their own, which other programs on Windows read as "a", and "a:s" is a stream of "a".
+    const asWritten = (/** @type {string} */ file) => {
+      const rest = path.relative(root, file);
+      return !rest || rest.split(path.sep).every(plain);
+    };
     const saved = (/** @type {string} */ text) => {
       if (!text || text.length > 1024 || /^-|[*?"<>|]/.test(text)
         || (win && text.replace(/^[a-z]:(?=[\\/])/i, "").includes(":"))) return false;
       const file = path.resolve(run, text);
       /** @type {fs.BigIntStats | undefined} */
       let stat;
-      try { stat = under(file, root) ? fs.statSync(file, { bigint: true }) : undefined; } catch { /* Not a file. */ }
+      try { stat = under(file, root) && asWritten(file) ? fs.statSync(file, { bigint: true }) : undefined; } catch { /* Not a file. */ }
       if (!stat?.isFile()) return false;
       const real = fs.realpathSync.native(file);
       if (!under(real, root)) return listed = false;
@@ -481,14 +487,15 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // existing folder, and nothing go reads there or below a "/..." may be a link or anything odd: go 1.23 and later on
     // Windows walks into junctions. Names go skips (".x", "_x", testdata) don't count. An import path that isn't local
     // (`fmt`, `all`, `example.com/x`) is found through the module, GOPATH or GOROOT, outside the working folder, and a
-    // "..." anywhere but as a whole last part matches names nothing here lists. Too much to read, or any error, asks.
+    // "..." anywhere but as a whole last part matches names nothing here lists. A folder named as Windows wouldn't keep
+    // it (`asWritten`), too much to read, or any error, asks.
     const goPackages = (/** @type {string} */ word) => {
       try {
         const slashed = win ? word.replace(/\\/g, "/") : word;
         if (!/^\.\.?(?:\/|$)/.test(slashed) && !path.isAbsolute(word)) return false;
         const all = /(?:^|\/)\.\.\.$/.test(slashed), fixed = all ? slashed.slice(0, -3) || "." : slashed;
         const dir = path.resolve(run, fixed);
-        if (fixed.includes("...") || !under(dir, root) || !under(nearestReal(dir), root)) return false;
+        if (fixed.includes("...") || !under(dir, root) || !asWritten(dir) || !under(nearestReal(dir), root)) return false;
         const stat = fs.statSync(dir, { throwIfNoEntry: false });
         if (!stat) return true;
         if (!stat.isDirectory()) return false;
