@@ -120,7 +120,7 @@ class KnowledgeSend {
     };
     beforeAttempt();
     const result = await client.reply({ ...request, beforeAttempt,
-      ...(main && !this.sent ? { onDispatch: () => this.dispatched(), beforeRetry: () => this.beforeRetry(request.signal) } : {}) });
+      ...(main && !this.sent ? { onDispatch: () => { request.onDispatch?.(); this.dispatched(); }, beforeRetry: () => this.beforeRetry(request.signal) } : {}) });
     if (main && !this.sent) throw new KnowledgeError(CANCEL);
     return result;
   }

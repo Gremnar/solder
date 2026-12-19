@@ -29,7 +29,7 @@ function isReadOnlyCall(name, args) {
 const { beginBatch, endBatch, batchAlive } = require("./store.js");
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
-const { sessionPlan, holdSession, heldThroughCut, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
+const { sessionPlan, holdSession, heldThroughCut, stoppedInSession, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
   requestBlock } = require("./assist.js");
 
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
@@ -763,16 +763,29 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // An idle (>12h) or small (<15k tok) Assist session that answers 502 is carried over immediately without a 6-12s retry.
     const fastFail = (/** @type {any} */ p) => p.kind === "stateful"
       && (Date.now() - (chat.assist?.usedAt || 0) >= 12 * 3600_000 || estimateMessages(chat.messages) < 15_000);
-    const send = (/** @type {any} */ p) => this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p), noUncertainRetry: p.kind === "stateful", signal });
+    // Whether this request has been handed to the connection: a Stop before that leaves the session as it was.
+    let dispatched = false;
+    const send = (/** @type {any} */ p) => {
+      dispatched = false;
+      return this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p),
+        noUncertainRetry: p.kind === "stateful", signal, onDispatch: () => { dispatched = true; } });
+    };
     this.emit({ type: "thinking", chat: chat.id, assistKind: plan.kind });
     /** @type {any} */
     let reply;
     // A reply cut off partway in the session: the session has what was sent, so a carry-on sends only what's new (it
     // used to send the results it had already been given again).
     const before = chat.messages.length;
+    // Stopped once it may have reached the session (handed over, or words came back): the session is given up, and the
+    // next request you make carries the conversation over instead of saying it again in the session.
     const cut = (/** @type {any} */ error) => {
       const last = chat.messages[chat.messages.length - 1];
-      if (!(error instanceof Cancelled) && chat.messages.length === before + 1 && last.role === "assistant" && last.meta?.incomplete) heldThroughCut(chat, plan, before);
+      const partial = chat.messages.length === before + 1 && last.role === "assistant" && last.meta?.incomplete;
+      if (error instanceof Cancelled || signal.aborted) {
+        if (dispatched || partial) stoppedInSession(chat, plan);
+        return;
+      }
+      if (partial) heldThroughCut(chat, plan, before);
     };
     try {
       reply = await send(plan);

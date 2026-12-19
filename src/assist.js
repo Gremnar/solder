@@ -1268,6 +1268,18 @@ function heldThroughCut(chat, plan, count) {
   chat.assist = { ...record, held: count, heldHash: prefixHash(chat.messages, count), told: sha(plan.setup), usedAt: Date.now() };
 }
 
+/**
+ * A request sent in the session and stopped once it may have arrived (handed to the connection, or words of the reply
+ * came back): whether the session kept it, and the words, can't be told, and sending it again in the session would say
+ * it twice. The session is given up, so the next request (when you ask: nothing goes by itself after a Stop) carries
+ * the conversation over. Stopped before it left, the session is as it was. @param {any} chat @param {{kind: string}} plan
+ */
+function stoppedInSession(chat, plan) {
+  const record = chat.assist;
+  if (plan.kind !== "stateful" || !record?.fields || record.lost) return;
+  chat.assist = { lost: true, why: "stopped", since: Date.now() };
+}
+
 /** JSON with object keys in order at every level, to tell two requests apart. @param {any} value @returns {string} */
 function stableJson(value) {
   if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
@@ -1276,5 +1288,5 @@ function stableJson(value) {
 }
 
 module.exports = { findRequests, parseReply, promisesAction, visibleText, draftingRequests, ALIASES, decode, salvage, pathsAsWritten, canonical, fence, resultMessage, requestBlock,
-  assistOutbound, carryPieces, carryOver, carryFit, carryEstimate, wouldLeaveOut, stripSetup, sessionPlan, holdSession, heldThroughCut, prefixHash, canonicalOf, carryBudget, fp,
+  assistOutbound, carryPieces, carryOver, carryFit, carryEstimate, wouldLeaveOut, stripSetup, sessionPlan, holdSession, heldThroughCut, stoppedInSession, prefixHash, canonicalOf, carryBudget, fp,
   assistResult };
