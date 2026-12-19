@@ -137,3 +137,96 @@ test("H2: policy.error fails closed in readOnly(), allowChanges(), and keepChang
     policy.apply(new Map(), "");
   }
 });
+
+/**
+ * config.js and extension.js loaded against a stand-in vscode whose settings live in `settings` (panel.js stubbed out).
+ * @param {Map<string, any>} settings @param {[string, any, any][]} updates
+ */
+function loadStubbed(settings, updates) {
+  const Module = require("node:module");
+  const fakeVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      getConfiguration: () => ({
+        get: (/** @type {string} */ k, /** @type {any} */ d) => (settings.has(k) ? settings.get(k) : d),
+        inspect: (/** @type {string} */ k) => ({ globalValue: settings.get(k) }),
+        update: async (/** @type {string} */ k, /** @type {any} */ v, /** @type {any} */ t) => {
+          updates.push([k, v, t]);
+          if (v === undefined) settings.delete(k); else settings.set(k, v);
+        },
+      }),
+    },
+    window: { createOutputChannel: () => ({ appendLine() {}, show() {} }) },
+    Uri: { file: (/** @type {string} */ p) => ({ fsPath: p, scheme: "file" }) },
+  };
+  const configPath = require.resolve("../src/config.js");
+  const extPath = require.resolve("../src/extension.js");
+  const panelPath = require.resolve("../src/panel.js");
+  const origLoad = Module._load;
+  for (const p of [configPath, extPath]) delete require.cache[p];
+  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => {
+    if (name === "vscode") return fakeVscode;
+    if (name === "./panel.js" && rest[0]?.filename === extPath) return { SolderPanel: class {}, KEY: "solder.apiKey" };
+    return origLoad.call(Module, name, ...rest);
+  };
+  try {
+    return { config: require(configPath), extension: require(extPath) };
+  } finally {
+    Module._load = origLoad;
+    for (const p of [configPath, extPath, panelPath]) delete require.cache[p];
+  }
+}
+
+test("S1: a profile with nothing to keep settles at its first start even when the policy can't be read; one with something to keep waits", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { policy } = require("../src/policy.js");
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), "solder-s1-"));
+  /** @param {string} key @param {Map<string, any>} state */
+  const context = (key, state) => ({
+    globalStorageUri: { fsPath: storage },
+    globalState: { get: (/** @type {string} */ k) => state.get(k), update: async (/** @type {string} */ k, /** @type {any} */ v) => { state.set(k, v); } },
+    secrets: { get: async () => key },
+  });
+  try {
+    // A fresh install (no key, no chats) whose first start can't read the policy: settled read-only at once.
+    {
+      const settings = new Map(), updates = /** @type {[string, any, any][]} */ ([]), state = new Map();
+      const { extension } = loadStubbed(settings, updates);
+      policy.apply(new Map(), "reg.exe couldn't run");
+      await extension.keepChanges(context("", state));
+      assert.equal(state.get("readOnlySettled"), true, "nothing to keep: settled even though the policy couldn't be read");
+      // The user then saves a key in that session, and the next start reads the policy: changes are NOT turned on.
+      policy.apply(new Map(), "");
+      await extension.keepChanges(context("a-key", state));
+      assert.deepEqual(updates, [], "a fresh install stays read-only: nothing is written");
+      assert.equal(settings.has("readOnly"), false);
+    }
+    // Someone who chose already has nothing to keep either.
+    {
+      const settings = new Map([["readOnly", true]]), updates = /** @type {[string, any, any][]} */ ([]), state = new Map();
+      const { extension } = loadStubbed(settings, updates);
+      policy.apply(new Map(), "reg.exe couldn't run");
+      await extension.keepChanges(context("a-key", state));
+      assert.equal(state.get("readOnlySettled"), true);
+      assert.deepEqual(updates, []);
+    }
+    // Used before (a key) with no choice made, while the policy can't be read: nothing written, decided at a later start.
+    {
+      const settings = new Map(), updates = /** @type {[string, any, any][]} */ ([]), state = new Map();
+      const { extension } = loadStubbed(settings, updates);
+      policy.apply(new Map(), "reg.exe couldn't run");
+      await extension.keepChanges(context("a-key", state));
+      assert.equal(state.get("readOnlySettled"), undefined, "something to keep and no policy yet: waits");
+      assert.deepEqual(updates, []);
+      policy.apply(new Map(), "");
+      await extension.keepChanges(context("a-key", state));
+      assert.deepEqual(updates.map(([k, v]) => [k, v]), [["readOnly", false]], "kept once the policy can be read");
+      assert.equal(state.get("readOnlySettled"), true);
+    }
+  } finally {
+    policy.apply(new Map(), "");
+    fs.rmSync(storage, { recursive: true, force: true });
+  }
+});

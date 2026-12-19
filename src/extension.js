@@ -26,7 +26,7 @@ const FEEDBACK_SUBJECT = "VS Code Solder extension feedback or support";
  */
 async function keepChanges(context) {
   const DONE = "readOnlySettled";
-  if (context.globalState.get(DONE) || policy.error) return;
+  if (context.globalState.get(DONE)) return;
   try {
     const raw = vscode.workspace.getConfiguration("solder");
     const set = raw.inspect("readOnly");
@@ -36,8 +36,15 @@ async function keepChanges(context) {
     let chats = false;
     try { chats = fs.readdirSync(path.join(context.globalStorageUri.fsPath, "chats")).some((name) => name.endsWith(".json")); } catch { chats = false; }
     const before = chats || !!(await context.secrets.get(KEY));
+    // Nothing to keep (a fresh install, or a choice already made) is settled at the first start, policy read or not:
+    // a key saved later must not turn changes on at the next start. Something to keep waits, with nothing written,
+    // while the organisation's policy can't be read, since it may lock read-only mode.
+    if (chosen || !before) {
+      await context.globalState.update(DONE, true);
+      return;
+    }
     if (policy.error) return;
-    if (!chosen && before && !policy.locked("readOnly")) await raw.update("readOnly", false, vscode.ConfigurationTarget.Global);
+    if (!policy.locked("readOnly")) await raw.update("readOnly", false, vscode.ConfigurationTarget.Global);
   } catch { /* left as it is: read-only */ }
   if (policy.error) return;
   await context.globalState.update(DONE, true);
