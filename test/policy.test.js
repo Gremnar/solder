@@ -484,3 +484,31 @@ test("Minor 3: ReadOnly, AllowRun, AllowTestRuns, DocsSearch and EmbedDailyBudge
   // Other numbers keep their own handling (no range of the ADMX's is enforced here for them).
   assert.equal((await policyWith({ MaxRounds: 500 })).wrap(user).get("maxRounds", 30), 500);
 });
+
+test("Minor 8: a line under the vendor key in the parent listing counts as the vendor being there (the key is read in full)", async () => {
+  const fs = require("node:fs");
+  const { readKey, KEYS } = require("../src/policy.js");
+  const key = KEYS[0]; // HKLM\SOFTWARE\Policies\Gremnar\Solder
+  const fullKey = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Gremnar\\Solder";
+  for (const under of [fullKey, `${fullKey}\\Extra`, "hkey_local_machine\\software\\policies\\GREMNAR\\solder"]) {
+    /** @type {string[][]} */
+    const calls = [];
+    const exec = (/** @type {any} */ _cmd, /** @type {string[]} */ args, /** @type {any} */ _opts, /** @type {Function} */ cb) => {
+      calls.push(args);
+      if (args[0] === "query" && args[1] === "HKLM\\SOFTWARE\\Policies") {
+        cb(null, `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n${under}\r\n`, "");
+        return;
+      }
+      if (args[0] === "export" && args[1] === key) {
+        fs.writeFileSync(args[2], Buffer.from(`\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[${fullKey}]\r\n"AllowRun"=dword:00000000\r\n`, "utf16le"));
+        cb(null, "", "");
+        return;
+      }
+      cb(new Error("unexpected call"));
+    };
+    const res = await readKey(key, { exec: /** @type {any} */ (exec) });
+    assert.ok(res instanceof Map, `${under}: read in full, not taken as absent`);
+    assert.equal(res.get("AllowRun"), 0);
+    assert.deepEqual(calls.map((c) => c[0]), ["query", "export"]);
+  }
+});

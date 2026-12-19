@@ -181,7 +181,8 @@ function parentConfirmsAbsent(policies, vendor, err, stdout, stderr) {
     if (trimmed === fullPolicies) { inHeader = true; sawValid = true; continue; }
     inHeader = false;
     if (!trimmed.startsWith(childPrefix) || trimmed.length === childPrefix.length) return false;
-    if (trimmed === vendor) return false;
+    // The vendor key, or a key under it (as a listing that goes deeper would show), means it's there: read it in full.
+    if (trimmed === vendor || trimmed.startsWith(vendor + "\\")) return false;
     sawValid = true;
   }
   return sawValid;
