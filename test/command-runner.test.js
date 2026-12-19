@@ -687,3 +687,58 @@ test("A refusal gives its reason once in one word, and a plan gives none", t => 
   assert.equal(commandPlan(context, run("tool-not-here"), /** @type {any} */ ("not a function")), null);
   assert.equal(commandPlan(context, run("tool-not-here"), () => { throw new Error("reporter"); }), null);
 });
+
+test("Run stamps include Cargo configuration and build scripts from the run folder through the root", t => {
+  const { root, tools, context } = fixture(t, { "crate/Cargo.toml": "" });
+  placeholder(tools, "cargo");
+  const plan = () => commandPlan(context, { program: "cargo", args: ["test"], cwd: "crate" });
+  for (const name of [".cargo/config.toml", "crate/.cargo/config", "build.rs", "crate/build.rs"]) {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    for (const value of ["first", "other"]) {
+      const before = plan();
+      assert.ok(before?.repeatable);
+      fs.writeFileSync(file, value);
+      assert.notEqual(plan()?.stamp, before.stamp, name);
+    }
+  }
+});
+
+test("Run stamps include conftest along each named pytest file, node and folder", t => {
+  const { root, tools, context } = fixture(t, { "pytest.ini": "", "a/b/test_x.py": "", "c/test_y.py": "", "d/test_z.py": "" });
+  placeholder(tools, "python");
+  const plan = () => commandPlan(context, { program: "python", args: ["-m", "pytest", "-q", "a/b/test_x.py::test_x", "c", "d/test_z.py"] });
+  for (const name of ["a", "a/b", "c", "d"]) {
+    for (const value of ["first", "other"]) {
+      const before = plan();
+      assert.ok(before?.repeatable);
+      fs.writeFileSync(path.join(root, name, "conftest.py"), value);
+      assert.notEqual(plan()?.stamp, before.stamp, name);
+    }
+  }
+});
+
+test("Run follows manifest links for stamps and disables repeats for outside targets", t => {
+  const { root, tools, context } = fixture(t, { "package.json": "{}", "check.js": "" });
+  placeholder(tools, "node");
+  // Simulate the link dirent even where Windows denies creating file symlinks.
+  const open = fs.opendirSync, real = fs.realpathSync.native;
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir) => {
+    const entries = open(dir);
+    return {
+      readSync() {
+        const item = entries.readSync();
+        return item?.name === "package.json" ? { name: item.name, isFile: () => false, isSymbolicLink: () => true } : item;
+      },
+      closeSync: () => entries.closeSync(),
+    };
+  });
+  const plan = () => commandPlan(context, { program: "node", args: ["check.js"] });
+  const before = plan();
+  assert.ok(before?.repeatable);
+  const file = path.join(root, "package.json");
+  fs.writeFileSync(file, "changed");
+  assert.notEqual(plan()?.stamp, before.stamp);
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === file ? path.join(tools, "external") : real(p));
+  assert.equal(plan()?.repeatable, false);
+});

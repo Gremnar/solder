@@ -47,7 +47,7 @@ const MANIFESTS = new Map([
   ["node", /^package\.json$/i],
   ["npm", /^(?:package\.json|\.npmrc)$/i],
   ["npx", /^(?:package\.json|\.npmrc)$/i],
-  ["cargo", /^Cargo\.toml$/i],
+  ["cargo", /^(?:Cargo\.toml|build\.rs)$/i],
   ["go", /^go\.(?:mod|work)$/i],
   ["dotnet", /\.(?:sln|slnx|[cfv][sb]proj)$|^(?:global\.json|Directory\.Build\.(?:props|targets))$/i],
   ["pytest", /^(?:pyproject\.toml|pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],
@@ -342,6 +342,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const files = new Map();
     // A saved file in the working folder that the command names. The process reads the copy on disk, so unsaved
     // edits stop the run.
+    let listed = true;
     const saved = (/** @type {string} */ text) => {
       if (!text || text.length > 1024 || /^-|[*?"<>|]/.test(text)
         || (win && text.replace(/^[a-z]:(?=[\\/])/i, "").includes(":"))) return false;
@@ -350,11 +351,14 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       let stat;
       try { stat = under(file, root) ? fs.statSync(file, { bigint: true }) : undefined; } catch { /* Not a file. */ }
       if (!stat?.isFile()) return false;
-      if (dirty(file) || dirty(fs.realpathSync.native(file))) {
+      const real = fs.realpathSync.native(file);
+      if (!under(real, root)) return listed = false;
+      if (dirty(file) || dirty(real)) {
         problem = "unsaved";
         throw new Error("Unsaved");
       }
-      if (!files.has(file)) files.set(file, stat.size > MAX_HASHED ? [stat.size, stat.mtimeNs, stat.ino].join() : hash(fs.readFileSync(file)));
+      if (!files.has(file)) files.set(file, JSON.stringify([real,
+        stat.size > MAX_HASHED ? [stat.size, stat.mtimeNs, stat.ino].join() : hash(fs.readFileSync(real))]));
       return true;
     };
     saved(program);
@@ -365,15 +369,43 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     });
     const kind = RUNNER.test(tool) && list[0] === "-m" && /^(?:pytest|unittest)$/.test(list[1]) ? "pytest" : tool;
     const manifests = MANIFESTS.get(kind);
-    let listed = true;
+    // A missing optional file contributes nothing until created. An unreadable or dangling link cannot repeat.
+    const optional = (/** @type {string} */ file) => {
+      if (fs.lstatSync(file, { throwIfNoEntry: false }) && !saved(file)) listed = false;
+    };
     for (let up = 0, dir = run, budget = 4096; manifests && listed && up <= parts.length; up++, dir = path.dirname(dir)) {
       const entries = fs.opendirSync(dir);
       try {
         for (let entry; listed && (entry = entries.readSync());) {
           if (!budget--) listed = false;
-          else if (entry.isFile() && manifests.test(entry.name)) saved(path.join(dir, entry.name));
+          else if (manifests.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
         }
       } finally { entries.closeSync(); }
+      if (kind === "cargo") {
+        optional(path.join(dir, ".cargo", "config.toml"));
+        optional(path.join(dir, ".cargo", "config"));
+      }
+    }
+    if (kind === "pytest") {
+      const seen = new Set();
+      for (const arg of list) {
+        if (arg.startsWith("-")) continue;
+        const target = path.resolve(run, arg.split("::", 1)[0]);
+        if (!under(target, root)) { listed = false; break; }
+        const stat = fs.statSync(target, { throwIfNoEntry: false });
+        if (!stat) continue;
+        const real = fs.realpathSync.native(target);
+        if (!under(real, root)) { listed = false; break; }
+        if (stat.isFile() && !saved(target)) listed = false;
+        for (const name of [target, real]) {
+          let dir = stat.isDirectory() ? name : path.dirname(name);
+          while (path.relative(root, dir) && !seen.has(dir)) {
+            seen.add(dir);
+            optional(path.join(dir, "conftest.py"));
+            dir = path.dirname(dir);
+          }
+        }
+      }
     }
 
     let repeatable = false;
