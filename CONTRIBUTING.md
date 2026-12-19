@@ -26,10 +26,12 @@ Start with [AGENTS.md](AGENTS.md), which has the hard rules and the layout. Then
 2. Build it with `node build/vsix.js`, then commit, tag (`v0.1.4`) and push both.
 3. Publish a GitHub release for the tag with `gremnar.solder-<version>.vsix`, `policy/Solder.admx`, and `policy/en-US/Solder.adml` attached:
    `gh release create v0.1.4 gremnar.solder-0.1.4.vsix policy/Solder.admx policy/en-US/Solder.adml`.
-4. Publishing the release runs **Publish to the Marketplace** (`.github/workflows/marketplace.yml`). It verifies those
-   assets (`gremnar.solder-<version>.vsix`, `Solder.admx`, and `Solder.adml`) and uploads the `.vsix` to the
-   Marketplace using only the runner's `gh` and `curl`. To run it again for a tag: Actions →
-   Publish to the Marketplace → Run workflow.
+4. Publishing the release runs **Publish to the Marketplace** (`.github/workflows/marketplace.yml`). It first checks
+   those assets against the tag: the `.vsix` must hold exactly what a clean build of the tag holds (so build with
+   nothing untracked under `src` or `media`), and `Solder.admx` and `Solder.adml` must be the tag's. Then it uploads
+   the `.vsix` to the Marketplace using only the runner's `gh` and `curl`. To run it again for a tag: Actions →
+   Publish to the Marketplace → Run workflow. A tag from before these checks (one without `build/release-check.js`,
+   such as v0.9.0) needs **older** ticked there.
 
 It uses **Trusted Publishing**, so there's no token to keep or renew: GitHub vouches for the workflow, and the
 Marketplace hands it a credential that lasts 15 minutes. That needs one policy on the publisher, made once:

@@ -1,10 +1,17 @@
 # Publishes a GitHub release's .vsix to the VS Code Marketplace, with Trusted Publishing (no stored token).
 #
-# Runs when a release is published (or by hand, for a tag). It uses nothing but the runner's own gh, curl and jq:
-# no actions from anyone else, no npm, no vsce. The requests are the ones vsce makes for `vsce publish --oidc`:
-#   1. GitHub Actions gives this job an OIDC token for the audience marketplace.visualstudio.com;
-#   2. the Marketplace exchanges it (POST _apis/gallery/token) for a credential that lasts 15 minutes;
-#   3. the package is uploaded with it (PUT _apis/gallery/publishers/gremnar/extensions/solder).
+# Runs when a release is published (or by hand, for a tag). It uses nothing but git, the runner's own gh, curl and jq,
+# and a Node.js checked against its published SHA-256: no actions from anyone else, no npm, no vsce. Two jobs:
+#   check:   read-only, with no OIDC token. Checks out the tag cleanly, downloads the release's assets, and runs
+#            build/release-check.js from the commit this workflow runs from: the .vsix must hold exactly the members of
+#            a clean build of the tag and say gremnar.solder at the tag's version, and Solder.admx and Solder.adml must
+#            be the tag's policy templates. A tag from before these checks (no build/release-check.js) is refused unless
+#            run by hand with "older" ticked, which ignores line endings, member order and dates in its package.
+#   publish: downloads the checked .vsix again, refuses it unless its SHA-256 is the one checked, and makes the requests
+#            vsce makes for `vsce publish --oidc`:
+#     1. GitHub Actions gives this job an OIDC token for the audience marketplace.visualstudio.com;
+#     2. the Marketplace exchanges it (POST _apis/gallery/token) for a credential that lasts 15 minutes;
+#     3. the package is uploaded with it (PUT _apis/gallery/publishers/gremnar/extensions/solder).
 #
 # The Marketplace accepts the exchange only for a Trusted Publishing policy on the gremnar publisher
 # (marketplace.visualstudio.com/manage → gremnar → Trusted Publishing) naming this repository and this workflow
@@ -19,48 +26,129 @@ on:
       tag:
         description: "The release tag to publish, such as v0.1.4"
         required: true
+      older:
+        description: "The tag is from before release checks (no build/release-check.js): ignore line endings, member order and dates in its package"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  id-token: write # the OIDC token the Marketplace exchanges
 
 concurrency:
   group: marketplace
   cancel-in-progress: false
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      # The Node.js tests.yml runs the tests on. Keep the two in step: the digest is win-x64/node.exe's in
+      # https://nodejs.org/dist/v<version>/SHASUMS256.txt, after checking that file's signature by a Node.js releaser.
+      NODE_VERSION: "24.24.0"
+      NODE_SHA256: "48d1892809ac34d21aed7b21b3fbf6d6a4273b34a6637215e02f2d8fcefcb38e"
+    outputs:
+      vsix: ${{ steps.check.outputs.vsix }}
+      sha256: ${{ steps.check.outputs.sha256 }}
     steps:
-      - name: Download the release's .vsix and verify release assets
+      - name: Get the release checks and the tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          expected="gremnar.solder-${TAG#v}.vsix"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.vsix" --dir out
-          files=(out/*.vsix)
-          # The package's filename and version must match the tag: v0.4.3 publishes gremnar.solder-0.4.3.vsix, nothing else.
-          if [ "${#files[@]}" -ne 1 ] || [ "$(basename "${files[0]}")" != "$expected" ]; then
-            echo "::error::The release $TAG must hold exactly one .vsix named $expected (found: ${files[*]:-none})."
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::\"$TAG\" isn't a release tag such as v1.2.3."; exit 1; fi
+          repo="https://github.com/${GITHUB_REPOSITORY}.git"
+          # Plain git fetches, without actions/checkout. The token reaches git in its environment, never .git/config.
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          get() {
+            git init -q "$1"
+            git -C "$1" config core.autocrlf false # the files as committed
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
+              git -C "$1" fetch -q --depth 1 "$repo" "$2"
+            git -C "$1" checkout -q FETCH_HEAD
+          }
+          get checks "$GITHUB_SHA"
+          get tag "refs/tags/$TAG"
+          commit=$(git -C tag rev-parse HEAD)
+          if [ "$GITHUB_EVENT_NAME" = release ] && [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::The tag $TAG is at $commit, not at $GITHUB_SHA, the commit this release was published for."
             exit 1
           fi
-          file="${files[0]}"
-          if [ "$EVENT_NAME" = "release" ]; then
-            assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-            for req in Solder.admx Solder.adml; do
-              if ! printf '%s\n' "$assets" | grep -Fxq "$req"; then
-                echo "::error::The release $TAG is missing required Group Policy asset $req (attach policy/Solder.admx and policy/en-US/Solder.adml)."
-                exit 1
-              fi
-            done
+          echo "The tag $TAG is $commit; the checks are from $GITHUB_SHA."
+
+      - name: Node.js, checked against its published SHA-256
+        run: |
+          set -euo pipefail
+          dir="$(cygpath -u "$RUNNER_TEMP")/node-$NODE_VERSION"
+          mkdir -p "$dir"
+          curl --silent --show-error --fail --proto '=https' --tlsv1.2 --retry 3 --max-time 300 --output "$dir/node.exe" \
+            "https://nodejs.org/dist/v$NODE_VERSION/win-x64/node.exe"
+          digest=$(sha256sum < "$dir/node.exe")
+          digest=${digest%% *}
+          if [ "$digest" != "$NODE_SHA256" ]; then
+            echo "::error::node.exe v$NODE_VERSION has SHA-256 $digest, not the pinned $NODE_SHA256."
+            exit 1
           fi
-          echo "FILE=$file" >> "$GITHUB_ENV"
-          ls -l "$file"
+          version=$("$dir/node.exe" --version)
+          if [ "$version" != "v$NODE_VERSION" ]; then echo "::error::node.exe says $version, not v$NODE_VERSION."; exit 1; fi
+          cygpath -w "$dir" >> "$GITHUB_PATH"
+          echo "Node.js $version, SHA-256 $digest."
+
+      - name: Download the release's assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets
+          ls -l assets
+
+      - name: Check them against a clean build of the tag
+        id: check
+        env:
+          OLDER: ${{ inputs.older }}
+        run: |
+          set -euo pipefail
+          if [ "$(node --version)" != "v$NODE_VERSION" ]; then echo "::error::The checked Node.js isn't the one on PATH."; exit 1; fi
+          args=(--tag "$TAG" --source tag --assets assets)
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$OLDER" = true ]; then args+=(--older); fi
+          node checks/build/release-check.js "${args[@]}"
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the OIDC token the Marketplace exchanges
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      VSIX: ${{ needs.check.outputs.vsix }}
+      SHA256: ${{ needs.check.outputs.sha256 }}
+    steps:
+      - name: Download the checked .vsix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$VSIX" != "gremnar.solder-${TAG#v}.vsix" ] || ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::The check job named no package for $TAG (got \"$VSIX\" and \"$SHA256\")."
+            exit 1
+          fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$VSIX" --dir out
+          digest=$(sha256sum < "out/$VSIX")
+          digest=${digest%% *}
+          if [ "$digest" != "$SHA256" ]; then
+            echo "::error::The release's $VSIX changed after it was checked: SHA-256 $digest, not $SHA256."
+            exit 1
+          fi
+          ls -l "out/$VSIX"
 
       - name: Get a Marketplace credential (Trusted Publishing)
         run: |
@@ -95,7 +183,7 @@ jobs:
             --header "Content-Type: application/octet-stream" \
             --header "Accept: application/json;api-version=$version" \
             --header "X-Market-CI-Provider: github-actions" \
-            --data-binary "@$FILE" \
+            --data-binary "@out/$VSIX" \
             "https://marketplace.visualstudio.com/_apis/gallery/publishers/gremnar/extensions/solder?api-version=$version")
           echo "The Marketplace answered HTTP $status."
           if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
@@ -105,4 +193,4 @@ jobs:
             echo
             exit 1
           fi
-          echo "Published $(basename "$FILE"). The Marketplace verifies it before it's live, usually within minutes."
+          echo "Published $VSIX. The Marketplace verifies it before it's live, usually within minutes."
