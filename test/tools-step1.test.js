@@ -109,6 +109,9 @@ const load = /** @type {any} */ (Module)._load;
 const { WorkspaceTools, positionOf } = require("../src/tools.js");
 const { RESULTS, TOOLS, CONTEXT } = require("../src/prompt.js");
 
+/** Short diagnostics waits: the stand-ins report within 10 ms. Tests about the waits themselves use the real ones. */
+const QUICK = { edit: 100, short: 100, problems: 100, cold: 100, unknown: 100, settle: 20 };
+
 /** A workspace in a new folder, nothing open, and a folder outside it (where pastes are kept). */
 function workspace(/** @type {string} */ name) {
   const top = fs.mkdtempSync(path.join(os.tmpdir(), `solder-${name}-`));
@@ -116,7 +119,7 @@ function workspace(/** @type {string} */ name) {
   const outside = path.join(top, "pastes");
   fs.mkdirSync(ws);
   fs.mkdirSync(outside);
-  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }));
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }), { waits: QUICK });
   tools.roots = () => [ws];
   /** @type {any} */ (tools)._pruned = Date.now(); // no pruning timer left running
   docs.length = 0;
@@ -604,4 +607,11 @@ test("SIM-026: symbols references previews scratch/attached/live buffers, labels
     fs.rmSync(outsideDir, { recursive: true, force: true });
     done();
   }
+});
+
+test("the diagnostics waits are the real ones unless a test passes shorter", () => {
+  const store = { globalStorageUri: { fsPath: path.join(os.tmpdir(), "solder-waits-unused") }, subscriptions: [] };
+  assert.deepEqual({ ...new WorkspaceTools(/** @type {any} */ (store)).waits }, { edit: 2500, short: 600, problems: 1500, cold: 4000, unknown: 2000, settle: 250 });
+  const quick = new WorkspaceTools(/** @type {any} */ (store), { waits: { edit: 5 } });
+  assert.deepEqual([quick.waits.edit, quick.waits.cold], [5, 4000]);
 });

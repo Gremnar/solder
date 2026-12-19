@@ -83,10 +83,13 @@ const { WorkspaceTools, ToolError, planEdit, parseStatus, stripSignatureBlock, v
 const { RESULTS, TEXTS } = require("../src/prompt.js");
 const NUL = String.fromCharCode(0);
 
+/** Short diagnostics waits: the stand-ins report within 10 ms. Tests about the waits themselves use the real ones. */
+const QUICK = { edit: 100, short: 100, problems: 100, cold: 100, unknown: 100, settle: 20 };
+
 /** A workspace in a new folder, with no documents open. */
 function workspace(/** @type {string} */ name) {
   const top = fs.mkdtempSync(path.join(os.tmpdir(), `solder-${name}-`));
-  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }));
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }), { waits: QUICK });
   tools.roots = () => [top];
   /** @type {any} */ (tools)._pruned = Date.now(); // no pruning timer left running
   docs.length = 0;

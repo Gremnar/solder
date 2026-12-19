@@ -98,12 +98,15 @@ const { RESULTS } = require("../src/prompt.js");
 
 const RULES = "Every new function gets a line `// Owner: plant-ops` right above it.";
 
+/** Short diagnostics waits: the stand-ins report within 10 ms. Tests about the waits themselves use the real ones. */
+const QUICK = { edit: 100, short: 100, problems: 100, cold: 100, unknown: 100, settle: 20 };
+
 /** A workspace in a new folder, nothing open. @param {string} name */
 function workspace(name) {
   const top = fs.mkdtempSync(path.join(os.tmpdir(), `solder-${name}-`));
   const ws = path.join(top, "ws");
   fs.mkdirSync(ws);
-  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }));
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }), { waits: QUICK });
   tools.roots = () => [ws];
   /** @type {any} */ (tools)._pruned = Date.now(); // no pruning timer left running
   /** @type {any} */ (tools)._rg = null; // the search without ripgrep: the same everywhere

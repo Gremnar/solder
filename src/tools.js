@@ -44,6 +44,11 @@ const PROBLEMS_WAIT_MS = 1500;
 /** ... and for a file opened just for the check: its language server may be starting (shorter where it never reports). */
 const PROBLEMS_COLD_MS = 4000;
 const PROBLEMS_UNKNOWN_MS = 2000;
+/** Once a file's diagnostics change, a moment more for the rest of them. */
+const DIAGNOSTICS_SETTLE_MS = 250;
+/** The diagnostics waits by name, as WorkspaceTools uses them: tests pass shorter ones. */
+const DIAGNOSTIC_WAITS = Object.freeze({ edit: DIAGNOSTICS_WAIT_MS, short: DIAGNOSTICS_SHORT_MS, problems: PROBLEMS_WAIT_MS,
+  cold: PROBLEMS_COLD_MS, unknown: PROBLEMS_UNKNOWN_MS, settle: DIAGNOSTICS_SETTLE_MS });
 /** A reply's changed files that aren't in a tab are opened in a background tab for their check: at most this many. */
 const MAX_CHECK_TABS = 8;
 /** Code VS Code itself checks (JavaScript, TypeScript, JSON, CSS): worth a background tab for the check. */
@@ -114,9 +119,11 @@ const FOLDER_ENTRIES_MAX = 100;
 const SEARCH_MS = 30_000;
 
 class WorkspaceTools {
-  /** @param {vscode.ExtensionContext} context */
-  constructor(context) {
+  /** @param {vscode.ExtensionContext} context
+   * @param {{waits?: Partial<typeof DIAGNOSTIC_WAITS>}} [options] waits: the diagnostics waits in milliseconds, for tests */
+  constructor(context, { waits = {} } = {}) {
     this.context = context;
+    this.waits = Object.freeze({ ...DIAGNOSTIC_WAITS, ...waits });
     /** The skills folder of the project the chat being worked in belongs to ("" for none): its skills are offered there. */
     this.projectSkills = "";
     /** The active chat's per-chat scratch folder ("" for none): throwaway scripts/notes outside git without approval prompts. */
@@ -2414,7 +2421,7 @@ class WorkspaceTools {
       const wasOpen = shownInEditor(file.full);
       const doc = await vscode.workspace.openTextDocument(file.uri).then((d) => d, () => null);
       const reports = !!doc && this._diagnosed.has(doc.languageId);
-      const waiting = this.diagnosticsFor(file, wasOpen ? PROBLEMS_WAIT_MS : reports ? PROBLEMS_COLD_MS : PROBLEMS_UNKNOWN_MS);
+      const waiting = this.diagnosticsFor(file, wasOpen ? this.waits.problems : reports ? this.waits.cold : this.waits.unknown);
       const tab = wasOpen || !doc ? null : await openInBackground(file);
       const heard = await waiting;
       list = [[file.uri, vscode.languages.getDiagnostics(file.uri)]];
@@ -2461,7 +2468,7 @@ class WorkspaceTools {
       let heard = false;
       const timer = setTimeout(done, ms);
       const listener = vscode.languages.onDidChangeDiagnostics((event) => {
-        if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) { heard = true; setTimeout(done, 250); }
+        if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) { heard = true; setTimeout(done, this.waits.settle); }
       });
       function done() { clearTimeout(timer); listener.dispose(); resolve(heard); }
     });
@@ -2529,7 +2536,8 @@ class WorkspaceTools {
       const overflow = checkable && !wasOpen && !tab;
       // A language that has never reported diagnostics (Markdown) isn't worth the full wait; a file opened for the
       // check gives its language server time to start.
-      const ms = overflow ? 0 : tab ? (reports ? PROBLEMS_COLD_MS : PROBLEMS_UNKNOWN_MS) : reports ? DIAGNOSTICS_WAIT_MS : DIAGNOSTICS_SHORT_MS;
+      const { cold, unknown, edit, short } = this.waits;
+      const ms = overflow ? 0 : tab ? (reports ? cold : unknown) : reports ? edit : short;
       return { ...entry, language, tab, checked: wasOpen, ms };
     });
     // Listening first, then the tabs: problems reported as a tab opens aren't missed.
