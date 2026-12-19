@@ -1620,8 +1620,19 @@ class SolderPanel {
   }
 
   /** Open a local HTML, SVG, or Markdown file in Solder's Managed Live Preview (workspace or scratch area only). @param {string} fullPath @param {{focus?: boolean}} [options] */
-  openPreviewFile(fullPath, { focus = true } = {}) {
-    if (!isPreviewablePath(fullPath)) return Promise.resolve(false);
+  async openPreviewFile(fullPath, { focus = true } = {}) {
+    return (await this.previewFileOutcome(fullPath, { focus })).ok;
+  }
+
+  /**
+   * Open a local HTML, SVG, or Markdown file in Live Preview, and say why not when it can't. A file in the workspace or
+   * a scratch area opens as usual. `outside` is passed only by the user's own Preview command, once they've agreed: a
+   * file elsewhere (or any file, in a window with no folder) then opens static, its scripts off and only its folder readable.
+   * @param {string} fullPath @param {{focus?: boolean, outside?: boolean}} [options]
+   * @returns {Promise<{ok: boolean, problem?: import("./preview-host.js").PreviewProblem}>}
+   */
+  async previewFileOutcome(fullPath, { focus = true, outside = false } = {}) {
+    if (!isPreviewablePath(fullPath)) return { ok: false, problem: "unsupported" };
     const full = path.resolve(fullPath);
     const realFull = realPath(full);
     const roots = this.previewRootsFor(full);
@@ -1629,16 +1640,15 @@ class SolderPanel {
     const scratchAreas = [this.tools.scratchDir, this.chat?.id ? this.tools.scratchPath(this.chat.id) : "", this.tools.scratchRoot()].filter(Boolean);
     const inWorkspace = wsRoots.some((root) => within(full, root) && within(realFull, realPath(root)));
     const inScratch = scratchAreas.some((root) => within(full, root) && within(realFull, realPath(root)));
-    if (!inWorkspace && !inScratch) return Promise.resolve(false);
+    const shown = this.tools.shown(full);
+    if (!inWorkspace && !inScratch) {
+      if (!outside) return { ok: false, problem: "outside" };
+      return this.preview.open(full, { shown, focus, auto: false, roots: [path.dirname(full)], scripts: false });
+    }
     if (inScratch && !roots.some((root) => within(full, root) && within(realFull, realPath(root)))) {
       roots.push(path.dirname(full));
     }
-    return this.preview.openFile(full, {
-      shown: this.tools.shown(full),
-      focus,
-      auto: false,
-      roots,
-    });
+    return this.preview.open(full, { shown, focus, auto: false, roots });
   }
 
   /** @param {string} full */

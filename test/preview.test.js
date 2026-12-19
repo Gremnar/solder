@@ -463,7 +463,7 @@ test("H6: preview CSP includes form-action/base-uri, strips external <base>, dis
     const opened = [];
     const fakePanel = Object.create(SolderPanel.prototype);
     fakePanel.chat = { id: "c1" };
-    fakePanel.preview = { openFile: async (/** @type {string} */ p) => { opened.push(p); return true; } };
+    fakePanel.preview = { open: async (/** @type {string} */ p) => { opened.push(p); return { ok: true }; } };
     fakePanel.tools = {
       roots: () => [ws],
       root: () => ws,
@@ -544,4 +544,241 @@ test("S2: a <base> whose href hides after a slash or a quote, or can't be parsed
     solderFirst(out, `<base href="${cspSrc}/c%3A/work/sub/">`, page);
     for (const m of out.matchAll(/<base\b[^>]*\bhref="([^"]*)"/gi)) assert.equal(m[1], `${cspSrc}/c%3A/work/sub/`, page);
   }
+});
+
+/** A stand-in vscode for PreviewHost and SolderPanel, with its folders, trust and messages kept in `state`. @param {any} state */
+function stubPreviewVscode(state) {
+  const cspSrc = "https://file+.vscode-resource.vscode-cdn.net";
+  const path = require("node:path");
+  return {
+    ViewColumn: { Active: 1 },
+    Uri: {
+      file: (/** @type {string} */ p) => ({ fsPath: p, scheme: "file", toString: () => `file://${p}` }),
+      joinPath: (/** @type {any} */ base, .../** @type {string[]} */ parts) => ({ fsPath: path.join(base.fsPath, ...parts) }),
+    },
+    commands: { getCommands: async () => [], executeCommand: async () => {} },
+    workspace: {
+      get isTrusted() { return state.trusted; },
+      get workspaceFolders() { return state.folders.map((/** @type {string} */ f) => ({ uri: { fsPath: f } })); },
+      textDocuments: [],
+      getConfiguration: () => ({ get: (/** @type {string} */ _k, /** @type {any} */ d) => d, inspect: () => undefined, update: async () => {} }),
+      onDidChangeConfiguration: () => ({ dispose() {} }),
+      onDidSaveTextDocument: () => ({ dispose() {} }),
+    },
+    window: {
+      createWebviewPanel: (/** @type {any} */ _type, /** @type {string} */ title, /** @type {any} */ _col, /** @type {any} */ opts) => {
+        const panel = {
+          title, visible: true,
+          webview: {
+            options: opts, html: "", cspSource: cspSrc,
+            asWebviewUri: (/** @type {any} */ u) => ({ toString: () => `${cspSrc}/${encodeURIComponent(u.fsPath)}` }),
+            onDidReceiveMessage: () => ({ dispose() {} }),
+            postMessage: async () => true,
+          },
+          reveal() {}, onDidDispose: () => ({ dispose() {} }), dispose() {},
+        };
+        state.panels.push(panel);
+        return panel;
+      },
+      showWarningMessage: async (/** @type {any[]} */ ...args) => { state.warnings.push(args); return state.answer; },
+      showInformationMessage: async (/** @type {any[]} */ ...args) => { state.infos.push(args); return undefined; },
+      createStatusBarItem: () => ({ show() {}, dispose() {} }),
+      createOutputChannel: () => ({ appendLine() {}, show() {} }),
+      activeTextEditor: undefined,
+    },
+    env: { openExternal: async () => true },
+    StatusBarAlignment: { Right: 2 },
+    ConfigurationTarget: { Global: 1 },
+    EventEmitter: class { fire() {} event() { return { dispose() {} }; } },
+  };
+}
+
+/** Require `files` (paths relative to this test) fresh against a stand-in vscode, with `stubs` for some of their requires.
+ * @param {any} fakeVscode @param {string[]} files @param {Record<string, any>} [stubs] */
+function requireWith(fakeVscode, files, stubs = {}) {
+  const Module = require("node:module");
+  const paths = files.map((f) => require.resolve(f));
+  const fresh = [...paths, require.resolve("../src/tools.js"), require.resolve("../src/config.js")];
+  for (const p of fresh) delete require.cache[p];
+  const origLoad = Module._load;
+  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => {
+    if (name === "vscode") return fakeVscode;
+    if (Object.hasOwn(stubs, name)) return stubs[name];
+    return origLoad.call(Module, name, ...rest);
+  };
+  try { return paths.map((p) => require(p)); } finally {
+    Module._load = origLoad;
+    for (const p of fresh) delete require.cache[p];
+  }
+}
+
+test("S3: the open says why it couldn't (outside, too large, unreadable), and a page can be pinned static, reloads included", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solder-s3-"));
+  const ws = path.join(tmp, "ws"), outside = path.join(tmp, "outside");
+  fs.mkdirSync(path.join(ws, "dir.html"), { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const page = "<!doctype html><html><body><script>document.title='ran'</script></body></html>";
+  fs.writeFileSync(path.join(ws, "index.html"), page);
+  fs.writeFileSync(path.join(ws, "note.txt"), "x");
+  fs.writeFileSync(path.join(ws, "big.html"), "x".repeat(5 * 1024 * 1024 + 1));
+  fs.writeFileSync(path.join(outside, "page.html"), page);
+  const state = { trusted: true, folders: [ws], panels: /** @type {any[]} */ ([]), warnings: [], infos: [], answer: undefined };
+  const [{ PreviewHost }] = requireWith(stubPreviewVscode(state), ["../src/preview-host.js"]);
+  const host = new PreviewHost();
+  try {
+    assert.deepEqual(await host.open(path.join(ws, "note.txt")), { ok: false, problem: "unsupported" });
+    assert.deepEqual(await host.open(path.join(outside, "page.html"), { roots: [ws] }), { ok: false, problem: "outside" });
+    assert.deepEqual(await host.open(path.join(outside, "page.html")), { ok: false, problem: "outside" }, "the workspace folders when no roots are given");
+    assert.deepEqual(await host.open(path.join(ws, "big.html"), { roots: [ws] }), { ok: false, problem: "tooLarge" });
+    assert.deepEqual(await host.open(path.join(ws, "missing.html"), { roots: [ws] }), { ok: false, problem: "unreadable" });
+    assert.deepEqual(await host.open(path.join(ws, "dir.html"), { roots: [ws] }), { ok: false, problem: "unreadable" });
+    assert.equal(await host.openFile(path.join(ws, "big.html"), { roots: [ws] }), false, "openFile still answers yes or no");
+    assert.deepEqual(await host.open(path.join(ws, "index.html"), { roots: [ws] }), { ok: true });
+    const view = state.panels[0].webview;
+    assert.equal(view.options.enableScripts, true, "a trusted workspace's HTML runs its scripts");
+
+    // Pinned static: scripts off and only its own folder readable, whatever the trust, and still so after a reload.
+    assert.deepEqual(await host.open(path.join(outside, "page.html"), { roots: [outside], scripts: false }), { ok: true });
+    const staticNow = () => {
+      assert.equal(state.panels[0].webview.options.enableScripts, false);
+      assert.deepEqual(state.panels[0].webview.options.localResourceRoots.map((/** @type {any} */ u) => u.fsPath), [outside]);
+      assert.match(state.panels[0].webview.html, /script-src (?:&#39;|')none(?:&#39;|')/);
+      assert.doesNotMatch(state.panels[0].webview.html, /acquireVsCodeApi/);
+      assert.equal(host._current.scripts, false);
+    };
+    staticNow();
+    assert.equal(await host.reload(), true);
+    staticNow();
+    assert.equal(await host.onFileChanged(path.join(outside, "page.html")), true, "a save of the file reloads it");
+    await new Promise((r) => setTimeout(r, 300));
+    staticNow();
+    // The next ordinary open is not pinned.
+    assert.deepEqual(await host.open(path.join(ws, "index.html"), { roots: [ws] }), { ok: true });
+    assert.equal(state.panels[0].webview.options.enableScripts, true);
+  } finally {
+    host.dispose();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("S3: the panel opens a file outside the workspace only when asked to, static and limited to its folder; chat paths stay refused", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solder-s3p-"));
+  const ws = path.join(tmp, "ws"), outside = path.join(tmp, "outside"), scratch = path.join(tmp, "scratch");
+  for (const d of [ws, outside, scratch]) fs.mkdirSync(d, { recursive: true });
+  const wsHtml = path.join(ws, "index.html"), extHtml = path.join(outside, "page.html");
+  fs.writeFileSync(wsHtml, "<p>ws</p>");
+  fs.writeFileSync(extHtml, "<p>out</p>");
+  const state = { trusted: true, folders: [ws], panels: [], warnings: /** @type {any[]} */ ([]), infos: [], answer: undefined };
+  const [{ SolderPanel }] = requireWith(stubPreviewVscode(state), ["../src/panel.js"]);
+  /** @type {[string, any][]} */
+  const calls = [];
+  const fakePanel = Object.create(SolderPanel.prototype);
+  let roots = [ws];
+  fakePanel.chat = { id: "c1" };
+  fakePanel.preview = { open: async (/** @type {string} */ p, /** @type {any} */ o) => { calls.push([p, o]); return { ok: true }; } };
+  fakePanel.tools = {
+    roots: () => roots, root: () => roots[0] || "",
+    rootOf: (/** @type {string} */ p) => roots.find((r) => p.toLowerCase().startsWith(r.toLowerCase() + path.sep)) || "",
+    scratchDir: scratch, scratchPath: () => scratch, scratchRoot: () => scratch,
+    inScratch: (/** @type {string} */ p) => p.toLowerCase().startsWith(scratch.toLowerCase() + path.sep),
+    shown: (/** @type {string} */ p) => path.basename(p),
+  };
+  fakePanel.shownChatPath = (/** @type {string} */ file) => {
+    const full = path.resolve(ws, file);
+    return { uri: { fsPath: full }, full, inside: full.toLowerCase().startsWith(ws.toLowerCase() + path.sep), scratch: false };
+  };
+  try {
+    assert.deepEqual(await fakePanel.previewFileOutcome(extHtml), { ok: false, problem: "outside" });
+    assert.equal(await fakePanel.openPreviewFile(extHtml), false);
+    assert.equal(calls.length, 0, "nothing is opened without the user's yes");
+
+    assert.deepEqual(await fakePanel.previewFileOutcome(extHtml, { outside: true }), { ok: true });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], extHtml);
+    assert.deepEqual(calls[0][1].roots, [outside], "only its own folder");
+    assert.equal(calls[0][1].scripts, false, "static");
+    assert.equal(calls[0][1].auto, false);
+
+    // A workspace file opens as before, whatever `outside` says.
+    assert.equal(await fakePanel.openPreviewFile(wsHtml), true);
+    assert.equal(calls[1][1].scripts, undefined);
+    assert.ok(calls[1][1].roots.includes(ws));
+
+    // A window with no folder: everything outside the scratch area counts as outside.
+    roots = [];
+    assert.deepEqual(await fakePanel.previewFileOutcome(wsHtml), { ok: false, problem: "outside" });
+    roots = [ws];
+
+    // Paths from chat or the model never pass `outside`: still refused, with the workspace message.
+    const before = calls.length;
+    await fakePanel.onMessage({ type: "previewFile", path: extHtml });
+    await fakePanel.pathAction("preview", extHtml, "page.html");
+    assert.equal(calls.length, before);
+    assert.equal(state.warnings.filter((w) => /only previews files inside the workspace or scratch/.test(w[0])).length, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("S3: the Preview command asks before opening a file outside the workspace, and says why an open failed", async () => {
+  const state = { trusted: true, folders: ["C:\\work"], panels: [], warnings: /** @type {any[]} */ ([]), infos: /** @type {any[]} */ ([]), answer: /** @type {string | undefined} */ (undefined) };
+  const [extension] = requireWith(stubPreviewVscode(state), ["../src/extension.js"], { "./panel.js": { SolderPanel: class {}, KEY: "solder.apiKey" } });
+  /** @type {any[]} */
+  let outcomes = [];
+  /** @type {any[]} */
+  const calls = [];
+  const panel = { previewFileOutcome: async (/** @type {string} */ full, /** @type {any} */ opts) => { calls.push([full, opts]); return outcomes.shift(); } };
+  const uri = (/** @type {string} */ p) => ({ scheme: "file", fsPath: p });
+  const reset = (/** @type {any[]} */ next, /** @type {string | undefined} */ answer) => {
+    outcomes = next; calls.length = 0; state.warnings.length = 0; state.infos.length = 0; state.answer = answer;
+  };
+
+  reset([{ ok: true }], undefined);
+  await extension.previewFromCommand(panel, uri("C:\\work\\a.html"));
+  assert.deepEqual(calls.map((c) => c[1].outside), [undefined]);
+  assert.equal(state.warnings.length, 0, "a workspace file opens without a question");
+
+  reset([{ ok: false, problem: "outside" }], undefined);
+  await extension.previewFromCommand(panel, uri("D:\\elsewhere\\page.html"));
+  assert.equal(state.warnings.length, 1);
+  const [question, options, ...buttons] = state.warnings[0];
+  assert.match(question, /page\.html/);
+  assert.equal(options.modal, true, "asked with a modal");
+  assert.match(options.detail, /scripts/i);
+  assert.deepEqual(buttons, ["Preview"]);
+  assert.equal(calls.length, 1, "cancelled: nothing more is opened");
+
+  reset([{ ok: false, problem: "outside" }, { ok: true }], "Preview");
+  await extension.previewFromCommand(panel, uri("D:\\elsewhere\\page.html"));
+  assert.deepEqual(calls.map((c) => c[1].outside), [undefined, true], "opened outside only after the yes");
+  assert.equal(state.warnings.length, 1, "no failure message after it opened");
+
+  for (const [problem, text] of [["tooLarge", /page\.html.*larger than 5 MB/], ["unreadable", /couldn't read page\.html/], ["outside", /couldn't preview page\.html/]]) {
+    reset([{ ok: false, problem: "outside" }, { ok: false, problem }], "Preview");
+    await extension.previewFromCommand(panel, uri("D:\\elsewhere\\page.html"));
+    assert.match(state.warnings.at(-1)[0], text, problem);
+    reset([{ ok: false, problem }], undefined);
+    if (problem === "outside") continue;
+    await extension.previewFromCommand(panel, uri("C:\\work\\page.html"));
+    assert.equal(state.warnings.length, 1);
+    assert.match(state.warnings[0][0], text, problem + " inside the workspace");
+    assert.doesNotMatch(state.warnings[0][0], /workspace or scratch/, "not the workspace message");
+  }
+
+  reset([{ ok: false, problem: "superseded" }], undefined);
+  await extension.previewFromCommand(panel, uri("C:\\work\\a.html"));
+  assert.equal(state.warnings.length, 0, "a newer preview took its place: nothing to say");
+
+  reset([], undefined);
+  await extension.previewFromCommand(panel, uri("C:\\work\\notes.txt"));
+  assert.equal(calls.length, 0);
+  assert.match(state.infos[0][0], /supports \.html/);
+  await extension.previewFromCommand(panel, undefined);
+  assert.match(state.infos[1][0], /Open an HTML/);
 });

@@ -190,6 +190,46 @@ async function main() {
       outsideOk === false && panel.preview.currentFile().toLowerCase().endsWith("chart.svg"),
       { outsideOk, current: panel.preview.currentFile() });
 
+    // 5-. The user's own Preview command asks before a file outside the workspace, then opens it static, limited to its
+    // folder; a file too large says so. Solder's own window is answered here, as the user would.
+    const own = require("node:module").createRequire(path.join(REPO, "src", "panel.js"))("vscode");
+    const { previewFromCommand } = require(path.join(REPO, "src", "extension.js"));
+    const asked = [];
+    const oldWarning = own.window.showWarningMessage;
+    const answer = (yes) => { own.window.showWarningMessage = async (text, options, ...buttons) => {
+      asked.push({ text: String(text), modal: !!options?.modal, buttons }); return yes && buttons.includes("Preview") ? "Preview" : undefined; }; };
+    const outsideTabs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => /Preview: outside-preview\.html/.test(t.label));
+    const big = path.join(ws, "big-preview.html");
+    try {
+      answer(false);
+      await vscode.commands.executeCommand("solder.previewFile", vscode.Uri.file(outsideHtml));
+      await sleep(500);
+      check("the Preview command asks, in a modal, before a file outside the workspace, and No opens nothing",
+        asked.length === 1 && asked[0].modal && asked[0].buttons.join() === "Preview" && /outside-preview\.html/.test(asked[0].text) && !outsideTabs().length,
+        { asked, tabs: outsideTabs().length });
+      answer(true);
+      await vscode.commands.executeCommand("solder.previewFile", vscode.Uri.file(outsideHtml));
+      check("after Yes, the Preview command opens the outside file", !!(await until(() => outsideTabs().length, 5000)) && asked.length === 2, { asked });
+      await previewFromCommand(panel, vscode.Uri.file(outsideHtml));
+      await sleep(300);
+      const shownOptions = panel.preview._panel?.webview?.options;
+      const shownHtml = panel.preview._panel?.webview?.html || "";
+      check("it opens static: scripts off, only its own folder readable, no bridge",
+        panel.preview.currentFile().toLowerCase() === path.resolve(outsideHtml).toLowerCase() && shownOptions?.enableScripts === false
+          && (shownOptions?.localResourceRoots || []).map((u) => u.fsPath.toLowerCase()).join() === T.toLowerCase()
+          && /script-src (?:&#39;|')none(?:&#39;|')/.test(shownHtml) && !/acquireVsCodeApi/.test(shownHtml),
+        { file: panel.preview.currentFile(), scripts: shownOptions?.enableScripts, roots: (shownOptions?.localResourceRoots || []).map((u) => u.fsPath) });
+      fs.writeFileSync(big, "x".repeat(5 * 1024 * 1024 + 1));
+      answer(false);
+      await vscode.commands.executeCommand("solder.previewFile", vscode.Uri.file(big));
+      check("a workspace file too large to preview says so, not the workspace message",
+        /big-preview\.html.*larger than 5 MB/.test(asked.at(-1)?.text || "") && !/workspace or scratch/.test(asked.at(-1)?.text || ""), asked.at(-1));
+    } finally {
+      own.window.showWarningMessage = oldWarning;
+      for (const tab of outsideTabs()) { try { await vscode.window.tabGroups.close(tab); } catch {} }
+      fs.rmSync(big, { force: true });
+    }
+
     await panel.onMessage({ type: "previewCode", lang: "html", text: "<!doctype html><html><body><h2>Snippet</h2></body></html>" });
     await sleep(400);
     check("fenced HTML code snippet opens in Live Preview",
