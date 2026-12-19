@@ -305,9 +305,14 @@ test("Copy diagnostics reports how the problems checks after saves went, per lan
     skillsOffered: () => [], projectOf: () => null });
   Object.assign(panel.tools, { docsState: () => ({ folders: 0, indexed: 0, active: false, available: true }), skills: () => [],
     pruneBackups: () => ({ bytes: 0 }), skillsFolders: () => [], _diagnosticTimes: new Map() });
+  /** The tool definitions' line of "the next request as it stands". */
+  const toolsLine = () => panel.diagnostics().split("\n").find((/** @type {string} */ l) => l.includes("the tool definitions")) || "";
+  const normal = toolsLine();
+  assert.ok(normal, "the tool definitions are reported");
   assert.match(panel.diagnostics(), /^Problems checks after saves: none yet$/m);
   panel.tools.timedDiagnostics("typescript", 450, 2000);
   assert.match(panel.diagnostics(), /^Problems checks after saves: typescript 1 check, 0 to the full wait \(0 ms\), first change after 450 ms on average, 450 ms at most$/m);
+  assert.equal(toolsLine(), normal, "the timings don't change the reported prefix");
 });
 
 test("Unset and enabled execution policies leave every guard in place, whatever the retired setting says", async t => {
