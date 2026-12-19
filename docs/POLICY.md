@@ -16,8 +16,10 @@ Solder reads two registry keys, both writable only by administrators:
   in its settings, marked "Set by your organization". A value that isn't there leaves that setting to the user.
 - **Computer policy wins over user policy,** value by value.
 - **When it's read:** when VS Code starts Solder, when Solder's settings are opened, and every 30 minutes.
-- **If the keys can't be read** (`reg.exe` is blocked, say), Solder doesn't connect until they can be. It fails
-  closed, so an enforced gateway can't be bypassed.
+- **If the keys can't be read** (`reg.exe` is blocked, say), Solder doesn't connect until they can be, and stays
+  in read-only mode meanwhile, whatever the user's setting: its access switch in Settings is locked, and Settings,
+  Enable tools and the setup say that your organization's settings couldn't be read. It fails closed, so an
+  enforced gateway or read-only mode can't be bypassed.
 
 ## The values
 
@@ -58,7 +60,11 @@ Solder reads two registry keys, both writable only by administrators:
 | `FeedbackAddress` | REG_SZ | The email address **Send feedback** goes to, such as `solder-feedback@example.com`, instead of Solder's own support address, so feedback that may mention your code stays inside your organization. If it isn't a usable email address, or the policy can't be read, Send feedback opens nothing: it never falls back to Solder's address. |
 
 A value of the wrong kind (a word where a number belongs, an unknown effort) isn't used, and Solder's
-**⋯ → Copy diagnostics** names it, along with which settings are enforced.
+**⋯ → Copy diagnostics** names it, along with which settings are enforced. For the five security settings, a value
+of the wrong kind, or outside what the template allows, enforces and locks the safe value instead: `ReadOnly`
+anything but `0` or `1` (the word `false`, `2`) keeps read-only mode on, `AllowRun` or `AllowTestRuns` anything but
+`0` or `1` turns them off, `DocsSearch` anything but `keyword` or `hybrid` means `keyword`, and `EmbedDailyBudget`
+that isn't a whole number from 0 to 100,000,000 means `0` (no embedding).
 
 **Folders on a share.** Solder opens network paths (`\\server\share`) only inside the workspace and inside the docs
 and skills folders you or the user set up, compared as written, so a path the model makes up can't send the user's
