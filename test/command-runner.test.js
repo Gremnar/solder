@@ -1206,9 +1206,11 @@ test("F2: a remembered go check names local packages whose folders, and all belo
     assert.equal(plan(args)?.repeatable, true, args.join(" "));
   }
   // Import paths that aren't local are found through the module, GOPATH or GOROOT; a ... anywhere but as a whole last
-  // part matches names nothing here lists.
+  // part matches names nothing here lists. "./p...g" matches pkg, and is a name Windows would keep, unlike "./pk...".
   for (const args of [["test", "fmt"], ["test", "all"], ["test", "std"], ["test", "example.invalid/x/..."], ["test", "..."],
-    ["test", "./pk..."], ["test", "./pkg/.../deep"], ["test", "@x"], ["test", "pkg"]]) assert.equal(plan(args)?.repeatable, false, args.join(" "));
+    ["test", "./pk..."], ["test", "./pkg/.../deep"], ["test", "./p...g"], ["test", "@x"], ["test", "pkg"]]) {
+    assert.equal(plan(args)?.repeatable, false, args.join(" "));
+  }
   // A link anywhere below a /... asks, and so does a folder too big to read through.
   fs.rmSync(path.join(root, "gomod", "link"));
   fs.symlinkSync(out, path.join(root, "gomod", "pkg", "deep", "inner"), "junction");
