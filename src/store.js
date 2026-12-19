@@ -954,12 +954,22 @@ class ChatStore {
   }
 
   /**
-   * Delete a chat's file. With `revision` (see revision), only if what's said in it is still what was shown when
-   * the delete was confirmed: "changed" when another window added to it meanwhile, and nothing is deleted. With
-   * `unreadable`, only while its file still isn't a chat Solder can read: "changed" once it reads again.
-   * @param {string} id @param {{revision?: string, unreadable?: boolean}} [options] @returns {boolean | "changed"}
+   * What's said in a chat's file as this window last read or wrote it (remove's `seen`): ahead of it, this window's
+   * copy holds a save that didn't land. undefined when this window hasn't read or written it. @param {string} id
    */
-  remove(id, { revision, unreadable = false } = {}) {
+  seen(id) {
+    return this.known.get(id)?.body;
+  }
+
+  /**
+   * Delete a chat's file. With `revision` (see revision), only if what's said in it is still what was shown when
+   * the delete was confirmed, or, with `seen` (see seen, taken then too), what this window last read or wrote: a save
+   * here that didn't land leaves the file behind what's shown, and nothing in it is another window's. "changed" when
+   * another window added to it meanwhile, and nothing is deleted. With `unreadable`, only while its file still isn't a
+   * chat Solder can read: "changed" once it reads again.
+   * @param {string} id @param {{revision?: string, seen?: string, unreadable?: boolean}} [options] @returns {boolean | "changed"}
+   */
+  remove(id, { revision, seen, unreadable = false } = {}) {
     // Share the writer's lock. Decline a busy delete instead of cleaning up a
     // live chat or deleting a new checkpoint between inspection and unlink.
     const target = this.file(id);
@@ -977,7 +987,10 @@ class ChatStore {
       if (this.batchAlive(current?.batchOwner) || ownsBatch(this.cache.get(id))) return false;
       if (unreadable && current) return "changed";
       // Compared as a reader sees it (an interrupted batch's results filled in), as it was shown.
-      if (revision !== undefined && current && bodyOf(this.view(current)) !== revision) return "changed";
+      if (revision !== undefined && current) {
+        const now = bodyOf(this.view(current));
+        if (now !== revision && (seen === undefined || now !== seen)) return "changed";
+      }
       fs.rmSync(target, { force: true });
     } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
     this.removed.add(id);

@@ -4149,6 +4149,8 @@ class SolderPanel {
       // Read again even if the file's stamp looks the same (a reload brings new messages, so the transcript is sent
       // again), and shown as it is now before asking again.
       const shown = this.store.revision(chat);
+      // And the file as this window last read or wrote it: a save here that didn't land isn't another window's change.
+      const seen = this.store.seen(chat.id);
       if (shown === null) {
         // Deleted in another window: nothing to ask; it goes from here as if deleted here.
         vscode.window.showInformationMessage(`The chat "${chat.title}" was deleted in another window.`);
@@ -4159,7 +4161,7 @@ class SolderPanel {
         ? `The chat "${chat.title}" changed in another window while you were deciding. Delete it as it is now?`
         : `Delete the chat "${chat.title}"?`, { modal: true }, "Delete");
       if (pick !== "Delete" || this.isChatBusy(chat.id)) return false;
-      const removed = this.removeChat(chat.id, chat.title, { revision: shown });
+      const removed = this.removeChat(chat.id, chat.title, { revision: shown, seen });
       if (removed === "changed") continue;
       if (removed === false) vscode.window.showInformationMessage("Another window is using this chat. Wait for it to finish before deleting.");
       return removed === true;
@@ -4170,7 +4172,7 @@ class SolderPanel {
 
   /**
    * The store's remove, with a chat file it can't read or lock (busy, or not allowed) said so and left as it is: null
-   * then. @param {string} id @param {string} title @param {{revision?: string, unreadable?: boolean}} how
+   * then. @param {string} id @param {string} title @param {{revision?: string, seen?: string, unreadable?: boolean}} how
    */
   removeChat(id, title, how) {
     try { return this.store.remove(id, how); }

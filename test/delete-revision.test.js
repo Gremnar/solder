@@ -83,6 +83,24 @@ test("store: a chat whose last batch was interrupted is deleted without asking a
   assert.equal(a.remove("a1", { revision: a.revision(shown) }), true);
 });
 
+test("store: a chat whose last save here didn't land is deleted at once; a change elsewhere on top is still refused", async () => {
+  const { a, b, mine, theirs } = await twoWindows();
+  // A turn added here whose save didn't land (the lock given up on, a full disk): this window's copy is ahead of its file.
+  mine.messages.push({ role: "user", content: "unsaved" });
+  assert.equal(a.remove("a1", { revision: a.revision(mine), seen: a.seen("a1") }), true);
+  assert.ok(!fs.existsSync(a.file("a1")));
+  // Again, with another window adding a turn after the question: asked again.
+  const other = await twoWindows();
+  other.mine.messages.push({ role: "user", content: "unsaved" });
+  const shown = other.a.revision(other.mine), seen = other.a.seen("a1");
+  other.theirs.messages.push({ role: "user", content: "later" });
+  await other.b.save(other.theirs);
+  assert.equal(other.a.remove("a1", { revision: shown, seen }), "changed");
+  assert.ok(fs.existsSync(other.a.file("a1")));
+  assert.equal(typeof b.seen, "function");
+  assert.equal(theirs.messages.length, 2);
+});
+
 test("store: a chat another window is working on is still refused", async () => {
   const { a, b, mine, theirs } = await twoWindows();
   const shown = a.revision(mine);
@@ -160,6 +178,44 @@ for (const route of ["the chat's menu", "the chats list"]) {
     await done;
     assert.equal(dialogs.asked.length, 2);
     assert.ok(!fs.existsSync(a.file("a1")));
+  });
+
+  test(`panel (${route}): a chat whose last save here didn't land is deleted after one question, with nothing said about another window`, { timeout: 5000 }, async () => {
+    dialogs.asked.length = 0;
+    dialogs.told.length = 0;
+    const { a, mine } = await twoWindows();
+    const { panel, cleaned } = panelOver(a, mine);
+    mine.messages.push({ role: "user", content: "unsaved" });
+    const done = start(panel);
+    await settle();
+    dialogs.asked[0].answer("Delete");
+    await done;
+    assert.equal(dialogs.asked.length, 1);
+    assert.ok(!fs.existsSync(a.file("a1")));
+    assert.deepEqual(cleaned, ["backups a1", "scratch a1"]);
+    assert.ok(!dialogs.told.some((t) => /another window/i.test(t)), JSON.stringify(dialogs.told));
+  });
+
+  test(`panel (${route}): a chat whose last save here didn't land, changed elsewhere while the question is open: asked again`, { timeout: 5000 }, async () => {
+    dialogs.asked.length = 0;
+    dialogs.told.length = 0;
+    const { a, b, mine, theirs } = await twoWindows();
+    const { panel, cleaned } = panelOver(a, mine);
+    mine.messages.push({ role: "user", content: "unsaved" });
+    const done = start(panel);
+    await settle();
+    theirs.messages.push({ role: "user", content: "later" });
+    await b.save(theirs);
+    dialogs.asked[0].answer("Delete");
+    await settle();
+    assert.ok(fs.existsSync(a.file("a1")), "not deleted unseen");
+    assert.deepEqual(cleaned, []);
+    assert.equal(dialogs.asked.length, 2, "asked again");
+    assert.match(dialogs.asked[1].text, /changed in another window/);
+    assert.equal(mine.messages.at(-1).content, "later", "the panel's chat shows the other window's turn");
+    dialogs.asked[1].answer("Delete");
+    await done;
+    assert.ok(!fs.existsSync(a.file("a1")), "deleted once confirmed again");
   });
 
   test(`panel (${route}): a new title alone while the question is open doesn't ask again`, async () => {
