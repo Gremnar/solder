@@ -247,13 +247,27 @@ test("A member's compressed data is its deflate stream and nothing more, and no 
   assert.throws(() => readZip(locator), /zip64 locator/);
 });
 
+test("An older tag's package has only its dates relaxed: method, flags, made-by, needed and attributes must match", (t) => {
+  const r = release(t, { marker: false });
+  const members = readZip(fs.readFileSync(r.vsix()));
+  const swap = (/** @type {object} */ change) => {
+    fs.writeFileSync(r.vsix(), zipOf(members.map((m) => m.name === "extension/LICENSE.txt" ? { ...m, ...change } : m)));
+    return r.check({ older: true });
+  };
+  assert.deepEqual(swap({ time: 0x5a210000 }).problems, []);
+  for (const [change, fields] of /** @type {[object, string][]} */ ([[{ made: 0x0314, external: 0xa1ff0000 }, "made, external"],
+    [{ external: 0x10 }, "external"], [{ method: 0 }, "method"], [{ flags: 0 }, "flags"], [{ needed: 10 }, "needed"], [{ internal: 1 }, "internal"]])) {
+    fails(swap(change), new RegExp(`extension/LICENSE\\.txt \\(same contents, different zip header fields: ${fields}\\)`));
+  }
+});
+
 test("A checked tag needs the same member order and zip header fields; only the compressed bytes may differ", (t) => {
   const r = release(t);
   const members = readZip(fs.readFileSync(r.vsix()));
   fs.writeFileSync(r.vsix(), zipOf([members[1], members[0], ...members.slice(2)]));
   fails(r.check(), /members are in a different order/);
   fs.writeFileSync(r.vsix(), zipOf(members.map((m) => ({ ...m, time: 0x5a210000 }))));
-  fails(r.check(), /same bytes, different zip header fields/);
+  fails(r.check(), /same contents, different zip header fields: time/);
   // Deflated as stored blocks: other compressed bytes, the same members.
   fs.writeFileSync(r.vsix(), zipOf(members, 0));
   const result = r.check();

@@ -12,7 +12,7 @@
  * in the same order, with the same zip header fields (only the compressed bytes may differ between zlib builds).
  * An older tag (released before these checks) is refused unless --older is given: then text members are compared with
  * line endings normalised, and member order and dates are ignored, since older builds took them from the checkout,
- * the file system and the clock. Releases before v0.4.3 named their package solder-<version>.vsix and can't be published.
+ * the file system and the clock. Every other zip header field must still match. Releases before v0.4.3 named their package solder-<version>.vsix and can't be published.
  *
  * Run: node build/release-check.js --tag v1.2.3 --source <clean checkout of the tag> --assets <the release's assets> [--older]
  * It builds the tag in --source with the Node.js that runs it, prints what it found, and on success writes vsix=<name>
@@ -32,6 +32,8 @@ const POLICY = [["Solder.admx", "policy/Solder.admx"], ["Solder.adml", "policy/e
 const MARKER = "build/release-check.js";
 // Members compared with line endings normalised for older tags: what build/vsix.js treats as text, and its generated XML.
 const TEXT = /\.(js|json|css|html|md|svg|txt|xml|vsixmanifest)$/i;
+// The zip header fields compared with a clean build's: all of them for a checked tag, all but the date for an older one.
+const HEADER = ["method", "flags", "time", "made", "needed", "internal", "external"];
 
 /** A name as printed: anything but printable ASCII escaped, so a BOM or a direction mark can't hide. @param {string} name */
 const shown = (name) => name.replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
@@ -182,9 +184,10 @@ function compareMembers(release, clean, full, problems) {
     const text = !full && TEXT.test(m.name);
     if (!(text ? lf(m.data).equals(lf(c.data)) : m.data.equals(c.data))) {
       changed.push(`${shown(m.name)} (release ${sha256(m.data).slice(0, 12)}, tag ${sha256(c.data).slice(0, 12)})`);
-    } else if (full && ["method", "flags", "time", "made", "needed", "internal", "external"].some((key) =>
-      /** @type {any} */ (m)[key] !== /** @type {any} */ (c)[key])) {
-      changed.push(`${shown(m.name)} (same bytes, different zip header fields)`);
+    } else {
+      // Older builds took the date from the clock; every other header field came from the same code as now.
+      const fields = HEADER.filter((key) => (full || key !== "time") && /** @type {any} */ (m)[key] !== /** @type {any} */ (c)[key]);
+      if (fields.length) changed.push(`${shown(m.name)} (same contents, different zip header fields: ${fields.join(", ")})`);
     }
   }
   if (changed.length) problems.push(`${changed.length} member(s) of the .vsix differ from a clean build of the tag: ${list(changed)}.`);
