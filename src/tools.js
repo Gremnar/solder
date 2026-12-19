@@ -498,12 +498,25 @@ class WorkspaceTools {
       return { uri: vscode.Uri.file(full), full, inside: false, shown: "solder:help", builtin: true };
     }
     const full = path.resolve(this.base() || process.cwd(), raw);
-    // Inside means inside one of the workspace's folders once links are followed: a link in it can point anywhere.
-    const inside = !!root && this.roots().some((folder) => within(full, folder) && within(realPath(full), realPath(folder)));
+    const roots = this.roots();
     // A network path can hand your Windows sign-in to that server, so only the workspace's own are opened, and those
     // in a docs or skills folder you (or your organisation) set up: compared as written, so no other server is touched.
-    if (!inside && isNetwork(full) && !this.referenceFolders().some((folder) => isNetwork(folder) && within(full, folder))) {
-      throw new ToolError(RESULTS.networkPath);
+    const shared = () => this.referenceFolders().some((folder) => isNetwork(folder) && within(full, folder));
+    if (isNetwork(full) && !roots.some((folder) => within(full, folder)) && !shared()) throw new ToolError(RESULTS.networkPath);
+    // Following a link reaches its target, so the links on the way are read on this PC first. The longer list of
+    // folders is looked up only when the workspace's alone don't account for a network link.
+    const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
+    if (networkLink(full, near) && networkLink(full, [...near, ...this.referenceFolders()])) throw new ToolError(RESULTS.networkPath);
+    // Inside means inside one of the workspace's folders once links are followed: a link in it can point anywhere.
+    const inside = !!root && roots.some((folder) => within(full, folder) && within(realPath(full), realPath(folder)));
+    if (!inside && isNetwork(full) && !shared()) throw new ToolError(RESULTS.networkPath);
+    if (!inside) {
+      // Where a path really is can still be a network path that no link showed (a link to a mapped drive's letter).
+      // A drive you mapped yourself keeps its own paths, as do the folders you set up.
+      const real = realPath(full);
+      const drive = path.parse(full).root;
+      if (isNetwork(real) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
+        .some((folder) => within(real, realPath(folder)))) throw new ToolError(RESULTS.networkPath);
     }
     return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
@@ -3765,6 +3778,37 @@ function realPath(full) {
     if (up === at) return path.resolve(full);
     rest.push(path.basename(at));
     at = up;
+  }
+}
+
+/**
+ * Whether a path's links lead to a network path, read on this PC (lstat and readlink never open a link's target), so
+ * nothing on the way reaches another server. Parts at or above the nearest of `folders` (the folders you set up) are
+ * yours and aren't looked at; a network target counts only outside those of them written as network paths. A link
+ * that can't be read, or too many links, count too: where following them would lead can't be told.
+ * @param {string} full @param {string[]} folders
+ */
+function networkLink(full, folders) {
+  const shares = folders.filter(isNetwork);
+  for (let at = path.resolve(full), hops = 0; ;) {
+    const home = folders.filter((folder) => within(at, folder)).map((folder) => path.resolve(folder))
+      .sort((a, b) => b.length - a.length)[0];
+    let dir = home ?? path.parse(at).root;
+    const parts = at.slice(dir.length).split(/[\\/]/).filter(Boolean);
+    let next = "";
+    for (let i = 0; i < parts.length && !next; i++) {
+      dir = path.join(dir, parts[i]);
+      let st;
+      try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { return false; /* Not known to be a link. */ }
+      if (!st) return false;
+      if (!st.isSymbolicLink()) continue;
+      let target;
+      try { target = path.resolve(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
+      if (++hops > 40 || (isNetwork(target) && !shares.some((share) => within(target, share)))) return true;
+      next = path.join(target, ...parts.slice(i + 1));
+    }
+    if (!next) return false;
+    at = next;
   }
 }
 
