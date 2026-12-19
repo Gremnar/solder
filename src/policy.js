@@ -21,8 +21,9 @@ const KEYS = ["HKLM\\SOFTWARE\\Policies\\Gremnar\\Solder", "HKCU\\SOFTWARE\\Poli
 const READ_MS = 10_000;
 
 /**
- * Each setting's policy value: its registry name and what it holds.
- * @type {Record<string, {value: string, kind: "text" | "number" | "list" | "docs" | "folders" | "names" | "choice", choices?: string[]}>}
+ * Each setting's policy value: its registry name, what it holds, and (for security-relevant policies) the safe value
+ * enforced and locked when the registry value is present but malformed.
+ * @type {Record<string, {value: string, kind: "text" | "number" | "list" | "docs" | "folders" | "names" | "choice", choices?: string[], failClosed?: string | number}>}
  */
 const SETTINGS = {
   endpoint: { value: "Endpoint", kind: "text" },
@@ -42,16 +43,16 @@ const SETTINGS = {
   instructionFiles: { value: "InstructionFiles", kind: "list" },
   storageLimitGB: { value: "StorageLimitGB", kind: "number" },
   scratchFolder: { value: "ScratchFolder", kind: "text" },
-  docsSearch: { value: "DocsSearch", kind: "choice", choices: ["keyword", "hybrid"] },
+  docsSearch: { value: "DocsSearch", kind: "choice", choices: ["keyword", "hybrid"], failClosed: "keyword" },
   embeddingModel: { value: "EmbeddingModel", kind: "text" },
-  embedDailyBudget: { value: "EmbedDailyBudget", kind: "number" },
+  embedDailyBudget: { value: "EmbedDailyBudget", kind: "number", failClosed: 0 },
   embedTokensPerMinute: { value: "EmbedTokensPerMinute", kind: "number" },
   embeddingsCache: { value: "EmbeddingsCache", kind: "text" },
   docsFolders: { value: "DocsFolders", kind: "docs" },
   skillsFolders: { value: "SkillsFolders", kind: "folders" },
-  readOnly: { value: "ReadOnly", kind: "number" },
-  allowTestRuns: { value: "AllowTestRuns", kind: "number" },
-  allowRun: { value: "AllowRun", kind: "number" },
+  readOnly: { value: "ReadOnly", kind: "number", failClosed: 1 },
+  allowTestRuns: { value: "AllowTestRuns", kind: "number", failClosed: 0 },
+  allowRun: { value: "AllowRun", kind: "number", failClosed: 0 },
   notifyWhenAway: { value: "NotifyWhenAway", kind: "number" },
   autoPreview: { value: "AutoPreview", kind: "number" },
 };
@@ -249,13 +250,18 @@ class Policy {
     this.error = error;
     this.values = new Map();
     this.problems = [];
-    for (const [setting, { value, kind, choices }] of Object.entries(SETTINGS)) {
+    for (const [setting, { value, kind, choices, failClosed }] of Object.entries(SETTINGS)) {
       if (!raw.has(value.toLowerCase())) continue;
       const given = raw.get(value.toLowerCase());
       // Legacy GPO value "default" now maps to "low" so existing deployments stay enforced cleanly.
       const read = setting === "effort" && String(given).trim().toLowerCase() === "default" ? "low" : coerce(given, kind, choices);
       // The gateway is enforced even when it's malformed: connecting then fails, rather than falling back to the user's.
-      if (read === undefined && setting !== "endpoint") { this.problems.push(`${value}: not a usable ${kind}`); continue; }
+      // Security-relevant settings fail closed and stay locked while still recording the problem for diagnostics.
+      if (read === undefined && setting !== "endpoint") {
+        this.problems.push(`${value}: not a usable ${kind}`);
+        if (failClosed !== undefined) this.values.set(setting, failClosed);
+        continue;
+      }
       this.values.set(setting, read === undefined ? String(given) : read);
       // A pattern that won't read is still enforced (it then matches nothing), and reported.
       if ((setting === "modelFilter" || setting === "toolModels") && typeof read === "string" && read) {
@@ -355,7 +361,7 @@ function coerce(given, kind, choices) {
     case "text": return text.trim();
     case "number": {
       const n = typeof given === "number" ? given : /^\s*\d+\s*$/.test(text) ? Number(text) : NaN;
-      return Number.isFinite(n) ? n : undefined;
+      return Number.isFinite(n) && n >= 0 ? n : undefined;
     }
     case "choice": { const choice = text.trim().toLowerCase(); return choices?.includes(choice) ? choice : undefined; }
     case "list": {

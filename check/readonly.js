@@ -108,6 +108,17 @@ async function main() {
     policy.apply(new Map([["readonly", 0]]), "");
     await raw().update("readOnly", true, vscode.ConfigurationTarget.Global);
     check("ReadOnly 0 keeps changes on, whatever your setting", readOnly() === false);
+    policy.apply(new Map([["readonly", "false"]]), "");
+    await raw().update("readOnly", false, vscode.ConfigurationTarget.Global);
+    check("malformed ReadOnly fails closed and stays locked", readOnly() === true && policy.locked("readOnly") && policy.problems.some((p) => p.startsWith("ReadOnly:")));
+    policy.apply(new Map(), "policy unreadable");
+    check("unreadable policy (policy.error) fails closed in readOnly() and allowChanges()",
+      readOnly() === true && (await require(path.join(REPO, "src", "config.js")).allowChanges()) === false);
+    const errState = new Map();
+    await raw().update("readOnly", undefined, vscode.ConfigurationTarget.Global);
+    await keepChanges({ globalState: { get: (k) => errState.get(k), update: async (k, v) => { errState.set(k, v); } }, secrets: { get: async () => "a-key" }, globalStorageUri: vscode.Uri.file(path.join(T, "gs-readonly")) });
+    check("keepChanges() does not write readOnly=false or mark settled while policy.error is set",
+      raw().inspect("readOnly").globalValue === undefined && errState.get("readOnlySettled") === undefined);
     policy.apply(new Map(), "");
     policy.refresh = refresh;
     await raw().update("readOnly", undefined, vscode.ConfigurationTarget.Global);

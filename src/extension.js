@@ -25,7 +25,7 @@ const FEEDBACK_SUBJECT = "VS Code Solder extension feedback or support";
  */
 async function keepChanges(context) {
   const DONE = "readOnlySettled";
-  if (context.globalState.get(DONE)) return;
+  if (context.globalState.get(DONE) || policy.error) return;
   try {
     const raw = vscode.workspace.getConfiguration("solder");
     const set = raw.inspect("readOnly");
@@ -35,8 +35,10 @@ async function keepChanges(context) {
     let chats = false;
     try { chats = fs.readdirSync(path.join(context.globalStorageUri.fsPath, "chats")).some((name) => name.endsWith(".json")); } catch { chats = false; }
     const before = chats || !!(await context.secrets.get(KEY));
+    if (policy.error) return;
     if (!chosen && before && !policy.locked("readOnly")) await raw.update("readOnly", false, vscode.ConfigurationTarget.Global);
   } catch { /* left as it is: read-only */ }
+  if (policy.error) return;
   await context.globalState.update(DONE, true);
 }
 

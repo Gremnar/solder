@@ -61,3 +61,79 @@ test("with changes on, every tool is offered and runs", async () => {
   assert.ok(offered[0].includes("edit_file") && offered[0].includes("remove_item"));
   assert.deepEqual(ran, ["edit_file"]);
 });
+
+test("H2: policy.error fails closed in readOnly(), allowChanges(), and keepChanges()", async () => {
+  const Module = require("node:module");
+  const { policy } = require("../src/policy.js");
+  const settings = new Map(/** @type {[string, any][]} */ ([["readOnly", false]]));
+  /** @type {[string, any, any][]} */
+  const updates = [];
+  const fakeVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      getConfiguration: () => ({
+        get: (/** @type {string} */ k, /** @type {any} */ d) => (settings.has(k) ? settings.get(k) : d),
+        inspect: (/** @type {string} */ k) => (settings.has(k) ? { globalValue: settings.get(k) } : undefined),
+        update: async (/** @type {string} */ k, /** @type {any} */ v, /** @type {any} */ t) => {
+          updates.push([k, v, t]);
+          if (v === undefined) settings.delete(k);
+          else settings.set(k, v);
+        },
+      }),
+    },
+    window: { createOutputChannel: () => ({ appendLine() {}, show() {} }) },
+    Uri: { file: (/** @type {string} */ p) => ({ fsPath: p, scheme: "file" }) },
+  };
+  const origLoad = Module._load;
+  const configPath = require.resolve("../src/config.js");
+  const extPath = require.resolve("../src/extension.js");
+  const panelPath = require.resolve("../src/panel.js");
+  delete require.cache[configPath];
+  delete require.cache[extPath];
+  /** @type {any} */
+  let cfgMod;
+  /** @type {any} */
+  let extMod;
+  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => {
+    if (name === "vscode") return fakeVscode;
+    if (name === "./panel.js" && rest[0]?.filename === extPath) return { SolderPanel: class {}, KEY: "solder.apiKey" };
+    return origLoad.call(Module, name, ...rest);
+  };
+  try {
+    cfgMod = require(configPath);
+    extMod = require(extPath);
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[configPath];
+    delete require.cache[extPath];
+    delete require.cache[panelPath];
+  }
+
+  try {
+    policy.apply(new Map(), "policy read failed");
+    assert.equal(cfgMod.readOnly(), true, "readOnly() must fail closed when policy.error is set");
+    assert.equal(await cfgMod.allowChanges(), false, "allowChanges() must refuse when policy.error is set");
+    assert.deepEqual(updates, [], "allowChanges() must not update settings when policy.error is set");
+
+    // Startup keepChanges() must not write readOnly=false or mark readOnlySettled when policy.error is set.
+    settings.delete("readOnly");
+    const globalState = new Map();
+    const ctx = {
+      globalStorageUri: { fsPath: "C:\\nonexistent-solder-h2-test" },
+      globalState: { get: (/** @type {string} */ k) => globalState.get(k), update: async (/** @type {string} */ k, /** @type {any} */ v) => { globalState.set(k, v); } },
+      secrets: { get: async () => "existing-key" },
+    };
+    await extMod.keepChanges(ctx);
+    assert.equal(settings.has("readOnly"), false, "keepChanges() must not write readOnly=false when policy.error is set");
+    assert.equal(globalState.get("readOnlySettled"), undefined, "keepChanges() must not mark readOnlySettled when policy.error is set");
+    assert.deepEqual(updates, []);
+
+    // Once policy.error clears, keepChanges() runs normally and marks settled.
+    policy.apply(new Map(), "");
+    await extMod.keepChanges(ctx);
+    assert.equal(settings.get("readOnly"), false, "keepChanges() writes readOnly=false once policy read succeeds");
+    assert.equal(globalState.get("readOnlySettled"), true, "keepChanges() marks settled once policy read succeeds");
+  } finally {
+    policy.apply(new Map(), "");
+  }
+});

@@ -257,3 +257,47 @@ test("Project commands need no setting of the user's, only an independent policy
   assert.deepEqual([policy.wrap(stale).get("allowRun", 0), policy.wrap(stale).get("allowTestRuns", 0)], [1, 1]);
   assert.deepEqual(stale.updates, []);
 });
+
+test("H2: malformed security-relevant policy values fail closed, stay locked, and still record diagnostics", async () => {
+  const policy = await policyWith({
+    ReadOnly: "true",
+    AllowRun: "true",
+    AllowTestRuns: "false",
+    DocsSearch: "keywords",
+    EmbedDailyBudget: "none",
+  });
+  const user = userConfig({
+    readOnly: false,
+    allowRun: 1,
+    allowTestRuns: 1,
+    docsSearch: "hybrid",
+    embedDailyBudget: 250_000,
+  });
+  const wrapped = policy.wrap(user);
+
+  assert.equal(policy.locked("readOnly"), true);
+  assert.equal(wrapped.get("readOnly", false), 1);
+  assert.equal(policy.locked("allowRun"), true);
+  assert.equal(wrapped.get("allowRun", 1), 0);
+  assert.equal(policy.locked("allowTestRuns"), true);
+  assert.equal(wrapped.get("allowTestRuns", 1), 0);
+  assert.equal(policy.locked("docsSearch"), true);
+  assert.equal(wrapped.get("docsSearch", "hybrid"), "keyword");
+  assert.equal(policy.locked("embedDailyBudget"), true);
+  assert.equal(wrapped.get("embedDailyBudget", 250_000), 0);
+
+  // Problems are still recorded for diagnostics and ADMX remains the single source of truth ("false" is not accepted).
+  for (const prefix of ["ReadOnly:", "AllowRun:", "AllowTestRuns:", "DocsSearch:", "EmbedDailyBudget:"]) {
+    assert.ok(policy.problems.some((p) => p.startsWith(prefix)), `expected diagnostic problem for ${prefix}`);
+  }
+  const falseReadOnly = await policyWith({ ReadOnly: "false" });
+  assert.equal(falseReadOnly.locked("readOnly"), true);
+  assert.equal(falseReadOnly.wrap(user).get("readOnly", false), 1, '"false" string must fail closed, not disable ReadOnly');
+  assert.ok(falseReadOnly.problems.some((p) => p.startsWith("ReadOnly:")));
+
+  // Locked fail-closed settings reject user updates.
+  await wrapped.update("readOnly", false, 1);
+  await wrapped.update("docsSearch", "hybrid", 1);
+  await wrapped.update("embedDailyBudget", 500_000, 1);
+  assert.deepEqual(user.updates, []);
+});

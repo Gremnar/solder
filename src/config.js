@@ -17,6 +17,7 @@ function config() {
  * or Settings), and nothing turns them off again but you, or your organization's ReadOnly policy (a number: 0 or 1).
  */
 function readOnly() {
+  if (policy.error) return true;
   const value = config().get("readOnly", true);
   return typeof value === "number" ? value !== 0 : value !== false;
 }
@@ -35,7 +36,7 @@ function autoPreview() {
 
 /** Turns changes on (read-only mode off), unless the organization sets it. @returns {Promise<boolean>} whether it could */
 async function allowChanges() {
-  if (policy.locked("readOnly")) return false;
+  if (policy.error || policy.locked("readOnly")) return false;
   await config().update("readOnly", false, vscode.ConfigurationTarget.Global);
   return true;
 }
