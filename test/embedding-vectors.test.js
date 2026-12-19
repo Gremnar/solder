@@ -105,6 +105,49 @@ test("index: vectors of another size than the model's stored ones are refused, a
   } finally { index.close(); disposeWorkers(); }
 });
 
+test("index: after vectors of another size, nothing more is sent for that model by itself until asked; another model goes on", async () => {
+  const { folder, index } = setup();
+  let sent = 0, spent = 0;
+  /** @param {any} fn */
+  const counted = (fn) => (/** @type {string[]} */ texts) => { sent++; return fn(texts); };
+  const embed = (/** @type {string} */ model, /** @type {any} */ fn) => ({ model, fn: counted(fn), spend: (/** @type {number} */ n) => { spent += n; } });
+  try {
+    await index.refresh([folder], { ms: 20_000, embed: embed("embed-a", good3) });
+    fs.writeFileSync(path.join(folder, "c.md"), "# Gamma\nsome words about gamma");
+    sent = 0;
+    spent = 0;
+    // The gateway's model now gives two numbers where three are stored.
+    const two = (/** @type {string[]} */ texts) => Promise.resolve({ vectors: texts.map(() => [1, 2]), tokens: 5 });
+    await index.refresh([folder], { ms: 20_000, embed: embed("embed-a", two) });
+    assert.equal(sent, 1);
+    assert.equal(spent, 5, "the batch is counted once");
+    assert.match(index.embedding.error, /2 numbers each, where this model's stored ones have 3\..*Try again/);
+    // Refreshes after it (a file changed, a search's background run) send nothing, and say why still.
+    fs.writeFileSync(path.join(folder, "d.md"), "# Delta\nsome words about delta");
+    for (let i = 0; i < 2; i++) await index.refresh([folder], { ms: 20_000, embed: embed("embed-a", two) });
+    assert.equal(sent, 1, "not sent again");
+    assert.equal(spent, 5, "nor paid for again");
+    assert.match(index.embedding.error, /Try again/);
+    assert.deepEqual(index.vectorCount("embed-a"), { passages: 4, embedded: 2 });
+    // Another model is embedded as usual.
+    await index.refresh([folder], { ms: 20_000, embed: embed("embed-b", good3) });
+    assert.deepEqual(index.vectorCount("embed-b"), { passages: 4, embedded: 4 });
+    assert.equal(index.embedding.error, "");
+    // Asked for again (Try again in Settings): sent, and a good answer of the stored size fills it.
+    index.resized.delete("embed-a");
+    await index.refresh([folder], { ms: 20_000, embed: embed("embed-a", good3) });
+    assert.deepEqual(index.vectorCount("embed-a"), { passages: 4, embedded: 4 });
+    assert.equal(index.embedding.error, "");
+    // A batch broken in itself (not one of another size) is tried again by the next refresh, as before.
+    fs.writeFileSync(path.join(folder, "e.md"), "# Epsilon\nsome words about epsilon");
+    sent = 0;
+    await index.refresh([folder], { ms: 20_000, embed: embed("embed-a", answer([[1, NaN, 3]])) });
+    await index.refresh([folder], { ms: 20_000, embed: embed("embed-a", answer([[1, NaN, 3]])) });
+    assert.equal(sent, 2);
+    assert.equal(index.resized.size, 0);
+  } finally { index.close(); disposeWorkers(); }
+});
+
 test("index: another model's vectors aren't replaced by a bad answer", async () => {
   const { folder, index } = setup();
   try {

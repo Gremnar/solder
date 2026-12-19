@@ -734,6 +734,12 @@ class DocsIndex {
     this.walked = new Map();
     /** What embedding has done: this run, and in all (tokens are the gateway's count). */
     this.embedding = { done: 0, tokens: 0, runTokens: 0, error: "", paused: false, reused: 0, given: 0, sharedProblem: "" };
+    /**
+     * Models whose vectors came back another size than their stored ones, with what was said: nothing more is sent for
+     * them by itself (the next refresh would pay for the same batch, and fail the same way), until you choose Try
+     * again (WorkspaceTools.startEmbedding), use another model, or reload. @type {Map<string, string>}
+     */
+    this.resized = new Map();
     /** The shared embeddings folder: the last pass that got through everything, and what it didn't have (asked again later). */
     this.sharedPass = /** @type {{mark: string, at: number} | null} */ (null);
     /** @type {Map<string, number>} */
@@ -1134,6 +1140,8 @@ class DocsIndex {
     this.embedding.error = "";
     this.embedding.paused = false;
     this.embedding.waiting = null;
+    const resized = this.resized.get(embed.model);
+    if (resized) { this.embedding.error = resized; return; }
     // Another model's vectors aren't deleted (a model switched by mistake would cost a rebuild): they're replaced one by
     // one as this model's come, and only after the run below is agreed to.
     const listed = this._inListed("o.key");
@@ -1212,9 +1220,15 @@ class DocsIndex {
         const answer = await embed.fn(texts, signal);
         // Vectors that can't be searched are never stored: none of the batch is, what the index had stays, the run
         // stops with the reason shown (the next refresh tries again), and what the batch cost is still counted.
-        const problem = vectorProblem(answer?.vectors, chunk.length, dims);
+        let problem = vectorProblem(answer?.vectors, chunk.length, dims);
         if (problem) {
           charge(Number(answer?.tokens) || 0, texts);
+          // A batch that's fine in itself but another size than this model's stored vectors: the model changed on the
+          // gateway, and every refresh would pay for this batch again. None of its is sent by itself from now on.
+          if (dims && !vectorProblem(answer.vectors, chunk.length, 0)) {
+            problem += " " + RESIZED_NOTE;
+            this.resized.set(embed.model, problem);
+          }
           this.embedding.error = problem;
           return false;
         }
@@ -1632,6 +1646,10 @@ function vectorProblem(vectors, count, dims) {
   return dims ? `The embeddings came back with ${odd.length} numbers each, where this model's stored ones have ${dims}.`
     : "The embeddings didn't all come back the same size.";
 }
+
+/** What a model whose vectors changed size waits for (see DocsIndex.resized): shown in Settings, under Docs / RAG. */
+const RESIZED_NOTE = "The model has changed on the gateway, so Solder sends nothing more to it by itself: choose Try again to send again, "
+  + "or set another embeddings model, whose docs are embedded afresh.";
 
 /** A vector as stored: normalised 32-bit floats. @param {number[]} vector */
 function packed(vector) {

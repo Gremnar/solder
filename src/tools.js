@@ -1889,7 +1889,11 @@ class WorkspaceTools {
   startEmbedding() {
     this.setEmbedState({ held: false, agreed: this.semantic() });
     const index = this.docsIndex();
-    if (index) index.embedding.waiting = null;
+    if (index) {
+      index.embedding.waiting = null;
+      // Asked for: sent again even for a model whose vectors came back another size.
+      index.resized.delete(this.semantic());
+    }
     this.refreshDocs();
   }
 

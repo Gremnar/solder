@@ -1648,6 +1648,19 @@ test("problems with no path looks at a file whose name its folder's listing does
   } finally { api.getDiagnostics = getDiagnostics; done(); }
 });
 
+test("Start embedding (and Try again) sends again for the model whose vectors came back another size, and no other", () => {
+  const { tools, done } = workspace("embed-again");
+  try {
+    const index = { embedding: { waiting: { passages: 1, tokens: 1 } }, resized: new Map([["embed-a", "changed"], ["embed-b", "changed"]]) };
+    let refreshed = 0;
+    Object.assign(/** @type {any} */ (tools), { semantic: () => "embed-a", docsIndex: () => index, setEmbedState() {}, refreshDocs: () => { refreshed++; } });
+    tools.startEmbedding();
+    assert.deepEqual([...index.resized.keys()], ["embed-b"]);
+    assert.equal(index.embedding.waiting, null);
+    assert.equal(refreshed, 1);
+  } finally { done(); }
+});
+
 test("git is looked up on the trusted search path when VS Code's Git doesn't say, never in the workspace", async () => {
   const { top, tools, done } = workspace("git-path");
   const before = process.env.PATH;
