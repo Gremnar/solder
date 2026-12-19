@@ -15,7 +15,7 @@ function composer(panel, stored = {}) {
       classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
       querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null,
       addEventListener: (/** @type {string} */ type, /** @type {Function} */ fn) => events.set(type, fn),
-      emit: (/** @type {string} */ type) => events.get(type)?.({}),
+      emit: (/** @type {string} */ type, /** @type {any} */ event = {}) => events.get(type)?.(event),
     }, { get: (obj, name) => Reflect.get(obj, name) ?? (() => element()) }));
   }
   const document = element();
@@ -62,6 +62,8 @@ function composer(panel, stored = {}) {
   panel.post = sync;
   sync();
   return { input, posted, sync, flush, saved: () => saved, dispose() { alive = false; },
+    /** A click on a chip above the box, as on its button. @param {string} chip */
+    toggle(chip) { document.emit("click", { target: { closest: () => ({ dataset: { chip } }) } }); },
     async type(/** @type {string} */ text) { input.value = text; input.emit("input"); await flush(); },
     click() { document.getElementById("send").emit("click"); return posted.findLast(m => m.type === "send"); },
     async open(/** @type {string} */ id = "") {

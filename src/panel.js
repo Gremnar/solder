@@ -5593,7 +5593,11 @@ class SolderPanel {
     if (ekey === this._lastEditorKey) return;
     this._lastEditorKey = ekey;
     this._editorVersion = crypto.randomUUID();
-    void this.tryPost(this.view, { type: "editor", file, selection, version: this._editorVersion });
+    // The selection's file and exact range as an opaque name: the webview keeps a selection chip turned off with it.
+    const place = editor && file && selection ? crypto.createHash("sha256").update(JSON.stringify([editor.document.uri.fsPath,
+      editor.selection.start.line, editor.selection.start.character, editor.selection.end.line, editor.selection.end.character]))
+      .digest("hex").slice(0, 32) : "";
+    void this.tryPost(this.view, { type: "editor", file, selection, place, version: this._editorVersion });
   }
 
   /**

@@ -9,6 +9,7 @@ const path = require("node:path");
 const Module = /** @type {any} */ (require("node:module"));
 const { Engine } = require("../src/engine.js");
 const { ChatStore } = require("../src/store.js");
+const { composer } = require("./composer.js");
 const load = Module._load;
 let endpoint = "";
 const api = /** @type {any} */ ({
@@ -276,4 +277,93 @@ test("/coordinate keeps the draft when a second task command conflicts, includin
   assert.equal(last("draftResult").accepted, true);
   assert.equal(ask.mock.callCount(), 1);
   assert.equal(ask.mock.calls[0].arguments[1], "/directives and /plans need work");
+});
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+/** active.js open in the editor. Selects part of one line; from === to leaves nothing selected. @param {string} root */
+function activeFile(root) {
+  const lines = ["let sum = 2;", "let total = sum + 1;"];
+  const doc = { uri: { scheme: "file", fsPath: path.join(root, "active.js") }, version: 1, languageId: "javascript",
+    getText: (/** @type {any} */ range) => range ? lines[range.start.line].slice(range.start.character, range.end.character) : lines.join("\n") };
+  return (/** @type {number} */ line, /** @type {number} */ from, /** @type {number} */ to) => {
+    api.window.activeTextEditor = { document: doc, selection: { isEmpty: from === to, start: { line, character: from }, end: { line, character: to } } };
+  };
+}
+
+test("Reload panel keeps the selection chip off for the same editor and selection, and the next Send leaves the selection out", async t => {
+  const { panel, chat, root, ask, submit } = await open(t);
+  panel.attachments = [];
+  panel.tools.shown = () => "active.js";
+  panel.noteView = 0;
+  const select = activeFile(root);
+  select(0, 0, 12);
+  const post = panel.view.webview.postMessage;
+  let ui = composer(panel);
+  panel.postEditor();
+  await ui.type("follow-up");
+  ui.toggle("selection");
+  // An Edit's text comes back to the box, and none of the webview's acknowledgements reaches the host.
+  panel.deliverDraftReply({ type: "editText", chatId: chat.id, text: "original" });
+  const warning = api.window.showWarningMessage;
+  api.window.showWarningMessage = async () => "Reload panel";
+  t.after(() => { api.window.showWarningMessage = warning; });
+  let loads = 0;
+  panel._media = /** @type {any} */ ({ fsPath: "media" });
+  panel.html = () => `<page ${++loads}>`;
+  for (let i = 0; i < 2; i++) {
+    const held = ui.click();
+    assert.equal(held.selection, false);
+    await submit(held);
+    await tick();
+    assert.equal(ask.mock.callCount(), 0, "Send waits for the returned text");
+  }
+  assert.equal(loads, 1, "Reload panel loaded the page again");
+  // The new page starts from what the old one saved, says it's ready, and gets the editor and the returned text.
+  const kept = ui.saved();
+  ui.dispose();
+  panel.view.webview.postMessage = post;
+  ui = composer(panel, kept);
+  await panel.onMessage({ type: "ready" });
+  await ui.flush();
+  const message = ui.click();
+  assert.equal(message.selection, false, "the selection chip is still off");
+  await submit(message);
+  assert.equal(ask.mock.callCount(), 1);
+  const [, text, extra] = ask.mock.calls[0].arguments;
+  assert.equal(text, "original\n\nfollow-up");
+  assert.doesNotMatch(extra.context, /let sum = 2;/);
+  assert.match(extra.context, /active\.js/, "the open file's name goes, as its chip is on");
+});
+
+for (const [name, before, chip, after, kept] of /** @type {[string, number[], string, number[], boolean][]} */ ([
+  ["keeps the selection chip off for the same selection", [0, 0, 12], "selection", [0, 0, 12], true],
+  ["keeps the file chip off", [0, 0, 0], "file", [1, 0, 0], true],
+  ["turns the selection chip on again once the selection moved", [0, 0, 12], "selection", [1, 4, 9], false],
+  ["turns the selection chip on again for the same lines with other columns", [0, 0, 12], "selection", [0, 4, 9], false],
+])) test(`a new page ${name}, and the next Send's context follows it`, async t => {
+  const { panel, root, ask, submit } = await open(t);
+  panel.attachments = [];
+  panel.tools.shown = () => "active.js";
+  const select = activeFile(root);
+  select(before[0], before[1], before[2]);
+  const post = panel.view.webview.postMessage;
+  let ui = composer(panel);
+  panel.postEditor();
+  await ui.type("check this");
+  ui.toggle(chip);
+  // VS Code loads the page again, as after a window reload, from what the old page saved. The editor may have moved.
+  const stored = ui.saved();
+  ui.dispose();
+  select(after[0], after[1], after[2]);
+  panel.view.webview.postMessage = post;
+  ui = composer(panel, stored);
+  await panel.onMessage({ type: "ready" });
+  await ui.flush();
+  await submit(ui.click());
+  assert.equal(ask.mock.callCount(), 1);
+  const { context } = ask.mock.calls[0].arguments[2];
+  if (chip === "file") assert.doesNotMatch(context, /active\.js/, "the open file's name stays out");
+  else if (kept) assert.doesNotMatch(context, /let sum/, "the selection stays out");
+  else assert.match(context, after[0] ? /```javascript\ntotal\n```/ : /```javascript\nsum =\n```/, "a new selection's chip is on, as always");
 });

@@ -10,7 +10,7 @@
   const input = /** @type {HTMLTextAreaElement} */ ($("input"));
   /** @type {any} */
   let state = null;
-  const editor = { file: "", selection: "", version: "" };
+  const editor = { file: "", selection: "", version: "", place: "" };
   const chipsOn = { file: true, selection: true };
   /** @type {Set<string>} */
   const open = new Set(); // steps whose output is shown
@@ -18,6 +18,14 @@
   let stickToBottom = true;
 
   const saved = vscode.getState() || {};
+  // The chips' choices as the page before this one left them (Reload panel, or VS Code loading the panel again): the
+  // file chip's as it was, and a selection chip turned off stays off for the same editor and selection only, which the
+  // first editor event tells by `place`, an opaque name the extension gives them.
+  /** @type {{file?: boolean, selection?: boolean, place?: string} | null} */
+  let keptChips = saved.chips && typeof saved.chips === "object" ? saved.chips : null;
+  if (keptChips?.file === false) chipsOn.file = false;
+  const chipChoices = () => keptChips || { file: chipsOn.file, selection: chipsOn.selection, place: chipsOn.selection ? "" : editor.place };
+  let savedChips = JSON.stringify(chipChoices());
   input.value = saved.drafts ? "" : saved.draft || "";
   // Text and attachments follow the same chat. Until the host accepts Send, save
   // the original alongside any further typing, including across a webview reload.
@@ -95,8 +103,10 @@
     if (input.value) drafts.set(chat, input.value); else drafts.delete(chat);
     const stored = new Map(drafts);
     for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
+    const chips = chipChoices();
+    savedChips = JSON.stringify(chips);
     vscode.setState({ noteWaiting: [...waiting], redirected: [...redirected], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
-      receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]) });
+      receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]), chips });
     // The host needs only IDs for draft-only navigation, including the interval
     // between clearing the composer and receiving an admission decision.
     const ids = new Set([...stored.keys(), ...[...waiting.values()].map(draft => draft.chatId)]);
@@ -2958,10 +2968,16 @@
         if (!reveal.timer) stepReveal();
       }
     } else if (message.type === "editor") {
-      if (message.selection !== editor.selection) chipsOn.selection = true;
+      if (keptChips) {
+        // The first editor event on a new page.
+        chipsOn.selection = !(keptChips.selection === false && !!message.place && keptChips.place === message.place);
+        keptChips = null;
+      } else if (message.selection !== editor.selection) chipsOn.selection = true;
       editor.version = message.version;
       editor.file = message.file;
       editor.selection = message.selection;
+      editor.place = typeof message.place === "string" ? message.place : "";
+      if (JSON.stringify(chipChoices()) !== savedChips) saveDraft();
       if (state) renderComposer();
     } else if (message.type === "draftResult") {
       settleDraft(message);
@@ -3003,6 +3019,8 @@
     } else if (message.type === "attachSelection") {
       // "Add to chat" from the editor: the selection chip on, the cursor in the box.
       chipsOn.selection = true;
+      keptChips = null;
+      saveDraft();
       if (state) renderComposer();
       input.focus();
     } else if (message.type === "focusInput") {
@@ -3397,7 +3415,7 @@
     else if (d.fold === "archived") { archivedOpen = !archivedOpen; renderChatMenu(); /** @type {HTMLElement | null} */ ($("chat-menu").querySelector('[data-fold="archived"]'))?.focus(); }
     else if (d.model) { closeMenus(); vscode.postMessage({ type: "model", id: d.model }); }
     else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
-    else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
+    else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; keptChips = null; saveDraft(); renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
     else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer), chatId: state.chat.id });
     else if (d.forgetTests) vscode.postMessage({ type: "forgetTests", chatId: d.forgetTests });
     else if (d.forgetRuns) vscode.postMessage({ type: "forgetRuns", chatId: d.forgetRuns });
