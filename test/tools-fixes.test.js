@@ -1396,6 +1396,33 @@ test("a lossy legacy save is one to check even when its bytes are the old ones, 
   }
 });
 
+test("an open legacy document with characters outside ASCII is compared with the disk in its own encoding", async () => {
+  const api = /** @type {any} */ (vscodeStub.workspace);
+  // Enough of Windows-1250 for this file: its s with an acute accent is 0x9c, read by Solder's own decoder as another letter.
+  const CP = new Map([["\u015b", 0x9c]]);
+  for (const name of ["write_file", "edit_file"]) {
+    const { top, tools, done } = workspace("legacy-1250");
+    api.decode = async (/** @type {Uint8Array} */ bytes, /** @type {any} */ options) => {
+      assert.equal(options.encoding, "windows1250");
+      return Array.from(bytes, (b) => [...CP].find(([, v]) => v === b)?.[0] ?? String.fromCharCode(b)).join("");
+    };
+    try {
+      const full = path.join(top, "polish.txt");
+      fs.writeFileSync(full, Buffer.from([0x9c, 0x0d, 0x0a]));
+      const doc = openLegacy(full, "windows1250", "\u015b\r\n");
+      doc.save = async function () {
+        fs.writeFileSync(full, Buffer.from(Array.from(this.text, (ch) => CP.get(ch) ?? (ch.charCodeAt(0) < 0x80 ? ch.charCodeAt(0) : 0x3f))));
+        this.isDirty = false;
+        return true;
+      };
+      const result = await tools.run(name, name === "write_file" ? { path: "polish.txt", content: "\u015b\u015b\r\n" }
+        : { path: "polish.txt", old_text: "\u015b", new_text: "\u015b\u015b" }, { chat });
+      assert.ok(result.change && !result.failed && !result.change.uncertain, name + ": " + result.output);
+      assert.deepEqual(fs.readFileSync(full), Buffer.from([0x9c, 0x9c, 0x0d, 0x0a]), name);
+    } finally { delete api.decode; done(); }
+  }
+});
+
 test("the JavaScript search and find_files skip files reached through a link that leaves the folder", async (t) => {
   const { top, tools, done } = workspace("search-links");
   const api = /** @type {any} */ (vscodeStub.workspace), { findFiles } = api;

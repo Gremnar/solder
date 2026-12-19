@@ -87,6 +87,22 @@ async function main() {
     check("open legacy: a lossy save in another encoding is reported as one to check, backup kept", lossy.failed
       && !!lossy.change?.uncertain && !!lossy.change?.backup && /Check the file/.test(lossy.output)
       && fs.readFileSync(other, "latin1") === "snow ?\r\n", `${doc1250.encoding} ${lossy.output} ${fs.readFileSync(other).toString("hex")}`);
+    // A lossy save that writes the very bytes that were there happened all the same.
+    const same = path.join(ws, "open-1250-same.txt");
+    fs.writeFileSync(same, "snow ?\r\n");
+    await vscode.workspace.openTextDocument(vscode.Uri.file(same), { encoding: "windows1250" });
+    const sameBytes = await tools.run("edit_file", { path: same, old_text: "snow ?", new_text: "snow \u2603" }, { chat });
+    check("open legacy: a lossy save of the same bytes is one to check too, backup kept", sameBytes.failed
+      && !!sameBytes.change?.uncertain && !!sameBytes.change?.backup && /Check the file/.test(sameBytes.output)
+      && fs.readFileSync(same, "latin1") === "snow ?\r\n", sameBytes.output);
+    // Letters outside ASCII are read in the document's own encoding: 0x9c is Windows-1250's s with an acute accent.
+    const polish = path.join(ws, "open-1250-letters.txt");
+    fs.writeFileSync(polish, Buffer.from([0x9c, 0x0d, 0x0a]));
+    const letters = await vscode.workspace.openTextDocument(vscode.Uri.file(polish), { encoding: "windows1250" });
+    const accent = await tools.run("edit_file", { path: polish, old_text: "\u015b", new_text: "\u015b\u015b" }, { chat });
+    check("open legacy: another encoding's letters outside ASCII are edited and saved in it", letters.getText().startsWith("\u015b")
+      && !accent.failed && !accent.change?.uncertain && fs.readFileSync(polish).equals(Buffer.from([0x9c, 0x9c, 0x0d, 0x0a])),
+      `${accent.output} ${fs.readFileSync(polish).toString("hex")}`);
   }
   const file = path.join(ws, "calc.ts");
   const start = "export function total(items: number[]): number {\n    let sum = 0;\n    for (const item of items) {\n        if (item > 0) {\n            sum += item;\n        }\n    }\n    return sum;\n}\n";

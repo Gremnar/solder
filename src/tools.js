@@ -3447,7 +3447,16 @@ async function freshen(document, file, signal) {
   let diskSnap = { stamp: "", raw: Buffer.alloc(0), text: null, digest: "" };
   let docVer = -1;
   let docDigest = "";
-  const isBehind = () => {
+  // A document VS Code keeps in another legacy encoding than Windows-1252 is read in that encoding, by VS Code: Solder's
+  // own decoder would take its letters for others. Without VS Code's decoder there's nothing to tell, so it isn't behind.
+  const encoding = legacyEncodingOf(document);
+  const api = /** @type {any} */ (vscode.workspace);
+  const own = encoding && encoding !== "windows1252";
+  const decode = async (/** @type {Buffer} */ raw) => {
+    if (!own) return decodeText(raw);
+    try { return typeof api.decode === "function" ? String(await api.decode(raw, { encoding })) : null; } catch { return null; }
+  };
+  const isBehind = async () => {
     if (document.isDirty) return false;
     let stat;
     try { stat = fs.statSync(file.full); } catch { return false; }
@@ -3455,7 +3464,7 @@ async function freshen(document, file, signal) {
     if (stamp !== diskSnap.stamp) {
       let raw;
       try { raw = fs.readFileSync(file.full); } catch { return false; }
-      const decoded = decodeText(raw);
+      const decoded = await decode(raw);
       diskSnap = { stamp, raw, text: decoded !== null && !decoded.includes("\uFFFD") ? decoded : null, digest: decoded !== null ? hash(decoded) : "" };
     }
     if (diskSnap.text === null) return false;
@@ -3469,7 +3478,7 @@ async function freshen(document, file, signal) {
   };
   for (let waited = 0; waited <= 500; waited += 50) {
     if (signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
-    if (!isBehind()) return;
+    if (!await isBehind()) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new ToolError(RESULTS.changedOnDisk(file.shown));
