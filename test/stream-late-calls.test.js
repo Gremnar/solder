@@ -127,3 +127,19 @@ test("ChatStream: a call after a finish is refused before it changes the calls; 
     { index: 0, delta: { content: "x" }, finish_reason: "stop" }, { index: 0, delta: write("t2", { path: "z" }) }] })), /after finishing/);
   assert.equal(coalesced.calls.size, 0);
 });
+
+test("ChatStream: an empty trailing piece after the finish is ignored, even with an empty or null extra_content, as callExtra treats them", () => {
+  for (const extra of [{}, null, undefined]) {
+    const stream = new ChatStream(() => {});
+    stream.event(JSON.stringify({ choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] }));
+    const piece = { index: 0, id: "", function: { name: "", arguments: "" }, ...(extra === undefined ? {} : { extra_content: extra }) };
+    assert.doesNotThrow(() => stream.event(JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [piece] }, finish_reason: null }] })),
+      `extra_content ${JSON.stringify(extra)}`);
+    assert.equal(stream.calls.size, 0);
+  }
+  // A non-empty one still counts as a late call.
+  const late = new ChatStream(() => {});
+  late.event(JSON.stringify({ choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] }));
+  assert.throws(() => late.event(JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [
+    { index: 0, function: { arguments: "" }, extra_content: { google: { thought_signature: "x" } } }] } }] })), /after finishing/);
+});

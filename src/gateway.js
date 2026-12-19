@@ -245,14 +245,17 @@ function connectWithin(req, ms, tls, onTimeout) {
   return done;
 }
 
-/** Whether a streamed tool-call piece carries anything: an id, a name, arguments or extra content. @param {unknown} piece */
+/**
+ * Whether a streamed tool-call piece carries anything: an id, a name, arguments or extra content (judged as callExtra
+ * keeps it, so an empty object is nothing). @param {unknown} piece
+ */
 function callPiece(piece) {
   if (!piece || typeof piece !== "object") return false;
-  const { id, function: fn, extra_content: extra } = /** @type {any} */ (piece);
+  const { id, function: fn } = /** @type {any} */ (piece);
   const name = fn && typeof fn === "object" ? fn.name : undefined;
   const args = fn && typeof fn === "object" ? fn.arguments : undefined;
   return (typeof id === "string" && id !== "") || (typeof name === "string" && name !== "")
-    || (typeof args === "string" && args !== "") || (!!args && typeof args === "object") || (extra !== undefined && extra !== null);
+    || (typeof args === "string" && args !== "") || (!!args && typeof args === "object") || callExtra(piece) !== undefined;
 }
 
 class GatewayClient {
