@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.3 (Unreleased)
+
+A small release after 0.9.2. Nothing the model reads has changed, so existing cached chats don't miss on it.
+
+**Remembered commands ask less often.** These ordinary test selections are now remembered like other plain values:
+
+- go test's `-run`, `-skip` and `-bench` take a regular expression, such as `^TestX# Changelog
+
+, `TestA|TestB` or `.`, and its `-cpu` a list such as `1,2,4`. Only `go test` takes them; `-fuzz` and `-list` still ask.
+- `cargo test` takes one test name before `--` and any number after it, with `::` between names, as in `cargo test tests::slow` or `cargo test -- --skip tests::slow`. cargo's `-p` and `--package` take `name@version`, as in `-p core@1.2.0`.
+- dotnet test's `--filter` may have spaces between its parts and a parenthesis at either end, as in `Name=A | Name=B` or `(Category=Unit)`. A filter that starts with `!` still asks: dotnet's test filter doesn't accept it.
+- A script's own arguments may be comma lists, such as `--tags=a,b`, and for node, python, bash and sh short flags run together or with a value attached, such as `-vx` or `-n5`. Each name is checked as a word of its own: it must stay in the working folder, and one that is a saved file is checked for changes too. A flag word that is also the name of something in the run folder asks. A value with a colon, such as `localhost:3000` or a time, still asks, since Windows could read it as a drive or a stream.
+
+**Where Solder now asks first.**
+
+- **Tool settings a remembered command watches.** Writing, editing, moving or removing these files now waits for your approval, as `Directory.Build.props` already did: `rust-toolchain` and `rust-toolchain.toml`, `global.json`, `nuget.config`, `MSBuild.rsp`, `Directory.Build.rsp`, `Directory.Packages.props`, `Directory.Solution.props` and `.targets`, a solution's `before.` and `after.` targets, a project's `.user` file, a `.slnf` solution filter, `go.work`, `pytest.ini`, `pytest.toml` and their dotted forms, and `tox.ini`. Everyday project files, such as `package.json`, `Cargo.toml`, `go.mod`, project and solution files and `pyproject.toml`, go ahead as before; a remembered command still asks again after any of them changes.
+- **`dotnet build --filter`** asks each time. `--filter` is dotnet test's: dotnet build hands it to MSBuild, which stops with an unknown-switch error.
+
+**Interface.**
+
+- **Add preview selection** no longer shows on SVG, Markdown or other static previews, where it had nothing to read. It shows on a file's HTML Live Preview in a trusted workspace.
+- **Send waiting for a message put back in the box.** When Solder puts a message back in a chat's box, such as an Edit's text or a message typed while it worked that never went, Send in that chat waits until the box has it. If it never arrived, every Send said "The conversation, recipient or attachments changed" until you reloaded the window. Now Send says Solder is putting a message back. If it still hasn't arrived on the next try, Solder offers **Reload panel**, which reloads only the panel. Your draft stays in the box, and the message isn't added twice.
+- **Node.js test runner.** A working folder named by its Windows short name, such as one under `C:\Users\RUNNER~1`, now runs its tests, by the folder's real path, which the approval card shows. A folder reached through a link or a junction still runs no tests, and Solder now says why and suggests opening the real path.
+
+**Speed.** A go command with several packages checks every package's name before it reads any folder, so one that asks anyway (such as `fmt`, or a path out of the working folder) no longer waits for a whole tree to be read first.
+
 ## 0.9.2 (2026-12-19)
 
 This release follows 0.9.0. Version 0.9.1 was skipped and never published.
