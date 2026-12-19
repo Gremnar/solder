@@ -1614,9 +1614,11 @@ test("problems with no path looks at a file whose name its folder's listing does
     const e2 = path.dirname(files[2]);
     // e2 holds two file links to a share (directory entries Windows won't let a test make: its listing and their own
     // entries stand in). Windows also finds them by names the listing doesn't give: a short 8.3 name, a trailing dot
-    // or space, another case; and another normal form stands for a file system that folds those.
+    // or space, another case; and another normal form stands for a file system that folds those. A folder that tells
+    // case apart can also hold a plain file whose name differs from a link's only in case: the link's own name, as
+    // listed, is still looked at.
     const share = "\\\\server\\share\\x.ts", nfd = "cafe\u0301.ts";
-    const aliases = ["LINK_T~1.TS", "link_to_share.ts.", "link_to_share.ts ", "Link_To_Share.ts", "caf\u00e9.ts"].map((name) => path.join(e2, name));
+    const aliases = ["link_to_share.ts", "LINK_T~1.TS", "link_to_share.ts.", "link_to_share.ts ", "Link_To_Share.ts", "caf\u00e9.ts"].map((name) => path.join(e2, name));
     const link = (/** @type {string} */ p) => path.dirname(p) === e2 && ["link_to_share.ts", "link_t~1.ts", "caf\u00e9.ts"]
       .includes(path.basename(p).normalize("NFC").replace(/[. ]+$/, "").toLowerCase());
     const shown = /** @type {any[]} */ ([...list(), ...aliases.map((full) => [{ fsPath: full, scheme: "file" },
@@ -1627,8 +1629,8 @@ test("problems with no path looks at a file whose name its folder's listing does
     t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
       const entries = readdir(dir, options);
       if (!options?.withFileTypes || dir !== e2) return entries;
-      const fake = (/** @type {string} */ name) => Object.assign(Object.create(entries[0]), { name, isSymbolicLink: () => true, isFile: () => false });
-      return [...entries, fake("link_to_share.ts"), fake(nfd)];
+      const fake = (/** @type {string} */ name, linked = true) => Object.assign(Object.create(entries[0]), { name, isSymbolicLink: () => linked, isFile: () => !linked });
+      return [...entries, fake("link_to_share.ts"), fake(nfd), fake("LINK_TO_SHARE.TS", false)];
     });
     t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => {
       if (!link(p)) return lstat(p, o);
