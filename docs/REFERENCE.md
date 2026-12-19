@@ -41,7 +41,7 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 
 ## Terminal Bridge
 
-- **Paste in terminal:** Fenced shell code blocks (`powershell`, `ps1`, `bash`, `sh`, `cmd`, etc.) show **Paste in terminal**, typing the command into VS Code's terminal without pressing Enter. Multi-line PowerShell blocks (except scripts starting with `using`) are wrapped in `. { … }` when braces balance so PowerShell waits for Enter.
+- **Paste in terminal:** Fenced shell code blocks (`powershell`, `ps1`, `bash`, `sh`, `cmd`, etc.) show **Paste in terminal**, typing the command into VS Code's terminal without pressing Enter. Multi-line PowerShell blocks (except scripts with `using`) go in as `Invoke-Expression @'…'@`, the code unchanged inside a single-quoted here-string, so nothing runs until Enter; a block with a line starting with `'@` (or U+2028, U+2029) asks first instead.
 - **Output capture:** VS Code's Terminal Shell Integration (with an xterm buffer fallback on Windows PowerShell) captures pasted commands and non-zero exits, strips ANSI escapes, preserves high-signal failure blocks on large logs, and attaches at most one removable **Terminal** chip above the composer with **Fix** and **Explain** buttons.
 - **Manual capture:** The `>_` button beside the paperclip attaches the current terminal selection or last command; terminal right-click offers **Fix terminal error**, **Explain terminal output**, and **Add terminal output to chat**.
 

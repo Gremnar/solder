@@ -126,13 +126,13 @@ async function main() {
         check("... and another chat still asks (no answer: nothing pasted)", panel.chat !== asking && warned.length === 4 && pastes.length === 3, [warned.length, pastes.length]);
         asking.pasteUnasked = false;
         panel.chat = asking;
-        // PowerShell: several lines go in as one command, `. { … }`, typed without Enter and not asked about.
+        // PowerShell: several lines go in as one command, `Invoke-Expression @'…'@`, typed without Enter and not asked about.
         fakeTerminal.state.shell = "pwsh";
         typed.length = 0;
         const ifElse = "if ($e) {\n  'yes'\n}\nelse {\n  'no'\n}";
         await panel.onMessage({ type: "pasteInTerminal", text: ifElse + "\n" });
-        check("PowerShell: several lines are typed in as one command, inside . { }, without Enter, and not asked about",
-          JSON.stringify(typed) === JSON.stringify([[". {\n" + ifElse + "\n}", false]]) && warned.length === 4 && pastes.length === 3, [typed, warned.length]);
+        check("PowerShell: several lines are typed in as one command, inside Invoke-Expression @'…'@, without Enter, and not asked about",
+          JSON.stringify(typed) === JSON.stringify([["Invoke-Expression @'\n" + ifElse + "\n'@", false]]) && warned.length === 4 && pastes.length === 3, [typed, warned.length]);
         typed.length = 0;
         await panel.onMessage({ type: "pasteInTerminal", text: "Get-Date" });
         check("... one line is typed as it is", JSON.stringify(typed) === JSON.stringify([["Get-Date", false]]), typed);

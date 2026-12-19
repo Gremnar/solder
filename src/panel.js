@@ -15,7 +15,7 @@ const workerRoutes = new WeakMap();
 const path = require("node:path");
 const { writeZip } = require("./zip.js");
 const { exportGuard } = require("./export-guard.js");
-const { bracesBalance } = require("./paste.js");
+const { powershellWrap } = require("./paste.js");
 const { stripAnsi, createCapture, boundedAppend, boundedText, truncateOutput, cleanCommandLine, parseBufferCapture, formatTerminalText, terminalLabel, terminalLimits, extractErrorSummary } = require("./terminal.js");
 const { isPreviewablePath, isLocalhostUrl, extractLocalhostUrls, shortHostLabel, previewChipLabel, formatPreviewErrors } = require("./preview.js");
 const { PreviewHost } = require("./preview-host.js");
@@ -1255,16 +1255,16 @@ class SolderPanel {
     terminal.show(false);
     const notePasted = () => { this._pastedTerminal = { terminal, at: Date.now(), code }; };
     if (!code.includes("\n")) { terminal.sendText(code, false); notePasted(); return; }
-    // Several lines into PowerShell go in as one command, inside `. { … }`. Line by line, PowerShell runs each
-    // statement as soon as its line ends: an `if { }` runs before the `else` on the next line arrives, and that line
-    // then fails on its own (so does a `catch`, or a `|` or `.Method()` starting a line). Inside the braces nothing is
-    // finished until the last one, so it all waits for your Enter and runs as one, as a script would; the dot runs it
-    // in your session, so its variables stay. Only where VS Code says the terminal is PowerShell (a terminal just
-    // made gets a moment to say). `using` must start a script, so code with it goes in as before, and so does code
-    // whose braces don't balance (or can't be told to): a stray `}` would close the wrapper early, and PowerShell
-    // would then run what follows as it arrives.
-    if (PWSH.has(await terminalShell(terminal, !open)) && !/^\s*using\s/im.test(code) && bracesBalance(code)) {
-      terminal.sendText(`. {\n${code}\n}`, false);
+    // Several lines into PowerShell go in as one command, `Invoke-Expression @'…'@` (paste.js). Line by line,
+    // PowerShell runs each statement as soon as its line ends: an `if { }` runs before the `else` on the next line
+    // arrives, and that line then fails on its own (so does a `catch`, or a `|` or `.Method()` starting a line). Inside
+    // the single-quoted here-string nothing is code until its closing line, so it all waits for your Enter and runs as
+    // one, as a script would, in your session, so its variables stay. Only where VS Code says the terminal is
+    // PowerShell (a terminal just made gets a moment to say). Code with `using` goes in as before, and so does code
+    // with a line that would close the here-string early.
+    const wrapped = PWSH.has(await terminalShell(terminal, !open)) && !/^\s*using\s/im.test(code) ? powershellWrap(code) : null;
+    if (wrapped) {
+      terminal.sendText(wrapped, false);
       notePasted();
       return;
     }
