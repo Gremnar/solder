@@ -5,7 +5,7 @@
  * no truth: it renders the state posted here (rebuilt from the saved chat) plus streamed text.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD } = require("./config.js");
 const { laneOf, assistTwin, toolTwin, bestModel } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW, MAX_IMAGE_BYTES, fromDataUrl, keepImage, imageUrl, pruneImages, imageLabel } = require("./images.js");
 const fs = require("node:fs");
@@ -54,7 +54,6 @@ const CACHE_DISCOUNT_KEY = "solder.cacheDiscount";
 const MAX_CONCURRENT_RUNS = 4;
 
 const READ_ONLY_LOCKED = "Your organization keeps Solder in read-only mode, so it can't change files.";
-const { READ_ONLY_UNREAD } = require("./config.js"); // while the organization's settings can't be read
 /** An image with an Assist model: they read text only. */
 const IMAGES_NEED_TOOLS = "This chat's model is an Assist model, which reads text only: switch to a Tool model to send an image.";
 const IMAGES_NEED_TOOLS_SHORT = "images need a Tool model (Assist models read text only)";
