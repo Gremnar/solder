@@ -454,3 +454,33 @@ test("S3: readKey parent-first shortcut with injected execFile handles absent, p
     assert.equal(calls[1][0], "export");
   }
 });
+
+test("Minor 3: ReadOnly, AllowRun, AllowTestRuns, DocsSearch and EmbedDailyBudget outside the ADMX's range fail closed like any malformed value", async () => {
+  const user = userConfig({ readOnly: false, allowRun: 1, allowTestRuns: 1, docsSearch: "hybrid", embedDailyBudget: 250_000 });
+  // Out of range, as a DWORD (reg.exe's export gives numbers) or as a REG_SZ of digits.
+  for (const [label, values] of /** @type {[string, Record<string, any>][]} */ ([
+    ["dword", { ReadOnly: 2, AllowRun: 2, AllowTestRuns: 7, DocsSearch: "semantic", EmbedDailyBudget: 100_000_001 }],
+    ["string", { ReadOnly: "2", AllowRun: "4294967295", AllowTestRuns: "10", DocsSearch: "", EmbedDailyBudget: "4294967295" }],
+  ])) {
+    const policy = await policyWith(values);
+    const wrapped = policy.wrap(user);
+    assert.equal(wrapped.get("readOnly", false), 1, `${label}: ReadOnly stays on`);
+    assert.equal(wrapped.get("allowRun", 1), 0, `${label}: AllowRun off`);
+    assert.equal(wrapped.get("allowTestRuns", 1), 0, `${label}: AllowTestRuns off`);
+    assert.equal(wrapped.get("docsSearch", "hybrid"), "keyword", `${label}: DocsSearch keyword`);
+    assert.equal(wrapped.get("embedDailyBudget", 250_000), 0, `${label}: EmbedDailyBudget 0`);
+    for (const name of ["readOnly", "allowRun", "allowTestRuns", "docsSearch", "embedDailyBudget"]) assert.ok(policy.locked(name), `${label}: ${name} locked`);
+    for (const prefix of ["ReadOnly:", "AllowRun:", "AllowTestRuns:", "DocsSearch:", "EmbedDailyBudget:"]) {
+      assert.ok(policy.problems.some((p) => p.startsWith(prefix)), `${label}: a problem is recorded for ${prefix}`);
+    }
+  }
+  // The ends of each range are used as given.
+  const low = (await policyWith({ ReadOnly: 0, AllowRun: 0, AllowTestRuns: 0, DocsSearch: "keyword", EmbedDailyBudget: 0 })).wrap(user);
+  assert.deepEqual(["readOnly", "allowRun", "allowTestRuns", "docsSearch", "embedDailyBudget"].map((n) => low.get(n, "unset")), [0, 0, 0, "keyword", 0]);
+  const highPolicy = await policyWith({ ReadOnly: 1, AllowRun: "1", AllowTestRuns: 1, DocsSearch: "HYBRID", EmbedDailyBudget: "100000000" });
+  const high = highPolicy.wrap(user);
+  assert.deepEqual(["readOnly", "allowRun", "allowTestRuns", "docsSearch", "embedDailyBudget"].map((n) => high.get(n, "unset")), [1, 1, 1, "hybrid", 100_000_000]);
+  assert.deepEqual(highPolicy.problems, []);
+  // Other numbers keep their own handling (no range of the ADMX's is enforced here for them).
+  assert.equal((await policyWith({ MaxRounds: 500 })).wrap(user).get("maxRounds", 30), 500);
+});

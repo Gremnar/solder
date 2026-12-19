@@ -22,8 +22,9 @@ const READ_MS = 10_000;
 
 /**
  * Each setting's policy value: its registry name, what it holds, and (for security-relevant policies) the safe value
- * enforced and locked when the registry value is present but malformed.
- * @type {Record<string, {value: string, kind: "text" | "number" | "list" | "docs" | "folders" | "names" | "choice", choices?: string[], failClosed?: string | number}>}
+ * enforced and locked when the registry value is present but malformed. `range` is the ADMX's for a number: one
+ * outside it counts as malformed.
+ * @type {Record<string, {value: string, kind: "text" | "number" | "list" | "docs" | "folders" | "names" | "choice", choices?: string[], failClosed?: string | number, range?: [number, number]}>}
  */
 const SETTINGS = {
   endpoint: { value: "Endpoint", kind: "text" },
@@ -45,14 +46,14 @@ const SETTINGS = {
   scratchFolder: { value: "ScratchFolder", kind: "text" },
   docsSearch: { value: "DocsSearch", kind: "choice", choices: ["keyword", "hybrid"], failClosed: "keyword" },
   embeddingModel: { value: "EmbeddingModel", kind: "text" },
-  embedDailyBudget: { value: "EmbedDailyBudget", kind: "number", failClosed: 0 },
+  embedDailyBudget: { value: "EmbedDailyBudget", kind: "number", failClosed: 0, range: [0, 100_000_000] },
   embedTokensPerMinute: { value: "EmbedTokensPerMinute", kind: "number" },
   embeddingsCache: { value: "EmbeddingsCache", kind: "text" },
   docsFolders: { value: "DocsFolders", kind: "docs" },
   skillsFolders: { value: "SkillsFolders", kind: "folders" },
-  readOnly: { value: "ReadOnly", kind: "number", failClosed: 1 },
-  allowTestRuns: { value: "AllowTestRuns", kind: "number", failClosed: 0 },
-  allowRun: { value: "AllowRun", kind: "number", failClosed: 0 },
+  readOnly: { value: "ReadOnly", kind: "number", failClosed: 1, range: [0, 1] },
+  allowTestRuns: { value: "AllowTestRuns", kind: "number", failClosed: 0, range: [0, 1] },
+  allowRun: { value: "AllowRun", kind: "number", failClosed: 0, range: [0, 1] },
   notifyWhenAway: { value: "NotifyWhenAway", kind: "number" },
   autoPreview: { value: "AutoPreview", kind: "number" },
 };
@@ -290,15 +291,18 @@ class Policy {
     this.error = error;
     this.values = new Map();
     this.problems = [];
-    for (const [setting, { value, kind, choices, failClosed }] of Object.entries(SETTINGS)) {
+    for (const [setting, { value, kind, choices, failClosed, range }] of Object.entries(SETTINGS)) {
       if (!raw.has(value.toLowerCase())) continue;
       const given = raw.get(value.toLowerCase());
       // Legacy GPO value "default" now maps to "low" so existing deployments stay enforced cleanly.
-      const read = setting === "effort" && String(given).trim().toLowerCase() === "default" ? "low" : coerce(given, kind, choices);
+      let read = setting === "effort" && String(given).trim().toLowerCase() === "default" ? "low" : coerce(given, kind, choices);
+      // A number outside the ADMX's range is malformed too (AllowRun 2 doesn't turn commands on).
+      const outside = !!range && typeof read === "number" && (read < range[0] || read > range[1]);
+      if (outside) read = undefined;
       // The gateway is enforced even when it's malformed: connecting then fails, rather than falling back to the user's.
       // Security-relevant settings fail closed and stay locked while still recording the problem for diagnostics.
       if (read === undefined && setting !== "endpoint") {
-        this.problems.push(`${value}: not a usable ${kind}`);
+        this.problems.push(outside && range ? `${value}: outside ${range[0]} to ${range[1]}` : `${value}: not a usable ${kind}`);
         if (failClosed !== undefined) this.values.set(setting, failClosed);
         continue;
       }
