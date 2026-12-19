@@ -177,11 +177,18 @@ async function main() {
     fs.writeFileSync(path.join(scratchDir, "chart.svg"), "<svg viewBox='0 0 20 20' onload=\"throw new Error('svg-script-ran')\"><circle cx='10' cy='10' r='8'/></svg>");
     await panel.onMessage({ type: "previewFile", path: "scratch/chart.svg" });
     await sleep(400);
+    // Scripts off, shown by what VS Code was given: an SVG page has no error bridge, so a chip could never tell. The
+    // webview won't run scripts, the page's own CSP refuses them, nothing of the bridge is in it, and Add preview
+    // selection (which needs the bridge) has nothing to read.
+    const svgHtml = panel.preview._panel?.webview?.html || "";
+    const svgSelection = await panel.preview.selection();
     check("scratch SVG opens in Live Preview via relative scratch/ path with scripts off",
       panel.preview.currentFile().toLowerCase().endsWith("chart.svg")
         && panel.preview._panel?.webview?.options?.enableScripts === false
-        && !panel.attachments.some((a) => a.kind === "preview" && /svg-script-ran/.test(a.text)),
-      { file: panel.preview.currentFile(), scripts: panel.preview._panel?.webview?.options?.enableScripts });
+        && /script-src (?:&#39;|')none(?:&#39;|')/.test(svgHtml) && !/script-src[^;"]*unsafe-inline/.test(svgHtml)
+        && !/acquireVsCodeApi/.test(svgHtml) && svgHtml.includes("svg-script-ran") && svgSelection === null,
+      { file: panel.preview.currentFile(), scripts: panel.preview._panel?.webview?.options?.enableScripts,
+        csp: (/script-src[^;"]*/.exec(svgHtml) || [""])[0], bridge: /acquireVsCodeApi/.test(svgHtml), selection: svgSelection });
 
     const outsideHtml = path.join(T, "outside-preview.html");
     fs.writeFileSync(outsideHtml, "<!doctype html><html><body><h1>Outside</h1></body></html>");
