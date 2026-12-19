@@ -1396,6 +1396,29 @@ test("the JavaScript search skips files reached through a link that leaves the f
   } finally { api.findFiles = findFiles; fs.rmSync(outside, { recursive: true, force: true }); done(); }
 });
 
+test("the JavaScript search checks every file's real path in a folder it can't list", async (t) => {
+  const { top, tools, done } = workspace("search-unlisted");
+  const api = /** @type {any} */ (vscodeStub.workspace), { findFiles } = api;
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "solder-search-unlisted-"));
+  try {
+    fs.writeFileSync(path.join(outside, "secret.txt"), "needle outside\n");
+    fs.writeFileSync(path.join(top, "mine.txt"), "needle inside\n");
+    fs.writeFileSync(path.join(top, "alias.txt"), "needle alias\n");
+    api.findFiles = async () => ["mine.txt", "alias.txt"].map((name) => ({ fsPath: path.join(top, name), scheme: "file" }));
+    // A folder whose entries can't be listed (it can still be passed through): which of them are links is unknown.
+    const readdir = fs.readdirSync, real = fs.realpathSync.native;
+    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+      if (options?.withFileTypes && dir === top) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return readdir(dir, options);
+    });
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
+    /** @type {any} */ (tools)._rg = null;
+    const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
+    assert.match(result.output, /needle inside/);
+    assert.doesNotMatch(result.output, /needle (outside|alias)/);
+  } finally { api.findFiles = findFiles; fs.rmSync(outside, { recursive: true, force: true }); done(); }
+});
+
 test("problems with no path reports only the workspace's files", async () => {
   const { top, tools, done } = workspace("problems-scope");
   const api = /** @type {any} */ (vscodeStub.languages), { getDiagnostics } = api;

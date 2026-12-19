@@ -4225,21 +4225,21 @@ function walkFiles(root, pattern, max) {
 function filesWithin(root, files) {
   const realRoot = realPath(root);
   const key = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
-  /** @type {Map<string, {inside: boolean, links: Set<string>}>} */
+  /** @type {Map<string, {inside: boolean, links: Set<string> | null}>} */
   const folders = new Map();
   return files.filter(({ fsPath }) => {
     const dir = path.dirname(fsPath);
     let folder = folders.get(dir);
     if (!folder) {
-      /** @type {Set<string>} */
-      let links = new Set();
+      /** @type {Set<string> | null} */
+      let links = null;
       try {
         links = new Set(fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => key(entry.name)));
-      } catch { /* Not listed: none known. */ }
+      } catch { /* Not listed: which entries are links isn't known, so each file's real path is looked up. */ }
       folder = { inside: within(dir, root) && within(realPath(dir), realRoot), links };
       folders.set(dir, folder);
     }
-    return folder.inside && (!folder.links.has(key(path.basename(fsPath))) || within(realPath(fsPath), realRoot));
+    return folder.inside && ((folder.links && !folder.links.has(key(path.basename(fsPath)))) || within(realPath(fsPath), realRoot));
   });
 }
 
