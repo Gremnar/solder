@@ -147,6 +147,7 @@ function estimate(text) {
  *   prepareCommand?(chat:Chat, args:any, reportProblem?:(code:string)=>void): {command:string, cwd:string, allowed:boolean, repeatable:boolean,
  *     execute(remember:boolean, signal:AbortSignal, current:()=>boolean, delivery?:{approved:boolean, started:()=>void}):Promise<ToolResult>} | null,
  *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
+ *   isRemoved?(id: string): boolean,
  *   reviewSystem?(chat: Chat): Promise<string>,
  *   forgetWorkerViews?(chat:Chat):void,
  *   workerRoster?(chat:Chat, readOnly:boolean, prior?:Map<number,string>, view?:{valid?:()=>boolean}): string,
@@ -1946,14 +1947,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const timer = setTimeout(() => controller.abort(), TITLE_TIMEOUT_MS);
     const assistLane = laneOf(modelOf(chat, settings), settings) === "assist";
     // Named by the Tool model's Assist twin when it has one (free of the allowance); by the chat's model otherwise,
-    // or if the twin fails.
+    // or if the twin fails, unless the chat was deleted meanwhile.
     const twin = assistLane ? "" : twinOf(modelOf(chat, settings), settings);
     const ask = (/** @type {string} */ model, /** @type {boolean} */ assist) => this.client.reply({ model, signal: controller.signal,
       ...(assist ? { assist: true, stream: false } : { effort: "low" }), messages: [{ role: "user", content: TEXTS.titleRequest(excerpt) }] })
       .then((/** @type {any} */ reply) => ({ reply, free: assist }));
+    const own = () => this.host.isRemoved?.(chat.id) ? Promise.reject(new Cancelled()) : ask(modelOf(chat, settings), assistLane);
     Promise.resolve().then(() => twin
-      ? ask(twin, true).then((done) => cleanTitle(done.reply.content || "") ? done : ask(modelOf(chat, settings), assistLane),
-        () => controller.signal.aborted ? Promise.reject(new Cancelled()) : ask(modelOf(chat, settings), assistLane))
+      ? ask(twin, true).then((done) => cleanTitle(done.reply.content || "") ? done : own(),
+        () => controller.signal.aborted ? Promise.reject(new Cancelled()) : own())
       : ask(modelOf(chat, settings), assistLane))
       .then(async (/** @type {any} */ { reply, free }) => {
         // A personal turn may have replaced the chat while naming was in

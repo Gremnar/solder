@@ -406,3 +406,22 @@ test("F3: a deleted chat's steering isn't put back, even when recovered after th
   assert.equal(s.ui.input.value, "B's words");
   assert.deepEqual(s.panel.drafts.get(s.b.id), [s.bAttachment]);
 });
+
+test("F3: a chat deleted in another window while \"Summarise, then switch\" is asked gets no summary request", async t => {
+  const s = await fixture(t);
+  for (let i = 0; i < 6; i++) s.a.messages.push({ role: "user", content: "more " + i, meta: { typed: "more " + i } }, { role: "assistant", content: "answer " + i });
+  await s.store.save(s.a);
+  s.panel.engine = { switchAdvice: async () => ({ kind: "cold-assist", tokens: 50_000 }) };
+  const ask = api.window.showWarningMessage;
+  t.after(() => { api.window.showWarningMessage = ask; });
+  // The other window deletes the chat's file while the question is open, then the summary is picked here.
+  api.window.showWarningMessage = async () => { fs.rmSync(s.store.file(s.a.id)); return "Summarise, then switch"; };
+  const switched = s.panel.confirmSwitch(s.a, "model-b");
+  for (let i = 0; i < 6; i++) await tick();
+  const asked = s.replies.length;
+  for (const reply of s.replies) reply.settle("answer");
+  assert.equal(await switched, false);
+  assert.equal(asked, 0, "no summary request for the deleted chat");
+  assert.equal(s.panel.runs.size, 0);
+  assert.equal(s.store.text(s.a.id), null, "nothing written back");
+});

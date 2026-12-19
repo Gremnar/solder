@@ -82,3 +82,24 @@ test("the chat is named by the twin, and by its own model if the twin's name is 
   assert.deepEqual(blank.sent.filter(isTitle).map((r) => r.model), ["model-a", "model-a-tools"]);
   assert.equal(other.title, "Own name");
 });
+
+test("a chat deleted while its twin names it isn't named again by its own model, whether the twin fails or its name is no good", async () => {
+  for (const twinAnswer of [{ content: "" }, new Error("twin down")]) {
+    /** @type {Set<string>} */
+    const removed = new Set();
+    const chat = Engine.newChat();
+    // Deleted while the twin's request is out.
+    const client = gateway((r) => {
+      if (!isTitle(r)) return { content: "Answer." };
+      if (r.model === "model-a") removed.add(chat.id);
+      return r.model === "model-a" ? twinAnswer : { content: "Own name" };
+    });
+    const named = new Engine({ client, host: { ...host, isRemoved: (/** @type {string} */ id) => removed.has(id) }, retryDelays: [0],
+      onEvent: () => {}, settings: () => ({ model: "model-a-tools", compactAt: 30_000, maxRounds: 30, toolModels: "-tools$",
+        assistTwinOf: (/** @type {string} */ id) => id === "model-a-tools" ? "model-a" : "" }) });
+    await named.ask(chat, "fix the cart");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(client.sent.filter(isTitle).map((r) => r.model), ["model-a"], String(twinAnswer));
+    assert.notEqual(chat.title, "Own name");
+  }
+});

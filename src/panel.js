@@ -1081,6 +1081,7 @@ class SolderPanel {
         return (s.modelLocked || !this.laneTarget(chat.model || s.model, "assist", s))
           && !!this.subagents.threads.match(ctx, args.resume, null);
       },
+      isRemoved: (/** @type {string} */ id) => this.store.removed.has(id),
       updateTitle: async (/** @type {string} */ id, /** @type {(chat: any, current: () => boolean) => Promise<void>} */ apply) => {
         // A title checkpoint would invalidate the disk check on the next frame.
         // Keep it outside the whole inspection, including cooldowns and retries.
@@ -3346,6 +3347,10 @@ class SolderPanel {
       ...(this.isChatBusy(chat.id) ? [] : [SUMMARISE]), "Switch anyway");
     if (pick === "Switch anyway") return true;
     if (pick !== SUMMARISE) return false;
+    // Another window may have deleted the chat while the question was open: no summary is asked for (and billed) then.
+    let how = "same";
+    try { how = chat === this.chat ? this.syncChat() : this.store.refresh(chat); } catch { /* As it was. */ }
+    if (how === "gone") { this.post(); return false; }
     const summariser = laneOf(target, settings) === "assist" ? target : "";
     const run = this.beginRun(chat, { counted: this.countsTowardCap(chat, summariser) });
     if (!run) { this.post(); return false; }
