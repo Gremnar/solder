@@ -1129,6 +1129,20 @@ class DocsIndex {
     /** @type {Set<number>} passages that caused HTTP 400 on their own (skipped for this run so the rest keep going) */
     const skipped = new Set();
     let afterSid = 0;
+    // The size of this model's vectors already stored: new ones must match it, or search by meaning skips them.
+    const some = db.prepare("SELECT length(vec) AS bytes FROM vectors WHERE model = ? LIMIT 1").get(embed.model);
+    let dims = some ? Number(some.bytes) / 4 : 0;
+    /**
+     * What a batch cost, counted once: the gateway's count, else (when `estimate`) one made from its texts.
+     * @param {number} tokens @param {string[]} texts @param {boolean} [estimate]
+     */
+    const charge = (tokens, texts, estimate = true) => {
+      this.embedding.tokens += tokens;
+      this.embedding.runTokens += tokens;
+      const used = tokens > 0 ? tokens : estimate ? Math.ceil(texts.reduce((sum, text) => sum + text.length, 0) / 4) : 0;
+      if (used > 0) embed.spend?.(used);
+      return used;
+    };
     /** Save one completed sub-batch to SQLite, revalidating each sid's file+content identity before inserting. @param {any[]} chunk @param {string[]} texts @param {any} answer @param {number} began */
     const commitChunk = async (chunk, texts, answer, began) => {
       const inserted = await this._writeTx(db, () => {
@@ -1147,10 +1161,7 @@ class DocsIndex {
         return count;
       }, signal);
       this.embedding.done += inserted;
-      this.embedding.tokens += answer.tokens;
-      this.embedding.runTokens += answer.tokens;
-      const used = answer.tokens > 0 ? answer.tokens : Math.ceil(texts.reduce((sum, text) => sum + text.length, 0) / 4);
-      embed.spend?.(used);
+      const used = charge(answer.tokens, texts);
       embed.onBatch?.(inserted, answer.tokens);
       const rate = embed.perMinute ? Number(embed.perMinute()) : 0;
       if (rate > 0) {
@@ -1176,10 +1187,22 @@ class DocsIndex {
       const texts = chunk.map(passageText);
       try {
         const answer = await embed.fn(texts, signal);
+        // Vectors that can't be searched are never stored: none of the batch is, what the index had stays, the run
+        // stops with the reason shown (the next refresh tries again), and what the batch cost is still counted.
+        const problem = vectorProblem(answer?.vectors, chunk.length, dims);
+        if (problem) {
+          charge(Number(answer?.tokens) || 0, texts);
+          this.embedding.error = problem;
+          return false;
+        }
+        dims ||= answer.vectors[0].length;
         await commitChunk(chunk, texts, answer, began);
         return true;
       } catch (error) {
         if (signal?.aborted) return false;
+        // A gateway that refused what came back says what it used: counted, never estimated.
+        const reported = Number(/** @type {any} */ (error)?.tokens) || 0;
+        if (reported > 0) charge(reported, texts, false);
         const status = Number(/** @type {any} */ (error)?.status || 0);
         if (status === 400 && chunk.length > 1) {
           const mid = Math.ceil(chunk.length / 2);
@@ -1566,6 +1589,25 @@ function normalised(vector) {
   const length = Math.sqrt(sum) || 1;
   for (let i = 0; i < out.length; i++) out[i] /= length;
   return out;
+}
+
+/**
+ * Why a batch of vectors can't be stored ("" when it can): one per text, each a list of numbers that are finite as
+ * the 32-bit floats they're stored as, all of one size, and of `dims` (the model's stored ones) when that's known.
+ * @param {unknown} vectors @param {number} count @param {number} dims
+ */
+function vectorProblem(vectors, count, dims) {
+  if (!Array.isArray(vectors) || vectors.length !== count) return "The embeddings didn't come back one for each text.";
+  for (const vector of vectors) {
+    if (!Array.isArray(vector) || !vector.length || !vector.every((x) => typeof x === "number" && Number.isFinite(Math.fround(x)))) {
+      return "The embeddings didn't come back as lists of numbers.";
+    }
+  }
+  const size = dims || vectors[0].length;
+  const odd = vectors.find((vector) => vector.length !== size);
+  if (!odd) return "";
+  return dims ? `The embeddings came back with ${odd.length} numbers each, where this model's stored ones have ${dims}.`
+    : "The embeddings didn't all come back the same size.";
 }
 
 /** A vector as stored: normalised 32-bit floats. @param {number[]} vector */

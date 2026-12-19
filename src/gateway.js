@@ -413,8 +413,12 @@ class GatewayClient {
         const { status, headers, text } = await this._request(endpoint, body, signal, 120_000);
         if (status === 200) {
           const value = parseJson(text);
+          const usage = value.usage || {};
+          const tokens = Number(usage.prompt_tokens ?? usage.total_tokens ?? 0) || 0;
+          // What came back can't be used, but was worked on (and billed): the refusal carries what it cost.
+          const refuse = (/** @type {string} */ message) => Object.assign(new GatewayError(message), { tokens });
           const data = Array.isArray(value.data) ? value.data : null;
-          if (!data || data.length !== input.length) throw new GatewayError("The embeddings didn't come back one for each text.");
+          if (!data || data.length !== input.length) throw refuse("The embeddings didn't come back one for each text.");
           // Each vector in its text's place: by its index (in range, once each, every place filled), else in order.
           /** @type {any[]} */
           const vectors = new Array(input.length).fill(null);
@@ -424,11 +428,13 @@ class GatewayClient {
             if (slot < 0 || slot >= input.length || vectors[slot] !== null) placed = false;
             else vectors[slot] = item?.embedding;
           });
-          if (!placed || vectors.some((vector) => !Array.isArray(vector) || !vector.length || typeof vector[0] !== "number")) {
-            throw new GatewayError("The embeddings didn't come back as lists of numbers.");
+          // Every number finite, also as the 32-bit float it's stored as, and every vector the same size.
+          if (!placed || vectors.some((vector) => !Array.isArray(vector) || !vector.length
+            || !vector.every((x) => typeof x === "number" && Number.isFinite(Math.fround(x))))) {
+            throw refuse("The embeddings didn't come back as lists of numbers.");
           }
-          const usage = value.usage || {};
-          return { vectors, tokens: Number(usage.prompt_tokens ?? usage.total_tokens ?? 0) || 0, credits: allowanceOf(headers) };
+          if (vectors.some((vector) => vector.length !== vectors[0].length)) throw refuse("The embeddings didn't all come back the same size.");
+          return { vectors, tokens, credits: allowanceOf(headers) };
         }
         failure = this._httpFailure(status, headers, text);
       } catch (error) {
