@@ -503,8 +503,9 @@ class WorkspaceTools {
   }
 
   /** @param {string} given @param {Map<string, string>} [reals] the configured folders' real paths, looked up once in
-   * one call (problems() resolves many files in one go); a new lookup each time otherwise */
-  resolve(given, reals = new Map()) {
+   * one call (problems() resolves many files in one go); a new lookup each time otherwise
+   * @param {Map<string, any>} [walks] that one call's memo of the links on the way (see networkLink) */
+  resolve(given, reals = new Map(), walks = undefined) {
     const root = this.root();
     const raw = String(given ?? "").trim().replace(/^["']|["']$/g, "");
     if (!raw) throw new ToolError(RESULTS.noPath);
@@ -521,7 +522,7 @@ class WorkspaceTools {
     // Following a link reaches its target, so the links on the way are read on this PC first. The longer list of
     // folders is looked up only when the workspace's alone don't account for a network link.
     const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
-    if (networkLink(full, near) && networkLink(full, [...near, ...this.referenceFolders()])) throw new ToolError(RESULTS.networkPath);
+    if (networkLink(full, near, walks) && networkLink(full, [...near, ...this.referenceFolders()], walks)) throw new ToolError(RESULTS.networkPath);
     // The path's real path once, and each folder's once, however many folders it's compared with.
     /** @type {string | undefined} */
     let realFull;
@@ -2451,14 +2452,16 @@ class WorkspaceTools {
       }
     } else {
       // The workspace's files and this chat's scratch folder's: an open tab elsewhere isn't the model's to see. One
-      // outside them as written is dropped before anything is looked up (a share's least of all), and each folder's real
-      // path is looked up once for the lot.
+      // outside them as written is dropped before anything is looked up (a share's least of all). Each folder's real
+      // path, and the links on the way to its files, are looked up once for the lot, and kept for this call only.
       const near = [...this.roots(), ...(this.scratchDir ? [this.scratchDir] : [])];
       /** @type {Map<string, string>} */
       const reals = new Map();
+      /** @type {Map<string, any>} */
+      const walks = new Map();
       const mine = (/** @type {string} */ full) => {
         if (!near.some((folder) => within(full, folder))) return false;
-        try { const file = this.resolve(full, reals); return !file.builtin && (file.inside || this.inScratch(file.full)); } catch { return false; }
+        try { const file = this.resolve(full, reals, walks); return !file.builtin && (file.inside || this.inScratch(file.full)); } catch { return false; }
       };
       list = vscode.languages.getDiagnostics().filter(([uri]) => uri?.scheme === "file" && mine(uri.fsPath));
     }
@@ -3908,15 +3911,62 @@ function realPath(full) {
   }
 }
 
+/** What one part of a path is, read on this PC (or the target of a link that may be followed). */
+const PART = { plain: 0, missing: 1, unknown: 2, refused: 3, volume: 4 };
+
 /**
  * Whether a path's links lead to a network path, read on this PC (lstat and readlink never open a link's target), so
  * nothing on the way reaches another server. Parts at or above the nearest of `folders` (the folders you set up) are
  * yours and aren't looked at; a network target counts only outside those of them written as network paths. A link
  * that can't be read, or too many links, count too: where following them would lead can't be told.
- * @param {string} full @param {string[]} folders
+ *
+ * `walks` is one problems() call's memo, never kept past it: each part is looked at once for all the files below it,
+ * and a file's own entry is told by its folder's listing, read once. A part that couldn't be looked at refuses every
+ * file below it in that call (elsewhere it isn't known to be a link, and the real path decides).
+ * @param {string} full @param {string[]} folders @param {Map<string, any>} [walks]
  */
-function networkLink(full, folders) {
+function networkLink(full, folders, walks) {
   const shares = folders.filter(isNetwork);
+  /** @type {{parts: Map<string, number | string>, links: Map<string, Set<string> | null>} | null} */
+  let memo = null;
+  if (walks) {
+    const key = folders.join("\n");
+    memo = walks.get(key) ?? null;
+    if (!memo) walks.set(key, memo = { parts: new Map(), links: new Map() });
+  }
+  const named = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
+  /** @param {string} dir @returns {number | string} */
+  const look = (dir) => {
+    let st;
+    try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { return PART.unknown; }
+    if (!st) return PART.missing;
+    if (!st.isSymbolicLink()) return PART.plain;
+    let target;
+    try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return PART.refused; }
+    if (target === "") return PART.volume;
+    if (target === null || (isNetwork(target) && !shares.some((share) => within(target, share)))) return PART.refused;
+    return target;
+  };
+  /** @param {string} dir @param {boolean} last @returns {number | string} */
+  const seen = (dir, last) => {
+    if (!memo) return look(dir);
+    if (last) {
+      // The folder's own entries: any reparse point is listed as a link, so one that isn't listed so isn't one. A
+      // folder that can't be listed is asked file by file.
+      const folder = path.dirname(dir);
+      let links = memo.links.get(folder);
+      if (links === undefined) {
+        try {
+          links = new Set(fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => named(entry.name)));
+        } catch { links = null; }
+        memo.links.set(folder, links);
+      }
+      if (links && !links.has(named(path.basename(dir)))) return PART.plain;
+    }
+    let kind = memo.parts.get(dir);
+    if (kind === undefined) memo.parts.set(dir, kind = look(dir));
+    return kind;
+  };
   for (let at = path.resolve(full), hops = 0; ;) {
     const home = folders.filter((folder) => within(at, folder)).map((folder) => path.resolve(folder))
       .sort((a, b) => b.length - a.length)[0];
@@ -3925,15 +3975,12 @@ function networkLink(full, folders) {
     let next = "";
     for (let i = 0; i < parts.length && !next; i++) {
       dir = path.join(dir, parts[i]);
-      let st;
-      try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { return false; /* Not known to be a link. */ }
-      if (!st) return false;
-      if (!st.isSymbolicLink()) continue;
-      let target;
-      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
-      if (target === "") return false;
-      if (++hops > 40 || target === null || (isNetwork(target) && !shares.some((share) => within(target, share)))) return true;
-      next = path.join(target, ...parts.slice(i + 1));
+      const kind = seen(dir, i === parts.length - 1);
+      if (kind === PART.plain) continue;
+      if (kind === PART.unknown) return !!memo;
+      if (kind === PART.missing || kind === PART.volume) return false;
+      if (kind === PART.refused || ++hops > 40) return true;
+      next = path.join(/** @type {string} */ (kind), ...parts.slice(i + 1));
     }
     if (!next) return false;
     at = next;
