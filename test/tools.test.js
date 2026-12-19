@@ -556,14 +556,15 @@ test("asked first: toolchain settings that start programs (.cargo, .devcontainer
     tools.roots = () => [ws];
     tools.docsFolders = () => [];
     const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
-    for (const given of [".cargo/config.toml", "crate/.cargo/config", ".devcontainer/devcontainer.json", ".npmrc", "sub/.yarnrc",
+    for (const given of [".cargo/config.toml", "crate/.cargo/config", ".devcontainer/devcontainer.json", ".devcontainer.json", ".npmrc", "sub/.yarnrc",
       ".yarnrc.yml", ".envrc", "Directory.Build.props", "src/directory.build.targets"]) {
       for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
     }
     assert.match(String(ask("move_item", { from: "src/a.txt", to: ".npmrc" })), /\.npmrc, where/);
     assert.match(String(ask("move_item", { from: "src", to: ".devcontainer" })), /\.devcontainer, where/);
     // Everyday build files stay free: Run's own approval rechecks them.
-    for (const given of ["package.json", "Makefile", "pyproject.toml", "build.rs", ".github/workflows/ci.yml", "src/npmrc.md", "cargo/config.toml"]) {
+    for (const given of ["package.json", "Makefile", "pyproject.toml", "build.rs", ".github/workflows/ci.yml", "src/npmrc.md", "cargo/config.toml",
+      "devcontainer.json"]) {
       assert.equal(ask("write_file", { path: given }), null, given);
     }
     assert.equal(runsPrograms(path.join(ws, ".Cargo", "config.toml")), ".cargo");

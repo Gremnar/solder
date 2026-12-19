@@ -3826,7 +3826,7 @@ function emptyDocument(file) {
  * Yarn's script shells, direnv, MSBuild's targets for every project below). Lower case. */
 const PROGRAM_FOLDERS = [".git", ".vscode", ".cargo", ".devcontainer"];
 const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig", ".npmrc", ".yarnrc", ".yarnrc.yml", ".envrc",
-  "directory.build.props", "directory.build.targets"];
+  "directory.build.props", "directory.build.targets", ".devcontainer.json"];
 const WORKSPACE_FILE = ".code-workspace";
 const RUNS_PROGRAMS = (/** @type {string} */ what) =>
   `It changes ${what}, where a change can make programs run (git's hooks and filters, VS Code's tasks and settings).`;
