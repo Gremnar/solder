@@ -16,6 +16,7 @@ const { StringDecoder } = require("node:string_decoder");
 const { RESULTS, TEXTS } = require("./prompt.js");
 const { DocsIndex, EmbedBudget, EmbedCache, meaningFloor, available: docsAvailable, documentText, isOffice, isSqlite, loose, SIGNED, signatureBlocks, decodeText, isWindows1252, encodeWindows1252 } = require("./docs.js");
 const { runWorkerTask, WorkerTimeoutError, WorkerAbortError } = require("./worker.js");
+const { trustedProgram } = require("./command-runner.js");
 const skills = require("./skills.js");
 const { describe } = require("./review.js");
 const { textKind, textOutline, outlineLines, definedIn } = require("./outline.js");
@@ -43,6 +44,11 @@ const PROBLEMS_WAIT_MS = 1500;
 /** ... and for a file opened just for the check: its language server may be starting (shorter where it never reports). */
 const PROBLEMS_COLD_MS = 4000;
 const PROBLEMS_UNKNOWN_MS = 2000;
+/** Once a file's diagnostics change, a moment more for the rest of them. */
+const DIAGNOSTICS_SETTLE_MS = 250;
+/** The diagnostics waits by name, as WorkspaceTools uses them: tests pass shorter ones. */
+const DIAGNOSTIC_WAITS = Object.freeze({ edit: DIAGNOSTICS_WAIT_MS, short: DIAGNOSTICS_SHORT_MS, problems: PROBLEMS_WAIT_MS,
+  cold: PROBLEMS_COLD_MS, unknown: PROBLEMS_UNKNOWN_MS, settle: DIAGNOSTICS_SETTLE_MS });
 /** A reply's changed files that aren't in a tab are opened in a background tab for their check: at most this many. */
 const MAX_CHECK_TABS = 8;
 /** Code VS Code itself checks (JavaScript, TypeScript, JSON, CSS): worth a background tab for the check. */
@@ -98,6 +104,9 @@ class ToolError extends Error {
   constructor(message, detail = "") { super(message); this.detail = detail; }
 }
 
+/** A save that went through, but the disk doesn't hold the text it was given: a commit to check, never one undone. */
+class SavedOtherwise extends ToolError {}
+
 /** A missed edit shows at most this many of the file's lines around where it was meant to go. */
 const MISS_LINES = 40;
 /** ... and old_text found in several places, this many of them, with a line either side. */
@@ -113,9 +122,11 @@ const FOLDER_ENTRIES_MAX = 100;
 const SEARCH_MS = 30_000;
 
 class WorkspaceTools {
-  /** @param {vscode.ExtensionContext} context */
-  constructor(context) {
+  /** @param {vscode.ExtensionContext} context
+   * @param {{waits?: Partial<typeof DIAGNOSTIC_WAITS>}} [options] waits: the diagnostics waits in milliseconds, for tests */
+  constructor(context, { waits = {} } = {}) {
     this.context = context;
+    this.waits = Object.freeze({ ...DIAGNOSTIC_WAITS, ...waits });
     /** The skills folder of the project the chat being worked in belongs to ("" for none): its skills are offered there. */
     this.projectSkills = "";
     /** The active chat's per-chat scratch folder ("" for none): throwaway scripts/notes outside git without approval prompts. */
@@ -137,6 +148,9 @@ class WorkspaceTools {
     this._docsTimer = undefined;
     /** Languages whose diagnostics VS Code has reported: an edit there is worth waiting for. */
     this._diagnosed = new Set();
+    /** Per language, the problems checks after a save: how many, how many waited it out, and how soon the rest heard.
+     * Shared with forChat() views. @type {Map<string, {checks: number, timeouts: number, waitedMs: number, heard: number, totalMs: number, maxMs: number}>} */
+    this._diagnosticTimes = new Map();
     try {
       for (const [uri, list] of vscode.languages.getDiagnostics?.() || []) {
         if (!list?.length) continue;
@@ -488,8 +502,10 @@ class WorkspaceTools {
     return path.relative(base, full).split(path.sep).join("/") || ".";
   }
 
-  /** @param {string} given */
-  resolve(given) {
+  /** @param {string} given @param {Map<string, string>} [reals] the configured folders' real paths, looked up once in
+   * one call (problems() resolves many files in one go); a new lookup each time otherwise
+   * @param {Map<string, any>} [walks] that one call's memo of the links on the way (see networkLink) */
+  resolve(given, reals = new Map(), walks = undefined) {
     const root = this.root();
     const raw = String(given ?? "").trim().replace(/^["']|["']$/g, "");
     if (!raw) throw new ToolError(RESULTS.noPath);
@@ -498,12 +514,33 @@ class WorkspaceTools {
       return { uri: vscode.Uri.file(full), full, inside: false, shown: "solder:help", builtin: true };
     }
     const full = path.resolve(this.base() || process.cwd(), raw);
-    // Inside means inside one of the workspace's folders once links are followed: a link in it can point anywhere.
-    const inside = !!root && this.roots().some((folder) => within(full, folder) && within(realPath(full), realPath(folder)));
+    const roots = this.roots();
     // A network path can hand your Windows sign-in to that server, so only the workspace's own are opened, and those
     // in a docs or skills folder you (or your organisation) set up: compared as written, so no other server is touched.
-    if (!inside && isNetwork(full) && !this.referenceFolders().some((folder) => isNetwork(folder) && within(full, folder))) {
-      throw new ToolError(RESULTS.networkPath);
+    const shared = () => this.referenceFolders().some((folder) => isNetwork(folder) && within(full, folder));
+    if (isNetwork(full) && !roots.some((folder) => within(full, folder)) && !shared()) throw new ToolError(RESULTS.networkPath);
+    // Following a link reaches its target, so the links on the way are read on this PC first. The longer list of
+    // folders is looked up only when the workspace's alone don't account for a network link.
+    const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
+    if (networkLink(full, near, walks) && networkLink(full, [...near, ...this.referenceFolders()], walks)) throw new ToolError(RESULTS.networkPath);
+    // The path's real path once, and each folder's once, however many folders it's compared with.
+    /** @type {string | undefined} */
+    let realFull;
+    const real = () => realFull ??= realPath(full);
+    const realOf = (/** @type {string} */ folder) => {
+      let found = reals.get(folder);
+      if (found === undefined) reals.set(folder, found = realPath(folder));
+      return found;
+    };
+    // Inside means inside one of the workspace's folders once links are followed: a link in it can point anywhere.
+    const inside = !!root && roots.some((folder) => within(full, folder) && within(real(), realOf(folder)));
+    if (!inside && isNetwork(full) && !shared()) throw new ToolError(RESULTS.networkPath);
+    if (!inside) {
+      // Where a path really is can still be a network path that no link showed (a link to a mapped drive's letter).
+      // A drive you mapped yourself keeps its own paths, as do the folders you set up.
+      const drive = path.parse(full).root;
+      if (isNetwork(real()) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
+        .some((folder) => within(real(), realOf(folder)))) throw new ToolError(RESULTS.networkPath);
     }
     return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
@@ -1381,13 +1418,15 @@ class WorkspaceTools {
       summary: `Changes in ${target.shown} · ${entries.length} file${entries.length === 1 ? "" : "s"}` };
   }
 
-  /** The git VS Code itself uses (its git extension found it), or git on the PATH. */
+  /** The git VS Code itself uses (its git extension found it, as a whole path), or git on the trusted search path. */
   gitPath() {
     try {
       const api = vscode.extensions.getExtension("vscode.git")?.exports?.getAPI?.(1);
-      if (api?.git?.path) return String(api.git.path);
+      const git = String(api?.git?.path || "");
+      if (git && path.isAbsolute(git)) return git;
     } catch { /* not active yet, or turned off */ }
-    return process.platform === "win32" ? "git.exe" : "git";
+    // A bare name would let Windows start a git.exe in the folder git runs in: found as a command's program is instead.
+    return trustedProgram("git", [...this.roots(), ...(this.scratchDir ? [this.scratchDir] : [])]);
   }
 
   /**
@@ -2104,7 +2143,7 @@ class WorkspaceTools {
     try { new RegExp(pat, flags); } catch { throw new ToolError(RESULTS.badRegex); }
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const one = options.text ? options.text.file : options.target && options.target !== "." ? path.join(root, options.target) : "";
-    const files = one ? [{ fsPath: one }] : await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000);
+    const files = one ? [{ fsPath: one }] : filesWithin(root, await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000));
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const items = files.map((uri) => (options.text
       ? { shown: options.shownAs || this.shown(uri.fsPath), text: options.text.text }
@@ -2160,7 +2199,7 @@ class WorkspaceTools {
     const find = async (/** @type {string} */ glob) => {
       const uris = [];
       for (const root of roots) {
-        uris.push(...await this.listFiles(root, glob, MAX_FOUND + 1));
+        uris.push(...filesWithin(root, await this.listFiles(root, glob, MAX_FOUND + 1)));
         if (uris.length > MAX_FOUND) break;
       }
       return uris;
@@ -2211,7 +2250,8 @@ class WorkspaceTools {
       change.afterCode = hash(stripSignatureBlock(saved));
     } catch (error) {
       if (change.created && /** @type {any} */ (error)?.code === "EEXIST") throw new ToolError(TEXTS.targetChanged);
-      if (this.targetStamp([change.path]) === stamp) {
+      // A save that lost text may have written the very bytes that were there: it happened all the same.
+      if (this.targetStamp([change.path]) === stamp && !(error instanceof SavedOtherwise)) {
         if (!(error instanceof ToolError)) throw new ToolError(RESULTS.notWritable(change.shown));
         throw error;
       }
@@ -2239,6 +2279,8 @@ class WorkspaceTools {
     if (rules) return rules;
     const { start, length, replaced } = found;
     const shiftNote = found.note;
+    const next = text.slice(0, start) + replaced + text.slice(start + length);
+    keepsText(document, next);
     const before = this.baseline(file, hint);
     const backup = await this.backup(chat, file, text);
     const change = { path: file.full, shown: file.shown, backup, created: false, after: "", afterCode: "" };
@@ -2247,7 +2289,7 @@ class WorkspaceTools {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
       await applyTextEdit(edit, file);
-      return saveOrRevert(document, file, text, text.slice(0, start) + replaced + text.slice(start + length), change, ctx.checkAdmission);
+      return committedAs(document, file, await saveOrRevert(document, file, text, next, change, ctx.checkAdmission), next);
     }, text);
     if (uncertain) return uncertain;
     const removed = lineCount(old);
@@ -2337,6 +2379,7 @@ class WorkspaceTools {
       await freshen(open, file, ctx.signal);
       if (open.isDirty || hash(open.getText()) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
     }
+    if (open) keepsText(open, content);
     const backup = exists ? await this.backup(chat, file, previous) : "";
     // A new file had no problems before: every one it has is this change's.
     const before = this.baseline(file, hint, !exists);
@@ -2364,7 +2407,7 @@ class WorkspaceTools {
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
         edit.replace(open.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
         await applyTextEdit(edit, file);
-        return saveOrRevert(open, file, current, next, change, ctx.checkAdmission);
+        return committedAs(open, file, await saveOrRevert(open, file, current, next, change, ctx.checkAdmission), next);
       }
       fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
       return content;
@@ -2396,7 +2439,7 @@ class WorkspaceTools {
       const wasOpen = shownInEditor(file.full);
       const doc = await vscode.workspace.openTextDocument(file.uri).then((d) => d, () => null);
       const reports = !!doc && this._diagnosed.has(doc.languageId);
-      const waiting = this.diagnosticsFor(file, wasOpen ? PROBLEMS_WAIT_MS : reports ? PROBLEMS_COLD_MS : PROBLEMS_UNKNOWN_MS);
+      const waiting = this.diagnosticsFor(file, wasOpen ? this.waits.problems : reports ? this.waits.cold : this.waits.unknown);
       const tab = wasOpen || !doc ? null : await openInBackground(file);
       const heard = await waiting;
       list = [[file.uri, vscode.languages.getDiagnostics(file.uri)]];
@@ -2408,7 +2451,19 @@ class WorkspaceTools {
         if (!this._diagnosed.has(doc.languageId)) return { observed: { path: file.shown, incomplete: true }, output: RESULTS.notReported(file.shown), summary: `Problems · ${file.shown} maybe not checked` };
       }
     } else {
-      list = vscode.languages.getDiagnostics().filter(([uri]) => uri?.scheme === "file");
+      // The workspace's files and this chat's scratch folder's: an open tab elsewhere isn't the model's to see. One
+      // outside them as written is dropped before anything is looked up (a share's least of all). Each folder's real
+      // path, and the links on the way to its files, are looked up once for the lot, and kept for this call only.
+      const near = [...this.roots(), ...(this.scratchDir ? [this.scratchDir] : [])];
+      /** @type {Map<string, string>} */
+      const reals = new Map();
+      /** @type {Map<string, any>} */
+      const walks = new Map();
+      const mine = (/** @type {string} */ full) => {
+        if (!near.some((folder) => within(full, folder))) return false;
+        try { const file = this.resolve(full, reals, walks); return !file.builtin && (file.inside || this.inScratch(file.full)); } catch { return false; }
+      };
+      list = vscode.languages.getDiagnostics().filter(([uri]) => uri?.scheme === "file" && mine(uri.fsPath));
     }
     /** @type {{severity: number, line: string}[]} */
     const items = [];
@@ -2434,15 +2489,49 @@ class WorkspaceTools {
    * Wait until this file's diagnostics change (and a moment more), or `ms` pass.
    * @param {any} file @param {number} ms @returns {Promise<boolean>} whether they changed
    */
-  diagnosticsFor(file, ms) {
+  diagnosticsFor(file, ms, language = "") {
+    const started = Date.now();
     return new Promise((resolve) => {
-      let heard = false;
-      const timer = setTimeout(done, ms);
+      let heard = false, after = 0, settled = false;
+      /** The full wait, and the pause after a first change for more to come. @type {ReturnType<typeof setTimeout> | undefined} */
+      let timer, pause;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearTimeout(pause);
+        listener.dispose();
+        if (language) this.timedDiagnostics(language, heard ? after : -1, ms);
+        resolve(heard);
+      };
       const listener = vscode.languages.onDidChangeDiagnostics((event) => {
-        if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) { heard = true; setTimeout(done, 250); }
+        if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) {
+          heard = true;
+          after = Date.now() - started;
+          pause = setTimeout(done, this.waits.settle);
+        }
       });
-      function done() { clearTimeout(timer); listener.dispose(); resolve(heard); }
+      timer = setTimeout(done, ms);
     });
+  }
+
+  /** One problems check after a save, for Copy diagnostics: its first change after `after` ms, or (-1) none in `ms`.
+   * @param {string} language @param {number} after @param {number} ms */
+  timedDiagnostics(language, after, ms) {
+    const times = this._diagnosticTimes;
+    const t = times.get(language) ?? { checks: 0, timeouts: 0, waitedMs: 0, heard: 0, totalMs: 0, maxMs: 0 };
+    if (!times.has(language) && times.size >= 50) return;
+    t.checks++;
+    if (after < 0) { t.timeouts++; t.waitedMs += ms; } else { t.heard++; t.totalMs += after; t.maxMs = Math.max(t.maxMs, after); }
+    times.set(language, t);
+  }
+
+  /** Per language, the problems checks after a save: counts and milliseconds, no names of files. */
+  diagnosticsTimes() {
+    const rows = [...this._diagnosticTimes].sort(([a], [b]) => a.localeCompare(b)).map(([language, t]) =>
+      `${language} ${t.checks} check${t.checks === 1 ? "" : "s"}, ${t.timeouts} to the full wait (${t.waitedMs} ms)`
+      + (t.heard ? `, first change after ${Math.round(t.totalMs / t.heard)} ms on average, ${t.maxMs} ms at most` : ""));
+    return rows.length ? rows.join("; ") : "none yet";
   }
 
   /**
@@ -2507,11 +2596,12 @@ class WorkspaceTools {
       const overflow = checkable && !wasOpen && !tab;
       // A language that has never reported diagnostics (Markdown) isn't worth the full wait; a file opened for the
       // check gives its language server time to start.
-      const ms = overflow ? 0 : tab ? (reports ? PROBLEMS_COLD_MS : PROBLEMS_UNKNOWN_MS) : reports ? DIAGNOSTICS_WAIT_MS : DIAGNOSTICS_SHORT_MS;
+      const { cold, unknown, edit, short } = this.waits;
+      const ms = overflow ? 0 : tab ? (reports ? cold : unknown) : reports ? edit : short;
       return { ...entry, language, tab, checked: wasOpen, ms };
     });
     // Listening first, then the tabs: problems reported as a tab opens aren't missed.
-    const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms) : Promise.resolve(false));
+    const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms, plan.language) : Promise.resolve(false));
     /** @type {any[]} */
     const opened = [];
     try {
@@ -3287,6 +3377,8 @@ async function quietFilters(git, top, signal) {
 
 /** @param {string} git @param {string} cwd @param {string[]} args @param {AbortSignal} [signal] @param {string[]} [extra] more -c switches, before the command */
 function runGit(git, cwd, args, signal, extra = []) {
+  // No git found where one may be started from: as when none is installed.
+  if (!git) return Promise.reject(Object.assign(new Error("git wasn't found"), { code: "ENOENT" }));
   return new Promise((resolve, reject) => {
     const child = spawn(git, [...GIT_SAFE, ...extra, ...args], { cwd, windowsHide: true, shell: false, signal,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_PAGER: "cat", GIT_EXTERNAL_DIFF: "" } });
@@ -3374,7 +3466,16 @@ async function freshen(document, file, signal) {
   let diskSnap = { stamp: "", raw: Buffer.alloc(0), text: null, digest: "" };
   let docVer = -1;
   let docDigest = "";
-  const isBehind = () => {
+  // A document VS Code keeps in another legacy encoding than Windows-1252 is read in that encoding, by VS Code: Solder's
+  // own decoder would take its letters for others. Without VS Code's decoder there's nothing to tell, so it isn't behind.
+  const encoding = legacyEncodingOf(document);
+  const api = /** @type {any} */ (vscode.workspace);
+  const own = encoding && encoding !== "windows1252";
+  const decode = async (/** @type {Buffer} */ raw) => {
+    if (!own) return decodeText(raw);
+    try { return typeof api.decode === "function" ? String(await api.decode(raw, { encoding })) : null; } catch { return null; }
+  };
+  const isBehind = async () => {
     if (document.isDirty) return false;
     let stat;
     try { stat = fs.statSync(file.full); } catch { return false; }
@@ -3382,7 +3483,7 @@ async function freshen(document, file, signal) {
     if (stamp !== diskSnap.stamp) {
       let raw;
       try { raw = fs.readFileSync(file.full); } catch { return false; }
-      const decoded = decodeText(raw);
+      const decoded = await decode(raw);
       diskSnap = { stamp, raw, text: decoded !== null && !decoded.includes("\uFFFD") ? decoded : null, digest: decoded !== null ? hash(decoded) : "" };
     }
     if (diskSnap.text === null) return false;
@@ -3396,7 +3497,7 @@ async function freshen(document, file, signal) {
   };
   for (let waited = 0; waited <= 500; waited += 50) {
     if (signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
-    if (!isBehind()) return;
+    if (!await isBehind()) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new ToolError(RESULTS.changedOnDisk(file.shown));
@@ -3449,6 +3550,44 @@ async function applyTextEdit(edit, file) {
   const before = disk();
   if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
   if (disk() !== before) throw new ToolError(TEXTS.targetChanged);
+}
+
+/** The encoding VS Code keeps an open document in, when it's a legacy one (not UTF-8 or UTF-16), else "".
+ * @param {any} document */
+function legacyEncodingOf(document) {
+  const name = typeof document?.encoding === "string" ? document.encoding.toLowerCase() : "";
+  return name && !/^utf(?:8|16)/.test(name) ? name : "";
+}
+
+/** Refuse, before anything is backed up or changed, text an open Windows-1252 document can't save as it is: VS Code
+ * would write another character in its place and go on showing it. A NUL too, as for the file closed: Solder would
+ * read the file as binary afterwards. @param {any} document @param {string} text */
+function keepsText(document, text) {
+  if (legacyEncodingOf(document) === "windows1252" && (encodeWindows1252(text) === null || text.includes("\0"))) {
+    throw new ToolError(RESULTS.legacyEncoding);
+  }
+}
+
+/**
+ * The saved text, once the bytes on disk read back in the document's legacy encoding as the text the save was given: a
+ * character that encoding hasn't got is written as another, while the editor still shows it. That is the editor's text
+ * when the save left it clean, and the text Solder put there when typing came during the save (what was read back from
+ * the disk then is no evidence). Line endings and a byte-order mark aren't differences. A mismatch fails the commit as
+ * one that happened, so the backup stays and the change is one to check.
+ * @param {any} document @param {any} file @param {string} saved @param {string} expected @returns {Promise<string>}
+ */
+async function committedAs(document, file, saved, expected) {
+  const encoding = legacyEncodingOf(document);
+  const api = /** @type {any} */ (vscode.workspace);
+  if (!encoding || (encoding !== "windows1252" && typeof api.decode !== "function")) return saved;
+  const raw = fs.readFileSync(file.full);
+  const given = document.isDirty ? expected : saved;
+  const lines = (/** @type {string} */ text) => text.replace(/\r\n?/g, "\n");
+  const want = encoding === "windows1252" ? encodeWindows1252(given) : null;
+  const same = encoding === "windows1252" ? !!want && lines(want.toString("latin1")) === lines(raw.toString("latin1"))
+    : hash(await api.decode(raw, { encoding })) === hash(given);
+  if (!same) throw new SavedOtherwise(TEXTS.targetChanged);
+  return saved;
 }
 
 /** Save, or put the editor back as it was and say so: never revert over concurrent user typing after applyEdit. */
@@ -3701,9 +3840,12 @@ function emptyDocument(file) {
   return previewDocument(file, "");
 }
 
-/** Where a change can make programs run: git's settings, hooks and filters, and VS Code's tasks and settings. */
-const PROGRAM_FOLDERS = [".git", ".vscode"];
-const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig"];
+/** Where a change can make programs run: git's settings, hooks and filters, VS Code's tasks and settings, and the
+ * toolchain settings that name programs to start (Cargo's wrappers and runners, a dev container's commands, npm's and
+ * Yarn's script shells, direnv, MSBuild's targets for every project below). Lower case. */
+const PROGRAM_FOLDERS = [".git", ".vscode", ".cargo", ".devcontainer"];
+const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig", ".npmrc", ".yarnrc", ".yarnrc.yml", ".envrc",
+  "directory.build.props", "directory.build.targets", ".devcontainer.json"];
 const WORKSPACE_FILE = ".code-workspace";
 const RUNS_PROGRAMS = (/** @type {string} */ what) =>
   `It changes ${what}, where a change can make programs run (git's hooks and filters, VS Code's tasks and settings).`;
@@ -3730,9 +3872,10 @@ function runsPrograms(full) {
   return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
 }
 
-/** A path's parts, lower-cased, each without a stream suffix. @param {string} full */
+/** A path's parts, lower-cased, each without a stream suffix or the dots and spaces Windows drops from a name's end.
+ * @param {string} full */
 function nameParts(full) {
-  return path.resolve(full).split(/[\\/]/).map((part) => part.replace(/:.*$/, "").toLowerCase());
+  return path.resolve(full).split(/[\\/]/).map((part) => part.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase());
 }
 
 /** A project's own folder: its name, its skills and its skill switches. */
@@ -3766,6 +3909,98 @@ function realPath(full) {
     rest.push(path.basename(at));
     at = up;
   }
+}
+
+/** What one part of a path is, read on this PC (or the target of a link that may be followed). */
+const PART = { plain: 0, missing: 1, unknown: 2, refused: 3, volume: 4 };
+
+/**
+ * Whether a path's links lead to a network path, read on this PC (lstat and readlink never open a link's target), so
+ * nothing on the way reaches another server. Parts at or above the nearest of `folders` (the folders you set up) are
+ * yours and aren't looked at; a network target counts only outside those of them written as network paths. A link
+ * that can't be read, or too many links, count too: where following them would lead can't be told.
+ *
+ * `walks` is one problems() call's memo, never kept past it: each part is looked at once for all the files below it,
+ * and a file's own entry is told by its folder's listing, read once. A part that couldn't be looked at refuses every
+ * file below it in that call (elsewhere it isn't known to be a link, and the real path decides).
+ * @param {string} full @param {string[]} folders @param {Map<string, any>} [walks]
+ */
+function networkLink(full, folders, walks) {
+  const shares = folders.filter(isNetwork);
+  /** @type {{parts: Map<string, number | string>, links: Map<string, Set<string> | null>} | null} */
+  let memo = null;
+  if (walks) {
+    const key = folders.join("\n");
+    memo = walks.get(key) ?? null;
+    if (!memo) walks.set(key, memo = { parts: new Map(), links: new Map() });
+  }
+  const named = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
+  /** @param {string} dir @returns {number | string} */
+  const look = (dir) => {
+    let st;
+    try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { return PART.unknown; }
+    if (!st) return PART.missing;
+    if (!st.isSymbolicLink()) return PART.plain;
+    let target;
+    try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return PART.refused; }
+    if (target === "") return PART.volume;
+    if (target === null || (isNetwork(target) && !shares.some((share) => within(target, share)))) return PART.refused;
+    return target;
+  };
+  /** @param {string} dir @param {boolean} last @returns {number | string} */
+  const seen = (dir, last) => {
+    if (!memo) return look(dir);
+    if (last) {
+      // The folder's own entries: any reparse point is listed as a link, so one that isn't listed so isn't one. A
+      // folder that can't be listed is asked file by file.
+      const folder = path.dirname(dir);
+      let links = memo.links.get(folder);
+      if (links === undefined) {
+        try {
+          links = new Set(fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => named(entry.name)));
+        } catch { links = null; }
+        memo.links.set(folder, links);
+      }
+      if (links && !links.has(named(path.basename(dir)))) return PART.plain;
+    }
+    let kind = memo.parts.get(dir);
+    if (kind === undefined) memo.parts.set(dir, kind = look(dir));
+    return kind;
+  };
+  for (let at = path.resolve(full), hops = 0; ;) {
+    const home = folders.filter((folder) => within(at, folder)).map((folder) => path.resolve(folder))
+      .sort((a, b) => b.length - a.length)[0];
+    let dir = home ?? path.parse(at).root;
+    const parts = at.slice(dir.length).split(/[\\/]/).filter(Boolean);
+    let next = "";
+    for (let i = 0; i < parts.length && !next; i++) {
+      dir = path.join(dir, parts[i]);
+      const kind = seen(dir, i === parts.length - 1);
+      if (kind === PART.plain) continue;
+      if (kind === PART.unknown) return !!memo;
+      if (kind === PART.missing || kind === PART.volume) return false;
+      if (kind === PART.refused || ++hops > 40) return true;
+      next = path.join(/** @type {string} */ (kind), ...parts.slice(i + 1));
+    }
+    if (!next) return false;
+    at = next;
+  }
+}
+
+/**
+ * Where a link's text leads from its folder, with Windows' namespace prefixes read: \??\UNC\, \\?\UNC\ and \\.\UNC\ start
+ * network paths (given back as \\server\share), and before a drive letter they start local paths. "" for a volume of
+ * this PC (\\?\Volume{…}\), which only its real path can follow; null for any other namespace path (a device, the
+ * network redirector's), where it leads can't be told. @param {string} from @param {string} text
+ * @returns {string | null}
+ */
+function linkTarget(from, text) {
+  const named = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(text);
+  if (!named) return path.resolve(from, text);
+  const rest = named[1];
+  if (/^UNC\\/i.test(rest)) return "\\\\" + rest.slice(4);
+  if (/^[a-z]:\\/i.test(rest)) return path.resolve(rest);
+  return /^Volume\{[0-9a-f-]+\}(?:\\|$)/i.test(rest) ? "" : null;
 }
 
 /**
@@ -4079,6 +4314,32 @@ function walkFiles(root, pattern, max) {
     }
   }
   return found.sort();
+}
+
+/**
+ * The files whose real path stays in the folder, as ripgrep's and the walk's do: VS Code's file search follows links,
+ * which can lead anywhere. Each folder's real path and its links are looked up once.
+ * @param {string} root @param {{fsPath: string}[]} files
+ */
+function filesWithin(root, files) {
+  const realRoot = realPath(root);
+  const key = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
+  /** @type {Map<string, {inside: boolean, links: Set<string> | null}>} */
+  const folders = new Map();
+  return files.filter(({ fsPath }) => {
+    const dir = path.dirname(fsPath);
+    let folder = folders.get(dir);
+    if (!folder) {
+      /** @type {Set<string> | null} */
+      let links = null;
+      try {
+        links = new Set(fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => key(entry.name)));
+      } catch { /* Not listed: which entries are links isn't known, so each file's real path is looked up. */ }
+      folder = { inside: within(dir, root) && within(realPath(dir), realRoot), links };
+      folders.set(dir, folder);
+    }
+    return folder.inside && ((folder.links && !folder.links.has(key(path.basename(fsPath)))) || within(realPath(fsPath), realRoot));
+  });
 }
 
 function globOf(glob) {

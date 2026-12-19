@@ -59,6 +59,51 @@ async function main() {
     check("legacy write refuses unrepresentable data without changing the file", bad.failed && /Windows-1252/.test(bad.output)
       && fs.readFileSync(full).equals(original), bad.output);
   }
+  {
+    // A document open in Windows-1252: what it can't keep is refused before anything changes.
+    const full = path.join(ws, "open-legacy.txt");
+    const original = Buffer.from("caf\xe9\r\n", "latin1");
+    fs.writeFileSync(full, original);
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(full), { encoding: "windows1252" });
+    const untouched = () => fs.readFileSync(full).equals(original) && doc.getText() === "caf\xe9\r\n" && !doc.isDirty;
+    check("open legacy: the document is Windows-1252", doc.encoding === "windows1252", String(doc.encoding));
+    const bad = await tools.run("write_file", { path: full, content: "snow \u2603\r\n" }, { chat });
+    check("open legacy: a write it can't keep is refused, bytes and buffer untouched", bad.failed && !bad.change
+      && /Windows-1252/.test(bad.output) && untouched(), bad.output);
+    const badEdit = await tools.run("edit_file", { path: full, old_text: "caf\xe9", new_text: "snow \u2603" }, { chat });
+    check("open legacy: an edit it can't keep is refused, bytes and buffer untouched", badEdit.failed && !badEdit.change
+      && /Windows-1252/.test(badEdit.output) && untouched(), badEdit.output);
+    const good = await tools.run("write_file", { path: full, content: "cr\xe8me \u20ac\r\n" }, { chat });
+    check("open legacy: a write it can keep is saved in Windows-1252", !good.failed && !good.change?.uncertain
+      && fs.readFileSync(full).equals(Buffer.from("cr\xe8me \x80\r\n", "latin1")), good.output);
+    const edit = await tools.run("edit_file", { path: full, old_text: "cr\xe8me", new_text: "caf\xe9" }, { chat });
+    check("open legacy: an edit it can keep is saved in Windows-1252", !edit.failed && !edit.change?.uncertain
+      && fs.readFileSync(full).equals(Buffer.from("caf\xe9 \x80\r\n", "latin1")), edit.output);
+    // Another legacy encoding, with no refusal of its own: the saved bytes are read back, and a loss is one to check.
+    const other = path.join(ws, "open-1250.txt");
+    fs.writeFileSync(other, "abc\r\n");
+    const doc1250 = await vscode.workspace.openTextDocument(vscode.Uri.file(other), { encoding: "windows1250" });
+    const lossy = await tools.run("write_file", { path: other, content: "snow \u2603\r\n" }, { chat });
+    check("open legacy: a lossy save in another encoding is reported as one to check, backup kept", lossy.failed
+      && !!lossy.change?.uncertain && !!lossy.change?.backup && /Check the file/.test(lossy.output)
+      && fs.readFileSync(other, "latin1") === "snow ?\r\n", `${doc1250.encoding} ${lossy.output} ${fs.readFileSync(other).toString("hex")}`);
+    // A lossy save that writes the very bytes that were there happened all the same.
+    const same = path.join(ws, "open-1250-same.txt");
+    fs.writeFileSync(same, "snow ?\r\n");
+    await vscode.workspace.openTextDocument(vscode.Uri.file(same), { encoding: "windows1250" });
+    const sameBytes = await tools.run("edit_file", { path: same, old_text: "snow ?", new_text: "snow \u2603" }, { chat });
+    check("open legacy: a lossy save of the same bytes is one to check too, backup kept", sameBytes.failed
+      && !!sameBytes.change?.uncertain && !!sameBytes.change?.backup && /Check the file/.test(sameBytes.output)
+      && fs.readFileSync(same, "latin1") === "snow ?\r\n", sameBytes.output);
+    // Letters outside ASCII are read in the document's own encoding: 0x9c is Windows-1250's s with an acute accent.
+    const polish = path.join(ws, "open-1250-letters.txt");
+    fs.writeFileSync(polish, Buffer.from([0x9c, 0x0d, 0x0a]));
+    const letters = await vscode.workspace.openTextDocument(vscode.Uri.file(polish), { encoding: "windows1250" });
+    const accent = await tools.run("edit_file", { path: polish, old_text: "\u015b", new_text: "\u015b\u015b" }, { chat });
+    check("open legacy: another encoding's letters outside ASCII are edited and saved in it", letters.getText().startsWith("\u015b")
+      && !accent.failed && !accent.change?.uncertain && fs.readFileSync(polish).equals(Buffer.from([0x9c, 0x9c, 0x0d, 0x0a])),
+      `${accent.output} ${fs.readFileSync(polish).toString("hex")}`);
+  }
   const file = path.join(ws, "calc.ts");
   const start = "export function total(items: number[]): number {\n    let sum = 0;\n    for (const item of items) {\n        if (item > 0) {\n            sum += item;\n        }\n    }\n    return sum;\n}\n";
   fs.writeFileSync(file, start);
@@ -281,4 +326,9 @@ async function main() {
   hChat.messages.push({ role: "tool", content: "…" }, { role: "assistant", content: "" });
   const h3 = await tools.run("edit_file", hEdit, { chat: hChat, signal: AbortSignal.timeout(30000) });
   check("H: the next reply's goes through", !h3.failed && /return id \+ 1;/.test(fs.readFileSync(path.join(ws, "h", "plant", "pumpH.js"), "utf8")), h3.output);
+  // The problems checks after these saves, timed per language for Copy diagnostics (measured only: the waits are as before).
+  const times = tools.diagnosticsTimes();
+  check("S5: problems checks after saves are timed per language, with no file names", /\btypescript \d+ checks?, \d+ to the full wait \(\d+ ms\)/.test(times)
+    && !/[\\/]|\.ts\b/.test(times), times);
+  log("NOTE", "problems checks after saves: " + times);
 }

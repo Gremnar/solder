@@ -4733,6 +4733,7 @@ class SolderPanel {
       `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${effortOf(this.chat.effort || config.get("effort", "low"))} · compact at: ${settings.compactAt} · max rounds: ${settings.maxRounds}`,
       `Prompt caching: ${settings.promptCaching} (active: ${settings.cacheDiscount ?? "off"}${effective.pinned ? " · prefix pinned" : ""}${discountShare ? ` · ~${Math.round(discountShare * 100)}% off` : ""} · detected: ${detected})`,
       `Terminal: ${term.open} open (${term.withIntegration} with shell integration) · last capture: ${lastTerm}`,
+      `Problems checks after saves: ${this.tools.diagnosticsTimes()}`,
       `Docs: ${docs.folders} folder(s), ${docs.indexed} files indexed${docs.active ? ", indexing" : ""}${docs.available ? "" : ", no SQLite"} · backups: ${(backups / 1024 ** 2).toFixed(1)} MB`,
       `Skills: ${this.tools.skillsFolders().length} folder(s), ${skills.length} found, ${this.skillsOffered(this.projectOf(this.chat)?.path || "").length} offered, ${offNames(config.get("skillsOff", [])).length} switched off` +
         (skills.some((skill) => skill.problem) ? `, ${skills.filter((skill) => skill.problem).length} with a problem` : ""),

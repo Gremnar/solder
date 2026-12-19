@@ -521,6 +521,58 @@ test("a stream suffix on git's files (.gitattributes::$DATA) is still asked abou
   }
 });
 
+test("a name ending in a dot or a space (.vscode./tasks.json, AGENTS.md.) is still asked about: Windows drops those", () => {
+  const { WorkspaceTools, runsPrograms, followedLater } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-dots-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    for (const [given, why] of [[".vscode./tasks.json", /\.vscode, where/], [".vscode /tasks.json", /\.vscode, where/],
+      [".gitattributes.", /\.gitattributes, where/], [".git./hooks/pre-commit", /\.git, where/], ["app.code-workspace. ", /programs run/],
+      ["AGENTS.md.", /AGENTS\.md, rules/], [".solder./skills/evil.md", /\.solder, a project/], [".gitmodules.::$DATA", /\.gitmodules/]]) {
+      assert.match(String(ask("write_file", { path: given })), why, given);
+    }
+    assert.match(String(ask("move_item", { from: "src", to: ".vscode." })), /programs run/);
+    assert.equal(ask("write_file", { path: "src/notes.txt." }), null, "an ordinary name stays ordinary");
+    assert.equal(runsPrograms(path.join(ws, ".vscode. .", "settings.json")), ".vscode");
+    assert.equal(followedLater(path.join(ws, "src", "agents.md "), ["AGENTS.md"]), "AGENTS.md");
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
+test("asked first: toolchain settings that start programs (.cargo, .devcontainer, .npmrc, .envrc, Directory.Build.props)", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-toolchain-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    for (const given of [".cargo/config.toml", "crate/.cargo/config", ".devcontainer/devcontainer.json", ".devcontainer.json", ".npmrc", "sub/.yarnrc",
+      ".yarnrc.yml", ".envrc", "Directory.Build.props", "src/directory.build.targets"]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: ".npmrc" })), /\.npmrc, where/);
+    assert.match(String(ask("move_item", { from: "src", to: ".devcontainer" })), /\.devcontainer, where/);
+    // Everyday build files stay free: Run's own approval rechecks them.
+    for (const given of ["package.json", "Makefile", "pyproject.toml", "build.rs", ".github/workflows/ci.yml", "src/npmrc.md", "cargo/config.toml",
+      "devcontainer.json"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+    assert.equal(runsPrograms(path.join(ws, ".Cargo", "config.toml")), ".cargo");
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test("asked first: a change to a rules file, to a project's .solder folder, or to a workspace file", () => {
   const { WorkspaceTools, followedLater, runsPrograms } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rules-"));
@@ -841,4 +893,134 @@ test("Batch 2 tools: encodedLike preserves Windows-1252 (and upgrades cleanly on
       fs.rmSync(top, { recursive: true, force: true });
     }
   }
+});
+
+/** @param {string} root */
+function pathTools(root) {
+  const { WorkspaceTools } = require("../src/tools.js");
+  const tools = new WorkspaceTools(/** @type {any} */ ({ subscriptions: [] }));
+  tools.roots = () => [root];
+  tools.referenceFolders = () => [];
+  return tools;
+}
+
+test("resolve checks chained link targets before realpath and refuses a network result", { skip: process.platform !== "win32" }, t => {
+  const ws = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-links-")));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const tools = pathTools(ws);
+  const a = path.join(ws, "first"), b = path.join(ws, "second");
+  fs.symlinkSync(ws, b, "junction");
+  fs.symlinkSync(b, a, "junction");
+  const remote = "\\\\server\\share\\x";
+  const read = fs.readlinkSync;
+  t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) => p === b ? remote : read(p));
+  const real = fs.realpathSync.native;
+  const calls = t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(ws, "plain") ? remote : real(p));
+  assert.throws(() => tools.resolve("first/new.txt"), /Network paths/);
+  assert.equal(calls.mock.callCount(), 0);
+  assert.throws(() => tools.resolve("plain"), /Network paths/);
+});
+
+test("resolve keeps configured workspace, docs and skills shares", { skip: process.platform !== "win32" }, t => {
+  const share = "\\\\server\\share\\";
+  const tools = pathTools(share + "workspace");
+  tools.referenceFolders = () => [share + "docs", share + "skills"];
+  t.mock.method(fs, "lstatSync", () => ({ isSymbolicLink: () => false }));
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p);
+  assert.equal(tools.resolve("x").inside, true);
+  for (const folder of ["docs", "skills"]) assert.equal(tools.resolve(share + folder + "\\x").inside, false);
+  assert.throws(() => tools.resolve(share + "other\\x"), /Network paths/);
+});
+
+const { within } = require("../src/tools.js");
+
+/** Network paths answered here, never by a server: missing to lstat, and their own real path. @param {any} t */
+function noServer(t) {
+  const lstat = fs.lstatSync, real = fs.realpathSync.native;
+  const unc = (/** @type {string} */ p) => /^[\\/]{2}/.test(p);
+  t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => unc(p) ? undefined : lstat(p, o));
+  return t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => unc(p) ? p : real(p));
+}
+
+test("resolve follows a relative link target from the link's folder and refuses a link it can't read", { skip: process.platform !== "win32" }, t => {
+  const ws = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-links-")));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const tools = pathTools(ws);
+  fs.mkdirSync(path.join(ws, "sub"));
+  const a = path.join(ws, "sub", "first"), b = path.join(ws, "second"), c = path.join(ws, "third");
+  for (const link of [a, b, c]) fs.symlinkSync(ws, link, "junction");
+  const read = fs.readlinkSync;
+  t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) => {
+    if (p === a) return "..\\second";
+    if (p === b) return "\\\\server\\share";
+    if (p === c) throw Object.assign(new Error("unreadable"), { code: "EINVAL" });
+    return read(p);
+  });
+  const calls = noServer(t);
+  assert.throws(() => tools.resolve("sub/first/x.txt"), /Network paths/);
+  assert.throws(() => tools.resolve("third/x.txt"), /Network paths/);
+  assert.equal(calls.mock.callCount(), 0);
+  assert.equal(tools.resolve("sub/x.txt").inside, true);
+});
+
+test("resolve keeps a docs folder linked to a share and links into a configured share", { skip: process.platform !== "win32" }, t => {
+  const ws = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-links-")));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const tools = pathTools(ws);
+  const docs = path.join(ws, "docs"), into = path.join(ws, "into"), other = path.join(ws, "other");
+  for (const link of [docs, into, other]) fs.symlinkSync(ws, link, "junction");
+  const share = "\\\\server\\share";
+  tools.referenceFolders = () => [docs, share + "\\skills"];
+  const read = fs.readlinkSync;
+  t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) =>
+    p === docs ? share + "\\docs" : p === into ? share + "\\skills\\a" : p === other ? share + "\\elsewhere" : read(p));
+  const lstat = fs.lstatSync, real = fs.realpathSync.native;
+  const unc = (/** @type {string} */ p) => /^[\\/]{2}/.test(p);
+  t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => unc(p) ? undefined : lstat(p, o));
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => unc(p) ? p
+    : within(p, docs) ? share + "\\docs" + p.slice(docs.length) : within(p, into) ? share + "\\skills\\a" + p.slice(into.length) : real(p));
+  const doc = tools.resolve("docs/manual.txt");
+  assert.equal(doc.inside, false);
+  assert.equal(tools.inReferenceFolder(doc.full), true);
+  assert.equal(tools.resolve("into/skill.md").inside, false);
+  assert.throws(() => tools.resolve("other/x.txt"), /Network paths/);
+});
+
+test("resolve refuses a link to a mapped drive's network path but keeps that drive's own paths", { skip: process.platform !== "win32" }, t => {
+  const ws = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-links-")));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const tools = pathTools(ws);
+  const data = path.join(ws, "data");
+  fs.symlinkSync(ws, data, "junction");
+  const read = fs.readlinkSync;
+  t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) => p === data ? "Q:\\data" : read(p));
+  const lstat = fs.lstatSync, real = fs.realpathSync.native;
+  const mapped = (/** @type {string} */ p) => /^q:/i.test(p);
+  t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => mapped(p) ? undefined : lstat(p, o));
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => mapped(p) ? "\\\\server\\share" + p.slice(2)
+    : within(p, data) ? "\\\\server\\share\\data" + p.slice(data.length) : real(p));
+  assert.equal(tools.resolve("Q:\\specs\\a.txt").inside, false);
+  assert.throws(() => tools.resolve("data/a.txt"), /Network paths/);
+});
+
+test("resolve reads Windows' namespace prefixes in a link's target: NT network paths refused, local drives and volumes kept", { skip: process.platform !== "win32" }, t => {
+  const ws = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-links-")));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const tools = pathTools(ws);
+  fs.mkdirSync(path.join(ws, "sub"));
+  // What each link's reparse data could say. The junctions themselves lead back into the workspace.
+  /** @type {Record<string, string>} */
+  const said = {
+    "nt-unc": "\\??\\UNC\\server\\share", "long-unc": "\\\\?\\UNC\\server\\share", "device-unc": "\\\\.\\UNC\\server\\share",
+    "redirector": "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share",
+    "long-local": "\\\\?\\" + path.join(ws, "sub"), "nt-local": "\\??\\" + path.join(ws, "sub"),
+    "volume": "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\",
+  };
+  for (const name of Object.keys(said)) fs.symlinkSync(ws, path.join(ws, name), "junction");
+  const read = fs.readlinkSync;
+  t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) => said[path.relative(ws, p)] ?? read(p));
+  const calls = noServer(t);
+  for (const name of ["nt-unc", "long-unc", "device-unc", "redirector"]) assert.throws(() => tools.resolve(name + "/x.txt"), /Network paths/, name);
+  assert.equal(calls.mock.callCount(), 0, "refused before anything follows a link");
+  for (const name of ["long-local", "nt-local", "volume"]) assert.equal(tools.resolve(name + "/x.txt").inside, true, name);
 });

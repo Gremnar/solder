@@ -80,13 +80,16 @@ const load = /** @type {any} */ (Module)._load;
   return request === "vscode" ? vscodeStub : load.call(this, request, ...rest);
 };
 const { WorkspaceTools, ToolError, planEdit, parseStatus, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, runGit } = require("../src/tools.js");
-const { RESULTS } = require("../src/prompt.js");
+const { RESULTS, TEXTS } = require("../src/prompt.js");
 const NUL = String.fromCharCode(0);
+
+/** Short diagnostics waits: the stand-ins report within 10 ms. Tests about the waits themselves use the real ones. */
+const QUICK = { edit: 100, short: 100, problems: 100, cold: 100, unknown: 100, settle: 20 };
 
 /** A workspace in a new folder, with no documents open. */
 function workspace(/** @type {string} */ name) {
   const top = fs.mkdtempSync(path.join(os.tmpdir(), `solder-${name}-`));
-  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }));
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }), { waits: QUICK });
   tools.roots = () => [top];
   /** @type {any} */ (tools)._pruned = Date.now(); // no pruning timer left running
   docs.length = 0;
@@ -1276,6 +1279,327 @@ test("closed legacy writes refuse an intervening save or newly opened editor", a
       if (open) assert.equal(docs[0].text, "unsaved");
     } finally { done(); }
   }
+});
+
+/** An open document VS Code holds in a legacy encoding. Its save writes what that encoding keeps, "?" for the rest,
+ * as VS Code's own encoder does. @param {string} full @param {string} [encoding] @param {string} [text] */
+function openLegacy(full, encoding = "windows1252", text = undefined) {
+  const { encodeWindows1252 } = require("../src/docs.js");
+  const doc = openDoc(full, text ?? fs.readFileSync(full, "latin1"));
+  Object.assign(doc, {
+    encoding, eol: doc.text.includes("\r\n") ? 2 : 1,
+    async save() {
+      fs.writeFileSync(full, Buffer.concat(Array.from(doc.text, (ch) => encodeWindows1252(ch) ?? Buffer.from("?"))));
+      doc.isDirty = false;
+      return true;
+    },
+  });
+  return doc;
+}
+
+test("an open Windows-1252 document refuses text it can't keep, before anything changes, and keeps what it can", async () => {
+  for (const name of ["write_file", "edit_file"]) {
+    const { top, tools, backups, done } = workspace("legacy-open");
+    try {
+      const full = path.join(top, "single.txt");
+      const original = Buffer.from("caf\xe9\r\n", "latin1");
+      fs.writeFileSync(full, original);
+      const doc = openLegacy(full);
+      const change = (/** @type {string} */ value) => tools.run(name, name === "write_file" ? { path: "single.txt", content: value + "\r\n" }
+        : { path: "single.txt", old_text: doc.text.replace(/\r\n$/, ""), new_text: value }, { chat });
+      // A NUL too, as when the file is closed: Solder would read the file as binary afterwards.
+      for (const value of ["snow \u2603", "nul " + NUL]) {
+        const bad = await change(value);
+        assert.ok(bad.failed && !bad.change && bad.output.includes(RESULTS.legacyEncoding), name + ": " + bad.output);
+        assert.deepEqual(fs.readFileSync(full), original, name);
+        assert.equal(doc.text, "caf\xe9\r\n", name);
+        assert.equal(doc.isDirty, false, name);
+        assert.deepEqual(backups(), [], name);
+      }
+      const good = await change("cr\xe8me \u20ac");
+      assert.ok(good.change && !good.failed && !good.change.uncertain, name + ": " + good.output);
+      assert.deepEqual(fs.readFileSync(full), Buffer.from("cr\xe8me \x80\r\n", "latin1"), name);
+    } finally { done(); }
+  }
+});
+
+test("a file VS Code opens as Windows-1252 though its bytes are plain ASCII is checked by the editor's encoding", async () => {
+  const { top, tools, backups, done } = workspace("legacy-ascii");
+  try {
+    const full = path.join(top, "plain.txt");
+    fs.writeFileSync(full, "plain\n");
+    openLegacy(full, "windows1252");
+    const bad = await tools.run("write_file", { path: "plain.txt", content: "snow \u2603\n" }, { chat });
+    assert.ok(bad.failed && bad.output.includes(RESULTS.legacyEncoding), bad.output);
+    assert.equal(fs.readFileSync(full, "utf8"), "plain\n");
+    assert.deepEqual(backups(), []);
+    // UTF-8 and UTF-16 documents keep any text.
+    for (const encoding of ["utf8", "utf8bom", "utf16le"]) {
+      const doc = docs[0];
+      doc.encoding = encoding;
+      doc.save = async function () { fs.writeFileSync(full, this.text, "utf8"); this.isDirty = false; return true; };
+      const text = `snow \u2603 ${encoding}\n`;
+      const ok = await tools.run("write_file", { path: "plain.txt", content: text }, { chat });
+      assert.ok(ok.change && !ok.failed, encoding + ": " + ok.output);
+      assert.equal(fs.readFileSync(full, "utf8"), text);
+    }
+  } finally { done(); }
+});
+
+test("a save in a legacy encoding that changed the text is reported as one to check, with its backup kept", async () => {
+  const api = /** @type {any} */ (vscodeStub.workspace);
+  for (const name of ["write_file", "edit_file"]) {
+    const { top, tools, backups, done } = workspace("legacy-verify");
+    // Another legacy encoding, whose text VS Code reads back through its own decoder.
+    api.decode = async (/** @type {Uint8Array} */ bytes, /** @type {any} */ options) => {
+      assert.equal(options.encoding, "windows1250");
+      return Buffer.from(bytes).toString("latin1");
+    };
+    try {
+      const full = path.join(top, "other.txt");
+      fs.writeFileSync(full, "abc\r\n");
+      const doc = openLegacy(full, "windows1250");
+      const result = await tools.run(name, name === "write_file" ? { path: "other.txt", content: "snow \u2603\r\n" }
+        : { path: "other.txt", old_text: "abc", new_text: "snow \u2603" }, { chat });
+      assert.ok(result.failed && result.change?.uncertain && result.output.includes(TEXTS.recovered), name + ": " + result.output);
+      assert.equal(fs.readFileSync(full, "latin1"), "snow ?\r\n");
+      assert.equal(backups().length, 1, name);
+      // A save that kept every character, with the document's own line endings, is a plain success.
+      doc.text = fs.readFileSync(full, "latin1");
+      const fine = await tools.run(name, name === "write_file" ? { path: "other.txt", content: "fine\n" }
+        : { path: "other.txt", old_text: "snow ?", new_text: "fine" }, { chat });
+      assert.ok(fine.change && !fine.failed && !fine.change.uncertain, name + ": " + fine.output);
+    } finally { delete api.decode; done(); }
+  }
+});
+
+test("a lossy legacy save is one to check even when its bytes are the old ones, or when typing came during it", async () => {
+  const api = /** @type {any} */ (vscodeStub.workspace);
+  for (const typing of [false, true]) {
+    for (const name of ["write_file", "edit_file"]) {
+      const { top, tools, backups, done } = workspace("legacy-same");
+      api.decode = async (/** @type {Uint8Array} */ bytes) => Buffer.from(bytes).toString("latin1");
+      try {
+        const full = path.join(top, "same.txt");
+        fs.writeFileSync(full, "snow ?\r\n");
+        const doc = openLegacy(full, "windows1250");
+        if (typing) {
+          // Someone types while VS Code saves: the editor is newer than the disk afterwards.
+          const save = doc.save;
+          doc.save = async function () { await save.call(this); this.text += "typed"; this.isDirty = true; return true; };
+        }
+        const result = await tools.run(name, name === "write_file" ? { path: "same.txt", content: "snow \u2603\r\n" }
+          : { path: "same.txt", old_text: "snow ?", new_text: "snow \u2603" }, { chat });
+        const what = `${name}${typing ? " with typing" : ""}: ${result.output}`;
+        assert.ok(result.failed && result.change?.uncertain && result.output.includes(TEXTS.recovered), what);
+        assert.equal(fs.readFileSync(full, "latin1"), "snow ?\r\n", what);
+        assert.equal(backups().length, 1, what);
+      } finally { delete api.decode; done(); }
+    }
+  }
+});
+
+test("an open legacy document with characters outside ASCII is compared with the disk in its own encoding", async () => {
+  const api = /** @type {any} */ (vscodeStub.workspace);
+  // Enough of Windows-1250 for this file: its s with an acute accent is 0x9c, read by Solder's own decoder as another letter.
+  const CP = new Map([["\u015b", 0x9c]]);
+  for (const name of ["write_file", "edit_file"]) {
+    const { top, tools, done } = workspace("legacy-1250");
+    api.decode = async (/** @type {Uint8Array} */ bytes, /** @type {any} */ options) => {
+      assert.equal(options.encoding, "windows1250");
+      return Array.from(bytes, (b) => [...CP].find(([, v]) => v === b)?.[0] ?? String.fromCharCode(b)).join("");
+    };
+    try {
+      const full = path.join(top, "polish.txt");
+      fs.writeFileSync(full, Buffer.from([0x9c, 0x0d, 0x0a]));
+      const doc = openLegacy(full, "windows1250", "\u015b\r\n");
+      doc.save = async function () {
+        fs.writeFileSync(full, Buffer.from(Array.from(this.text, (ch) => CP.get(ch) ?? (ch.charCodeAt(0) < 0x80 ? ch.charCodeAt(0) : 0x3f))));
+        this.isDirty = false;
+        return true;
+      };
+      const result = await tools.run(name, name === "write_file" ? { path: "polish.txt", content: "\u015b\u015b\r\n" }
+        : { path: "polish.txt", old_text: "\u015b", new_text: "\u015b\u015b" }, { chat });
+      assert.ok(result.change && !result.failed && !result.change.uncertain, name + ": " + result.output);
+      assert.deepEqual(fs.readFileSync(full), Buffer.from([0x9c, 0x9c, 0x0d, 0x0a]), name);
+    } finally { delete api.decode; done(); }
+  }
+});
+
+test("the JavaScript search and find_files skip files reached through a link that leaves the folder", async (t) => {
+  const { top, tools, done } = workspace("search-links");
+  const api = /** @type {any} */ (vscodeStub.workspace), { findFiles } = api;
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "solder-search-outside-"));
+  try {
+    fs.writeFileSync(path.join(outside, "secret.txt"), "needle outside\n");
+    fs.writeFileSync(path.join(top, "mine.txt"), "needle inside\n");
+    fs.writeFileSync(path.join(top, "alias.txt"), "needle alias\n");
+    fs.symlinkSync(outside, path.join(top, "linked"), "junction");
+    // VS Code's file search follows links. A file link is a directory entry Windows won't let a test make: stood in for.
+    api.findFiles = async () => ["mine.txt", "alias.txt", "linked/secret.txt"].map((name) => ({ fsPath: path.join(top, name), scheme: "file" }));
+    const readdir = fs.readdirSync, real = fs.realpathSync.native;
+    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+      const list = readdir(dir, options);
+      return options?.withFileTypes && dir === top
+        ? list.map((/** @type {any} */ entry) => entry.name === "alias.txt" ? Object.assign(Object.create(entry), { isSymbolicLink: () => true, isFile: () => false }) : entry)
+        : list;
+    });
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
+    /** @type {any} */ (tools)._rg = null;
+    const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
+    assert.match(result.output, /needle inside/);
+    assert.doesNotMatch(result.output, /needle (outside|alias)/);
+    const found = await tools.run("find_files", { glob: "*.txt" }, { chat });
+    assert.match(found.output, /mine\.txt/);
+    assert.doesNotMatch(found.output, /alias|secret/);
+  } finally { api.findFiles = findFiles; fs.rmSync(outside, { recursive: true, force: true }); done(); }
+});
+
+test("the JavaScript search checks every file's real path in a folder it can't list", async (t) => {
+  const { top, tools, done } = workspace("search-unlisted");
+  const api = /** @type {any} */ (vscodeStub.workspace), { findFiles } = api;
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "solder-search-unlisted-"));
+  try {
+    fs.writeFileSync(path.join(outside, "secret.txt"), "needle outside\n");
+    fs.writeFileSync(path.join(top, "mine.txt"), "needle inside\n");
+    fs.writeFileSync(path.join(top, "alias.txt"), "needle alias\n");
+    api.findFiles = async () => ["mine.txt", "alias.txt"].map((name) => ({ fsPath: path.join(top, name), scheme: "file" }));
+    // A folder whose entries can't be listed (it can still be passed through): which of them are links is unknown.
+    const readdir = fs.readdirSync, real = fs.realpathSync.native;
+    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+      if (options?.withFileTypes && dir === top) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return readdir(dir, options);
+    });
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
+    /** @type {any} */ (tools)._rg = null;
+    const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
+    assert.match(result.output, /needle inside/);
+    assert.doesNotMatch(result.output, /needle (outside|alias)/);
+  } finally { api.findFiles = findFiles; fs.rmSync(outside, { recursive: true, force: true }); done(); }
+});
+
+test("problems with no path reports only the workspace's files", async (t) => {
+  const { top, tools, done } = workspace("problems-scope");
+  const api = /** @type {any} */ (vscodeStub.languages), { getDiagnostics } = api;
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "solder-problems-outside-"));
+  try {
+    fs.symlinkSync(outside, path.join(top, "linked"), "junction");
+    const at = (/** @type {string} */ full, /** @type {string} */ message) => [{ fsPath: full, scheme: "file" },
+      [{ severity: 0, message, range: { start: { line: 0, character: 0 } } }]];
+    api.getDiagnostics = () => [at(path.join(top, "mine.ts"), "inside problem"), at(path.join(top, "more.ts"), "inside problem"),
+      at(path.join(outside, "private.ts"), "outside problem"),
+      at(path.join(top, "linked", "other.ts"), "linked problem"), at("\\\\server\\share\\remote.ts", "remote problem")];
+    for (const name of ["mine.ts", "more.ts"]) fs.writeFileSync(path.join(top, name), "");
+    // A file outside the workspace as written is left out before anything about it is looked up.
+    const looked = /** @type {string[]} */ ([]);
+    const lstat = fs.lstatSync, real = fs.realpathSync.native, stat = fs.statSync;
+    t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => (looked.push(String(p)), lstat(p, o)));
+    t.mock.method(fs, "statSync", (/** @type {string} */ p, /** @type {any} */ o) => (looked.push(String(p)), stat(p, o)));
+    const reals = /** @type {string[]} */ ([]);
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => (looked.push(String(p)), reals.push(String(p).toLowerCase()), real(p)));
+    const result = await tools.run("problems", {}, { chat });
+    assert.match(result.output, /mine\.ts:1:1 error: inside problem/);
+    assert.doesNotMatch(result.output, /outside problem|linked problem|remote problem|private\.ts/);
+    // (The link inside it is followed to where it leads, as it must be: only the files outside as written are left alone.)
+    const leftAlone = path.join(outside, "private.ts").toLowerCase();
+    assert.deepEqual(looked.filter((p) => p.toLowerCase() === leftAlone || /^[\\/]{2}/.test(p)), []);
+    // The workspace's own real path is looked up once for all its files.
+    assert.equal(reals.filter((p) => p === top.toLowerCase()).length, 1);
+  } finally { api.getDiagnostics = getDiagnostics; fs.rmSync(outside, { recursive: true, force: true }); done(); }
+});
+
+/** 200 problems in files six folders down, in four folders side by side. @param {string} top */
+function deepProblems(top) {
+  const files = Array.from({ length: 200 }, (_, i) => path.join(top, "a", "b", "c", "d", `e${i % 4}`, `file${i}.ts`));
+  for (const file of files) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, ""); }
+  return { files, list: () => files.map((full) => [{ fsPath: full, scheme: "file" }, [{ severity: 0, message: "m", range: { start: { line: 0, character: 0 } } }]]) };
+}
+
+test("problems with no path walks each folder's links once for all its files", async (t) => {
+  const { top, tools, done } = workspace("problems-walk");
+  const api = /** @type {any} */ (vscodeStub.languages), { getDiagnostics } = api;
+  try {
+    const { list } = deepProblems(top);
+    api.getDiagnostics = list;
+    const calls = { lstat: 0, readdir: 0 };
+    const lstat = fs.lstatSync, readdir = fs.readdirSync;
+    t.mock.method(fs, "lstatSync", (/** @type {any[]} */ ...a) => (calls.lstat++, lstat(...a)));
+    t.mock.method(fs, "readdirSync", (/** @type {any[]} */ ...a) => (calls.readdir++, readdir(...a)));
+    const result = await tools.run("problems", {}, { chat });
+    assert.match(result.summary, /200 errors/);
+    // Eight folders below the workspace (a, b, c, d and e0 to e3), each looked at once, and the four that hold files
+    // listed once to tell which of their files are links: not six looks for every file.
+    assert.ok(calls.lstat <= 8 && calls.readdir <= 4, JSON.stringify(calls));
+    // Nothing is kept for the next call: it walks again.
+    calls.lstat = 0;
+    await tools.run("problems", {}, { chat });
+    assert.equal(calls.lstat, 8);
+  } finally { api.getDiagnostics = getDiagnostics; done(); }
+});
+
+test("problems with no path refuses every file below a folder whose walk refused, in that call", { skip: process.platform !== "win32" }, async (t) => {
+  const { top, tools, done } = workspace("problems-link");
+  const api = /** @type {any} */ (vscodeStub.languages), { getDiagnostics } = api;
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "solder-problems-elsewhere-"));
+  try {
+    const { files, list } = deepProblems(top);
+    // e0 becomes a link whose text says a share, and e1 a folder that can't be looked at. In e2, file2.ts is a file link
+    // to a share: a directory entry Windows won't let a test make, so its folder's listing and its own entry stand in.
+    const e0 = path.dirname(files[0]), e1 = path.dirname(files[1]), e2 = path.dirname(files[2]);
+    fs.cpSync(e0, elsewhere, { recursive: true });
+    fs.rmSync(e0, { recursive: true, force: true });
+    fs.symlinkSync(elsewhere, e0, "junction");
+    api.getDiagnostics = list;
+    const reads = /** @type {string[]} */ ([]), looks = /** @type {string[]} */ ([]);
+    const read = fs.readlinkSync, lstat = fs.lstatSync, real = fs.realpathSync.native, readdir = fs.readdirSync;
+    t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) => (reads.push(p), p === e0 ? "\\\\server\\share\\tests"
+      : p === files[2] ? "\\\\server\\share\\x.ts" : read(p)));
+    t.mock.method(fs, "lstatSync", (/** @type {string} */ p, /** @type {any} */ o) => {
+      looks.push(p);
+      if (p === e1) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      if (p === files[2]) return { isSymbolicLink: () => true };
+      return /^[\\/]{2}/.test(p) ? undefined : lstat(p, o);
+    });
+    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+      const entries = readdir(dir, options);
+      return options?.withFileTypes && dir === e2 ? entries.map((/** @type {any} */ entry) => entry.name === "file2.ts"
+        ? Object.assign(Object.create(entry), { isSymbolicLink: () => true, isFile: () => false }) : entry) : entries;
+    });
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => /^[\\/]{2}/.test(p) ? p : real(p));
+    const result = await tools.run("problems", {}, { chat });
+    // Only e2's and e3's files but the file link: 99 of them, none from the link or the folder that couldn't be looked at.
+    assert.match(result.summary, /99 errors/);
+    assert.doesNotMatch(result.output, /\/e[01]\/|file2\.ts/);
+    assert.deepEqual(reads, [e0, files[2]], "each link is read once");
+    assert.equal(looks.filter((p) => p === e1).length, 1, "the folder is looked at once");
+    // Other callers keep their own walk: a folder that can't be looked at isn't a link to them.
+    assert.equal(tools.resolve(files[1]).inside, true);
+    assert.throws(() => tools.resolve(files[0]), /Network paths/);
+  } finally { api.getDiagnostics = getDiagnostics; fs.rmSync(elsewhere, { recursive: true, force: true }); done(); }
+});
+
+test("git is looked up on the trusted search path when VS Code's Git doesn't say, never in the workspace", async () => {
+  const { top, tools, done } = workspace("git-path");
+  const before = process.env.PATH;
+  try {
+    // A program named git in the workspace, which a bare "git.exe" with "." on the search path would start.
+    const fake = path.join(top, process.platform === "win32" ? "git.exe" : "git");
+    if (process.platform === "win32") fs.copyFileSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "where.exe"), fake);
+    else fs.writeFileSync(fake, "#!/bin/sh\necho fake\nexit 3\n", { mode: 0o755 });
+    process.env.PATH = [".", top].join(path.delimiter);
+    assert.equal(tools.gitPath(), "");
+    const result = await tools.run("changes", {}, { chat, signal: AbortSignal.timeout(15_000) });
+    assert.ok(result.failed && result.output.includes(RESULTS.noGit), result.output);
+    // VS Code's Git is believed only for a whole path: a bare name is looked up as above.
+    const stub = /** @type {any} */ (vscodeStub);
+    for (const [given, expected] of [["git", ""], [".\\git.exe", ""], ["git.exe", ""], [path.join(path.parse(top).root, "Git", "git.exe"), path.join(path.parse(top).root, "Git", "git.exe")]]) {
+      stub.extensions = { getExtension: () => ({ exports: { getAPI: () => ({ git: { path: given } }) } }) };
+      try { assert.equal(tools.gitPath(), expected, given); } finally { delete stub.extensions; }
+    }
+    process.env.PATH = [".", top, before].join(path.delimiter);
+    const found = tools.gitPath();
+    assert.ok(found === "" || (path.isAbsolute(found) && !found.toLowerCase().startsWith(top.toLowerCase())), found);
+  } finally { process.env.PATH = before; done(); }
 });
 
 test("move refuses a destination junction redirected while preparing the parent", async () => {

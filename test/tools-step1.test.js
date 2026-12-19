@@ -109,14 +109,18 @@ const load = /** @type {any} */ (Module)._load;
 const { WorkspaceTools, positionOf } = require("../src/tools.js");
 const { RESULTS, TOOLS, CONTEXT } = require("../src/prompt.js");
 
-/** A workspace in a new folder, nothing open, and a folder outside it (where pastes are kept). */
-function workspace(/** @type {string} */ name) {
+/** Short diagnostics waits: the stand-ins report within 10 ms. Tests about the waits themselves use the real ones. */
+const QUICK = { edit: 100, short: 100, problems: 100, cold: 100, unknown: 100, settle: 20 };
+
+/** A workspace in a new folder, nothing open, and a folder outside it (where pastes are kept). Its diagnostics waits are
+ * short unless a test about timing asks for the real ones (`{}`). */
+function workspace(/** @type {string} */ name, waits = QUICK) {
   const top = fs.mkdtempSync(path.join(os.tmpdir(), `solder-${name}-`));
   const ws = path.join(top, "ws");
   const outside = path.join(top, "pastes");
   fs.mkdirSync(ws);
   fs.mkdirSync(outside);
-  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }));
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }), { waits });
   tools.roots = () => [ws];
   /** @type {any} */ (tools)._pruned = Date.now(); // no pruning timer left running
   docs.length = 0;
@@ -364,7 +368,8 @@ test("hasGit detects a git repository at or above a workspace folder, and return
 });
 
 test("a reply that edits one file and writes another: neither waits, and the reply's check settles both once, against before the first change", async () => {
-  const { ws, tools, done } = workspace("group");
+  // The real waits: a change that waited for its own check would take seconds, not milliseconds.
+  const { ws, tools, done } = workspace("group", {});
   try {
     const calc = path.join(ws, "calc.ts");
     const tax = path.join(ws, "tax.ts");
@@ -604,4 +609,54 @@ test("SIM-026: symbols references previews scratch/attached/live buffers, labels
     fs.rmSync(outsideDir, { recursive: true, force: true });
     done();
   }
+});
+
+test("the diagnostics waits are the real ones unless a test passes shorter", () => {
+  const store = { globalStorageUri: { fsPath: path.join(os.tmpdir(), "solder-waits-unused") }, subscriptions: [] };
+  assert.deepEqual({ ...new WorkspaceTools(/** @type {any} */ (store)).waits }, { edit: 2500, short: 600, problems: 1500, cold: 4000, unknown: 2000, settle: 250 });
+  const quick = new WorkspaceTools(/** @type {any} */ (store), { waits: { edit: 5 } });
+  assert.deepEqual([quick.waits.edit, quick.waits.cold], [5, 4000]);
+});
+
+test("a problems check that ends at its full wait leaves no settle timer behind", async (t) => {
+  const { ws, tools, done } = workspace("settle");
+  const real = { set: globalThis.setTimeout, clear: globalThis.clearTimeout };
+  /** @type {any[]} */
+  const settles = [];
+  try {
+    const full = path.join(ws, "a.ts");
+    fs.writeFileSync(full, "");
+    /** @type {any} */ (tools).waits = { ...tools.waits, settle: 60_000 };
+    const cleared = new Set();
+    t.mock.method(globalThis, "setTimeout", (/** @type {any} */ fn, /** @type {number} */ ms, /** @type {any[]} */ ...rest) => {
+      const handle = real.set(fn, ms, ...rest);
+      if (ms === 60_000) settles.push(handle);
+      return handle;
+    });
+    t.mock.method(globalThis, "clearTimeout", (/** @type {any} */ handle) => { cleared.add(handle); return real.clear(handle); });
+    // A change heard at once starts the pause to let more come, and the full wait (50 ms) ends first.
+    const heard = tools.diagnosticsFor({ full }, 50, "typescript");
+    report(full, []);
+    assert.equal(await heard, true);
+    assert.equal(settles.length, 1);
+    assert.ok(cleared.has(settles[0]), "the pause's timer is cleared");
+  } finally { for (const handle of settles) real.clear(handle); done(); }
+});
+
+test("problems checks after a save are timed per language for Copy diagnostics: how soon a change came, and how often none did", async () => {
+  const { ws, tools, done } = workspace("timed");
+  try {
+    fs.writeFileSync(path.join(ws, "a.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(ws, "notes.md"), "# notes\n");
+    hooks.onTab = (file) => report(file, []);
+    assert.equal(tools.diagnosticsTimes(), "none yet");
+    const signal = AbortSignal.timeout(10_000);
+    await tools.run("edit_file", { path: "a.ts", old_text: "1", new_text: "2" }, /** @type {any} */ ({ chat, signal }));
+    await tools.forChat().run("write_file", { path: "notes.md", content: "# more\n" }, /** @type {any} */ ({ chat, signal }));
+    await tools.problems({ path: "notes.md" }); // a check that follows no save isn't counted
+    const times = tools.diagnosticsTimes();
+    assert.match(times, /^markdown 1 check, 1 to the full wait \(100 ms\); typescript 1 check, 0 to the full wait \(0 ms\), first change after (\d+) ms on average, \1 ms at most$/, times);
+    assert.ok(Number(/after (\d+) ms/.exec(times)?.[1]) < 100, times);
+    assert.doesNotMatch(times, /a\.ts|notes|[\\/]/, "no file names");
+  } finally { done(); }
 });

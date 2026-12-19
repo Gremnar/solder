@@ -47,11 +47,15 @@ const MANIFESTS = new Map([
   ["node", /^package\.json$/i],
   ["npm", /^(?:package\.json|\.npmrc)$/i],
   ["npx", /^(?:package\.json|\.npmrc)$/i],
-  ["cargo", /^Cargo\.toml$/i],
+  ["cargo", /^(?:Cargo\.toml|build\.rs)$/i],
   ["go", /^go\.(?:mod|work)$/i],
   ["dotnet", /\.(?:sln|slnx|[cfv][sb]proj)$|^(?:global\.json|Directory\.Build\.(?:props|targets))$/i],
-  ["pytest", /^(?:pyproject\.toml|pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],
+  ["pytest", /^(?:pyproject\.toml|\.?pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/i],
 ]);
+/** What pytest reads from a test file's folder and those above it. */
+const PYTEST_FILES = ["conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"];
+/** pytest's common options that take no value, so a word after them can be a target. */
+const FLAGS = /^(?:-[qvxsl]+|--(?:quiet|verbose|exitfirst|showlocals|lf|last-failed|ff|failed-first|sw|stepwise|nf|new-first|no-header|strict-markers|disable-warnings|runxfail))$/;
 /** Common checks that may repeat, by their first argument. */
 const VERBS = new Map([
   ["npm", /^(?:test|t|run|run-script)$/],
@@ -195,6 +199,28 @@ function lookup(name, dirs) {
   return "";
 }
 
+/** A program's name as the refused list says it: on Windows in any case, without .exe or .com. @param {string} file */
+const programName = file => win ? path.basename(file).toLowerCase().replace(/\.(?:exe|com)$/, "") : path.basename(file);
+
+/**
+ * A program found by its bare name as a command finds one: on the trusted search path only, never in the current
+ * folder or a project, a local file that starts without a shell, whose real path is outside the projects too.
+ * "" when there's none. @param {string} name @param {string[]} folders @param {NodeJS.ProcessEnv} [env]
+ */
+function trustedProgram(name, folders, env = process.env) {
+  if (!NAME.test(name) || DEVICE.test(name) || REFUSED.test(programName(name))) return "";
+  const roots = [];
+  for (const folder of folders) {
+    roots.push(folder);
+    try { roots.push(fs.realpathSync.native(folder)); } catch { /* Not there. */ }
+  }
+  const found = lookup(win && !/\.(?:exe|com)$/i.test(name) ? name + ".exe" : name, trustedPath(env, roots));
+  try {
+    const real = found && fileStamp(found)[0];
+    return real && !REFUSED.test(programName(real)) && !roots.some(folder => under(real, folder)) ? found : "";
+  } catch { return ""; }
+}
+
 /** On Windows only .exe and .com start without a shell. @param {string} file */
 function direct(file) {
   return !win || /\.(?:exe|com)$/i.test(file) ? file : [".com", ".exe"].map(ext => file + ext).find(f => fs.existsSync(f)) || "";
@@ -219,6 +245,18 @@ function npmCheck(folder, list) {
   } catch { return false; }
 }
 
+/** Where a folder really is, links followed, even before it's made: its nearest existing folder's real path and the
+ * rest. @param {string} folder */
+function nearestReal(folder) {
+  const rest = [];
+  for (let at = folder; ; at = path.dirname(at)) {
+    try { return path.join(fs.realpathSync.native(at), ...rest.reverse()); } catch (error) {
+      if (/** @type {any} */ (error).code !== "ENOENT" || path.dirname(at) === at) throw error;
+    }
+    rest.push(path.basename(at));
+  }
+}
+
 /** @param {NodeJS.ProcessEnv} env @param {string[]} dirs @param {string[]} roots */
 function childEnv(env, dirs, roots) {
   /** @type {Record<string, string>} */
@@ -229,7 +267,11 @@ function childEnv(env, dirs, roots) {
   }
   for (const name of HOMES) {
     const value = read(env, name);
-    if (typeof value === "string" && localPath(value) && !roots.some(folder => under(value, folder))) out[name] = value;
+    if (typeof value !== "string" || !localPath(value)) continue;
+    try {
+      const real = nearestReal(value);
+      if (localPath(real) && !roots.some(folder => under(value, folder) || under(real, folder))) out[name] = value;
+    } catch { /* No verified local toolchain home. */ }
   }
   // Always set, even when empty: Windows gives a child without one this session's whole search path.
   out[win ? "Path" : "PATH"] = dirs.join(path.delimiter);
@@ -286,8 +328,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       : validCommand({ program: args.program, args: [] }) ? "other" : "program");
   }
   if (!binding || typeof binding !== "string" || typeof dirty !== "function" || !Array.isArray(folders)) return refuse();
-  const base = path.basename(args.program);
-  const tool = win ? base.toLowerCase().replace(/\.(?:exe|com)$/, "") : base;
+  const tool = programName(args.program);
   // No other folder or path would make these run, so they are said before anything is looked up.
   if (REFUSED.test(tool)) return refuse("unsupported");
   if (batch) return refuse("batch");
@@ -330,6 +371,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     }
     if (!program) return refuse();
     const runtime = [program, ...lead].map(fileStamp);
+    if (REFUSED.test(programName(runtime[0][0]))) return refuse("unsupported");
     problem = "program";
     // A name finds only programs outside the projects. A path below the run folder stays inside the working folder.
     if (named ? !fixed && !under(runtime[0][0], root) : runtime.some(r => roots.some(folder => under(r[0], folder)))) return refuse();
@@ -342,6 +384,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const files = new Map();
     // A saved file in the working folder that the command names. The process reads the copy on disk, so unsaved
     // edits stop the run.
+    let listed = true;
     const saved = (/** @type {string} */ text) => {
       if (!text || text.length > 1024 || /^-|[*?"<>|]/.test(text)
         || (win && text.replace(/^[a-z]:(?=[\\/])/i, "").includes(":"))) return false;
@@ -350,11 +393,14 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       let stat;
       try { stat = under(file, root) ? fs.statSync(file, { bigint: true }) : undefined; } catch { /* Not a file. */ }
       if (!stat?.isFile()) return false;
-      if (dirty(file) || dirty(fs.realpathSync.native(file))) {
+      const real = fs.realpathSync.native(file);
+      if (!under(real, root)) return listed = false;
+      if (dirty(file) || dirty(real)) {
         problem = "unsaved";
         throw new Error("Unsaved");
       }
-      if (!files.has(file)) files.set(file, stat.size > MAX_HASHED ? [stat.size, stat.mtimeNs, stat.ino].join() : hash(fs.readFileSync(file)));
+      if (!files.has(file)) files.set(file, JSON.stringify([real,
+        stat.size > MAX_HASHED ? [stat.size, stat.mtimeNs, stat.ino].join() : hash(fs.readFileSync(real))]));
       return true;
     };
     saved(program);
@@ -365,15 +411,62 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     });
     const kind = RUNNER.test(tool) && list[0] === "-m" && /^(?:pytest|unittest)$/.test(list[1]) ? "pytest" : tool;
     const manifests = MANIFESTS.get(kind);
-    let listed = true;
-    for (let up = 0, dir = run, budget = 4096; manifests && listed && up <= parts.length; up++, dir = path.dirname(dir)) {
+    // A missing optional file contributes nothing until created. An unreadable or dangling link cannot repeat.
+    const optional = (/** @type {string} */ file) => {
+      if (fs.lstatSync(file, { throwIfNoEntry: false }) && !saved(file)) listed = false;
+    };
+    // A path that leads out of the working folder, as written or once its links are followed.
+    const leaves = (/** @type {string} */ text) => {
+      const file = path.resolve(run, text.split("::", 1)[0]);
+      if (!under(file, root)) return true;
+      try { return !!fs.statSync(file, { throwIfNoEntry: false }) && !under(fs.realpathSync.native(file), root); } catch { return false; }
+    };
+    // Every manifest is stamped even once the command can't repeat: the approval card's plan must still match at the
+    // start. Only a folder too big to list ends the walk.
+    for (let up = 0, dir = run, budget = 4096; manifests && budget >= 0 && up <= parts.length; up++, dir = path.dirname(dir)) {
       const entries = fs.opendirSync(dir);
       try {
-        for (let entry; listed && (entry = entries.readSync());) {
+        for (let entry; budget >= 0 && (entry = entries.readSync());) {
           if (!budget--) listed = false;
-          else if (entry.isFile() && manifests.test(entry.name)) saved(path.join(dir, entry.name));
+          else if (manifests.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
         }
       } finally { entries.closeSync(); }
+      if (kind === "cargo") {
+        optional(path.join(dir, ".cargo", "config.toml"));
+        optional(path.join(dir, ".cargo", "config"));
+      }
+    }
+    if (kind === "pytest") {
+      // A run repeats only when it names its test files: a folder, or no target at all, collects files nothing stamps,
+      // and an option's path outside the working folder can load anything. A word after an option that may take a
+      // value is no target of its own. As with the manifests, a target that can't repeat doesn't end the stamping.
+      const seen = new Set();
+      const words = RUNNER.test(tool) ? list.slice(2) : list;
+      let named = false;
+      for (const [at, arg] of words.entries()) {
+        const option = /^--?[^=]+=(.*)$/s.exec(arg);
+        if (option && leaves(option[1])) listed = false;
+        if (arg.startsWith("-")) continue;
+        const valued = at > 0 && /^-[^=]*$/.test(words[at - 1]) && !FLAGS.test(words[at - 1]);
+        const target = path.resolve(run, arg.split("::", 1)[0]);
+        if (!under(target, root)) { listed = false; continue; }
+        const stat = fs.statSync(target, { throwIfNoEntry: false });
+        if (!stat) continue;
+        const real = fs.realpathSync.native(target);
+        if (!under(real, root)) { listed = false; continue; }
+        if (!stat.isFile()) listed = false;
+        else if (!saved(target)) listed = false;
+        else if (!valued) named = true;
+        for (const name of [target, real]) {
+          let dir = stat.isDirectory() ? name : path.dirname(name);
+          while (path.relative(root, dir) && !seen.has(dir)) {
+            seen.add(dir);
+            for (const file of PYTEST_FILES) optional(path.join(dir, file));
+            dir = path.dirname(dir);
+          }
+        }
+      }
+      if (!named) listed = false;
     }
 
     let repeatable = false;
@@ -470,14 +563,16 @@ function killTree(child, gone) {
  * One non-interactive child with no input and the plan's environment, never this session's. Output is read to the
  * end, a stop, the time limit (ten minutes at most) or 2 MiB, whichever comes first. A number for code means the
  * command itself exited and issue is empty. Otherwise code is null and issue says why: start, stopped, timeout,
- * limit, capture or interrupted. A stop is never a success.
+ * limit, capture or interrupted. A stop is never a success. Output is read as UTF-8: bytes that aren't, a legacy
+ * tool's say, become replacement marks, and lossy is then true. No other encoding is guessed.
  * @param {NonNullable<ReturnType<typeof commandPlan>>} plan @param {AbortSignal} signal
  * @param {number} [timeoutMs]
- * @returns {Promise<{code:number|null, issue:string, excerpt:string, clipped:boolean}>}
+ * @returns {Promise<{code:number|null, issue:string, excerpt:string, clipped:boolean, lossy?:true}>}
  */
 function executeCommand(plan, signal, timeoutMs = DEADLINE) {
+  let lossy = false;
   const report = (/** @type {number|null} */ code, /** @type {string} */ issue, text = "") =>
-    ({ code: issue ? null : code, issue, ...excerptOf(text, !issue && !!code) });
+    ({ code: issue ? null : code, issue, ...excerptOf(text, !issue && !!code), ...(lossy ? { lossy: true } : {}) });
   if (signal.aborted) return Promise.resolve(report(null, "stopped"));
   return new Promise(resolve => {
     /** @type {ReturnType<typeof spawn>} */
@@ -498,8 +593,25 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
     let settle;
     /** @type {string[]} */
     const text = [];
+    /** Each stream's decoder for the text, and a strict one that only tells whether the bytes were UTF-8. */
+    const streams = [child.stdout, child.stderr].map(stream => ({ stream, text: new StringDecoder("utf8"),
+      strict: new TextDecoder("utf-8", { fatal: true }), open: true }));
+    const strictly = (/** @type {typeof streams[number]} */ s, /** @type {Buffer | undefined} */ buffer = undefined) => {
+      if (lossy) return;
+      try { buffer ? s.strict.decode(buffer, { stream: true }) : s.strict.decode(); } catch { lossy = true; }
+    };
+    // A sequence left incomplete at the end of a stream is its last bytes: kept, as a replacement mark. A stop or
+    // the size limit cut it, which is said already.
+    const flush = (/** @type {typeof streams[number]} */ s) => {
+      if (!s.open) return;
+      s.open = false;
+      if (reason) return;
+      text.push(s.text.end());
+      strictly(s);
+    };
     const finish = () => {
       if (done) return;
+      for (const s of streams) flush(s);
       done = true;
       clearTimeout(timer);
       clearTimeout(settle);
@@ -519,15 +631,18 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
     const abort = () => stop("stopped");
     const timer = setTimeout(() => stop("timeout"), timeoutMs > 0 && timeoutMs < DEADLINE ? timeoutMs : DEADLINE);
     signal.addEventListener("abort", abort, { once: true });
-    for (const stream of [child.stdout, child.stderr]) {
-      const decoder = new StringDecoder("utf8");
-      stream?.on("data", (/** @type {Buffer} */ buffer) => {
+    for (const s of streams) {
+      s.stream?.on("data", (/** @type {Buffer} */ buffer) => {
         if (done || reason) return;
         size += buffer.length;
         if (size > MAX_BYTES) stop("limit");
-        else text.push(decoder.write(buffer));
+        else {
+          text.push(s.text.write(buffer));
+          strictly(s, buffer);
+        }
       });
-      stream?.on("error", () => stop("capture"));
+      s.stream?.on("end", () => { if (!done) flush(s); });
+      s.stream?.on("error", () => stop("capture"));
     }
     child.once("error", () => {
       // No running child to wait for on a failed start. Later errors come from stopping one that has gone.
@@ -557,4 +672,4 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
   });
 }
 
-module.exports = { validCommand, commandPlan, executeCommand };
+module.exports = { validCommand, commandPlan, executeCommand, trustedProgram };

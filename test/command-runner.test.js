@@ -687,3 +687,199 @@ test("A refusal gives its reason once in one word, and a plan gives none", t => 
   assert.equal(commandPlan(context, run("tool-not-here"), /** @type {any} */ ("not a function")), null);
   assert.equal(commandPlan(context, run("tool-not-here"), () => { throw new Error("reporter"); }), null);
 });
+
+test("Run stamps include Cargo configuration and build scripts from the run folder through the root", t => {
+  const { root, tools, context } = fixture(t, { "crate/Cargo.toml": "" });
+  placeholder(tools, "cargo");
+  const plan = () => commandPlan(context, { program: "cargo", args: ["test"], cwd: "crate" });
+  for (const name of [".cargo/config.toml", "crate/.cargo/config", "build.rs", "crate/build.rs"]) {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    for (const value of ["first", "other"]) {
+      const before = plan();
+      assert.ok(before?.repeatable);
+      fs.writeFileSync(file, value);
+      assert.notEqual(plan()?.stamp, before.stamp, name);
+    }
+  }
+});
+
+test("Run stamps include conftest along each named pytest file, node and folder", t => {
+  const { root, tools, context } = fixture(t, { "pytest.ini": "", "a/b/test_x.py": "", "c/test_y.py": "", "d/test_z.py": "" });
+  placeholder(tools, "python");
+  const plan = () => commandPlan(context, { program: "python", args: ["-m", "pytest", "-q", "a/b/test_x.py::test_x", "c", "d/test_z.py"] });
+  for (const name of ["a", "a/b", "c", "d"]) {
+    for (const value of ["first", "other"]) {
+      // The folder collects files nothing stamps, so the run can't repeat, but its card's plan must still match at the start.
+      const before = plan();
+      assert.equal(before?.repeatable, false);
+      fs.writeFileSync(path.join(root, name, "conftest.py"), value);
+      assert.notEqual(plan()?.stamp, before.stamp, name);
+    }
+  }
+});
+
+test("Run repeats pytest only for named test files, with the config files on their way stamped", t => {
+  const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/sub/test_a.py": "", "tests/test_b.py": "" });
+  placeholder(tools, "python");
+  placeholder(tools, "pytest");
+  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
+  const plan = (/** @type {string[]} */ args, program = "python") =>
+    commandPlan(context, { program, args: program === "python" ? ["-m", "pytest", ...args] : args });
+  // No target or a folder collects files nothing stamps. A path an option may take isn't a target, and one outside
+  // the working folder can load anything.
+  for (const args of [[], ["-q"], ["tests"], ["-q", "tests/sub/test_a.py", "tests"], ["--ignore", "tests/test_b.py"],
+    ["-k", "tests/test_b.py"], ["-c=../evil.ini", "tests/test_b.py"], ["--rootdir=linked", "tests/test_b.py"],
+    ["--confcutdir=" + path.dirname(root), "tests/test_b.py"]]) assert.equal(plan(args)?.repeatable, false, args.join(" "));
+  for (const args of [["tests/test_b.py"], ["-q", "tests/test_b.py"], ["-x", "-k", "fast", "tests/test_b.py::test_b"],
+    ["--tb=short", "-W=error::DeprecationWarning", "tests/test_b.py"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
+  assert.equal(plan(["tests/test_b.py"], "pytest")?.repeatable, true);
+  assert.equal(plan([], "pytest")?.repeatable, false);
+  // Config files between a named file and the working folder, created or changed, change the stamp.
+  for (const name of ["tests/pytest.ini", "tests/sub/.pytest.ini", "tests/sub/pyproject.toml", "tests/tox.ini", "tests/sub/setup.cfg"]) {
+    for (const value of ["first", "other"]) {
+      const before = plan(["tests/sub/test_a.py"]);
+      assert.equal(before?.repeatable, true, name);
+      fs.writeFileSync(path.join(root, name), value);
+      assert.notEqual(plan(["tests/sub/test_a.py"])?.stamp, before.stamp, name);
+    }
+  }
+});
+
+test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {
+  const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/test_a.py": "" });
+  placeholder(tools, "python");
+  fs.writeFileSync(path.join(tools, "x.py"), "");
+  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
+  for (const first of ["../outside.py", "linked/x.py"]) {
+    const plan = () => commandPlan(context, { program: "python", args: ["-m", "pytest", first, "tests/test_a.py::test_x"] });
+    for (const name of ["tests/conftest.py", "tests/test_a.py"]) {
+      for (const value of ["first", "other"]) {
+        const before = plan();
+        assert.equal(before?.repeatable, false, first);
+        fs.writeFileSync(path.join(root, name), value);
+        assert.notEqual(plan()?.stamp, before.stamp, first + " then " + name);
+      }
+    }
+  }
+});
+
+test("Run follows manifest links for stamps and disables repeats for outside targets", t => {
+  const { root, tools, context } = fixture(t, { "package.json": "{}", "check.js": "" });
+  placeholder(tools, "node");
+  // Simulate the link dirent even where Windows denies creating file symlinks.
+  const open = fs.opendirSync, real = fs.realpathSync.native;
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir) => {
+    const entries = open(dir);
+    return {
+      readSync() {
+        const item = entries.readSync();
+        return item?.name === "package.json" ? { name: item.name, isFile: () => false, isSymbolicLink: () => true } : item;
+      },
+      closeSync: () => entries.closeSync(),
+    };
+  });
+  const plan = () => commandPlan(context, { program: "node", args: ["check.js"] });
+  const before = plan();
+  assert.ok(before?.repeatable);
+  const file = path.join(root, "package.json");
+  fs.writeFileSync(file, "changed");
+  assert.notEqual(plan()?.stamp, before.stamp);
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === file ? path.join(tools, "external") : real(p));
+  assert.equal(plan()?.repeatable, false);
+});
+
+test("Run excludes external scripts reached through junctions and tool homes that lead back inside", t => {
+  const { root, tools, context } = fixture(t, { "package.json": "{}" });
+  placeholder(tools, "node");
+  fs.writeFileSync(path.join(tools, "check.js"), "");
+  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
+  context.env.CARGO_HOME = path.join(tools, "alias");
+  fs.symlinkSync(root, context.env.CARGO_HOME, "junction");
+  const plan = commandPlan(context, { program: "node", args: ["linked/check.js"] });
+  assert.equal(plan?.repeatable, false);
+  assert.equal(plan.env.CARGO_HOME, undefined);
+  // A home not made yet is kept, judged by where its nearest existing folder really is.
+  context.env.CARGO_HOME = path.join(tools, "not made", "cargo");
+  context.env.GOPATH = path.join(tools, "alias", "not made");
+  const later = commandPlan(context, { program: "node", args: ["linked/check.js"] });
+  assert.equal(later?.env.CARGO_HOME, context.env.CARGO_HOME);
+  assert.equal(later.env.GOPATH, undefined);
+});
+
+test("Run checks the refused program name after following an alias", t => {
+  const { tools, context } = fixture(t);
+  const alias = placeholder(tools, "alias"), target = placeholder(tools, "sudo");
+  const real = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === alias ? target : real(p));
+  /** @type {string[]} */
+  const reasons = [];
+  assert.equal(commandPlan(context, { program: "alias", args: [] }, reason => reasons.push(reason)), null);
+  assert.deepEqual(reasons, ["unsupported"]);
+});
+
+test("A trusted program by name is found on the trusted search path only, never in a project or through a link into one", t => {
+  const { trustedProgram } = require("../src/command-runner.js");
+  const root = folder(t, "solder-trusted-root-"), tools = folder(t, "solder-trusted-tools-"), other = folder(t, "solder-trusted-other-");
+  placeholder(root, "tool");
+  const outside = placeholder(tools, "tool");
+  assert.equal(trustedProgram("tool", [root], envWith(".", root, tools)), outside);
+  assert.equal(trustedProgram("tool", [root], envWith(".", root)), "");
+  assert.equal(trustedProgram("tool", [root, tools], envWith(tools)), "", "a further project's folder is a project too");
+  // A search path folder that is a link into the project leads back inside.
+  fs.symlinkSync(root, path.join(other, "linked"), "junction");
+  assert.equal(trustedProgram("tool", [root], envWith(path.join(other, "linked"))), "");
+  for (const name of ["", "../tool", "con", "cmd", "a b"]) assert.equal(trustedProgram(name, [root], envWith(tools)), "", name);
+  // A refused program by any spelling Windows starts it by, or reached through an alias.
+  placeholder(tools, "cmd");
+  if (win) for (const name of ["CMD", "cmd.exe", "Cmd.EXE"]) assert.equal(trustedProgram(name, [root], envWith(tools)), "", name);
+  const alias = placeholder(tools, "alias"), target = placeholder(tools, "sudo"), real = fs.realpathSync.native;
+  assert.equal(trustedProgram("alias", [root], envWith(tools)), alias);
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === alias ? target : real(p));
+  assert.equal(trustedProgram("alias", [root], envWith(tools)), "");
+});
+
+test("Output that isn't UTF-8 keeps its last bytes as a replacement mark and is flagged; split UTF-8 is not", local, async t => {
+  const run = printer(t);
+  // A legacy tool's "café" with no line end: the last byte starts a sequence that never ends.
+  assert.deepEqual(await run(/** @type {any} */ (Buffer.from("caf\xe9", "latin1")), 0), { code: 0, issue: "", excerpt: "caf\ufffd", clipped: false, lossy: true });
+  assert.deepEqual(await run(/** @type {any} */ (Buffer.from("a\xe9b\n", "latin1")), 1), { code: 1, issue: "", excerpt: "a\ufffdb", clipped: false, lossy: true });
+  // A replacement mark the program wrote itself is text, not a loss.
+  assert.deepEqual(await run("already \ufffd here\n", 0), { code: 0, issue: "", excerpt: "already \ufffd here", clipped: false });
+  const { context } = fixture(t, { "split.cjs": 'process.stdout.write(Buffer.from([0x63, 0xc3]));\n'
+    + 'setTimeout(() => process.stderr.write("e\\n"), 30);\nsetTimeout(() => process.stdout.write(Buffer.from([0xa9, 0x0a])), 60);' });
+  const plan = commandPlan(context, { program: "node", args: ["split.cjs"] });
+  assert.ok(plan);
+  assert.deepEqual(await executeCommand(plan, new AbortController().signal), { code: 0, issue: "", excerpt: "ce\n\u00e9", clipped: false });
+});
+
+test("Output at the 2 MiB limit decodes whole, and past it stops without a mark for the cut", local, async t => {
+  const run = printer(t);
+  const limit = 2 * 1024 * 1024;
+  const whole = await run("a".repeat(limit - 2) + "\u00e9", 0);
+  assert.deepEqual([whole.code, whole.issue, whole.lossy, whole.excerpt.endsWith("a\u00e9")], [0, "", undefined, true]);
+  const over = await run("a".repeat(limit - 1) + "\u00e9", 0);
+  assert.deepEqual([over.issue, over.lossy, over.excerpt.includes("\ufffd")], ["limit", undefined, false]);
+});
+
+test("Run still stamps the manifests of a command that can't repeat, so the approval card's plan must still match at the start", t => {
+  const { root, tools, context } = fixture(t, { "package.json": "{}", "crate/Cargo.toml": "" });
+  placeholder(tools, "node");
+  placeholder(tools, "cargo");
+  fs.writeFileSync(path.join(tools, "check.js"), "");
+  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
+  // A named script whose real path leaves the working folder: never repeatable, yet its package.json still counts.
+  const node = () => commandPlan(context, { program: "node", args: ["linked/check.js"] });
+  const before = node();
+  assert.equal(before?.repeatable, false);
+  fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
+  assert.notEqual(node()?.stamp, before.stamp);
+  // A Cargo configuration that is a dangling link makes cargo unrepeatable, and the build script beside it still counts.
+  const cargo = () => commandPlan(context, { program: "cargo", args: ["test"], cwd: "crate" });
+  fs.mkdirSync(path.join(root, "crate", ".cargo"));
+  fs.symlinkSync(path.join(tools, "gone"), path.join(root, "crate", ".cargo", "config.toml"), "junction");
+  const first = cargo();
+  assert.equal(first?.repeatable, false);
+  fs.writeFileSync(path.join(root, "crate", "Cargo.toml"), "[package]\n");
+  assert.notEqual(cargo()?.stamp, first.stamp);
+});
