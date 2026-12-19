@@ -96,6 +96,14 @@ class PreviewHost {
     return this._current?.full || "";
   }
 
+  /** Whether Add preview selection can read this preview: a file's HTML Live Preview with scripts on, whose bridge
+   * answers. SVG, Markdown, a page pinned static, a snippet and Static Preview have none. Kept in the
+   * `solder.previewCanSelect` context key, which shows the editor title's button. */
+  selectable() {
+    const target = this._current;
+    return !!target?.full && !this.visual && target.kind === "html" && target.scripts;
+  }
+
   /** Scripts run only for HTML in a trusted workspace; SVG, Markdown, and untrusted workspaces stay static. @param {"html" | "svg" | "md"} kind */
   _scriptsAllowed(kind) {
     return kind === "html" && !!vscode.workspace.isTrusted;
@@ -119,7 +127,7 @@ class PreviewHost {
    * @returns {Promise<{text: string, current: () => boolean} | null>} */
   async selection() {
     const panel = this._panel, target = this._current;
-    if (!panel?.visible || !target?.full || this.visual || target.kind === "md" || !target.scripts) return null;
+    if (!panel?.visible || !this.selectable()) return null;
     const token = target.token, id = crypto.randomBytes(24).toString("hex");
     const current = () => panel === this._panel && this._current === target && token === target.token;
     return new Promise(resolve => {
@@ -252,6 +260,7 @@ class PreviewHost {
     };
     this._setContext("solder.previewHasFile", true);
     this._setContext("solder.previewCanOpenBrowser", kind !== "md");
+    this._setContext("solder.previewCanSelect", this.selectable());
     this._setContext("solder.previewHasErrors", false);
     this._render(panel, source);
     return { ok: true };
@@ -286,6 +295,7 @@ class PreviewHost {
     this._current = { full: "", shown, dir: "", kind, scripts: allowScripts, roots: [], snippet: text, errors: [], token, cleanTimer: null };
     this._setContext("solder.previewHasFile", false);
     this._setContext("solder.previewCanOpenBrowser", false);
+    this._setContext("solder.previewCanSelect", false);
     this._setContext("solder.previewHasErrors", false);
     this._render(panel, text);
     return true;
@@ -361,6 +371,7 @@ class PreviewHost {
       target.scripts = allowScripts;
       this._panel.webview.options = { enableScripts: allowScripts, localResourceRoots: target.roots.map((d) => vscode.Uri.file(d)) };
     }
+    this._setContext("solder.previewCanSelect", this.selectable());
     this._setContext("solder.previewHasErrors", false);
     this._render(this._panel, source);
     return true;
@@ -433,6 +444,7 @@ class PreviewHost {
       scripts: false, errors: [], token: String(++this._reloadSeq), cleanTimer: null };
     this._setContext("solder.previewHasFile", true);
     this._setContext("solder.previewCanOpenBrowser", false);
+    this._setContext("solder.previewCanSelect", false);
     this._setContext("solder.previewHasErrors", false);
     panel.title = "Static " + this._title();
     visual.open(panel, source);
@@ -473,6 +485,7 @@ class PreviewHost {
       this._current = null;
       this._setContext("solder.previewHasFile", false);
       this._setContext("solder.previewCanOpenBrowser", false);
+      this._setContext("solder.previewCanSelect", false);
       this._setContext("solder.previewHasErrors", false);
       if (was?.full) this._dismissed.add(was.full.toLowerCase());
     });
@@ -572,6 +585,7 @@ class PreviewHost {
     if (panel) {
       this._setContext("solder.previewHasFile", false);
       this._setContext("solder.previewCanOpenBrowser", false);
+      this._setContext("solder.previewCanSelect", false);
       this._setContext("solder.previewHasErrors", false);
       panel.dispose();
     }

@@ -748,6 +748,73 @@ test("S3: the open says why it couldn't (outside, too large, unreadable), and a 
   }
 });
 
+test("Add preview selection shows only where it can read a selection: a file's HTML Live Preview with scripts on", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solder-select-"));
+  const ws = path.join(tmp, "ws"), outside = path.join(tmp, "outside");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const page = "<!doctype html><html><body><p>Text</p></body></html>";
+  fs.writeFileSync(path.join(ws, "index.html"), page);
+  fs.writeFileSync(path.join(ws, "chart.svg"), "<svg viewBox='0 0 20 20'><text y='10'>Text</text></svg>");
+  fs.writeFileSync(path.join(ws, "notes.md"), "# Text\n");
+  fs.writeFileSync(path.join(outside, "page.html"), page);
+  const state = { trusted: true, folders: [ws], panels: /** @type {any[]} */ ([]), warnings: [], infos: [], answer: undefined };
+  const fake = stubPreviewVscode(state);
+  /** @type {Map<string, any>} */
+  const keys = new Map();
+  fake.commands.executeCommand = async (/** @type {string} */ id, /** @type {string} */ key, /** @type {any} */ value) => {
+    if (id === "setContext") keys.set(key, value);
+  };
+  const [{ PreviewHost }] = requireWith(fake, ["../src/preview-host.js"]);
+  const host = new PreviewHost();
+  const shows = () => keys.get("solder.previewCanSelect");
+  try {
+    assert.deepEqual(await host.open(path.join(ws, "index.html"), { roots: [ws] }), { ok: true });
+    assert.equal(shows(), true, "a trusted workspace's HTML");
+    assert.equal(host.selectable(), true);
+    // Static previews have no bridge to read a selection through, so the button doesn't show on them.
+    assert.deepEqual(await host.open(path.join(ws, "chart.svg"), { roots: [ws] }), { ok: true });
+    assert.equal(shows(), false, "SVG");
+    assert.equal(await host.selection(), null);
+    assert.deepEqual(await host.open(path.join(ws, "notes.md"), { roots: [ws] }), { ok: true });
+    assert.equal(shows(), false, "Markdown");
+    assert.deepEqual(await host.open(path.join(outside, "page.html"), { roots: [outside], scripts: false }), { ok: true });
+    assert.equal(shows(), false, "HTML pinned static");
+    assert.equal(await host.reload(), true);
+    assert.equal(shows(), false, "HTML pinned static, reloaded");
+    assert.deepEqual(await host.open(path.join(ws, "index.html"), { roots: [ws] }), { ok: true });
+    assert.equal(shows(), true);
+    // A reload that turns scripts off or on says so.
+    state.trusted = false;
+    assert.equal(await host.reload(), true);
+    assert.equal(shows(), false, "untrusted");
+    state.trusted = true;
+    assert.equal(await host.reload(), true);
+    assert.equal(shows(), true, "trusted again");
+    // A snippet has no saved source to check a selection against; Static Preview has its own selection.
+    assert.equal(await host.openSnippet(page, "html"), true);
+    assert.equal(shows(), false, "snippet");
+    assert.deepEqual(await host.open(path.join(ws, "index.html"), { roots: [ws] }), { ok: true });
+    host.openVisual(/** @type {any} */ ({ full: path.join(ws, "index.html"), shown: "index.html", source: () => page, open() {}, reload() {}, receive() {}, dispose() {} }));
+    assert.equal(shows(), false, "Static Preview");
+    assert.equal(host.selectable(), false);
+    assert.deepEqual(await host.open(path.join(ws, "index.html"), { roots: [ws] }), { ok: true });
+    assert.equal(shows(), true);
+    host.close();
+    assert.equal(shows(), false, "closed");
+    // The editor title's button follows the key.
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+    const button = pkg.contributes.menus["editor/title"].find((/** @type {any} */ m) => m.command === "solder.preview.selection");
+    assert.match(button.when, /(?:^|&& )solder\.previewCanSelect(?: &&|$)/);
+  } finally {
+    host.dispose();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("S3: the panel opens a file outside the workspace only when asked to, static and limited to its folder; chat paths stay refused", async () => {
   const fs = require("node:fs");
   const os = require("node:os");

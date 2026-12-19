@@ -166,11 +166,22 @@ async function main() {
     await sleep(600);
     check("dismissed file does not auto-reopen on later edits", !panel.preview.currentFile(), panel.preview.currentFile());
 
+    // The editor title's Add preview selection button follows solder.previewCanSelect, which the host sets on each open.
+    const own = require("node:module").createRequire(path.join(REPO, "src", "panel.js"))("vscode");
+    const canSelect = [];
+    const realCommand = own.commands.executeCommand;
+    own.commands.executeCommand = (id, ...rest) => {
+      if (id === "setContext" && rest[0] === "solder.previewCanSelect") canSelect.push(rest[1]);
+      return realCommand.call(own.commands, id, ...rest);
+    };
     await panel.onMessage({ type: "previewFile", path: "demo.html" });
     await sleep(400);
     check("manual previewFile re-opens previously dismissed file",
       panel.preview.currentFile().toLowerCase().endsWith("demo.html"),
       panel.preview.currentFile());
+    check("a trusted workspace's HTML Live Preview shows Add preview selection",
+      canSelect.at(-1) === true && panel.preview.selectable() === true && vscode.workspace.isTrusted,
+      { canSelect, selectable: panel.preview.selectable(), trusted: vscode.workspace.isTrusted });
 
     // 5. Scratch SVG preview via previewFile + fenced code snippet preview via previewCode.
     const scratchDir = panel.tools.scratchPath(panel.chat.id);
@@ -190,6 +201,8 @@ async function main() {
         && !/acquireVsCodeApi/.test(svgHtml) && svgHtml.includes("svg-script-ran") && svgSelection === null,
       { file: panel.preview.currentFile(), scripts: panel.preview._panel?.webview?.options?.enableScripts,
         csp: (/script-src[^;"]*/.exec(svgHtml) || [""])[0], bridge: /acquireVsCodeApi/.test(svgHtml), selection: svgSelection });
+    check("SVG Live Preview hides Add preview selection", canSelect.at(-1) === false && panel.preview.selectable() === false,
+      { canSelect, selectable: panel.preview.selectable() });
 
     const outsideHtml = path.join(T, "outside-preview.html");
     fs.writeFileSync(outsideHtml, "<!doctype html><html><body><h1>Outside</h1></body></html>");
@@ -200,7 +213,6 @@ async function main() {
 
     // 5-. The user's own Preview command asks before a file outside the workspace, then opens it static, limited to its
     // folder; a file too large says so. Solder's own window is answered here, as the user would.
-    const own = require("node:module").createRequire(path.join(REPO, "src", "panel.js"))("vscode");
     const { previewFromCommand } = require(path.join(REPO, "src", "extension.js"));
     const asked = [];
     const oldWarning = own.window.showWarningMessage;
@@ -227,6 +239,8 @@ async function main() {
           && (shownOptions?.localResourceRoots || []).map((u) => u.fsPath.toLowerCase()).join() === T.toLowerCase()
           && /script-src (?:&#39;|')none(?:&#39;|')/.test(shownHtml) && !/acquireVsCodeApi/.test(shownHtml),
         { file: panel.preview.currentFile(), scripts: shownOptions?.enableScripts, roots: (shownOptions?.localResourceRoots || []).map((u) => u.fsPath) });
+      check("a page pinned static hides Add preview selection", canSelect.at(-1) === false && panel.preview.selectable() === false,
+        { canSelect, selectable: panel.preview.selectable() });
       fs.writeFileSync(big, "x".repeat(5 * 1024 * 1024 + 1));
       answer(false);
       await vscode.commands.executeCommand("solder.previewFile", vscode.Uri.file(big));
@@ -234,6 +248,7 @@ async function main() {
         /big-preview\.html.*larger than 5 MB/.test(asked.at(-1)?.text || "") && !/workspace or scratch/.test(asked.at(-1)?.text || ""), asked.at(-1));
     } finally {
       own.window.showWarningMessage = oldWarning;
+      own.commands.executeCommand = realCommand;
       for (const tab of outsideTabs()) { try { await vscode.window.tabGroups.close(tab); } catch {} }
       fs.rmSync(big, { force: true });
     }

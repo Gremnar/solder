@@ -83,7 +83,7 @@
       "editor/title": [
         { "command": "solder.preview.sendErrors", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasErrors", "group": "navigation@1" },
         { "command": "solder.preview.inspect", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.previewHasFile && isWorkspaceTrusted", "group": "navigation@2" },
-        { "command": "solder.preview.selection", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanOpenBrowser && solder.previewHasFile && isWorkspaceTrusted", "group": "navigation@3" },
+        { "command": "solder.preview.selection", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewCanSelect && isWorkspaceTrusted", "group": "navigation@3" },
         { "command": "solder.preview.inspect", "when": "resourceScheme == file && resourceExtname =~ /^\\.(html?|svg)$/i && isWorkspaceTrusted", "group": "1_solder" },
         { "command": "solder.preview.reload", "when": "activeWebviewPanelId == 'solder.preview'", "group": "navigation@4" },
         { "command": "solder.preview.openSource", "when": "activeWebviewPanelId == 'solder.preview' && solder.previewHasFile", "group": "navigation@5" },

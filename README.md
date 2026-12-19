@@ -135,7 +135,7 @@ The main model gets a short list of eligible workers with their assignments, fil
 
 ## Inspecting a saved page
 
-For text alone, select a passage in Live Preview and choose **Add preview selection to Solder draft**. In Static Preview, use **Add selection to draft** for a marked area, a passage from **Page text** or both. The status says when text is included. Close **Page text** to leave the passage out. Review the chip before sending.
+For text alone, select a passage in Live Preview of an HTML file in a trusted workspace and choose **Add preview selection to Solder draft**. The button doesn't show on SVG, Markdown or other static previews. In Static Preview, use **Add selection to draft** for a marked area, a passage from **Page text** or both. The status says when text is included. Close **Page text** to leave the passage out. Review the chip before sending.
 
 1. Save a self-contained HTML or SVG file and choose **Open Static Preview for visual inspection** from its editor or the camera on Live Preview. Check the 1024 × 768 canvas. It can differ from the running page.
 2. Choose **Inspect with Solder** and confirm the image-capable Tool model. Describe what to check, then press **Send**. This shares the entire image even if you marked an area. Use `/plan` or `/review` for a read-only inspection. Remove images before `/coordinate`.

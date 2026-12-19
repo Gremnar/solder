@@ -1701,14 +1701,14 @@ class SolderPanel {
   async addPreviewSelection() {
     try {
       const full = this.preview.currentFile();
-      if (!full || this.isChatBusy()) throw new Error("Select text in a local HTML or SVG preview with an idle chat.");
+      if (!full || this.isChatBusy()) throw new Error("Select text in Live Preview of a local HTML file, with the chat idle.");
       const local = new VisualPreview(this, full, attachmentId, MAX_ATTACHMENTS);
       const { hash } = local.source(true);
       const scope = local.scope();
       if (hash !== this.preview.renderedHash) throw new Error(STALE);
       const result = await this.preview.selection();
       const text = selected(result);
-      if (!result || !text) throw new Error("Select text in Live Preview first.");
+      if (!result || !text) throw new Error("Select text in an HTML Live Preview first.");
       await vscode.commands.executeCommand("solder.chat.focus");
       if (!result.current() || local.source(true).hash !== hash || scope !== local.scope() || this.isChatBusy()) throw new Error(STALE);
       if (this.attachments.length >= MAX_ATTACHMENTS) throw new Error("Remove an attachment first.");
