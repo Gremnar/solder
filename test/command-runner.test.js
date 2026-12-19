@@ -233,10 +233,12 @@ test("npm starts through the Node.js beside it, without its batch file or a shel
     assert.deepEqual(plan.argv, ["test"]);
   }
   // Only a script the manifest defines, with a name that says it checks, may repeat.
-  for (const args of [["test"], ["t"], ["run", "lint:fix"], ["run-script", "test"], ["test", "--", "--watch=false"]]) {
+  for (const args of [["test"], ["t"], ["run", "lint:fix"], ["run-script", "test"]]) {
     assert.equal(npm(...args)?.repeatable, true, args.join(" "));
   }
-  for (const args of [["run", "deploy"], ["run", "missing"], ["run", "build"], ["run"], ["install"], ["--silent", "test"], []]) {
+  // A word after "--" reaches the script, which nothing here checks, unless it is a saved file.
+  for (const args of [["run", "deploy"], ["run", "missing"], ["run", "build"], ["run"], ["install"], ["--silent", "test"], [],
+    ["test", "--", "--watch=false"]]) {
     assert.equal(npm(...args)?.repeatable, false, args.join(" "));
   }
   const unsaved = commandPlan({ ...context, env: envWith(home), dirty: file => path.basename(file) === "package.json" }, { program: "npm", args: ["test"] });
@@ -826,15 +828,15 @@ test("F2: cargo, go, dotnet and npm checks repeat only with options that name no
   /** @type {[string, string[], string][]} */
   const repeats = [
     ["cargo", ["test"], "crate"], ["cargo", ["test", "--release", "-q", "--workspace", "--all-features", "--locked"], "crate"],
-    ["cargo", ["test", "-p", "core", "--features", "a,b/c", "-j4", "--test=api", "name_filter"], "crate"],
-    ["cargo", ["test", "--", "--nocapture", "--test-threads=1", "../anything"], "crate"], ["cargo", ["check", "--all-targets"], "crate"],
+    ["cargo", ["test", "-p", "core", "--features", "a,b", "-j4", "--test=api"], "crate"],
+    ["cargo", ["test", "--", "--nocapture", "--test-threads=1"], "crate"], ["cargo", ["check", "--all-targets"], "crate"],
     ["cargo", ["clippy", "--all-targets", "--", "-D", "warnings", "-Wclippy::pedantic", "--allow=dead_code"], "crate"],
     ["cargo", ["build", "-r", "--message-format", "short"], "crate"],
     ["go", ["test", "./..."], "gomod"], ["go", ["test", "-v", "-race", "-count=1", "-run", "TestX", "./pkg"], "gomod"],
-    ["go", ["vet", "./..."], "gomod"], ["go", ["test", "./...", "-args", "-update", "../x"], "gomod"],
+    ["go", ["vet", "./..."], "gomod"],
     ["dotnet", ["test"], "app"], ["dotnet", ["test", "App.sln", "-c", "Release", "--no-restore", "--filter", "Name~X"], "app"],
     ["dotnet", ["build", "App.csproj", "--configuration=Debug", "-v", "q", "--nologo"], "app"],
-    ["npm", ["test"], ""], ["npm", ["test", "--", "--watch=false", "--prefix=x"], ""], ["npm", ["run", "lint", "--silent"], ""],
+    ["npm", ["test"], ""], ["npm", ["run", "lint", "--silent"], ""],
   ];
   for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
   /** @type {[string, string[], string][]} */
@@ -857,8 +859,77 @@ test("F2: cargo, go, dotnet and npm checks repeat only with options that name no
     ["npm", ["test", "--prefix", "other"], ""], ["npm", ["test", "--prefix=" + away], ""], ["npm", ["test", "-C", "other"], ""],
     ["npm", ["run", "lint", "--userconfig", away + "/.npmrc"], ""], ["npm", ["test", "--script-shell=x.exe"], ""],
     ["npm", ["test", "-w", "other"], ""], ["npm", ["test", "--workspaces"], ""],
+    // Words the test binary or the script reads that nothing here checks.
+    ["cargo", ["test", "-p", "core", "--features", "a,b/c", "-j4", "--test=api", "name_filter"], "crate"],
+    ["cargo", ["test", "--", "--nocapture", "--test-threads=1", "../anything"], "crate"],
+    ["go", ["test", "./...", "-args", "-update", "../x"], "gomod"], ["npm", ["test", "--", "--watch=false", "--prefix=x"], ""],
   ];
   for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
+});
+
+test("F2: a valued option's value is a plain name or number, written after = or as the next word, and any word no option or saved file accounts for asks", t => {
+  const { root, tools, context } = fixture(t, {
+    "crate/Cargo.toml": "", "app/App.sln": "", "app/App.csproj": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
+    "package.json": JSON.stringify({ scripts: { test: "node t.js", lint: "node l.js" } }), "t.js": "", "tests/a.test.js": "",
+  });
+  for (const name of ["cargo", "go", "dotnet", "npm"]) placeholder(tools, name);
+  const away = path.basename(root) + " outside";
+  const out = path.join(path.dirname(root), away);
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  for (const name of ["evil.toml", "Cargo.toml", "clippy.rsp", "evil.rsp"]) fs.writeFileSync(path.join(out, name), "");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  /** @type {[string, string[], string][]} */
+  const asks = [
+    // The recheck's lines: cargo's -p, --bin, --test, --example and --bench may have no value, so the option after one
+    // reaches cargo; dotnet and the compiler behind clippy read a response file's words as more options.
+    ["cargo", ["check", "--package", "--config=../" + away + "/evil.toml", "-p", "inner"], "crate"],
+    ["cargo", ["check", "--bin", "--config=../" + away + "/evil.toml", "--bin", "inner"], "crate"],
+    ["cargo", ["check", "--package", "--manifest-path=../" + away + "/Cargo.toml", "-p", "outer"], "crate"],
+    ["cargo", ["build", "--test", "--config=build.rustc-wrapper=w"], "crate"], ["cargo", ["test", "--example", "-C../" + away], "crate"],
+    ["cargo", ["test", "--bench", "--target=x.json"], "crate"],
+    ["dotnet", ["build", "--no-restore", "-c", "@../" + away + "/evil.rsp"], "app"],
+    ["dotnet", ["test", "--no-restore", "-c", "@../" + away + "/evil.rsp"], "app"],
+    ["dotnet", ["test", "-f", "@../" + away + "/evil.rsp"], "app"], ["dotnet", ["test", "-v", "@../" + away + "/evil.rsp"], "app"],
+    ["dotnet", ["test", "--filter", "@../" + away + "/evil.rsp"], "app"],
+    ["cargo", ["clippy", "--", "-D", "@../" + away + "/clippy.rsp"], "crate"], ["cargo", ["clippy", "--", "-W", "@x.rsp"], "crate"],
+    ["cargo", ["clippy", "--", "--deny", "@x.rsp"], "crate"],
+    // A value missing, empty, or one that is a flag, a response file, a switch or a path, in either form.
+    ["cargo", ["test", "-p"], "crate"], ["cargo", ["test", "--profile="], "crate"], ["cargo", ["test", "-p=../x"], "crate"],
+    ["cargo", ["test", "-p../x"], "crate"], ["cargo", ["test", "--features", "a,b/c"], "crate"], ["cargo", ["test", "-j", "-1"], "crate"],
+    ["cargo", ["test", "--profile=@x"], "crate"], ["cargo", ["test", "--message-format", "C:x"], "crate"],
+    ["dotnet", ["test", "-c"], "app"], ["dotnet", ["test", "-c", "-p:Imp=x.targets"], "app"], ["dotnet", ["test", "-c", "/p:Imp=x.targets"], "app"],
+    ["dotnet", ["test", "--configuration=@x.rsp"], "app"], ["dotnet", ["test", "--filter", "a\\b"], "app"], ["dotnet", ["test", "-c:Release"], "app"],
+    ["go", ["test", "-run", "-exec=x", "./..."], "gomod"], ["go", ["test", "./...", "-count"], "gomod"],
+    ["go", ["test", "-tags=a/b", "./..."], "gomod"], ["go", ["test", "-run=@x", "./..."], "gomod"], ["go", ["test", "-v=true", "./..."], "gomod"],
+    // After cargo test's "--" only libtest's own options; after clippy's only lint levels; after npm's only saved files.
+    ["cargo", ["test", "--", "--logfile", "x.log"], "crate"], ["cargo", ["test", "--", "-Z", "unstable-options"], "crate"],
+    ["cargo", ["test", "--", "name_filter"], "crate"], ["cargo", ["test", "--", "--test-threads", "-q"], "crate"],
+    ["cargo", ["test", "--", "@x.args"], "crate"], ["cargo", ["test", "name_filter"], "crate"],
+    ["cargo", ["clippy", "--", "-D"], "crate"], ["cargo", ["clippy", "--", "-D", "../x"], "crate"],
+    ["cargo", ["clippy", "--", "-D", "warnings", "--", "x"], "crate"], ["cargo", ["clippy", "--", "-D@x.rsp"], "crate"],
+    ["npm", ["test", "foo"], ""], ["npm", ["test", "--sil"], ""], ["npm", ["test", "--", "--silent"], ""], ["npm", ["run", "lint", "@x"], ""],
+    ["npm", ["test", "--", "missing.js"], ""],
+  ];
+  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
+  /** @type {[string, string[], string][]} */
+  const repeats = [
+    ["cargo", ["test", "-p", "core", "--features", "a,b", "-j4", "--test=api"], "crate"], ["cargo", ["test", "-pcore"], "crate"],
+    ["cargo", ["test", "-p=core"], "crate"], ["cargo", ["test", "--package=core", "-p", "other", "-Fa,b"], "crate"],
+    ["cargo", ["check", "--bin", "inner", "--release"], "crate"],
+    ["cargo", ["test", "--", "--nocapture", "--test-threads=1", "--exact", "--include-ignored", "-q", "--skip", "slow"], "crate"],
+    ["cargo", ["clippy", "--all-targets", "--", "-D", "warnings", "-Wclippy::pedantic", "--allow=dead_code", "--cap-lints", "warn"], "crate"],
+    ["dotnet", ["test", "App.sln", "-c", "Release", "--no-restore", "--filter", "Name~X"], "app"],
+    ["dotnet", ["build", "App.csproj", "--configuration=Debug", "-v", "q", "--nologo"], "app"], ["dotnet", ["test", "-f", "net8.0"], "app"],
+    ["go", ["test", "-v", "-race", "-count=1", "-run", "TestX", "./pkg"], "gomod"], ["go", ["test", "-run=TestX", "-timeout", "30s", "./..."], "gomod"],
+    ["npm", ["test"], ""], ["npm", ["test", "-s"], ""], ["npm", ["run", "lint", "--silent", "--if-present"], ""],
+    ["npm", ["test", "--", "tests/a.test.js"], ""], ["npm", ["t", "t.js"], ""],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
+  // A saved file a script is given is stamped like any other.
+  const before = plan("npm", ["test", "--", "tests/a.test.js"]);
+  fs.writeFileSync(path.join(root, "tests", "a.test.js"), "// Edit");
+  assert.notEqual(plan("npm", ["test", "--", "tests/a.test.js"])?.stamp, before?.stamp);
 });
 
 test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {

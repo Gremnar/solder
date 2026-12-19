@@ -62,10 +62,12 @@ const PYTEST_FILES = ["conftest.py", "pytest.ini", ".pytest.ini", "pyproject.tom
  * pytest or unittest run may carry. */
 const FLAGS = /^(?:-[qvxsl]+|--(?:quiet|verbose|exitfirst|showlocals|lf|last-failed|ff|failed-first|sw|stepwise|nf|new-first|no-header|strict-markers|disable-warnings|runxfail))$/;
 /**
- * The options a remembered cargo, go, dotnet or npm check may carry, by kind: `flags` take no value, and `valued` take
- * a name or a number, as the next word or after "=" (or, for `attached`, in the same word, as `-p name` may be
- * `-pname`). None names a file, folder, configuration or program. Any other option makes the command ask each time.
- * @type {Map<string, {flags: RegExp, valued: RegExp, attached?: RegExp}>}
+ * The options a remembered cargo, go, dotnet or npm check may carry, by kind: `flags` take no value and are written
+ * exactly, and `valued` take a plain name or number (see `plainValue`), as the next word or after "=" (or, for
+ * `attached`, in the same word, as `-p name` may be `-pname`). None names a file, folder, configuration or program. Any
+ * other option makes the command ask each time.
+ * @typedef {{flags: RegExp, valued: RegExp, attached?: RegExp}} OptionSet
+ * @type {Map<string, OptionSet>}
  */
 const CHECK_OPTIONS = new Map([
   ["cargo", {
@@ -77,8 +79,20 @@ const CHECK_OPTIONS = new Map([
   ["dotnet", { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/ }],
   ["npm", { flags: /^(?:-s|--silent|--if-present)$/, valued: /^(?!)/ }],
 ]);
-/** What a remembered `cargo clippy` may pass the compiler after "--": lint levels only. */
-const LINT_OPTIONS = { flags: /^(?:-[DWAF].+|--(?:deny|warn|allow|forbid|force-warn|cap-lints)=.+)$/, valued: /^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn|cap-lints))$/ };
+/** What a remembered `cargo clippy` may pass the compiler after "--": lint levels only. @type {OptionSet} */
+const LINT_OPTIONS = { flags: /^(?!)/, valued: /^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn|cap-lints))$/, attached: /^-[DWAF]./ };
+/** What a remembered `cargo test` may pass the test binary after "--": libtest's own options, never a filter, a log
+ * file or an unstable option. @type {OptionSet} */
+const LIBTEST_OPTIONS = {
+  flags: /^(?:-q|--(?:quiet|include-ignored|ignored|exact|nocapture|no-capture|show-output|list|test|bench|fail-fast|force-run-in-process|exclude-should-panic|report-time|shuffle))$/,
+  valued: /^--(?:test-threads|skip|color|format|shuffle-seed)$/,
+};
+/** After npm's "--" the script's own words: saved files only. @type {OptionSet} */
+const NO_OPTIONS = { flags: /^(?!)/, valued: /^(?!)/ };
+/** A value that names nothing: not empty, not a flag (a word cargo would read as one when its option's value is
+ * optional), not a response file (`@file`, which dotnet and the compiler read as more options), not a switch (`/p:`) and
+ * no path, absolute, drive-relative or with a folder in it. @param {string | undefined} value */
+const plainValue = value => !!value && value.length <= 256 && !/^[-@]|^[a-z]:|[/\\\x00-\x1f\x7f]/i.test(value);
 /** Common checks that may repeat, by their first argument. */
 const VERBS = new Map([
   ["npm", /^(?:test|t|run|run-script)$/],
@@ -496,28 +510,36 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     }
     const options = CHECK_OPTIONS.get(kind);
     if (options && VERBS.get(kind)?.test(list[0] ?? "")) {
-      // A remembered check repeats only with the options in CHECK_OPTIONS: any other (`--config`, `--manifest-path`,
-      // `-C`, `-Z`, `--target`, go's `-modfile` and `-exec`, dotnet's `-p:`, npm's `--prefix`) can name a
-      // configuration, manifest, folder or program that nothing here stamps. Its targets stay checked: go's packages
-      // inside the working folder, dotnet's project or solution a saved file there. After "--" (go: "-args") come the
-      // test binary's or the script's own words, as a script's arguments do, except clippy's, which reach the
-      // compiler and may only set lint levels, and dotnet's, which change the test settings.
+      // A remembered check repeats only when every word after the verb is accounted for: a flag in CHECK_OPTIONS
+      // written exactly, or an option there with a plain value (`plainValue`) after "=" or as the next word. Any other
+      // option (`--config`, `--manifest-path`, `-C`, `-Z`, `--target`, go's `-modfile` and `-exec`, dotnet's `-p:`,
+      // npm's `--prefix`) can name a configuration, manifest, folder or program that nothing here stamps. A word that is
+      // no option is a target, which must be a saved file in the working folder that the tool reads as one: dotnet's
+      // project or solution, a file an npm script is given; go's packages stay inside the working folder. cargo reads
+      // none, so its test-name filter asks. After "--" come the test binary's, compiler's or script's own words:
+      // cargo test's may be libtest's options, clippy's lint levels, npm's saved files; dotnet's change the test
+      // settings and go's (after "-args") reach the test binary, so they ask, as cargo build's and go's "--" do.
       const words = list.slice(kind === "npm" && !/^t(?:est)?$/.test(list[0]) ? 2 : 1);
+      // A saved file with a name no tool reads as a response file or a switch.
+      const target = (/** @type {string} */ word) => !/^[@/\\]/.test(word) && saved(word);
       let set = options;
       for (let at = 0; at < words.length; at++) {
         const word = words[at];
         if (set === options && (word === "--" || (kind === "go" && word === "-args"))) {
-          if (kind === "cargo" && list[0] === "clippy") { set = LINT_OPTIONS; continue; }
-          if (kind === "dotnet" || (kind === "cargo" && list[0] !== "test") || (kind === "go" && word === "--")) listed = false;
+          set = kind === "cargo" && list[0] === "clippy" ? LINT_OPTIONS : kind === "cargo" && list[0] === "test" ? LIBTEST_OPTIONS
+            : kind === "npm" ? NO_OPTIONS : set;
+          if (set !== options) continue;
+          listed = false;
           break;
         }
         if (!word.startsWith("-")) {
-          if (set === LINT_OPTIONS || (kind === "go" && leaves(word)) || (kind === "dotnet" && (/^[/@]/.test(word) || !saved(word)))) listed = false;
+          if (set === LINT_OPTIONS || set === LIBTEST_OPTIONS || kind === "cargo" || (kind === "go" ? leaves(word) : !target(word))) listed = false;
           continue;
         }
-        const assigned = /^(-[^=]+)=/.exec(word);
-        if (set.flags.test(word) || (assigned ? set.valued.test(assigned[1]) : "attached" in set && set.attached?.test(word))) continue;
-        if (!assigned && set.valued.test(word)) { at++; continue; }
+        const assigned = /^(-[^=]+)=([^]*)$/.exec(word);
+        if (assigned ? set.valued.test(assigned[1]) && plainValue(assigned[2]) : set.flags.test(word)) continue;
+        if (!assigned && set.attached?.test(word) && plainValue(word.slice(2))) continue;
+        if (!assigned && set.valued.test(word) && plainValue(words[at + 1])) { at++; continue; }
         listed = false;
       }
     }
