@@ -1200,6 +1200,37 @@ test("A script's own arguments repeat as flags, plain values and saved files; a 
   assert.notEqual(plan("node", ["verify.cjs", "data/in.json"])?.stamp, before?.stamp);
 });
 
+test("A script's single-dash word is one letter, which takes no value in the same word; PowerShell's -File parameters keep their names", t => {
+  const { root, tools, context } = fixture(t, { "verify.cjs": "", "script.py": "", "run.sh": "", "build.ps1": "", "cfg": "V1" });
+  for (const name of ["node", "python", "bash", "sh", "pwsh", "powershell"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.symlinkSync(out, path.join(root, "outlink"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // The third recheck's lines: a script reads -ccfg as -c with the value cfg, a saved file nothing stamped, and
+  // -coutlink as -c with a junction to a folder outside.
+  /** @type {[string, string[]][]} */
+  const asks = [
+    ["python", ["script.py", "-ccfg"]], ["node", ["verify.cjs", "-ccfg"]], ["python", ["script.py", "-coutlink"]], ["node", ["verify.cjs", "-coutlink"]],
+    ["bash", ["run.sh", "-ccfg"]], ["sh", ["run.sh", "-coutlink"]], ["python", ["script.py", "-vv"]], ["node", ["verify.cjs", "-c=cfg"]],
+    ["python", ["script.py", "-c", "outlink"]], ["node", ["verify.cjs", "-1"]],
+  ];
+  for (const [program, args] of asks) assert.equal(plan(program, args)?.repeatable, false, program + " " + args.join(" "));
+  /** @type {[string, string[]][]} */
+  const repeats = [
+    ["python", ["script.py", "-v"]], ["node", ["verify.cjs", "-c", "cfg"]], ["bash", ["run.sh", "-x", "--mode=fast"]], ["node", ["verify.cjs", "--config=cfg"]],
+    ["pwsh", ["-File", "build.ps1", "-Fast", "-Name", "x"]], ["powershell", ["-NoProfile", "-File", "build.ps1", "-Configuration", "Release"]],
+  ];
+  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+  // A plain word that names a saved file is that file, stamped.
+  for (const args of [["verify.cjs", "-c", "cfg"], ["verify.cjs", "cfg"]]) {
+    const before = plan("node", args);
+    fs.writeFileSync(path.join(root, "cfg"), "V2" + args.length);
+    assert.notEqual(plan("node", args)?.stamp, before?.stamp, args.join(" "));
+  }
+});
+
 test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {
   const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/test_a.py": "" });
   placeholder(tools, "python");

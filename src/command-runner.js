@@ -618,24 +618,26 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
     }
 
-    // A script's own arguments, which its saved code reads. Each must be a flag (`-x`, `--name`, perhaps with "=" and a
-    // value), a plain value, or a saved file, and so must a flag's value: a word that names something, a plain one in
-    // the run folder, must be inside the working folder once links are followed. A path outside it, a response file or
-    // anything else asks.
+    // A script's own arguments, which its saved code reads. Each must be a flag, a plain value, or a saved file, and so
+    // must a flag's value: a word that names something, a plain one in the run folder, must be inside the working folder
+    // once links are followed. A flag is `--name`, perhaps with "=" and a value, or `-x`: a script may read a longer
+    // word after one dash as a letter with its value attached (`-ccfg`). PowerShell's -File reads `-Name` as a
+    // parameter's name, whose value is the next word. A path outside, a response file or anything else asks.
     const inside = (/** @type {string} */ word) => {
       const full = path.resolve(run, word);
       try { return under(full, root) && under(nearestReal(full), root); } catch { return false; }
     };
     const scriptWord = (/** @type {string} */ word) => (plainValue(word) && inside(word)) || (!/^[@/\\]/.test(word) && saved(word));
-    const scriptWords = (/** @type {string[]} */ words) => words.every(word => {
-      const flag = /^--?[a-z][\w-]*(?:=([^]*))?$/i.exec(word);
+    const scriptWords = (/** @type {string[]} */ words, /** @type {RegExp} */ flags) => words.every(word => {
+      const flag = flags.exec(word);
       return flag ? flag[1] === undefined || scriptWord(flag[1]) : scriptWord(word);
     });
     let repeatable = false;
     if (POWERSHELL.test(tool)) {
       const at = list.findIndex(a => !/^-(?:NoProfile|NoLogo|NonInteractive)$/i.test(a));
-      repeatable = at >= 0 && /^-File$/i.test(list[at]) && hits[at + 1] === true && scriptWords(list.slice(at + 2));
-    } else if (RUNNER.test(tool) && kind === tool) repeatable = hits[0] === true && scriptWords(list.slice(1));
+      repeatable = at >= 0 && /^-File$/i.test(list[at]) && hits[at + 1] === true
+        && scriptWords(list.slice(at + 2), /^--?[a-z][\w-]*(?:=([^]*))?$/i);
+    } else if (RUNNER.test(tool) && kind === tool) repeatable = hits[0] === true && scriptWords(list.slice(1), /^-[a-z]$|^--[a-z][\w-]*(?:=([^]*))?$/i);
     else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
     repeatable &&= listed;
 
