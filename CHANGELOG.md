@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-12-18)
 
 - **Project commands need no setup.** In a trusted local workspace, a Tool chat with changes enabled can ask to run tests, builds, linters, scripts and short app checks without a setting to turn on. Each new command still waits for your approval on its card, apart from an exact repeat you allowed in that chat. **Decline**, **Forget**, **Stop**, read-only mode and every other limit work as before. The separate Node.js test runner still needs `solder.nodeTestRunner`.
 - **`solder.enableRun` is retired.** Solder no longer reads it in user, workspace or folder settings, and never changes or removes it. A leftover `true` changes nothing, and a leftover `false` no longer keeps commands unavailable. To keep them off, keep Solder in read-only mode or ask your administrator to set `AllowRun` to `0`. VS Code may mark the leftover entry as an unknown setting. You can delete it.
