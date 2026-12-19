@@ -299,6 +299,17 @@ test("An interactive, writable Tool chat in a trusted local window is offered ru
   assert.deepEqual(machine.writes, [], "the retired setting is never written, nor any other");
 });
 
+test("Copy diagnostics reports how the problems checks after saves went, per language", async t => {
+  const { panel } = await fixture(t);
+  Object.assign(panel, { context: {}, log: { event() {}, recent: () => [] }, terminalShellStatus: () => ({ open: 0, withIntegration: 0 }),
+    skillsOffered: () => [], projectOf: () => null });
+  Object.assign(panel.tools, { docsState: () => ({ folders: 0, indexed: 0, active: false, available: true }), skills: () => [],
+    pruneBackups: () => ({ bytes: 0 }), skillsFolders: () => [], _diagnosticTimes: new Map() });
+  assert.match(panel.diagnostics(), /^Problems checks after saves: none yet$/m);
+  panel.tools.timedDiagnostics("typescript", 450, 2000);
+  assert.match(panel.diagnostics(), /^Problems checks after saves: typescript 1 check, 0 to the full wait \(0 ms\), first change after 450 ms on average, 450 ms at most$/m);
+});
+
 test("Unset and enabled execution policies leave every guard in place, whatever the retired setting says", async t => {
   const { panel, run, plan, fake } = await fixture(t);
   const getConfiguration = api.workspace.getConfiguration, settings = panel.settings;
