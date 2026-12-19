@@ -267,7 +267,7 @@ class Engine {
    *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, direct?: boolean, coordinate?: "plan" | "review",
    *          coordinationContext?: string, personalNote?: boolean}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
-   *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review). Hiding optional tests and run changes the outgoing prefix.
+   *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review). run and run_tests stay offered (the prefix holds) and are refused.
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
    */
   async ask(chat, text, extra = {}) {
@@ -1053,8 +1053,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: TEXTS.interrupted, summary: "Not run (interrupted reply): " + label, failed: true };
         } else if (name === "run_tests") {
           // Never use the generic tool dispatcher, look-ahead or change approvals for execution.
-          if (!offeredTests || !offeredWrites || assistLane || this.steers.length || !allowsTests(chat, this.settings())) {
+          const now = this.settings();
+          if (!offeredTests || !offeredWrites || assistLane || this.steers.length || !allowsTests(chat, now)) {
+            // Still offered to this chat, but not for this task (a plan, a note, a decline...): told why.
             result = this.steers.length ? { output: TESTS.steered, summary: "Tests skipped after your message", failed: true }
+              : offeredTests && offeredWrites && !assistLane && now.testRunner === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
               : { output: TESTS.unavailable, summary: "Tests not run", failed: true };
           } else if (calls.length !== 1 || parsed.problem) {
             result = { output: calls.length !== 1 ? TESTS.separate : TESTS.invalid, summary: "Tests not run", failed: true };
@@ -1064,8 +1067,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           }
         } else if (name === "run") {
           // As run_tests: its own path, never the generic dispatcher, look-ahead or change approvals.
-          if (!offeredRun || !offeredWrites || assistLane || this.steers.length || !allowsRun(chat, this.settings())) {
+          const now = this.settings();
+          if (!offeredRun || !offeredWrites || assistLane || this.steers.length || !allowsRun(chat, now)) {
             result = this.steers.length ? { output: RUN.steered, summary: "Command not run after your message", failed: true }
+              : offeredRun && offeredWrites && !assistLane && now.runEnabled === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
               : { output: RUN.unavailable, summary: "Command not run", failed: true };
           } else if (calls.length !== 1 || parsed.problem) {
             result = { output: calls.length !== 1 ? RUN.separate : RUN.invalid, summary: "Command not run", failed: true };
@@ -3009,11 +3014,31 @@ function declineExecution(chat, flag) {
   start.meta = { ...start.meta, [flag]: true };
 }
 
+/** Who is offered run and run_tests: decided by the chat alone (a writable Tool parent), never by the task, so a /plan
+ * or review, a note, an inspection, coordinated work or a decline leaves the cached prefix as it was. Whether a call
+ * may start is still decided for each task (mayExecute), and refused when it may not (taskRefusal). @param {Chat} chat @param {any} settings */
+function offersExecution(chat, settings) {
+  return !settings?.readOnly && !settings?.isSubagent && laneOf(modelOf(chat, settings), settings) === "tool";
+}
+
+/** What the model is told when it asks to start something its task may not, though the tool was offered: a decline's
+ * own refusal, a /plan or review's, or (a note, an inspection, coordinated work) the usual one, never "changed".
+ * @param {Chat} chat @param {"run" | "run_tests"} name @param {string} label @returns {ToolResult} */
+function taskRefusal(chat, name, label) {
+  const task = chat?.messages?.[taskStart(chat)]?.meta;
+  const texts = name === "run" ? RUN : TESTS;
+  const summary = name === "run" ? "Command not run" : "Tests not run";
+  if (task?.runDeclined || task?.testsDeclined) return { output: texts.declined, summary: summary + " (declined on this task)", failed: true };
+  if (task?.readOnlyTurn) return { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
+  return { output: texts.unavailable, summary, failed: true };
+}
+
 /** Transient capabilities, identical in the preview and actual request. Never write them to the chat's pinned prefix.
  * A prefix saved by another version (its first line differs) offers neither.
  * @template {{system:string, tools:any[]}} T @param {Chat} chat @param {any} settings @param {T} prefix */
 function executionPrefix(chat, settings, prefix) {
-  const tests = allowsTests(chat, settings), run = allowsRun(chat, settings);
+  const offer = offersExecution(chat, settings);
+  const tests = settings?.testRunner === true && offer, run = settings?.runEnabled === true && offer;
   const system = run ? runSystem(prefix.system, tests) : tests && testSystem(prefix.system);
   return system ? { ...prefix, system, tools: [...prefix.tools, ...(tests ? [TESTS.tool] : []), ...(run ? [RUN.tool(tests)] : [])] } : prefix;
 }

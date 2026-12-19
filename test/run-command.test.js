@@ -278,6 +278,9 @@ test("An interactive, writable Tool chat in a trusted local window is offered ru
     run[k] = true;
     assert.equal(panel.commandsAllowed(run), false, k);
     assert.equal(plan(), null, k);
+    // A note, an inspection or a /plan is still offered run (the cached prefix holds; the engine refuses the call);
+    // a run whose chat moved folder isn't.
+    assert.equal(panel.createEngine(run).settings().runEnabled, k !== "testsMoved", k + ": offered");
     delete run[k];
   }
   run.interactive = false;
