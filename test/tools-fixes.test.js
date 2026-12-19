@@ -1370,7 +1370,7 @@ test("a save in a legacy encoding that changed the text is reported as one to ch
   }
 });
 
-test("the JavaScript search skips files reached through a link that leaves the folder", async (t) => {
+test("the JavaScript search and find_files skip files reached through a link that leaves the folder", async (t) => {
   const { top, tools, done } = workspace("search-links");
   const api = /** @type {any} */ (vscodeStub.workspace), { findFiles } = api;
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "solder-search-outside-"));
@@ -1393,6 +1393,9 @@ test("the JavaScript search skips files reached through a link that leaves the f
     const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
     assert.match(result.output, /needle inside/);
     assert.doesNotMatch(result.output, /needle (outside|alias)/);
+    const found = await tools.run("find_files", { glob: "*.txt" }, { chat });
+    assert.match(found.output, /mine\.txt/);
+    assert.doesNotMatch(found.output, /alias|secret/);
   } finally { api.findFiles = findFiles; fs.rmSync(outside, { recursive: true, force: true }); done(); }
 });
 

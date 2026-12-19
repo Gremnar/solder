@@ -2186,7 +2186,7 @@ class WorkspaceTools {
     const find = async (/** @type {string} */ glob) => {
       const uris = [];
       for (const root of roots) {
-        uris.push(...await this.listFiles(root, glob, MAX_FOUND + 1));
+        uris.push(...filesWithin(root, await this.listFiles(root, glob, MAX_FOUND + 1)));
         if (uris.length > MAX_FOUND) break;
       }
       return uris;
