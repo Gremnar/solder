@@ -145,6 +145,9 @@ class WorkspaceTools {
     this._docsTimer = undefined;
     /** Languages whose diagnostics VS Code has reported: an edit there is worth waiting for. */
     this._diagnosed = new Set();
+    /** Per language, the problems checks after a save: how many, how many waited it out, and how soon the rest heard.
+     * Shared with forChat() views. @type {Map<string, {checks: number, timeouts: number, waitedMs: number, heard: number, totalMs: number, maxMs: number}>} */
+    this._diagnosticTimes = new Map();
     try {
       for (const [uri, list] of vscode.languages.getDiagnostics?.() || []) {
         if (!list?.length) continue;
@@ -2463,15 +2466,48 @@ class WorkspaceTools {
    * Wait until this file's diagnostics change (and a moment more), or `ms` pass.
    * @param {any} file @param {number} ms @returns {Promise<boolean>} whether they changed
    */
-  diagnosticsFor(file, ms) {
+  diagnosticsFor(file, ms, language = "") {
+    const started = Date.now();
     return new Promise((resolve) => {
-      let heard = false;
-      const timer = setTimeout(done, ms);
+      let heard = false, after = 0, settled = false;
+      /** @type {ReturnType<typeof setTimeout> | undefined} */
+      let timer;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        listener.dispose();
+        if (language) this.timedDiagnostics(language, heard ? after : -1, ms);
+        resolve(heard);
+      };
       const listener = vscode.languages.onDidChangeDiagnostics((event) => {
-        if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) { heard = true; setTimeout(done, this.waits.settle); }
+        if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) {
+          heard = true;
+          after = Date.now() - started;
+          setTimeout(done, this.waits.settle);
+        }
       });
-      function done() { clearTimeout(timer); listener.dispose(); resolve(heard); }
+      timer = setTimeout(done, ms);
     });
+  }
+
+  /** One problems check after a save, for Copy diagnostics: its first change after `after` ms, or (-1) none in `ms`.
+   * @param {string} language @param {number} after @param {number} ms */
+  timedDiagnostics(language, after, ms) {
+    const times = this._diagnosticTimes;
+    const t = times.get(language) ?? { checks: 0, timeouts: 0, waitedMs: 0, heard: 0, totalMs: 0, maxMs: 0 };
+    if (!times.has(language) && times.size >= 50) return;
+    t.checks++;
+    if (after < 0) { t.timeouts++; t.waitedMs += ms; } else { t.heard++; t.totalMs += after; t.maxMs = Math.max(t.maxMs, after); }
+    times.set(language, t);
+  }
+
+  /** Per language, the problems checks after a save: counts and milliseconds, no names of files. */
+  diagnosticsTimes() {
+    const rows = [...this._diagnosticTimes].sort(([a], [b]) => a.localeCompare(b)).map(([language, t]) =>
+      `${language} ${t.checks} check${t.checks === 1 ? "" : "s"}, ${t.timeouts} to the full wait (${t.waitedMs} ms)`
+      + (t.heard ? `, first change after ${Math.round(t.totalMs / t.heard)} ms on average, ${t.maxMs} ms at most` : ""));
+    return rows.length ? rows.join("; ") : "none yet";
   }
 
   /**
@@ -2541,7 +2577,7 @@ class WorkspaceTools {
       return { ...entry, language, tab, checked: wasOpen, ms };
     });
     // Listening first, then the tabs: problems reported as a tab opens aren't missed.
-    const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms) : Promise.resolve(false));
+    const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms, plan.language) : Promise.resolve(false));
     /** @type {any[]} */
     const opened = [];
     try {

@@ -243,4 +243,9 @@ async function main() {
   hChat.messages.push({ role: "tool", content: "…" }, { role: "assistant", content: "" });
   const h3 = await tools.run("edit_file", hEdit, { chat: hChat, signal: AbortSignal.timeout(30000) });
   check("H: the next reply's goes through", !h3.failed && /return id \+ 1;/.test(fs.readFileSync(path.join(ws, "h", "plant", "pumpH.js"), "utf8")), h3.output);
+  // The problems checks after these saves, timed per language for Copy diagnostics (measured only: the waits are as before).
+  const times = tools.diagnosticsTimes();
+  check("S5: problems checks after saves are timed per language, with no file names", /\btypescript \d+ checks?, \d+ to the full wait \(\d+ ms\)/.test(times)
+    && !/[\\/]|\.ts\b/.test(times), times);
+  log("NOTE", "problems checks after saves: " + times);
 }
