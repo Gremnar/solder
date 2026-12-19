@@ -16,7 +16,8 @@ const suite = 'const test = require("node:test"), assert = require("node:assert/
 
 /** @param {import("node:test").TestContext} t */
 function fixture(t) {
-  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "test-run-")));
+  // Under the temp folder's real path: a TEMP given by its 8.3 short name (C:\Users\RUNNER~1\…) isn't a real path.
+  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "test-run-")));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 4 }));
   const context = { cwd, program: process.execPath, folders: [cwd], binding: "fixture", dirty: () => false };
   const target = path.join(cwd, input.files[0]);

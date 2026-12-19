@@ -39,7 +39,8 @@ Module._load = load;
 
 /** @param {any} t */
 function fixture(t) {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "scope-"));
+  // Under the temp folder's real path: a TEMP given by its 8.3 short name (C:\Users\RUNNER~1\…) isn't a real path.
+  const top = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "scope-"));
   t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
   const root = path.join(top, "workspace"), storage = path.join(top, "store");
   const a = path.join(root, "a"), b = path.join(root, "b");
