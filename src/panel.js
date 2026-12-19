@@ -3240,8 +3240,7 @@ class SolderPanel {
       case "steer-unsent":
         // Typed while it worked but never delivered: the next message (after a Stop, back into the box instead).
         if (event.send) { setImmediate(() => this.sendQueued(active.chat, event)); return; }
-        this.post();
-        if (isViewed) this.view?.webview.postMessage({ type: "restore", chatId: active.id, text: event.text });
+        this.recoverSteering(active.chat, event);
         return;
     }
     this.post();
@@ -3655,9 +3654,8 @@ class SolderPanel {
         // Taken back before it went: back into the box, to change or send later.
         const run = this.targetRun(message);
         if (!run) return;
-        const text = run.engine.unsteer(Number(message.index));
-        this.post();
-        if (text && this.chat.id === run.id) this.view?.webview.postMessage({ type: "restore", chatId: run.id, text });
+        const taken = run.engine.takeBack(Number(message.index));
+        if (taken) this.recoverSteering(run.chat, taken); else this.post();
         return;
       }
       case "rename": {
@@ -4504,16 +4502,48 @@ class SolderPanel {
   async sendQueued(target, queued) {
     if (!target?.id) return;
     const active = this.runs.get(target.id);
-    if (active) { active.engine.steer(queued.text, { context: queued.context, chips: queued.chips }); this.post(); return; }
+    if (active) { active.engine.steer(queued.text, { context: queued.context, chips: queued.chips, restore: queued.restore }); this.post(); return; }
     const run = this.beginRun(target);
-    if (!run) {
-      if (this.chat?.id === target.id && queued.text) this.view?.webview.postMessage({ type: "restore", chatId: target.id, text: queued.text });
-      return;
-    }
+    if (!run) { this.recoverSteering(target, queued); return; }
     this.errors.delete(target.id);
     const scratch = this.scratchNoteFor(target);
     const context = [scratch ? CONTEXT.scratch(scratch) : "", queued.context || ""].filter(Boolean).join("\n\n");
-    this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, ...(scratch ? { scratch } : {}) })).catch(() => {});
+    const before = target.messages.length;
+    // Refused before it was saved as a message (another window's batch, say): back in the box, as after a Stop.
+    const admitted = () => target.messages.slice(before).some((/** @type {any} */ m) => m.role === "user");
+    this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, ...(scratch ? { scratch } : {}) }))
+      .catch(() => {}).finally(() => { if (!admitted()) this.recoverSteering(target, queued); });
+  }
+
+  /**
+   * What was typed while Solder worked and never went (a Stop, a failure, taken back, or refused as a message of its
+   * own): back in its own chat's box once, before anything typed there since, with what it had attached that can still
+   * be reviewed; what can't is named. Never sent again by itself, and nothing for a deleted chat.
+   * @param {any} chat @param {{text?: string, restore?: any[]}} queued
+   */
+  recoverSteering(chat, queued) {
+    const id = chat?.id;
+    if (!id || this.store?.removed?.has(id)) return;
+    const parts = queued.restore?.length ? queued.restore : [{ typed: queued.text || "" }];
+    const text = parts.map((part) => String(part.typed || "")).filter(Boolean).join("\n\n");
+    const dropped = parts.flatMap((part) => part.dropped || []);
+    const box = this.drafts.get(id) || [];
+    const seen = new Set(box.map(attachmentKey).filter(Boolean));
+    for (const a of parts.flatMap((part) => part.attachments || [])) {
+      const key = attachmentKey(a);
+      if (key && seen.has(key)) continue; // attached again since: that one stays
+      if (a.kind === "path" && !(a.full && fs.existsSync(a.full))) dropped.push(`${a.name} (no longer there)`);
+      else if (box.length >= MAX_ATTACHMENTS) dropped.push(`${attachmentLabel(a)} (the box is full)`);
+      else {
+        box.push(a);
+        if (key) seen.add(key);
+      }
+    }
+    if (box.length) this.drafts.set(id, box);
+    // Acknowledged by the webview, and given again to a new one until it is.
+    if (text) this.deliverDraftReply({ type: "editText", chatId: id, text });
+    if (dropped.length) vscode.window.showInformationMessage(`Your message for "${chat.title}" is back in its box, not sent. Not kept: ${dropped.join(", ")}.`);
+    this.post();
   }
 
   /** @param {any} chat */
@@ -4659,7 +4689,11 @@ class SolderPanel {
         else if (message.file) { const shown = this.tools.shown(editor.document.uri.fsPath); picked = { block: CONTEXT.openFile(shown), chip: path.basename(shown) }; }
       }
       const going = [...(picked ? [picked] : []), ...attached];
-      active.engine.steer(text, going.length ? { context: going.map((part) => part.block).join("\n\n"), chips: going.map((part) => part.chip) } : {});
+      // Kept with it, never sent: if it doesn't go (a Stop, a failure, taken back), this goes back in this chat's box.
+      const restore = { typed: String(message.text || "").trim(), dropped: picked && !picked.paste ? [`the open file ${picked.chip}`] : [],
+        attachments: [...(picked?.paste ? [{ ...picked.paste, id: attachmentId() }] : []), ...this.attachments.filter((a) => a.kind !== "image")] };
+      active.engine.steer(text, { ...(going.length ? { context: going.map((part) => part.block).join("\n\n"), chips: going.map((part) => part.chip) } : {}),
+        restore: [restore] });
       this.attachments = images;
       this.post();
       return true;
@@ -4758,8 +4792,10 @@ class SolderPanel {
     let selected = editor.document.getText(editor.selection);
     if (selected.length > MAX_SELECTION_CHARS) selected = selected.slice(0, MAX_SELECTION_CHARS) + CONTEXT.cutShort;
     const fence = selected.includes("```") ? "````" : "```";
-    return { block: CONTEXT.selected(shown, first, last, editor.document.languageId, selected, fence),
-      chip: `${path.basename(shown)}:${first}–${last}` };
+    const chip = `${path.basename(shown)}:${first}–${last}`;
+    // `paste`: the same text as an attachment, to give back for review if a message sent while busy never goes.
+    return { block: CONTEXT.selected(shown, first, last, editor.document.languageId, selected, fence), chip,
+      paste: { kind: "paste", name: "Selection · " + chip, lines: selected.split("\n").length + 1, text: `${shown}:${first}–${last}\n${selected}` } };
   }
 
   /** Pick the chat's working folder (in the workspace, or added to it). */

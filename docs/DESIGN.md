@@ -193,7 +193,7 @@ The base `RULES` in `src/prompt.js` leave commands to the user. When tests are a
   - A text box. Enter sends; Shift+Enter adds a new line.
   - Context chips: selection, active file and problems, each removable.
   - The **model picker** and **effort picker** (Low / Medium / High / XHigh; collapses to the chosen word and opens on hover) beside **Send**.
-  - Typing while the model works queues a **steer** that goes with the next result.
+  - Typing while the model works queues a **steer** that goes with the next result. A steer that never goes (Stop, a failure, taken back, or refused when it would go as a message of its own) returns once to its own chat's composer, ahead of anything typed since. It is acknowledged by the webview, and a new webview receives it again until then. Its attachments that can still be opened come back, and its selection returns as a paste. Solder names what it couldn't keep and never resends it. Nothing is restored into another chat or kept after the chat is deleted.
   - **Stop** ends the reply. **Resume** continues after a failure from the last finished step.
 - **Status bar:** this chat's tokens and the allowance left (`2.1M left · resets 4h`). The tooltip breaks it down per answer.
 - **Chats:** a list per workspace (new, rename, delete), saved as JSON in Solder's global storage, one file a chat (`src/store.js`).

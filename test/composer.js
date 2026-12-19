@@ -5,8 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-/** @param {any} panel */
-function composer(panel) {
+/** @param {any} panel @param {any} [stored] what a webview before this one left with setState */
+function composer(panel, stored = {}) {
   const elements = new Map();
   function element() {
     const events = new Map();
@@ -27,7 +27,8 @@ function composer(panel) {
   document.createTreeWalker = () => ({ nextNode: () => false });
   const input = document.getElementById("input");
   const posted = /** @type {any[]} */ ([]);
-  let saved = {};
+  let saved = stored;
+  let alive = true;
   const sandbox = /** @type {any} */ ({
     document, NodeFilter: {}, performance: { now: () => 0 }, setInterval() {}, setTimeout() {}, clearTimeout() {},
     window: {},
@@ -43,6 +44,7 @@ function composer(panel) {
   const send = panel.view.webview.postMessage;
   panel.view.webview.postMessage = (/** @type {any} */ data) => { send(data); receive({ data }); };
   const sync = () => {
+    if (!alive) return; // a disposed webview gets nothing more
     const chat = panel.chat, note = panel.knowledge.pending.get(chat.id)?.chip;
     receive({ data: { type: "state", composer: panel.composerVersion(panel.settings()),
       chat: { id: chat.id, title: chat.title, items: [], compactAt: 100000 }, chats: panel.scopedChats(),
@@ -59,7 +61,7 @@ function composer(panel) {
   }
   panel.post = sync;
   sync();
-  return { input, posted, sync, flush,
+  return { input, posted, sync, flush, saved: () => saved, dispose() { alive = false; },
     async type(/** @type {string} */ text) { input.value = text; input.emit("input"); await flush(); },
     click() { document.getElementById("send").emit("click"); return posted.findLast(m => m.type === "send"); },
     async open(/** @type {string} */ id = "") {

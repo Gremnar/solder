@@ -1,0 +1,336 @@
+// @ts-check
+"use strict";
+// A message typed while a reply works that never goes with a step: back into its own chat's box, once, with what it
+// had attached that can still be reviewed. Never sent again by itself. Real panel, Engine, RunRegistry, ChatStore and
+// the composer webview in a VM; the model is scripted and nothing leaves the process.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const Module = /** @type {any} */ (require("node:module"));
+const { Engine } = require("../src/engine.js");
+const { ChatStore } = require("../src/store.js");
+const { RunRegistry } = require("../src/runs.js");
+const { GatewayError, Cancelled } = require("../src/gateway.js");
+const { composer } = require("./composer.js");
+
+/** @type {string[]} */
+const notices = [];
+const api = /** @type {any} */ ({
+  window: { showInformationMessage: (/** @type {string} */ m) => { notices.push(m); }, showWarningMessage: async () => "Delete" },
+  workspace: { textDocuments: [], isTrusted: true, getConfiguration: () => ({ inspect() {}, get: (/** @type {string} */ k, /** @type {any} */ fallback) =>
+    k === "endpoint" ? "https://example.invalid/" : k === "readOnly" ? false : fallback }) },
+});
+const load = Module._load;
+Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { SolderPanel } = require("../src/panel.js");
+Module._load = load;
+
+const STEER = "Use the second total instead";
+const SELECTED = ["const a = 1;", "const total = a + 2;"];
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+/** @param {string} root */
+function editor(root) {
+  return { document: { uri: { scheme: "file", fsPath: path.join(root, "cart.js") }, languageId: "javascript", getText: () => SELECTED.join("\n") },
+    selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 1, character: SELECTED[1].length } } };
+}
+
+/** @param {import("node:test").TestContext} t */
+async function fixture(t) {
+  notices.length = 0;
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "steer-"));
+  t.after(() => { delete api.window.activeTextEditor; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  const store = new ChatStore(path.join(root, "storage"));
+  const make = (/** @type {string} */ title) => {
+    const chat = Object.assign(Engine.newChat(), { model: "model-a", title, titleSource: "user" });
+    chat.messages.push({ role: "user", content: "earlier", meta: { typed: "earlier" } }, { role: "assistant", content: "earlier answer" });
+    return chat;
+  };
+  const a = make("Chat A"), b = make("Chat B");
+  await store.save(a);
+  await store.save(b);
+  fs.writeFileSync(path.join(root, "cart.js"), SELECTED.join("\n") + "\n");
+  fs.writeFileSync(path.join(root, "notes.txt"), "keep this\nand this\n");
+  /** @type {{request: any, settle: (how: "answer" | "fail") => void}[]} */
+  const replies = [];
+  let called = Promise.withResolvers();
+  const replyFor = (/** @type {any} */ _run, /** @type {any} */ request) => new Promise((resolve, reject) => {
+    request.signal?.addEventListener("abort", () => reject(new Cancelled()), { once: true });
+    replies.push({ request, settle: how => {
+      if (how === "fail") return reject(new GatewayError("The gateway refused the request.", { status: 400 }));
+      request.onText?.("Done.");
+      resolve({ content: "Done.", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null });
+    } });
+    called.resolve();
+  });
+  const host = { async systemPrompt() { return "SYSTEM"; }, needsApproval: () => null,
+    async runTool() { return { output: "ok", summary: "ok" }; }, save: (/** @type {any} */ chat) => store.save(chat) };
+  const settings = { model: "model-a", compactAt: 100000, maxRounds: 30, allowDelegate: false };
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    store, chat: a, runs: new RunRegistry(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(), unreadChats: new Map(),
+    awayDone: [], draftReceipts: new Map(), submitting: new Set(), draftReplies: new Map(), editing: new Set(), noteReceipts: new Map(),
+    knowledge: { pending: new Map() }, preview: {}, setup: {}, settingsScreen: {}, models: [], _itemsCache: {}, _itemsGen: 0, noteView: 0,
+    projects: { paths: () => [], has: () => true }, projectName: () => "Example", log: { event() {}, write() {} },
+    tools: { root: () => root, roots: () => [root], attached: new Set(), shown: (/** @type {string} */ full) => path.relative(root, full),
+      removeBackups() {}, removeScratch() {} },
+    settings: () => settings, updateStatusBar() {}, items: () => ({ items: [] }), scopedChats: () => [], projectsState: () => null,
+    elsewhere: () => null, pet: () => null, useChat() {}, folderMissing: () => false, scratchNoteFor: () => "",
+    toolsFor: () => ({ attached: new Set() }), host: () => host, replyFor, testsOffered: () => null, commandsOffered: () => false,
+    notifyAway() {}, postLive() {}, postEditor() {}, _resetPostedLive() {}, _clearLiveTimer() {},
+    view: { visible: true, webview: { postMessage: () => true } },
+  });
+  // B has a draft of its own, text and an attachment, that nothing here may touch.
+  const bAttachment = { id: "b-own", kind: "paste", name: "Pasted", text: "B's paste", lines: 1 };
+  panel.drafts.set(b.id, [bAttachment]);
+  let ui = composer(panel, { drafts: { [b.id]: "B's words" } });
+  /** Every editText the host has posted for a chat, across webviews. @type {any[]} */
+  const edits = [];
+  const watch = () => {
+    const post = panel.view.webview.postMessage;
+    panel.view.webview.postMessage = (/** @type {any} */ m) => { if (m.type === "editText") edits.push(m); return post(m); };
+  };
+  watch();
+  const s = {
+    root, store, a, b, panel, replies, bAttachment, edits,
+    get ui() { return ui; },
+    /** A reply in A that is still being written. */
+    async start() {
+      called = Promise.withResolvers();
+      const run = panel.beginRun(a);
+      assert.ok(run);
+      run.completion = panel.executeRun(run, () => run.engine.ask(a, "first task", {}));
+      await called.promise;
+      return run;
+    },
+    /** Typed and sent while it works, with the editor's selection and a file attached; then more typed in A's box. */
+    async steer(/** @type {any} */ run) {
+      api.window.activeTextEditor = editor(root);
+      panel.attachments.push({ id: "notes", kind: "file", full: path.join(root, "notes.txt"), name: "notes.txt", lines: 2,
+        text: "keep this\nand this\n" });
+      panel.post();
+      assert.equal(await panel.onMessage({ type: "send", text: STEER, selection: true }), true);
+      assert.equal(run.engine.steers.length, 1);
+      assert.deepEqual(panel.drafts.get(a.id) ?? [], [], "what went with the message left the box");
+      await ui.type("newer words");
+    },
+    /** The webview goes away (the side bar closed): nothing reaches it from here on. */
+    dispose() {
+      ui.dispose();
+      panel.view = undefined;
+      panel.post = () => {};
+    },
+    /** A new webview, with what the last one saved, asking for its state. */
+    async recreate() {
+      const stored = ui.saved();
+      ui.dispose();
+      panel.view = { visible: true, webview: { postMessage: () => true } };
+      ui = composer(panel, stored);
+      watch();
+      await panel.onMessage({ type: "ready" });
+      await ui.flush();
+    },
+    async show(/** @type {any} */ chat) {
+      panel.chat = chat;
+      panel.post();
+      await ui.flush();
+    },
+  };
+  return s;
+}
+
+/** How the reply in A ends, with the steering not delivered. */
+const endings = {
+  /** Stopped (from whichever chat is open: the Stop names A). */
+  async stop(/** @type {any} */ s, /** @type {any} */ run) {
+    await s.panel.onMessage({ type: "stop", chatId: s.a.id });
+    await run.completion;
+  },
+  /** The gateway refuses the request: the error stays up with its Resume. */
+  async failure(/** @type {any} */ s, /** @type {any} */ run) {
+    s.replies[0].settle("fail");
+    await run.completion;
+  },
+  /** Taken back with its ✕ (the click names A), then the reply finishes. */
+  async takeBack(/** @type {any} */ s, /** @type {any} */ run) {
+    await s.panel.onMessage({ type: "unsteer", index: 0, chatId: s.a.id });
+    assert.equal(run.engine.steers.length, 0);
+    s.replies[0].settle("answer");
+    await run.completion;
+  },
+  /** The reply ends without another step, so it would go as a message of its own: the run limit refuses it. */
+  async admission(/** @type {any} */ s, /** @type {any} */ run, /** @type {import("node:test").TestContext} */ t) {
+    t.mock.method(s.panel.runs, "canStart", () => false);
+    s.replies[0].settle("answer");
+    await run.completion;
+    for (let i = 0; i < 4; i++) await tick();
+    assert.ok(notices.some(m => /Tool-lane chats can run at once/.test(m)));
+  },
+  /** As above, admitted by the panel but refused by the engine (another window's batch marker appeared in between). */
+  async refused(/** @type {any} */ s, /** @type {any} */ run) {
+    const queue = s.panel.sendQueued;
+    s.panel.sendQueued = function (/** @type {any} */ target, /** @type {any} */ queued) {
+      target.batchOwner = { id: "f".repeat(32), guard: "lock" };
+      return queue.call(this, target, queued);
+    };
+    s.replies[0].settle("answer");
+    await run.completion;
+    for (let i = 0; i < 6; i++) await tick();
+    assert.equal(s.panel.runs.size, 0);
+  },
+};
+
+/** Where you are when it ends. */
+const views = {
+  async visible() {},
+  async hidden(/** @type {any} */ s) { await s.show(s.b); },
+  async disposed(/** @type {any} */ s) { s.dispose(); },
+};
+
+for (const [ending, end] of Object.entries(endings)) for (const [view, leave] of Object.entries(views)) {
+  test(`steering not delivered (${ending}, A ${view}) comes back once into A's box, B untouched, nothing sent`, async t => {
+    const s = await fixture(t);
+    const run = await s.start();
+    await s.steer(run);
+    await leave(s);
+    await end(s, run, t);
+    await s.ui.flush();
+    if (view === "disposed") {
+      assert.equal(s.edits.length, 0, "nothing posted to a disposed webview");
+      await s.recreate();
+    }
+    if (view === "hidden") assert.equal(s.ui.input.value, "B's words", "B's box is untouched");
+    await s.show(s.a);
+    assert.equal(s.ui.input.value, `${STEER}\n\nnewer words`, "before what was typed since, never over it");
+    assert.equal(new Set(s.edits.filter(m => m.chatId === s.a.id).map(m => m.receipt)).size, 1, "one recovery");
+    assert.ok(s.edits.every(m => m.chatId === s.a.id), "nothing for another chat");
+    assert.equal(s.panel.draftReplies.size, 0, "the webview acknowledged it");
+    // What it had attached: the selection as it was sent, to review, and the file.
+    const back = s.panel.drafts.get(s.a.id) || [];
+    assert.deepEqual(back.map((/** @type {any} */ x) => x.name), ["Selection · cart.js:1–2", "notes.txt"]);
+    assert.equal(back[0].kind, "paste");
+    assert.equal(back[0].text, `cart.js:1–2\n${SELECTED.join("\n")}`);
+    assert.equal(back[1].full, path.join(s.root, "notes.txt"));
+    assert.deepEqual(s.panel.drafts.get(s.b.id), [s.bAttachment]);
+    // Nothing sent again by itself.
+    assert.equal(s.replies.length, 1);
+    assert.equal(s.panel.runs.size, 0);
+    assert.ok(!JSON.stringify(s.a.messages).includes(STEER));
+    assert.ok(!JSON.stringify(s.b.messages).includes(STEER));
+    assert.deepEqual(notices.filter(m => /not kept|wasn't kept/i.test(m)), [], "nothing had to be dropped");
+    // A webview made again (with or without the acknowledgement) restores nothing twice.
+    await s.recreate();
+    await s.recreate();
+    assert.equal(s.ui.input.value, `${STEER}\n\nnewer words`);
+    await s.show(s.b);
+    assert.equal(s.ui.input.value, "B's words");
+  });
+}
+
+test("the engine keeps each queued message's record with it, gives it back whole, and never sends it", async () => {
+  const sent = /** @type {any[]} */ ([]);
+  let e = /** @type {any} */ (null);
+  const steps = [
+    () => { e.steer("one", { context: "ctx-one", restore: [{ typed: "one", attachments: [{ id: "x", text: "record-only-1" }] }] });
+      e.steer("two", { restore: [{ typed: "two", dropped: ["record-only-2"] }] });
+      return { content: "", calls: [{ id: "1", name: "problems", arguments: "{}" }] }; },
+    () => ({ content: "done" }),
+  ];
+  e = new Engine({ client: { async reply(/** @type {any} */ request) {
+    sent.push(JSON.stringify(request.messages));
+    return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 1 }, credits: null, ...steps.shift()?.() };
+  } }, host: { async systemPrompt() { return "SYSTEM"; }, needsApproval: () => null, async runTool() { return { output: "ok", summary: "ok" }; }, async save() {} },
+  settings: () => ({ model: "m", compactAt: 100000, maxRounds: 30 }), onEvent() {} });
+  e.busy = true;
+  e.steer("kept", { restore: [{ typed: "kept" }] });
+  e.steer("plain");
+  assert.deepEqual(e._queued().restore, [{ typed: "kept" }]);
+  assert.deepEqual(e.takeBack(0), { text: "kept", context: "", chips: [], restore: [{ typed: "kept" }] });
+  assert.equal(e.takeBack(5), null);
+  assert.equal(e.unsteer(0), "plain");
+  e.busy = false;
+  await e.ask(Object.assign(Engine.newChat(), { title: "Named", titleSource: "user" }), "go");
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /one/);
+  assert.match(sent[1], /ctx-one/);
+  assert.doesNotMatch(sent.join(""), /record-only/);
+});
+
+test("an unacknowledged recovery replayed to a new webview twice still lands once", async t => {
+  const s = await fixture(t);
+  const run = await s.start();
+  await s.steer(run);
+  s.dispose();
+  await endings.stop(s, run);
+  const stored = s.ui.saved();
+  s.panel.view = { visible: true, webview: { postMessage: () => true } };
+  const ui = composer(s.panel, stored);
+  const lost = [];
+  // The first acknowledgement never reaches the host: the edit is posted again on the next ready.
+  await s.panel.onMessage({ type: "ready" });
+  lost.push(...ui.posted.splice(0));
+  assert.ok(lost.some(m => m.type === "draftReceived"));
+  assert.equal(s.panel.draftReplies.size, 1);
+  await s.panel.onMessage({ type: "ready" });
+  await ui.flush();
+  assert.equal(s.panel.draftReplies.size, 0);
+  assert.equal(ui.input.value, `${STEER}\n\nnewer words`);
+});
+
+test("a chat deleted before its webview comes back keeps nothing, and nothing goes to the next chat", async t => {
+  const s = await fixture(t);
+  const run = await s.start();
+  await s.steer(run);
+  s.dispose();
+  await endings.stop(s, run);
+  assert.equal(s.panel.draftReplies.size, 1);
+  assert.equal(s.panel.drafts.get(s.a.id)?.length, 2);
+  await s.panel.onMessage({ type: "delete" });
+  assert.equal(s.store.text(s.a.id), null);
+  assert.equal(s.panel.chat.id, s.b.id);
+  assert.equal(s.panel.draftReplies.size, 0);
+  assert.equal(s.panel.drafts.get(s.a.id), undefined);
+  await s.recreate();
+  assert.equal(s.edits.length, 0);
+  assert.equal(s.ui.input.value, "B's words");
+  assert.deepEqual(s.panel.drafts.get(s.b.id), [s.bAttachment]);
+  assert.ok(!JSON.stringify(s.ui.saved()).includes(STEER));
+});
+
+test("what can't come back is named: a file gone since, and the open-file chip", async t => {
+  const s = await fixture(t);
+  const run = await s.start();
+  api.window.activeTextEditor = editor(s.root);
+  const gone = path.join(s.root, "gone.log");
+  fs.writeFileSync(gone, "x\n");
+  s.panel.attachments.push({ id: "gone", kind: "path", full: gone, name: "gone.log", lines: 1 });
+  assert.equal(await s.panel.onMessage({ type: "send", text: STEER, file: true }), true);
+  fs.rmSync(gone);
+  await endings.stop(s, run);
+  await s.ui.flush();
+  assert.equal(s.ui.input.value, STEER);
+  assert.deepEqual(s.panel.drafts.get(s.a.id) ?? [], []);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /gone\.log/);
+  assert.match(notices[0], /cart\.js/);
+  assert.equal(s.replies.length, 1);
+});
+
+test("an attachment added again since isn't doubled, and a full box keeps the newer ones", async t => {
+  const s = await fixture(t);
+  const run = await s.start();
+  await s.steer(run);
+  const again = { id: "again", kind: "file", full: path.join(s.root, "notes.txt"), name: "notes.txt", lines: 2, text: "keep this\nand this\n" };
+  s.panel.attachments.push(again);
+  for (let i = 0; i < 9; i++) s.panel.attachments.push({ id: "p" + i, kind: "paste", name: "Pasted", text: "p" + i, lines: 1 });
+  await endings.stop(s, run);
+  const box = s.panel.drafts.get(s.a.id);
+  assert.equal(box.length, 10);
+  assert.equal(box.filter((/** @type {any} */ x) => x.name === "notes.txt").length, 1);
+  assert.equal(box[0], again, "the newer copy stays");
+  assert.ok(!box.some((/** @type {any} */ x) => x.name.startsWith("Selection")), "no room left for the selection");
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /cart\.js:1–2/);
+  assert.equal(s.ui.input.value, `${STEER}\n\nnewer words`);
+});

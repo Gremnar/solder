@@ -373,24 +373,30 @@ class Engine {
 
   /**
    * A message typed while it works: it goes with the next result (or, if there's no next step, as the next
-   * message). `extra` holds what goes with it, such as a selection from the editor's menu.
-   * @param {string} text @param {{context?: string, chips?: string[]}} [extra]
+   * message). `extra` holds what goes with it, such as a selection from the editor's menu, and `restore`: the
+   * caller's own record of it, never sent, given back with it if it doesn't go.
+   * @param {string} text @param {{context?: string, chips?: string[], restore?: any[]}} [extra]
    */
   steer(text, extra = {}) {
     if (!text.trim()) return;
-    this.steers.push({ text: text.trim(), context: extra.context || "", chips: extra.chips || [] });
+    this.steers.push({ text: text.trim(), context: extra.context || "", chips: extra.chips || [], restore: extra.restore || [] });
     this.withdrawExecution();
+  }
+
+  /** Take back a queued message before it goes: all of it, or null. @param {number} index */
+  takeBack(index) {
+    return this.steers.splice(index, 1)[0] ?? null;
   }
 
   /** Take back a queued message before it goes. @param {number} index @returns {string} its text, or "" */
   unsteer(index) {
-    return this.steers.splice(index, 1)[0]?.text ?? "";
+    return this.takeBack(index)?.text ?? "";
   }
 
-  /** Queued messages as one: their texts, what goes with them, their chips. */
+  /** Queued messages as one: their texts, what goes with them, their chips, and the callers' records of them. */
   _queued() {
     return { text: this.steers.map((s) => s.text).join("\n\n"), context: this.steers.map((s) => s.context).filter(Boolean).join("\n\n"),
-      chips: this.steers.flatMap((s) => s.chips) };
+      chips: this.steers.flatMap((s) => s.chips), restore: this.steers.flatMap((s) => s.restore || []) };
   }
 
   /**
