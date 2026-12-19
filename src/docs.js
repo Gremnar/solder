@@ -243,10 +243,12 @@ function sqliteOverview(full) {
   /** @type {any} */
   let db = null;
   const uri = pathToFileURL(path.resolve(full)).href + "?mode=ro&immutable=1";
-  for (const target of [full, uri]) {
+  // Immutable first, so nothing beside the file (a -wal or -shm someone left there) is read or locked; the plain path
+  // only for a file that won't open that way. Its schema isn't trusted to run functions while it's looked at.
+  for (const target of [uri, full]) {
     try {
       db = new DatabaseSync(target, { readOnly: true });
-      db.exec("PRAGMA busy_timeout = 250; PRAGMA query_only = ON;");
+      db.exec("PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 250; PRAGMA query_only = ON;");
       db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
       break;
     } catch {
@@ -267,6 +269,12 @@ function sqliteOverview(full) {
         // Never execute arbitrary views (recursive CTEs or cross joins can stall indefinitely).
         parts.push(`\n## view ${obj.name} · view`);
         if (obj.sql) parts.push(String(obj.sql).trim());
+        continue;
+      }
+      if (/^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(String(obj.sql || ""))) {
+        // Nor virtual tables: reading one runs its module's code over whatever the file holds. Shown as views are.
+        parts.push(`\n## table ${obj.name} · virtual table`);
+        parts.push(String(obj.sql).trim());
         continue;
       }
       const ident = quoteSqliteIdent(obj.name);
@@ -377,10 +385,11 @@ function decodeText(data) {
 }
 
 /**
- * The entries of a zip whose names pass `wanted`, unpacked (stored or deflated; no zip64, no
- * encryption: those throw). @param {Buffer} data @param {(name: string) => boolean} wanted @returns {Map<string, Buffer>}
+ * The entries of a zip whose names pass `wanted`, unpacked (stored or deflated; no zip64, no encryption: those
+ * throw). What they unpack to in all may not pass `max`: counted as they really unpack, not as their headers claim.
+ * @param {Buffer} data @param {(name: string) => boolean} wanted @param {number} [max] @returns {Map<string, Buffer>}
  */
-function unzip(data, wanted) {
+function unzip(data, wanted, max = MAX_UNZIPPED_BYTES) {
   let end = -1;
   for (let at = data.length - 22; at >= Math.max(0, data.length - 65_557); at--) {
     if (data.readUInt32LE(at) === 0x06054b50) { end = at; break; }
@@ -406,13 +415,24 @@ function unzip(data, wanted) {
     at += 46 + nameLength + extraLength + commentLength;
     if (!wanted(name)) continue;
     if (flags & 1) throw new Error("an encrypted file");
-    total += size;
-    if (total > MAX_UNZIPPED_BYTES) throw new Error("too large unpacked");
+    if (total + size > max) throw new Error("too large unpacked"); // what it claims, before unpacking any of it
     if (local + 30 > data.length || data.readUInt32LE(local) !== 0x04034b50) throw new Error("a damaged zip file");
     const start = local + 30 + data.readUInt16LE(local + 26) + data.readUInt16LE(local + 28);
     const body = data.subarray(start, start + packed);
-    if (method === 0) out.set(name, body);
-    else if (method === 8) out.set(name, zlib.inflateRawSync(body, { maxOutputLength: Math.max(size, 1) + 1024 }));
+    let unpacked;
+    if (method === 0) unpacked = body;
+    else if (method === 8) {
+      // Never past what's left of the allowance, however little the entry claims.
+      const left = max - total;
+      const limit = Math.min(Math.max(size, 1) + 1024, left + 1);
+      try { unpacked = zlib.inflateRawSync(body, { maxOutputLength: Math.max(limit, 1) }); } catch (error) {
+        if (limit > left && /** @type {any} */ (error)?.code === "ERR_BUFFER_TOO_LARGE") throw new Error("too large unpacked");
+        throw error;
+      }
+    } else continue;
+    total += unpacked.length;
+    if (total > max) throw new Error("too large unpacked");
+    out.set(name, unpacked);
   }
   return out;
 }
