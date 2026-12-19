@@ -7,11 +7,19 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
+const { createHash } = require("node:crypto");
 
 const root = path.resolve(__dirname, "..");
-const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 // What ships: nothing else (no tests, private notes, or repo-only docs — only docs/REFERENCE.md for solder:help).
 const INCLUDE = ["package.json", "README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "docs/REFERENCE.md", "src", "media"];
+const files = extensionFiles();
+/** @param {string} name */
+function text(name) {
+  const file = files.find((f) => f.name === "extension/" + name);
+  if (!file) throw new Error("Missing " + name);
+  return file.data.toString("utf8");
+}
+const manifest = JSON.parse(text("package.json"));
 
 /** The repository on GitHub, from package.json: the Marketplace's links point there. */
 const repository = String(manifest.repository?.url || "").replace(/\.git$/, "");
@@ -39,15 +47,26 @@ function extensionFiles() {
   /** @param {string} relative */
   const walk = (relative) => {
     const full = path.join(root, relative);
-    if (fs.statSync(full).isDirectory()) {
+    const stat = fs.lstatSync(full);
+    if (stat.isSymbolicLink()) throw new Error("Refusing symlink: " + relative);
+    if (stat.isDirectory()) {
       for (const name of fs.readdirSync(full).sort()) walk(path.join(relative, name));
     } else {
       // vsce names the license LICENSE.txt; the Marketplace looks for that.
       const name = relative === "LICENSE" ? "LICENSE.txt" : relative;
-      files.push({ name: "extension/" + name.split(path.sep).join("/"), data: fs.readFileSync(full) });
+      if (!stat.isFile()) throw new Error("Not a regular file: " + relative);
+      const data = /\.(js|json|css|html|md|svg|txt)$/i.test(name)
+        ? Buffer.from(fs.readFileSync(full, "utf8").replace(/\r\n/g, "\n")) : fs.readFileSync(full);
+      files.push({ name: "extension/" + name.split(path.sep).join("/"), data });
     }
   };
-  for (const item of INCLUDE) walk(item);
+  for (const item of INCLUDE) {
+    // Explicit nested inputs (docs/REFERENCE.md) bypass the directory walk.
+    for (let dir = path.dirname(item); dir !== "."; dir = path.dirname(dir)) {
+      if (fs.lstatSync(path.join(root, dir)).isSymbolicLink()) throw new Error("Refusing symlink: " + dir);
+    }
+    walk(item);
+  }
   return files;
 }
 
@@ -117,7 +136,7 @@ function zip(files) {
   const locals = [];
   const centrals = [];
   let offset = 0;
-  const time = dosTime(new Date());
+  const time = dosTime();
   for (const file of files) {
     const name = Buffer.from(file.name, "utf8");
     const packed = zlib.deflateRawSync(file.data, { level: 9 });
@@ -159,20 +178,26 @@ function zip(files) {
   return Buffer.concat([...locals, directory, end]);
 }
 
-/** @param {Date} d */
-function dosTime(d) {
-  return (((d.getFullYear() - 1980) << 25) | ((d.getMonth() + 1) << 21) | (d.getDate() << 16) |
-    (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) >>> 0;
+// DOS dates start in 1980 and have two-second resolution. Use UTC on every host.
+function dosTime() {
+  const epoch = process.env.SOURCE_DATE_EPOCH ?? "0";
+  const d = new Date(Math.max(315532800, Number(epoch)) * 1000);
+  if (!/^\d+$/.test(epoch) || !Number.isFinite(d.getTime()) || d.getUTCFullYear() > 2107) throw new Error("Invalid SOURCE_DATE_EPOCH");
+  return (((d.getUTCFullYear() - 1980) << 25) | ((d.getUTCMonth() + 1) << 21) | (d.getUTCDate() << 16) |
+    (d.getUTCHours() << 11) | (d.getUTCMinutes() << 5) | (d.getUTCSeconds() >> 1)) >>> 0;
 }
 
-const files = extensionFiles();
 const all = [
   { name: "extension.vsixmanifest", data: Buffer.from(vsixManifest(), "utf8") },
   { name: "[Content_Types].xml", data: Buffer.from(contentTypes(["x.vsixmanifest", ...files.map((f) => f.name)]), "utf8") },
   ...files,
-  { name: "extension/readme.marketplace.md", data: Buffer.from(marketplaceReadme(fs.readFileSync(path.join(root, "README.md"), "utf8")), "utf8") },
+  { name: "extension/readme.marketplace.md", data: Buffer.from(marketplaceReadme(text("README.md")), "utf8") },
 ];
 if (!manifest.publisher || !manifest.name || !manifest.version) throw new Error("package.json needs publisher, name, and version");
 const out = path.join(root, `${manifest.publisher}.${manifest.name}-${manifest.version}.vsix`);
-fs.writeFileSync(out, zip(all));
-console.log(`${path.basename(out)}: ${files.length} files, ${(fs.statSync(out).size / 1024).toFixed(1)} KB`);
+const archive = zip(all);
+fs.writeFileSync(out, archive);
+for (const { name, data } of [...all, { name: path.basename(out), data: archive }]) {
+  console.log(createHash("sha256").update(data).digest("hex") + "  " + name);
+}
+console.log(`${all.length} members, ${archive.length} bytes`);

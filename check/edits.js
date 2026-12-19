@@ -3,7 +3,7 @@
 // One of Solder's checks inside a real VS Code: run with `node check/run.js edits` (see check/README.md).
 // Runs inside a real VS Code extension host: edit_file's indentation shift, misses with the file's lines, and one
 // problems check for several edits to a file in a reply; a file with no tab checked in a background tab; an edit and a
-// write in one reply settled together.
+// write in one reply settled together, also when VS Code opens the edited file itself during the change.
 const vscode = require("vscode");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -161,34 +161,101 @@ async function main() {
   check("D: the files are checked together at the end: clean file confirmed, error found in its file", both.length === 2 && dCalc?.text === " No new problems." && dCalc?.summary === "" && !!dTax && /nope/.test(dTax.text), JSON.stringify(both));
   check("D: ... and the break the second edit fixed (a missing argument) isn't reported", !/Expected 2 arguments/.test(JSON.stringify(both)), JSON.stringify(both));
 
+  // Tabs, told apart by file. Which ones a problems check opened is told from the tabs at settlement (checkChanged's
+  // start, when Solder samples what's already open), not from the tabs before the change: VS Code itself opens a
+  // hidden file that stays unsaved past its dirty-file delay (inactive and pinned), and Solder leaves a tab it didn't
+  // open. Such a tab is logged as a NOTE and closed here, so the next check starts from the same tabs.
+  const tabs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs);
+  const tabKey = (t) => { const uri = t.input?.uri ?? t.input?.modified; return uri?.scheme === "file" ? uri.fsPath.toLowerCase() : "tab:" + t.label; };
+  const tabKeys = () => tabs().map(tabKey);
+  const shortName = (key) => key.startsWith("tab:") ? key.slice(4) : path.basename(key);
+  /** A change and its problems check: the check's own tabs must close, and the tabs open before it stay. */
+  async function checkTabs(name, change) {
+    const before = tabKeys();
+    let settled = null;
+    const checkChanged = tools.checkChanged;
+    tools.checkChanged = function (entries) { settled ??= tabKeys(); return checkChanged.call(this, entries); };
+    let result;
+    try { result = await change(); } finally { tools.checkChanged = checkChanged; }
+    const after = tabKeys();
+    const byVsCode = (settled || []).filter((key) => !before.includes(key));
+    check(`${name}: the problems check ran`, settled !== null);
+    check(`${name}: ... the tabs it opened are closed again`, after.every((key) => (settled || before).includes(key)), JSON.stringify({ settled, after }));
+    check(`${name}: ... and the tabs open before the change are still open`, before.every((key) => after.includes(key)), JSON.stringify({ before, after }));
+    if (byVsCode.length) {
+      log("NOTE", `${name}: VS Code opened ${byVsCode.map(shortName).join(", ")} itself during the change (unsaved past its dirty-file delay); ` +
+        `${byVsCode.some((key) => after.includes(key)) ? "Solder left that tab, as it didn't open it" : "it was closed by the end"}.`);
+      const stray = tabs().filter((t) => byVsCode.includes(tabKey(t)) && !t.isDirty);
+      if (stray.length) await vscode.window.tabGroups.close(stray, true);
+    }
+    return { result, byVsCode };
+  }
+
   // E. A file with no tab: TypeScript checks only files in one, so the check opens it in a background tab, says the
   // errors as found now (nothing checked it before the change), and closes the tab again.
-  const tabNames = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).map((t) => t.label);
   await vscode.commands.executeCommand("workbench.action.closeAllEditors");
   await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file), { preview: false });
-  const startTabs = JSON.stringify(tabNames());
   const closed = path.join(ws, "closed.ts");
   fs.writeFileSync(closed, "export const c: number = 1;\n");
   began = Date.now();
-  const e1 = await tools.run("edit_file", { path: "closed.ts", old_text: "= 1;", new_text: "= notDefinedAnywhere;" }, { chat, signal: AbortSignal.timeout(30000) });
+  const { result: e1 } = await checkTabs("E", () => tools.run("edit_file", { path: "closed.ts", old_text: "= 1;", new_text: "= notDefinedAnywhere;" }, { chat, signal: AbortSignal.timeout(30000) }));
   log("E:", e1.output, `(${Date.now() - began} ms)`);
   check("E: an edit that breaks a .ts file with no tab is reported", /notDefinedAnywhere/.test(e1.output) && /wasn't checked before your change/.test(e1.output), e1.output);
-  check("E: ... the view as it was, no tab left open", JSON.stringify(tabNames()) === startTabs && vscode.window.activeTextEditor?.document.fileName.toLowerCase() === file.toLowerCase(), JSON.stringify(tabNames()));
+  check("E: ... and the editor in view is still the one that was", vscode.window.activeTextEditor?.document.fileName.toLowerCase() === file.toLowerCase(), vscode.window.activeTextEditor?.document.fileName);
 
   // F. One reply that edits a file and writes another: neither waits for its own check; the reply's check settles
   // both once, in background tabs that are closed again.
   fs.writeFileSync(path.join(ws, "f1.ts"), "export const f: number = 1;\n");
   began = Date.now();
-  const f1 = await tools.run("edit_file", { path: "f1.ts", old_text: "= 1;", new_text: "= missingOne;" }, { chat, signal: AbortSignal.timeout(30000), edit: { group: "g5", more: true } });
-  const f2 = await tools.run("write_file", { path: "f2.ts", content: "export const g: number = missingTwo;\n" }, { chat, signal: AbortSignal.timeout(30000), edit: { group: "g5", more: true } });
-  const quick = Date.now() - began;
-  const mixed = await tools.settleEdits("g5");
+  let f1, f2, quick;
+  const { result: mixed } = await checkTabs("F", async () => {
+    f1 = await tools.run("edit_file", { path: "f1.ts", old_text: "= 1;", new_text: "= missingOne;" }, { chat, signal: AbortSignal.timeout(30000), edit: { group: "g5", more: true } });
+    f2 = await tools.run("write_file", { path: "f2.ts", content: "export const g: number = missingTwo;\n" }, { chat, signal: AbortSignal.timeout(30000), edit: { group: "g5", more: true } });
+    quick = Date.now() - began;
+    return tools.settleEdits("g5");
+  });
   log("F:", f1.output, "|", f2.output, "|", JSON.stringify(mixed), `(changes ${quick} ms, all ${Date.now() - began} ms)`);
   check("F: neither change waited for its own check", f1.output.split("\n").length === 1 && f2.output.split("\n").length === 1 && quick < 2000, `${quick} ms`);
   check("F: the reply's check found both files' errors", mixed.length === 2 && /missingOne/.test(mixed.find((m) => m.path === "f1.ts")?.text || "")
     && /missingTwo/.test(mixed.find((m) => m.path === "f2.ts")?.text || ""), JSON.stringify(mixed));
   check("F: ... once", (await tools.settleEdits("g5")).length === 0);
-  check("F: ... and no tab left open", JSON.stringify(tabNames()) === startTabs, JSON.stringify(tabNames()));
+
+  // F240 and F950: F again, with VS Code made to open the edited file itself during the change, or not. The edit is
+  // held 950 ms after VS Code applies it and a save participant takes 350 ms, so the file stays unsaved past VS Code's
+  // 800 ms dirty-file delay; 240 ms keeps it under. These timings failed F's old "no tab left open" 5 of 5 times and
+  // passed it 5 of 5 (reliability audit R9). Either way the check's own tabs close and both errors are found.
+  {
+    const own = require("node:module").createRequire(path.join(REPO, "src", "tools.js"))("vscode");
+    for (const delay of [240, 950]) {
+      const one = `held_${delay}.ts`, two = `written_${delay}.ts`, group = `held${delay}`;
+      fs.writeFileSync(path.join(ws, one), "export const f: number = 1;\n");
+      const { result: found, byVsCode } = await checkTabs(`F${delay}`, async () => {
+        const applyEdit = own.workspace.applyEdit;
+        own.workspace.applyEdit = async function (...args) {
+          const applied = await applyEdit.apply(this, args);
+          await new Promise((res) => setTimeout(res, delay));
+          return applied;
+        };
+        const saving = vscode.workspace.onWillSaveTextDocument((e) => {
+          if (path.basename(e.document.fileName) === one) e.waitUntil(new Promise((res) => setTimeout(() => res([]), 350)));
+        });
+        try {
+          await tools.run("edit_file", { path: one, old_text: "= 1;", new_text: "= missingOne;" }, { chat, signal: AbortSignal.timeout(30000), edit: { group, more: true } });
+        } finally {
+          own.workspace.applyEdit = applyEdit;
+          saving.dispose();
+        }
+        await tools.run("write_file", { path: two, content: "export const g: number = missingTwo;\n" }, { chat, signal: AbortSignal.timeout(30000), edit: { group, more: true } });
+        return tools.settleEdits(group);
+      });
+      log(`F${delay}:`, JSON.stringify(found), "| opened by VS Code:", JSON.stringify(byVsCode.map(shortName)));
+      check(`F${delay}: both files' errors found`, found.length === 2 && /missingOne/.test(found.find((m) => m.path === one)?.text || "")
+        && /missingTwo/.test(found.find((m) => m.path === two)?.text || ""), JSON.stringify(found));
+      if (delay === 950 && !byVsCode.some((key) => shortName(key) === one)) {
+        log("NOTE", `F950: VS Code didn't open ${one} itself during the change here, so the race this timing makes wasn't shown.`);
+      }
+    }
+  }
 
   // G. read_file of a wrong folder (VS Code's own findFiles): the one file of that name is read; two of them, the error.
   fs.mkdirSync(path.join(ws, "g", "src"), { recursive: true });
