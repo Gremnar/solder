@@ -13,7 +13,7 @@
 #     2. the Marketplace exchanges it (POST _apis/gallery/token) for a credential that lasts 15 minutes;
 #     3. the package is uploaded with it (PUT _apis/gallery/publishers/gremnar/extensions/solder).
 #   The tokens stay in that one step's shell and reach curl on its standard input (--config -): never on a command
-#   line, in a file or in GITHUB_ENV.
+#   line, in a file or in GITHUB_ENV. Those requests go over HTTPS only, TLS 1.2 or later.
 #
 # The Marketplace accepts the exchange only for a Trusted Publishing policy on the gremnar publisher
 # (marketplace.visualstudio.com/manage → gremnar → Trusted Publishing) naming this repository and this workflow
@@ -161,13 +161,13 @@ jobs:
           plain() { [[ "$1" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; }
           if ! plain "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"; then echo "::error::GitHub gave no OIDC request token (the job needs id-token: write)."; exit 1; fi
           oidc=$(printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
-            curl --config - --silent --show-error --fail-with-body --max-time 60 --header "Accept: application/json" \
+            curl --config - --proto '=https' --tlsv1.2 --silent --show-error --fail-with-body --max-time 60 --header "Accept: application/json" \
               "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=marketplace.visualstudio.com" | jq -r '.value // empty')
           if ! plain "$oidc"; then echo "::error::GitHub gave no usable OIDC token (the job needs id-token: write)."; exit 1; fi
           echo "::add-mask::$oidc"
 
           answer=$(printf 'header = "Authorization: FederatedToken %s"\n' "$oidc" |
-            curl --config - --silent --show-error --max-time 60 --write-out '\n%{http_code}' \
+            curl --config - --proto '=https' --tlsv1.2 --silent --show-error --max-time 60 --write-out '\n%{http_code}' \
               --request POST --header "Content-Type: application/json" --header "Accept: application/json" --header "User-Agent: vsce" \
               --data '{"publisherName":"gremnar"}' "$gallery/token?api-version=7.2-preview.1")
           status=${answer##*$'\n'}
@@ -185,7 +185,7 @@ jobs:
 
           version="7.2-preview.2"
           answer=$(printf 'user = "OAuth:%s"\n' "$credential" |
-            curl --config - --silent --show-error --max-time 300 --write-out '\n%{http_code}' \
+            curl --config - --proto '=https' --tlsv1.2 --silent --show-error --max-time 300 --write-out '\n%{http_code}' \
               --request PUT --header "Content-Type: application/octet-stream" \
               --header "Accept: application/json;api-version=$version" --header "X-Market-CI-Provider: github-actions" \
               --data-binary "@out/$VSIX" "$gallery/publishers/gremnar/extensions/solder?api-version=$version")

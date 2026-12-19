@@ -13,7 +13,7 @@ const read = (name) => fs.readFileSync(path.join(__dirname, "..", ".github", "wo
 function step(text, job, name) {
   const lines = text.split("\n");
   let i = lines.indexOf(`  ${job}:`);
-  assert.ok(i >= 0, job);
+  assert.ok(i >= 0, name);
   while (++i < lines.length && !/^ {2}\S/.test(lines[i]) && lines[i].trim() !== `- name: ${name}`);
   assert.ok(i < lines.length && lines[i].trim() === `- name: ${name}`, `${job} / ${name}`);
   while (!/^\s+run: \|$/.test(lines[++i])) assert.ok(!/^\s+- name:/.test(lines[i]), `${name} has a run block`);
@@ -23,8 +23,18 @@ function step(text, job, name) {
   return out.join("\n").trim();
 }
 
+/** A job's lines, its name line included. @param {string} text @param {string} name */
+function job(text, name) {
+  const lines = text.split("\n");
+  const i = lines.indexOf(`  ${name}:`);
+  assert.ok(i >= 0, name);
+  let end = i + 1;
+  while (end < lines.length && !/^ {0,2}\S/.test(lines[end])) end++;
+  return lines.slice(i, end).join("\n");
+}
+
 /** @param {string} text @param {string} key */
-const pins = (text, key) => [...text.matchAll(new RegExp(`^ +${key}: "([^"]+)"$`, "gm"))].map((m) => m[1]);
+const pins =(text, key) => [...text.matchAll(new RegExp(`^ +${key}: "([^"]+)"$`, "gm"))].map((m) => m[1]);
 
 test("The tests' and the release check's standalone Node.js are one pinned 24.x, checked the same way", () => {
   const tests = read("tests.yml"), market = read("marketplace.yml");
@@ -69,4 +79,19 @@ test("Workflow tokens stay out of .git/config, GITHUB_ENV and command lines; eve
   for (const job of ["test", "node24"]) assert.match(step(tests, job, "Get the code"), /GIT_CONFIG_VALUE_0=/);
   assert.match(step(tests, "test", "Syntax"), /\bmedia\/\*\.js\b/);
   assert.ok(fs.readdirSync(path.join(__dirname, "..", "media")).includes("visual.js"));
+});
+
+test("Publishing waits for the release check to pass, and its tokens go over HTTPS only, TLS 1.2 or later", () => {
+  const market = read("marketplace.yml");
+  const publish = job(market, "publish");
+  assert.match(publish, /^ {4}needs: check$/m, "the publish job needs the check job");
+  assert.doesNotMatch(publish, /^ {4}if:/m, "nothing lets the publish job run when the check job didn't pass");
+  assert.match(publish, /^ {6}id-token: write\b/m);
+  assert.doesNotMatch(market.replace(publish, ""), /id-token/, "only the publish job gets an OIDC token");
+  // Every curl in either workflow: the token-bearing ones and the Node.js download.
+  const calls = ["tests.yml", "marketplace.yml"].flatMap((name) => read(name).split("\n").filter((l) => /^\s*curl\s/.test(l)));
+  assert.equal(calls.length, 5);
+  for (const call of calls) assert.match(call, / --proto '=https' --tlsv1\.2 /, call.trim());
+  const tokens = step(market, "publish", "Publish it to the Marketplace (Trusted Publishing)").split("\n").filter((l) => /\bcurl\b/.test(l) && !/^\s*#/.test(l));
+  assert.deepEqual(tokens.map((l) => l.trim().split(" ").slice(0, 6).join(" ")), Array(3).fill("curl --config - --proto '=https' --tlsv1.2"));
 });
