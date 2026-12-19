@@ -61,6 +61,11 @@ const CACHED_BATCH_RESULT_CHARS = 180_000;
 const ASSIST_BATCH_RESULT_CHARS = 240_000;
 /** Compaction runs only when what it can summarise is at least this share of the limit. */
 const MIN_COMPACT_SHARE = 0.15;
+/**
+ * After an automatic summary fails, the chat isn't summarised automatically again (on that model) until it has grown
+ * by this share of the limit since; each further failure in a row doubles the share, up to the whole limit.
+ */
+const COMPACT_RETRY_GROWTH = 0.1;
 /** How often the panel hears that a tool call is still being written. */
 const DRAFTING_EVERY_MS = 400;
 /** The most of /compact's "what to keep" that goes into the summary request. */
@@ -156,13 +161,21 @@ function estimate(text) {
  *   readOnly: Solder's read-only mode: the tools that change files are neither offered nor run
  */
 
+/**
+ * A chat's last failed automatic summary: the range and model it was for, how big the chat was (in tokens, as
+ * estimated), and how many failed in a row.
+ * @typedef {{attempt: string, model: string, tokens: number, failures: number}} CompactHold
+ */
+
 class Engine {
   /**
    * @param {{client: any, host: Host, settings: () => Settings, onEvent: (event: any) => void,
-   *          retryDelays?: number[], now?: () => Date}} options
+   *          retryDelays?: number[], now?: () => Date, compactHolds?: Map<string, CompactHold>}} options
+   *   compactHolds: failed automatic summaries by chat, kept by whoever outlives this engine (the panel, across runs)
    */
-  constructor({ client, host, settings, onEvent, retryDelays = RETRY_DELAYS_MS, now = () => new Date() }) {
+  constructor({ client, host, settings, onEvent, retryDelays = RETRY_DELAYS_MS, now = () => new Date(), compactHolds = new Map() }) {
     this.client = client;
+    this.compactHolds = compactHolds;
     this.host = host;
     this.settings = settings;
     this.emit = onEvent;
@@ -1755,13 +1768,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const liveSystem = options.system !== undefined ? options.system
       : (!assistLane && !effectivePre?.pinned ? await this.host.systemPrompt(chat) : "");
     const effective = !assistLane ? (effectivePre?.pinned ? effectivePre : pinnedPrefixOf(chat, liveSystem, settings)) : null;
+    let tokens = 0; // the chat as it would go, in tokens as estimated (automatic checks only)
     if (!force) {
       trim(chat, compactAt, cacheOpts);
       const sys = effective ? effective.system : liveSystem;
       const built = outbound(chat, sys, options.imageUrl, options.reuse ? { ...cacheOpts, lockFold: true } : cacheOpts);
       const size = estimateMessages(built) + (options.workerTokens || 0)
         + estimate(JSON.stringify(effective ? effective.tools : toolDefinitions(!!settings.readOnly, settings.hasDocs !== false, settings.hasGit !== false, offersDelegation(chat, settings))));
-      if (size * ratio < compactAt) {
+      tokens = size * ratio;
+      if (tokens < compactAt) {
         if (options.reuse) {
           options.reuse.messages = built;
           options.reuse.system = sys;
@@ -1784,10 +1799,16 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // Summarising a sliver (a warm-up turn before a huge one) costs a request and saves nothing.
     const summarisable = chat.messages.slice(start, cut).reduce((sum, m) => sum + sizeOf(m, !preservePrefix, options.imageUrl), 0) * ratio;
     if (!force && summarisable < compactAt * MIN_COMPACT_SHARE) return "skipped";
-    // A summary that failed isn't asked for again before every step of the same task: once per task and model.
-    const attempt = `${start}:${cut}:${limit}:${modelOf(chat, settings)}`;
-    const failed = (this._compactFailed ??= new Map());
-    if (!force && failed.get(chat.id) === attempt) return "skipped";
+    // A summary that failed isn't asked for again before every step of the same task (once per task and model), nor
+    // billed again before every new message: not on that model until the chat has grown enough since. /compact always
+    // tries, and a summary that works clears the hold.
+    const model = modelOf(chat, settings);
+    const attempt = `${start}:${cut}:${limit}:${model}`;
+    const hold = this.compactHolds.get(chat.id);
+    const held = hold?.model === model ? hold : undefined;
+    if (!force && held && (held.attempt === attempt
+      || tokens < held.tokens + compactAt * Math.min(1, COMPACT_RETRY_GROWTH * 2 ** (held.failures - 1)))) return "skipped";
+    const holdBack = () => { if (!force) this.compactHolds.set(chat.id, { attempt, model, tokens, failures: (held?.failures || 0) + 1 }); };
     const focus = String(options.focus || "").trim().slice(0, MAX_FOCUS_CHARS);
     this.emit({ type: "compacting", chat: chat.id });
     let reply;
@@ -1864,7 +1885,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     } catch (error) {
       if (error instanceof Cancelled || signal.aborted) throw new Cancelled();
       this.emit({ type: "compaction-failed", chat: chat.id, message: error instanceof Error ? error.message : String(error) });
-      if (!force) failed.set(chat.id, attempt);
+      holdBack();
       return "failed";
     }
     if (!spent) this._spend(chat, reply.usage, reply.credits, freeSide, true); // free when an Assist model wrote it
@@ -1874,10 +1895,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const problem = summaryProblem(reply, whole);
     if (problem) {
       this.emit({ type: "compaction-failed", chat: chat.id, message: problem });
-      if (!force) failed.set(chat.id, attempt);
+      holdBack();
       return "failed";
     }
     chat.compaction = { through: cut, summary: reply.content.trim() };
+    this.compactHolds.delete(chat.id);
     pruneCompacted(chat);
     // New compaction epoch: release pinned prefix so the next Tool request snapshots fresh workspace instructions/rules.
     delete /** @type {any} */ (chat).cachePrefix;

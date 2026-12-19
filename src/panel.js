@@ -185,6 +185,9 @@ function visibleItemsSlice(allItems, extraShown = 0) {
 
 /** How often the organisation's policy is read again. */
 const POLICY_MS = 30 * 60_000;
+/** The least time a failed automatic summary's notice stays up before thinking or the reply's words replace it. */
+const COMPACT_NOTICE_MS = 5_000;
+const COMPACT_FAILED_STATUS = "Couldn't summarise the older part of this chat; sending it as it is.";
 
 class SolderPanel {
   /** @param {vscode.ExtensionContext} context */
@@ -225,6 +228,8 @@ class SolderPanel {
     this.lastAnswers = new Map();
     /** @type {Map<string, "done" | "error">} away chats that finished or failed since you last opened them */
     this.unreadChats = new Map();
+    /** Failed automatic summaries by chat, kept across runs (each run has its own engine). @type {Map<string, any>} */
+    this.compactHolds = new Map();
     /** Monotonic counter bumped on in-place transcript changes (undo, sync, edits, engine events) for `items()` caching. */
     this._itemsGen = 0;
     /** Last built `items()` payload keyed by transcript fingerprint. @type {{key: string, items: any[]}} */
@@ -613,6 +618,7 @@ class SolderPanel {
       host: this.host(run),
       settings: () => ({ ...this.settings(), testRunner: !!this.testsOffered(run), runEnabled: this.commandsOffered(run) }),
       onEvent: (event) => this.onEvent(event, run),
+      compactHolds: this.compactHolds,
     });
   }
 
@@ -3063,18 +3069,21 @@ class SolderPanel {
     const interactive = active.interactive !== false;
     const title = active.chat?.title || (isViewed ? this.chat.title : "another chat");
     const clearWait = () => { active.statusUntil = 0; active.statusKind = ""; };
+    // A failed automatic summary's notice isn't replaced at once by the thinking that follows it, or the first words.
+    const noticeUp = active.status === COMPACT_FAILED_STATUS && Date.now() < (active.noticeUntil || 0);
     switch (event.type) {
       case "delta":
         active.live += event.text;
-        active.status = "";
+        if (!noticeUp) active.status = "";
         clearWait();
         if (isViewed) this.postLive();
         return;
       case "thinking":
         clearWait();
+        active.running = "";
+        if (noticeUp) break;
         active.status = event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
           : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…";
-        active.running = "";
         break;
       case "assist":
         if (event.kind === "ended") { clearWait(); active.status = "Assist session expired; carrying chat over…"; break; }
@@ -3104,7 +3113,12 @@ class SolderPanel {
         if (isViewed) this.sendStepOutput(event.id);
         return;
       case "compacting": clearWait(); active.status = "Summarising the older part of this chat to save tokens…"; break;
-      case "compaction-failed": clearWait(); active.status = "Couldn't summarise the older part of this chat; sending it as it is."; active.compactProblem = event.message || ""; break;
+      case "compaction-failed":
+        clearWait();
+        active.status = COMPACT_FAILED_STATUS;
+        active.noticeUntil = Date.now() + COMPACT_NOTICE_MS;
+        active.compactProblem = event.message || "";
+        break;
       case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
       case "command-queued": active.running = ""; active.status = "Waiting for the command folder…"; clearWait(); if (isViewed) this._itemsGen++; break;
       case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
