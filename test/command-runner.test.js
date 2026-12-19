@@ -1057,6 +1057,7 @@ test("A script's own arguments repeat as flags, plain values and saved files; a 
     ["node", ["verify.cjs", "--fast"]], ["node", ["verify.cjs", "--n=3", "name"]], ["node", ["verify.cjs", "data/in.json"]],
     ["node", ["verify.cjs", "data", "."]], ["node", ["../verify.cjs", ".."], "data"], ["pwsh", ["-File", "build.ps1", "-Fast"]],
     ["pwsh", ["-NoProfile", "-File", "build.ps1", "-Name", "x"]], ["python", ["check.py", "-v", "--count=2"]],
+    ["node", ["verify.cjs", "--input=data/in.json"]],
   ];
   for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
   /** @type {[string, string[], string?][]} */
@@ -1065,7 +1066,8 @@ test("A script's own arguments repeat as flags, plain values and saved files; a 
     ["node", ["verify.cjs", "--config=../" + away + "/x.json"]], ["node", ["verify.cjs", "--config", "../" + away + "/x.json"]],
     ["node", ["verify.cjs", "linked"]], ["node", ["verify.cjs", "linked/x.json"]], ["node", ["verify.cjs", "data/missing.json"]],
     ["node", ["verify.cjs", ".."]], ["pwsh", ["-File", "build.ps1", "-Path", "../x"]], ["pwsh", ["-File", "build.ps1", "-Name:x"]],
-    ["python", ["check.py", "C:x"]],
+    ["python", ["check.py", "C:x"]], ["node", ["verify.cjs", "--input=data/missing.json"]], ["node", ["verify.cjs", "--input=linked/x.json"]],
+    ["node", ["verify.cjs", "--input=@x"]],
   ];
   for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
   const before = plan("node", ["verify.cjs", "data/in.json"]);

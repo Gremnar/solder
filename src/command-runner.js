@@ -593,16 +593,17 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     }
 
     // A script's own arguments, which its saved code reads. Each must be a flag (`-x`, `--name`, perhaps with "=" and a
-    // plain value), a plain value, or a saved file: a word that names something, a plain one in the run folder, must
-    // be inside the working folder once links are followed. A path outside it, a response file or anything else asks.
+    // value), a plain value, or a saved file, and so must a flag's value: a word that names something, a plain one in
+    // the run folder, must be inside the working folder once links are followed. A path outside it, a response file or
+    // anything else asks.
     const inside = (/** @type {string} */ word) => {
       const full = path.resolve(run, word);
       try { return under(full, root) && under(nearestReal(full), root); } catch { return false; }
     };
+    const scriptWord = (/** @type {string} */ word) => (plainValue(word) && inside(word)) || (!/^[@/\\]/.test(word) && saved(word));
     const scriptWords = (/** @type {string[]} */ words) => words.every(word => {
       const flag = /^--?[a-z][\w-]*(?:=([^]*))?$/i.exec(word);
-      if (flag) return flag[1] === undefined || (plainValue(flag[1]) && inside(flag[1]));
-      return (plainValue(word) && inside(word)) || (!/^[@/\\]/.test(word) && saved(word));
+      return flag ? flag[1] === undefined || scriptWord(flag[1]) : scriptWord(word);
     });
     let repeatable = false;
     if (POWERSHELL.test(tool)) {
