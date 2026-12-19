@@ -799,6 +799,12 @@ test("Run excludes external scripts reached through junctions and tool homes tha
   const plan = commandPlan(context, { program: "node", args: ["linked/check.js"] });
   assert.equal(plan?.repeatable, false);
   assert.equal(plan.env.CARGO_HOME, undefined);
+  // A home not made yet is kept, judged by where its nearest existing folder really is.
+  context.env.CARGO_HOME = path.join(tools, "not made", "cargo");
+  context.env.GOPATH = path.join(tools, "alias", "not made");
+  const later = commandPlan(context, { program: "node", args: ["linked/check.js"] });
+  assert.equal(later?.env.CARGO_HOME, context.env.CARGO_HOME);
+  assert.equal(later.env.GOPATH, undefined);
 });
 
 test("Run checks the refused program name after following an alias", t => {

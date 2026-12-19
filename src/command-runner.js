@@ -245,6 +245,18 @@ function npmCheck(folder, list) {
   } catch { return false; }
 }
 
+/** Where a folder really is, links followed, even before it's made: its nearest existing folder's real path and the
+ * rest. @param {string} folder */
+function nearestReal(folder) {
+  const rest = [];
+  for (let at = folder; ; at = path.dirname(at)) {
+    try { return path.join(fs.realpathSync.native(at), ...rest.reverse()); } catch (error) {
+      if (/** @type {any} */ (error).code !== "ENOENT" || path.dirname(at) === at) throw error;
+    }
+    rest.push(path.basename(at));
+  }
+}
+
 /** @param {NodeJS.ProcessEnv} env @param {string[]} dirs @param {string[]} roots */
 function childEnv(env, dirs, roots) {
   /** @type {Record<string, string>} */
@@ -257,7 +269,7 @@ function childEnv(env, dirs, roots) {
     const value = read(env, name);
     if (typeof value !== "string" || !localPath(value)) continue;
     try {
-      const real = fs.realpathSync.native(value);
+      const real = nearestReal(value);
       if (localPath(real) && !roots.some(folder => under(value, folder) || under(real, folder))) out[name] = value;
     } catch { /* No verified local toolchain home. */ }
   }
