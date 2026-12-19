@@ -888,61 +888,110 @@ class ChatStore {
 const CHAT_LOCK_STALE_MS = 15_000;
 const CHAT_LOCK_WAIT_MS = 3_000;
 
-/** Acquire a recoverable per-file lockfile so cross-window settle -> rename/delete runs atomically. @param {string} target */
-async function acquireFileLock(target) {
+/** The wait between tries for a chat lock that's taken or can't be had just now. */
+const CHAT_LOCK_SLEEP_MS = 25;
+/** Tries at once, before waiting, after a lock went away (removed as stale, or gone as it was looked at). */
+const CHAT_LOCK_QUICK_TRIES = 3;
+/** Errors creating a lock file that pass on Windows (a lock being deleted, a scanner holding it): tried until the deadline. */
+const CHAT_LOCK_PASSING = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/**
+ * Acquire a recoverable per-file lockfile so cross-window settle -> rename/delete runs atomically. Every way of not
+ * getting it waits (a few quick tries only for a lock that just went away) and gives up at the deadline, naming the
+ * last I/O error met on the way, so a lock that can't be cleared never spins or hangs a save.
+ * @param {string} target @param {{waitMs?: number}} [options]
+ */
+async function acquireFileLock(target, { waitMs = CHAT_LOCK_WAIT_MS } = {}) {
   const lock = `${target}.lock`;
   const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const payload = JSON.stringify({ pid: process.pid, token, at: Date.now() });
-  const deadline = Date.now() + CHAT_LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
+  /** @type {any} the last I/O failure met while trying, reported if the wait runs out */
+  let problem = null;
+  let quick = 0;
+  /** Not this time: past the deadline, give up saying why; else wait a moment, or try at once after a lock went away. */
+  const again = async (/** @type {boolean} */ gone = false) => {
+    if (Date.now() >= deadline) {
+      const why = problem ? `: ${problem.code || problem.message}` : "";
+      const busyErr = new Error(`Timed out waiting for chat lock on ${path.basename(target)}${why}.`);
+      /** @type {any} */ (busyErr).code = "EBUSY";
+      if (problem) /** @type {any} */ (busyErr).cause = problem;
+      throw busyErr;
+    }
+    if (gone && quick < CHAT_LOCK_QUICK_TRIES) { quick++; return; }
+    quick = 0;
+    await new Promise((resolve) => setTimeout(resolve, CHAT_LOCK_SLEEP_MS));
+  };
   for (;;) {
-    try {
-      const fh = await fs.promises.open(lock, "wx");
-      try { await fh.writeFile(payload, "utf8"); } finally { await fh.close(); }
+    let fh;
+    try { fh = await fs.promises.open(lock, "wx"); } catch (error) {
+      const code = /** @type {any} */ (error)?.code;
+      if (code !== "EEXIST") {
+        if (!CHAT_LOCK_PASSING.has(code)) throw error;
+        problem = error;
+        await again();
+        continue;
+      }
+    }
+    if (fh) {
+      try { await fh.writeFile(payload, "utf8"); await fh.close(); } catch (error) {
+        // Ours, and empty or half written: removed, so nobody waits on it.
+        await fh.close().catch(() => {});
+        await fs.promises.rm(lock, { force: true }).catch(() => {});
+        throw error;
+      }
       return () => {
         try {
           const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
           if (cur?.token === token) fs.rmSync(lock, { force: true });
         } catch { /* already gone */ }
       };
-    } catch (error) {
-      if (/** @type {any} */ (error)?.code !== "EEXIST") throw error;
-      let stale = false;
-      let prevRaw = "";
-      try {
-        const st = await fs.promises.stat(lock);
-        const age = Date.now() - st.mtimeMs;
-        if (age > CHAT_LOCK_STALE_MS) stale = true;
-        else {
-          prevRaw = await fs.promises.readFile(lock, "utf8");
-          if (!prevRaw.trim()) {
-            if (age > 2_000) stale = true; // creator just opened with "wx" and hasn't finished writing payload
-          } else {
-            const info = JSON.parse(prevRaw);
-            const pid = Number(info?.pid);
-            if (pid && pid !== process.pid) {
-              try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
-            }
+    }
+    let stale = false;
+    let prevRaw = "";
+    try {
+      const st = await fs.promises.stat(lock);
+      const age = Date.now() - st.mtimeMs;
+      if (age > CHAT_LOCK_STALE_MS) stale = true;
+      else {
+        prevRaw = await fs.promises.readFile(lock, "utf8");
+        if (!prevRaw.trim()) {
+          if (age > 2_000) stale = true; // creator just opened with "wx" and hasn't finished writing payload
+        } else {
+          const info = JSON.parse(prevRaw);
+          const pid = Number(info?.pid);
+          if (pid && pid !== process.pid) {
+            try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
           }
         }
-      } catch (e) {
-        if (/** @type {any} */ (e)?.code === "ENOENT") continue;
-        try { if (Date.now() - (await fs.promises.stat(lock)).mtimeMs > 2_000) stale = true; } catch { continue; }
       }
-      if (stale) {
-        try {
-          if (!prevRaw || (await fs.promises.readFile(lock, "utf8")) === prevRaw) {
-            await fs.promises.rm(lock, { force: true });
-          }
-        } catch { /* another contender removed or replaced it */ }
+    } catch (e) {
+      if (/** @type {any} */ (e)?.code === "ENOENT") { await again(true); continue; }
+      if (/** @type {any} */ (e)?.code) problem = e;
+      let age = 0;
+      try { age = Date.now() - (await fs.promises.stat(lock)).mtimeMs; } catch (statError) {
+        if (/** @type {any} */ (statError)?.code === "ENOENT") { await again(true); continue; }
+        problem = statError;
+        await again();
         continue;
       }
-      if (Date.now() >= deadline) {
-        const busyErr = new Error(`Timed out waiting for chat lock on ${path.basename(target)}.`);
-        /** @type {any} */ (busyErr).code = "EBUSY";
-        throw busyErr;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      if (age > 2_000) stale = true;
     }
+    if (stale) {
+      let cleared = false;
+      try {
+        if (!prevRaw || (await fs.promises.readFile(lock, "utf8")) === prevRaw) {
+          await fs.promises.rm(lock, { force: true });
+        }
+        cleared = true; // removed, or another contender replaced it: try again at once
+      } catch (e) {
+        if (/** @type {any} */ (e)?.code === "ENOENT") cleared = true; // another contender removed it
+        else problem = e; // it can't be cleared just now: wait, and say so if the wait runs out
+      }
+      await again(cleared);
+      continue;
+    }
+    await again();
   }
 }
 
@@ -1049,4 +1098,4 @@ function adoptChats(old, store, home) {
   return copied;
 }
 
-module.exports = { beginBatch, endBatch, batchAlive, ChatStore, adoptChats, homeKey, serializeChat, bodyOf };
+module.exports = { beginBatch, endBatch, batchAlive, ChatStore, adoptChats, homeKey, serializeChat, bodyOf, acquireFileLock };
