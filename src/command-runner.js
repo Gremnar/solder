@@ -127,6 +127,9 @@ const VERBS = new Map([
 const CHECK = /^(?:test|lint|build|check|typecheck|compile|verify)(?:[:._-][\w:.-]*)?$/;
 /** How many files and folders a remembered go check's "/..." may read through before it asks instead. */
 const GO_BUDGET = 20000;
+/** How many folders it may list. One costs about 70 microseconds on a warm local disk (with 8 files in each), and a run
+ * plans twice, so 500 keep both plans under 100 ms there; a larger or slower tree asks instead of holding the window. */
+const GO_FOLDERS = 500;
 
 const INDENT = String.raw`(?:[ \t]|\x1b\[[0-9;]{0,16}m){0,80}`;
 /** The start of the first line that begins, after indentation and colour, in one of the first ways or holds one of
@@ -506,7 +509,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
           if ((budget -= entries.length) < 0) return false;
           for (const entry of entries) {
             if (/^[._]|^testdata$/.test(entry.name)) continue;
-            if (entry.isDirectory()) { if (all) dirs.push(path.join(dirs[at], entry.name)); }
+            if (entry.isDirectory()) { if (all && dirs.push(path.join(dirs[at], entry.name)) > GO_FOLDERS) return false; }
             else if (!entry.isFile()) return false;
           }
         }
@@ -587,8 +590,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       // test settings, so they ask, as cargo build's and go's "--" do. go's "-args", after which the words reach the
       // test binary, is no listed option, so it asks.
       const words = list.slice(kind === "npm" && !/^t(?:est)?$/.test(list[0]) ? 2 : 1);
-      /** dotnet's named project or solution. @type {string[]} */
-      const projects = [];
+      /** dotnet's named project or solution, and go's packages. @type {string[]} */
+      const projects = [], packages = [];
       // A saved file with a name no tool reads as a response file or a switch.
       const target = (/** @type {string} */ word) => {
         if (/^[@/\\]/.test(word) || !saved(word)) return false;
@@ -606,7 +609,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
           break;
         }
         if (!word.startsWith("-")) {
-          if (kind === "cargo" || !(kind === "go" && !/\.go$/i.test(word) ? goPackages(word) : target(word))) listed = false;
+          if (kind === "go" && !/\.go$/i.test(word)) packages.push(word);
+          else if (kind === "cargo" || !target(word)) listed = false;
           continue;
         }
         const assigned = /^(-[^=]+)=([^]*)$/.exec(word);
@@ -615,6 +619,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         if (!assigned && set.valued.test(word) && plainValue(words[at + 1], set, word)) { at++; continue; }
         listed = false;
       }
+      // go's packages are read last, and only while the command can still repeat: a large tree takes time to read.
+      if (listed && !packages.every(goPackages)) listed = false;
       // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
       for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
     }

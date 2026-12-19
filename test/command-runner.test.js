@@ -1202,6 +1202,41 @@ test("F2: a remembered go check names local packages whose folders, and all belo
   assert.equal(plan(["test", "./pkg/..."])?.repeatable, true);
 });
 
+test("A go check reads its packages' folders last, only while it can still repeat, and asks past 500 folders", t => {
+  const { root, tools, context } = fixture(t, { "gomod/go.mod": "", "gomod/pkg/a.go": "", "gomod/many/a.go": "" });
+  placeholder(tools, "go");
+  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "go", args, cwd: "gomod" });
+  const list = fs.readdirSync, many = path.join(root, "gomod", "many");
+  let reads = 0, folders = 0;
+  const folder = { isDirectory: () => true, isFile: () => false };
+  // `many` holds `folders` folders, each empty; the rest of the tree is as it is.
+  t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+    reads++;
+    if (dir === many) return Array.from({ length: folders }, (_, i) => ({ ...folder, name: "p" + i }));
+    return dir.startsWith(many + path.sep) ? [] : list(dir, options);
+  });
+  // A word that already makes the command ask, before or after the pattern, reads nothing: the third recheck measured
+  // a whole tree read for a command that would ask anyway.
+  for (const args of [["test", "-exec", "x", "./..."], ["test", "./...", "-exec", "x"], ["test", "./...", "--", "x"], ["test", "./...", "-v=true"]]) {
+    reads = 0;
+    assert.equal(plan(args)?.repeatable, false, args.join(" "));
+    assert.equal(reads, 0, args.join(" "));
+  }
+  reads = 0;
+  assert.equal(plan(["test", "./..."])?.repeatable, true);
+  assert.ok(reads > 0);
+  // The walk lists at most 500 folders, the pattern's own among them, and asks at the 501st.
+  folders = 499;
+  assert.equal(plan(["test", "./many/..."])?.repeatable, true);
+  folders = 500;
+  reads = 0;
+  assert.equal(plan(["test", "./many/..."])?.repeatable, false);
+  assert.ok(reads <= 500, String(reads));
+  // A package without "/..." lists its own folder only, however many it holds.
+  folders = 5000;
+  assert.equal(plan(["test", "./many"])?.repeatable, true);
+});
+
 test("A script's own arguments repeat as flags, plain values and saved files; a path outside the working folder or a response file asks", t => {
   const { root, tools, context } = fixture(t, { "verify.cjs": "", "data/in.json": "{}", "build.ps1": "", "check.py": "" });
   for (const name of ["node", "pwsh", "python"]) placeholder(tools, name);
