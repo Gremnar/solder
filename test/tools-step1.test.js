@@ -112,14 +112,15 @@ const { RESULTS, TOOLS, CONTEXT } = require("../src/prompt.js");
 /** Short diagnostics waits: the stand-ins report within 10 ms. Tests about the waits themselves use the real ones. */
 const QUICK = { edit: 100, short: 100, problems: 100, cold: 100, unknown: 100, settle: 20 };
 
-/** A workspace in a new folder, nothing open, and a folder outside it (where pastes are kept). */
-function workspace(/** @type {string} */ name) {
+/** A workspace in a new folder, nothing open, and a folder outside it (where pastes are kept). Its diagnostics waits are
+ * short unless a test about timing asks for the real ones (`{}`). */
+function workspace(/** @type {string} */ name, waits = QUICK) {
   const top = fs.mkdtempSync(path.join(os.tmpdir(), `solder-${name}-`));
   const ws = path.join(top, "ws");
   const outside = path.join(top, "pastes");
   fs.mkdirSync(ws);
   fs.mkdirSync(outside);
-  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }), { waits: QUICK });
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }), { waits });
   tools.roots = () => [ws];
   /** @type {any} */ (tools)._pruned = Date.now(); // no pruning timer left running
   docs.length = 0;
@@ -367,7 +368,8 @@ test("hasGit detects a git repository at or above a workspace folder, and return
 });
 
 test("a reply that edits one file and writes another: neither waits, and the reply's check settles both once, against before the first change", async () => {
-  const { ws, tools, done } = workspace("group");
+  // The real waits: a change that waited for its own check would take seconds, not milliseconds.
+  const { ws, tools, done } = workspace("group", {});
   try {
     const calc = path.join(ws, "calc.ts");
     const tax = path.join(ws, "tax.ts");
