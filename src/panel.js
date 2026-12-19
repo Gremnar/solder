@@ -3099,8 +3099,10 @@ class SolderPanel {
         if (interactive) {
           if (!isViewed) {
             // You're reading or working in another chat: a banner there, and a notification (the task waits for you).
-            vscode.window.showInformationMessage(`Solder is waiting for your approval in "${title}".`, "Go back")
-              .then((pick) => { if (pick) this.onMessage({ type: "open", id: active.id }); });
+            // A notification that can't be shown, or a "Go back" that can't open the chat, leaves the approval waiting.
+            Promise.resolve(vscode.window.showInformationMessage(`Solder is waiting for your approval in "${title}".`, "Go back"))
+              .then((pick) => pick ? this.onMessage({ type: "open", id: active.id }) : undefined)
+              .catch(() => { /* the banner in the chat still asks */ });
           } else {
             this.notifyAway("approval", active.id, title);
           }
@@ -5080,9 +5082,11 @@ class SolderPanel {
     const show = kind === "error" ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
     Promise.resolve(show(text, "Open Solder")).then((pick) => {
       if (!pick) return;
-      vscode.commands.executeCommand("solder.focus");
-      if (chatId && chatId !== this.chat.id) this.onMessage({ type: "open", id: chatId });
-    }, () => {});
+      return Promise.all([
+        Promise.resolve(vscode.commands.executeCommand("solder.focus")),
+        chatId && chatId !== this.chat.id ? this.onMessage({ type: "open", id: chatId }) : undefined,
+      ]);
+    }).catch(() => { /* a notification is a convenience: failing to show or follow it changes nothing */ });
   }
 
   /** Whether at least one interactive task is running in a chat other than the one shown. */

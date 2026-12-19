@@ -517,6 +517,7 @@ class GatewayClient {
         if (settled) return;
         settled = true;
         connected();
+        signal?.removeEventListener("abort", onAbort); // a turn's signal outlives many failed requests
         if (error instanceof GatewayError && reader && !error.partial) error.partial = reader.text;
         if (error instanceof GatewayError && reader && /** @type {any} */ (error).usage === undefined && Object.keys(reader.usage).length) {
           /** @type {any} */ (error).usage = reader.usage;
@@ -983,11 +984,12 @@ function spoken(seconds) {
   return minutes < 90 ? `${minutes} minute${minutes === 1 ? "" : "s"}` : `${Math.round(minutes / 60)} hours`;
 }
 
-/** @param {number} ms @param {AbortSignal} [signal] */
+/** A wait that Stop ends early; its listener goes when the wait ends either way. @param {number} ms @param {AbortSignal} [signal] */
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Cancelled()); }, { once: true });
+    const onAbort = () => { clearTimeout(timer); reject(new Cancelled()); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(undefined); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
