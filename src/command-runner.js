@@ -195,6 +195,22 @@ function lookup(name, dirs) {
   return "";
 }
 
+/**
+ * A program found by its bare name as a command finds one: on the trusted search path only, never in the current
+ * folder or a project, a local file that starts without a shell, whose real path is outside the projects too.
+ * "" when there's none. @param {string} name @param {string[]} folders @param {NodeJS.ProcessEnv} [env]
+ */
+function trustedProgram(name, folders, env = process.env) {
+  if (!NAME.test(name) || DEVICE.test(name) || REFUSED.test(name)) return "";
+  const roots = [];
+  for (const folder of folders) {
+    roots.push(folder);
+    try { roots.push(fs.realpathSync.native(folder)); } catch { /* Not there. */ }
+  }
+  const found = lookup(win && !/\.(?:exe|com)$/i.test(name) ? name + ".exe" : name, trustedPath(env, roots));
+  try { return found && !roots.some(folder => under(fileStamp(found)[0], folder)) ? found : ""; } catch { return ""; }
+}
+
 /** On Windows only .exe and .com start without a shell. @param {string} file */
 function direct(file) {
   return !win || /\.(?:exe|com)$/i.test(file) ? file : [".com", ".exe"].map(ext => file + ext).find(f => fs.existsSync(f)) || "";
@@ -595,4 +611,4 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
   });
 }
 
-module.exports = { validCommand, commandPlan, executeCommand };
+module.exports = { validCommand, commandPlan, executeCommand, trustedProgram };

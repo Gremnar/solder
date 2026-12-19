@@ -1409,6 +1409,24 @@ test("problems with no path reports only the workspace's files", async () => {
   } finally { api.getDiagnostics = getDiagnostics; fs.rmSync(outside, { recursive: true, force: true }); done(); }
 });
 
+test("git is looked up on the trusted search path when VS Code's Git doesn't say, never in the workspace", async () => {
+  const { top, tools, done } = workspace("git-path");
+  const before = process.env.PATH;
+  try {
+    // A program named git in the workspace, which a bare "git.exe" with "." on the search path would start.
+    const fake = path.join(top, process.platform === "win32" ? "git.exe" : "git");
+    if (process.platform === "win32") fs.copyFileSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "where.exe"), fake);
+    else fs.writeFileSync(fake, "#!/bin/sh\necho fake\nexit 3\n", { mode: 0o755 });
+    process.env.PATH = [".", top].join(path.delimiter);
+    assert.equal(tools.gitPath(), "");
+    const result = await tools.run("changes", {}, { chat, signal: AbortSignal.timeout(15_000) });
+    assert.ok(result.failed && result.output.includes(RESULTS.noGit), result.output);
+    process.env.PATH = [".", top, before].join(path.delimiter);
+    const found = tools.gitPath();
+    assert.ok(found === "" || (path.isAbsolute(found) && !found.toLowerCase().startsWith(top.toLowerCase())), found);
+  } finally { process.env.PATH = before; done(); }
+});
+
 test("move refuses a destination junction redirected while preparing the parent", async () => {
   const { top, tools, done } = workspace("move-redirect");
   const api = vscodeStub.workspace.fs, { createDirectory } = api;

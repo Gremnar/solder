@@ -16,6 +16,7 @@ const { StringDecoder } = require("node:string_decoder");
 const { RESULTS, TEXTS } = require("./prompt.js");
 const { DocsIndex, EmbedBudget, EmbedCache, meaningFloor, available: docsAvailable, documentText, isOffice, isSqlite, loose, SIGNED, signatureBlocks, decodeText, isWindows1252, encodeWindows1252 } = require("./docs.js");
 const { runWorkerTask, WorkerTimeoutError, WorkerAbortError } = require("./worker.js");
+const { trustedProgram } = require("./command-runner.js");
 const skills = require("./skills.js");
 const { describe } = require("./review.js");
 const { textKind, textOutline, outlineLines, definedIn } = require("./outline.js");
@@ -1400,7 +1401,8 @@ class WorkspaceTools {
       const api = vscode.extensions.getExtension("vscode.git")?.exports?.getAPI?.(1);
       if (api?.git?.path) return String(api.git.path);
     } catch { /* not active yet, or turned off */ }
-    return process.platform === "win32" ? "git.exe" : "git";
+    // A bare name would let Windows start a git.exe in the folder git runs in: found as a command's program is instead.
+    return trustedProgram("git", [...this.roots(), ...(this.scratchDir ? [this.scratchDir] : [])]);
   }
 
   /**
@@ -3307,6 +3309,8 @@ async function quietFilters(git, top, signal) {
 
 /** @param {string} git @param {string} cwd @param {string[]} args @param {AbortSignal} [signal] @param {string[]} [extra] more -c switches, before the command */
 function runGit(git, cwd, args, signal, extra = []) {
+  // No git found where one may be started from: as when none is installed.
+  if (!git) return Promise.reject(Object.assign(new Error("git wasn't found"), { code: "ENOENT" }));
   return new Promise((resolve, reject) => {
     const child = spawn(git, [...GIT_SAFE, ...extra, ...args], { cwd, windowsHide: true, shell: false, signal,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_PAGER: "cat", GIT_EXTERNAL_DIFF: "" } });

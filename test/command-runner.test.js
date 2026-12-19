@@ -765,3 +765,17 @@ test("Run checks the refused program name after following an alias", t => {
   assert.equal(commandPlan(context, { program: "alias", args: [] }, reason => reasons.push(reason)), null);
   assert.deepEqual(reasons, ["unsupported"]);
 });
+
+test("A trusted program by name is found on the trusted search path only, never in a project or through a link into one", t => {
+  const { trustedProgram } = require("../src/command-runner.js");
+  const root = folder(t, "solder-trusted-root-"), tools = folder(t, "solder-trusted-tools-"), other = folder(t, "solder-trusted-other-");
+  placeholder(root, "tool");
+  const outside = placeholder(tools, "tool");
+  assert.equal(trustedProgram("tool", [root], envWith(".", root, tools)), outside);
+  assert.equal(trustedProgram("tool", [root], envWith(".", root)), "");
+  assert.equal(trustedProgram("tool", [root, tools], envWith(tools)), "", "a further project's folder is a project too");
+  // A search path folder that is a link into the project leads back inside.
+  fs.symlinkSync(root, path.join(other, "linked"), "junction");
+  assert.equal(trustedProgram("tool", [root], envWith(path.join(other, "linked"))), "");
+  for (const name of ["", "../tool", "con", "cmd", "a b"]) assert.equal(trustedProgram(name, [root], envWith(tools)), "", name);
+});
