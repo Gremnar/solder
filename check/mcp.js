@@ -37,6 +37,8 @@ async function main() {
   const note = (text, kind = "") => notes.push({ text, kind });
   const last = () => notes[notes.length - 1] || {};
   const state = () => mcp.status().servers[0] || {};
+  // Solder starts read-only; MCP needs changes on, as a user turns them on.
+  await solder().update("readOnly", false, vscode.ConfigurationTarget.Global);
   try {
     check("MCP is on in a trusted local window", mcp.status().off === "", mcp.status().off);
 
@@ -87,6 +89,6 @@ async function main() {
   } finally {
     mcp.dispose();
     await server.close();
-    for (const key of ["mcpServers", "mcpAllowLoopback"]) await solder().update(key, undefined, vscode.ConfigurationTarget.Global);
+    for (const key of ["mcpServers", "mcpAllowLoopback", "readOnly"]) await solder().update(key, undefined, vscode.ConfigurationTarget.Global);
   }
 }
