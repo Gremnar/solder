@@ -1720,8 +1720,8 @@ test("Hardening: a program Windows could start by its name from the run folder, 
   }
   // A program already there keeps its name when it's rebuilt or edited in place, as a build's own output is each time:
   // what it does is the project's code, as an imported file's is. One in a subfolder, or with an ending cmd.exe doesn't
-  // try, counts no more than any other file there. A command that can't repeat is stamped the same way, so the
-  // approval card's plan must still match at the start.
+  // try, counts no more than any other file there. A command that can't be remembered isn't scanned: these names only
+  // matter to a repeat.
   const node = plan("node", ["verify.cjs"]), once = plan("node", ["-e", "1"]);
   assert.equal(once?.repeatable, false);
   fs.writeFileSync(path.join(root, "tool.exe"), "v2");
@@ -1730,7 +1730,8 @@ test("Hardening: a program Windows could start by its name from the run folder, 
   assert.equal(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
   assert.equal(plan("node", ["-e", "1"])?.stamp, once.stamp);
   fs.writeFileSync(path.join(root, "node.cmd"), "");
-  assert.notEqual(plan("node", ["-e", "1"])?.stamp, once.stamp);
+  assert.equal(plan("node", ["-e", "1"])?.stamp, once.stamp);
+  assert.notEqual(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
 });
 
 test("Hardening: the .props and .targets MSBuild imports from a project's obj folder are stamped, in the run folder and a named project's folder", t => {
@@ -1904,4 +1905,134 @@ test("Hardening: an obj import whose name Solder doesn't take as written makes a
     fs.rmSync(file);
   }
   assert.equal(plan()?.repeatable, true);
+});
+
+test("Hardening: a file in obj that another program holds open makes a dotnet command ask; it never stops one", { skip: !win && "Needs Windows' file locks" }, async t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/Unrelated.targets": "<Project />" });
+  placeholder(tools, "dotnet");
+  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "dotnet", args });
+  assert.equal(plan(["build"])?.repeatable, true);
+  // Held with no sharing by another process, as an editor or a virus scanner may: Solder can't hash it.
+  const file = path.join(root, "obj", "Unrelated.targets");
+  const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const holder = require("node:child_process").spawn(shell, ["-NoProfile", "-NonInteractive", "-Command",
+    "$f = [IO.File]::Open($env:SOLDER_LOCKED, 'Open', 'Read', 'None'); 'locked'; [void][Console]::In.ReadLine(); $f.Close()"],
+  { env: { ...process.env, SOLDER_LOCKED: file }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  const exited = new Promise(resolve => holder.on("exit", resolve));
+  // Let go of the file here, whatever happens: the fixture's own clean-up can't remove a folder with it held.
+  try {
+    await new Promise((resolve, reject) => {
+      holder.stdout.on("data", (/** @type {Buffer} */ data) => String(data).includes("locked") && resolve(undefined));
+      holder.on("exit", () => reject(new Error("PowerShell ended before it held the file")));
+    });
+    assert.throws(() => fs.readFileSync(file), { code: "EBUSY" });
+    for (const args of [["build"], ["build", "App.csproj"], ["test"], ["--version"], ["restore"]]) {
+      const locked = plan(args);
+      assert.ok(locked, args.join(" "));
+      assert.equal(locked.repeatable, false, args.join(" "));
+    }
+    holder.stdin.end();
+    await exited;
+  } finally {
+    holder.kill();
+    await exited;
+  }
+  assert.equal(plan(["build"])?.repeatable, true);
+});
+
+test("Hardening: a read that fails in a scan of names or obj makes the command ask, at each step; one that can't be remembered isn't scanned", t => {
+  const { root, tools, context } = fixture(t, {
+    "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/Unrelated.targets": "<Project />", "check.py": "", "pkg/__init__.py": "",
+    "run.sh": "",
+  });
+  for (const name of ["dotnet", "python", "bash"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  const obj = path.join(root, "obj"), target = path.join(obj, "Unrelated.targets");
+  const open = fs.opendirSync, real = fs.realpathSync.native, read = fs.readFileSync;
+  const denied = () => Object.assign(new Error("denied"), { code: "EACCES" });
+  let hits = 0;
+  /** opendirSync on `dir`, with `step` of the listing ("open", "read" or "close") failing. @param {string} dir @param {string} step */
+  const listing = (dir, step) => t.mock.method(fs, "opendirSync", (/** @type {string} */ at, /** @type {any[]} */ ...rest) => {
+    if (at !== dir) return open(at, ...rest);
+    hits++;
+    if (step === "open") throw denied();
+    const entries = open(at, ...rest);
+    return {
+      readSync: () => { if (step === "read") throw denied(); return entries.readSync(); },
+      closeSync: () => { entries.closeSync(); if (step === "close") throw denied(); },
+    };
+  });
+  /** @type {[string, () => void, [string, string[]][]][]} */
+  const faults = [
+    ["opening obj", () => listing(obj, "open"), [["dotnet", ["build"]], ["dotnet", ["test", "App.csproj"]]]],
+    ["reading obj", () => listing(obj, "read"), [["dotnet", ["build"]]]],
+    ["closing obj", () => listing(obj, "close"), [["dotnet", ["build"]]]],
+    ["the real path of a file in obj", () => t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => {
+      if (p === target) { hits++; throw denied(); }
+      return real(p);
+    }), [["dotnet", ["build"]]]],
+    ["reading a file in obj", () => t.mock.method(fs, "readFileSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+      if (p === target) { hits++; throw Object.assign(new Error("busy"), { code: "EBUSY" }); }
+      return read(p, ...rest);
+    }), [["dotnet", ["build"]]]],
+    // The manifest walk of node, npm, cargo, go, dotnet, pytest and unittest reads the run folder first, and stops a
+    // command it can't read, as it did before. A script's run folder is read only for names.
+    ["opening the run folder", () => listing(root, "open"), [["python", ["check.py"]], ["bash", ["run.sh"]]]],
+    ["reading the run folder", () => listing(root, "read"), [["python", ["check.py"]], ["bash", ["run.sh"]]]],
+    ["closing the run folder", () => listing(root, "close"), [["python", ["check.py"]], ["bash", ["run.sh"]]]],
+  ];
+  for (const [step, inject, commands] of faults) {
+    for (const [program, args] of commands) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+    inject();
+    for (const [program, args] of commands) {
+      hits = 0;
+      const failed = plan(program, args);
+      assert.ok(failed, step + ": " + program + " " + args.join(" "));
+      assert.equal(failed.repeatable, false, step + ": " + program + " " + args.join(" "));
+      assert.ok(hits > 0, step + " was reached");
+    }
+    // A command that asks anyway gets its card as before, and the scan never runs for it.
+    for (const [program, args] of [["dotnet", ["--version"]], ["dotnet", ["restore"]], ["dotnet", ["build", "-p:X=Y"]], ["python", ["-c", "1"]], ["bash", ["-c", "true"]]]) {
+      if (step.includes("run folder") && program === "dotnet") continue;
+      hits = 0;
+      const once = plan(program, args);
+      assert.equal(once?.repeatable, false, step + ": " + program + " " + args.join(" "));
+      assert.equal(hits, 0, step + " isn't read for " + program + " " + args.join(" "));
+    }
+    t.mock.restoreAll();
+  }
+});
+
+test("Hardening: an obj import with unsaved edits stops a dotnet command that would otherwise be remembered, as an unsaved project file does, and no other", t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.x.targets": "<Project />", "sub/Lib.csproj": "" });
+  placeholder(tools, "dotnet");
+  const edited = new Set([path.join(root, "obj", "App.csproj.x.targets")]);
+  const plan = (/** @type {string[]} */ args) => {
+    /** @type {string | undefined} */
+    let problem;
+    const made = commandPlan({ ...context, dirty: (/** @type {string} */ file) => edited.has(file) }, { program: "dotnet", args }, code => { problem = code; });
+    return { made, problem };
+  };
+  // MSBuild reads the copy on disk, so a build that would be remembered stops and the user is asked to save, as with an
+  // unsaved project file.
+  for (const args of [["build"], ["test"]]) assert.deepEqual(plan(args), { made: null, problem: "unsaved" });
+  edited.add(path.join(root, "App.csproj"));
+  assert.deepEqual(plan(["build"]), { made: null, problem: "unsaved" });
+  edited.delete(path.join(root, "App.csproj"));
+  // A command that couldn't be remembered gets its card: its approval doesn't depend on obj, which isn't read for it.
+  for (const args of [["--version"], ["restore"], ["build", "-p:X=Y"], ["run"]]) {
+    const { made, problem } = plan(args);
+    assert.ok(made, args.join(" ") + ": " + problem);
+    assert.equal(made.repeatable, false);
+  }
+  // Nor is one stopped that asks because another folder couldn't be read whole.
+  const open = fs.opendirSync, other = path.join(root, "sub", "obj");
+  fs.mkdirSync(other);
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
+    if (dir === other) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return open(dir, ...rest);
+  });
+  const { made } = plan(["build", "sub/Lib.csproj"]);
+  assert.ok(made);
+  assert.equal(made.repeatable, false);
 });

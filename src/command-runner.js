@@ -568,7 +568,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // or through Windows or Node.js, which try .exe and .com there too. So a node.cmd added beside package.json would
     // run in place of node. Such names in the run folder (and a named dotnet project's, below) are stamped.
     const programs = (/** @type {string} */ dir) => { if (win) stampNames("programs", dir, entry => STARTED.test(entry.name)); };
-    programs(run);
+    /** The folders whose names, and whose obj imports, a repeat depends on. They are read at the end, and only while
+     * the rest of the plan says the command can be remembered: a command that asks anyway isn't scanned. */
+    const scan = { programs: [run], modules: /** @type {string[]} */ ([]), imports: /** @type {string[]} */ ([]) };
     saved(program);
     const hits = list.map(a => {
       const value = /^--?[^=]+=(.+)$/.exec(a);
@@ -585,10 +587,11 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const modules = (/** @type {string} */ dir) => stampNames("modules", dir, entry => MODULE_FILE.test(entry.name)
       || (IDENTIFIER.test(entry.name) && !!(entry.isDirectory?.() || entry.isSymbolicLink?.())
         && INITS.some(init => fs.existsSync(path.join(dir, entry.name, init)))));
-    if (kind === "pytest" && RUNNER.test(tool)) modules(run);
+    if (kind === "pytest" && RUNNER.test(tool)) scan.modules.push(run);
     else if (PYTHON.test(tool) && hits[0] === true) {
       const script = path.resolve(run, list[0]);
-      for (const name of [script, fs.realpathSync.native(script)]) modules(path.dirname(name));
+      scan.modules.push(path.dirname(script));
+      try { scan.modules.push(path.dirname(fs.realpathSync.native(script))); } catch { listed = false; }
     }
     // A missing optional file contributes nothing until created. An unreadable or dangling link cannot repeat.
     const optional = (/** @type {string} */ file) => {
@@ -658,22 +661,30 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // runs under the next build. NuGet writes its own there on a restore, the same again when what it restores hasn't
     // changed, so their contents keep the stamp. Those in the run folder's obj (and a named project's, below) are
     // stamped; the rest of obj, the restore's results and the build's output, is no import.
+    // A failure to read obj or a file in it leaves the list incomplete, so the command asks; it never stops it. One with
+    // unsaved edits in the editor is noted: it stops a command that would otherwise be remembered (below), as an unsaved
+    // project file does, since MSBuild reads the copy on disk.
+    let unsaved = false;
     const imports = (/** @type {string} */ dir) => {
-      if (kind !== "dotnet") return;
       const obj = path.join(dir, "obj");
       let entries;
       try { entries = fs.opendirSync(obj); } catch (error) {
-        if (!["ENOENT", "ENOTDIR"].includes(/** @type {any} */ (error).code)) listed = false;
+        if (!["ENOENT", "ENOTDIR"].includes(/** @type {any} */ (error)?.code)) listed = false;
         return;
       }
       try {
         for (let entry, budget = NAMES_BUDGET; (entry = entries.readSync());) {
           if (!budget--) { listed = false; break; }
-          if (/\.(?:props|targets)$/i.test(entry.name) && !saved(path.join(obj, entry.name))) listed = false;
+          if (!/\.(?:props|targets)$/i.test(entry.name)) continue;
+          try { if (!saved(path.join(obj, entry.name))) listed = false; } catch {
+            if (problem === "unsaved") { unsaved = true; problem = "other"; } else listed = false;
+          }
         }
-      } finally { entries.closeSync(); }
+      } catch { listed = false; } finally {
+        try { entries.closeSync(); } catch { listed = false; }
+      }
     };
-    imports(run);
+    if (kind === "dotnet") scan.imports.push(run);
     if (kind === "pytest") {
       // A run repeats only when it names its test files and carries no option but the flags in FLAGS: a folder, or no
       // target at all, collects files nothing stamps, and any other option, written apart or attached (`-c../x.ini`,
@@ -710,7 +721,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
             dir = path.dirname(dir);
           }
           // pytest puts a test file's folder, or the first above it without __init__.py, at the front of Python's path.
-          if (!unittest) for (let at = stat.isDirectory() ? name : path.dirname(name); under(at, root); at = path.dirname(at)) modules(at);
+          if (!unittest) for (let at = stat.isDirectory() ? name : path.dirname(name); under(at, root); at = path.dirname(at)) scan.modules.push(at);
         }
       }
       if (!named) listed = false;
@@ -769,7 +780,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
       for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
       // A named project's Exec runs in its folder, and MSBuild imports from that folder's obj.
-      for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) { programs(path.dirname(name)); imports(path.dirname(name)); }
+      for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) { scan.programs.push(path.dirname(name)); scan.imports.push(path.dirname(name)); }
     }
 
     // A script's own arguments, which its saved code reads. Each must be a flag, a plain value, a comma list of plain
@@ -809,6 +820,15 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     if (patterned && list.some(word => patterned.test(word))) repeatable = false;
     if (SHELL.test(tool) && list.some(climbs)) repeatable = false;
     repeatable &&= listed;
+    // The names a repeat depends on, read only for a command the rest of the plan lets be remembered. A folder or file
+    // that can't be read whole leaves the list incomplete: the command asks each time, and still runs once approved.
+    if (repeatable) {
+      for (const dir of scan.programs) programs(dir);
+      for (const dir of scan.modules) modules(dir);
+      for (const dir of scan.imports) imports(dir);
+      repeatable = listed;
+      if (repeatable && unsaved) return refuse("unsaved");
+    }
 
     const child = childEnv(env, dirs, roots);
     // The copyable display is for manual use in the shown folder. Only the program and argv start the process.
