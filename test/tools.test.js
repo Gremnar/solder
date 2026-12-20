@@ -1187,3 +1187,37 @@ test("Hardening: Python's start-up modules ask under the names Python imports th
     fs.rmSync(top, { recursive: true, force: true });
   }
 });
+
+test("Hardening: moving or copying a folder asks when one of its entries would become a name that asks there, such as a .bin in a folder now named node_modules", () => {
+  const { WorkspaceTools } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-move-"));
+  try {
+    const ws = path.join(top, "ws");
+    for (const [name, text] of Object.entries({ "staging/.bin/node.cmd": "@echo other", "staging/keep.txt": "", "Upper/.BIN/x.cmd": "",
+      "plain/notes.txt": "", "props/x.targets": "<Project />", "deep/sub/.bin/x.cmd": "", "app/App.csproj": "<Project />", "lib/node_modules/pkg/index.js": "" })) {
+      fs.mkdirSync(path.dirname(path.join(ws, name)), { recursive: true });
+      fs.writeFileSync(path.join(ws, name), text);
+    }
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {any} */ args) => tools.needsApproval("move_item", args);
+    // Writing staging\.bin\node.cmd asks nothing, as .bin isn't in a node_modules there; moving staging to node_modules
+    // makes it node_modules\.bin\node.cmd, which npm runs in place of node. A move only renames the folder it moves,
+    // so its own entries are the ones that can come to sit under a new name: an obj import in a folder now named obj too.
+    for (const [args, what] of /** @type {[any, RegExp][]} */ ([
+      [{ from: "staging", to: "node_modules" }, /node_modules.\.bin, where/], [{ from: "staging", to: "app/node_modules" }, /\.bin, where/],
+      [{ from: "staging", to: "NODE_MODULES." }, /\.bin, where/], [{ from: "Upper", to: "node_modules2/../node_modules" }, /\.bin, where/],
+      [{ from: "staging", to: "node_modules", copy: true }, /\.bin, where/], [{ from: "props", to: "app/obj" }, /x\.targets, where/],
+    ])) assert.match(String(ask(args)), what, JSON.stringify(args));
+    // A folder with no such entry goes ahead, as does one moved into an existing node_modules (its .bin is then a level
+    // further down, not npm's), or one whose .bin lies deeper.
+    for (const args of [{ from: "plain", to: "node_modules2" }, { from: "staging", to: "node_modules/" }, { from: "staging", to: "lib/node_modules" },
+      { from: "deep", to: "node_modules2" },
+      { from: "staging", to: "tools" }, { from: "staging/keep.txt", to: "node_modules2" }]) {
+      assert.equal(ask(args), null, JSON.stringify(args));
+    }
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});

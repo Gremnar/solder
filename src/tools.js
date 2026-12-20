@@ -560,7 +560,8 @@ class WorkspaceTools {
       try {
         if (/[\\/]$/.test(args.to) || fs.statSync(to.full).isDirectory()) to = this.resolve(path.join(to.full, path.basename(from.full)));
       } catch { /* destination not present */ }
-      const risky = programRisk(from.full) || programRisk(to.full) || programRisk(realPath(from.full)) || programRisk(realPath(to.full));
+      const risky = programRisk(from.full) || programRisk(to.full) || programRisk(realPath(from.full)) || programRisk(realPath(to.full))
+        || movedEntries(from.full, to.full);
       if (risky) return RUNS_PROGRAMS(risky);
       const fromOk = from.inside || this.inScratch(from.full);
       const toOk = to.inside || this.inScratch(to.full);
@@ -3878,6 +3879,34 @@ const RUNS_PROGRAMS = (/** @type {string} */ what) =>
  */
 function programRisk(full) {
   return runsPrograms(full) || runsPrograms(realPath(full));
+}
+
+/**
+ * What a folder moved or copied from `from` to `to` would bring to its new place that asks there, or "": its own
+ * entries, each under its new parent's name, such as a .bin moved in a folder now named node_modules (written there,
+ * it would have asked), or a .props in one now named obj. A move renames only the folder it moves, so deeper names
+ * keep the parents they had. One listing of the folder's own entries; one that can't be listed is left alone.
+ * @param {string} from @param {string} to
+ */
+function movedEntries(from, to) {
+  /** @type {fs.Dir | undefined} */
+  let dir;
+  try {
+    if (!fs.statSync(from).isDirectory()) return "";
+    dir = fs.opendirSync(from);
+    const places = [...new Set([to, realPath(to)])];
+    for (let entry; (entry = dir.readSync());) {
+      for (const place of places) {
+        const found = runsPrograms(path.join(place, entry.name));
+        if (found) return found;
+      }
+    }
+    return "";
+  } catch {
+    return "";
+  } finally {
+    try { dir?.closeSync(); } catch { /* Closed already. */ }
+  }
 }
 
 /**
