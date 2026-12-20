@@ -23,10 +23,27 @@ const temp = (/** @type {string} */ prefix) => { const dir = fs.mkdtempSync(path
 const warnings = [];
 /** @type {any} */
 let warningAnswer;
+/** Settings the mock VS Code holds ("section.key"), and who hears of a change. @type {Map<string, any>} */
+const settings = new Map();
+/** @type {((event: any) => void)[]} */
+const listeners = [];
+/** What the next input box does. @type {(options: any) => Promise<string | undefined>} */
+let inputBox = async () => undefined;
 const editor = /** @type {any} */ ({
-  workspace: { isTrusted: true, textDocuments: [], getConfiguration: () => ({ get: (/** @type {any} */ _, /** @type {any} */ d) => d, inspect: () => ({}) }) },
-  window: { showInformationMessage() {}, showWarningMessage: async (/** @type {any[]} */ ...args) => { warnings.push(args); return warningAnswer; } },
-  commands: { executeCommand: async () => {} }, env: {},
+  workspace: { isTrusted: true, textDocuments: [],
+    getConfiguration: (/** @type {string} */ section = "") => ({
+      get: (/** @type {string} */ key, /** @type {any} */ d) => settings.has(`${section}.${key}`) ? settings.get(`${section}.${key}`) : d,
+      inspect: () => ({}),
+      update: async (/** @type {string} */ key, /** @type {any} */ value) => {
+        const name = `${section}.${key}`;
+        if (value === undefined) settings.delete(name); else settings.set(name, value);
+        for (const listener of listeners) listener({ affectsConfiguration: (/** @type {string} */ k) => name === k || name.startsWith(k + ".") });
+      },
+    }),
+    onDidChangeConfiguration: (/** @type {any} */ listener) => { listeners.push(listener); return { dispose() {} }; } },
+  window: { showInformationMessage() {}, showWarningMessage: async (/** @type {any[]} */ ...args) => { warnings.push(args); return warningAnswer; },
+    showInputBox: (/** @type {any} */ options) => inputBox(options) },
+  commands: { executeCommand: async () => {} }, env: {}, ConfigurationTarget: { Global: 1 },
   Uri: { file: (/** @type {string} */ fsPath) => ({ scheme: "file", fsPath }) },
 });
 const original = Module._load;
@@ -35,9 +52,10 @@ Module._load = function (/** @type {string} */ name, /** @type {any[]} */ ...res
 };
 /** @type {any} */
 let loaded;
-try { loaded = { ...require("../src/panel.js"), ...require("../src/store.js"), ...require("../src/mcp.js") }; }
+try { loaded = { ...require("../src/panel.js"), ...require("../src/store.js"), ...require("../src/mcp.js"), ...require("../src/mcp-panel.js") }; }
 finally { Module._load = original; }
-const { SolderPanel, ChatStore, createManager } = loaded;
+const { SolderPanel, ChatStore, createManager, createMcp } = loaded;
+const { startServer } = require("./mcp-server.js");
 
 test("panel: with the empty registry every MCP hook answers not offered or refuses", async () => {
   const dir = temp("solder-mcp-panel-");
@@ -172,5 +190,35 @@ test("panel: deleting a chat withdraws its waiting MCP cards (stopped); a delete
     assert.equal(manager.counts().tickets, withdrawn ? 1 : 2, "the other chat's card stays");
     assert.ok("ticketId" in other);
     manager.dispose();
+  }
+});
+
+test("Connect: a server edited while its token box waits is cancelled, and nothing is sent to either address", async () => {
+  const server = await startServer({ token: "typed-token" });
+  const servers = (/** @type {string} */ name, /** @type {string} */ url) => [{ id: "aa123456", name, url, auth: "bearer" }];
+  settings.set("solder.readOnly", false);
+  settings.set("solder.mcpAllowLoopback", true);
+  settings.set("solder.mcpServers", servers("Renamed", server.url));
+  /** @type {(value: string) => void} */
+  let answer = () => {};
+  const asked = new Promise((resolve) => { inputBox = () => { resolve(undefined); return new Promise((done) => { answer = done; }); }; });
+  const mcp = createMcp();
+  /** @type {[string, string | undefined][]} */
+  const notes = [];
+  try {
+    const connecting = mcp.action({ op: "mcpConnect", id: "aa123456" }, { mcpForm: null }, (/** @type {string} */ text, /** @type {any} */ kind) => notes.push([text, kind]));
+    await asked;
+    assert.equal(mcp.status().servers[0].state, "connecting", "reserved before the token is asked");
+    await editor.workspace.getConfiguration("solder").update("mcpServers", servers("Different", server.url + "2"));
+    answer("typed-token");
+    await connecting;
+    assert.equal(server.requests.length, 0, "no discovery, no list, no token, to the old or the new address");
+    assert.equal(mcp.status().servers[0].state, "disconnected");
+    assert.deepEqual(notes, [["Connect cancelled.", undefined]]);
+  } finally {
+    mcp.dispose();
+    await server.close();
+    for (const key of ["solder.readOnly", "solder.mcpAllowLoopback", "solder.mcpServers"]) settings.delete(key);
+    inputBox = async () => undefined;
   }
 });

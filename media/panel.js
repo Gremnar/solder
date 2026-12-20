@@ -582,7 +582,7 @@
       maxRoundsCustom: !!s.maxRoundsCustom, maxRoundsDefault: s.maxRoundsDefault,
       locked: s.locked, orgDocs: s.orgDocs, docsLocked: s.docsLocked, orgRules: s.orgRules, policyError: s.policyError,
       skillsFolders: s.skillsFolders, orgSkills: s.orgSkills, skillsLocked: s.skillsLocked, skills: s.skills, skillForm: s.skillForm, kinds: s.kinds, instructionsHere: s.instructionsHere,
-      mcp: s.mcp ? { off: s.mcp.off, ids: s.mcp.servers.map((/** @type {any} */ x) => x.id), allowedPublic: s.mcp.allowedPublic, allowLoopback: s.mcp.allowLoopback } : null, mcpForm: s.mcpForm,
+      mcp: s.mcp ? { off: s.mcp.off, ids: s.mcp.servers.map((/** @type {any} */ x) => x.id), allowedPublic: s.mcp.allowedPublic } : null, mcpForm: s.mcpForm,
       model: s.models.some((/** @type {any} */ m) => m.id === s.model) ? "" : s.model });
     const values = JSON.stringify({ ...s, docsStatus: null, notice: null, noticeKind: null, checking: null, saved: null });
     const savedNow = s.saved && (s.saved !== settingsSaved || values !== settingsValues) ? s.saved : "";
@@ -623,6 +623,12 @@
       if (shared) { const html = embedSharedHtml(s); if (shared.innerHTML !== html) shared.innerHTML = html; }
       const mcpList = $("mcp-servers");
       if (mcpList && s.mcp) { const html = mcpServersHtml(s.mcp); if (mcpList.innerHTML !== html) keepFocus(mcpList, () => { mcpList.innerHTML = html; }); }
+      // Plain HTTP on this PC switches in place: what's typed in the server form and the address box stays.
+      for (const seg of /** @type {NodeListOf<HTMLElement>} */ (transcript.querySelectorAll('[data-sact="mcpLoopback"]'))) {
+        const on = (seg.dataset.name === "on") === !!s.mcp?.allowLoopback;
+        seg.classList.toggle("on", on);
+        seg.setAttribute("aria-pressed", String(on));
+      }
       const notice = $("settings-notice");
       if (notice) { notice.textContent = s.notice || ""; notice.className = "settings-notice " + (s.noticeKind || ""); }
       const check = /** @type {HTMLButtonElement | null} */ (transcript.querySelector('[data-sact="check"]'));
@@ -860,7 +866,8 @@
         (x.problem ? `<div class="settings-notice bad">${escape(x.problem)}</div>` : "") +
         (x.names.length ? `<details><summary>Tools</summary><div class="hint">${x.names.map(escape).join(", ")}</div></details>` : "") +
         `<div class="actions-row">` + (x.state === "connected" ? `<button class="link-button" data-sact="mcpDisconnect" data-name="${id}">Disconnect</button>`
-          : `<button class="link-button primary" data-sact="mcpConnect" data-name="${id}"${m.off || x.state === "connecting" ? " disabled" : ""}>Connect</button>`) +
+          : x.state === "connecting" ? `<button class="link-button" data-sact="mcpDisconnect" data-name="${id}">Cancel</button>`
+          : `<button class="link-button primary" data-sact="mcpConnect" data-name="${id}"${m.off ? " disabled" : ""}>${x.state === "lost" ? "Reconnect" : "Connect"}</button>`) +
         ` <button class="link-button" data-sact="mcpEdit" data-name="${id}">Edit</button> <button class="link-button" data-sact="mcpForget" data-name="${id}">Forget</button></div></div>`;
     }).join("");
   }
@@ -1631,7 +1638,8 @@
     if (a.kind === "mcp") {
       return `<div class="approval" data-id="${id}" data-chat="${escape(a.chatId || state.chat.id)}" data-kind="mcp" data-enter="a:${id}" role="region" aria-label="Approval needed for an MCP tool call">` +
         `<div class="what" id="ap-what-${id}">${ICONS.shield}<span>${escape(a.label)}</span></div>` +
-        `<div class="test-command" id="ap-why-${id}"><b>Server</b><code dir="ltr">${escape(a.server)}</code><b>Tool</b><code dir="ltr">${escape(a.tool)}</code></div>` +
+        `<div class="test-command" id="ap-why-${id}"><b>Server</b><code dir="ltr">${escape(a.serverName || a.server)}</code><b>URL</b><code dir="ltr">${escape(a.url || "")}</code>` +
+        `<b>Tool</b><code dir="ltr">${escape(a.tool)}</code></div>` +
         `<pre aria-label="What it sends"><code>${escape(a.display)}</code></pre>` +
         `<div class="why">It runs once, with these arguments. Skip stops MCP calls for this task.</div>` +
         `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="ap-what-${id} ap-why-${id}">Run once</button>` +

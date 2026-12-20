@@ -166,8 +166,9 @@ function checkPath(path) {
  * @param {any} form @returns {{name: string, url: string, auth: "none" | "bearer"} | {problem: string}}
  */
 function checkServer(form) {
-  const name = String(form?.name ?? "").trim();
-  const url = String(form?.url ?? "").trim();
+  // Text only, as typed: anything else (an object, a number) is an empty field, never its String().
+  const name = typeof form?.name === "string" ? form.name.trim() : "";
+  const url = typeof form?.url === "string" ? form.url.trim() : "";
   const auth = form?.auth === "bearer" ? "bearer" : form?.auth === "none" ? "none" : "";
   if (!name || name.length > 80 || /[\p{C}]/u.test(name)) return { problem: "Name the server: up to 80 characters." };
   try { checkUrl(url, { allowHttp: true }); } catch (error) { return { problem: /** @type {Error} */ (error).message }; }
