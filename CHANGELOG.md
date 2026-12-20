@@ -2,7 +2,7 @@
 
 ## 0.9.3 (Unreleased)
 
-A small release after 0.9.2. Nothing the model reads has changed, so existing cached chats don't miss on it.
+A small release after 0.9.2. The fixed prompts and tool definitions are unchanged, so existing cached chats don't miss on them.
 
 **Remembered commands ask less often.** These ordinary test selections are now remembered like other plain values:
 
@@ -23,7 +23,7 @@ A small release after 0.9.2. Nothing the model reads has changed, so existing ca
 - **A chip you turned off stays off** when the panel's page loads again, as after **Reload panel**: the open-file chip, and the selection chip for the same file and selection. Before, the next Send could include the selection you had left out.
 - **Node.js test runner.** A working folder named by its Windows short name, such as one under `C:\Users\RUNNER~1`, now runs its tests, by the folder's real path, which the approval card shows. A folder reached through a link or a junction still runs no tests, and Solder now says why and suggests opening the real path.
 
-**Speed.** A go command with several packages checks every package's name before it reads any folder, so one that asks anyway (such as `fmt`, or a path out of the working folder) no longer waits for a whole tree to be read first.
+**Speed.** A go command with several packages checks every package's name before it walks any package's folders, so one that asks anyway (such as `fmt`, or a path out of the working folder) no longer waits for a whole tree to be read first.
 
 ## 0.9.2 (2026-12-19)
 
