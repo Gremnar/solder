@@ -69,7 +69,7 @@ const NAMES_BUDGET = 4096;
 /** Whether a word goes up a ".." after naming a folder (`link/../x`, `a\..\x`). Git Bash follows a link before it goes
  * up, so it reaches the file beside the link's target, where Solder, Node.js, Python and PowerShell read the name and
  * stay in the folder that holds the link. A ".." that starts the word goes up from the run folder, whose folders are
- * real. @param {string} word */
+ * real. Such a word is looked at further (`straight`, in the plan). @param {string} word */
 function climbs(word) {
   let named = false;
   for (const part of word.split(/[\\/]/)) {
@@ -819,9 +819,31 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
     const patterned = POWERSHELL.test(tool) ? PATTERNED.powershell : SHELL.test(tool) ? PATTERNED.shell : null;
     if (patterned && list.some(word => patterned.test(word))) repeatable = false;
-    // A flag's value is checked as the word it is: Solder reads `--input=../x` as a flag with the value ../x, never as
-    // a path through a folder named "--input=..".
-    if (SHELL.test(tool) && list.some(word => climbs(/^-[^=]*=/.test(word) ? word.slice(word.indexOf("=") + 1) : word))) repeatable = false;
+    // A bash or sh word that goes up a ".." after naming a folder leads Git Bash where Solder's name does only when every
+    // folder it names before its last ".." is a real one: no link or junction, which Git Bash would follow first, and
+    // there, as Git Bash may find by a name what Solder doesn't (a Windows shortcut, a program with ".exe" added). They
+    // are looked at whenever the command is planned, the last time just before it starts, so a folder that becomes a
+    // junction asks again. A flag's value is checked as the word it is: Solder reads `--input=../x` as a flag with the
+    // value ../x, never as a path through a folder named "--input=..".
+    const straight = (/** @type {string} */ word) => {
+      if (/^-[^=]*=/.test(word)) word = word.slice(word.indexOf("=") + 1);
+      if (!climbs(word)) return true;
+      if (ABSOLUTE.test(word) || /^[\\/]|:/.test(word)) return false;
+      const parts = word.split(/[\\/]/);
+      let at = run;
+      try {
+        for (const part of parts.slice(0, parts.lastIndexOf(".."))) {
+          if (part === "..") at = path.dirname(at);
+          else if (part && part !== ".") {
+            at = path.join(at, part);
+            const stat = fs.lstatSync(at);
+            if (stat.isSymbolicLink() || !stat.isDirectory() || path.relative(at, fs.realpathSync.native(at))) return false;
+          }
+        }
+        return true;
+      } catch { return false; }
+    };
+    if (SHELL.test(tool) && !list.every(straight)) repeatable = false;
     repeatable &&= listed;
     // The names a repeat depends on, read only for a command the rest of the plan lets be remembered. A folder or file
     // that can't be read whole leaves the list incomplete: the command asks each time, and still runs once approved.
