@@ -4,11 +4,10 @@
 
 **MCP servers over HTTP.** In a trusted local workspace, add an MCP server in **Settings → MCP** and connect it. A Tool chat can then list its tools and call one, each call after your approval on its card: **Run once**, or **Skip**, which stops MCP calls for the task.
 
-- Sign-in: none, or a bearer token typed at each Connect and kept in memory only.
+- Sign-in: none, a bearer token typed at each Connect and kept in memory only, or **Sign in with browser** (OAuth): enter the issuer, and Connect registers Solder there when no client ID is given, opens your browser, and connects when you return. The sign-in lasts until you disconnect or close the window and is renewed while connected. Only the registered app's public client ID and callback port are saved, with the server.
 - Addresses: internal addresses connect over HTTPS. A public address connects once you allow it: Connect asks and adds it to **Allowed public addresses**. Plain HTTP works only to this PC, and only when you turn it on.
 - Results reach the model as untrusted data, between a begin line and an end line with a random tag, clipped at 16,000 characters.
 - Policy: your organization can turn MCP off with the new **Allow MCP servers** policy (`AllowMcp`). VS Code's own policies that turn MCP off or restrict its servers turn Solder's off too.
-- Not yet: signing in through the browser.
 
 ## 0.9.3 (2026-12-20)
 

@@ -194,14 +194,15 @@ When execution is unavailable, ask Solder to write or show the test, give you a 
 
 ### Use MCP servers
 
-In a trusted local workspace with changes on, a Tool chat can use the tools of an MCP server over HTTP. Add the server in **Settings → MCP** with a name, its exact address, and no sign-in or a bearer token, then **Connect** it.
+In a trusted local workspace with changes on, a Tool chat can use the tools of an MCP server over HTTP. Add the server in **Settings → MCP** with a name, its exact address, and no sign-in, a bearer token or **Sign in with browser**, then **Connect** it.
 
 - A server at an internal address (10/8, 172.16/12, 192.168/16, fc00::/7) connects over HTTPS.
 - A server at a public address connects once you allow it: Connect names the address, asks, and adds it to **Allowed public addresses**.
 - Plain HTTP works only for a server on this PC, with **Plain HTTP on this PC** turned on.
 - A bearer token is asked for at each Connect and kept in memory until you disconnect or close the window. It's never saved.
+- **Sign in with browser** (OAuth): enter the exact **Trusted issuer** your administrator gives you, including any tenant path. Leave **Client ID** blank and Connect registers Solder at the issuer as a public desktop app, or enter a public client ID you were given. **Scopes** is optional: blank uses what the server asks for. Connect checks the server's and the issuer's sign-in details, opens your browser to sign in, and connects once you return. The issuer follows the same address rules as the server, and Connect asks before it adds a public address of either. The sign-in lasts until you disconnect or close the window and is renewed while connected; the call that meets a renewal isn't sent, and the model asks again. Solder keeps the registered app's client ID and callback port with the server (they aren't secrets) and uses them at the next Connect; changing the server's address, issuer, client ID or scopes, or forgetting it, drops them locally.
 
-A connected server's tools are offered to the window's Tool chats that can make changes (helper tasks don't get them). If the server rejects the session or its tools change, Settings offers **Reconnect**. The model lists and searches them, then asks to run one. Each call shows a card with the server, the tool and its exact arguments: **Run once** runs it, and **Skip** stops MCP calls for the rest of the task. Results reach the model marked as untrusted data, up to 16,000 characters. Signing in through the browser (OAuth) isn't supported yet.
+A connected server's tools are offered to the window's Tool chats that can make changes (helper tasks don't get them). If the server rejects the session or its tools change, Settings offers **Reconnect**. The model lists and searches them, then asks to run one. Each call shows a card with the server, the tool and its exact arguments: **Run once** runs it, and **Skip** stops MCP calls for the rest of the task. Results reach the model marked as untrusted data, up to 16,000 characters.
 
 To try it, run any MCP server on `http://127.0.0.1:<port>/mcp` without sign-in, turn on **Plain HTTP on this PC**, add and connect it, and ask a Tool chat to list the MCP tools. Your organization can turn MCP off with [AllowMcp](docs/POLICY.md). Where VS Code's own policies turn MCP off or restrict its servers, Solder's MCP is off too.
 
