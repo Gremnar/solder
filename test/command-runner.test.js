@@ -1626,7 +1626,7 @@ test("Hardening: a PowerShell, bash or sh word the tool reads as a pattern asks,
   const asks = [
     ["powershell", ["-NoProfile", "-File", "a[1].ps1"]], ["pwsh", ["-File", "build.ps1", "-Path", "data[1].txt"]],
     ["pwsh", ["-File", "build.ps1", "-Path=data[1].txt"]], ["bash", ["run[1].sh"]], ["sh", ["run[1].sh"]], ["bash", ["run.sh", "data[1].txt"]],
-    ["sh", ["run.sh", "q'1'.txt"]], ["bash", ["run.sh", "b{1}.txt"]], ["bash", ["run.sh", "p(1).txt"]], ["bash", ["run.sh", "~x.txt"]],
+    ["sh", ["run.sh", "q'1'.txt"]], ["bash", ["run.sh", "b{1}.txt"]], ["bash", ["run.sh", "~x.txt"]],
     ["bash", ["run.sh", "--input=b{1}.txt"]], ["sh", ["run.sh", "--input=data[1].txt"]],
   ];
   for (const [program, args] of asks) {
@@ -2106,4 +2106,37 @@ test("Hardening: a PowerShell script's word that starts with \"~\" asks, as -Pat
   }
   // A "~" after the start is part of the name.
   for (const args of [["p~q.txt"], ["--path=p~q.txt"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
+});
+
+test("Hardening: a bash, sh or PowerShell word holding only what the tool leaves as written repeats, as do quoted ones", t => {
+  const { tools, context } = fixture(t, {
+    "run.sh": "", "job.ps1": "", "tools (local)/check.sh": "", "data (copy).txt": "", "p(1).txt": "", "r}1.txt": "", "b].txt": "", "c[.txt": "",
+    "Sam's file.txt": "", "sub/p(1).txt": "", "sub/p (1).txt": "", "sub/r}1.txt": "", "a[1] b.txt": "", "report[1].txt": "",
+  });
+  for (const name of ["bash", "sh", "powershell"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // Node.js quotes a word with a space, a tab or a double quote whole, and Git Bash's runtime takes a quoted word as
+  // written. A bare word it takes as written unless it holds "[", "*", "?", "{" or "'", or starts with "~" or "@":
+  // parentheses and a "}" change nothing by themselves, and "]" only after a "[". PowerShell's -File and -Path read
+  // "]" as part of a name unless a "[" comes first.
+  /** @type {[string, string[]][]} */
+  const repeats = [
+    ["bash", ["tools (local)/check.sh"]], ["sh", ["run.sh", "data (copy).txt"]], ["bash", ["run.sh", "p(1).txt"]], ["sh", ["run.sh", "r}1.txt"]],
+    ["bash", ["run.sh", "b].txt"]], ["bash", ["run.sh", "Sam's file.txt"]], ["sh", ["run.sh", "sub\\p (1).txt"]], ["bash", ["run.sh", "a[1] b.txt"]],
+    ["bash", ["run.sh", "--input=p(1).txt"]], ["powershell", ["-NoProfile", "-File", "job.ps1", "-Path", "b].txt"]],
+    ["powershell", ["-File", "job.ps1", "p(1).txt", "Sam's file.txt"]],
+  ];
+  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+  // A backslash in a word the runtime reads as a pattern is taken as an escape and dropped: `sub\p(1).txt` reads
+  // subp(1).txt. A "[" alone is kept to ask, with PowerShell too.
+  /** @type {[string, string[]][]} */
+  const asks = [
+    ["bash", ["run.sh", "sub\\p(1).txt"]], ["sh", ["run.sh", "sub\\r}1.txt"]], ["bash", ["run.sh", "c[.txt"]],
+    ["powershell", ["-File", "job.ps1", "-Path", "report[1].txt"]], ["powershell", ["-File", "job.ps1", "c[.txt"]],
+  ];
+  for (const [program, args] of asks) {
+    const found = plan(program, args);
+    assert.ok(found, program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, program + " " + args.join(" "));
+  }
 });

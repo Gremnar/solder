@@ -44,16 +44,24 @@ const RUNNER = /^(?:node|python(?:3(?:\.\d+)?)?|py|bash|sh)$/;
 const POWERSHELL = /^(?:pwsh|powershell)$/;
 const SHELL = /^(?:bash|sh)$/;
 /**
- * What a remembered PowerShell, bash or sh command's words may not hold, because the tool reads such a word as a
- * pattern before it opens a file, so it could lead to another file than the one stamped. PowerShell reads -File's path
- * as a wildcard pattern, and a script may hand its arguments to -Path, which does too: with a1.ps1 beside it,
- * `-File a[1].ps1` runs a1.ps1 ("*" and "?" are no part of a saved file's name already). -Path reads a "~" at the start
- * as the home folder, so a word, or a flag's value, that starts with one asks. Git Bash's runtime expands
- * wildcards, braces and quotes in its own arguments, and a "~" at the start: `run[1].sh` runs run1.sh, `q'1'.txt` reads
- * q1.txt. It reads a word that starts with "@" as a file of more words, put in its place: `bash @check` runs the words
- * in check, which nothing stamps, not the saved file @check.
+ * Which of a remembered PowerShell, bash or sh command's words the tool reads as a pattern before it opens a file, so
+ * it could lead to another file than the one stamped. PowerShell reads -File's path as a wildcard pattern, and a script
+ * may hand its arguments to -Path, which does too: with a1.ps1 beside it, `-File a[1].ps1` runs a1.ps1 ("*" and "?" are
+ * no part of a saved file's name already, and a "]" with no "[" before it is part of the name). -Path reads a "~" at
+ * the start as the home folder, so a word, or a flag's value, that starts with one asks.
+ *
+ * Node.js hands bash.exe or sh.exe a word with a space, a tab or a double quote quoted whole, which Git Bash's runtime
+ * takes as written. Any other word it reads as a pattern when it holds one of `?*['(){}` or starts with "~": it expands
+ * wildcards and braces, drops quotes, reads a "~" as the home folder and takes a backslash as an escape, so `run[1].sh`
+ * runs run1.sh, `q'1'.txt` reads q1.txt and `sub\x(1).txt` reads subx(1).txt. Parentheses and a "}" change nothing by
+ * themselves. It reads a word that starts with "@" as a file of more words, put in its place: `bash @check` runs the
+ * words in check, which nothing stamps, not the saved file @check.
  */
-const PATTERNED = { powershell: /[[\]]|^(?:-[^=]*=)?~/, shell: /[[\]*?{}()'"]|^[~@]/ };
+const PATTERNED = {
+  powershell: (/** @type {string} */ word) => /\[|^(?:-[^=]*=)?~/.test(word),
+  shell: (/** @type {string} */ word) => word !== "" && !/[ \t"]/.test(word)
+    && (/[[*?{']|^[~@]/.test(word) || (word.includes("\\") && /[()}]/.test(word))),
+};
 /** What cmd.exe starts from its current folder, before it looks on the search path, for a program a script line names
  * without a folder (PATHEXT's endings), and what Windows and Node.js start from there too (.exe and .com). */
 const STARTED = /\.(?:bat|cmd|com|exe)$/i;
@@ -819,7 +827,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     } else if (RUNNER.test(tool) && kind === tool) repeatable = hits[0] === true && scriptWords(list.slice(1), /^-[a-z]$|^--[a-z][\w-]*(?:=([^]*))?$/i, true);
     else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
     const patterned = POWERSHELL.test(tool) ? PATTERNED.powershell : SHELL.test(tool) ? PATTERNED.shell : null;
-    if (patterned && list.some(word => patterned.test(word))) repeatable = false;
+    if (patterned && list.some(patterned)) repeatable = false;
     // A bash or sh word that goes up a ".." after naming a folder leads Git Bash where Solder's name does only when every
     // folder it names before its last ".." is a real one: no link or junction, which Git Bash would follow first, and
     // there, as Git Bash may find by a name what Solder doesn't (a Windows shortcut, a program with ".exe" added). They
