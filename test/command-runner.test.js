@@ -2565,7 +2565,10 @@ test("Hardening: a bash or sh word that goes up a \"..\" in a full path, or afte
   }
   // A link before the "..": Git Bash would go up from where it leads. Windows may not let this account make one; a
   // junction is tested above.
-  try { fs.symlinkSync(path.join(root, "sub"), path.join(root, "link"), "dir"); } catch { return; }
+  try { fs.symlinkSync(path.join(root, "sub"), path.join(root, "link"), "dir"); } catch (error) {
+    t.skip(`the link half: this account can't make a directory link here (${/** @type {any} */ (error).code})`);
+    return;
+  }
   for (const program of ["bash", "sh"]) assert.equal(plan(program, "link/../data.txt"), false, program);
 });
 
@@ -2716,8 +2719,9 @@ test("Hardening: npm's node_modules\\.bin is checked from the run folder up to t
   // The working folder is a subfolder of the workspace folder, as "Work in this folder" makes it. npm puts the
   // node_modules\.bin of every folder above the package's first on its script line's search path, and the model can make
   // one in the workspace folder without being asked: write staging\.bin\node.cmd, then move staging to node_modules.
-  const before = plan([ws]), alone = plan([]);
+  const before = plan([ws]), alone = plan([]), nested = plan([ws, app]);
   assert.equal(before?.repeatable, true);
+  assert.equal(nested?.stamp, before?.stamp);
   if (win) {
     fs.writeFileSync(path.join(ws, "staging", ".bin", "node.cmd"), "@echo other");
     fs.renameSync(path.join(ws, "staging"), path.join(ws, "node_modules"));
@@ -2725,6 +2729,8 @@ test("Hardening: npm's node_modules\\.bin is checked from the run folder up to t
     assert.equal(after?.repeatable, true);
     assert.equal(after.key, before.key);
     assert.notEqual(after.stamp, before.stamp, "a node.cmd in the workspace folder's node_modules\\.bin");
+    // Workspace folders that nest, the outer one listed first: up to the outer one still.
+    assert.notEqual(plan([ws, app])?.stamp, nested?.stamp, "the outer of two nested workspace folders, listed first");
     // With no workspace folder above it, the working folder is as far as it goes, as before.
     assert.equal(plan([])?.stamp, alone?.stamp);
   }
