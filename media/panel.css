@@ -715,6 +715,8 @@ button.chip:active { transform: scale(0.95); }
 .approval .what svg { flex: none; width: 15px; height: 15px; color: var(--warn); }
 .approval .why { color: var(--muted); margin: 3px 0 8px; line-height: 1.45; }
 .approval pre { max-height: 140px; }
+/* An MCP call's arguments grow to the card's own height limit: Run once comes after all of them. */
+.approval[data-kind="mcp"] pre { max-height: none; }
 .test-command { display: grid; gap: 3px; min-width: 0; max-height: 30vh; overflow: auto; }
 .approval:has(.test-command) { max-height: 52vh; overflow: auto; }
 .approval:has(.test-command) .buttons { flex-wrap: wrap; }

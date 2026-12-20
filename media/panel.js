@@ -1646,6 +1646,7 @@
         `<div class="what" id="ap-what-${id}">${ICONS.shield}<span>${escape(a.label)}</span></div>` +
         `<div class="test-command" id="ap-why-${id}"><b>Server</b><code dir="ltr">${escape(a.serverName || a.server)}</code><b>URL</b><code dir="ltr">${escape(a.url || "")}</code>` +
         `<b>Tool</b><code dir="ltr">${escape(a.tool)}</code></div>` +
+        `<div class="why">Arguments: ${String(a.display ?? "").length.toLocaleString("en-US")} characters</div>` +
         `<pre aria-label="What it sends"><code>${escape(a.display)}</code></pre>` +
         `<div class="why">It runs once, with these arguments. Skip stops MCP calls for this task.</div>` +
         `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="ap-what-${id} ap-why-${id}">Run once</button>` +
