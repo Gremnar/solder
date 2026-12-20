@@ -45,7 +45,8 @@ async function world(setup) {
     endpoint: "https://example.invalid/v1/chat/completions",
     /** @param {any} request */
     async reply(request) {
-      requests.push({ tools: (request.tools || []).map((/** @type {any} */ t) => t.function.name), messages: request.messages });
+      requests.push({ tools: (request.tools || []).map((/** @type {any} */ t) => t.function.name), messages: request.messages,
+        toolsText: JSON.stringify(request.tools || []), system: request.messages?.[0]?.content });
       const next = replies.shift();
       if (!next) throw new Error("no more scripted replies");
       return { content: "", calls: [], finishReason: "stop", usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }, credits: null, ...next };
@@ -105,6 +106,55 @@ test("engine: the wrappers go last, after the run and test tools, only to an eli
     assert.equal(off.requests[0].tools.some((/** @type {string} */ t) => t.startsWith("mcp_")), false, what);
     assert.equal("mcp" in (off.saved().usage.lastReply ?? {}), false, what);
   }
+});
+
+test("engine: the offered set going 0 to 2 or 2 to 0 is a tool change, never a cache drop; within one set a drop still counts", async () => {
+  let offer = 0;
+  const usage = (/** @type {number} */ cached) => ({ prompt_tokens: 20_000, completion_tokens: 10, total_tokens: 20_010, prompt_tokens_details: { cached_tokens: cached } });
+  const w = await world({ settings: { mcpOffered: () => offer },
+    replies: [18_000, 1_000, 18_000, 1_000, 18_000, 1_000].map((cached, i) => ({ content: `Answer ${i}.`, usage: usage(cached) })) });
+  w.chat.titleSource = "user";
+  const drops = () => w.events.filter((e) => e.type === "cache-drop").length;
+  await w.engine.ask(w.chat, "One");
+  offer = 2;
+  await w.engine.ask(w.chat, "Two");
+  assert.equal(w.requests[1].tools.includes("mcp_call"), true);
+  assert.equal(drops(), 0, "0 to 2 with a cold cache");
+  assert.equal(w.saved().usage.lastReply.mcp, 2);
+  await w.engine.ask(w.chat, "Three");
+  offer = 0;
+  await w.engine.ask(w.chat, "Four");
+  assert.equal(w.requests[3].tools.includes("mcp_call"), false);
+  assert.equal(drops(), 0, "2 to 0 with a cold cache");
+  assert.equal("mcp" in w.saved().usage.lastReply, false);
+  await w.engine.ask(w.chat, "Five");
+  await w.engine.ask(w.chat, "Six");
+  assert.equal(drops(), 1, "the same set, a cold cache: a drop");
+  assert.equal(w.saved().usage.cacheDrops, 1);
+});
+
+test("engine: within a stable offer set the system prompt and tools are byte for byte the same across a call, Disconnect, Skip and Resume", async () => {
+  const w = await world({
+    replies: [{ calls: [mcpCall()] }, { content: "Ran it." }, { calls: [mcpCall("m2", { server: "s", name: "lookup", arguments: { q: "closed" } })] },
+      { content: "Skipped it." }, { content: "Carrying on." }],
+    answer: (event, ww) => queueMicrotask(() => ww.manager.decide(event.ticket, ww.requests.length > 2 ? "skip" : "run", { cardId: event.id, chatOnScreen: true })),
+  });
+  w.chat.titleSource = "user";
+  await w.engine.ask(w.chat, "Look the issues up");
+  await w.manager.disconnect("s");
+  assert.equal(await w.manager.connect("s"), true);
+  await w.engine.ask(w.chat, "And the closed ones");
+  await w.engine.resume(w.chat);
+  assert.equal(w.requests.length, 5);
+  assert.deepEqual(toolResults(w.chat).map((m) => m.meta?.mcp?.state), ["done", "declined"]);
+  assert.equal(toolResults(w.chat)[1].content, MCP.declined);
+  assert.equal(w.chat.messages.at(-2).meta?.resume, true, "Resume added its note");
+  for (const [i, request] of w.requests.entries()) {
+    assert.equal(request.toolsText, w.requests[0].toolsText, `tools of request ${i}`);
+    assert.equal(request.system, w.requests[0].system, `system prompt of request ${i}`);
+    assert.equal(JSON.stringify(request.messages).includes("attempts"), false, "the task's record isn't sent");
+  }
+  assert.deepEqual(w.requests[0].tools.slice(-2), ["mcp_tools", "mcp_call"]);
 });
 
 test("engine: an old pinned prefix that can't be rewritten still gets the wrappers appended", async () => {
