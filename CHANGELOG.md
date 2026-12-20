@@ -1,8 +1,8 @@
 # Changelog
 
-## Hardening
+## 0.9.4 (Unreleased)
 
-Not yet assigned to a release. A security review of 0.9.3 found five ways a model could make a remembered command run a program or read a file that the approval card and Solder's check of its files didn't cover. A review of those fixes, a second security review and the work on both found four more: npm's `node_modules\.bin`, a PowerShell word that starts with `~`, a bash or sh word that starts with `@`, and Python's start-up files. A third look found three more ways round: PowerShell drops a backtick before a backtick or a bracket; a `node_modules\.bin` can be put in place above the working folder by moving a folder; and a junction can be named like a bash flag. All twelve were already in 0.9.2. The fixed prompts and tool definitions are unchanged. The help the model can read (`solder:help`) lists the new approval prompts and the new reasons a remembered command asks again.
+A security review of 0.9.3 found five ways a model could make a remembered command run a program or read a file that the approval card and Solder's check of its files didn't cover. A review of those fixes, a second security review and the work on both found four more: npm's `node_modules\.bin`, a PowerShell word that starts with `~`, a bash or sh word that starts with `@`, and Python's start-up files. A third look found three more ways round: PowerShell drops a backtick before a backtick or a bracket; a `node_modules\.bin` can be put in place above the working folder by moving a folder; and a junction can be named like a bash flag. All twelve were already in 0.9.2. The fixed prompts and tool definitions are unchanged. The help the model can read (`solder:help`) lists the new approval prompts and the new reasons a remembered command asks again.
 
 **Remembered commands.**
 
