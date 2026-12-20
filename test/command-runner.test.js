@@ -2036,3 +2036,20 @@ test("Hardening: an obj import with unsaved edits stops a dotnet command that wo
   assert.ok(made);
   assert.equal(made.repeatable, false);
 });
+
+test("Hardening: a bash or sh word that starts with \"@\" asks, as Git Bash's runtime reads it as a file of more words", t => {
+  const { tools, context } = fixture(t, { "@check": "echo saved", "check": "-c \"echo not stamped\"", "run.sh": "", "read.py": "", "read.cjs": "" });
+  for (const name of ["bash", "sh", "node", "python"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // Started by a program that isn't its own, Git Bash's runtime puts the words of the file a word names after an "@"
+  // in that word's place: `bash @check` runs the words in check, which nothing stamps, not the saved file @check.
+  for (const program of ["bash", "sh"]) {
+    const found = plan(program, ["@check"]);
+    assert.ok(found, program);
+    assert.equal(found.repeatable, false, program);
+  }
+  // Node.js and Python read such a name as the file it is.
+  for (const [program, args] of /** @type {[string, string[]][]} */ ([["node", ["@check"]], ["python", ["@check"]], ["bash", ["run.sh"]]])) {
+    assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+  }
+});

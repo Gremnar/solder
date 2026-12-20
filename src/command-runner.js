@@ -49,9 +49,10 @@ const SHELL = /^(?:bash|sh)$/;
  * as a wildcard pattern, and a script may hand its arguments to -Path, which does too: with a1.ps1 beside it,
  * `-File a[1].ps1` runs a1.ps1 ("*" and "?" are no part of a saved file's name already). Git Bash's runtime expands
  * wildcards, braces and quotes in its own arguments, and a "~" at the start: `run[1].sh` runs run1.sh, `q'1'.txt` reads
- * q1.txt.
+ * q1.txt. It reads a word that starts with "@" as a file of more words, put in its place: `bash @check` runs the words
+ * in check, which nothing stamps, not the saved file @check.
  */
-const PATTERNED = { powershell: /[[\]]/, shell: /[[\]*?{}()'"]|^~/ };
+const PATTERNED = { powershell: /[[\]]/, shell: /[[\]*?{}()'"]|^[~@]/ };
 /** What cmd.exe starts from its current folder, before it looks on the search path, for a program a script line names
  * without a folder (PATHEXT's endings), and what Windows and Node.js start from there too (.exe and .com). */
 const STARTED = /\.(?:bat|cmd|com|exe)$/i;
