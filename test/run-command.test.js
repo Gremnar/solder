@@ -690,15 +690,16 @@ function writeAll(dir, files) {
 
 /**
  * The commands a scan of names or obj serves, the files each needs, and the folder or file whose read a test makes fail:
- * a file in obj that can't be read, npm's node_modules\.bin or the run folder that can't be opened.
+ * a file in obj that can't be read, npm's node_modules\.bin or the run folder that can't be opened. A folder that fails
+ * holds a program name, which the plan that reads it whole keeps and the other can't.
  * @type {{program:string, args:string[], files:Record<string, string>, fails:string, how:"open"|"read"}[]}
  */
 const SCANNED = [
   { program: "dotnet", args: ["build"], files: { "App.csproj": "<Project />", "obj/Unrelated.targets": "<Project />" }, fails: "obj/Unrelated.targets", how: "read" },
-  { program: "npm", args: ["test"], files: { "package.json": JSON.stringify({ scripts: { test: "node test.js" } }), "node_modules/.bin/keep.txt": "" },
+  { program: "npm", args: ["test"], files: { "package.json": JSON.stringify({ scripts: { test: "node test.js" } }), "node_modules/.bin/jest.cmd": "" },
     fails: "node_modules/.bin", how: "open" },
-  { program: "python", args: ["test.py"], files: { "test.py": "" }, fails: ".", how: "open" },
-  { program: "bash", args: ["run.sh"], files: { "run.sh": "" }, fails: ".", how: "open" },
+  { program: "python", args: ["test.py"], files: { "test.py": "", "build.cmd": "" }, fails: ".", how: "open" },
+  { program: "bash", args: ["run.sh"], files: { "run.sh": "", "build.cmd": "" }, fails: ".", how: "open" },
 ];
 
 /**
