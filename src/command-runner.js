@@ -52,6 +52,17 @@ const SHELL = /^(?:bash|sh)$/;
  * q1.txt.
  */
 const PATTERNED = { powershell: /[[\]]/, shell: /[[\]*?{}()'"]|^~/ };
+/** Whether a word goes up a ".." after naming a folder (`link/../x`, `a\..\x`). Git Bash follows a link before it goes
+ * up, so it reaches the file beside the link's target, where Solder, Node.js, Python and PowerShell read the name and
+ * stay in the folder that holds the link. A ".." that starts the word goes up from the run folder, whose folders are
+ * real. @param {string} word */
+function climbs(word) {
+  let named = false;
+  for (const part of word.split(/[\\/]/)) {
+    if (part === "..") { if (named) return true; } else if (part && part !== ".") named = true;
+  }
+  return false;
+}
 /**
  * Files in the run folder and above it, up to the working folder, that decide what a named command does. cargo's
  * include rustup's toolchain file, which picks the cargo and compiler that run (by name, or any folder's by path).
@@ -717,6 +728,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
     const patterned = POWERSHELL.test(tool) ? PATTERNED.powershell : SHELL.test(tool) ? PATTERNED.shell : null;
     if (patterned && list.some(word => patterned.test(word))) repeatable = false;
+    if (SHELL.test(tool) && list.some(climbs)) repeatable = false;
     repeatable &&= listed;
 
     const child = childEnv(env, dirs, roots);

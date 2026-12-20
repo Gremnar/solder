@@ -1644,3 +1644,39 @@ test("Hardening: a PowerShell, bash or sh word the tool reads as a pattern asks,
   ];
   for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
 });
+
+test("Hardening: a bash or sh word that goes up a \"..\" after naming a folder asks, as Git Bash follows a link before it goes up", t => {
+  const { root, tools, context } = fixture(t, {
+    "run.sh": "", "run2.sh": "", "data.txt": "", "read.cjs": "", "read.py": "", "read.ps1": "", "sub/keep.txt": "", "sub/run3.sh": "",
+  });
+  for (const name of ["bash", "sh", "node", "python", "powershell"]) placeholder(tools, name);
+  // A junction inside that leads to a folder outside, beside which lie a data.txt and a run2.sh that nothing stamps.
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  for (const name of ["data.txt", "run2.sh"]) fs.writeFileSync(path.join(out, name), "outside");
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "link"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  // Solder reads link/../data.txt by name, as the data.txt in the working folder, and stamps that one. Git Bash follows
+  // the junction first and then goes up, so it runs or reads the file beside the junction's target.
+  /** @type {[string, string[], string?][]} */
+  const asks = [
+    ["bash", ["link/../run2.sh"]], ["sh", ["run.sh", "link/../data.txt"]], ["bash", ["run.sh", "--input=link/../data.txt"]],
+    ["bash", ["run.sh", "link\\..\\data.txt"]], ["bash", ["run.sh", "sub/../data.txt"]], ["sh", ["./sub/../run.sh"]],
+    ["bash", ["../sub/../run.sh"], "sub"],
+  ];
+  for (const [program, args, cwd] of asks) {
+    const found = plan(program, args, cwd);
+    assert.ok(found, program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, program + " " + args.join(" "));
+  }
+  // Node.js, Python and PowerShell read such a path by name, as Solder does. A ".." that starts the word goes up from
+  // the run folder, whose folders are real, and a "." names no folder.
+  /** @type {[string, string[], string?][]} */
+  const repeats = [
+    ["node", ["read.cjs", "link/../data.txt"]], ["python", ["read.py", "link/../data.txt"]],
+    ["powershell", ["-File", "read.ps1", "-Path", "link/../data.txt"]], ["bash", ["../run.sh", "../data.txt"], "sub"],
+    ["sh", ["./run.sh", "./data.txt"]], ["bash", ["run3.sh", "./../data.txt"], "sub"],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
+});
