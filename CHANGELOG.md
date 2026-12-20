@@ -10,8 +10,6 @@
 - Policy: your organization can turn MCP off with the new **Allow MCP servers** policy (`AllowMcp`). VS Code's own policies that turn MCP off or restrict its servers turn Solder's off too.
 - Not yet: signing in through the browser.
 
-A window with no MCP server sends the same requests as before, so cached chats don't miss.
-
 ## 0.9.3 (2026-12-20)
 
 A small release after 0.9.2. The fixed prompts and tool definitions are unchanged, so existing cached chats don't miss on them.

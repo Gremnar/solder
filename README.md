@@ -201,7 +201,7 @@ In a trusted local workspace with changes on, a Tool chat can use the tools of a
 - Plain HTTP works only for a server on this PC, with **Plain HTTP on this PC** turned on.
 - A bearer token is asked for at each Connect and kept in memory until you disconnect or close the window. It's never saved.
 
-A connected server's tools are offered to every Tool chat in the window. The model lists and searches them, then asks to run one. Each call shows a card with the server, the tool and its exact arguments: **Run once** runs it, and **Skip** stops MCP calls for the rest of the task. Results reach the model marked as untrusted data, up to 16,000 characters. Signing in through the browser (OAuth) isn't supported yet.
+A connected server's tools are offered to the window's Tool chats that can make changes (helper tasks don't get them). If the server rejects the session or its tools change, Settings offers **Reconnect**. The model lists and searches them, then asks to run one. Each call shows a card with the server, the tool and its exact arguments: **Run once** runs it, and **Skip** stops MCP calls for the rest of the task. Results reach the model marked as untrusted data, up to 16,000 characters. Signing in through the browser (OAuth) isn't supported yet.
 
 To try it, run any MCP server on `http://127.0.0.1:<port>/mcp` without sign-in, turn on **Plain HTTP on this PC**, add and connect it, and ask a Tool chat to list the MCP tools. Your organization can turn MCP off with [AllowMcp](docs/POLICY.md). Where VS Code's own policies turn MCP off or restrict its servers, Solder's MCP is off too.
 
