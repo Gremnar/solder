@@ -69,10 +69,17 @@ const STARTED = /\.(?:bat|cmd|com|exe)$/i;
 const PYTHON = /^(?:python(?:3(?:\.\d+)?)?|py)$/;
 /** A file Python imports a module from: source, bytecode or an extension (`json.py`, `json.cp314-win_amd64.pyd`). */
 const MODULE_FILE = /\.(?:py|pyw|pyc|pyd)$/i;
-/** A folder name Python's import statement can name, and the files that make such a folder a package. A folder with
- * none of them is read only as a namespace, which never takes a module's place. */
-const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** A folder name Python's import statement can name (Python's names take letters of any script), and the files that
+ * make such a folder a package. A folder with none of them is read only as a namespace, which never takes a module's
+ * place. */
+const IDENTIFIER = /^[\p{XID_Start}_]\p{XID_Continue}*$/u;
 const INITS = ["__init__.py", "__init__.pyw", "__init__.pyc", "__init__.pyd"];
+/** A module file's name as Python matches it: the name in its case, and on Windows the ending after its first dot in
+ * any case. So `Json.py` never stands in for json, and `json.PY` does. @param {string} name */
+const moduleName = name => {
+  const dot = name.indexOf(".");
+  return win && dot >= 0 ? name.slice(0, dot) + name.slice(dot).toLowerCase() : name;
+};
 /** How many entries a folder whose names are stamped may hold before the command asks instead. */
 const NAMES_BUDGET = 4096;
 /** Whether a word goes up a ".." after naming a folder (`link/../x`, `a\..\x`). Git Bash follows a link before it goes
@@ -553,9 +560,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     /** Names a folder holds that would change what runs if one were added, by what they are and the folder. Only the
      * names are stamped: what such a file does is the project's own code, as an imported file's is. @type {Map<string, string[]>} */
     const names = new Map();
-    /** Stamp, once, the lower-cased names of the entries `keep` picks in `dir`. A folder with more entries than
-     * NAMES_BUDGET, or one that can't be read, can't repeat.
-     * @param {string} what @param {string} dir @param {(entry: fs.Dirent) => boolean} keep */
+    /** Stamp, once, the names `keep` gives for the entries in `dir`, as the tool matches them (an empty name is none).
+     * A folder with more entries than NAMES_BUDGET, or one that can't be read, can't repeat.
+     * @param {string} what @param {string} dir @param {(entry: fs.Dirent) => string} keep */
     const stampNames = (what, dir, keep) => {
       const id = what + " " + dir;
       if (names.has(id)) return;
@@ -567,7 +574,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         try {
           for (let entry, budget = NAMES_BUDGET; (entry = entries.readSync());) {
             if (!budget--) { listed = false; break; }
-            if (keep(entry)) kept.push(entry.name.toLowerCase());
+            const name = keep(entry);
+            if (name) kept.push(name);
           }
         } finally { entries.closeSync(); }
       } catch { listed = false; }
@@ -576,8 +584,11 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // cmd.exe looks in its current folder first for a program a script line names: npm runs its script line there in
     // the run folder, MSBuild its Exec in a project's folder, and any script may start a program by name through it,
     // or through Windows or Node.js, which try .exe and .com there too. So a node.cmd added beside package.json would
-    // run in place of node. Such names in the run folder (and a named dotnet project's, below) are stamped.
-    const programs = (/** @type {string} */ dir) => { if (win) stampNames("programs", dir, entry => STARTED.test(entry.name)); };
+    // run in place of node. Such names in the run folder (and a named dotnet project's, below) are stamped, in lower
+    // case as Windows matches them. A folder is no program.
+    const programs = (/** @type {string} */ dir) => {
+      if (win) stampNames("programs", dir, entry => !entry.isDirectory?.() && STARTED.test(entry.name) ? entry.name.toLowerCase() : "");
+    };
     /** The folders whose names, and whose obj imports, a repeat depends on. They are read at the end, and only while
      * the rest of the plan says the command can be remembered: a command that asks anyway isn't scanned. */
     const scan = { programs: [run], modules: /** @type {string[]} */ ([]), imports: /** @type {string[]} */ ([]) };
@@ -593,10 +604,13 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // installed: the run folder for `python -m`, a script's own folder, and for pytest a test file's folder or one
     // above it. A json.py or a unittest package added there would run in place of the real one, so the names of what
     // Python could import from such a folder are stamped. Their contents aren't: changing the project's own modules is
-    // what a remembered check lets the model do.
-    const modules = (/** @type {string} */ dir) => stampNames("modules", dir, entry => MODULE_FILE.test(entry.name)
-      || (IDENTIFIER.test(entry.name) && !!(entry.isDirectory?.() || entry.isSymbolicLink?.())
-        && INITS.some(init => fs.existsSync(path.join(dir, entry.name, init)))));
+    // what a remembered check lets the model do. A module file is no folder; a package is a folder, or a link to one,
+    // with a file Python reads as its marker, in any case. A marker that can't be looked at leaves the list incomplete.
+    const modules = (/** @type {string} */ dir) => stampNames("modules", dir, entry => {
+      if (MODULE_FILE.test(entry.name)) return entry.isDirectory?.() ? "" : moduleName(entry.name);
+      return !entry.isFile?.() && IDENTIFIER.test(entry.name)
+        && INITS.some(init => fs.statSync(path.join(dir, entry.name, init), { throwIfNoEntry: false })?.isFile()) ? entry.name : "";
+    });
     if (kind === "pytest" && RUNNER.test(tool)) scan.modules.push(run);
     else if (PYTHON.test(tool) && hits[0] === true) {
       const script = path.resolve(run, list[0]);
@@ -685,7 +699,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       try {
         for (let entry, budget = NAMES_BUDGET; (entry = entries.readSync());) {
           if (!budget--) { listed = false; break; }
-          if (!/\.(?:props|targets)$/i.test(entry.name)) continue;
+          // MSBuild's imports match files only, in any case.
+          if (entry.isDirectory?.() || !/\.(?:props|targets)$/i.test(entry.name)) continue;
           try { if (!saved(path.join(obj, entry.name))) listed = false; } catch {
             if (problem === "unsaved") { unsaved = true; problem = "other"; } else listed = false;
           }

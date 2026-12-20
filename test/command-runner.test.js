@@ -1829,8 +1829,8 @@ test("Hardening: a module Python could import in place of another, once added wh
     }
   }
   // Changing a module that is already there changes the project's code, which a remembered check lets the model fix:
-  // the stamp stays. So it does for a folder Python reads only as a namespace (no __init__), a name in another case,
-  // which Python on Windows doesn't take, and anything Python imports nothing from. unittest adds no test file's folder.
+  // the stamp stays. So it does for a folder Python reads only as a namespace (no __init__) and anything Python
+  // imports nothing from, such as a file with another ending. unittest adds no test file's folder.
   const script = plan("python", ["script.py"]), unit = plan("python", ["-m", "unittest", "tests/test_a.py"]);
   for (const [name, text] of [["app.py", "x = 2"], ["pkg/__init__.py", "x = 2"], ["tests/helpers.py", "x = 2"], ["json2/x.py", ""],
     ["JSON.txt", ""], ["data/new.py", ""], ["notes.md", ""], ["tests/json.py", ""]]) {
@@ -2139,4 +2139,54 @@ test("Hardening: a bash, sh or PowerShell word holding only what the tool leaves
     assert.ok(found, program + " " + args.join(" "));
     assert.equal(found.repeatable, false, program + " " + args.join(" "));
   }
+});
+
+test("Hardening: names are matched as the tool matches them: folders named like files don't count, module names keep their case, and packages may have any letters", t => {
+  const { root, tools, context } = fixture(t, { "script.py": "import json", "Json.py": "", "Tool.exe": "", "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />" });
+  for (const name of ["python", "dotnet"]) placeholder(tools, name);
+  const python = () => commandPlan(context, { program: "python", args: ["script.py"] });
+  const dotnet = () => commandPlan(context, { program: "dotnet", args: ["build"] });
+  const script = python(), build = dotnet();
+  assert.equal(script?.repeatable, true);
+  assert.equal(build?.repeatable, true);
+  // A folder named like a program, a module file or an obj import is none: cmd.exe starts no folder, Python imports no
+  // module from a folder named argparse.py, and MSBuild's imports match files only.
+  for (const name of ["archive.exe", "node.cmd", "argparse.py", "obj/Empty.props", "obj/App.csproj.x.targets"]) fs.mkdirSync(path.join(root, name));
+  assert.equal(python()?.stamp, script.stamp);
+  const after = dotnet();
+  assert.equal(after?.repeatable, true);
+  assert.equal(after?.stamp, build.stamp);
+  // Windows starts a program whatever the case of its name, so a rename that only changes the case changes nothing.
+  fs.renameSync(path.join(root, "Tool.exe"), path.join(root, "tool.exe"));
+  assert.equal(python()?.stamp, script.stamp);
+  // Python matches a module's name in its case: Json.py never stands in for json, json.py does. So a rename that only
+  // changes the case of a module's name asks again; its ending, which Python matches in any case, doesn't.
+  fs.renameSync(path.join(root, "Json.py"), path.join(root, "json.py"));
+  const renamed = python();
+  assert.equal(renamed?.repeatable, true);
+  assert.notEqual(renamed?.stamp, script.stamp);
+  fs.renameSync(path.join(root, "json.py"), path.join(root, "json.PY"));
+  assert.equal(python()?.stamp, renamed?.stamp);
+  // A package's name may have any letters Python takes in a name.
+  fs.mkdirSync(path.join(root, "café"));
+  fs.writeFileSync(path.join(root, "café", "__init__.py"), "");
+  const cafe = python();
+  assert.equal(cafe?.repeatable, true);
+  assert.notEqual(cafe?.stamp, renamed?.stamp);
+});
+
+test("Hardening: a package marker that can't be looked at makes the command ask, where one that isn't there doesn't", t => {
+  const { root, tools, context } = fixture(t, { "script.py": "", "pkg/__init__.py": "", "space/x.txt": "" });
+  placeholder(tools, "python");
+  const plan = () => commandPlan(context, { program: "python", args: ["script.py"] });
+  assert.equal(plan()?.repeatable, true);
+  const stat = fs.statSync;
+  const marker = path.join(root, "space", "__init__.py");
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+    if (file === marker) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return stat(file, ...rest);
+  });
+  const found = plan();
+  assert.ok(found);
+  assert.equal(found.repeatable, false);
 });
