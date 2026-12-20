@@ -14,6 +14,7 @@
  * - when both windows added turns, both are kept: this window's under the chat's name, the other's as a copy.
  */
 const { TEXTS } = require("./prompt.js");
+const { taskStart, modelOf } = require("./mcp-flow.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -113,6 +114,65 @@ const sha = (/** @type {string} */ text) => crypto.createHash("sha1").update(tex
 /** What's said in a chat, as one value to compare: its messages and its summary. @param {any} chat */
 const bodyOf = (chat) => sha(JSON.stringify([chat.messages, chat.compaction ?? null]));
 const same = (/** @type {any} */ a, /** @type {any} */ b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/** What's set on a chat that may merge into an MCP attempt marker's write: how it's shown, not what it does. */
+const COSMETIC = ["title", "titleSource", "titledAt", "pinned", "archived"];
+/** What's set on a chat that's part of what an MCP call was approved in. */
+const CONTEXT_SETTINGS = ["effort", "folder", "project", "notes", "pasteUnasked"];
+
+/** An MCP attempt marker's write found the chat's approved context changed, and wrote nothing. */
+class ContextChanged extends Error {
+  /** @param {"model" | "settings" | "turns" | "owner" | "deleted"} reason */
+  constructor(reason) {
+    super(`The chat changed (${reason}) since the MCP call was approved.`);
+    this.name = "ContextChanged";
+    this.reason = reason;
+  }
+}
+
+const sha256 = (/** @type {string} */ text) => crypto.createHash("sha256").update(text).digest("hex");
+
+/** A message as the approved context sees it: without its MCP record, which the attempt marker writes under it. @param {any} message */
+function withoutMcp(message) {
+  if (!message?.meta || typeof message.meta !== "object" || !Object.hasOwn(message.meta, "mcp")) return message;
+  const { mcp: _mcp, ...meta } = message.meta;
+  const { meta: _meta, ...rest } = message;
+  return Object.keys(meta).length ? { ...rest, meta } : rest; // a meta that held only the record wasn't there before it
+}
+
+/**
+ * What an MCP call was approved in (plan B3.4): the chat's model (the organisation's lock honoured), its effort,
+ * folder, project, notes and paste choice, the batch owner, the task's first message (where and what), and what was
+ * said up to and including the latest reply (the one holding the call), with its summary. Titles, pins and usage
+ * aren't part of it, nor is any MCP record. Frozen, with its SHA-256 as `hash`. @param {any} chat @param {any} settings
+ */
+function approvedContextOf(chat, settings) {
+  const messages = Array.isArray(chat?.messages) ? chat.messages : [];
+  const reply = messages.findLastIndex((/** @type {any} */ m) => m?.role === "assistant");
+  const marker = messages.length ? taskStart(chat) : -1;
+  const fields = {
+    model: modelOf(chat, settings || {}) ?? null,
+    ...Object.fromEntries(CONTEXT_SETTINGS.map((name) => [name, chat?.[name] ?? null])),
+    owner: chat?.batchOwner?.id ?? null,
+    marker,
+    markerHash: marker >= 0 ? sha256(JSON.stringify(withoutMcp(messages[marker]))) : "",
+    messages: sha256(JSON.stringify([messages.slice(0, reply + 1).map(withoutMcp), chat?.compaction ?? null])),
+  };
+  return Object.freeze({ ...fields, hash: sha256(JSON.stringify(fields)) });
+}
+
+/**
+ * The first way a context differs from the expected one, as ContextChanged's reason, or "" when it doesn't.
+ * @param {any} actual @param {any} expected @returns {"" | "model" | "settings" | "turns" | "owner"}
+ */
+function contextDiffers(actual, expected) {
+  if (!expected || typeof expected !== "object") return "turns";
+  if (actual.owner !== expected.owner) return "owner";
+  if (actual.model !== expected.model) return "model";
+  if (CONTEXT_SETTINGS.some((name) => !same(actual[name], expected[name]))) return "settings";
+  if (actual.hash !== expected.hash) return "turns";
+  return "";
+}
 
 /**
  * Serialize a chat once, returning both its JSON text and its exact `bodyOf(chat)` hash without double-stringifying
@@ -233,8 +293,8 @@ function homeKey(home) {
 class ChatStore {
   /**
    * @param {string} folder Solder's global storage (its chats are in folder/chats)
-   * @param {{homes?: () => string[], homeOf?: (chat: any) => string}} [scope] the window's folders ([] for none),
-   *   and the home a new chat gets
+   * @param {{homes?: () => string[], homeOf?: (chat: any) => string, settings?: () => any}} [scope] the window's
+   *   folders ([] for none), the home a new chat gets, and the settings (for an MCP call's approved context)
    */
   constructor(folder, scope = {}) {
     this.folder = path.join(folder, "chats");
@@ -242,6 +302,8 @@ class ChatStore {
     fs.mkdirSync(this.folder, { recursive: true });
     this.homes = scope.homes || (() => []);
     this.homeOf = scope.homeOf || (() => "");
+    /** The settings an MCP call's approved context is told with (the chat's model). */
+    this.settings = scope.settings || (() => ({}));
     /** The last pass over the folder, kept for a moment (see all). @type {{at: number, items: any[]} | null} */
     this.listed = null;
     /** The last pass that could list the folder: what's shown while it can't be (see all). @type {any[]} */
@@ -744,6 +806,95 @@ class ChatStore {
     this.saving.set(chat.id, mine);
     mine.finally(() => { if (this.saving.get(chat.id) === mine) this.saving.delete(chat.id); }).catch(() => {});
     return mine;
+  }
+
+  /**
+   * The MCP attempt marker's write (plan B3.4): in the chat's save queue and under its lock, like save, but only if
+   * the chat's approved context, both in this window's copy and in its file, is still `expected`, and nothing else
+   * changed in the file since this window last read or wrote it but a title, a pin, an archive flag or usage, which
+   * are merged. Anything else (another setting, a turn added, removed or changed, another owner, the chat deleted)
+   * throws ContextChanged and writes nothing. None of settle's other merges run.
+   * @param {any} chat @param {any} expected approvedContextOf as approved @returns {Promise<{contextHash: string}>}
+   */
+  async saveExpecting(chat, expected) {
+    const prior = this.saving.get(chat.id) || Promise.resolve();
+    const mine = prior.catch(() => {}).then(async () => {
+      if (this.removed.has(chat.id)) throw new ContextChanged("deleted");
+      const target = this.file(chat.id);
+      const release = await acquireFileLock(target);
+      try {
+        if (this.removed.has(chat.id)) throw new ContextChanged("deleted");
+        const settings = this.settings();
+        const local = contextDiffers(approvedContextOf(chat, settings), expected);
+        if (local) throw new ContextChanged(local);
+        const base = this.known.get(chat.id);
+        const pending = this.merged.get(chat);
+        const known = base && pending?.base === base ? pending.peer : base;
+        let text;
+        try { text = await fs.promises.readFile(target, "utf8"); } catch (error) {
+          if (/** @type {any} */ (error)?.code === "ENOENT") throw new ContextChanged("deleted");
+          throw error;
+        }
+        if (!known?.stamp) throw new ContextChanged("turns"); // no file this window knows of to compare with
+        const hash = sha(text);
+        if (hash !== known.hash) {
+          const theirs = parse(text);
+          if (!theirs) throw new ContextChanged("turns");
+          const peer = contextDiffers(approvedContextOf(theirs, settings), expected);
+          if (peer) throw new ContextChanged(peer);
+          if (bodyOf(theirs) !== known.body) throw new ContextChanged("turns");
+          const set = settable(theirs);
+          for (const name of SETTABLE) {
+            if (!COSMETIC.includes(name) && !same(set[name], known.set[name])) throw new ContextChanged(name === "model" ? "model" : "settings");
+          }
+          // Only how it's shown merges: an explicit name wins over an automatic one, then whichever side changed it.
+          if (chat.titleSource === "auto" && theirs.titleSource === "user") {
+            chat.title = theirs.title;
+            chat.titleSource = "user";
+          }
+          const renamed = chat.title !== known.set.title || chat.titleSource !== known.set.titleSource;
+          for (const name of COSMETIC) {
+            const mineChanged = name === "title" || name === "titleSource" ? renamed : !same(chat[name], known.set[name]);
+            const value = mineChanged ? chat[name] : theirs[name];
+            if (value === undefined) delete chat[name]; else chat[name] = value;
+          }
+          for (const key of USAGE_TOTALS) {
+            const delta = (theirs.usage?.[key] ?? 0) - (known.set.usage?.[key] ?? 0);
+            if (Number.isFinite(delta) && delta > 0) {
+              chat.usage ??= { tokens: 0 };
+              chat.usage[key] = (chat.usage[key] || 0) + delta;
+            }
+          }
+          this.merged.set(chat, { base: /** @type {Revision} */ (base), peer: { stamp: stampOf(target) ?? "", hash, body: bodyOf(theirs), set } });
+        }
+        holdBatch(chat, this.folder);
+        await this.write(chat);
+        return { contextHash: approvedContextOf(chat, settings).hash };
+      } finally { release(); }
+    });
+    this._cacheSet(chat.id, chat);
+    this.saving.set(chat.id, /** @type {Promise<any>} */ (mine));
+    mine.finally(() => { if (this.saving.get(chat.id) === mine) this.saving.delete(chat.id); }).catch(() => {});
+    return mine;
+  }
+
+  /**
+   * Whether an MCP call's approved context still holds (plan B3.4), synchronously: false once the chat was removed
+   * here or its file is missing (or can't be read just now). This window's copy must match; and unless the file is
+   * as this window last read or wrote it, the file's must too. This window's own saves don't fail it unless they
+   * change the context. @param {string} id @param {string} contextHash
+   */
+  atContext(id, contextHash) {
+    if (this.removed.has(id)) return false;
+    const chat = this.cache.get(id);
+    if (!chat) return false;
+    const settings = this.settings();
+    if (approvedContextOf(chat, settings).hash !== contextHash) return false;
+    const text = this.text(id);
+    if (text === null) return false;
+    if (sha(text) === this.known.get(id)?.hash) return true;
+    const theirs = parse(text);
+    return !!theirs && approvedContextOf(theirs, settings).hash === contextHash;
   }
 
   /**
@@ -1278,4 +1429,4 @@ function adoptChats(old, store, home) {
   return copied;
 }
 
-module.exports = { beginBatch, endBatch, batchAlive, ChatStore, adoptChats, homeKey, serializeChat, bodyOf, acquireFileLock };
+module.exports = { beginBatch, endBatch, batchAlive, ChatStore, adoptChats, homeKey, serializeChat, bodyOf, acquireFileLock, approvedContextOf, ContextChanged };
