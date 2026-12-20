@@ -589,3 +589,26 @@ test("engine: Resume of a stopped batch whose task record can't be read says the
     assert.equal(require("../src/mcp-flow.js").taskRefusal(w.chat), MCP.unavailable);
   }
 });
+
+test("engine: an offered wrapper's raw text is read only by the strict tokenizer, never by JSON.parse, and a syntax error still reads as damaged", async () => {
+  const good = JSON.stringify(CALL);
+  const cut = good.slice(0, -1);
+  const deep = JSON.stringify({ server: "s", name: "lookup", arguments: { q: "[".repeat(200) } }).replace("\"" + "[".repeat(200) + "\"", "[".repeat(200) + "]".repeat(200));
+  for (const [what, raw, sibling, expected] of /** @type {[string, string, boolean, string | null][]} */ ([
+    ["a clean call", good, false, null],
+    ["a missing closing brace", cut, false, MCP.damaged],
+    ["a missing closing brace beside a read", cut, true, MCP.damaged],
+    ["nesting past the tokenizer's depth", deep, false, MCP.limits],
+  ])) {
+    const w = await world({ replies: [{ calls: [{ id: "m1", name: "mcp_call", arguments: raw },
+      ...(sibling ? [call("r1", "read_file", { path: "a.js" })] : [])] }, { content: "Ok." }] });
+    const real = JSON.parse;
+    let parsed = 0;
+    JSON.parse = function (/** @type {any} */ text, /** @type {any} */ reviver) { if (text === raw) parsed++; return real.call(JSON, text, reviver); };
+    try { await w.engine.ask(w.chat, "Look"); } finally { JSON.parse = real; }
+    assert.equal(parsed, 0, what);
+    const result = toolResults(w.chat).find((/** @type {any} */ m) => m.tool_call_id === "m1");
+    if (expected) assert.equal(result.content, expected, what);
+    else assert.equal(result.meta.mcp.state, "done", what);
+  }
+});

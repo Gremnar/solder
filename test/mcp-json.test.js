@@ -148,8 +148,30 @@ test("arguments: at most 24 levels and 32 KiB of UTF-8 as received", () => {
 });
 
 test("object-form arguments, or anything not text, are refused with the object-form text", () => {
-  for (const nonText of [true]) assert.deepEqual(decodeWrapper("mcp_call", call("{}"), { nonText }), { ok: false, problem: MCP.objectForm });
-  assert.deepEqual(decodeWrapper("mcp_tools", /** @type {any} */ ({ server: "s1" }), { nonText: false }), { ok: false, problem: MCP.objectForm });
+  for (const nonText of [true]) assert.deepEqual(decodeWrapper("mcp_call", call("{}"), { nonText }), { ok: false, problem: MCP.objectForm, code: "check" });
+  assert.deepEqual(decodeWrapper("mcp_tools", /** @type {any} */ ({ server: "s1" }), { nonText: false }), { ok: false, problem: MCP.objectForm, code: "check" });
+});
+
+test("a refusal says where it was found: the tokenizer's own code when the text didn't tokenize, check for every later step", () => {
+  const codeOf = (/** @type {string} */ raw) => /** @type {any} */ (decodeWrapper("mcp_call", raw, { nonText: false })).code;
+  assert.equal(codeOf(call("{}").slice(0, -1)), "syntax", "a missing closing brace");
+  assert.equal(codeOf("not json"), "syntax");
+  assert.equal(codeOf(""), "syntax", "empty text doesn't tokenize (the engine reads empty as none before asking)");
+  assert.equal(codeOf(call("{\"a\":1,\"a\":2}")), "duplicate");
+  assert.equal(codeOf(call("{\"a\":\"\\ud800\"}")), "surrogate");
+  assert.equal(codeOf(call(`{"n":${"9".repeat(41)}}`)), "number");
+  assert.equal(codeOf("[".repeat(400) + "]".repeat(400)), "depth", "past the tokenizer's own depth");
+  assert.equal(codeOf(call("[]")), "check", "arguments that aren't an object");
+  assert.equal(codeOf("{\"server\":\"s\"}"), "check", "a missing key");
+});
+
+test("a number followed by more number characters is a syntax error, before its size is weighed (the tail check)", () => {
+  // Without the tail check, 41 digits then "e" would be refused as a number too long; it isn't JSON at all, and the
+  // engine treats text that isn't JSON as a damaged reply.
+  for (const text of ["1".repeat(41) + "e", "01", "1.", "1e", "1-2", "9".repeat(41) + "."]) {
+    assert.throws(() => tokenize(text, new Map()), (/** @type {any} */ error) => error.code === "syntax", text);
+  }
+  assert.throws(() => tokenize("1".repeat(41), new Map()), (/** @type {any} */ error) => error.code === "number");
 });
 
 test("NUL anywhere, and Solder's stand-in texts for trimmed results, are refused at any depth", () => {

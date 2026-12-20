@@ -140,3 +140,25 @@ test("panel: Edit and Delete ask first when they'd take out an MCP call whose ou
     if (asks) assert.deepEqual(warnings[0].slice(1), [{ modal: true }, "Remove"]);
   }
 });
+
+test("panel: a pending step for a wrapper its reply offered shows the checked MCP label, never the generic decoder's; an unoffered one keeps today's", () => {
+  const raw = "{\"server\":\"s\",\"name\":\"lookup\",\"arguments\":{\"path\":\"p\"}}";
+  for (const [offered, label] of /** @type {[boolean, string][]} */ ([[true, "MCP · lookup on s"], [false, "mcp_call"]])) {
+    const chat = { id: "c1", title: "Example", messages: [
+      { role: "user", content: "Look", meta: { typed: "Look" } },
+      { role: "assistant", content: "", ...(offered ? { meta: { mcp: { offered: 2 } } } : {}),
+        tool_calls: [{ id: "m1", type: "function", function: { name: "mcp_call", arguments: raw } }] },
+    ] };
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { chat, runs: new Map(), activeRun: null });
+    const real = JSON.parse;
+    let parsed = 0;
+    JSON.parse = function (/** @type {any} */ text, /** @type {any} */ reviver) { if (text === raw) parsed++; return real.call(JSON, text, reviver); };
+    let items;
+    try { items = panel.items().items; } finally { JSON.parse = real; }
+    const step = items.flatMap((/** @type {any} */ item) => item.kind === "fold" ? item.items : [item]).find((/** @type {any} */ item) => item.id === "m1");
+    assert.equal(step.label, label, String(offered));
+    assert.equal(step.path, "", "an argument named path isn't a file the step points at");
+    assert.equal(step.pending, true);
+    assert.equal(parsed, 0, String(offered));
+  }
+});

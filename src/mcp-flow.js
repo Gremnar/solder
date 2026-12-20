@@ -289,8 +289,17 @@ function planBatch(calls, { offered, cutOff, damaged, known, unparsable, secrets
   const names = offeredNames(offered);
   const isWrapper = (/** @type {any} */ call) => names.includes(call?.name);
   if (!calls.some(isWrapper)) return null;
+  // Each wrapper is read once, by the strict tokenizer with its size and depth limits; its syntax result stands in
+  // for the generic "is this JSON" check the other calls get (empty text is read as none, as there).
+  const decodedAll = calls.map((call) => isWrapper(call) ? decodeWrapper(call.name, call.arguments, { nonText: !!call.nonText }) : null);
+  const unreadable = (/** @type {any} */ call, /** @type {number} */ index) => {
+    const decoded = decodedAll[index];
+    if (!decoded) return unparsable(call);
+    if (typeof call.arguments !== "string") return true;
+    return !!call.arguments.trim() && !decoded.ok && decoded.code === "syntax";
+  };
   const separate = calls.length > 1 && calls.some((call) => call?.name === "mcp_call");
-  const broken = damaged || calls.some((call) => call?.nonText || !(isWrapper(call) || known(call?.name)) || unparsable(call));
+  const broken = damaged || calls.some((call, index) => call?.nonText || !(isWrapper(call) || known(call?.name)) || unreadable(call, index));
   /** @type {Set<number>} */
   const scrub = new Set();
   const steps = calls.map((call, index) => {
@@ -298,7 +307,7 @@ function planBatch(calls, { offered, cutOff, damaged, known, unparsable, secrets
     if (cutOff) return { refusal: TEXTS.interrupted };
     if (broken) return { refusal: call.nonText ? MCP.objectForm : MCP.damaged };
     if (separate) return { refusal: call.name === "mcp_call" ? MCP.separate : TEXTS.notRun };
-    const decoded = decodeWrapper(call.name, call.arguments, { nonText: !!call.nonText });
+    const decoded = /** @type {any} */ (decodedAll[index]);
     if (!decoded.ok) return { refusal: decoded.problem };
     if (holdsSecret([call.arguments, decoded.body], secrets)) {
       scrub.add(index);

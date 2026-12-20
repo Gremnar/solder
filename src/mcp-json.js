@@ -356,11 +356,14 @@ const KEYS = Object.freeze({
  * - mcp_call: args {server, name}; body and display of the arguments object; key its identity.
  * @param {string} name the wrapper @param {unknown} raw what arrived as function.arguments
  * @param {{nonText: boolean}} flags nonText: a fragment of the arguments wasn't a string (sticky, from the gateway)
+ * A refusal's `code` says where it was found: the tokenizer's own code (syntax, surrogate, duplicate, number,
+ * depth) when the text didn't tokenize, so the engine can tell text that isn't JSON at all without parsing it again;
+ * "check" for every later check.
  * @returns {{ok: true, args: Readonly<Record<string, string>>, body: string, display: Readonly<{text: string, marks: [number, number][]}>, key: string, tree: Node}
- *   | {ok: false, problem: string}}
+ *   | {ok: false, problem: string, code: string}}
  */
 function decodeWrapper(name, raw, { nonText }) {
-  const fail = (/** @type {string} */ problem) => /** @type {{ok: false, problem: string}} */ ({ ok: false, problem });
+  const fail = (/** @type {string} */ problem, code = "check") => /** @type {{ok: false, problem: string, code: string}} */ ({ ok: false, problem, code });
   if (!Object.hasOwn(KEYS, name)) return fail(MCP.unknownTool);
   if (nonText || typeof raw !== "string") return fail(MCP.objectForm);
   if (Buffer.byteLength(raw, "utf8") > LIMITS.rawBytes) return fail(MCP.limits);
@@ -369,7 +372,8 @@ function decodeWrapper(name, raw, { nonText }) {
   /** @type {Node} */
   let root;
   try { root = tokenize(raw, spans); } catch (error) {
-    return fail(error instanceof Problem && error.code === "depth" ? MCP.limits : MCP.complete);
+    const code = error instanceof Problem ? error.code : "syntax";
+    return fail(code === "depth" ? MCP.limits : MCP.complete, code);
   }
   if (root.type !== "object") return fail(MCP.complete);
   const { required, optional } = KEYS[/** @type {keyof typeof KEYS} */ (name)];

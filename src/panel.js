@@ -32,7 +32,7 @@ const commandRunner = require("./command-runner.js");
 const { TESTS, RUN, systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats, approvedContextOf } = require("./store.js");
 const { createManager } = require("./mcp.js");
-const { riskyRemoval } = require("./mcp-flow.js");
+const { riskyRemoval, labelOfCall, WRAPPERS } = require("./mcp-flow.js");
 const { KnowledgeUI, warning: knowledgeWarning } = require("./knowledge-ui.js");
 const { KnowledgeError } = require("./knowledge.js");
 const { KnowledgeSend } = require("./knowledge-send.js");
@@ -5703,8 +5703,13 @@ class SolderPanel {
           if (call.function.name === "plan") continue; // from before plans were taken out: not shown
           let meta = callMetaCache.get(call);
           if (!meta) {
-            const args = parseArguments(call.function.name, call.function.arguments, false).args;
-            meta = { label: labelOf(call.function.name, args), path: args.path || "" };
+            if (message.meta?.mcp && WRAPPERS.includes(call.function.name)) {
+              // A wrapper this reply offered: its label from its own strictly checked names, never the generic decoder.
+              meta = { label: labelOfCall(call), path: "" };
+            } else {
+              const args = parseArguments(call.function.name, call.function.arguments, false).args;
+              meta = { label: labelOf(call.function.name, args), path: args.path || "" };
+            }
             callMetaCache.set(call, meta);
           }
           const step = { kind: "step", id: call.id, name: call.function.name, label: meta.label,
