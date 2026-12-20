@@ -2510,3 +2510,50 @@ test("Hardening: a clicked command may start once only when its two plans differ
   assert.equal(startsOnce(whole, { ...partial, scan: undefined }), false);
   assert.equal(startsOnce(whole, commandPlan(context, { program: "dotnet", args: ["build", "--no-restore"] })), false);
 });
+
+test("Hardening: the 1,024 package lookups are shared by every folder a plan looks in, such as pytest's test folder and the run folder", t => {
+  const { root, tools, context } = fixture(t, { "tests/test_a.py": "def test_a(): pass\n" });
+  placeholder(tools, "python");
+  const stat = fs.statSync;
+  let probes = 0;
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+    if (/__init__\.py[wcd]?$/i.test(String(file))) probes++;
+    return stat(file, ...rest);
+  });
+  for (let at = 0; at < 128; at++) {
+    fs.mkdirSync(path.join(root, "p" + at));
+    fs.mkdirSync(path.join(root, "tests", "q" + at));
+  }
+  const plan = () => {
+    probes = 0;
+    return commandPlan(context, { program: "python", args: ["-m", "pytest", "tests/test_a.py"] });
+  };
+  // Four lookups each for the 128 plain folders and tests at the root, and for the 128 beside test_a.py: 1,028 in all,
+  // past the limit together though neither folder is alone. The command asks at the 1,025th.
+  assert.equal(plan()?.repeatable, false);
+  assert.equal(probes, 1024);
+  // One folder fewer takes 1,024: remembered.
+  fs.rmdirSync(path.join(root, "tests", "q127"));
+  assert.equal(plan()?.repeatable, true);
+  assert.equal(probes, 1024);
+});
+
+test("Hardening: a bash or sh word that goes up a \"..\" in a full path, or after a link, asks", t => {
+  const { root, tools, context } = fixture(t, { "run.sh": "", "sub/keep.txt": "", "data.txt": "" });
+  for (const name of ["bash", "sh"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string} */ word) => commandPlan(context, { program, args: ["run.sh", word] })?.repeatable;
+  for (const program of ["bash", "sh"]) {
+    assert.equal(plan(program, "sub/../data.txt"), true, program);
+    if (win) {
+      // A full path is one word Solder doesn't follow folder by folder from the run folder, so with a ".." it asks; the
+      // same file named without one repeats.
+      assert.equal(plan(program, root + "\\data.txt"), true, program);
+      assert.equal(plan(program, root + "\\sub\\..\\data.txt"), false, program);
+      assert.equal(plan(program, root.replace(/\\/g, "/") + "/sub/../data.txt"), false, program);
+    }
+  }
+  // A link before the "..": Git Bash would go up from where it leads. Windows may not let this account make one; a
+  // junction is tested above.
+  try { fs.symlinkSync(path.join(root, "sub"), path.join(root, "link"), "dir"); } catch { return; }
+  for (const program of ["bash", "sh"]) assert.equal(plan(program, "link/../data.txt"), false, program);
+});
