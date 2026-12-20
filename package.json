@@ -185,6 +185,18 @@
         "solder.skillsOff": { "type": "array", "default": [], "scope": "machine", "order": 10.6,
           "items": { "type": "string" },
           "markdownDescription": "Skills you've switched off, by name: the model isn't told about them. Switch a skill on or off in **Settings → Skills**; a project's page has its own switches, for that project's chats alone." },
+        "solder.mcpServers": { "type": "array", "default": [], "scope": "machine", "order": 14,
+          "items": { "type": "object", "properties": {
+            "id": { "type": "string", "description": "Solder's ID for the server (8 hex digits)." },
+            "name": { "type": "string", "description": "The server's name in Settings and in the model's list." },
+            "url": { "type": "string", "description": "The server's exact HTTPS address, or an HTTP one on this PC." },
+            "auth": { "type": "string", "enum": ["none", "bearer"], "description": "No sign-in, or a bearer token typed at each Connect (never saved)." } },
+            "required": ["id", "name", "url", "auth"] },
+          "markdownDescription": "MCP servers over HTTP that a Tool chat can use once you connect them. Add, edit and connect them in Solder's **Settings → MCP**. Each tool call still needs its own approval." },
+        "solder.mcpAllowedPublicAddresses": { "type": "string", "default": "", "scope": "machine", "order": 14.1, "editPresentation": "multilineText",
+          "markdownDescription": "Public networks MCP servers may be at, one per line or separated by commas, each with its prefix (`203.0.113.7/32`, `2001:db8::/48`). Internal addresses (10/8, 172.16/12, 192.168/16, fc00::/7) need no entry. Connect offers to add a server's public address for you." },
+        "solder.mcpAllowLoopback": { "type": "boolean", "default": false, "scope": "machine", "order": 14.2,
+          "markdownDescription": "Allow MCP servers on this PC over plain HTTP (`http://127.0.0.1`, `http://localhost`, `http://[::1]`). Off: only HTTPS." },
         "solder.docsFolders": { "type": "array", "default": [], "scope": "machine", "order": 10,
           "items": { "anyOf": [{ "type": "string" }, { "type": "object", "properties": {
             "path": { "type": "string", "description": "The folder." },

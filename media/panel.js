@@ -562,7 +562,7 @@
   let settingsValues = "";
   let settingsSaved = "";
   /** The settings tabs, in order: id and label. Done is in the bar above, so it's always in reach. */
-  const SETTINGS_TABS = [["connection", "Connection"], ["docs", "Docs / RAG"], ["skills", "Skills"], ["rules", "Rules"], ["advanced", "Advanced"]];
+  const SETTINGS_TABS = [["connection", "Connection"], ["docs", "Docs / RAG"], ["skills", "Skills"], ["rules", "Rules"], ["mcp", "MCP"], ["advanced", "Advanced"]];
   /** The tab that's open (kept while the panel lives, so Settings reopens where you left it), and the one last drawn. */
   let settingsTab = SETTINGS_TABS[0][0];
   let settingsTabShown = "";
@@ -582,6 +582,7 @@
       maxRoundsCustom: !!s.maxRoundsCustom, maxRoundsDefault: s.maxRoundsDefault,
       locked: s.locked, orgDocs: s.orgDocs, docsLocked: s.docsLocked, orgRules: s.orgRules, policyError: s.policyError,
       skillsFolders: s.skillsFolders, orgSkills: s.orgSkills, skillsLocked: s.skillsLocked, skills: s.skills, skillForm: s.skillForm, kinds: s.kinds, instructionsHere: s.instructionsHere,
+      mcp: s.mcp ? { off: s.mcp.off, ids: s.mcp.servers.map((/** @type {any} */ x) => x.id), allowedPublic: s.mcp.allowedPublic, allowLoopback: s.mcp.allowLoopback } : null, mcpForm: s.mcpForm,
       model: s.models.some((/** @type {any} */ m) => m.id === s.model) ? "" : s.model });
     const values = JSON.stringify({ ...s, docsStatus: null, notice: null, noticeKind: null, checking: null, saved: null });
     const savedNow = s.saved && (s.saved !== settingsSaved || values !== settingsValues) ? s.saved : "";
@@ -620,6 +621,8 @@
       if (control) { const html = embedControlHtml(s); if (control.innerHTML !== html) keepFocus(control, () => { control.innerHTML = html; }); }
       const shared = $("embed-shared");
       if (shared) { const html = embedSharedHtml(s); if (shared.innerHTML !== html) shared.innerHTML = html; }
+      const mcpList = $("mcp-servers");
+      if (mcpList && s.mcp) { const html = mcpServersHtml(s.mcp); if (mcpList.innerHTML !== html) keepFocus(mcpList, () => { mcpList.innerHTML = html; }); }
       const notice = $("settings-notice");
       if (notice) { notice.textContent = s.notice || ""; notice.className = "settings-notice " + (s.noticeKind || ""); }
       const check = /** @type {HTMLButtonElement | null} */ (transcript.querySelector('[data-sact="check"]'));
@@ -742,6 +745,7 @@
         (s.locked?.scratchFolder ? "" : `<div class="actions"><button data-sact="pickScratchFolder">Browse…</button>` +
           (s.scratchFolder ? `<button data-sact="clearScratchFolder">Reset to default</button>` : "") + `</div>`) +
         `<div class="hint">Each chat gets its own subfolder here for throwaway scripts, SQL queries or notes outside git (deleted when the chat is deleted). Leave blank for the default, or pick a local folder outside AppData if AppLocker blocks scripts there.</div>`),
+      mcp: s.mcp ? mcpPanelHtml(s.mcp, s.mcpForm) : "",
     };
     if (!panels[settingsTab]) settingsTab = SETTINGS_TABS[0][0];
     // A tab that wants a look: no gateway or key yet, or a skill with something wrong with it.
@@ -822,6 +826,43 @@
    */
   function switchHtml(attrs, on, label, locked = false) {
     return `<button class="switch" role="switch" aria-checked="${!!on}" ${attrs} title="${escape(label)}" aria-label="${escape(label)}"${locked ? " disabled" : ""}><span aria-hidden="true"></span></button>`;
+  }
+
+  /** Settings > MCP: the servers, the Add or Edit form, Allowed public addresses and plain HTTP on this PC. @param {any} m @param {any} f */
+  function mcpPanelHtml(m, f) {
+    const form = f
+      ? `<div class="mcp-form">` + label("Name", "mcpName") + `<input class="field" id="sf-mcpName" maxlength="80" spellcheck="false" value="${escape(f.name)}">` +
+        label("URL", "mcpUrl") + `<input class="field" id="sf-mcpUrl" type="url" spellcheck="false" placeholder="https://mcp.example.invalid/mcp" value="${escape(f.url)}">` +
+        label("Sign-in", "mcpAuth") + `<select class="field" id="sf-mcpAuth"><option value="none"${f.auth === "bearer" ? "" : " selected"}>None</option>` +
+        `<option value="bearer"${f.auth === "bearer" ? " selected" : ""}>Bearer token: asked at each Connect, never saved</option></select>` +
+        `<div class="actions-row"><button class="link-button primary" data-sact="mcpSave">Save server</button> <button class="link-button" data-sact="mcpCancel">Cancel</button></div></div>`
+      : `<div class="actions-row"><button class="link-button" data-sact="mcpAdd">Add server…</button></div>`;
+    const loopback = m.allowLoopback ? "on" : "off";
+    return section("Servers", (m.off ? `<div class="settings-notice bad">${escape(m.off)}</div>` : "") + `<div id="mcp-servers">${mcpServersHtml(m)}</div>` + form +
+        `<div class="hint">A connected server's tools are offered to Tool chats in this window. Each call needs your approval on its card.</div>`) +
+      section("Allowed public addresses", `<textarea class="field" id="sf-mcpAddresses" rows="4" spellcheck="false" aria-label="Allowed public addresses" placeholder="203.0.113.7/32">${escape(m.allowedPublic)}</textarea>` +
+        `<div class="actions-row"><button class="link-button" data-sact="mcpAddresses">Save</button> <button class="link-button" data-sact="mcpDiscard">Discard</button></div>` +
+        `<div class="hint">Public networks MCP servers may be at, one per line, each with its prefix. Internal addresses need no entry, and Connect asks before it adds a server's public address. Changes disconnect HTTP servers.</div>`) +
+      section("Plain HTTP on this PC", `<div class="segs" role="group" aria-label="Plain HTTP on this PC">` + [["off", "Off"], ["on", "On"]].map(([value, text]) =>
+        `<button class="seg${loopback === value ? " on" : ""}" data-sact="mcpLoopback" data-name="${value}" aria-pressed="${loopback === value}">${text}</button>`).join("") + `</div>` +
+        `<div class="hint">On: servers at http://127.0.0.1, http://localhost or http://[::1] can connect. Off: HTTPS only.</div>`);
+  }
+
+  /** Settings > MCP's server list, redrawn on its own as servers connect. @param {any} m */
+  function mcpServersHtml(m) {
+    if (!m.servers.length) return `<div class="hint">No MCP servers yet.</div>`;
+    return m.servers.map((/** @type {any} */ x) => {
+      const id = escape(x.id);
+      const state = x.state === "connected" ? `Connected · ${x.tools} tool${x.tools === 1 ? "" : "s"}${x.omitted ? `, ${x.omitted} omitted` : ""}`
+        : x.state === "connecting" ? "Connecting…" : "Disconnected";
+      return `<div class="mcp-server"><div class="mcp-head"><b>${escape(x.name)}</b><span class="status-pill${x.state === "connecting" ? " busy" : ""}">${state}</span></div>` +
+        `<div class="hint" dir="ltr">${escape(x.url)}${x.auth === "bearer" ? " · bearer token" : ""}</div>` +
+        (x.problem ? `<div class="settings-notice bad">${escape(x.problem)}</div>` : "") +
+        (x.names.length ? `<details><summary>Tools</summary><div class="hint">${x.names.map(escape).join(", ")}</div></details>` : "") +
+        `<div class="actions-row">` + (x.state === "connected" ? `<button class="link-button" data-sact="mcpDisconnect" data-name="${id}">Disconnect</button>`
+          : `<button class="link-button primary" data-sact="mcpConnect" data-name="${id}"${m.off || x.state === "connecting" ? " disabled" : ""}>Connect</button>`) +
+        ` <button class="link-button" data-sact="mcpEdit" data-name="${id}">Edit</button> <button class="link-button" data-sact="mcpForget" data-name="${id}">Forget</button></div></div>`;
+    }).join("");
   }
 
   /** A titled group of settings (no title: the tab's name says it). @param {string} title @param {string} body */
@@ -1586,6 +1627,16 @@
    */
   function approvalHtml(a) {
     const id = escape(a.id);
+    // An MCP tool call: the checked arguments as text (never HTML), Run once or Skip. Every call asks again.
+    if (a.kind === "mcp") {
+      return `<div class="approval" data-id="${id}" data-chat="${escape(a.chatId || state.chat.id)}" data-kind="mcp" data-enter="a:${id}" role="region" aria-label="Approval needed for an MCP tool call">` +
+        `<div class="what" id="ap-what-${id}">${ICONS.shield}<span>${escape(a.label)}</span></div>` +
+        `<div class="test-command" id="ap-why-${id}"><b>Server</b><code dir="ltr">${escape(a.server)}</code><b>Tool</b><code dir="ltr">${escape(a.tool)}</code></div>` +
+        `<pre aria-label="What it sends"><code>${escape(a.display)}</code></pre>` +
+        `<div class="why">It runs once, with these arguments. Skip stops MCP calls for this task.</div>` +
+        `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="ap-what-${id} ap-why-${id}">Run once</button>` +
+        `<button data-decide="decline" aria-describedby="ap-what-${id}">Skip</button></div></div>`;
+    }
     const command = a.name === "run" ? "run" : a.command ? "tests" : "";
     const repeat = command === "tests"
       ? `<label class="test-repeat"><input type="checkbox" data-repeat-test>Allow this command again in this chat until reload. Test changes require approval again. Imported code may change.</label>`
@@ -3396,7 +3447,14 @@
         if (key.trim()) vscode.postMessage({ type: "settingsScreen", action: "key", key });
       } else if (d.sact === "clearKey") vscode.postMessage({ type: "settingsScreen", action: "key", key: "" });
       else if (d.sact === "createSkill") createSkill();
-      else vscode.postMessage({ type: "settingsScreen", action: d.sact, index: d.index !== undefined ? Number(d.index) : undefined, name: d.name });
+      else if (d.sact === "mcpDiscard") {
+        const box = /** @type {HTMLTextAreaElement | null} */ ($("sf-mcpAddresses"));
+        if (box) box.value = state.settings?.mcp?.allowedPublic ?? "";
+      } else if (d.sact.startsWith("mcp")) {
+        const value = (/** @type {string} */ id) => /** @type {HTMLInputElement | null} */ (document.getElementById(id))?.value ?? "";
+        vscode.postMessage({ type: "settingsScreen", action: "mcp", op: d.sact, id: d.name ?? "", value: d.name ?? "",
+          name: value("sf-mcpName"), url: value("sf-mcpUrl"), auth: value("sf-mcpAuth"), addresses: value("sf-mcpAddresses") });
+      } else vscode.postMessage({ type: "settingsScreen", action: d.sact, index: d.index !== undefined ? Number(d.index) : undefined, name: d.name });
     } else if (d.sfield) vscode.postMessage({ type: "settingsScreen", action: "set", field: d.sfield, value: d.value });
     else if (d.setup) {
       closeMenus();

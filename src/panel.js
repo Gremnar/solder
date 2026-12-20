@@ -31,7 +31,7 @@ const { testPlan, trustedRuntime, executeTests, TestPermissions } = require("./t
 const commandRunner = require("./command-runner.js");
 const { TESTS, RUN, systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats, approvedContextOf } = require("./store.js");
-const { createManager } = require("./mcp.js");
+const { createMcp } = require("./mcp-panel.js");
 const { riskyRemoval, labelOfCall, WRAPPERS } = require("./mcp-flow.js");
 const { KnowledgeUI, warning: knowledgeWarning } = require("./knowledge-ui.js");
 const { KnowledgeError } = require("./knowledge.js");
@@ -203,10 +203,11 @@ class SolderPanel {
       homeOf: (/** @type {any} */ chat) => (chat.folder && path.isAbsolute(chat.folder) && this.tools.rootOf(chat.folder)) || this.tools.root(),
       settings: () => this.settings() });
     /**
-     * MCP (plan B1): a manager with a registry of transports. Stage 1 registers none, so nothing is offered, no profile
-     * is read or created and no wrapper is dispatched. No setting, variable or command adds one.
+     * MCP (plan C1): the HTTP transport, the servers saved in Settings > MCP, and the manager. With no server saved,
+     * or MCP off in this window, nothing is offered.
      */
-    this.mcp = createManager();
+    this.mcpWindow = createMcp({ changed: () => this.settingsScreen?.mcpChanged() });
+    this.mcp = this.mcpWindow.manager;
     this.store.pinnedIds = () => [this.chat?.id, ...this.runs.ids()].filter(Boolean);
     if (context.storageUri) {
       try { adoptChats(context.storageUri.fsPath, this.store, this.tools.root()); } catch { /* the old ones stay where they were */ }
@@ -370,6 +371,7 @@ class SolderPanel {
       skills: () => this.tools.skills(false), skillsHome: () => this.skillsFolder() || DEFAULT_SKILLS(), newSkill: () => this.newSkill(), interviewSkill: () => this.interviewSkill(), createSkill: (/** @type {string} */ name, /** @type {string} */ when) => this.createSkill(name, when),
       deleteSkill: (/** @type {string} */ name) => this.deleteSkill(name), orgSkillsFolders: () => this.tools.skillsFolders(policy.orgSkills()),
       policyChanged: () => { this.policyChanged(); },
+      mcp: this.mcpWindow,
       testEmbedding: async (/** @type {string} */ model) => {
         const { vectors, tokens } = await this.client().embed({ model, input: ["A test passage from Solder's settings."], signal: AbortSignal.timeout(30_000) });
         return { dims: vectors[0].length, tokens };
@@ -468,7 +470,7 @@ class SolderPanel {
         this.settingsScreen.close();
         this.setup.dispose();
         this.tools.dispose();
-        this.mcp?.dispose();
+        this.mcpWindow?.dispose();
       },
     });
     this.updateStatusBar();
@@ -3067,6 +3069,7 @@ class SolderPanel {
 
   /** The organisation's policy changed: the client, the models, the docs folders and what's shown follow it. */
   async policyChanged() {
+    this.mcpWindow?.reconcile();
     this.preview.visual?.revoke();
     this.resetClient();
     this.tools.refreshDocs();

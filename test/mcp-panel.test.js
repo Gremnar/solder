@@ -1,8 +1,7 @@
 // @ts-check
 "use strict";
 /**
- * MCP stage 1 in the panel (plan B1, B3.1): the manager it makes has an empty registry, so every hook answers "not
- * offered" or refuses; an MCP card is decided only through MCP's own branch, from that card, in its own chat, on
+ * MCP in the panel (plan B1, B3.1): a manager with an empty registry answers every hook "not offered" or refuses; an MCP card is decided only through MCP's own branch, from that card, in its own chat, on
  * screen, and its ticket never reaches the webview; Edit and Delete ask first when they'd take out an MCP call whose
  * outcome is unknown or that reported an error.
  */
@@ -14,6 +13,11 @@ const path = require("node:path");
 const Module = /** @type {any} */ (require("node:module"));
 const { MCP } = require("../src/prompt.js");
 const { decodeWrapper } = require("../src/mcp-json.js");
+
+/** Every temporary folder this file makes, removed when its tests are done. @type {string[]} */
+const temps = [];
+test.after(() => { for (const dir of temps) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held: left for the system */ } } });
+const temp = (/** @type {string} */ prefix) => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); temps.push(dir); return dir; };
 
 /** @type {any[][]} */
 const warnings = [];
@@ -35,23 +39,8 @@ try { loaded = { ...require("../src/panel.js"), ...require("../src/store.js"), .
 finally { Module._load = original; }
 const { SolderPanel, ChatStore, createManager } = loaded;
 
-const SOURCES = path.join(__dirname, "..", "src");
-
-test("panel: its manager has an empty registry, and nothing else can add a transport", () => {
-  const panelSource = fs.readFileSync(path.join(SOURCES, "panel.js"), "utf8");
-  assert.equal(panelSource.split("createManager(").length - 1, 1);
-  assert.match(panelSource, /this\.mcp = createManager\(\);/);
-  for (const file of fs.readdirSync(SOURCES).filter((f) => f.endsWith(".js"))) {
-    const text = fs.readFileSync(path.join(SOURCES, file), "utf8");
-    if (file !== "mcp.js") assert.equal(/transports\s*:/.test(text), false, file + " hands the manager a transport");
-    if (file !== "mcp.js" && file !== "panel.js") assert.equal(text.includes("createManager"), false, file);
-  }
-  // The offer is only added while a transport is registered.
-  assert.match(panelSource, /\.\.\.\(this\.mcp\?\.capable\(\) \? \{ mcpOffered:/);
-});
-
 test("panel: with the empty registry every MCP hook answers not offered or refuses", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-mcp-panel-"));
+  const dir = temp("solder-mcp-panel-");
   const panel = Object.assign(Object.create(SolderPanel.prototype), { mcp: createManager(), store: new ChatStore(dir), settings: () => ({ model: "model-a" }) });
   const hooks = panel.mcpHooks();
   assert.equal(panel.mcp.capable(), false);
