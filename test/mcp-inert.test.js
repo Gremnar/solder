@@ -188,7 +188,9 @@ test("B2.3 unsolicited wrappers get exactly today's unknown-tool result, with no
     assert.equal(got.saves, control.saves, "no store write beyond today's");
     assert.deepEqual(got.touched, [], "no MCP hook was asked");
     assert.equal(got.sent.length, 2);
-    assert.equal(got.sent[1].replaceAll("nope_", "mcp_"), got.sent[1]);
+    assert.equal(control.sent.length, 2);
+    assert.ok(control.sent[1].includes("nope_"), "the control's request names its unknown tools");
+    assert.equal(control.sent[1].replaceAll("nope_", "mcp_"), got.sent[1], "the next request is byte for byte today's for an unknown tool");
   }
 });
 

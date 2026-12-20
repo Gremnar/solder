@@ -135,26 +135,32 @@ test("engine: the offered set going 0 to 2 or 2 to 0 is a tool change, never a c
 
 test("engine: within a stable offer set the system prompt and tools are byte for byte the same across a call, Disconnect, Skip and Resume", async () => {
   const w = await world({
-    replies: [{ calls: [mcpCall()] }, { content: "Ran it." }, { calls: [mcpCall("m2", { server: "s", name: "lookup", arguments: { q: "closed" } })] },
-      { content: "Skipped it." }, { content: "Carrying on." }],
-    answer: (event, ww) => queueMicrotask(() => ww.manager.decide(event.ticket, ww.requests.length > 2 ? "skip" : "run", { cardId: event.id, chatOnScreen: true })),
+    replies: [{ calls: [mcpCall()] }, { content: "Ran it." },
+      { calls: [mcpCall("m2", { server: "s", name: "lookup", arguments: { q: "closed" } })] }, { content: "Not connected." },
+      { calls: [mcpCall("m3", { server: "s", name: "lookup", arguments: { q: "stale" } })] }, { content: "Skipped it." }, { content: "Carrying on." }],
+    answer: (event, ww) => queueMicrotask(() => ww.manager.decide(event.ticket, ww.requests.length > 4 ? "skip" : "run", { cardId: event.id, chatOnScreen: true })),
   });
+  // The offer as the panel asks for it: the real manager's, never a number written here.
+  w.settings.mcpOffered = () => w.manager.offered({ eligible: true });
   w.chat.titleSource = "user";
   await w.engine.ask(w.chat, "Look the issues up");
-  await w.manager.disconnect("s");
+  w.manager.disconnect("s");
+  assert.equal(w.manager.counts().sessions, 0);
+  await w.engine.ask(w.chat, "And the closed ones"); // asked while disconnected: the offer stays, the call is refused
   assert.equal(await w.manager.connect("s"), true);
-  await w.engine.ask(w.chat, "And the closed ones");
+  await w.engine.ask(w.chat, "And the stale ones");
   await w.engine.resume(w.chat);
-  assert.equal(w.requests.length, 5);
-  assert.deepEqual(toolResults(w.chat).map((m) => m.meta?.mcp?.state), ["done", "declined"]);
-  assert.equal(toolResults(w.chat)[1].content, MCP.declined);
+  assert.equal(w.requests.length, 7);
+  assert.deepEqual(toolResults(w.chat).map((m) => m.meta?.mcp?.state), ["done", undefined, "declined"]);
+  assert.equal(toolResults(w.chat)[1].content, MCP.unknownTool, "not connected: no card");
+  assert.equal(toolResults(w.chat)[2].content, MCP.declined);
   assert.equal(w.chat.messages.at(-2).meta?.resume, true, "Resume added its note");
   for (const [i, request] of w.requests.entries()) {
+    assert.deepEqual(request.tools.slice(-2), ["mcp_tools", "mcp_call"], `request ${i} was offered the wrappers`);
     assert.equal(request.toolsText, w.requests[0].toolsText, `tools of request ${i}`);
     assert.equal(request.system, w.requests[0].system, `system prompt of request ${i}`);
     assert.equal(JSON.stringify(request.messages).includes("attempts"), false, "the task's record isn't sent");
   }
-  assert.deepEqual(w.requests[0].tools.slice(-2), ["mcp_tools", "mcp_call"]);
 });
 
 test("engine: an old pinned prefix that can't be rewritten still gets the wrappers appended", async () => {
@@ -252,9 +258,31 @@ test("engine: a Stop or a new message while the card waits makes it unsent, with
 
 // ---------------------------------------------------------------- the whole reply
 
+/** Counts every tool run the engine starts, in its turn or ahead of it, and the most in flight at once. @param {any} w */
+function countRuns(w) {
+  const counts = { started: 0, inFlight: 0, most: 0 };
+  const runOne = w.engine._runOne.bind(w.engine);
+  w.engine._runOne = (/** @type {any[]} */ ...args) => {
+    counts.started++;
+    counts.most = Math.max(counts.most, ++counts.inFlight);
+    const work = runOne(...args);
+    work.finally(() => { counts.inFlight--; }).catch(() => {});
+    return work;
+  };
+  return counts;
+}
+
 test("engine: mcp_call beside another call refuses the whole reply before any look-ahead", async () => {
+  // The control: two reads start together (one ahead of its turn), so a look-ahead would be counted.
+  const control = await world({ replies: [{ calls: [call("r1", "read_file", { path: "a.js" }), call("r2", "read_file", { path: "b.js" })] }, { content: "Ok." }] });
+  const both = countRuns(control);
+  await control.engine.ask(control.chat, "Read");
+  assert.deepEqual([both.started, both.most], [2, 2], "the control's second read started ahead");
+
   const w = await world({ replies: [{ calls: [call("r1", "read_file", { path: "a.js" }), mcpCall(), call("r2", "read_file", { path: "b.js" })] }, { content: "Ok." }] });
+  const runs = countRuns(w);
   await w.engine.ask(w.chat, "Read and look up");
+  assert.equal(runs.started, 0, "no look-ahead promise, and no run in its turn");
   assert.deepEqual(w.ran, [], "nothing ran, nothing started ahead");
   assert.deepEqual(toolResults(w.chat).map((m) => m.content), [TEXTS.notRun, MCP.separate, TEXTS.notRun]);
   assert.equal(w.events.some((e) => e.type === "approval"), false);
@@ -370,13 +398,15 @@ test("engine: reloaded at each checkpoint, the call reads as it stood", async ()
   // After the marker, before the handoff; then after the handoff.
   for (const where of ["connecting", "answering"]) {
     const hold = gate();
-    /** @type {any} */
-    let seen = null;
-    const script = where === "connecting" ? { waits: [() => hold.promise] } : { answer: () => hold.promise.then(() => ({ kind: "result", isError: false, text: "ok" })) };
+    const reached = gate(); // opened by the transport at the very point this checkpoint is about
+    const script = where === "connecting"
+      ? { waits: [() => { reached.open(); return hold.promise; }] }
+      : { answer: () => { reached.open(); return hold.promise.then(() => ({ kind: "result", isError: false, text: "ok" })); } };
     const w = await world({ script, replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
     const asked = w.engine.ask(w.chat, "Look");
-    for (let n = 0; n < 300 && !w.transport.log.some((e) => e.what === (where === "connecting" ? "call" : "write")); n++) await new Promise((r) => setTimeout(r, 10));
-    seen = reloadElsewhere(w);
+    await reached.promise;
+    assert.equal(w.transport.log.some((e) => e.what === "write"), where === "answering", `${where}: ${where === "answering" ? "after" : "before"} the handoff`);
+    const seen = reloadElsewhere(w);
     hold.open();
     await asked;
     assert.equal(seen.messages.at(-1).content, MCP.possibly, where);
@@ -708,4 +738,23 @@ test("engine: a reconnect while the card waits settles the call as unsent at onc
   assert.equal(toolResults(w.chat)[0].content, MCP.unsent(MCP.reasons.changed));
   assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0);
   assert.deepEqual(w.transport.log.map((/** @type {any} */ e) => e.what), ["connect", "list", "connect", "list", "close"]);
+});
+
+test("engine: an inspection (a visual frame) and a coordinated task refuse both wrappers, before the manager is asked", async () => {
+  for (const [what, extra] of /** @type {[string, any][]} */ ([
+    ["inspection", { visualFrame: { name: "frame.png", visual: true } }],
+    ["coordinated", { coordinate: "plan" }],
+  ])) {
+    const w = await world({ replies: [{ calls: [call("t1", "mcp_tools", {})] }, { calls: [mcpCall()] }, { content: "Done." }, { content: "Done." }],
+      host: { editScope: (/** @type {string} */ p) => ({ logical: p, normalized: p }), imageUrl: () => "data:image/png;base64,iVBORw0KGgo=" } });
+    await w.engine.ask(w.chat, "Look", extra);
+    const task = w.chat.messages[require("../src/mcp-flow.js").taskStart(w.chat)];
+    assert.ok(task.meta.visualFrame || task.meta.coordinated, `${what}: the task is marked`);
+    const results = toolResults(w.chat).filter((/** @type {any} */ m) => m.meta?.name?.startsWith("mcp_"));
+    assert.deepEqual(results.map((/** @type {any} */ m) => m.content), [MCP.unavailable, MCP.unavailable], what);
+    assert.deepEqual(results.map((/** @type {any} */ m) => m.meta.summary), ["MCP call not run · " + MCP.unavailable, "MCP call not run · " + MCP.unavailable],
+      `${what}: refused by the task, not listed by the manager`);
+    assert.equal(w.events.some((/** @type {any} */ e) => e.type === "approval"), false, `${what}: no card`);
+    assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0);
+  }
 });

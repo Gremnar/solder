@@ -162,3 +162,26 @@ test("panel: a pending step for a wrapper its reply offered shows the checked MC
     assert.equal(parsed, 0, String(offered));
   }
 });
+
+test("panel: deleting a chat withdraws its waiting MCP cards (stopped); a delete that didn't happen leaves them, and other chats keep theirs", async () => {
+  const { fakeTransport } = require("./mcp-fake.js");
+  for (const [removed, withdrawn] of /** @type {[any, boolean][]} */ ([[true, true], ["changed", false], [false, false]])) {
+    const policy = { revision: 1, readAt: Date.now(), permits: () => true, async refresh() {} };
+    const manager = createManager({ transports: new Map([["fake", fakeTransport()]]), profiles: { list: () => [{ id: "s", transport: "fake", generation: 1 }] }, policy });
+    assert.equal(await manager.connect("s"), true);
+    const decoded = decodeWrapper("mcp_call", JSON.stringify({ server: "s", name: "lookup", arguments: {} }), { nonText: false });
+    const all = { run: () => true, stop: () => true, steer: () => true, task: () => true, model: () => true, gateway: () => true, context: () => true };
+    const mine = manager.prepare({ chatId: "c1", callId: "x", decoded, conditions: all });
+    const other = manager.prepare({ chatId: "c2", callId: "y", decoded, conditions: all });
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { mcp: manager, store: { remove: () => removed } });
+    assert.equal(panel.removeChat("c1", "Example", {}), removed);
+    /** @type {any} */
+    let decision = "waiting";
+    /** @type {any} */ (mine).decision.then((/** @type {any} */ d) => { decision = d; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(decision, withdrawn ? { choice: "withdrawn", reason: "stopped" } : "waiting", String(removed));
+    assert.equal(manager.counts().tickets, withdrawn ? 1 : 2, "the other chat's card stays");
+    assert.ok("ticketId" in other);
+    manager.dispose();
+  }
+});

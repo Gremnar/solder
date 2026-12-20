@@ -309,10 +309,17 @@ test("manager: Disconnect or the window closing while Connect is pending install
     /** @type {any} */
     let f;
     const hold = gate();
-    f = withFake({ connect: async () => { if (how === "disconnect") f.manager.disconnect("s"); else f.manager.dispose(); await hold.promise; } });
+    /** Whether the pending Connect's own signal was aborted at once, not only refused when it returned. */
+    let abortedAtOnce = false;
+    f = withFake({ connect: async (/** @type {any} */ op) => {
+      if (how === "disconnect") f.manager.disconnect("s"); else f.manager.dispose();
+      abortedAtOnce = op.signal.aborted;
+      await hold.promise;
+    } });
     const connecting = f.manager.connect("s");
     hold.open();
     assert.equal(await connecting, false, how);
+    assert.equal(abortedAtOnce, true, `${how}: the pending Connect is aborted at once`);
     assert.deepEqual(f.manager.counts(), { tickets: 0, sessions: 0, busy: false }, how);
     assert.equal(closes(f), 1, `${how}: the session it opened is closed`);
   }

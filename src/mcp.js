@@ -363,8 +363,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       profile: () => !!ticket.identity && ticket.identity === ticket.entry.identity && identityOf(profileNow(ticket.server)) === ticket.identity,
       session: () => {
         const entry = sessions.get(ticket.server);
-        return !!entry && entry === ticket.entry && entry.session === ticket.session && entry.generation === ticket.sessionGeneration
-          && entry.session?.generation === ticket.sessionGeneration;
+        return !!entry && entry === ticket.entry && entry.session === ticket.session && entry.session?.generation === ticket.sessionGeneration;
       },
       ticket: () => ticket.state === "running" && !ticket.withdrawn,
       catalogue: () => sessions.get(ticket.server)?.catalogue.fingerprint === ticket.catalogue,
