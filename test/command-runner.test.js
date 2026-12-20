@@ -2700,3 +2700,32 @@ test("Hardening: a bash or sh flag word that goes up a \"..\" is checked whole t
   }
   assert.equal(plan("bash", ["run.sh", word])?.repeatable, true, "back as it was");
 });
+
+test("Hardening: npm's node_modules\\.bin is checked from the run folder up to the workspace folder that holds the working folder", t => {
+  const { root: ws, tools, context } = fixture(t, {
+    "app/package.json": JSON.stringify({ scripts: { test: "node verify.cjs" } }), "app/verify.cjs": "", "staging/.bin/keep.txt": "",
+  });
+  placeholder(tools, "node");
+  const home = folder(t, "run node home ");
+  placeholder(home, "node");
+  fs.mkdirSync(path.join(home, "node_modules", "npm", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(home, win ? "npm.cmd" : "npm"), "");
+  fs.writeFileSync(path.join(home, "node_modules", "npm", "bin", "npm-cli.js"), "");
+  const app = path.join(ws, "app");
+  const plan = (/** @type {string[]} */ folders) => commandPlan({ ...context, cwd: app, env: envWith(tools, home), folders }, { program: "npm", args: ["test"] });
+  // The working folder is a subfolder of the workspace folder, as "Work in this folder" makes it. npm puts the
+  // node_modules\.bin of every folder above the package's first on its script line's search path, and the model can make
+  // one in the workspace folder without being asked: write staging\.bin\node.cmd, then move staging to node_modules.
+  const before = plan([ws]), alone = plan([]);
+  assert.equal(before?.repeatable, true);
+  if (win) {
+    fs.writeFileSync(path.join(ws, "staging", ".bin", "node.cmd"), "@echo other");
+    fs.renameSync(path.join(ws, "staging"), path.join(ws, "node_modules"));
+    const after = plan([ws]);
+    assert.equal(after?.repeatable, true);
+    assert.equal(after.key, before.key);
+    assert.notEqual(after.stamp, before.stamp, "a node.cmd in the workspace folder's node_modules\\.bin");
+    // With no workspace folder above it, the working folder is as far as it goes, as before.
+    assert.equal(plan([])?.stamp, alone?.stamp);
+  }
+});
