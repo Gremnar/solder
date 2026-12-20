@@ -321,9 +321,12 @@ function createMcp({ changed = () => {} } = {}) {
           if (!server) return;
           const pick = await vscode.window.showWarningMessage(`Forget ${server.name}?`, { modal: true, detail: "It's disconnected and removed from Settings." }, "Forget");
           if (pick !== "Forget") return;
+          // The list as it is now: a registration another server saved while this asked must stay.
+          const now = solderSettings().get("mcpServers", []);
+          if (!Array.isArray(now) || !now.some((s) => s?.id === id)) return;
           disconnect(id);
           http.problems.delete(id);
-          await config.update("mcpServers", list.filter((s) => s?.id !== id), vscode.ConfigurationTarget.Global);
+          await config.update("mcpServers", now.filter((s) => s?.id !== id), vscode.ConfigurationTarget.Global);
           return;
         }
         case "mcpConnect": return connect(id, note);

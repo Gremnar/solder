@@ -228,3 +228,26 @@ test("Connect: a server edited while its token box waits is cancelled, and nothi
     inputBox = async () => undefined;
   }
 });
+
+test("Forget: a registration another server saved while the question waited stays; only the server forgotten goes", async () => {
+  const a = { id: "aa123456", name: "Signed", url: "https://a.example.invalid/mcp", auth: "oauth", issuer: "https://id.example.invalid/" };
+  const b = { id: "bb123456", name: "Other", url: "https://b.example.invalid/mcp", auth: "none" };
+  settings.set("solder.mcpServers", [a, b]);
+  /** @type {(pick: string) => void} */
+  let confirm = () => {};
+  warningAnswer = new Promise((resolve) => { confirm = resolve; });
+  const mcp = createMcp();
+  try {
+    const forgetting = mcp.action({ op: "mcpForget", id: b.id }, { mcpForm: null }, () => {});
+    await new Promise((resolve) => setImmediate(resolve));
+    const saved = { ...a, registration: { port: 50123, clientId: "client-1", binding: "b".repeat(64) } };
+    await editor.workspace.getConfiguration("solder").update("mcpServers", [saved, b]);
+    confirm("Forget");
+    await forgetting;
+    assert.deepEqual(settings.get("solder.mcpServers"), [saved]);
+  } finally {
+    mcp.dispose();
+    settings.delete("solder.mcpServers");
+    warningAnswer = undefined;
+  }
+});
