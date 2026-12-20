@@ -14,7 +14,7 @@
  * - when both windows added turns, both are kept: this window's under the chat's name, the other's as a copy.
  */
 const { TEXTS } = require("./prompt.js");
-const { taskStart, modelOf, recoverMcpCall, labelOfCall, WRAPPERS } = require("./mcp-flow.js");
+const { taskStart, modelOf, recoverMcpCall, recoveredMeta, labelOfCall, WRAPPERS } = require("./mcp-flow.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -733,7 +733,7 @@ class ChatStore {
           const recovered = recoverMcpCall(chat, call);
           chat.messages.push({ role: "tool", tool_call_id: call.id, content: recovered.output,
             meta: { name, label: labelOfCall(call), summary: recovered.summary, failed: true, interrupted: true,
-              ...(recovered.key ? { mcp: { key: recovered.key, state: recovered.state } } : {}) } });
+              ...recoveredMeta(recovered) } });
           continue;
         }
         const changes = pending?.[at];

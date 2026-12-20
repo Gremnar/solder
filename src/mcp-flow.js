@@ -232,6 +232,16 @@ function recoverMcpCall(chat, call) {
   return { state: attempt.state, output: result.output, summary: result.summary, key };
 }
 
+/**
+ * The meta a recovered result carries, for every path alike: its attempt's key and state (or the state alone, when
+ * there's no record to name it in), so Resume, Edit and Delete see what became of it. @param {{state: string, key?: string}} recovered
+ */
+function recoveredMeta(recovered) {
+  if (recovered.key) return { mcp: { key: recovered.key, state: recovered.state } };
+  if (STATES.includes(recovered.state)) return { mcp: { state: recovered.state } };
+  return {};
+}
+
 /** Whether a Resume note gains MCP's clause: the stopped reply's results hold an unknown outcome or a reported error. @param {any} chat */
 function resumeNeedsClause(chat) {
   const last = chat.messages.findLastIndex((/** @type {any} */ m) => m.role === "assistant");
@@ -417,6 +427,6 @@ async function runCall({ ticket, guard: check, refreshPolicy, relist, saveMarker
 module.exports = {
   WRAPPERS, STATES, MAX_ATTEMPTS, MAX_OUTPUT_CHARS, GUARD_CODES, Unsent,
   taskStart, modelOf, offeredNames, recordOf, taskRefusal, attemptOf, duplicateOf, attemptByCall, beginAttempt, roomFor,
-  finishAttempt, declineTask, recordSnapshot, restoreRecord, mcpLabel, labelOfCall, stateResult, recoverMcpCall, resumeNeedsClause, riskyRemoval,
+  finishAttempt, declineTask, recordSnapshot, restoreRecord, mcpLabel, labelOfCall, stateResult, recoverMcpCall, recoveredMeta, resumeNeedsClause, riskyRemoval,
   planBatch, holdsSecret, guard, reasonOf, validateResult, runCall,
 };

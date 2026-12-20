@@ -334,14 +334,14 @@ test("engine: an outcome that can't be saved stops the task, and the file still 
   assert.equal(reloaded.messages.at(-1).content, MCP.possibly);
 });
 
-test("engine: a Skip that can't be saved stops the task, and the task stays closed in memory", async () => {
+test("engine: a Skip that can't be saved stops the task, and isn't kept in this window either (the user was told it wasn't saved)", async () => {
   const w = await world({ answer: "skip", replies: [{ calls: [mcpCall()] }, { content: "never" }] });
   const real = w.host.save;
   let saves = 0;
   w.host.save = async (/** @type {any} */ chat) => { if (++saves > 2) throw new Error("disk full"); return real(chat); };
   await w.engine.ask(w.chat, "Look");
   assert.equal(w.events.find((e) => e.type === "error").message, "The decline couldn't be saved, so Solder stopped this task.");
-  assert.equal(w.chat.messages[0].meta.mcp.declined, true);
+  assert.equal(w.chat.messages[0].meta?.mcp?.declined, undefined);
 });
 
 // ---------------------------------------------------------------- recovery
@@ -501,3 +501,66 @@ test("engine: a marker that can't be saved leaves only the result: no attempt, a
   }
   assert.equal(require("../src/mcp-flow.js").roomFor(w.chat, "another"), true, "the 128th key is still free");
 });
+
+/**
+ * Saves that fail from the first one holding m1's result: only that one ("once") or every one after it ("always").
+ * @param {any} w @param {"once" | "always"} mode
+ */
+function failingFromResult(w, mode) {
+  const real = w.host.save;
+  let failed = 0;
+  w.host.save = async (/** @type {any} */ chat) => {
+    const holds = chat.messages.some((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === "m1");
+    if (holds && (mode === "always" || failed === 0)) { failed++; throw new Error("disk full"); }
+    return real(chat);
+  };
+  return () => failed;
+}
+
+const OUTCOME_NOT_SAVED = "The MCP call's outcome couldn't be saved. Solder stopped this task. The call may have run.";
+const DECLINE_NOT_SAVED = "The decline couldn't be saved, so Solder stopped this task.";
+
+for (const mode of /** @type {const} */ (["once", "always"])) {
+  for (const stop of [false, true]) {
+    test(`engine: an outcome whose save fails ${mode}${stop ? ", with a Stop," : ""} is reported as not saved, and the file agrees`, async () => {
+      /** @type {any} */
+      let ref = null;
+      const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "never" }],
+        script: { answer: () => { if (stop) ref.engine.stop(); return { kind: "result", isError: false, text: "Found 3 issues." }; } } });
+      ref = w;
+      const failures = failingFromResult(w, mode);
+      await w.engine.ask(w.chat, "Look");
+      assert.ok(failures() >= 1);
+      assert.deepEqual(w.events.filter((e) => e.type === "error").map((e) => e.message), [OUTCOME_NOT_SAVED], "the warning, even after a Stop");
+      assert.equal(w.events.some((e) => e.type === "stopped"), false);
+      const disk = w.saved();
+      const attempt = /** @type {any} */ (Object.values(disk.messages[0].meta.mcp.attempts)[0]);
+      const onDisk = toolResults(disk).find((m) => m.tool_call_id === "m1");
+      if (mode === "once") {
+        // The routine save after the failure wrote the last durable state, recovered: an unknown outcome.
+        assert.equal(attempt.state, "possibly");
+        assert.equal(onDisk.content, MCP.possibly);
+      } else {
+        assert.equal(attempt.state, "sending", "the marker, as written");
+        assert.equal(onDisk, undefined);
+        assert.equal(reloadElsewhere(w).messages.at(-1).content, MCP.possibly);
+      }
+      assert.equal(JSON.stringify(disk).includes("Found 3 issues."), false, "an outcome the user was told wasn't saved never lands");
+      const inMemory = toolResults(w.chat).find((m) => m.tool_call_id === "m1");
+      assert.equal(inMemory.content, MCP.possibly, "what the model is sent next agrees too");
+      assert.equal(/** @type {any} */ (Object.values(w.chat.messages[0].meta.mcp.attempts)[0]).state, "possibly");
+    });
+  }
+  test(`engine: a Skip whose save fails ${mode} is reported as not saved, and neither the file nor this window keeps it`, async () => {
+    const w = await world({ answer: "skip", replies: [{ calls: [mcpCall()] }, { content: "never" }] });
+    failingFromResult(w, mode);
+    await w.engine.ask(w.chat, "Look");
+    assert.deepEqual(w.events.filter((e) => e.type === "error").map((e) => e.message), [DECLINE_NOT_SAVED]);
+    const disk = w.saved();
+    assert.equal(disk.messages[0].meta?.mcp?.declined, undefined);
+    assert.equal(w.chat.messages[0].meta?.mcp?.declined, undefined, "the same in this window");
+    assert.equal(toolResults(w.chat).find((m) => m.tool_call_id === "m1").content, MCP.notSent);
+    if (mode === "once") assert.equal(toolResults(disk).find((m) => m.tool_call_id === "m1").content, MCP.notSent);
+    else assert.equal(toolResults(disk).some((m) => m.tool_call_id === "m1"), false);
+  });
+}

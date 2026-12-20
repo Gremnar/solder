@@ -506,7 +506,8 @@ class Engine {
       await start(controller.signal);
       if (loop) await this._loop(chat, controller.signal);
     } catch (error) {
-      stopped = error instanceof Cancelled || controller.signal.aborted;
+      // An MCP outcome or Skip that couldn't be saved is said as such, Stop or not.
+      stopped = !(error instanceof McpSaveFailed) && (error instanceof Cancelled || controller.signal.aborted);
       failed = !stopped;
       this._settle(chat, stopped ? TEXTS.notRunStopped : TEXTS.notRunFailed);
       await this._save(chat).catch(() => {});
@@ -1276,7 +1277,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const mcpSave = /** @type {any} */ (result).mcpSave;
         if (mcpSave) {
           try { await this._save(chat); }
-          catch { throw new Error(mcpSave === "decline" ? "The decline couldn't be saved, so Solder stopped this task." : "The MCP call's outcome couldn't be saved. Solder stopped this task. The call may have run."); }
+          catch {
+            // Not saved, so not kept: the result and the record go back to the last durable state (the marker still
+            // sending, or no Skip), where no later routine save can publish them, and the call is answered below as
+            // recovery answers it. What the user is told, what's on disk and what the model is sent then agree.
+            chat.messages.splice(chat.messages.lastIndexOf(message), 1);
+            added.pop();
+            mcpFlow.restoreRecord(/** @type {any} */ (result).mcpUndo);
+            throw new McpSaveFailed(mcpSave);
+          }
           batchDirty = false;
         }
         // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
@@ -1291,6 +1300,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const call = calls[at];
         const name = call.function.name;
         const label = labelAt(at);
+        if (mcpAt(at)) {
+          // An offered wrapper is answered as every other path answers it (plan B3.9).
+          const recovered = mcpFlow.recoverMcpCall(chat, call);
+          chat.messages.push({ role: "tool", tool_call_id: call.id, content: recovered.output,
+            meta: { name, label, summary: recovered.summary, failed: true, ...mcpFlow.recoveredMeta(recovered) } });
+          continue;
+        }
         const work = ahead.get(at);
         const result = reconcile(at, (await work?.catch(() => null)) || {
           output: assistant.meta?.pendingChanges?.[at] ? TEXTS.recovered : TEXTS.notRunFailed, summary: "Interrupted: " + label, failed: true,
@@ -1635,8 +1651,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     this.emit({ type: "approval-done", chat: chat.id, id: card.id, decision: decision.choice });
     if (decision.choice === "skip") {
+      const undo = mcpFlow.recordSnapshot(chat); // put back if the Skip can't be saved
       mcpFlow.declineTask(chat);
-      return { ...mcpFlow.stateResult("declined"), mcp: { key, state: "declined" }, mcpSave: "decline" };
+      return { ...mcpFlow.stateResult("declined"), mcp: { key, state: "declined" }, mcpSave: "decline", mcpUndo: undo };
     }
     if (decision.choice !== "run") return { ...mcpFlow.stateResult("unsent", { reason: decision.reason }), mcp: { key, state: "unsent" } };
     this.emit({ type: "running", chat: chat.id, id: call.id, label });
@@ -1656,9 +1673,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } catch (error) { mcpFlow.restoreRecord(before); throw error; }
       },
     });
+    const undo = mcpFlow.recordSnapshot(chat); // the durable marker's record: put back if the outcome can't be saved
     if (outcome.marked) mcpFlow.finishAttempt(chat, key, outcome.state, outcome.reason ?? outcome.kind);
     const result = mcpFlow.stateResult(outcome.state, { reason: outcome.reason, kind: outcome.kind, content: outcome.content, label });
-    return { ...result, ms: Date.now() - began, mcp: { key, state: outcome.state }, ...(outcome.marked ? { mcpSave: "outcome" } : {}) };
+    return { ...result, ms: Date.now() - began, mcp: { key, state: outcome.state }, ...(outcome.marked ? { mcpSave: "outcome", mcpUndo: undo } : {}) };
   }
 
   /** One call: asked about first when it must be, then run. @returns {Promise<ToolResult>} */
@@ -2140,7 +2158,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const recovered = mcpFlow.recoverMcpCall(chat, call);
           chat.messages.push({ role: "tool", tool_call_id: call.id, content: recovered.output, meta: { name: call.function.name,
             label: mcpFlow.labelOfCall(call), summary: recovered.summary, failed: true,
-            ...(recovered.key ? { mcp: { key: recovered.key, state: recovered.state } } : {}) } });
+            ...mcpFlow.recoveredMeta(recovered) } });
           continue;
         }
         const args = parseArguments(call.function.name, call.function.arguments, false).args;
@@ -2158,6 +2176,19 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
 }
 
 const STOPPED = Symbol("stopped");
+
+/**
+ * An MCP outcome or Skip whose own save failed (plan B3.7): the task stops with this message, which a Stop at the
+ * same time doesn't replace, since what the user is told must match what's on disk.
+ */
+class McpSaveFailed extends Error {
+  /** @param {"outcome" | "decline"} what */
+  constructor(what) {
+    super(what === "decline" ? "The decline couldn't be saved, so Solder stopped this task."
+      : "The MCP call's outcome couldn't be saved. Solder stopped this task. The call may have run.");
+    this.name = "McpSaveFailed";
+  }
+}
 
 /** A promise's value, or STOPPED as soon as the signal fires (the work goes on, its result unused). @param {Promise<any>} work @param {AbortSignal} signal */
 function untilStopped(work, signal) {
