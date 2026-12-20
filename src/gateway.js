@@ -30,6 +30,8 @@ const BACKOFF_MS = [1000, 4000, 8000];
 const MAX_RETRY_AFTER_MS = 65_000;
 /** How far into a call being written its path is looked for. */
 const PATH_LOOK_CHARS = 2_000;
+/** The tools whose calls may show the file they're about while they're written ("Writing …"). */
+const FILE_TOOLS = new Set(["read_file", "symbols", "search", "find_files", "changes", "edit_file", "write_file", "move_item", "remove_item", "problems"]);
 /** A 429 that asks to wait longer than this is an allowance used up, not a busy moment. */
 const EXHAUSTED_WAIT_MS = 10 * 60_000;
 const MAX_EVENT_BYTES = 256 * 1024;
@@ -489,17 +491,30 @@ class GatewayClient {
     const usage = value?.usage && typeof value.usage === "object" ? value.usage : {};
     // Side requests offer no tools and nothing here runs a call, but one that came back is reported: an answer that
     // asked for a tool isn't a finished one, whether or not it says how it finished.
-    const calls = (Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [])
-      .filter((/** @type {any} */ call) => call && typeof call === "object")
-      .map((/** @type {any} */ call, /** @type {number} */ n) => ({ id: callId(call) || `call_${n}`, name: String(call.function?.name ?? "").trim(),
-        arguments: typeof call.function?.arguments === "string" ? call.function.arguments : JSON.stringify(call.function?.arguments ?? {}) }));
+    // A call that isn't an object, a name that isn't a string, a function that isn't an object or a call with no name
+    // damages the reply; arguments that aren't a string mark the call (MCP wrappers are refused for either).
+    const listed = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+    let damaged = false;
+    const calls = listed
+      .filter((/** @type {any} */ call) => (call && typeof call === "object") || !(damaged = true))
+      .map((/** @type {any} */ call, /** @type {number} */ n) => {
+        const fn = call.function;
+        if (fn != null && typeof fn !== "object") damaged = true;
+        if (fn?.name != null && typeof fn.name !== "string") damaged = true;
+        const out = { id: callId(call) || `call_${n}`, name: String(fn?.name ?? "").trim(),
+          arguments: typeof fn?.arguments === "string" ? fn.arguments : JSON.stringify(fn?.arguments ?? {}) };
+        if (!out.name) damaged = true;
+        if (fn?.arguments != null && typeof fn.arguments !== "string") /** @type {any} */ (out).nonText = true;
+        return out;
+      });
     if (!content.trim()) {
       const error = new GatewayError("The model sent an empty reply.", { transient: finishReason !== "length", uncertain: true });
       /** @type {any} */ (error).empty = true;
       /** @type {any} */ (error).usage = usage;
       throw error;
     }
-    return { content, calls, finishReason, usage, session: block ? sessionOf(value, block) : null, credits: allowanceOf(headers) };
+    return { content, calls, finishReason, usage, session: block ? sessionOf(value, block) : null, credits: allowanceOf(headers),
+      ...(damaged ? { damaged } : {}) };
   }
 
   /**
@@ -731,10 +746,12 @@ class ChatStream {
     this.text = "";
     this.reason = "";
     this.usage = {};
-    /** @type {Map<number, {id: string, name: string, arguments: string, extra?: object}>} */
+    /** @type {Map<number, {id: string, name: string, arguments: string, extra?: object, head: string, argsSeen: boolean, nonText?: true}>} */
     this.calls = new Map();
     /** Remaps colliding provider tool-call indices (e.g. parallel calls both numbered index 0 with distinct ids). @type {Map<number, number>} */
     this.indexMap = new Map();
+    /** A piece was skipped as malformed, a name piece wasn't a string, or a piece's index or id conflicted. */
+    this.damaged = false;
   }
 
   /** One event's data. True once the stream is complete ([DONE] after a finish_reason). @param {string} data */
@@ -770,20 +787,27 @@ class ChatStream {
       }
       for (let position = 0; position < pieces.length; position++) {
         const piece = pieces[position];
-        if (!piece || typeof piece !== "object") continue;
+        if (!piece || typeof piece !== "object") { this.damaged = true; continue; }
+        if (piece.index != null && !(Number.isInteger(piece.index) && piece.index >= 0)) this.damaged = true;
         const rawIndex = Number.isInteger(piece.index) ? piece.index : position;
         let index = this.indexMap.get(rawIndex) ?? rawIndex;
         const id = callId(piece);
-        if (id && this.calls.get(index)?.id && this.calls.get(index)?.id !== id
-          && (!Number.isInteger(piece.index) || typeof piece.function?.name === "string")) {
-          index = Math.max(...this.calls.keys()) + 1; // a new call, not more of the one at this index
-          this.indexMap.set(rawIndex, index);
+        if (id && this.calls.get(index)?.id && this.calls.get(index)?.id !== id) {
+          this.damaged = true; // two ids for one index: told apart as before, but no MCP step runs from this reply
+          if (!Number.isInteger(piece.index) || typeof piece.function?.name === "string") {
+            index = Math.max(...this.calls.keys()) + 1; // a new call, not more of the one at this index
+            this.indexMap.set(rawIndex, index);
+          }
         }
-        const entry = this.calls.get(index) ?? { id: "", name: "", arguments: "", head: "" };
+        const entry = this.calls.get(index) ?? { id: "", name: "", arguments: "", head: "", argsSeen: false };
         entry.id ||= callId(piece);
         entry.extra ??= callExtra(piece);
-        const fn = piece.function ?? {};
+        if (piece.function != null && typeof piece.function !== "object") this.damaged = true;
+        const fn = piece.function && typeof piece.function === "object" ? piece.function : {};
         if (typeof fn.name === "string") entry.name += fn.name;
+        else if (fn.name != null) this.damaged = true;
+        if (fn.arguments != null) entry.argsSeen = true;
+        if (fn.arguments != null && typeof fn.arguments !== "string") entry.nonText = true; // sticky: MCP wrappers refuse it
         if (typeof fn.arguments === "string") {
           entry.arguments += fn.arguments;
           if (entry.head.length < PATH_LOOK_CHARS) entry.head += fn.arguments.slice(0, PATH_LOOK_CHARS - entry.head.length);
@@ -819,10 +843,12 @@ class ChatStream {
   /**
    * The file a call being written is about, for "Writing …": looked for near its start only (a call can be
    * megabytes, and arrive in thousands of pieces), before any "content" (whose text may hold a "path" of its own),
-   * and kept once found. @param {number} index @param {any} call
+   * and kept once found. Only once the call's name is done (some of its arguments have come) and is a file tool's:
+   * an MCP wrapper's arguments are the server's business, not a path to show. @param {number} index @param {any} call
    */
   _pathOf(index, call) {
     if (this.paths.has(index)) return /** @type {string} */ (this.paths.get(index));
+    if (!call.argsSeen || !FILE_TOOLS.has(call.name.trim())) return "";
     const head = typeof call.head === "string" ? call.head : call.arguments.slice(0, PATH_LOOK_CHARS);
     const found = /"(?:path|to)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
     const content = head.indexOf('"content"');
@@ -837,10 +863,11 @@ class ChatStream {
 
   finish() {
     const calls = [...this.calls.keys()].sort((a, b) => a - b).map((index, n) => {
-      const { head: _head, ...call } = /** @type {any} */ (this.calls.get(index));
+      const { head: _head, argsSeen: _seen, ...call } = /** @type {any} */ (this.calls.get(index));
       // A call with no id still needs one: every tool result must answer its call by id.
       return { ...call, id: call.id || `call_${Date.now().toString(36)}_${n}`, name: call.name.trim() };
     });
+    const damaged = this.damaged || calls.some((call) => !call.name);
     if (!this.text.trim() && !calls.length) {
       const why = this.reason === "length" ? " It ran out of room (the output limit)."
         : this.reason === "content_filter" ? " The gateway filtered it." : "";
@@ -850,7 +877,7 @@ class ChatStream {
       /** @type {any} */ (error).usage = this.usage;
       throw error;
     }
-    return { content: this.text, calls, finishReason: this.reason, usage: this.usage, session: this.session };
+    return { content: this.text, calls, finishReason: this.reason, usage: this.usage, session: this.session, ...(damaged ? { damaged } : {}) };
   }
 }
 
