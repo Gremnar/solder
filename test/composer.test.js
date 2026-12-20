@@ -281,10 +281,10 @@ test("/coordinate keeps the draft when a second task command conflicts, includin
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-/** active.js open in the editor. Selects part of one line; from === to leaves nothing selected. @param {string} root */
-function activeFile(root) {
-  const lines = ["let sum = 2;", "let total = sum + 1;"];
-  const doc = { uri: { scheme: "file", fsPath: path.join(root, "active.js") }, version: 1, languageId: "javascript",
+/** A file open in the editor, active.js unless named. Selects part of one line; from === to leaves nothing selected.
+ * @param {string} root */
+function activeFile(root, name = "active.js", lines = ["let sum = 2;", "let total = sum + 1;"]) {
+  const doc = { uri: { scheme: "file", fsPath: path.join(root, name) }, version: 1, languageId: "javascript",
     getText: (/** @type {any} */ range) => range ? lines[range.start.line].slice(range.start.character, range.end.character) : lines.join("\n") };
   return (/** @type {number} */ line, /** @type {number} */ from, /** @type {number} */ to) => {
     api.window.activeTextEditor = { document: doc, selection: { isEmpty: from === to, start: { line, character: from }, end: { line, character: to } } };
@@ -445,6 +445,54 @@ test("a selection's name is the same for one file in another case and differs fo
   await submit({ ...request(), selection: true, editorVersion: version });
   assert.equal(last("draftResult").accepted, false);
   assert.equal(ask.mock.callCount(), 0);
+});
+
+for (const [name, moves, kept, sent] of /** @type {[string, Function, boolean, RegExp | null][]} */ ([
+  ["the same lines in another file", (/** @type {any} */ s) => s.other(0, 0, 12), false, /let tax = 7;/],
+  ["other columns on the same lines", (/** @type {any} */ s) => s.active(0, 4, 9), false, /```javascript\nsum =\n```/],
+  ["another selection, then the first again", (/** @type {any} */ s) => { s.active(1, 4, 9); s.active(0, 0, 12); }, false, /let sum = 2;/],
+  ["only a caret, then the first again", (/** @type {any} */ s) => { s.active(0, 3, 3); s.active(0, 0, 12); }, true, null],
+])) for (const reload of [false, true]) test(`turned off, then ${name}: the selection chip is ${kept ? "still off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
+  const { panel, root, ask, submit } = await open(t);
+  panel.attachments = [];
+  panel.tools.shown = (/** @type {string} */ full) => path.basename(full);
+  const editors = { active: activeFile(root), other: activeFile(root, "other.js", ["let tax = 7;"]) };
+  const s = Object.fromEntries(Object.entries(editors).map(([key, select]) =>
+    [key, (/** @type {number} */ line, /** @type {number} */ from, /** @type {number} */ to) => { select(line, from, to); panel.postEditor(); }]));
+  editors.active(0, 0, 12);
+  const post = panel.view.webview.postMessage;
+  let ui = composer(panel);
+  panel.postEditor();
+  await ui.type("check this");
+  ui.toggle("selection");
+  moves(s);
+  if (reload) {
+    const stored = ui.saved();
+    ui.dispose();
+    panel.view.webview.postMessage = post;
+    ui = composer(panel, stored);
+    await panel.onMessage({ type: "ready" });
+    await ui.flush();
+  }
+  const message = ui.click();
+  await submit(message);
+  assert.equal(ask.mock.callCount(), 1);
+  const { context } = ask.mock.calls[0].arguments[2];
+  assert.equal(message.selection, !kept);
+  if (kept) assert.doesNotMatch(context, /let sum|let tax/, "only the selection turned off stays out");
+  else assert.match(context, /** @type {RegExp} */ (sent), "a different selection starts on");
+});
+
+test("a selection in an editor that isn't a file's has a name too, so its chip turns off and stays off", async t => {
+  const { panel, last } = await open(t);
+  panel.attachments = [];
+  const doc = { uri: { scheme: "untitled", fsPath: "Untitled-1", toString: () => "untitled:Untitled-1" }, version: 1 };
+  api.window.activeTextEditor = { document: doc, selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 0, character: 4 } } };
+  const ui = composer(panel);
+  panel.postEditor();
+  assert.ok(last("editor").place);
+  ui.toggle("selection");
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.saved().chips)), { file: true, selection: false, place: last("editor").place });
 });
 
 for (const lost of ["delivery", "acknowledgement"]) test(`a chat deleted elsewhere: the new chat's Send waits for the draft it takes over, with its first ${lost} late`, async t => {

@@ -18,14 +18,14 @@
   let stickToBottom = true;
 
   const saved = vscode.getState() || {};
-  // The chips' choices as the page before this one left them (Reload panel, or VS Code loading the panel again): the
-  // file chip's as it was, and a selection chip turned off stays off for the same editor and selection only, which the
-  // first editor event tells by `place`, an opaque name the extension gives them.
-  /** @type {{file?: boolean, selection?: boolean, place?: string} | null} */
-  let keptChips = saved.chips && typeof saved.chips === "object" ? saved.chips : null;
-  if (keptChips?.file === false) chipsOn.file = false;
-  const chipChoices = () => keptChips ? { ...keptChips, file: chipsOn.file }
-    : { file: chipsOn.file, selection: chipsOn.selection, place: chipsOn.selection ? "" : editor.place };
+  // The chips' choices. The file chip's holds for any file. The selection chip is off only for the selection you turned
+  // off, by its file and exact range (`place`, an opaque name the extension gives each selection): any other selection
+  // starts on and forgets it, and an editor event with no selection (no editor, or only a caret) changes nothing. The
+  // page saves both, so one loaded again (Reload panel, or VS Code loading the panel again) starts from them, and its
+  // editor events follow the same rule.
+  let offPlace = saved.chips?.selection === false && typeof saved.chips.place === "string" ? saved.chips.place : "";
+  if (saved.chips?.file === false) chipsOn.file = false;
+  const chipChoices = () => ({ file: chipsOn.file, selection: !offPlace, place: offPlace });
   let savedChips = JSON.stringify(chipChoices());
   input.value = saved.drafts ? "" : saved.draft || "";
   // Text and attachments follow the same chat. Until the host accepts Send, save
@@ -2969,18 +2969,12 @@
         if (!reveal.timer) stepReveal();
       }
     } else if (message.type === "editor") {
-      if (keptChips) {
-        // The first editor event on a new page that has a selection. One with no editor, or only a caret, keeps the
-        // saved choice for when the selection comes.
-        if (message.selection) {
-          chipsOn.selection = !(keptChips.selection === false && !!message.place && keptChips.place === message.place);
-          keptChips = null;
-        }
-      } else if (message.selection !== editor.selection) chipsOn.selection = true;
       editor.version = message.version;
       editor.file = message.file;
       editor.selection = message.selection;
       editor.place = typeof message.place === "string" ? message.place : "";
+      if (editor.selection && editor.place !== offPlace) offPlace = "";
+      chipsOn.selection = !offPlace;
       if (JSON.stringify(chipChoices()) !== savedChips) saveDraft();
       if (state) renderComposer();
     } else if (message.type === "draftResult") {
@@ -3022,8 +3016,8 @@
       autosize();
     } else if (message.type === "attachSelection") {
       // "Add to chat" from the editor: the selection chip on, the cursor in the box.
+      offPlace = "";
       chipsOn.selection = true;
-      keptChips = null;
       saveDraft();
       if (state) renderComposer();
       input.focus();
@@ -3419,7 +3413,13 @@
     else if (d.fold === "archived") { archivedOpen = !archivedOpen; renderChatMenu(); /** @type {HTMLElement | null} */ ($("chat-menu").querySelector('[data-fold="archived"]'))?.focus(); }
     else if (d.model) { closeMenus(); vscode.postMessage({ type: "model", id: d.model }); }
     else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
-    else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; if (d.chip === "selection") keptChips = null; saveDraft(); renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
+    else if (d.chip) {
+      if (d.chip === "selection") { offPlace = chipsOn.selection ? editor.place : ""; chipsOn.selection = !offPlace; }
+      else chipsOn.file = !chipsOn.file;
+      saveDraft();
+      renderComposer();
+      replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip");
+    }
     else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer), chatId: state.chat.id });
     else if (d.forgetTests) vscode.postMessage({ type: "forgetTests", chatId: d.forgetTests });
     else if (d.forgetRuns) vscode.postMessage({ type: "forgetRuns", chatId: d.forgetRuns });
