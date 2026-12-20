@@ -1,0 +1,92 @@
+// @ts-nocheck
+"use strict";
+// One of Solder's checks inside a real VS Code: run with `node check/run.js mcp` (see check/README.md).
+// Settings > MCP's actions as VS Code saves them, a connection to the small loopback test server from inside the
+// extension host (whose http and https VS Code patches for its proxy), and MCP turned off by VS Code's chat.mcp.access
+// setting and by Solder's AllowMcp policy (applied as if read; no registry key is written).
+const vscode = require("vscode");
+const fs = require("node:fs");
+const path = require("node:path");
+const T = process.env.SOLDER_CHECK_DIR || path.join(require("node:os").tmpdir(), "solder-check");
+const LOG = path.join(T, "mcp.log");
+const log = (...a) => fs.appendFileSync(LOG, a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ") + "\n");
+const check = (name, ok, detail = "") => log(ok ? "PASS" : "FAIL", name, typeof detail === "string" ? detail : JSON.stringify(detail));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+exports.run = async function () {
+  fs.writeFileSync(LOG, `=== mcp ${new Date().toISOString()}\n`);
+  try { await Promise.race([main(), sleep(120000).then(() => log("!!! timed out"))]); } catch (e) { log("!!! harness", String(e && e.stack || e)); }
+  log("=== end");
+};
+
+async function main() {
+  const ext = vscode.extensions.getExtension("gremnar.solder");
+  await ext.activate();
+  // The extension's own module instances (see check/README.md), by the path VS Code loaded them from.
+  const loaded = Object.keys(require.cache).find((key) => /[\\/]src[\\/]policy\.js$/i.test(key));
+  const repo = loaded ? path.dirname(path.dirname(loaded)) : ext.extensionPath;
+  const { createMcp } = require(path.join(repo, "src", "mcp-panel.js"));
+  const { policy } = require(path.join(repo, "src", "policy.js"));
+  const { startServer } = require(path.join(repo, "test", "mcp-server.js"));
+  const own = require("node:module").createRequire(path.join(repo, "src", "panel.js"))("vscode");
+  const solder = () => vscode.workspace.getConfiguration("solder");
+  const server = await startServer();
+  const mcp = createMcp();
+  const view = { mcpForm: null };
+  const notes = [];
+  const note = (text, kind = "") => notes.push({ text, kind });
+  const last = () => notes[notes.length - 1] || {};
+  const state = () => mcp.status().servers[0] || {};
+  try {
+    check("MCP is on in a trusted local window", mcp.status().off === "", mcp.status().off);
+
+    // ---- Add: the form, then Save writes one server to your user settings
+    await mcp.action({ op: "mcpAdd" }, view, note);
+    await mcp.action({ op: "mcpSave", name: "Fake", url: server.url, auth: "none" }, view, note);
+    const saved = solder().inspect("mcpServers").globalValue || [];
+    check("Save adds the server to user settings, with an ID", saved.length === 1 && /^[0-9a-f]{8}$/.test(saved[0].id) && saved[0].url === server.url, saved);
+    check("... and closes the form", view.mcpForm === null);
+    const id = saved[0]?.id;
+    await mcp.action({ op: "mcpSave", name: "Bad", url: "https://user:pw@example.invalid/mcp", auth: "none" }, view, note);
+    check("a URL with credentials is refused and not saved", last().kind === "bad" && (solder().get("mcpServers") || []).length === 1, last());
+
+    // ---- Connect: plain HTTP on this PC is off until you turn it on
+    await mcp.action({ op: "mcpConnect", id }, view, note);
+    check("Connect over plain HTTP is refused while it's off, and nothing is sent", last().kind === "bad" && /Plain HTTP is off/.test(last().text) && server.requests.length === 0, last());
+    await mcp.action({ op: "mcpLoopback", value: "on" }, view, note);
+    await sleep(300);
+    await mcp.action({ op: "mcpConnect", id }, view, note);
+    check("with it on, Connect reaches the server from inside VS Code's extension host", state().state === "connected" && state().tools === 2, { state: state(), note: last() });
+    const listed = mcp.manager.tools({});
+    check("mcp_tools lists the connected server", !listed.failed && listed.output.includes("Fake"), listed.output);
+
+    // ---- VS Code's chat.mcp.access turns Solder's MCP off, and the server disconnects
+    await vscode.workspace.getConfiguration("chat").update("mcp.access", "none", vscode.ConfigurationTarget.Global);
+    await sleep(300);
+    check("chat.mcp.access none turns Solder's MCP off and disconnects", /chat\.mcp\.access/.test(mcp.status().off) && state().state === "disconnected", mcp.status());
+    await vscode.workspace.getConfiguration("chat").update("mcp.access", undefined, vscode.ConfigurationTarget.Global);
+    await sleep(300);
+
+    // ---- AllowMcp 0 turns it off; absent, it's on
+    await mcp.action({ op: "mcpConnect", id }, view, note);
+    const values = policy.values, vscodeMcp = policy.vscodeMcp;
+    policy.apply(new Map([["allowmcp", 0]]), "");
+    mcp.reconcile();
+    check("AllowMcp 0 turns MCP off and disconnects", /turned off MCP in Solder/.test(mcp.status().off) && state().state === "disconnected", mcp.status());
+    policy.apply(new Map(), "");
+    policy.values = values;
+    policy.vscodeMcp = vscodeMcp;
+    mcp.reconcile();
+    check("... and with it absent, MCP is on again", mcp.status().off === "", mcp.status().off);
+
+    // ---- Forget asks first, then removes the server
+    const ask = own.window.showWarningMessage;
+    own.window.showWarningMessage = async () => "Forget";
+    try { await mcp.action({ op: "mcpForget", id }, view, note); } finally { own.window.showWarningMessage = ask; }
+    check("Forget removes the server from user settings", (solder().get("mcpServers") || []).length === 0);
+  } finally {
+    mcp.dispose();
+    await server.close();
+    for (const key of ["mcpServers", "mcpAllowLoopback"]) await solder().update(key, undefined, vscode.ConfigurationTarget.Global);
+  }
+}
