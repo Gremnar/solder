@@ -335,12 +335,13 @@ function unescapedLoosely(text) {
 
 /**
  * Whether any text holds a known secret: as it is, JSON-escaped, or behind escapes read loosely (text that didn't
- * decode still counts). Known values only. @param {unknown[]} texts @param {unknown[]} secrets
+ * decode still counts). One under 4 characters counts only as a quoted JSON string, as Alloy's does, so a server's
+ * one-character session ID can't block other calls. Known values only. @param {unknown[]} texts @param {unknown[]} secrets
  */
 function holdsSecret(texts, secrets) {
   const values = secrets.filter((secret) => typeof secret === "string" && secret.length > 0);
   if (!values.length) return false;
-  const forms = values.flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1)]);
+  const forms = values.flatMap((secret) => secret.length < 4 ? [JSON.stringify(secret)] : [secret, JSON.stringify(secret).slice(1, -1)]);
   return texts.some((text) => typeof text === "string" && [text, unescapedLoosely(text)].some((read) => forms.some((form) => read.includes(form))));
 }
 

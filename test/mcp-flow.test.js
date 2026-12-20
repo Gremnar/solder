@@ -450,12 +450,17 @@ test("flow: a record put back after a failed save is the one that was there; a m
 });
 
 test("holdsSecret: as it is, JSON-escaped, or behind escapes read loosely, in text that doesn't decode too", () => {
-  const secrets = ["DemoValue", "a\"b"];
-  for (const text of ["x DemoValue", "{\"q\":\"\\u0044emoValue\"", "Demo\\u0056alue", "\\u0044\\u0065\\u006d\\u006fValue", "a\\\"b", "{\"k\":\"a\\u0022b\"}"]) {
+  const secrets = ["DemoValue", "aa\"b"];
+  for (const text of ["x DemoValue", "{\"q\":\"\\u0044emoValue\"", "Demo\\u0056alue", "\\u0044\\u0065\\u006d\\u006fValue", "aa\\\"b", "{\"k\":\"aa\\u0022b\"}"]) {
     assert.equal(flow.holdsSecret([text], secrets), true, text);
   }
   for (const text of ["Demo Value", "Demo\\\\u0056alue", "DemoValu", "", "ab"]) assert.equal(flow.holdsSecret([text], secrets), false, text);
   assert.equal(flow.holdsSecret([undefined, 5, null], secrets), false);
+});
+
+test("holdsSecret: a secret under 4 characters counts only as a quoted JSON string, so a one-character session ID blocks nothing else", () => {
+  for (const text of ['{"query":"quarterly"}', "Your quarterly report is ready."]) assert.equal(flow.holdsSecret([text], ["q"]), false, text);
+  for (const text of ['{"session":"q"}', '{"q":1}', '"{\\"id\\":\\"q\\"}"']) assert.equal(flow.holdsSecret([text], ["q"]), true, text);
 });
 
 test("validateResult: a success that echoes a known secret is withheld (kind echo); an error's text is never shown, so it stays an error", () => {
