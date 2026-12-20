@@ -392,3 +392,26 @@ test("flow: what the model is told and the user sees, for each state", () => {
   assert.deepEqual(flow.stateResult("withheld", { kind: "credential" }), { output: MCP.withheld.credential, summary: "MCP call succeeded · result withheld", failed: true });
   assert.deepEqual(flow.stateResult("done", { content: "ok", label: "MCP · lookup on s" }), { output: MCP.succeeded + "\n\nok", summary: "MCP · lookup on s", failed: false });
 });
+
+test("flow: a wait that fails after a stop, or while a guard condition fails, is unsent for that reason", async () => {
+  const stopped = scripted({ steps: { policy: (h) => { h.controller.abort(); throw new Error("read failed"); } } });
+  assert.deepEqual(await stopped.run(), { state: "unsent", reason: "stopped", marked: false });
+  const steered = scripted({ failAt: { steer: "G2" }, steps: { policy: () => { throw new Error("read failed"); } } });
+  assert.deepEqual(await steered.run(), { state: "unsent", reason: "steered", marked: false });
+  const listing = scripted({ steps: { relist: (h) => { h.controller.abort(); throw new Error("socket closed"); } } });
+  assert.deepEqual(await listing.run(), { state: "unsent", reason: "stopped", marked: false });
+});
+
+test("flow: a success too long to show is withheld as present, and as changed when G4 fails", async () => {
+  const long = () => ({ kind: "result", isError: false, text: "x".repeat(flow.MAX_OUTPUT_CHARS) });
+  assert.deepEqual(await scripted({ script: { answer: long } }).run(), { state: "withheld", kind: "present", marked: true });
+  assert.deepEqual(await scripted({ failAt: { catalogue: "G4" }, script: { answer: long } }).run(), { state: "withheld", kind: "changed", marked: true });
+});
+
+test("flow: a secret in the call's server or tool name is caught too, not only one in its arguments", () => {
+  for (const args of [{ server: "s", name: "tok-9f", arguments: {} }, { server: "tok-9f", name: "t", arguments: {} }]) {
+    const held = /** @type {any} */ (plan([reply("mcp_call", args)], { secrets: ["tok-9f"] }));
+    assert.deepEqual(held.steps[0], { refusal: MCP.withheld.credential, withheld: true });
+    assert.deepEqual([...held.scrub], [0]);
+  }
+});

@@ -222,3 +222,40 @@ test("bounds after rendering: canonical body 32 KiB, display 64 KiB", () => {
   assert.ok(Buffer.byteLength(c1(11_000)) < LIMITS.argumentsBytes);
   refused("mcp_call", call(c1(11_000)), MCP.limits);
 });
+
+// ------------------------------------------------------------------------------ edges the mutation runs found --
+
+test("only the four JSON whitespace characters separate tokens: no vertical tab, form feed, no-break space or BOM", () => {
+  for (const space of ["\v", "\f", "\u00a0", "\u2028", "\ufeff"]) {
+    assert.throws(() => tokenize(`{"a":${space}1}`), { code: "syntax" }, JSON.stringify(space));
+    refused("mcp_call", call(`{"k":${space}1}`), MCP.complete);
+  }
+});
+
+test("a literal high surrogate needs its low half straight after it; escapes outside RFC 8259 are refused", () => {
+  assert.throws(() => tokenize("\"\ud800x\""), { code: "surrogate" });
+  refused("mcp_call", call("{\"s\":\"\ud800x\"}"), MCP.complete);
+  for (const escape of ["\\v", "\\a", "\\0", "\\'", "\\U0041"]) {
+    assert.throws(() => tokenize(`"${escape}"`), { code: "syntax" }, escape);
+    refused("mcp_call", call(`{"s":"${escape}"}`), MCP.complete);
+  }
+});
+
+test("the tokenizer stops at its own depth, objects and arrays alike, before recursion goes any deeper", () => {
+  const objects = (/** @type {number} */ n) => "{\"a\":".repeat(n) + "1" + "}".repeat(n);
+  const arrays = (/** @type {number} */ n) => "[".repeat(n) + "1" + "]".repeat(n);
+  tokenize(objects(25));
+  tokenize(arrays(25));
+  assert.throws(() => tokenize(objects(26)), { code: "depth" });
+  assert.throws(() => tokenize(arrays(26)), { code: "depth" });
+});
+
+test("a written exponent past 400 is refused even when the value's own is within it; a number's sign is part of its identity", () => {
+  assert.equal(canonicalNumber("0.1e400")?.text, "1.0e+399");
+  assert.equal(canonicalNumber("0.1e401"), null);
+  assert.equal(canonicalNumber("10e-401"), null);
+  const key = (/** @type {string} */ args) => ok("mcp_call", call(args)).key;
+  assert.notEqual(key("{\"n\":-1}"), key("{\"n\":1}"));
+  assert.notEqual(key("{\"n\":-1.5}"), key("{\"n\":1.5}"));
+  assert.equal(key("{\"n\":-0}"), key("{\"n\":0.0}"), "zero has no sign");
+});
