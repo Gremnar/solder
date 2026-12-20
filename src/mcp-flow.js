@@ -7,6 +7,7 @@
  *
  * No vscode here: tested under plain node. Nothing here requires store.js or engine.js (the store recovers through it).
  */
+const crypto = require("node:crypto");
 const { MCP, TEXTS } = require("./prompt.js");
 const { decodeWrapper } = require("./mcp-json.js");
 
@@ -208,9 +209,14 @@ function stateResult(state, more = {}) {
   }
 }
 
-/** A success's text as the model gets it. @param {string} content */
+/**
+ * A success's text as the model gets it: the content between a begin and an end line that carry a random tag, so
+ * the content can't close its own frame and pass what follows for Solder's notes. The tag is always 16 characters,
+ * so the frame's length doesn't vary. @param {string} content
+ */
 function framed(content) {
-  return `${MCP.succeeded}\n\n${content}`;
+  const tag = crypto.randomBytes(8).toString("hex");
+  return `${MCP.succeeded}\n${MCP.begins(tag)}\n${content}\n${MCP.ends(tag)}`;
 }
 
 /**

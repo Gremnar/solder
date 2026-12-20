@@ -12,11 +12,18 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { Engine } = require("../src/engine.js");
-const { ChatStore, approvedContextOf } = require("../src/store.js");
+const { ChatStore, approvedContextOf, endBatch } = require("../src/store.js");
 const { createManager } = require("../src/mcp.js");
 const { MCP, TEXTS } = require("../src/prompt.js");
 const { fakeTransport, gate } = require("./mcp-fake.js");
 const { hostOf, chatOf, call } = require("./mcp-scenarios.js");
+
+/** Every temporary folder this file makes, removed when its tests are done (a batch a test left open ends first: its lock holds a file). @type {string[]} */
+const temps = [];
+/** @type {[any, any][]} each chat saved during a batch, with its owner then */
+const owners = [];
+test.after(() => { for (const [chat, owner] of owners) { chat.batchOwner = owner; endBatch(chat); } for (const dir of temps) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held: left for the system */ } } });
+const temp = (/** @type {string} */ prefix) => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); temps.push(dir); return dir; };
 
 const CALL = { server: "s", name: "lookup", arguments: { q: "open" } };
 
@@ -27,7 +34,7 @@ const CALL = { server: "s", name: "lookup", arguments: { q: "open" } };
  * @param {{replies: any[], script?: any, settings?: any, answer?: string | ((event: any, w: any) => void), host?: any}} setup
  */
 async function world(setup) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-mcp-engine-"));
+  const dir = temp("solder-mcp-engine-");
   const settings = { model: "model-a", compactAt: 100_000, maxRounds: 30, runEnabled: false, testRunner: false, mcpOffered: () => 2, ...setup.settings };
   const store = new ChatStore(dir, { settings: () => settings });
   const transport = fakeTransport(setup.script);
@@ -57,7 +64,7 @@ async function world(setup) {
     ...base,
     /** @param {string} name @param {any} args */
     async runTool(name, args) { ran.push(name); return base.runTool(name, args); },
-    save: (/** @type {any} */ chat) => store.save(chat),
+    save: (/** @type {any} */ chat) => { if (chat.batchOwner) owners.push([chat, chat.batchOwner]); return store.save(chat); },
     mcp: {
       secrets: () => manager.secrets(),
       tools: (/** @type {any} */ args) => manager.tools(args),
@@ -88,6 +95,10 @@ const toolResults = (chat) => chat.messages.filter((/** @type {any} */ m) => m.r
 const mcpCall = (id = "m1", args = CALL) => call(id, "mcp_call", args);
 
 // ---------------------------------------------------------------- offers
+
+/** A success as the model gets it, with its random tag as TAG. @param {string} text */
+const untagged = (text) => text.replace(/\b[0-9a-f]{16}\b/g, "TAG");
+const FOUND = `${MCP.succeeded}\n${MCP.begins("TAG")}\nFound 3 issues.\n${MCP.ends("TAG")}`;
 
 test("engine: the wrappers go last, after the run and test tools, only to an eligible chat", async () => {
   const w = await world({ replies: [{ content: "Hi." }], settings: { runEnabled: true, testRunner: true } });
@@ -188,7 +199,7 @@ test("engine: an approved mcp_call runs once, is recorded on the task, saved wit
   assert.equal(card.display, "{\"q\":\"open\"}");
   assert.equal(w.engine.approvals.size, 0, "never on the generic approvals map");
   const [result] = toolResults(w.chat);
-  assert.equal(result.content, MCP.succeeded + "\n\nFound 3 issues.");
+  assert.equal(untagged(result.content), FOUND);
   assert.equal(result.meta.label, "MCP · lookup on s");
   assert.equal(result.meta.summary, "MCP · lookup on s");
   assert.equal(result.meta.failed, false);
@@ -223,8 +234,8 @@ test("engine: Skip closes MCP calls for the task; mcp_tools still goes to the ma
   assert.equal(skipped.content, MCP.declined);
   assert.equal(skipped.meta.summary, "MCP call skipped");
   assert.equal(closed.content, MCP.closed);
-  assert.equal(tools.content, MCP.unavailable);
-  assert.equal(tools.meta.summary, "MCP · list tools · unavailable");
+  assert.equal(tools.content, `${MCP.list.overview}\n[{"server":"s","name":"","tools":1,"omitted_tools":0}]`);
+  assert.equal(tools.meta.summary, "MCP · list tools");
   assert.equal(w.chat.messages[0].meta.mcp.declined, true);
   assert.equal(w.saved().messages[0].meta.mcp.declined, true);
   assert.equal(w.events.filter((e) => e.type === "approval").length, 1, "no second card");
@@ -331,8 +342,8 @@ test("engine: a plan or review turn refuses mcp_call; a note refuses both wrappe
   const plan = await world({ replies: [{ calls: [mcpCall()] }, { calls: [call("t1", "mcp_tools", {})] }, { content: "Plan." }] });
   await plan.engine.ask(plan.chat, "Plan it", { readOnlyTurn: true });
   assert.equal(toolResults(plan.chat)[0].content, TEXTS.readOnlyTurn);
-  assert.equal(toolResults(plan.chat)[1].content, MCP.unavailable, "mcp_tools went to the manager (stage 1 lists nothing)");
-  assert.equal(toolResults(plan.chat)[1].meta.summary, "MCP · list tools · unavailable");
+  assert.equal(toolResults(plan.chat)[1].content, `${MCP.list.overview}\n[{"server":"s","name":"","tools":1,"omitted_tools":0}]`, "mcp_tools went to the manager");
+  assert.equal(toolResults(plan.chat)[1].meta.summary, "MCP · list tools");
 
   const note = await world({ replies: [{ calls: [call("t1", "mcp_tools", {})] }, { calls: [mcpCall()] }, { content: "Noted." }] });
   await note.engine.ask(note.chat, "Remember this", { personalNote: true });
@@ -379,7 +390,7 @@ test("engine: a Skip that can't be saved stops the task, and isn't kept in this 
  * owner's ID swapped for one nobody holds. @param {any} w
  */
 function reloadElsewhere(w) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-mcp-reload-"));
+  const dir = temp("solder-mcp-reload-");
   fs.mkdirSync(path.join(dir, "chats"));
   const chat = JSON.parse(fs.readFileSync(w.file(), "utf8"));
   chat.batchOwner = { pid: process.pid, id: "b".repeat(32), guard: "lock" }; // a batch nobody holds any more
@@ -417,7 +428,7 @@ test("engine: reloaded at each checkpoint, the call reads as it stood", async ()
   const done = await world({ replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
   await done.engine.ask(done.chat, "Look");
   const after = reloadElsewhere(done);
-  assert.equal(after.messages[2].content, MCP.succeeded + "\n\nFound 3 issues.");
+  assert.equal(untagged(after.messages[2].content), FOUND);
 });
 
 test("engine: settle at the next run and a reload give the same text", async () => {

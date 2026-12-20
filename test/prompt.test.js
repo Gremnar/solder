@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "5a6b5c5e7bafce79";
+const PINNED = "2ead6ba0b7fc4221";
 const { COORDINATION, MCP } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -123,9 +123,9 @@ function everything() {
     probe: PROBE,
     // MCP, stage 1: the wrapper definitions and every fixed text. Not sent while no transport is registered.
     mcp: (() => {
-      const { tools, reasons, withheld, ...rest } = MCP;
-      return { tools, reasons, withheld, texts: filled(rest, { names: [["mcp_call"], ["mcp_tools"]], text: [["mcp_call", "server"], ["mcp_tools", "query"]],
-        unsent: [["REASON"]] }, "MCP") };
+      const { tools, reasons, withheld, list, ...rest } = MCP;
+      return { tools, reasons, withheld, list: filled(list, { omitted: [[3]] }, "MCP.list"), texts: filled(rest, { names: [["mcp_call"], ["mcp_tools"]], text: [["mcp_call", "server"], ["mcp_tools", "query"]],
+        unsent: [["REASON"]], begins: [["TAG"]], ends: [["TAG"]] }, "MCP") };
     })(),
   };
 }

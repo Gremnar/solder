@@ -1,11 +1,10 @@
 // @ts-check
 "use strict";
 /**
- * MCP stage 1's manager (plan B1, B3.6, B3.10): a registry of transports, empty in stage 1, so nothing is offered,
- * nothing is read or created and no wrapper is dispatched. With a transport (stage 2 registers HTTP; tests use a fake
- * under test/), it keeps each connected server's session and tool list, the approvals waiting (tickets: private,
- * single-use, at most 64, an hour each) and the window's one network slot, and runs an approved call through
- * mcp-flow's state machine.
+ * MCP's manager (plan B1, B3.6, B3.10): a registry of transports. The panel registers HTTP (src/mcp-panel.js); with
+ * none, nothing is offered, read or created and no wrapper is dispatched; tests use a fake under test/. It keeps each
+ * connected server's session and tool list, the approvals waiting (tickets: private, single-use, at most 64, an hour
+ * each) and the window's one network slot, and runs an approved call through mcp-flow's state machine.
  *
  * No vscode here: tested under plain node.
  */
@@ -34,7 +33,7 @@
  *   revalidate() -> count: retires every waiting or approved ticket whose policy revision, profile identity, session
  *     instance and generation, or tool list changed. A waiting decision resolves {choice: "withdrawn", reason: "changed"}
  *     at once. Runs from connect, from decide, and from policy.onChange and profiles.onChange when given.
- *   tools(args): stage 1 answers MCP.unavailable.
+ *   tools(args): mcp_tools' answer, as Alloy gives it: the connected servers, a search of their tools, or one schema.
  *   prepare({chatId, callId, decoded, conditions}) -> {ticketId, card, decision, token} | {refusal}.
  *     decoded is mcp-json's decodeWrapper result; conditions are the engine's half of the guard. The ticket binds the
  *     entry, the session instance, the profile identity, the session generation, the policy revision and the catalogue
@@ -68,13 +67,10 @@
  *   Recovery after a restart is mcp-flow's recoverMcpCall. An unreadable record is "possibly": not retried, MCP closed
  *     for the task.
  *
- * What stage 1b must add before a transport is registered:
- *   - the live profile check: profiles.list() reads the saved profiles as they are now (the file's stat compared on
- *     every list), with an immutable identity per profile, and no ID reused after Forget and Add;
- *   - profiles.onChange and policy.onChange, or a call to revalidate() on every change it sees;
- *   - policy.refresh() that honours the 5-second limit, bumps revision whenever what's permitted changes, and sets
- *     readAt to the time the applied read happened;
- *   - Revoke and Forget call disconnect(server).
+ * How the HTTP stage meets it (src/mcp-panel.js), lean as decided: profiles.list() reads the user settings as they are
+ * now; IDs are random, so not reused after Forget and Add. Every change the window sees (settings, policy) bumps the
+ * revision and calls revalidate(), disconnecting servers no longer allowed or changed. readAt is the moment it's asked
+ * (no separate fresh read). Disconnect and Forget call disconnect(server).
  */
 const crypto = require("node:crypto");
 const { MCP } = require("./prompt.js");
@@ -95,7 +91,7 @@ const NO_POLICY = Object.freeze({ revision: 0, readAt: 0, permits: () => false, 
  * A connected server, as Connect left it: the profile's identity when it connected (frozen), the session instance and
  * its generation then, and its tool list.
  * @typedef {{server: string, identity: string, profile: Readonly<any>, transport: any, session: any, generation: unknown,
- *   catalogue: {tools: Map<string, any>, fingerprint: string}}} Entry
+ *   catalogue: {tools: Map<string, any>, fingerprint: string, omitted: number}}} Entry
  */
 
 /**
@@ -118,12 +114,13 @@ function identityOf(profile) {
 }
 
 /**
- * A tool list as the manager keeps it: tools with a valid name (others left out whole), at most 1,024, and a
- * fingerprint of what was listed. @param {any} listing
+ * A tool list as the manager keeps it: tools with a valid name (others left out whole), at most 1,024, a fingerprint
+ * of what was listed, and how many were left out here or by the transport. @param {any} listing
  */
 function catalogueOf(listing) {
   const tools = new Map();
-  for (const tool of Array.isArray(listing?.tools) ? listing.tools : []) {
+  const given = Array.isArray(listing?.tools) ? listing.tools : [];
+  for (const tool of given) {
     if (tools.size >= MAX_TOOLS) break;
     if (!tool || typeof tool !== "object" || typeof tool.name !== "string" || !TOOL_NAME.test(tool.name) || tools.has(tool.name)) continue;
     tools.set(tool.name, tool);
@@ -132,7 +129,8 @@ function catalogueOf(listing) {
   let fingerprint;
   try { fingerprint = crypto.createHash("sha256").update(JSON.stringify(listed)).digest("hex"); }
   catch { fingerprint = ""; }
-  return { tools, fingerprint };
+  const omitted = (Number.isSafeInteger(listing?.omitted) && listing.omitted > 0 ? listing.omitted : 0) + given.length - tools.size;
+  return { tools, fingerprint, omitted };
 }
 
 /**
@@ -279,9 +277,49 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       return count;
     },
 
-    /** mcp_tools. Listings are rendered from stage 2 on (plan C1.5); stage 1 has nothing to list. @param {any} _args */
-    tools(_args) {
-      return { output: MCP.unavailable, summary: "MCP · list tools · unavailable", failed: true };
+    /**
+     * mcp_tools, as Alloy answers it: the connected servers, a search of their tools (name and description), or one
+     * tool's schema by exact server and name. Local: no network. @param {{server?: string, name?: string, query?: string}} args
+     */
+    tools(args) {
+      if (!capable()) return { output: MCP.unavailable, summary: "MCP · list tools · unavailable", failed: true };
+      const label = flow.mcpLabel("mcp_tools", args);
+      const answer = (/** @type {string} */ output, failed = false) => ({ output, summary: failed ? `${label} · ${output}` : label, failed });
+      const { server, name } = args || {};
+      const query = typeof args?.query === "string" ? args.query.toLowerCase().trim() : "";
+      let entries = [...sessions.values()].filter(serving);
+      if (server) {
+        entries = entries.filter((entry) => entry.server === server);
+        if (!entries.length) return answer(MCP.list.notConnected, true);
+      }
+      const room = flow.MAX_OUTPUT_CHARS - 128;
+      if (name) {
+        const tool = entries[0]?.catalogue.tools.get(name);
+        if (!server || query || !tool) return answer(MCP.list.schemaAlone, true);
+        let text = JSON.stringify(Object.fromEntries(["name", "description", "inputSchema", "annotations"].filter((key) => Object.hasOwn(tool, key)).map((key) => [key, tool[key]])));
+        if (text.length > room) text = JSON.stringify({ name, inputSchema: tool.inputSchema });
+        if (text.length > room) return answer(MCP.list.schemaTooLarge, true);
+        return answer(`${MCP.list.schema}\n${text}`);
+      }
+      if (!entries.length) return answer(MCP.list.none);
+      if (!server && !query) {
+        return answer(`${MCP.list.overview}\n${JSON.stringify(entries.map((entry) => ({ server: entry.server, name: entry.profile.name ?? "",
+          tools: entry.catalogue.tools.size, omitted_tools: entry.catalogue.omitted })))}`);
+      }
+      const omitted = entries.reduce((sum, entry) => sum + entry.catalogue.omitted, 0);
+      const lines = [MCP.list.search + (omitted ? MCP.list.omitted(omitted) : "")];
+      let size = lines[0].length;
+      for (const entry of entries) {
+        for (const [toolName, tool] of entry.catalogue.tools) {
+          const description = typeof tool.description === "string" ? tool.description : "";
+          if (query && !toolName.toLowerCase().includes(query) && !description.toLowerCase().includes(query)) continue;
+          const line = JSON.stringify({ server: entry.server, name: toolName, description: description.length > 220 ? description.slice(0, 220) + "…" : description });
+          size += 1 + line.length;
+          if (size > room) return answer(`${lines.join("\n")}\n${MCP.list.more}`);
+          lines.push(line);
+        }
+      }
+      return answer(lines.length > 1 ? lines.join("\n") : `${lines[0]}\n${MCP.list.noMatch}`);
     },
 
     /**

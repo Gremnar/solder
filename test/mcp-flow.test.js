@@ -392,7 +392,7 @@ test("flow: an answer is checked whole before it counts", () => {
   for (const raw of [null, "ok", [], {}, { kind: "result" }, { kind: "result", isError: "no", text: "x" }, { kind: "result", isError: false, text: 5 }]) {
     assert.deepEqual(flow.validateResult(raw), { state: "possibly" }, JSON.stringify(raw));
   }
-  const room = flow.MAX_OUTPUT_CHARS - MCP.succeeded.length - 2;
+  const room = flow.MAX_OUTPUT_CHARS - flow.stateResult("done", { content: "" }).output.length;
   assert.equal(flow.validateResult({ kind: "result", isError: false, text: "a".repeat(room) }).state, "done");
   assert.deepEqual(flow.validateResult({ kind: "result", isError: false, text: "a".repeat(room + 1) }), { state: "withheld", kind: "present" });
   assert.deepEqual(flow.validateResult({ kind: "result", isError: false, text: "a\0b" }), { state: "withheld", kind: "present" });
@@ -405,7 +405,9 @@ test("flow: what the model is told and the user sees, for each state", () => {
   assert.deepEqual(flow.stateResult("possibly"), { output: MCP.possibly, summary: "MCP call: outcome unknown", failed: true });
   assert.deepEqual(flow.stateResult("error"), { output: MCP.error, summary: "MCP tool reported an error", failed: true });
   assert.deepEqual(flow.stateResult("withheld", { kind: "credential" }), { output: MCP.withheld.credential, summary: "MCP call succeeded · result withheld", failed: true });
-  assert.deepEqual(flow.stateResult("done", { content: "ok", label: "MCP · lookup on s" }), { output: MCP.succeeded + "\n\nok", summary: "MCP · lookup on s", failed: false });
+  const done = flow.stateResult("done", { content: "ok", label: "MCP · lookup on s" });
+  const tag = String(/^Untrusted MCP result ([0-9a-f]{16}) begins\.$/.exec(done.output.split("\n")[1])?.[1]);
+  assert.deepEqual(done, { output: `${MCP.succeeded}\n${MCP.begins(tag)}\nok\n${MCP.ends(tag)}`, summary: "MCP · lookup on s", failed: false });
 });
 
 test("flow: a wait that fails after a stop, or while a guard condition fails, is unsent for that reason", async () => {
