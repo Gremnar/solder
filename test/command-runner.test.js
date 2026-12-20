@@ -2648,3 +2648,23 @@ test("Hardening: a PowerShell word that holds a backtick asks, as PowerShell dro
   assert.equal(plan("powershell", ["-File", "job.ps1", "-Path", "p]q.txt"])?.repeatable, true);
   assert.equal(plan("node", ["verify.cjs", "p`q.txt"])?.repeatable, true);
 });
+
+test("Hardening: a bash or sh word holding \"=\" that isn't a flag is read as a path, so going up a \"..\" through a junction or a missing name asks", t => {
+  const { root, tools, context } = fixture(t, { "run.sh": "", "a=b.txt": "", "sub/keep.txt": "" });
+  for (const name of ["bash", "sh"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "a=b.txt"), "outside");
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "lnk"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // Only a word that starts with "-" is a flag whose value is read apart. lnk/../a=b.txt is a path, which Git Bash
+  // follows through lnk first: read as a flag, only "b.txt" would be looked at, and that goes up nowhere.
+  for (const [program, args] of /** @type {[string, string[]][]} */ ([["bash", ["run.sh", "lnk/../a=b.txt"]], ["sh", ["run.sh", "gone/../a=b.txt"]]])) {
+    const found = plan(program, args);
+    assert.ok(found, program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, program + " " + args.join(" "));
+  }
+  // Through a real folder it is remembered.
+  assert.equal(plan("bash", ["run.sh", "sub/../a=b.txt"])?.repeatable, true);
+});
