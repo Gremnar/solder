@@ -140,23 +140,44 @@ function withoutMcp(message) {
   return Object.keys(meta).length ? { ...rest, meta } : rest; // a meta that held only the record wasn't there before it
 }
 
+/** The attempt states the marker's own write leaves or replaces: the attempt it begins (sending), or begins again (unsent). */
+const MARKED = new Set(["sending", "unsent"]);
+
+/**
+ * The task's first message as the approved context sees it: its MCP record without what the attempt marker's own
+ * write changes (attempts sending or unsent), so the marker leaves the context as it was, while a Skip planted on it,
+ * another version or any other attempt still counts (security review S6). A record left with nothing but its version
+ * reads as none, as before the marker made it. @param {any} message
+ */
+function markerView(message) {
+  const record = message?.meta?.mcp;
+  if (!record || typeof record !== "object" || Array.isArray(record)) return message;
+  const { attempts, ...rest } = record;
+  const plain = !!attempts && typeof attempts === "object" && !Array.isArray(attempts);
+  const kept = plain ? Object.fromEntries(Object.entries(attempts).filter(([, attempt]) => !MARKED.has(attempt?.state))) : attempts;
+  const view = { ...rest, ...(kept === undefined || (plain && !Object.keys(kept).length) ? {} : { attempts: kept }) };
+  if (Object.keys(view).length === 1 && view.v === 1) return withoutMcp(message);
+  return { ...message, meta: { ...message.meta, mcp: view } };
+}
+
 /**
  * What an MCP call was approved in (plan B3.4): the chat's model (the organisation's lock honoured), its effort,
- * folder, project, notes and paste choice, the batch owner, the task's first message (where and what), and what was
- * said up to and including the latest reply (the one holding the call), with its summary. Titles, pins and usage
- * aren't part of it, nor is any MCP record. Frozen, with its SHA-256 as `hash`. @param {any} chat @param {any} settings
+ * folder, project, notes and paste choice, the batch owner, the task's first message (where and what), and every
+ * message with the summary. mcp_call is alone in its reply, so nothing joins the chat between the approval and the
+ * outcome: a result or a message added after it counts (security review S6), and so does every MCP record but what
+ * the attempt marker itself writes on the task's first message. Titles, pins and usage aren't part of it. Frozen,
+ * with its SHA-256 as `hash`. @param {any} chat @param {any} settings
  */
 function approvedContextOf(chat, settings) {
   const messages = Array.isArray(chat?.messages) ? chat.messages : [];
-  const reply = messages.findLastIndex((/** @type {any} */ m) => m?.role === "assistant");
   const marker = messages.length ? taskStart(chat) : -1;
   const fields = {
     model: modelOf(chat, settings || {}) ?? null,
     ...Object.fromEntries(CONTEXT_SETTINGS.map((name) => [name, chat?.[name] ?? null])),
     owner: chat?.batchOwner?.id ?? null,
     marker,
-    markerHash: marker >= 0 ? sha256(JSON.stringify(withoutMcp(messages[marker]))) : "",
-    messages: sha256(JSON.stringify([messages.slice(0, reply + 1).map(withoutMcp), chat?.compaction ?? null])),
+    markerHash: marker >= 0 ? sha256(JSON.stringify(markerView(messages[marker]))) : "",
+    messages: sha256(JSON.stringify([messages.map((message, index) => index === marker ? markerView(message) : message), chat?.compaction ?? null])),
   };
   return Object.freeze({ ...fields, hash: sha256(JSON.stringify(fields)) });
 }

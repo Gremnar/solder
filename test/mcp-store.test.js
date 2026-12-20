@@ -66,9 +66,9 @@ test("store: the approved context names the model, the settings, the owner, the 
     // The marker's own MCP record isn't part of it: writing the attempt leaves the context as it was.
     mark(w.chat);
     assert.equal(approvedContextOf(w.chat, settings).hash, context.hash);
-    // Results after the reply aren't part of it; a word before it is.
+    // Every message is part of it (security review S6): mcp_call is alone in its reply, so a result after it is forged.
     const later = { ...w.chat, messages: [...w.chat.messages, { role: "tool", tool_call_id: "x", content: "ok" }] };
-    assert.equal(approvedContextOf(later, settings).hash, context.hash);
+    assert.notEqual(approvedContextOf(later, settings).hash, context.hash);
     const edited = { ...w.chat, messages: [{ role: "user", content: "Something else." }, w.chat.messages[1]] };
     assert.notEqual(approvedContextOf(edited, settings).hash, context.hash);
     for (const [name, value] of [["effort", "high"], ["folder", "C:\\work"], ["project", "p"], ["notes", "n"], ["pasteUnasked", true]]) {
@@ -171,8 +171,8 @@ test("store: a turn added, removed or changed elsewhere, a new owner or a delete
       mark(w.chat);
       await assert.rejects(w.first.saveExpecting(w.chat, w.expected), changed(reason), what);
       assert.equal(fs.readFileSync(w.file, "utf8"), before, what);
-      // A result after the reply isn't part of the approved context: only the marker's write sees the whole file.
-      assert.equal(w.first.atContext(w.chat.id, w.expected.hash), what === "a result added after the reply", what);
+      // Every change counts at the guard too, a result after the reply included (security review S6).
+      assert.equal(w.first.atContext(w.chat.id, w.expected.hash), false, what);
     } finally { w.done(); }
   }
   const gone = await twoWindows();
