@@ -47,10 +47,11 @@ function servers() {
       const server = { id: s.id, name: s.name, url: s.url, auth: s.auth };
       if (s.auth !== "oauth") return server;
       const signIn = { ...server, issuer: text(s.issuer), clientId: text(s.clientId), scope: text(s.scope) };
-      if (s.registration === undefined) return signIn;
+      // A client ID entered needs no registration: one left beside it is ignored.
+      if (s.registration === undefined || signIn.clientId) return signIn;
       const r = s.registration;
       const valid = !!r && typeof r === "object" && Number.isInteger(r.port) && r.port >= 1024 && r.port <= 65535 && typeof r.clientId === "string"
-        && /^[!-~]{0,512}$/.test(r.clientId) && !signIn.clientId && r.binding === bindingOf(signIn);
+        && /^[!-~]{0,512}$/.test(r.clientId) && r.binding === bindingOf(signIn);
       // One that doesn't read, or isn't this server's as it is now, counts as unconfirmed: never registered twice.
       return { ...signIn, registration: valid ? { port: r.port, clientId: r.clientId } : { port: 0, clientId: "" } };
     });
