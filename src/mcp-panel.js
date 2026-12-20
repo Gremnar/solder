@@ -100,18 +100,25 @@ function createMcp({ changed = () => {} } = {}) {
     revision++;
     const off = offReason();
     const now = new Map(servers().map((s) => [s.id, s]));
+    const usable = (/** @type {string} */ url) => { try { where.checkUrl(url, { allowHttp: network().allowLoopback }); return true; } catch { return false; } };
     for (const [id, was] of [...connected]) {
       const is = now.get(id);
-      if (off || !is || is.url !== was.url || is.auth !== was.auth) disconnect(id);
+      if (off || !is || is.url !== was.url || is.auth !== was.auth || !usable(is.url)) disconnect(id);
     }
     manager.revalidate();
     changed();
   }
 
+  let addresses = where.listOrNone(network().allowedPublic);
   const watch = vscode.workspace.onDidChangeConfiguration((event) => {
-    // Changing the Allowed public addresses or plain HTTP disconnects HTTP servers, as Alloy's Allowed subnets do.
-    if (event.affectsConfiguration("solder.mcpAllowedPublicAddresses") || event.affectsConfiguration("solder.mcpAllowLoopback")) {
-      for (const id of [...connected.keys()]) disconnect(id);
+    // An Allowed public address removed or changed disconnects HTTP servers, as Alloy's Allowed subnets do; one only
+    // added (Connect's question adds one) changes nothing. Plain HTTP turned off disconnects its servers (reconcile).
+    if (event.affectsConfiguration("solder.mcpAllowedPublicAddresses")) {
+      const before = addresses;
+      addresses = where.listOrNone(network().allowedPublic);
+      if (!before.every((b) => addresses.some((a) => a.version === b.version && a.start === b.start && a.prefix === b.prefix))) {
+        for (const id of [...connected.keys()]) disconnect(id);
+      }
     }
     if (["solder.mcpServers", "solder.mcpAllowedPublicAddresses", "solder.mcpAllowLoopback", "solder.readOnly", "chat.mcp"].some((key) => event.affectsConfiguration(key))) reconcile();
   });

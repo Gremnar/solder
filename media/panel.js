@@ -842,7 +842,7 @@
         `<div class="hint">A connected server's tools are offered to Tool chats in this window. Each call needs your approval on its card.</div>`) +
       section("Allowed public addresses", `<textarea class="field" id="sf-mcpAddresses" rows="4" spellcheck="false" aria-label="Allowed public addresses" placeholder="203.0.113.7/32">${escape(m.allowedPublic)}</textarea>` +
         `<div class="actions-row"><button class="link-button" data-sact="mcpAddresses">Save</button> <button class="link-button" data-sact="mcpDiscard">Discard</button></div>` +
-        `<div class="hint">Public networks MCP servers may be at, one per line, each with its prefix. Internal addresses need no entry, and Connect asks before it adds a server's public address. Changes disconnect HTTP servers.</div>`) +
+        `<div class="hint">Public networks MCP servers may be at, one per line, each with its prefix. Internal addresses need no entry, and Connect asks before it adds a server's public address. Removing or changing an entry disconnects servers.</div>`) +
       section("Plain HTTP on this PC", `<div class="segs" role="group" aria-label="Plain HTTP on this PC">` + [["off", "Off"], ["on", "On"]].map(([value, text]) =>
         `<button class="seg${loopback === value ? " on" : ""}" data-sact="mcpLoopback" data-name="${value}" aria-pressed="${loopback === value}">${text}</button>`).join("") + `</div>` +
         `<div class="hint">On: servers at http://127.0.0.1, http://localhost or http://[::1] can connect. Off: HTTPS only.</div>`);
