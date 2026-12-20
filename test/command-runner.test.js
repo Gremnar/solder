@@ -1366,23 +1366,25 @@ test("Ordinary test selections repeat: go's name patterns and -cpu list, cargo's
     ["go", ["test", "-run=^(TestA|TestB)$", "-skip", "TestSlow.*", "./..."], "gomod"], ["go", ["test", "-run", "TestX.", "./..."], "gomod"],
     ["go", ["test", "-bench=Benchmark[AB]+", "-benchtime", "100x", "-benchmem", "./..."], "gomod"],
     ["go", ["test", "-cpu", "1,2,4", "./..."], "gomod"], ["go", ["test", "-cpu=8", "-count", "3", "-timeout", "30s", "./..."], "gomod"],
+    ["go", ["test", "-run", "^TestX?$"], "gomod"], ["go", ["test", "-run", "Test[A-Z]"], "gomod"],
     // libtest reads a test name, before "--" (cargo hands it on) or after it, and --skip's value, as a part of test names.
     ["cargo", ["test", "tests::slow"], "crate"], ["cargo", ["test", "name_filter"], "crate"],
     ["cargo", ["test", "--lib", "tests::slow", "--", "--nocapture"], "crate"], ["cargo", ["test", "--", "name_filter"], "crate"],
     ["cargo", ["test", "--", "--skip", "tests::slow"], "crate"], ["cargo", ["test", "--", "--skip=tests::slow", "tests::fast", "mod_a::b::c"], "crate"],
-    // cargo matches name@version against the packages it has resolved.
+    // cargo matches name@version against the packages it has resolved, for test, check, build and clippy alike.
     ["cargo", ["test", "-p", "serde@1.0"], "crate"], ["cargo", ["test", "--package=c@0.1.0"], "crate"],
     ["cargo", ["test", "-pc@0.1.0-alpha.1+b2"], "crate"], ["cargo", ["check", "-p", "c@1", "--package", "core"], "crate"],
+    ["cargo", ["build", "-p", "demo@1.2.0"], "crate"], ["cargo", ["clippy", "--package=demo@1.2.0"], "crate"],
     // dotnet test hands MSBuild the whole filter as one property; vstest reads spaces and an outer pair of parentheses.
     ["dotnet", ["test", "--filter", "Name=A | Name=B"], "app"], ["dotnet", ["test", "--filter", "(Category=Unit)"], "app"],
     ["dotnet", ["test", "--filter=( Name=A | Name=B ) & Priority=1"], "app"], ["dotnet", ["test", "--filter", "Priority=1&(Name=A|Name=B)"], "app"],
     ["dotnet", ["test", "--filter", "Name = A"], "app"],
     // A script's comma list, each name checked as a word of its own.
     ["node", ["verify.cjs", "--tags=a,b"]], ["python", ["check.py", "--items", "a,b"]], ["pwsh", ["-File", "build.ps1", "-Tags", "a,b"]],
-    ["node", ["verify.cjs", "a,b,c_1.2"]], ["node", ["verify.cjs", "cfg,x"]],
+    ["node", ["verify.cjs", "a,b,c_1.2"]], ["node", ["verify.cjs", "cfg,x"]], ["node", ["verify.cjs", "--tags=a,b,c"]],
     // A script's short flags run together, or with a value attached: every ending is checked as a plain word.
     ["python", ["check.py", "-vx"]], ["bash", ["run.sh", "-eu"]], ["node", ["verify.cjs", "-n5"]], ["python", ["check.py", "-vv"]],
-    ["sh", ["run.sh", "-ccfg"]],
+    ["sh", ["run.sh", "-ccfg"]], ["node", ["verify.cjs", "-Vx"]],
   ];
   for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
   /** @type {[string, string[], string?][]} */
