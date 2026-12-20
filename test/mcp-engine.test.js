@@ -388,3 +388,13 @@ test("engine: a Resume note asks not to repeat an unknown outcome, and only then
   assert.equal(plain.chat.messages[4].content.includes(MCP.resume), false);
   assert.equal(plain.chat.messages[4].content.endsWith(TEXTS.resumeStopped), true);
 });
+
+test("engine: a fork carries the task's attempts and Skip, and then each chat keeps its own record", async () => {
+  const w = await world({ answer: "skip", replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
+  await w.engine.ask(w.chat, "Look the issues up");
+  const copy = Engine.fork(w.chat);
+  assert.deepEqual(copy.messages[0].meta.mcp, w.chat.messages[0].meta.mcp);
+  assert.equal(require("../src/mcp-flow.js").taskRefusal(copy), MCP.closed, "the copy continues the same task, closed");
+  copy.messages[0].meta.mcp.attempts = { other: { call: "z", state: "done", at: 1 } };
+  assert.equal(w.chat.messages[0].meta.mcp.attempts, undefined, "separate records after the fork");
+});

@@ -296,6 +296,24 @@ test("B2.6 preparing and sending requests runs no program, creates no folder and
   } finally { fs.rmSync(top, { recursive: true, force: true }); }
 });
 
+test("B2.6 the manager stage 1 ships offers nothing and does no file or process work", async () => {
+  const { createManager } = require("../src/mcp.js");
+  const { decodeWrapper } = require("../src/mcp-json.js");
+  const { MCP } = require("../src/prompt.js");
+  const seen = await watched(async () => {
+    const manager = createManager();
+    assert.equal(manager.capable(), false);
+    assert.equal(manager.offered({ eligible: true }), 0);
+    const decoded = decodeWrapper("mcp_call", "{\"server\":\"s\",\"name\":\"t\",\"arguments\":{}}", {});
+    assert.deepEqual(manager.prepare({ chatId: "c1", callId: "x", decoded, conditions: {} }), { refusal: MCP.unavailable });
+    assert.equal(await manager.connect("s"), false);
+    assert.deepEqual(manager.secrets(), []);
+    manager.withdraw("all", "stopped");
+    manager.dispose();
+  });
+  assert.deepEqual(seen, [], "no file read or written, no folder made, no program run");
+});
+
 // ------------------------------------------------------------------------------------------- 7. native tools --
 
 test("B2.7 native tools ask about and refuse nothing new, in Solder's global storage or above it", async () => {
