@@ -1,5 +1,6 @@
 // @ts-check
 "use strict";
+const { withVscode } = require("./panel-fixture.js");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
@@ -331,7 +332,6 @@ test("H6: preview CSP includes form-action/base-uri, strips external <base>, dis
   const fs = require("node:fs");
   const os = require("node:os");
   const path = require("node:path");
-  const Module = require("node:module");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solder-h6-"));
   const ws = path.join(tmp, "ws");
   const scratch = path.join(tmp, "scratch");
@@ -386,18 +386,14 @@ test("H6: preview CSP includes form-action/base-uri, strips external <base>, dis
     },
     env: { openExternal: async () => true },
   };
-  const origLoad = Module._load;
   const hostPath = require.resolve("../src/preview-host.js");
   const toolsPath = require.resolve("../src/tools.js");
   delete require.cache[hostPath];
   delete require.cache[toolsPath];
-  /** @type {any} */
   let PreviewHost;
-  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => name === "vscode" ? fakeVscode : origLoad.call(Module, name, ...rest);
   try {
-    ({ PreviewHost } = require(hostPath));
+    ({ PreviewHost } = withVscode(fakeVscode, () => require(hostPath)));
   } finally {
-    Module._load = origLoad;
     delete require.cache[hostPath];
     delete require.cache[toolsPath];
   }
@@ -452,11 +448,9 @@ test("H6: preview CSP includes form-action/base-uri, strips external <base>, dis
     const panelPath = require.resolve("../src/panel.js");
     delete require.cache[panelPath];
     let SolderPanel;
-    Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => name === "vscode" ? panelVscode : origLoad.call(Module, name, ...rest);
     try {
-      ({ SolderPanel } = require(panelPath));
+      ({ SolderPanel } = withVscode(panelVscode, () => require(panelPath)));
     } finally {
-      Module._load = origLoad;
       delete require.cache[panelPath];
     }
     /** @type {string[]} */
@@ -680,18 +674,10 @@ function stubPreviewVscode(state) {
 /** Require `files` (paths relative to this test) fresh against a stand-in vscode, with `stubs` for some of their requires.
  * @param {any} fakeVscode @param {string[]} files @param {Record<string, any>} [stubs] */
 function requireWith(fakeVscode, files, stubs = {}) {
-  const Module = require("node:module");
   const paths = files.map((f) => require.resolve(f));
   const fresh = [...paths, require.resolve("../src/tools.js"), require.resolve("../src/config.js")];
   for (const p of fresh) delete require.cache[p];
-  const origLoad = Module._load;
-  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => {
-    if (name === "vscode") return fakeVscode;
-    if (Object.hasOwn(stubs, name)) return stubs[name];
-    return origLoad.call(Module, name, ...rest);
-  };
-  try { return paths.map((p) => require(p)); } finally {
-    Module._load = origLoad;
+  try { return withVscode(fakeVscode, () => paths.map(p => require(p)), stubs); } finally {
     for (const p of fresh) delete require.cache[p];
   }
 }

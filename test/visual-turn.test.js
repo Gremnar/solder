@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Module = /** @type {any} */ (require("node:module"));
+const { withVscode } = require("./panel-fixture.js");
 const { png } = require("./png.js");
 const { Engine, outbound, breakdown, tokenReport } = require("../src/engine.js");
 const { GatewayError } = require("../src/gateway.js");
@@ -22,14 +22,8 @@ const editor = /** @type {any} */ ({
 });
 /** @param {string} root */
 function build(root) {
-  const original = Module._load;
-  Module._load = function (/** @type {string} */ name, /** @type {any[]} */ ...rest) {
-    return name === "vscode" ? editor : original.call(this, name, ...rest);
-  };
-  try {
-    return Object.assign({}, ...["panel", "tools", "store", "runs", "gateway", "preview-host"]
-      .map(name => require(path.join(root, "src", name + ".js"))));
-  } finally { Module._load = original; }
+  return withVscode(editor, () => Object.assign({}, ...["panel", "tools", "store", "runs", "gateway", "preview-host"]
+    .map(name => require(path.join(root, "src", name + ".js")))));
 }
 const current = build(path.join(__dirname, ".."));
 const { VisualPreview } = require("../src/visual-preview.js");

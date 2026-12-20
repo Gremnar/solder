@@ -5,8 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-/** @param {any} panel @param {any} [stored] what a webview before this one left with setState */
-function composer(panel, stored = {}) {
+/** @param {Record<string, any>} [methods] */
+function panelDocument(methods = {}) {
   const elements = new Map();
   function element() {
     const events = new Map();
@@ -16,6 +16,7 @@ function composer(panel, stored = {}) {
       querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null,
       addEventListener: (/** @type {string} */ type, /** @type {Function} */ fn) => events.set(type, fn),
       emit: (/** @type {string} */ type, /** @type {any} */ event = {}) => events.get(type)?.(event),
+      ...methods,
     }, { get: (obj, name) => Reflect.get(obj, name) ?? (() => element()) }));
   }
   const document = element();
@@ -25,6 +26,12 @@ function composer(panel, stored = {}) {
     return elements.get(id);
   };
   document.createTreeWalker = () => ({ nextNode: () => false });
+  return document;
+}
+
+/** @param {any} panel @param {any} [stored] what a webview before this one left with setState */
+function composer(panel, stored = {}) {
+  const document = panelDocument();
   const input = document.getElementById("input");
   const posted = /** @type {any[]} */ ([]);
   let saved = stored;
@@ -75,4 +82,4 @@ function composer(panel, stored = {}) {
   };
 }
 
-module.exports = { composer };
+module.exports = { composer, panelDocument };

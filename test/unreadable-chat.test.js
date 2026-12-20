@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const tempFolder = require("./temp-folder.js");
 const path = require("node:path");
-const Module = /** @type {any} */ (require("node:module"));
+const { panelFixture } = require("./panel-fixture.js");
 
 const dialogs = {
   /** @type {{text: string, answer: (pick?: string) => void}[]} */ asked: [],
@@ -23,12 +23,9 @@ const api = /** @type {any} */ ({
   },
   workspace: { isTrusted: true, textDocuments: [], workspaceFolders: [], getConfiguration: () => ({ get: (/** @type {string} */ _k, /** @type {any} */ d) => d }) },
 });
-const load = Module._load;
-Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
-const { SolderPanel } = require("../src/panel.js");
+const makePanel = panelFixture(api);
 const { ChatStore } = require("../src/store.js");
 const { Engine } = require("../src/engine.js");
-Module._load = load;
 
 /** @param {string} id @param {number} updated */
 const make = (id, updated) => ({ id, title: "chat " + id, created: updated, updated, compaction: null, usage: { tokens: 0 },
@@ -51,7 +48,7 @@ async function folder() {
 /** A panel with what opening and deleting need. @param {ChatStore} store */
 function panelOver(store) {
   const cleaned = /** @type {string[]} */ ([]);
-  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+  const panel = makePanel({
     store, chat: Engine.newChat(), runs: new Map(), unreadChats: new Set(), errors: new Map(), lastAnswers: new Map(),
     isChatBusy: () => false, syncChat: () => "same", post() {}, useChat() {}, _resetPostedLive() {}, _removeAwayDone() {},
     forgetGrants() {}, forgetDraft() {},

@@ -137,18 +137,13 @@ test("both panel ZIP modes omit private storage while preserving unrelated names
   const { ProjectList } = require("../src/projects.js");
   const { ChatStore } = require("../src/store.js");
   const { Engine } = require("../src/engine.js");
-  const Module = /** @type {any} */ (require("node:module"));
-  const load = Module._load;
+  const { panelFixture } = require("./panel-fixture.js");
   const api = {
     workspace: { getConfiguration: () => ({ get: (/** @type {string} */ _key, /** @type {any} */ value) => value }) },
     ProgressLocation: { Notification: 1 },
     window: { withProgress: (/** @type {any} */ _options, /** @type {any} */ task) => task({ report() {} }, { onCancellationRequested() {} }) },
   };
-  Module._load = function (/** @type {string} */ name, /** @type {any[]} */ ...rest) {
-    return name === "vscode" ? api : load.call(this, name, ...rest);
-  };
-  let Panel;
-  try { Panel = require("../src/panel.js").SolderPanel; } finally { Module._load = load; }
+  const makePanel = panelFixture(api);
 
   const projects = new ProjectList(path.join(profile, "projects.json"));
   projects.add(root);
@@ -170,7 +165,7 @@ test("both panel ZIP modes omit private storage while preserving unrelated names
   fs.writeFileSync(path.join(dir, "profile-copy", "projects.json"), "public list");
   fs.writeFileSync(path.join(dir, "docs.sqlite-wal"), "public file");
   fs.writeFileSync(path.join(root, "code.js"), "project code");
-  const panel = Object.assign(Object.create(Panel.prototype), {
+  const panel = makePanel({
     context: { globalStorageUri: { fsPath: profile }, storageUri: { fsPath: workspace } },
     projects, projectNames: new Map(), projectsView: {}, tools: { scratchRoot: () => scratch }, post() {},
   });

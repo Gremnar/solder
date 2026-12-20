@@ -10,7 +10,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const Module = /** @type {any} */ (require("node:module"));
+const { withVscode } = require("./panel-fixture.js");
 
 const uri = (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file" });
 /**
@@ -32,10 +32,8 @@ const api = /** @type {any} */ ({
     }),
   },
 });
-const load = Module._load;
-Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
-const { WorkspaceTools } = require("../src/tools.js");
-const { SolderPanel } = require("../src/panel.js");
+const { WorkspaceTools } = withVscode(api, () => require("../src/tools.js"));
+const { SolderPanel } = withVscode(api, () => require("../src/panel.js"));
 const { Engine } = require("../src/engine.js");
 const { ChatStore } = require("../src/store.js");
 const { PathLock } = require("../src/runs.js");
@@ -43,7 +41,6 @@ const { TestPermissions } = require("../src/test-runner.js");
 const { RUN } = require("../src/prompt.js");
 const { policy } = require("../src/policy.js");
 const runner = require("../src/command-runner.js");
-Module._load = load;
 
 const original = { commandPlan: runner.commandPlan, executeCommand: runner.executeCommand };
 

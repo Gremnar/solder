@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const tempFolder = require("./temp-folder.js");
 const path = require("node:path");
-const Module = /** @type {any} */ (require("node:module"));
+const { panelFixture } = require("./panel-fixture.js");
 
 /** What the dialogs do: a warning resolves when the test says so; information messages are recorded. */
 const dialogs = {
@@ -22,11 +22,8 @@ const api = /** @type {any} */ ({
   },
   workspace: { isTrusted: true, textDocuments: [], workspaceFolders: [], getConfiguration: () => ({ get: (/** @type {string} */ _k, /** @type {any} */ d) => d }) },
 });
-const load = Module._load;
-Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
-const { SolderPanel } = require("../src/panel.js");
+const makePanel = panelFixture(api);
 const { ChatStore, beginBatch, endBatch, bodyOf } = require("../src/store.js");
-Module._load = load;
 
 const make = () => ({ id: "a1", title: "test", created: 1, updated: 1, compaction: null, usage: { tokens: 0 },
   messages: [{ role: "user", content: "first" }, { role: "assistant", content: "reply" }] });
@@ -125,7 +122,7 @@ test("store: a delete without a revision is as before", async () => {
 /** A panel with just what deleting needs, over window A's store. @param {ChatStore} store @param {any} chat */
 function panelOver(store, chat) {
   const cleaned = /** @type {string[]} */ ([]);
-  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+  const panel = makePanel({
     store, chat, runs: new Map(), unreadChats: new Set(), errors: new Map(), lastAnswers: new Map(),
     isChatBusy: () => false, syncChat: () => store.refresh(chat), chatById: (/** @type {string} */ id) => id === chat.id ? chat : store.load(id),
     post() {}, useChat() {}, _resetPostedLive() {}, _removeAwayDone() {}, forgetGrants() {}, forgetDraft() {},

@@ -1,5 +1,6 @@
 // @ts-check
 "use strict";
+const { withVscode } = require("./panel-fixture.js");
 /** Read-only mode in the engine: the tools that change files are neither offered nor run. */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -63,7 +64,6 @@ test("with changes on, every tool is offered and runs", async () => {
 });
 
 test("H2: policy.error fails closed in readOnly(), allowChanges(), and keepChanges()", async () => {
-  const Module = require("node:module");
   const { policy } = require("../src/policy.js");
   const settings = new Map(/** @type {[string, any][]} */ ([["readOnly", false]]));
   /** @type {[string, any, any][]} */
@@ -84,30 +84,7 @@ test("H2: policy.error fails closed in readOnly(), allowChanges(), and keepChang
     window: { createOutputChannel: () => ({ appendLine() {}, show() {} }) },
     Uri: { file: (/** @type {string} */ p) => ({ fsPath: p, scheme: "file" }) },
   };
-  const origLoad = Module._load;
-  const configPath = require.resolve("../src/config.js");
-  const extPath = require.resolve("../src/extension.js");
-  const panelPath = require.resolve("../src/panel.js");
-  delete require.cache[configPath];
-  delete require.cache[extPath];
-  /** @type {any} */
-  let cfgMod;
-  /** @type {any} */
-  let extMod;
-  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => {
-    if (name === "vscode") return fakeVscode;
-    if (name === "./panel.js" && rest[0]?.filename === extPath) return { SolderPanel: class {}, KEY: "solder.apiKey" };
-    return origLoad.call(Module, name, ...rest);
-  };
-  try {
-    cfgMod = require(configPath);
-    extMod = require(extPath);
-  } finally {
-    Module._load = origLoad;
-    delete require.cache[configPath];
-    delete require.cache[extPath];
-    delete require.cache[panelPath];
-  }
+  const { config: cfgMod, extension: extMod } = loadExtension(fakeVscode);
 
   try {
     policy.apply(new Map(), "policy read failed");
@@ -143,7 +120,6 @@ test("H2: policy.error fails closed in readOnly(), allowChanges(), and keepChang
  * @param {Map<string, any>} settings @param {[string, any, any][]} updates
  */
 function loadStubbed(settings, updates) {
-  const Module = require("node:module");
   const fakeVscode = {
     ConfigurationTarget: { Global: 1 },
     workspace: {
@@ -159,6 +135,12 @@ function loadStubbed(settings, updates) {
     window: { createOutputChannel: () => ({ appendLine() {}, show() {} }) },
     Uri: { file: (/** @type {string} */ p) => ({ fsPath: p, scheme: "file" }) },
   };
+  return loadExtension(fakeVscode);
+}
+
+/** @param {any} fakeVscode */
+function loadExtension(fakeVscode) {
+  const Module = require("node:module");
   const configPath = require.resolve("../src/config.js");
   const extPath = require.resolve("../src/extension.js");
   const panelPath = require.resolve("../src/panel.js");
@@ -232,7 +214,6 @@ test("S1: a profile with nothing to keep settles at its first start even when th
 });
 
 test("Minor 2: while the organisation's settings can't be read, Settings locks the access switch, and Settings, setup and Enable tools say why", async () => {
-  const Module = require("node:module");
   const path = require("node:path");
   const { policy } = require("../src/policy.js");
   const settings = new Map(), updates = /** @type {[string, any, any][]} */ ([]), told = /** @type {string[]} */ ([]);
@@ -260,15 +241,14 @@ test("Minor 2: while the organisation's settings can't be read, Settings locks t
   };
   const files = ["../src/config.js", "../src/settings.js", "../src/setup.js", "../src/panel.js", "../src/tools.js"].map((f) => require.resolve(f));
   for (const p of files) delete require.cache[p];
-  const origLoad = Module._load;
-  Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => (name === "vscode" ? fakeVscode : origLoad.call(Module, name, ...rest));
-  /** @type {any} */ let SettingsScreen, SetupWizard, SolderPanel;
+  let SettingsScreen, SetupWizard, SolderPanel;
   try {
-    ({ SettingsScreen } = require(files[1]));
-    ({ SetupWizard } = require(files[2]));
-    ({ SolderPanel } = require(files[3]));
+    withVscode(fakeVscode, () => {
+      ({ SettingsScreen } = require(files[1]));
+      ({ SetupWizard } = require(files[2]));
+      ({ SolderPanel } = require(files[3]));
+    });
   } finally {
-    Module._load = origLoad;
     for (const p of files) delete require.cache[p];
   }
   const { read, platform } = policy;

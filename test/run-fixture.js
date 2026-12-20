@@ -4,7 +4,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const Module = /** @type {any} */ (require("node:module"));
+const { withVscode } = require("./panel-fixture.js");
 const uri = (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file" });
 const api = {
   Uri: { file: uri }, FileType: { File: 1, Directory: 2 },
@@ -24,16 +24,13 @@ const api = {
     },
   },
 };
-const load = Module._load;
-Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
-const { WorkspaceTools } = require("../src/tools.js");
-const { SolderPanel } = require("../src/panel.js");
+const { WorkspaceTools } = withVscode(api, () => require("../src/tools.js"));
+const { SolderPanel } = withVscode(api, () => require("../src/panel.js"));
 const { Engine, tokenReport, removeTurn } = require("../src/engine.js");
 const { ChatStore } = require("../src/store.js");
 const { SubagentPool } = require("../src/subagents.js");
 const { PathLock } = require("../src/runs.js");
 const { GatewayClient, GatewayError } = require("../src/gateway.js");
-Module._load = load;
 
 /** @param {any} t */
 function fixture(t) {

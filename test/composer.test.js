@@ -6,11 +6,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Module = /** @type {any} */ (require("node:module"));
+const { panelFixture } = require("./panel-fixture.js");
 const { Engine } = require("../src/engine.js");
 const { ChatStore } = require("../src/store.js");
 const { composer } = require("./composer.js");
-const load = Module._load;
 let endpoint = "";
 const api = /** @type {any} */ ({
   window: { showInformationMessage() {}, showWarningMessage() {} },
@@ -18,9 +17,7 @@ const api = /** @type {any} */ ({
     getConfiguration: () => ({ inspect() {}, get: (/** @type {string} */ k, /** @type {any} */ fallback) =>
       k === "endpoint" ? endpoint : k === "readOnly" ? false : fallback }) },
 });
-Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
-const { SolderPanel } = require("../src/panel.js");
-Module._load = load;
+const makePanel = panelFixture(api);
 
 /** @param {import("node:test").TestContext} t */
 async function open(t) {
@@ -35,7 +32,7 @@ async function open(t) {
   const settings = { model: "model-a", allowDelegate: true, compactAt: 100000 };
   const posted = /** @type {any[]} */ ([]);
   const ask = t.mock.fn();
-  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+  const panel = makePanel({
     store, chat, runs: new Map(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(),
     view: { visible: true, webview: { postMessage(/** @type {any} */ m) { posted.push(m); return true; } } },
     draftReceipts: new Map(), submitting: new Set(), draftReplies: new Map(), editing: new Set(),
