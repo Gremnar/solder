@@ -133,7 +133,8 @@ function createMcp({ changed = () => {} } = {}) {
   const manager = createManager({
     transports: new Map([["http", http]]),
     profiles: { list: () => servers().map((s) => ({ ...s, transport: "http" })) },
-    // Read when asked: the readAt is now. A change the window sees bumps the revision (reconcile).
+    // Not read here: readAt is always now, so the manager's 30 and 60 s checks pass. The window reads the policy at
+    // start, every 30 minutes and when Settings opens, and a change it sees bumps the revision (reconcile).
     policy: {
       get revision() { return revision; },
       get readAt() { return Date.now(); },

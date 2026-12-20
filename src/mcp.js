@@ -21,7 +21,7 @@
  *               and a saved registration are left out, so updating them changes nothing.
  *   policy      {revision: number, readAt: number, permits(profile): boolean, refresh(): Promise<void>, onChange?(listener)}.
  *               A card holds its revision; a call needs the same revision and a read no older than 60 s (read again
- *               first when older than 30 s).
+ *               first when older than 30 s). The window's policy reports every read as now, so these never read again.
  *   clock, random(bytes), timers {set, clear}: injectable for tests.
  *
  * The manager's methods:
@@ -81,7 +81,8 @@
  * How the HTTP stage meets it (src/mcp-panel.js), lean as decided: profiles.list() reads the user settings as they are
  * now; IDs are random, so not reused after Forget and Add. Every change the window sees (settings, policy) bumps the
  * revision and calls revalidate(), disconnecting servers no longer allowed or changed and cancelling a Connect under
- * way for them. readAt is the moment it's asked (no separate fresh read). Disconnect, Cancel and Forget call
+ * way for them. readAt is the moment it's asked (no separate fresh read): the policy reaches an open window at the
+ * window's own reads (at start, every 30 minutes, and when Settings opens). Disconnect, Cancel and Forget call
  * disconnect(server). Settings shows status().
  */
 const crypto = require("node:crypto");
