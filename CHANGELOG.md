@@ -1,5 +1,21 @@
 # Changelog
 
+## Hardening
+
+Not yet assigned to a release. A security review of 0.9.3 found five ways a model could make a remembered command run a program or read a file that the approval card and Solder's check of its files didn't cover. All five were already in 0.9.2. The fixed prompts and tool definitions are unchanged.
+
+**Remembered commands.**
+
+- **A PowerShell, bash or sh word that's a pattern asks.** PowerShell reads a `-File` path as a wildcard pattern, so once the model had written `a1.ps1`, a remembered `-File a[1].ps1` ran it. Git Bash expands wildcards, braces and quotes in its own arguments, and a `~` at the start, so `bash run[1].sh` ran `run1.sh` and `q'1'.txt` reached the script as `q1.txt`. A word holding `[` or `]` now makes a PowerShell, bash or sh command ask each time, and for bash and sh so does one holding `*`, `?`, `{`, `}`, `(`, `)` or a quote, or starting with `~`.
+- **A bash or sh word that goes up a `..` after a folder asks.** Git Bash follows a link before it goes up, so with a junction named `link` that leads outside, `bash link/../run.sh` ran the `run.sh` beside the junction's target, outside the working folder. Node.js, Python and PowerShell read such a path by its name, as Solder does, so they're unchanged. A `..` at the start of a word, which goes up from the run folder, is fine too.
+- **A program added to the run folder asks again.** cmd.exe, which runs npm's script lines and MSBuild's `Exec`, looks in its current folder before the search path, so a `node.cmd` written beside `package.json` ran in place of `node` under a remembered `npm test`. The names of the `.bat`, `.cmd`, `.com` and `.exe` files in the run folder, and in a named dotnet project's folder, are now checked. Adding or removing one makes the command ask again. Rebuilding or editing one in place doesn't, but a build that writes its own program into the run folder, as `go build` does, asks once more after its first build. Telling cmd.exe not to look in the current folder (`NoDefaultCurrentDirectoryInExePath`) would also have closed this, but it stops a script line from running the project's own `build.cmd` or `test.bat` by name, even on its first, approved run.
+- **MSBuild's imports from `obj` are checked, and writing one asks first.** MSBuild imports every `obj\<project file>.*.props` and `.targets`, so a target the model wrote there ran under a remembered `dotnet build`. Those in the `obj` folder of the run folder and of a named project's folder are now checked by their contents. Writing, editing or moving a `.props` or `.targets` file in a folder named `obj`, or one named after a project file, such as `App.csproj.x.targets`, now waits for your approval. NuGet writes its own files there again, unchanged, on a restore that changes nothing, so only a project's first restore makes the next build ask once more.
+- **A Python module added where Python looks first asks again.** `python -m` looks for modules in the run folder before the standard library and what's installed, a script in its own folder, and pytest in a test file's folder, so a `unittest.py`, `pytest.py`, `argparse.py` or `json.py` written there ran in place of the real module. The names of the modules and packages in those folders are now checked, so one added asks again. Editing the project's own modules still doesn't.
+
+**Tests.** The review weakened the command check and the write rule one line at a time, 86 ways. 16 of those weakened copies still passed the tests; each now fails them. The other four that pass change nothing, as another check does the same work.
+
+**What asks now that was remembered.** A bash or sh command naming a saved file whose name holds `[`, `]`, `(`, `)`, `{`, `}` or `'`, or starts with `~`, or a path such as `sub/../x.txt`; and a PowerShell command naming one whose name holds `[` or `]`. Any other remembered command asks again only after one of the changes above: a program file added to or removed from its run folder, an `obj` import changed, or a Python module added or removed where Python looks first.
+
 ## 0.9.3 (Unreleased)
 
 A small release after 0.9.2. The fixed prompts and tool definitions are unchanged, so existing cached chats don't miss on them.
