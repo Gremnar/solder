@@ -758,3 +758,68 @@ test("engine: an inspection (a visual frame) and a coordinated task refuse both 
     assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0);
   }
 });
+
+// ---------------------------------------------------------------- the engine's half of the guard (security review S1)
+
+/**
+ * Each change trips one of the engine's own guard conditions. A settings change is shown to the engine only (the
+ * store's view stays), so the model, task and lane conditions are tested by themselves, not through the context.
+ * @type {[string, string, (w: any) => void][]}
+ */
+const ENGINE_CHANGES = [
+  ["the model in settings", "model", (w) => { const now = { ...w.settings, model: "model-b" }; w.engine.settings = () => now; }],
+  ["read-only", "task", (w) => { const now = { ...w.settings, readOnly: true }; w.engine.settings = () => now; }],
+  ["the lane (the model became an Assist model)", "task", (w) => { const now = { ...w.settings, assistModels: ["model-a"] }; w.engine.settings = () => now; }],
+  ["the gateway", "gateway", (w) => { w.engine.client.endpoint = "https://other.example.invalid/v1/chat/completions"; }],
+  ["the folder", "context", (w) => { w.chat.folder = "C:\\other"; }],
+  ["the effort", "context", (w) => { w.chat.effort = "high"; }],
+  ["earlier history", "context", (w) => { w.chat.messages[0].content += " (edited)"; }],
+  ["the task's first message replaced", "task", (w) => { w.chat.messages[0] = { ...w.chat.messages[0] }; }],
+  ["the batch owner", "run", (w) => { w.chat.batchOwner = { ...w.chat.batchOwner, id: "f".repeat(32) }; }],
+];
+
+for (const [what, condition, change] of ENGINE_CHANGES) {
+  test(`engine guard (${condition}): ${what} changed between card and click sends nothing`, async () => {
+    const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "Ok." }, { content: "Ok." }],
+      answer: (event, ww) => setImmediate(() => { change(ww); ww.manager.decide(event.ticket, "run", { cardId: event.id, chatOnScreen: true }); }) });
+    await w.engine.ask(w.chat, "Look").catch(() => {});
+    assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0, what);
+    assert.equal(toolResults(w.chat)[0].content, MCP.unsent(MCP.reasons[condition === "run" ? "stopped" : "changed"]), what);
+  });
+
+  test(`engine guard (${condition}): ${what} changed between the marker and the handoff sends nothing`, async () => {
+    const hold = gate();
+    const reached = gate();
+    const w = await world({ script: { waits: [() => { reached.open(); return hold.promise; }] }, replies: [{ calls: [mcpCall()] }, { content: "Ok." }, { content: "Ok." }] });
+    const asked = w.engine.ask(w.chat, "Look").catch(() => {});
+    await reached.promise;
+    change(w);
+    hold.open();
+    await asked;
+    assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0, what);
+    if (condition === "run") {
+      // Another owner on the batch also refuses the outcome's own save: the file's record (sending) stands, and the call
+      // is reported as recovery reports it. Nothing was sent; it can't be told from here.
+      assert.equal(toolResults(w.chat)[0].content, MCP.possibly, what);
+      return;
+    }
+    assert.equal(toolResults(w.chat)[0].content, MCP.unsent(MCP.reasons.changed), what);
+    assert.equal(Object.values(w.chat.messages[0].meta.mcp.attempts)[0].state, "unsent", "marked, then unsent");
+  });
+}
+
+test("engine guard (steer): a message sent while the call connects, even one taken back, sends nothing", async () => {
+  for (const takeBack of [false, true]) {
+    const hold = gate();
+    const reached = gate();
+    const w = await world({ script: { waits: [() => { reached.open(); return hold.promise; }] }, replies: [{ calls: [mcpCall()] }, { content: "Ok." }, { content: "Ok." }] });
+    const asked = w.engine.ask(w.chat, "Look").catch(() => {});
+    await reached.promise;
+    w.engine.steer("Wait, not that one");
+    if (takeBack) assert.ok(w.engine.takeBack(0));
+    hold.open();
+    await asked;
+    assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0, `taken back ${takeBack}`);
+    assert.ok(toolResults(w.chat)[0].content.startsWith(MCP.unsent(MCP.reasons.steered)), `taken back ${takeBack}`);
+  }
+});
