@@ -2240,3 +2240,23 @@ test("Hardening: a plan reads each folder once, and looks for package markers on
   assert.equal(plan("python", ["script.py"])?.repeatable, false);
   assert.equal(probes, 0);
 });
+
+test("Hardening: the folders whose names a plan stamps may hold 16,384 entries together; one more asks, and none is read in part", t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/script.py": "import json" });
+  for (const name of ["python", "dotnet"]) placeholder(tools, name);
+  // dotnet reads the run folder and its obj; a script in obj is run with the run folder's programs and obj's modules.
+  /** @type {[string, string[]][]} */
+  const commands = [["dotnet", ["build"]], ["python", ["obj/script.py"]]];
+  const obj = path.join(root, "obj");
+  for (let at = fs.readdirSync(obj).length + fs.readdirSync(root).length; at < 16384; at++) {
+    fs.writeFileSync(path.join(obj, "data" + String(at).padStart(5, "0") + ".txt"), "");
+  }
+  for (const [program, args] of commands) assert.equal(commandPlan(context, { program, args })?.repeatable, true, program);
+  // One more, which comes after all the others: a list cut short at the limit wouldn't have it.
+  fs.writeFileSync(path.join(obj, "zz.targets"), "<Project />");
+  for (const [program, args] of commands) {
+    const over = commandPlan(context, { program, args });
+    assert.ok(over, program);
+    assert.equal(over.repeatable, false, program);
+  }
+});

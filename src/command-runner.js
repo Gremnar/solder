@@ -80,8 +80,9 @@ const moduleName = name => {
   const dot = name.indexOf(".");
   return win && dot >= 0 ? name.slice(0, dot) + name.slice(dot).toLowerCase() : name;
 };
-/** How many entries a folder whose names are stamped may hold before the command asks instead. */
-const NAMES_BUDGET = 4096;
+/** How many entries the folders whose names a plan stamps (and obj) may hold together before the command asks
+ * instead: a folder past it is never read in part. Reading them costs about a microsecond each. */
+const NAMES_BUDGET = 16384;
 /** How many package markers a plan may look for, each a lookup of its own, before the command asks instead: a folder
  * with no marker costs four. */
 const PROBES_BUDGET = 1024;
@@ -565,9 +566,11 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const names = new Map();
     /** Each folder whose names a plan looks at is read once, with each entry's kind, by whichever needs it first: the
      * run folder's names serve its manifests, programs and modules alike. A folder that isn't there holds no names.
-     * One with more entries than NAMES_BUDGET, or that can't be read whole, has none listed (null).
+     * One that can't be read whole, or that takes the folders read past NAMES_BUDGET entries, has none listed (null).
      * @type {Map<string, fs.Dirent[] | null>} */
     const listings = new Map();
+    /** How many more entries this plan may read for names. */
+    let left = NAMES_BUDGET;
     const folderId = (/** @type {string} */ dir) => win ? dir.toLowerCase() : dir;
     /** @param {string} dir */
     const listing = dir => {
@@ -582,7 +585,10 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         try {
           /** @type {fs.Dirent[]} */
           const all = [];
-          for (let entry; (entry = handle.readSync());) if (all.push(entry) > NAMES_BUDGET) throw new Error("Too many");
+          for (let entry; (entry = handle.readSync());) {
+            all.push(entry);
+            if (--left < 0) throw new Error("Too many");
+          }
           entries = all;
         } catch { entries = null; }
         try { handle.closeSync(); } catch { entries = null; }
@@ -717,12 +723,12 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
           for (let entry; ;) {
             if (budget < 0) { seen = null; break; }
             if (!(entry = entries.readSync())) break;
-            if (seen && seen.push(entry) > NAMES_BUDGET) seen = null;
+            seen?.push(entry);
             if (!budget--) listed = false;
             else if (names.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
           }
         } finally { entries.closeSync(); }
-        if (seen && !listings.has(folderId(dir))) listings.set(folderId(dir), seen);
+        if (seen && !listings.has(folderId(dir))) listings.set(folderId(dir), (left -= seen.length) >= 0 ? seen : null);
         if (kind === "cargo") {
           optional(path.join(dir, ".cargo", "config.toml"));
           optional(path.join(dir, ".cargo", "config"));
