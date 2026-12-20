@@ -39,12 +39,17 @@ Expect a reply within a few days. A fix ships in the next release, credited to y
 - **Docs search by meaning (off by default):** when it's turned on, every passage of the docs folders is sent to the same endpoint's embeddings model, once, and then each changed file. The vectors that come back are kept in the local index.
 - **A shared embeddings folder (off unless set):** a folder where PCs share those embeddings, so docs are embedded once. It holds vectors only, no text and no file names, but vectors are derived from the docs: give access only to people who may read them. Solder uses a file from it only if its size, counts and checksum agree and every number is finite, and what it reads only ranks your own passages; a bad file can spoil a search's order, never put text in front of the model.
 - **Projects:** a project's rules, skills and skill switches are files in its folder, written by whoever made it, and the model follows them. Solder asks before using a folder that's already set up as a project, and can show its rules and skills read-only first. Until you agree, its skills and skill switches aren't used, and nothing of it can be changed from Solder. One exception: a rules file (`AGENTS.md`) at the top of a folder open as your workspace applies to every chat there, project or not, as any workspace's does. Opening someone else's project as your workspace is trusting its rules file; read it first. A project's files can't change a setting, what needs approval, or read-only mode, and your organization's skills stay on whatever a project says.
+- **MCP servers (only those you add):** every call needs **Run once** on its card, and the server receives exactly the arguments shown there. Read all of them first: a steered model can put data in them, and look-alike letters aren't marked.
+  - Tool descriptions, schemas and results are untrusted text the model reads. After one, your usual change and command questions still apply. Results are saved with the chat; sign-in tokens aren't, and last only as long as the window.
+  - With **Scopes** blank, the server chooses the permissions its sign-in token asks for. Enter Scopes for a server you don't fully trust.
+  - Turning MCP off by Group Policy (`AllowMcp` = 0, or VS Code's MCP policies) reaches an open window at its next policy read: within 30 minutes, or when Settings opens. A public address is allowed only by your own list or your answer at Connect, never by policy. Plain HTTP works only to this PC, and only when you turn it on.
+  - Two choices to know about: there's no list of allowed internal servers, so anyone can point Solder at any internal HTTPS address; and another program running as you on this PC can race sign-in's loopback callback. PKCE keeps a stolen code useless, but the race can end the sign-in.
 
 ## Prompt injection
 
-A file or doc that Solder reads can contain text written to steer the model. Solder's defences:
+A file, doc or MCP result that Solder reads can contain text written to steer the model. Solder's defences:
 - the approvals above;
 - Review and Undo;
-- an approval card before every new project command or Node.js test run, apart from an exact repeat you allowed in that chat. Commands are offered only in a trusted local workspace with changes on, unless policy turns them off, and the test runner stays off until you set it up.
+- an approval card before every MCP call, and before every new project command or Node.js test run, apart from an exact repeat you allowed in that chat. Commands are offered only in a trusted local workspace with changes on, unless policy turns them off, and the test runner stays off until you set it up.
 
 None of those can make a model's judgement safe, so review the changes it makes in code you don't trust.
