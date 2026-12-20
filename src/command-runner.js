@@ -82,6 +82,9 @@ const moduleName = name => {
 };
 /** How many entries a folder whose names are stamped may hold before the command asks instead. */
 const NAMES_BUDGET = 4096;
+/** How many package markers a plan may look for, each a lookup of its own, before the command asks instead: a folder
+ * with no marker costs four. */
+const PROBES_BUDGET = 1024;
 /** Whether a word goes up a ".." after naming a folder (`link/../x`, `a\..\x`). Git Bash follows a link before it goes
  * up, so it reaches the file beside the link's target, where Solder, Node.js, Python and PowerShell read the name and
  * stay in the folder that holds the link. A ".." that starts the word goes up from the run folder, whose folders are
@@ -560,24 +563,51 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     /** Names a folder holds that would change what runs if one were added, by what they are and the folder. Only the
      * names are stamped: what such a file does is the project's own code, as an imported file's is. @type {Map<string, string[]>} */
     const names = new Map();
+    /** Each folder whose names a plan looks at is read once, with each entry's kind, by whichever needs it first: the
+     * run folder's names serve its manifests, programs and modules alike. A folder that isn't there holds no names.
+     * One with more entries than NAMES_BUDGET, or that can't be read whole, has none listed (null).
+     * @type {Map<string, fs.Dirent[] | null>} */
+    const listings = new Map();
+    const folderId = (/** @type {string} */ dir) => win ? dir.toLowerCase() : dir;
+    /** @param {string} dir */
+    const listing = dir => {
+      const id = folderId(dir);
+      let entries = listings.get(id);
+      if (entries !== undefined) return entries;
+      let handle;
+      try { handle = fs.opendirSync(dir); } catch (error) {
+        entries = ["ENOENT", "ENOTDIR"].includes(/** @type {any} */ (error)?.code) ? [] : null;
+      }
+      if (handle) {
+        try {
+          /** @type {fs.Dirent[]} */
+          const all = [];
+          for (let entry; (entry = handle.readSync());) if (all.push(entry) > NAMES_BUDGET) throw new Error("Too many");
+          entries = all;
+        } catch { entries = null; }
+        try { handle.closeSync(); } catch { entries = null; }
+      }
+      listings.set(id, entries ?? null);
+      return entries ?? null;
+    };
+    /** How many package markers this plan may still look for. */
+    let probes = PROBES_BUDGET;
     /** Stamp, once, the names `keep` gives for the entries in `dir`, as the tool matches them (an empty name is none).
-     * A folder with more entries than NAMES_BUDGET, or one that can't be read, can't repeat.
+     * A folder that can't be listed, or a `keep` that fails, can't repeat.
      * @param {string} what @param {string} dir @param {(entry: fs.Dirent) => string} keep */
     const stampNames = (what, dir, keep) => {
-      const id = what + " " + dir;
+      const id = what + " " + folderId(dir);
       if (names.has(id)) return;
       /** @type {string[]} */
       const kept = [];
       names.set(id, kept);
-      try {
-        const entries = fs.opendirSync(dir);
-        try {
-          for (let entry, budget = NAMES_BUDGET; (entry = entries.readSync());) {
-            if (!budget--) { listed = false; break; }
-            const name = keep(entry);
-            if (name) kept.push(name);
-          }
-        } finally { entries.closeSync(); }
+      const entries = listing(dir);
+      if (!entries) listed = false;
+      else try {
+        for (const entry of entries) {
+          const name = keep(entry);
+          if (name) kept.push(name);
+        }
       } catch { listed = false; }
       kept.sort();
     };
@@ -605,12 +635,24 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // above it. A json.py or a unittest package added there would run in place of the real one, so the names of what
     // Python could import from such a folder are stamped. Their contents aren't: changing the project's own modules is
     // what a remembered check lets the model do. A module file is no folder; a package is a folder, or a link to one,
-    // with a file Python reads as its marker, in any case. A marker that can't be looked at leaves the list incomplete.
+    // with a file Python reads as its marker, in any case. Markers are looked for only in a folder whose name Python can
+    // import, and only PROBES_BUDGET times a plan. One that can't be looked at, or one more, leaves the list incomplete.
+    const marked = (/** @type {string} */ folder) => INITS.some(init => {
+      if (--probes < 0) throw new Error("Too many");
+      return fs.statSync(path.join(folder, init), { throwIfNoEntry: false })?.isFile();
+    });
+    const candidate = (/** @type {fs.Dirent} */ entry) => !MODULE_FILE.test(entry.name) && !entry.isFile?.() && IDENTIFIER.test(entry.name);
     const modules = (/** @type {string} */ dir) => stampNames("modules", dir, entry => {
       if (MODULE_FILE.test(entry.name)) return entry.isDirectory?.() ? "" : moduleName(entry.name);
-      return !entry.isFile?.() && IDENTIFIER.test(entry.name)
-        && INITS.some(init => fs.statSync(path.join(dir, entry.name, init), { throwIfNoEntry: false })?.isFile()) ? entry.name : "";
+      return candidate(entry) && marked(path.join(dir, entry.name)) ? entry.name : "";
     });
+    /** Whether the folders `modules` will look in hold no more folders a package could be than lookups are left, one each
+     * at least: past that the command asks at once, before any is looked in. @param {string[]} dirs */
+    const fewCandidates = dirs => {
+      let count = 0;
+      for (const dir of new Map(dirs.map(dir => [folderId(dir), dir])).values()) count += listing(dir)?.filter(candidate).length ?? 0;
+      return count <= probes;
+    };
     if (kind === "pytest" && RUNNER.test(tool)) scan.modules.push(run);
     else if (PYTHON.test(tool) && hits[0] === true) {
       const script = path.resolve(run, list[0]);
@@ -668,12 +710,19 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       for (let dir = from, budget = 4096; budget >= 0 && under(dir, root) && !walked.has(dir); dir = path.dirname(dir)) {
         walked.add(dir);
         const entries = fs.opendirSync(dir);
+        // A folder read whole is kept for the names stamped below, so it isn't read again.
+        /** @type {fs.Dirent[] | null} */
+        let seen = [];
         try {
-          for (let entry; budget >= 0 && (entry = entries.readSync());) {
+          for (let entry; ;) {
+            if (budget < 0) { seen = null; break; }
+            if (!(entry = entries.readSync())) break;
+            if (seen && seen.push(entry) > NAMES_BUDGET) seen = null;
             if (!budget--) listed = false;
             else if (names.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
           }
         } finally { entries.closeSync(); }
+        if (seen && !listings.has(folderId(dir))) listings.set(folderId(dir), seen);
         if (kind === "cargo") {
           optional(path.join(dir, ".cargo", "config.toml"));
           optional(path.join(dir, ".cargo", "config"));
@@ -689,24 +738,19 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // unsaved edits in the editor is noted: it stops a command that would otherwise be remembered (below), as an unsaved
     // project file does, since MSBuild reads the copy on disk.
     let unsaved = false;
+    const imported = new Set();
     const imports = (/** @type {string} */ dir) => {
       const obj = path.join(dir, "obj");
-      let entries;
-      try { entries = fs.opendirSync(obj); } catch (error) {
-        if (!["ENOENT", "ENOTDIR"].includes(/** @type {any} */ (error)?.code)) listed = false;
-        return;
-      }
-      try {
-        for (let entry, budget = NAMES_BUDGET; (entry = entries.readSync());) {
-          if (!budget--) { listed = false; break; }
-          // MSBuild's imports match files only, in any case.
-          if (entry.isDirectory?.() || !/\.(?:props|targets)$/i.test(entry.name)) continue;
-          try { if (!saved(path.join(obj, entry.name))) listed = false; } catch {
-            if (problem === "unsaved") { unsaved = true; problem = "other"; } else listed = false;
-          }
+      if (imported.has(folderId(obj))) return;
+      imported.add(folderId(obj));
+      const entries = listing(obj);
+      if (!entries) { listed = false; return; }
+      for (const entry of entries) {
+        // MSBuild's imports match files only, in any case.
+        if (entry.isDirectory?.() || !/\.(?:props|targets)$/i.test(entry.name)) continue;
+        try { if (!saved(path.join(obj, entry.name))) listed = false; } catch {
+          if (problem === "unsaved") { unsaved = true; problem = "other"; } else listed = false;
         }
-      } catch { listed = false; } finally {
-        try { entries.closeSync(); } catch { listed = false; }
       }
     };
     if (kind === "dotnet") scan.imports.push(run);
@@ -871,10 +915,12 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     repeatable &&= listed;
     // The names a repeat depends on, read only for a command the rest of the plan lets be remembered. A folder or file
     // that can't be read whole leaves the list incomplete: the command asks each time, and still runs once approved.
+    // Nothing more is read once it is.
     if (repeatable) {
-      for (const dir of scan.programs) programs(dir);
-      for (const dir of scan.modules) modules(dir);
-      for (const dir of scan.imports) imports(dir);
+      for (const dir of scan.programs) if (listed) programs(dir);
+      if (listed && !fewCandidates(scan.modules)) listed = false;
+      for (const dir of scan.modules) if (listed) modules(dir);
+      for (const dir of scan.imports) if (listed) imports(dir);
       repeatable = listed;
       if (repeatable && unsaved) return refuse("unsaved");
     }

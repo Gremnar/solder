@@ -2190,3 +2190,53 @@ test("Hardening: a package marker that can't be looked at makes the command ask,
   assert.ok(found);
   assert.equal(found.repeatable, false);
 });
+
+test("Hardening: a plan reads each folder once, and looks for package markers only so many times before it asks", t => {
+  const { root, tools, context } = fixture(t, {
+    "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "script.py": "", "pkg/__init__.py": "", "package.json": "{}", "verify.cjs": "",
+    "tests/test_a.py": "",
+  });
+  for (const name of ["dotnet", "python", "node"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // The run folder serves the manifests, the programs and the modules, and a named project's obj is the run folder's.
+  const open = fs.opendirSync;
+  /** @type {Map<string, number>} */
+  const opened = new Map();
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
+    const id = String(dir).toLowerCase();
+    opened.set(id, (opened.get(id) ?? 0) + 1);
+    return open(dir, ...rest);
+  });
+  /** @type {[string, string[]][]} */
+  const commands = [["dotnet", ["build", "App.csproj"]], ["dotnet", ["build"]], ["python", ["script.py"]], ["node", ["verify.cjs"]],
+    ["python", ["-m", "pytest", "tests/test_a.py"]]];
+  for (const [program, args] of commands) {
+    opened.clear();
+    assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+    for (const [dir, times] of opened) assert.equal(times, 1, program + " " + args.join(" ") + ": " + dir);
+  }
+  t.mock.restoreAll();
+  // A folder Python could import a package from costs a lookup for each marker it lacks, four at most; past 1,024 the
+  // command asks. A name Python can't import costs none.
+  const stat = fs.statSync;
+  let probes = 0;
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+    if (/__init__\.py[wcd]?$/i.test(String(file))) probes++;
+    return stat(file, ...rest);
+  });
+  for (let at = 0; at < 1000; at++) fs.mkdirSync(path.join(root, "data-" + at));
+  for (let at = 0; at < 250; at++) fs.mkdirSync(path.join(root, "part" + at));
+  assert.equal(plan("python", ["script.py"])?.repeatable, true);
+  assert.ok(probes <= 1024, String(probes));
+  for (let at = 250; at < 300; at++) fs.mkdirSync(path.join(root, "part" + at));
+  probes = 0;
+  const many = plan("python", ["script.py"]);
+  assert.ok(many);
+  assert.equal(many.repeatable, false);
+  assert.ok(probes <= 1025, String(probes));
+  // More such folders than lookups asks before any is looked in.
+  for (let at = 300; at < 1100; at++) fs.mkdirSync(path.join(root, "part" + at));
+  probes = 0;
+  assert.equal(plan("python", ["script.py"])?.repeatable, false);
+  assert.equal(probes, 0);
+});
