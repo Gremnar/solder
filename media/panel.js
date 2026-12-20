@@ -24,7 +24,8 @@
   /** @type {{file?: boolean, selection?: boolean, place?: string} | null} */
   let keptChips = saved.chips && typeof saved.chips === "object" ? saved.chips : null;
   if (keptChips?.file === false) chipsOn.file = false;
-  const chipChoices = () => keptChips || { file: chipsOn.file, selection: chipsOn.selection, place: chipsOn.selection ? "" : editor.place };
+  const chipChoices = () => keptChips ? { ...keptChips, file: chipsOn.file }
+    : { file: chipsOn.file, selection: chipsOn.selection, place: chipsOn.selection ? "" : editor.place };
   let savedChips = JSON.stringify(chipChoices());
   input.value = saved.drafts ? "" : saved.draft || "";
   // Text and attachments follow the same chat. Until the host accepts Send, save
@@ -2969,9 +2970,12 @@
       }
     } else if (message.type === "editor") {
       if (keptChips) {
-        // The first editor event on a new page.
-        chipsOn.selection = !(keptChips.selection === false && !!message.place && keptChips.place === message.place);
-        keptChips = null;
+        // The first editor event on a new page that has a selection. One with no editor, or only a caret, keeps the
+        // saved choice for when the selection comes.
+        if (message.selection) {
+          chipsOn.selection = !(keptChips.selection === false && !!message.place && keptChips.place === message.place);
+          keptChips = null;
+        }
       } else if (message.selection !== editor.selection) chipsOn.selection = true;
       editor.version = message.version;
       editor.file = message.file;
@@ -3415,7 +3419,7 @@
     else if (d.fold === "archived") { archivedOpen = !archivedOpen; renderChatMenu(); /** @type {HTMLElement | null} */ ($("chat-menu").querySelector('[data-fold="archived"]'))?.focus(); }
     else if (d.model) { closeMenus(); vscode.postMessage({ type: "model", id: d.model }); }
     else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
-    else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; keptChips = null; saveDraft(); renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
+    else if (d.chip) { chipsOn[/** @type {"file"|"selection"} */ (d.chip)] = !chipsOn[/** @type {"file"|"selection"} */ (d.chip)]; if (d.chip === "selection") keptChips = null; saveDraft(); renderComposer(); replay(document.querySelector(`[data-chip="${d.chip}"]`), "flip"); }
     else if (d.unsteer !== undefined) vscode.postMessage({ type: "unsteer", index: Number(d.unsteer), chatId: state.chat.id });
     else if (d.forgetTests) vscode.postMessage({ type: "forgetTests", chatId: d.forgetTests });
     else if (d.forgetRuns) vscode.postMessage({ type: "forgetRuns", chatId: d.forgetRuns });

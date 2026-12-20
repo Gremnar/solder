@@ -368,6 +368,54 @@ for (const [name, before, chip, after, kept] of /** @type {[string, number[], st
   else assert.match(context, after[0] ? /```javascript\ntotal\n```/ : /```javascript\nsum =\n```/, "a new selection's chip is on, as always");
 });
 
+/** The selection chip turned off on one page for active.js's first line, then a new page made from what that page
+ * saved. `before` runs before the new page says it's ready and `after` once it has; then Send. Gives what was sent.
+ * @param {import("node:test").TestContext} t @param {{before?: Function, after?: Function, chip?: string}} [steps] */
+async function turnedOff(t, { before = () => {}, after = () => {}, chip = "selection" } = {}) {
+  const { panel, root, ask, submit } = await open(t);
+  panel.attachments = [];
+  panel.tools.shown = (/** @type {string} */ full) => path.basename(full);
+  const select = activeFile(root);
+  select(0, 0, 12);
+  const post = panel.view.webview.postMessage;
+  let ui = composer(panel);
+  panel.postEditor();
+  await ui.type("check this");
+  ui.toggle(chip);
+  const stored = ui.saved();
+  ui.dispose();
+  panel.view.webview.postMessage = post;
+  await before(select);
+  ui = composer(panel, stored);
+  await panel.onMessage({ type: "ready" });
+  await ui.flush();
+  await after(select, ui, panel);
+  const message = ui.click();
+  await submit(message);
+  assert.equal(ask.mock.callCount(), 1);
+  return { message, context: ask.mock.calls[0].arguments[2].context };
+}
+
+const reselect = (/** @type {Function} */ select, /** @type {any} */ _ui, /** @type {any} */ panel) => { select(0, 0, 12); panel.postEditor(); };
+
+for (const [name, before, after, kept] of /** @type {[string, Function, Function, boolean][]} */ ([
+  ["no editor", () => { delete api.window.activeTextEditor; }, reselect, true],
+  ["only a caret", (/** @type {Function} */ select) => select(0, 3, 3), reselect, true],
+  ["only a caret, and the file chip clicked meanwhile", (/** @type {Function} */ select) => select(0, 3, 3),
+    (/** @type {Function} */ select, /** @type {any} */ ui, /** @type {any} */ panel) => { ui.toggle("file"); reselect(select, ui, panel); }, true],
+  ["no editor, and Add to chat meanwhile", () => { delete api.window.activeTextEditor; },
+    (/** @type {Function} */ select, /** @type {any} */ ui, /** @type {any} */ panel) => {
+      panel.view.webview.postMessage({ type: "attachSelection" });
+      reselect(select, ui, panel);
+    }, false],
+])) test(`a new page whose first editor event has ${name} keeps the turned-off choice for when the same selection comes${kept ? "" : ", unless chosen again"}`, async t => {
+  const { message, context } = await turnedOff(t, { before, after });
+  assert.equal(message.selection, !kept);
+  if (kept) assert.doesNotMatch(context, /let sum/, "the selection stays out");
+  else assert.match(context, /let sum = 2;/, "Add to chat turned it on");
+  if (name.includes("file chip")) assert.doesNotMatch(context, /active\.js/, "the file chip's own click counts");
+});
+
 for (const lost of ["delivery", "acknowledgement"]) test(`a chat deleted elsewhere: the new chat's Send waits for the draft it takes over, with its first ${lost} late`, async t => {
   const { panel, peer, chat, ask, submit } = await open(t);
   panel.unreadChats = new Map();
