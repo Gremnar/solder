@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0 (Unreleased)
+## 0.10.0 (2026-12-20)
 
 **MCP servers over HTTP.** In a trusted local workspace, add an MCP server in **Settings → MCP** and connect it. A Tool chat can then list its tools and call one, each call after your approval on its card: **Run once**, or **Skip**, which stops MCP calls for the task.
 
