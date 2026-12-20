@@ -2586,3 +2586,30 @@ test("Hardening: folders whose names differ only in case, in a folder Windows tr
     fs.rmSync(path.join(work, added));
   }
 });
+
+test("Hardening: a named project's folder written in another case is read once, and what it holds is still stamped", { skip: !win && "Needs Windows' names in any case" }, t => {
+  const { root, tools, context } = fixture(t, { "app/Lib.csproj": "<Project />", "app/Directory.Build.props": "<Project />", "app/obj/Lib.csproj.x.targets": "<Project />" });
+  placeholder(tools, "dotnet");
+  const plan = () => commandPlan(context, { program: "dotnet", args: ["build", "APP/Lib.csproj"] });
+  const open = fs.opendirSync;
+  /** @type {Map<string, number>} */
+  const opened = new Map();
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
+    const id = String(dir).toLowerCase();
+    opened.set(id, (opened.get(id) ?? 0) + 1);
+    return open(dir, ...rest);
+  });
+  const before = plan();
+  assert.equal(before?.repeatable, true);
+  assert.equal(opened.get(path.join(root, "app").toLowerCase()), 1, "APP and app are one folder");
+  for (const [dir, times] of opened) assert.equal(times, 1, dir);
+  let last = before.stamp;
+  // The walk under each spelling still stamps the project's settings, and the scan its obj imports and programs.
+  for (const [name, text] of [["app/Directory.Build.props", "<Project><!-- changed --></Project>"], ["app/obj/Lib.csproj.y.targets", "<Project />"],
+    ["app/git.cmd", ""]]) {
+    fs.writeFileSync(path.join(root, name), text);
+    const now = plan()?.stamp;
+    assert.notEqual(now, last, name);
+    last = now;
+  }
+});

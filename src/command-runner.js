@@ -737,19 +737,22 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const walk = (from, names) => {
       for (let dir = from, budget = 4096; budget >= 0 && under(dir, root) && !walked.has(dir); dir = path.dirname(dir)) {
         walked.add(dir);
-        const entries = fs.opendirSync(dir);
+        // A folder this plan has read whole already under another name, in another case or through a link, isn't read
+        // again: its entries are the same, and its files are stamped under this name too.
+        const known = listings.get(folderId(dir));
+        const entries = known ? null : fs.opendirSync(dir);
         // A folder read whole is kept for the names stamped below, so it isn't read again.
         /** @type {fs.Dirent[] | null} */
         let seen = [];
         try {
-          for (let entry; ;) {
+          for (let at = 0, entry; ;) {
             if (budget < 0) { seen = null; break; }
-            if (!(entry = entries.readSync())) break;
+            if (!(entry = known ? known[at++] : /** @type {fs.Dir} */ (entries).readSync())) break;
             seen?.push(entry);
             if (!budget--) listed = false;
             else if (names.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
           }
-        } finally { entries.closeSync(); }
+        } finally { entries?.closeSync(); }
         if (seen && !listings.has(folderId(dir))) listings.set(folderId(dir), (left -= seen.length) >= 0 ? seen : null);
         if (kind === "cargo") {
           optional(path.join(dir, ".cargo", "config.toml"));
