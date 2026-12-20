@@ -1823,3 +1823,85 @@ test("Hardening: a module Python could import in place of another, once added wh
   assert.equal(plan("python", ["script.py"])?.stamp, script?.stamp);
   assert.equal(plan("python", ["-m", "unittest", "tests/test_a.py"])?.stamp, unit?.stamp);
 });
+
+test("Hardening: each protection a weakened copy of the planner kept passing the tests with still holds", t => {
+  const { root, tools, context } = fixture(t, {
+    "gomod/go.mod": "module example.invalid/m\n", "gomod/go.work": "go 1.22\n", "gomod/pkg/a.go": "", "crate/Cargo.toml": "", "app/App.csproj": "",
+    "verify.cjs": "", "check.py": "", "script.ps1": "", "tests/test_a.py": "", "tox.ini": "[pytest]\n",
+  });
+  for (const name of ["go", "cargo", "dotnet", "node", "python", "powershell"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  // A junction with a one-letter name, leading outside: the last ending of a short-flag word.
+  fs.symlinkSync(out, path.join(root, "j"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  const long = "ab::" + "b".repeat(300);
+  /** @type {[string, string[], string, string][]} */
+  const asks = [
+    // N5: go's patterns hold none of "{ } ~ #". N7: -cpu's list is -cpu's alone, not -p's or -parallel's.
+    ["go", ["test", "-run", "a{1}", "./pkg"], "gomod", "N5"], ["go", ["test", "-run", "a~b", "./pkg"], "gomod", "N5"],
+    ["go", ["test", "-skip", "a#b", "./pkg"], "gomod", "N5"], ["go", ["test", "-p", "1,2", "./pkg"], "gomod", "N7"],
+    ["go", ["test", "-parallel", "1,2", "./pkg"], "gomod", "N7"],
+    // N12: a test name is 256 characters at most, before "--" and after it. N13: only --skip takes a test name.
+    ["cargo", ["test", long], "crate", "N12"], ["cargo", ["test", "--", long], "crate", "N12"],
+    ["cargo", ["test", "--", "--color", "ab::c"], "crate", "N13"], ["cargo", ["test", "--", "--format=ab::c"], "crate", "N13"],
+    ["cargo", ["test", "--", "--test-threads", "ab::c"], "crate", "N13"],
+    // N14: name@version names a package, never a path or a URL. P18: --config takes a file. P30: cargo build's "--".
+    ["cargo", ["build", "-p", "x/y@1.0"], "crate", "N14"], ["cargo", ["test", "--package", "pkg:core@1.0"], "crate", "N14"],
+    ["cargo", ["test", "--config", "x"], "crate", "P18"], ["cargo", ["build", "--", "-v"], "crate", "P30"],
+    // N16, N17, N18: a filter as written holds no "%", which MSBuild unescapes, no "$", and no quote, which would end
+    // vstest's. P20: -s names a settings file. P30: dotnet's "--" hands the rest to the test settings.
+    ["dotnet", ["test", "--filter", "Name=%41"], "app", "N16"], ["dotnet", ["test", "--filter", "Name=$(X)"], "app", "N17"],
+    ["dotnet", ["test", "--filter", "Name=\"A B\" C"], "app", "N18"], ["dotnet", ["build", "-s", "x"], "app", "P20"],
+    ["dotnet", ["test", "-s", "x"], "app", "P20"], ["dotnet", ["test", "--", "-c", "Release"], "app", "P30"],
+    // P30: go's "--".
+    ["go", ["test", "--", "./pkg"], "gomod", "P30"],
+    // N26: every ending of a short-flag word is checked, the last one-letter one too.
+    ["node", ["verify.cjs", "-xj"], "", "N26"], ["python", ["check.py", "-vj"], "", "N26"],
+    // P17: pytest's -p loads a plugin, by itself or before a test file it would take as its value.
+    ["python", ["-m", "pytest", "tests/test_a.py", "-p"], "", "P17"], ["python", ["-m", "pytest", "-p", "tests/test_a.py"], "", "P17"],
+    // P24: no PowerShell option but -NoProfile, -NoLogo and -NonInteractive comes before -File.
+    ["powershell", ["-ExecutionPolicy", "Bypass", "-File", "script.ps1"], "", "P24"],
+  ];
+  for (const [program, args, cwd, id] of asks) {
+    const found = plan(program, args, cwd);
+    assert.ok(found, id + ": " + program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, id + ": " + program + " " + args.join(" "));
+  }
+  // The nearest shapes still repeat, so each of those asks for the reason given.
+  /** @type {[string, string[], string][]} */
+  const repeats = [
+    ["go", ["test", "-run", "a1", "./pkg"], "gomod"], ["go", ["test", "-p", "2", "-parallel", "4", "./pkg"], "gomod"],
+    ["cargo", ["test", "ab::" + "b".repeat(200)], "crate"], ["cargo", ["test", "--", "--color", "always", "--skip", "ab::c"], "crate"],
+    ["cargo", ["build", "-p", "core@1.0"], "crate"], ["cargo", ["test", "--jobs", "2"], "crate"], ["cargo", ["build"], "crate"],
+    ["dotnet", ["test", "--filter", "Name=A1"], "app"], ["dotnet", ["build", "-c", "Release"], "app"], ["go", ["test", "./pkg"], "gomod"],
+    ["node", ["verify.cjs", "-xk"]], ["python", ["-m", "pytest", "tests/test_a.py", "-q"]], ["powershell", ["-NoProfile", "-File", "script.ps1"]],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
+  // P11: go.work, beside go.mod, decides which modules build. P13: tox.ini at the top, above the test file's folder,
+  // holds pytest's settings.
+  for (const [program, args, cwd, name] of /** @type {[string, string[], string, string][]} */ ([
+    ["go", ["test", "./pkg"], "gomod", "gomod/go.work"], ["python", ["-m", "pytest", "tests/test_a.py"], "", "tox.ini"],
+  ])) {
+    const before = plan(program, args, cwd);
+    assert.equal(before?.repeatable, true, name);
+    fs.appendFileSync(path.join(root, name), "\n# changed\n");
+    assert.notEqual(plan(program, args, cwd)?.stamp, before.stamp, name);
+  }
+});
+
+test("Hardening: an obj import whose name Solder doesn't take as written makes a dotnet command ask, as MSBuild still imports it", t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />" });
+  placeholder(tools, "dotnet");
+  const plan = () => commandPlan(context, { program: "dotnet", args: ["build"] });
+  assert.equal(plan()?.repeatable, true);
+  // MSBuild's obj\App.csproj.*.targets matches a name with an unseen character in it, which Solder never stamps.
+  for (const name of ["App.csproj.\u200bx.targets", "App.csproj.\u00a0x.props"]) {
+    const file = path.join(root, "obj", name);
+    fs.writeFileSync(file, "<Project />");
+    assert.equal(plan()?.repeatable, false, JSON.stringify(name));
+    fs.rmSync(file);
+  }
+  assert.equal(plan()?.repeatable, true);
+});
