@@ -295,7 +295,7 @@ test("engine: mcp_call beside another call refuses the whole reply before any lo
   await w.engine.ask(w.chat, "Read and look up");
   assert.equal(runs.started, 0, "no look-ahead promise, and no run in its turn");
   assert.deepEqual(w.ran, [], "nothing ran, nothing started ahead");
-  assert.deepEqual(toolResults(w.chat).map((m) => m.content), [TEXTS.notRun, MCP.separate, TEXTS.notRun]);
+  assert.deepEqual(toolResults(w.chat).map((m) => m.content), [MCP.separate, MCP.separate, MCP.separate]);
   assert.equal(w.events.some((e) => e.type === "approval"), false);
 });
 

@@ -1090,8 +1090,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         running++;
       }
     };
-    // mcp_call wasn't alone: nothing in the reply runs (each wrapper is told why).
-    if (mcp?.plan?.separate) skip = TEXTS.notRun;
+    // mcp_call wasn't alone: nothing in the reply runs, and every call in it is told why.
+    if (mcp?.plan?.separate) skip = MCP.separate;
     try {
       for (let index = 0; index < calls.length; index++) {
         const call = calls[index];
@@ -1644,7 +1644,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let decision;
     try {
       this.emit({ type: "approval", kind: "mcp", chat: chat.id, id: card.id, ticket: prepared.ticketId, name, label,
-        server: card.server, tool: card.tool, display: card.display, marks: card.marks });
+        server: card.server, serverName: card.name, url: card.url, tool: card.tool, display: card.display, marks: card.marks });
       if (signal.aborted) onAbort();
       decision = await prepared.decision;
     } finally {

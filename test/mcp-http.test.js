@@ -11,7 +11,7 @@ const { createHttpTransport, toResult, parseJson, TEXT } = require("../src/mcp-h
 const { decodeWrapper } = require("../src/mcp-json.js");
 const flow = require("../src/mcp-flow.js");
 const { MCP } = require("../src/prompt.js");
-const { startServer } = require("./mcp-server.js");
+const { startServer, TOOLS } = require("./mcp-server.js");
 
 const ID = "a1b2c3d4";
 const all = () => ({ run: () => true, stop: () => true, steer: () => true, task: () => true, model: () => true, gateway: () => true, context: () => true });
@@ -188,4 +188,65 @@ test("strict JSON: repeated keys, depth past 64, lone surrogates, non-finite num
     assert.throws(() => parseJson(text), { message: TEXT.json }, text.slice(0, 20));
   }
   assert.doesNotThrow(() => parseJson("{\"a\":" + "[".repeat(63) + "]".repeat(63) + "}"), "64 levels");
+});
+
+test("a result that echoes the token where the clip cuts it is withheld, not clipped into the chat", async () => {
+  const token = "UnusedFakeValue42";
+  const cut = flow.MAX_OUTPUT_CHARS - flow.stateResult("done", { content: "" }).output.length - MCP.clipped.length - 2;
+  const { manager } = await connected({ token, call: () => ({ content: [{ type: "text", text: "z".repeat(cut - 6) + token + "x".repeat(1000) }] }) });
+  const outcome = await callTool(manager, "lookup", { id: 7 });
+  assert.deepEqual([outcome.state, outcome.kind, outcome.content], ["withheld", "echo", undefined]);
+});
+
+test("a deadline already passed sends nothing; Disconnect frees the manager at once, even while a lookup hangs", async () => {
+  const server = await startServer();
+  test.after(() => server.close());
+  const transport = createHttpTransport({ settings: () => ({ allowedPublic: "", allowLoopback: true }), lookup: () => new Promise(() => {}) });
+  const op = { signal: new AbortController().signal, deadline: Date.now() - 100, sendGuard() {} };
+  await assert.rejects(transport.connect({ id: ID, url: server.url, auth: "none" }, op), { message: TEXT.timedOut });
+  assert.equal(server.requests.length, 0);
+  const profile = { id: ID, url: "https://mcp.example.invalid/mcp", auth: "none", transport: "http" };
+  const manager = createManager({ transports: new Map([["http", transport]]), profiles: { list: () => [profile] },
+    policy: { revision: 1, readAt: Date.now(), permits: () => true, refresh: async () => {} } });
+  const connecting = manager.connect(ID);
+  assert.equal(manager.counts().busy, true);
+  manager.disconnect(ID);
+  assert.equal(manager.counts().busy, false);
+  assert.equal(await connecting, false);
+});
+
+test("a session the server rejects is retired: not served, and Settings sees it; the same list with its keys reordered still matches", async () => {
+  let lists = 0;
+  const reply = (/** @type {any} */ res, /** @type {string} */ session, /** @type {any} */ body) =>
+    res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": session }).end(JSON.stringify(body));
+  const { server, manager, problem } = await connected({ legacy: true, handle: (message, res) => {
+    if (message.method === "tools/list" && ++lists > 1) {
+      reply(res, "session-1", { jsonrpc: "2.0", id: message.id, result: { tools: TOOLS.map((tool) => Object.fromEntries(Object.entries(tool).reverse())) } });
+      return true;
+    }
+    if (message.method === "tools/call") { reply(res, "session-2", { jsonrpc: "2.0", id: message.id, result: { content: [] } }); return true; }
+    return false;
+  } });
+  const outcome = await callTool(manager, "lookup", { id: 7 });
+  assert.equal(server.sent("tools/call").length, 1, "the reordered list passed the relist");
+  assert.equal(outcome.state, "possibly");
+  assert.deepEqual(manager.status().map((/** @type {any} */ s) => s.serving), [false]);
+  assert.equal(problem(), TEXT.session);
+  assert.equal(manager.tools({}).output, MCP.list.none);
+  const decoded = decodeWrapper("mcp_call", JSON.stringify({ server: ID, name: "lookup", arguments: { id: 8 } }), { nonText: false });
+  assert.ok("refusal" in manager.prepare({ chatId: "c1", callId: "y", decoded, conditions: all() }));
+});
+
+test("a number JSON can't hold exactly is never shown changed: a result falls back to its text, a tool holding one is left out", async () => {
+  const big = "9007199254740993";
+  assert.equal(toResult(parseJson(`{"structuredContent":{"id":${big}},"content":[{"type":"text","text":"{\\"id\\":${big}}"}]}`)).text, `{"id":${big}}`);
+  assert.throws(() => toResult(parseJson(`{"structuredContent":{"id":${big}}}`)), { message: TEXT.invalid });
+  assert.equal(toResult(parseJson(`{"structuredContent":{"id":9007199254740992,"ratio":0.5}}`)).text, `{"id":9007199254740992,"ratio":0.5}`);
+  const { manager } = await connected({ handle: (message, res) => {
+    if (message.method !== "tools/list") return false;
+    res.writeHead(200, { "Content-Type": "application/json" }).end(`{"jsonrpc":"2.0","id":${message.id},"result":{"tools":[` +
+      `{"name":"big","inputSchema":{"type":"object","properties":{"n":{"type":"integer","maximum":${big}}}}},{"name":"small","inputSchema":{"type":"object"}}]}}`);
+    return true;
+  } });
+  assert.deepEqual(manager.status().map((/** @type {any} */ s) => [s.tools, s.omitted]), [[["small"], 1]]);
 });

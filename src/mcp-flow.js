@@ -319,7 +319,7 @@ function planBatch(calls, { offered, cutOff, damaged, known, unparsable, secrets
     }
     if (cutOff) return { refusal: TEXTS.interrupted };
     if (broken) return { refusal: call.nonText ? MCP.objectForm : MCP.damaged };
-    if (separate) return { refusal: call.name === "mcp_call" ? MCP.separate : TEXTS.notRun };
+    if (separate) return { refusal: MCP.separate };
     if (!decoded.ok) return { refusal: decoded.problem };
     return { decoded };
   });
@@ -397,7 +397,8 @@ function validateResult(raw, secrets = []) {
   if (raw.isError) return { state: "error" };
   if (typeof raw.text !== "string") return { state: "possibly" };
   if (framed(raw.text).length > MAX_OUTPUT_CHARS || /\0/.test(raw.text)) return { state: "withheld", kind: "present" };
-  if (holdsSecret([raw.text], secrets)) return { state: "withheld", kind: "echo" };
+  // A clipped result carries its whole text too: a secret the clip cut in half is found there.
+  if (holdsSecret([raw.text, typeof raw.whole === "string" ? raw.whole : ""], secrets)) return { state: "withheld", kind: "echo" };
   return { state: "done", content: raw.text };
 }
 

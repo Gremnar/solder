@@ -22,6 +22,7 @@ const dns = require("node:dns");
 const { SseParser } = require("./gateway.js");
 const where = require("./mcp-address.js");
 const flow = require("./mcp-flow.js");
+const { canonicalNumber } = require("./mcp-json.js");
 const { MCP } = require("./prompt.js");
 const { version } = require("../package.json");
 
@@ -51,6 +52,7 @@ const TEXT = {
   token: "Enter a valid bearer token without an Authorization prefix.",
   echo: "The MCP server returned credential material. Solder withheld its response.",
   invalid: "The MCP tool returned an invalid result.",
+  session: "The MCP session changed. Connect again.",
 };
 
 class McpError extends Error {}
@@ -59,6 +61,45 @@ class LegacyProbe extends Error {}
 
 const isObject = (/** @type {any} */ value) => !!value && typeof value === "object" && !Array.isArray(value);
 const has = (/** @type {any} */ value, /** @type {string} */ key) => Object.hasOwn(value, key);
+
+/**
+ * A number as JSON.parse gave it, when that isn't the number written (past 2^53, or more digits than a double holds):
+ * it stands in the parsed value, and what holds it is never shown (a tool is left out, a result is refused).
+ */
+const INEXACT = Symbol("inexact");
+
+/** Whether a parsed number is the number its text wrote. @param {unknown} source @param {number} item */
+function exact(source, item) {
+  const written = canonicalNumber(String(source)), held = canonicalNumber(JSON.stringify(item));
+  return !!written && !!held && written.sign === held.sign && written.digits === held.digits && written.exponent === held.exponent;
+}
+
+/** Whether a parsed value holds a number that isn't the one written. @param {unknown} value */
+function inexact(value) {
+  let found = false;
+  JSON.stringify(value, (_key, item) => { if (item === INEXACT) found = true; return item; });
+  return found;
+}
+
+/**
+ * A wait bounded by a deadline and a stop, whichever comes first (an expired deadline ends it at once).
+ * @template T @param {Promise<T>} promise @param {AbortSignal} signal @param {number} deadline @returns {Promise<T>}
+ */
+function bounded(promise, signal, deadline) {
+  return new Promise((resolve, reject) => {
+    const end = (/** @type {any} */ error, /** @type {any} */ value) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      if (error) reject(error); else resolve(value);
+    };
+    const stop = () => end(new McpError(TEXT.stopped));
+    const timer = setTimeout(() => end(new McpError(TEXT.timedOut)), Math.max(0, deadline - Date.now()));
+    if (signal.aborted) return stop();
+    if (Date.now() >= deadline) return end(new McpError(TEXT.timedOut));
+    signal.addEventListener("abort", stop, { once: true });
+    promise.then((value) => end(null, value), (error) => end(error));
+  });
+}
 
 /** Every address a name has, as the system resolver gives them. @param {string} host */
 async function lookupAll(host) {
@@ -79,7 +120,7 @@ function trusted() {
 
 /**
  * Strict JSON: at most 4 MiB, 64 levels and 250,000 structural tokens, no repeated key in an object, no lone surrogate,
- * finite numbers, an object at the top. @param {Buffer | string} input @returns {any}
+ * finite numbers, an object at the top. A number JSON can't hold exactly is INEXACT. @param {Buffer | string} input @returns {any}
  */
 function parseJson(input) {
   try {
@@ -107,9 +148,9 @@ function parseJson(input) {
       if (token === "{" || token === "[") { if (stack.push(token === "{" ? new Set() : null) > 64) throw new Error(); }
       else if (token !== ",") stack.pop();
     }
-    const value = JSON.parse(text, (key, item) => {
+    const value = JSON.parse(text, (key, item, /** @type {any} */ context) => {
       if (/\p{Cs}/u.test(key) || (typeof item === "string" && /\p{Cs}/u.test(item)) || (typeof item === "number" && !Number.isFinite(item))) throw new Error();
-      return item;
+      return typeof item === "number" && !exact(context?.source, item) ? INEXACT : item;
     });
     if (!isObject(value)) throw new Error();
     return value;
@@ -216,16 +257,21 @@ function toResult(value) {
   if (value.isError === true) return { kind: "result", isError: true, text: "" };
   let text;
   const notes = [];
-  if (value.structuredContent !== undefined && value.structuredContent !== null) {
-    if (typeof value.structuredContent !== "object") throw new McpError(TEXT.invalid);
-    text = JSON.stringify(value.structuredContent);
+  const structured = value.structuredContent ?? null;
+  // Structured content holding a number JSON can't keep exactly gives way to the text blocks: never a changed number.
+  const exactText = structured !== null && inexact(structured) && Array.isArray(value.content) && value.content.length > 0;
+  if (structured !== null && !exactText) {
+    if (typeof structured !== "object" || inexact(structured)) throw new McpError(TEXT.invalid);
+    text = JSON.stringify(structured);
   } else {
     const blocks = value.content || [];
     const parts = blocks.filter((/** @type {any} */ b) => isObject(b) && b.type === "text" && typeof b.text === "string").map((/** @type {any} */ b) => b.text);
     if (parts.length !== blocks.length) notes.push(MCP.nonText);
     text = parts.join("\n").replace(/\0/g, "\\u0000");
   }
-  return { kind: "result", isError: false, text: clip([...notes, text].join("\n")) };
+  // Clipped, the whole text goes along too: the echo check reads it, so a secret cut in half is still found.
+  const whole = [...notes, text].join("\n"), shown = clip(whole);
+  return shown === whole ? { kind: "result", isError: false, text: shown } : { kind: "result", isError: false, text: shown, whole };
 }
 
 /** Text that fits in one result with Solder's framing, with the clip note when it didn't. @param {string} text */
@@ -292,9 +338,8 @@ function readEvents(res, id, probe) {
         if (value !== null) settle(null, value);
       } catch (error) { settle(error); }
     });
-    res.on("end", () => {
-      try { const value = take(parser.end()); settle(value === null ? new McpError(TEXT.stream) : null, value); } catch (error) { settle(error); }
-    });
+    // An event counts once its blank line arrived (push gives it then): a stream that ends first ended early.
+    res.on("end", () => settle(new McpError(TEXT.stream)));
     res.on("error", (error) => settle(error));
   });
 }
@@ -317,6 +362,17 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
   /** @type {Map<string, string>} what went wrong with each server's last Connect or list, for Settings */
   const problems = new Map();
 
+  /**
+   * A session the server rejected (the credential, or its session ID lost or changed): never used again. The manager
+   * sees a new generation, so it stops serving, and Settings offers Reconnect. @param {any} session @param {string} text
+   */
+  function retire(session, text) {
+    session.generation = null;
+    session.closed = true;
+    problems.set(session.server, text);
+    return new McpError(text);
+  }
+
   /** @param {string} server @param {any} error */
   function note(server, error) {
     const shown = plain(error);
@@ -335,10 +391,12 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
     if (session.closed) throw new McpError("Connect this MCP server first.");
     const { allowedPublic, allowLoopback } = settings();
     const target = where.checkUrl(session.url, { allowHttp: allowLoopback === true });
-    op.sendGuard();
-    const peer = await where.resolve(target, where.listOrNone(allowedPublic), lookup);
-    op.sendGuard();
     const signal = AbortSignal.any([op.signal, session.stop.signal]);
+    op.sendGuard();
+    // The lookup is inside the operation's deadline and stops with it.
+    const peer = await bounded(where.resolve(target, where.listOrNone(allowedPublic), lookup), signal, op.deadline);
+    op.sendGuard();
+    if (Date.now() >= op.deadline) throw new McpError(TEXT.timedOut);
     return new Promise((resolve, reject) => {
       /** @type {net.Socket[]} */
       const sockets = [];
@@ -361,6 +419,7 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
       const send = (socket) => {
         try {
           op.sendGuard();
+          if (Date.now() >= op.deadline) throw new McpError(TEXT.timedOut); // checked here, just before any byte
           const req = new http.ClientRequest({ method: "POST", path: target.path, setHost: false, createConnection: () => socket,
             headers: { Host: target.authority, Connection: "close", ...message.headers, "Content-Length": String(Buffer.byteLength(message.text)) } });
           req.on("error", fail);
@@ -415,7 +474,8 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
     const probe = method === "server/discover";
     return exchange(session, op, { text, headers, call: !!call }, async (res) => {
       const status = res.statusCode;
-      if (status === 401 || status === 403) throw new McpError(TEXT.auth);
+      if (status === 401 || status === 403) throw retire(session, TEXT.auth);
+      if (status === 404 && session.sessionId) throw retire(session, TEXT.session);
       if (status !== (id === null ? 202 : 200)) {
         if (probe && (status === 400 || status === 404 || status === 405)) {
           // Some 2025 servers reject anything before initialize, with an empty or non-JSON error.
@@ -432,7 +492,7 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
         if (ids.length) {
           if (ids.length !== 1 || !/^[!-~]{1,512}$/.test(ids[0])) throw new McpError("Invalid MCP session ID.");
           if (method === "initialize") { session.sessionId = ids[0]; session.secrets.push(ids[0]); }
-          else if (ids[0] !== session.sessionId) throw new McpError("The MCP session changed. Connect again.");
+          else if (ids[0] !== session.sessionId) throw retire(session, TEXT.session);
         }
       }
       if (id === null) { res.resume(); return null; }
@@ -479,7 +539,10 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
       } catch (error) { throw note(profile.id, error); }
     },
 
-    /** The tool list, all pages: tools with a name too long are left out and counted. @param {any} session @param {any} op */
+    /**
+     * The tool list, all pages. A tool with a name too long, a description that isn't text or a number JSON can't hold
+     * exactly is left out and counted. @param {any} session @param {any} op
+     */
     async list(session, op) {
       try {
         const tools = [], names = new Set(), cursors = new Set(), headers = new Map();
@@ -493,7 +556,7 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
           for (const item of result.tools) {
             if (!isObject(item) || !isObject(item.inputSchema) || typeof item.name !== "string" || names.has(item.name)) throw new McpError(TEXT.catalog);
             names.add(item.name);
-            if (item.name.length < 1 || item.name.length > 128) continue;
+            if (item.name.length < 1 || item.name.length > 128 || (has(item, "description") && typeof item.description !== "string") || inexact(item)) continue;
             let specs = [];
             if (session.protocol === MODERN) { try { specs = headerSpecs(item.inputSchema); } catch { continue; } }
             headers.set(item.name, specs);
@@ -533,4 +596,4 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
   };
 }
 
-module.exports = { createHttpTransport, lookupAll, parseJson, toResult, headerSpecs, callHeaders, MODERN, LEGACY, TEXT };
+module.exports = { createHttpTransport, lookupAll, bounded, parseJson, toResult, headerSpecs, callHeaders, MODERN, LEGACY, TEXT };

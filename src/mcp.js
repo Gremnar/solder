@@ -26,10 +26,14 @@
  *
  * The manager's methods:
  *   capable(), offered({eligible}) -> 0 | 2, secrets() -> string[] (every connected session's session.secrets).
- *   connect(server, {signal}) -> boolean. Holds the window's one network slot, which names its server. It closes the
+ *   status() -> [{server, url, auth, serving, tools, omitted}]: each server with a session, the profile it connected
+ *     with, whether it still serves, and the tool list it accepted (the one mcp_tools gives).
+ *   connect(server, {signal}) -> boolean. Holds the window's one network slot, which names its server. Before each
+ *     request the profile must still be listed and permitted with the identity it started with. It closes the
  *     session on any failure after it opened: a failed list, a stop, or a profile whose identity changed during the
  *     connect. It closes a session it replaces, then revalidate()s. A list JSON can't write is kept, but gets no card.
- *   disconnect(server): retires that server's tickets (changed), cancels a Connect pending for it, closes the session.
+ *   disconnect(server): retires that server's tickets (changed), cancels a Connect pending for it (the slot is free at
+ *     once), closes the session.
  *   revalidate() -> count: retires every waiting or approved ticket whose policy revision, profile identity, session
  *     instance and generation, or tool list changed. A waiting decision resolves {choice: "withdrawn", reason: "changed"}
  *     at once. Runs from connect, from decide, and from policy.onChange and profiles.onChange when given.
@@ -47,7 +51,9 @@
  *
  * Transport (stage 2 provides HTTP; test/mcp-fake.js is the reference):
  *   connect(profile, op) -> session. The session carries generation (compared by identity, so a reconnect is a new
- *     session even with the same number) and secrets (string[]: a call or a result that holds one is withheld).
+ *     session even with the same number; a transport changes it when the server rejects the session) and secrets
+ *     (string[]: a call or a result that holds one is withheld). A tool list that changes at a call's relist drops the
+ *     session too: it's closed and stays, not serving, until Reconnect or Disconnect.
  *   list(session, op) -> {tools: [{name, ...}]}. Tools with an invalid name are left out; at most 1,024.
  *   call(session, tool, body, callOp) -> {kind: "result", isError: boolean, text: string} | {kind: "rpc-error"}.
  *     body is the exact canonical text the card showed. callOp has signal, deadline and sendGuard() (G2), plus
@@ -69,8 +75,9 @@
  *
  * How the HTTP stage meets it (src/mcp-panel.js), lean as decided: profiles.list() reads the user settings as they are
  * now; IDs are random, so not reused after Forget and Add. Every change the window sees (settings, policy) bumps the
- * revision and calls revalidate(), disconnecting servers no longer allowed or changed. readAt is the moment it's asked
- * (no separate fresh read). Disconnect and Forget call disconnect(server).
+ * revision and calls revalidate(), disconnecting servers no longer allowed or changed and cancelling a Connect under
+ * way for them. readAt is the moment it's asked (no separate fresh read). Disconnect, Cancel and Forget call
+ * disconnect(server). Settings shows status().
  */
 const crypto = require("node:crypto");
 const { MCP } = require("./prompt.js");
@@ -91,7 +98,7 @@ const NO_POLICY = Object.freeze({ revision: 0, readAt: 0, permits: () => false, 
  * A connected server, as Connect left it: the profile's identity when it connected (frozen), the session instance and
  * its generation then, and its tool list.
  * @typedef {{server: string, identity: string, profile: Readonly<any>, transport: any, session: any, generation: unknown,
- *   catalogue: {tools: Map<string, any>, fingerprint: string, omitted: number}}} Entry
+ *   catalogue: {tools: Map<string, any>, fingerprint: string, omitted: number}, lost?: boolean}} Entry
  */
 
 /**
@@ -126,8 +133,11 @@ function catalogueOf(listing) {
     tools.set(tool.name, tool);
   }
   const listed = [...tools.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  // Keys in order at every depth: the same list with its keys in another order is the same list.
+  const ordered = (/** @type {any} */ value) => Array.isArray(value) ? value.map(ordered)
+    : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, ordered(value[key])])) : value;
   let fingerprint;
-  try { fingerprint = crypto.createHash("sha256").update(JSON.stringify(listed)).digest("hex"); }
+  try { fingerprint = crypto.createHash("sha256").update(JSON.stringify(ordered(listed))).digest("hex"); }
   catch { fingerprint = ""; }
   const omitted = (Number.isSafeInteger(listing?.omitted) && listing.omitted > 0 ? listing.omitted : 0) + given.length - tools.size;
   return { tools, fingerprint, omitted };
@@ -171,7 +181,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
    * Whether a connected server can still serve: its profile listed and permitted now with the identity it connected
    * with, and its session's generation as it was then. @param {Entry} entry
    */
-  const serving = (entry) => !!entry.identity && identityOf(profileNow(entry.server)) === entry.identity && entry.session?.generation === entry.generation;
+  const serving = (entry) => !entry.lost && !!entry.identity && identityOf(profileNow(entry.server)) === entry.identity && entry.session?.generation === entry.generation;
 
   /** Close a session; a transport that throws has closed it either way. @param {any} transport @param {any} session */
   function closeQuietly(transport, session) {
@@ -203,6 +213,12 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       return permitted().length ? 2 : 0;
     },
 
+    /** For Settings: each server with a session, what it connected to, whether it still serves, and its accepted tool list. */
+    status() {
+      return [...sessions.values()].map((entry) => ({ server: entry.server, url: entry.profile.url, auth: entry.profile.auth, serving: serving(entry),
+        tools: [...entry.catalogue.tools.keys()], omitted: entry.catalogue.omitted }));
+    },
+
     /** Known secret values held in this window (tokens, session IDs), for the check before a batch is saved. */
     secrets() {
       return [...sessions.values()].flatMap((entry) => Array.isArray(entry.session?.secrets) ? entry.session.secrets.filter((s) => typeof s === "string" && s) : []);
@@ -221,8 +237,9 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       /** @type {{controller: AbortController, kind: "connect", server: string}} */
       const held = { controller, kind: "connect", server };
       slot = held;
+      // Before each request: not stopped, and the profile still listed and permitted as it was when Connect began.
       const op = { signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, deadline: clock() + 45_000,
-        sendGuard() { if (op.signal.aborted || disposed) throw new flow.Unsent("stopped"); } };
+        sendGuard() { if (op.signal.aborted || disposed || identityOf(profileNow(server)) !== identity) throw new flow.Unsent("stopped"); } };
       const transport = transports.get(profile.transport);
       /** @type {any} */
       let session = null;
@@ -255,7 +272,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
     disconnect(server) {
       const entry = sessions.get(server);
       for (const ticket of tickets.values()) if (ticket.server === server) retire(ticket, "changed");
-      if (slot?.kind === "connect" && slot.server === server) slot.controller.abort();
+      if (slot?.kind === "connect" && slot.server === server) { slot.controller.abort(); slot = null; }
       if (!entry) return;
       sessions.delete(server);
       closeQuietly(entry.transport, entry.session);
@@ -327,7 +344,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
      * another approval and G0 holding. Returns the ticket's ID, the card (a random ID of its own), the decision to
      * wait for and the owner's token, which execute requires (a ticket's ID alone runs nothing), or a refusal.
      * @param {{chatId: string, callId: string, decoded: any, conditions: Record<string, () => unknown>}} request
-     * @returns {{ticketId: string, card: {id: string, server: string, tool: string, display: string, marks: any[]}, decision: Promise<{choice: string, reason?: string}>, token: object} | {refusal: string}}
+     * @returns {{ticketId: string, card: {id: string, server: string, name: string, url: string, tool: string, display: string, marks: any[]}, decision: Promise<{choice: string, reason?: string}>, token: object} | {refusal: string}}
      */
     prepare({ chatId, callId, decoded, conditions }) {
       if (!capable()) return { refusal: MCP.unavailable };
@@ -354,7 +371,8 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       const decision = new Promise((resolve) => { ticket.resolve = resolve; });
       ticket.timer = timers.set(() => retire(ticket, "expired"), TICKET_MS);
       tickets.set(ticket.id, ticket);
-      return { ticketId: ticket.id, card: { id: ticket.cardId, server, tool: name, display: ticket.display, marks: decoded.display.marks }, decision, token: ticket.token };
+      return { ticketId: ticket.id, card: { id: ticket.cardId, server, name: String(entry.profile.name ?? ""), url: String(entry.profile.url ?? ""), tool: name,
+        display: ticket.display, marks: decoded.display.marks }, decision, token: ticket.token };
     },
 
     /**
@@ -428,7 +446,11 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
           refreshPolicy: async () => { if (clock() - policy.readAt > POLICY_STALE_MS) await policy.refresh(); },
           relist: async (op) => {
             const listed = catalogueOf(await entry.transport.list(entry.session, op));
-            return listed.fingerprint === ticket.catalogue && listed.fingerprint === entry.catalogue.fingerprint;
+            if (listed.fingerprint === ticket.catalogue && listed.fingerprint === entry.catalogue.fingerprint) return true;
+            // The tools changed under a connected server: its session is dropped, as Alloy drops it (Settings: Reconnect).
+            entry.lost = true;
+            closeQuietly(entry.transport, entry.session);
+            return false;
           },
           saveMarker: owner.saveMarker,
           transport: entry.transport,
@@ -472,7 +494,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       profile: () => !!ticket.identity && ticket.identity === ticket.entry.identity && identityOf(profileNow(ticket.server)) === ticket.identity,
       session: () => {
         const entry = sessions.get(ticket.server);
-        return !!entry && entry === ticket.entry && entry.session === ticket.session && entry.session?.generation === ticket.sessionGeneration;
+        return !!entry && !entry.lost && entry === ticket.entry && entry.session === ticket.session && entry.session?.generation === ticket.sessionGeneration;
       },
       ticket: () => ticket.state === "running" && !ticket.withdrawn,
       catalogue: () => !!ticket.catalogue && sessions.get(ticket.server)?.catalogue.fingerprint === ticket.catalogue,

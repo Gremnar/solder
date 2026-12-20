@@ -218,7 +218,7 @@ test("flow: a damaged reply, or any call with object arguments, an unknown name 
 test("flow: mcp_call with any other call refuses the whole reply", () => {
   const out = /** @type {any} */ (plan([reply("read_file", { path: "a" }), reply("mcp_call", { server: "s", name: "t", arguments: {} }), reply("mcp_tools", {})]));
   assert.equal(out.separate, true);
-  assert.deepEqual(out.steps, [null, { refusal: MCP.separate }, { refusal: TEXTS.notRun }]);
+  assert.deepEqual(out.steps, [null, { refusal: MCP.separate }, { refusal: MCP.separate }]);
   const two = /** @type {any} */ (plan([reply("mcp_call", { server: "s", name: "t", arguments: {} }), reply("mcp_call", { server: "s", name: "u", arguments: {} })]));
   assert.equal(two.separate, true);
   assert.deepEqual(two.steps, [{ refusal: MCP.separate }, { refusal: MCP.separate }]);

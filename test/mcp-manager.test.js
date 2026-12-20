@@ -82,7 +82,7 @@ test("manager: a card needs a connected, permitted server, a listed tool and roo
   assert.match(card.ticketId, /^[0-9a-f]{32}$/);
   assert.match(card.card.id, /^[0-9a-f]{32}$/);
   assert.notEqual(card.card.id, card.ticketId);
-  assert.deepEqual({ ...card.card, id: "" }, { id: "", server: "s", tool: "lookup", display: "{}", marks: [] }, "the card shows the arguments; server and tool apart");
+  assert.deepEqual({ ...card.card, id: "" }, { id: "", server: "s", name: "", url: "", tool: "lookup", display: "{}", marks: [] }, "the card shows the arguments; server, its name and URL, and tool apart");
   const failing = f.manager.prepare({ chatId: "c1", callId: "y", decoded: decoded(), conditions: { ...all(), steer: () => false } });
   assert.deepEqual(failing, { refusal: MCP.unsent(MCP.reasons.steered) });
   for (let n = 1; n < MAX_TICKETS; n++) assert.ok("ticketId" in prepare(f.manager));
