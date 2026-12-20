@@ -9,6 +9,73 @@
  *
  * No vscode here: tested under plain node.
  */
+
+/*
+ * ---------------------------------------------------------------- the interface as built (plan B3.10)
+ * What stage 1b and stage 2 can rely on. Nothing here is offered until a transport is registered.
+ *
+ * createManager({transports, profiles, policy, clock, random, timers}):
+ *   transports  Map of transport name -> Transport (below). Empty in stage 1: capable() is false, offered() is 0,
+ *               prepare() refuses with MCP.unavailable and connect() is false.
+ *   profiles    {list(): profile[], onChange?(listener)}. A profile is a plain object with id and transport; its
+ *               identity (identityOf) is id, transport, url, auth, issuer, clientId, scopes and generation. Name and
+ *               history are left out, so updating them changes nothing.
+ *   policy      {revision: number, readAt: number, permits(profile): boolean, refresh(): Promise<void>, onChange?(listener)}.
+ *               A card holds its revision; a call needs the same revision and a read no older than 60 s (read again
+ *               first when older than 30 s).
+ *   clock, random(bytes), timers {set, clear}: injectable for tests.
+ *
+ * The manager's methods:
+ *   capable(), offered({eligible}) -> 0 | 2, secrets() -> string[] (every connected session's session.secrets).
+ *   connect(server, {signal}) -> boolean. Holds the window's one network slot, which names its server. It closes the
+ *     session on any failure after it opened: a failed list, a stop, or a profile whose identity changed during the
+ *     connect. It closes a session it replaces, then revalidate()s. A list JSON can't write is kept, but gets no card.
+ *   disconnect(server): retires that server's tickets (changed), cancels a Connect pending for it, closes the session.
+ *   revalidate() -> count: retires every waiting or approved ticket whose policy revision, profile identity, session
+ *     instance and generation, or tool list changed. A waiting decision resolves {choice: "withdrawn", reason: "changed"}
+ *     at once. Runs from connect, from decide, and from policy.onChange and profiles.onChange when given.
+ *   tools(args): stage 1 answers MCP.unavailable.
+ *   prepare({chatId, callId, decoded, conditions}) -> {ticketId, card, decision, token} | {refusal}.
+ *     decoded is mcp-json's decodeWrapper result; conditions are the engine's half of the guard. The ticket binds the
+ *     entry, the session instance, the profile identity, the session generation, the policy revision and the catalogue
+ *     fingerprint ("" is refused). token is a frozen object that execute requires.
+ *   decide(ticketId, "run" | "skip", {cardId, chatOnScreen: true}) -> boolean. Only the card's own ID, on screen,
+ *     before the hour is up, while stillBound.
+ *   withdraw({chatId} | {server} | "all", reason) -> count.
+ *   execute(ticketId, {token, signal, conditions, saveMarker}) -> {state, reason?, kind?, content?, marked, attemptKey}.
+ *     It never throws. A foreign token gets unsent "changed" with attemptKey "", and the ticket is left alone.
+ *   dispose(), counts().
+ *
+ * Transport (stage 2 provides HTTP; test/mcp-fake.js is the reference):
+ *   connect(profile, op) -> session. The session carries generation (compared by identity, so a reconnect is a new
+ *     session even with the same number) and secrets (string[]: a call or a result that holds one is withheld).
+ *   list(session, op) -> {tools: [{name, ...}]}. Tools with an invalid name are left out; at most 1,024.
+ *   call(session, tool, body, callOp) -> {kind: "result", isError: boolean, text: string} | {kind: "rpc-error"}.
+ *     body is the exact canonical text the card showed. callOp has signal, deadline and sendGuard() (G2), plus
+ *     finalGuard() (G3) and handedOff(). handedOff() runs G3 itself and throws Unsent, before it marks the handoff.
+ *     The transport calls handedOff() synchronously just before the first byte goes out. A throw before it is
+ *     unsent; a throw after it, or an answer without it, is possibly sent.
+ *   close(session): may throw; the session counts as closed either way.
+ *   op (connect and list) has signal, deadline and sendGuard().
+ *
+ * The engine's side (host.mcp, built by the panel's mcpHooks): secrets, tools, prepare, execute and withdraw as above.
+ *   context(chat) is store.approvedContextOf: every message hashed, the task marker's MCP record without the attempts
+ *     in state sending or unsent.
+ *   atContext(chat, hash) checks memory and the file.
+ *   saveExpecting(chat, expected) -> {contextHash}: rechecks memory and file under the lock, and the hash describes
+ *     the snapshot written. Throws ContextChanged. The engine compares that hash with the approved one and never adopts
+ *     a different one.
+ *   Recovery after a restart is mcp-flow's recoverMcpCall. An unreadable record is "possibly": not retried, MCP closed
+ *     for the task.
+ *
+ * What stage 1b must add before a transport is registered:
+ *   - the live profile check: profiles.list() reads the saved profiles as they are now (the file's stat compared on
+ *     every list), with an immutable identity per profile, and no ID reused after Forget and Add;
+ *   - profiles.onChange and policy.onChange, or a call to revalidate() on every change it sees;
+ *   - policy.refresh() that honours the 5-second limit, bumps revision whenever what's permitted changes, and sets
+ *     readAt to the time the applied read happened;
+ *   - Revoke and Forget call disconnect(server).
+ */
 const crypto = require("node:crypto");
 const { MCP } = require("./prompt.js");
 const flow = require("./mcp-flow.js");
