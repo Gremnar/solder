@@ -839,8 +839,14 @@
     const form = f
       ? `<div class="mcp-form">` + label("Name", "mcpName") + `<input class="field" id="sf-mcpName" maxlength="80" spellcheck="false" value="${escape(f.name)}">` +
         label("URL", "mcpUrl") + `<input class="field" id="sf-mcpUrl" type="url" spellcheck="false" placeholder="https://mcp.example.invalid/mcp" value="${escape(f.url)}">` +
-        label("Sign-in", "mcpAuth") + `<select class="field" id="sf-mcpAuth"><option value="none"${f.auth === "bearer" ? "" : " selected"}>None</option>` +
-        `<option value="bearer"${f.auth === "bearer" ? " selected" : ""}>Bearer token: asked at each Connect, never saved</option></select>` +
+        label("Sign-in", "mcpAuth") + `<select class="field" id="sf-mcpAuth"><option value="none"${f.auth === "bearer" || f.auth === "oauth" ? "" : " selected"}>None</option>` +
+        `<option value="bearer"${f.auth === "bearer" ? " selected" : ""}>Bearer token: asked at each Connect, never saved</option>` +
+        `<option value="oauth"${f.auth === "oauth" ? " selected" : ""}>Sign in with browser</option></select>` +
+        `<div id="mcp-oauth"${f.auth === "oauth" ? "" : " hidden"}>` + label("Trusted issuer", "mcpIssuer") +
+        `<input class="field" id="sf-mcpIssuer" type="url" spellcheck="false" placeholder="https://login.example.invalid/tenant" value="${escape(f.issuer || "")}">` +
+        label("Client ID (optional)", "mcpClientId") + `<input class="field" id="sf-mcpClientId" spellcheck="false" value="${escape(f.clientId || "")}">` +
+        label("Scopes (optional)", "mcpScope") + `<input class="field" id="sf-mcpScope" spellcheck="false" value="${escape(f.scope || "")}">` +
+        `<div class="hint">Enter the exact issuer your administrator gives you. With no client ID, Connect registers Solder at the issuer once and keeps its public ID and port with this server. Sign-in lasts until you disconnect or close the window.</div></div>` +
         `<div class="actions-row"><button class="link-button primary" data-sact="mcpSave">Save server</button> <button class="link-button" data-sact="mcpCancel">Cancel</button></div></div>`
       : `<div class="actions-row"><button class="link-button" data-sact="mcpAdd">Add server…</button></div>`;
     const loopback = m.allowLoopback ? "on" : "off";
@@ -862,7 +868,7 @@
       const state = x.state === "connected" ? `Connected · ${x.tools} tool${x.tools === 1 ? "" : "s"}${x.omitted ? `, ${x.omitted} omitted` : ""}`
         : x.state === "connecting" ? "Connecting…" : "Disconnected";
       return `<div class="mcp-server"><div class="mcp-head"><b>${escape(x.name)}</b><span class="status-pill${x.state === "connecting" ? " busy" : ""}">${state}</span></div>` +
-        `<div class="hint" dir="ltr">${escape(x.url)}${x.auth === "bearer" ? " · bearer token" : ""}</div>` +
+        `<div class="hint" dir="ltr">${escape(x.url)}${x.auth === "bearer" ? " · bearer token" : x.auth === "oauth" ? " · browser sign-in" : ""}</div>` +
         (x.problem ? `<div class="settings-notice bad">${escape(x.problem)}</div>` : "") +
         (x.names.length ? `<details><summary>Tools</summary><div class="hint">${x.names.map(escape).join(", ")}</div></details>` : "") +
         `<div class="actions-row">` + (x.state === "connected" ? `<button class="link-button" data-sact="mcpDisconnect" data-name="${id}">Disconnect</button>`
@@ -2584,6 +2590,7 @@
   // The project's name saves when you leave the field (or press Enter); Enter and Escape work the new skill form.
   transcript.addEventListener("change", (event) => {
     const el = /** @type {HTMLInputElement} */ (event.target);
+    if (el.id === "sf-mcpAuth") { const fields = $("mcp-oauth"); if (fields) fields.hidden = el.value !== "oauth"; }
     if (state?.projects && el.dataset?.pname !== undefined && el.value.trim() !== state.projects.page?.name) vscode.postMessage({ type: "projectRename", path: el.dataset.pname, name: el.value });
   });
   transcript.addEventListener("keydown", (event) => {
@@ -3461,7 +3468,8 @@
       } else if (d.sact.startsWith("mcp")) {
         const value = (/** @type {string} */ id) => /** @type {HTMLInputElement | null} */ (document.getElementById(id))?.value ?? "";
         vscode.postMessage({ type: "settingsScreen", action: "mcp", op: d.sact, id: d.name ?? "", value: d.name ?? "",
-          name: value("sf-mcpName"), url: value("sf-mcpUrl"), auth: value("sf-mcpAuth"), addresses: value("sf-mcpAddresses") });
+          name: value("sf-mcpName"), url: value("sf-mcpUrl"), auth: value("sf-mcpAuth"), issuer: value("sf-mcpIssuer"), clientId: value("sf-mcpClientId"),
+          scope: value("sf-mcpScope"), addresses: value("sf-mcpAddresses") });
       } else vscode.postMessage({ type: "settingsScreen", action: d.sact, index: d.index !== undefined ? Number(d.index) : undefined, name: d.name });
     } else if (d.sfield) vscode.postMessage({ type: "settingsScreen", action: "set", field: d.sfield, value: d.value });
     else if (d.setup) {

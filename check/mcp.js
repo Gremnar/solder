@@ -3,9 +3,11 @@
 // One of Solder's checks inside a real VS Code: run with `node check/run.js mcp` (see check/README.md).
 // Settings > MCP's actions as VS Code saves them, a connection to the small loopback test server from inside the
 // extension host (whose http and https VS Code patches for its proxy), and MCP turned off by VS Code's chat.mcp.access
-// setting and by Solder's AllowMcp policy (applied as if read; no registry key is written).
+// setting and by Solder's AllowMcp policy (applied as if read; no registry key is written). Browser sign-in against the
+// test server's fake issuer, with VS Code's openExternal stubbed: no browser opens, and the stub answers the callback.
 const vscode = require("vscode");
 const fs = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
 const T = process.env.SOLDER_CHECK_DIR || path.join(require("node:os").tmpdir(), "solder-check");
 const LOG = path.join(T, "mcp.log");
@@ -31,6 +33,7 @@ async function main() {
   const own = require("node:module").createRequire(path.join(repo, "src", "panel.js"))("vscode");
   const solder = () => vscode.workspace.getConfiguration("solder");
   const server = await startServer();
+  const issuing = await startServer({ issuer: {} });
   const mcp = createMcp();
   const view = { mcpForm: null };
   const notes = [];
@@ -87,9 +90,32 @@ async function main() {
     own.window.showWarningMessage = async () => "Forget";
     try { await mcp.action({ op: "mcpForget", id }, view, note); } finally { own.window.showWarningMessage = ask; }
     check("Forget removes the server from user settings", (solder().get("mcpServers") || []).length === 0);
+
+    // ---- Sign in with browser: saved with its issuer, then Connect registers, signs in through the stubbed opener and connects
+    await mcp.action({ op: "mcpAdd" }, view, note);
+    await mcp.action({ op: "mcpSave", name: "Signed", url: issuing.url, auth: "oauth", issuer: issuing.issuerUrl, clientId: "", scope: "" }, view, note);
+    const signed = (solder().get("mcpServers") || [])[0] || {};
+    check("Sign in with browser saves its issuer and blank client ID, contacting nothing", signed.auth === "oauth" && signed.issuer === issuing.issuerUrl
+      && signed.clientId === "" && issuing.requests.length === 0 && issuing.issuer.registrations.length === 0, signed);
+    await mcp.action({ op: "mcpAdd" }, view, note);
+    await mcp.action({ op: "mcpSave", name: "Bad", url: issuing.url, auth: "oauth", issuer: "http://id.example.invalid/" }, view, note);
+    check("... an issuer that isn't HTTPS is refused", last().kind === "bad" && /HTTPS identity provider/.test(last().text) && (solder().get("mcpServers") || []).length === 1, last());
+    const opener = own.env.openExternal;
+    let handed = "";
+    // As VS Code's opener hands a Uri to the system: its unencoded text, through encodeURI.
+    const stub = async (uri) => { handed = encodeURI(uri.toString(true)); http.get(issuing.answer(handed), (res) => res.resume()).on("error", () => {}); return true; };
+    own.env.openExternal = stub;
+    if (own.env.openExternal !== stub) check("the browser opener can be stubbed (Connect skipped: no browser may open)", false);
+    else {
+      try { await mcp.action({ op: "mcpConnect", id: signed.id }, view, note); } finally { own.env.openExternal = opener; }
+      const registration = ((solder().get("mcpServers") || [])[0] || {}).registration || {};
+      check("Connect registers Solder, signs in through VS Code's opener and lists the tools", state().state === "connected" && state().tools === 2
+        && registration.clientId === "client-1" && handed.includes(`redirect_uri=http://127.0.0.1:${registration.port}/callback`), { state: state(), note: last(), registration, handed });
+    }
   } finally {
     mcp.dispose();
     await server.close();
+    await issuing.close();
     for (const key of ["mcpServers", "mcpAllowLoopback", "readOnly"]) await solder().update(key, undefined, vscode.ConfigurationTarget.Global);
   }
 }
