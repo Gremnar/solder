@@ -138,6 +138,26 @@ function finishAttempt(chat, key, state, reason) {
   return true;
 }
 
+/**
+ * The task's record as it is now, to put back when what changed it couldn't be saved: a marker that wasn't written
+ * (before a durable marker there's no attempt, only the result: plan B3.8), an outcome or a Skip whose save failed.
+ * Records are copy-on-write, so the object kept is the one that was there. @param {any} chat
+ * @returns {{marker: any, had: boolean, record: any}}
+ */
+function recordSnapshot(chat) {
+  const { marker } = recordOf(chat);
+  return { marker, had: !!marker?.meta && typeof marker.meta === "object" && Object.hasOwn(marker.meta, "mcp"), record: marker?.meta?.mcp };
+}
+
+/** Put a task's record back as recordSnapshot found it (a meta that held only the record goes too). @param {{marker: any, had: boolean, record: any}} snapshot */
+function restoreRecord({ marker, had, record }) {
+  if (!marker) return;
+  if (had) { marker.meta = { ...marker.meta, mcp: record }; return; }
+  if (!marker.meta || typeof marker.meta !== "object" || !Object.hasOwn(marker.meta, "mcp")) return;
+  const { mcp: _mcp, ...meta } = marker.meta;
+  if (Object.keys(meta).length) marker.meta = meta; else delete marker.meta;
+}
+
 /** Skip: the task's MCP calls are closed (its only Skip field). @param {any} chat */
 function declineTask(chat) {
   const { marker, readable } = recordOf(chat);
@@ -397,6 +417,6 @@ async function runCall({ ticket, guard: check, refreshPolicy, relist, saveMarker
 module.exports = {
   WRAPPERS, STATES, MAX_ATTEMPTS, MAX_OUTPUT_CHARS, GUARD_CODES, Unsent,
   taskStart, modelOf, offeredNames, recordOf, taskRefusal, attemptOf, duplicateOf, attemptByCall, beginAttempt, roomFor,
-  finishAttempt, declineTask, mcpLabel, labelOfCall, stateResult, recoverMcpCall, resumeNeedsClause, riskyRemoval,
+  finishAttempt, declineTask, recordSnapshot, restoreRecord, mcpLabel, labelOfCall, stateResult, recoverMcpCall, resumeNeedsClause, riskyRemoval,
   planBatch, holdsSecret, guard, reasonOf, validateResult, runCall,
 };

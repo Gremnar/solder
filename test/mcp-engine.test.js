@@ -478,3 +478,26 @@ for (const method of /** @type {const} */ (["readFile", "writeFile"])) {
     assert.equal(w.saved().effort, "high");
   });
 }
+
+test("engine: a marker that can't be saved leaves only the result: no attempt, and no key used against the 128 cap", async () => {
+  const filled = Object.fromEntries(Array.from({ length: 127 }, (_, i) => [`k${i}`, { call: `c${i}`, state: "error", at: i }]));
+  const w = await world({
+    replies: [{ calls: [mcpCall()] }, { content: "Ok." }],
+    answer: (event, ww) => {
+      ww.chat.messages[0].meta = { ...ww.chat.messages[0].meta, mcp: { v: 1, attempts: filled } };
+      queueMicrotask(() => ww.manager.decide(event.ticket, "run", { cardId: event.id, chatOnScreen: true }));
+    },
+  });
+  w.host.mcp.saveExpecting = async () => { throw new Error("disk full"); };
+  await w.engine.ask(w.chat, "Look the issues up");
+  assert.equal(w.transport.log.some((e) => e.what === "write"), false);
+  const result = toolResults(w.chat)[0];
+  assert.equal(result.content, MCP.unsent(MCP.reasons.unrecorded));
+  assert.equal(result.meta.mcp.state, "unsent");
+  for (const chat of [w.chat, w.saved()]) {
+    const attempts = chat.messages[0].meta.mcp.attempts;
+    assert.equal(Object.keys(attempts).length, 127, "the failed marker left no attempt");
+    assert.equal(Object.values(attempts).some((a) => /** @type {any} */ (a).call === "m1"), false);
+  }
+  assert.equal(require("../src/mcp-flow.js").roomFor(w.chat, "another"), true, "the 128th key is still free");
+});

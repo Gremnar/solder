@@ -1645,13 +1645,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       signal,
       conditions,
       // The attempt marker: recorded as sending, written only while the approved context holds.
+      // Not written, it was never durable: the record goes back as it was, and only the result says unsent (B3.8).
       saveMarker: async () => {
+        const before = mcpFlow.recordSnapshot(chat);
         if (!mcpFlow.beginAttempt(chat, key, call.id, Date.now())) throw new Error("The MCP attempt couldn't be begun.");
         try {
           const written = await manager.saveExpecting(chat, context);
           // A write that describes another context isn't this approval's marker (the next guard, G2, fails on it too).
           if (written?.contextHash !== contextHash) throw new Error("The MCP attempt marker describes another context.");
-        } catch (error) { mcpFlow.finishAttempt(chat, key, "unsent", "unrecorded"); throw error; }
+        } catch (error) { mcpFlow.restoreRecord(before); throw error; }
       },
     });
     if (outcome.marked) mcpFlow.finishAttempt(chat, key, outcome.state, outcome.reason ?? outcome.kind);

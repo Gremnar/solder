@@ -415,3 +415,19 @@ test("flow: a secret in the call's server or tool name is caught too, not only o
     assert.deepEqual([...held.scrub], [0]);
   }
 });
+
+test("flow: a record put back after a failed save is the one that was there; a meta that held only it goes too", () => {
+  const fresh = { messages: [{ role: "user", content: "Look" }] };
+  const none = flow.recordSnapshot(fresh);
+  assert.equal(flow.beginAttempt(fresh, "k", "c1", 1), true);
+  flow.restoreRecord(none);
+  assert.deepEqual(fresh.messages[0], { role: "user", content: "Look" }, "no meta left behind");
+
+  const kept = chatWith({ worked: 5, mcp: { v: 1, attempts: { k: { call: "c0", state: "unsent", at: 1, reason: "stopped" } } } });
+  const before = flow.recordSnapshot(kept);
+  const record = kept.messages[2].meta.mcp; // the task starts at the second turn
+  assert.equal(flow.beginAttempt(kept, "k", "c1", 2), true, "an unsent attempt may be replaced");
+  flow.restoreRecord(before);
+  assert.equal(kept.messages[2].meta.mcp, record, "the earlier record, the same object");
+  assert.equal(kept.messages[2].meta.worked, 5);
+});
