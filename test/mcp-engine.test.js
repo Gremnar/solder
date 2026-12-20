@@ -612,3 +612,68 @@ test("engine: an offered wrapper's raw text is read only by the strict tokenizer
     else assert.equal(result.meta.mcp.state, "done", what);
   }
 });
+
+// Review round 2, finding 2: a known secret in an offered wrapper is withheld on every path, not only the clean one.
+// The wrapper's saved arguments become {} and its result is the credential text (plan B3.2); every other call keeps
+// the result it gets without the secret, and every call keeps exactly one result.
+const SECRET = "DemoValue";
+/** @param {string} mode */
+function secretReply(mode) {
+  const wrapper = mcpCall("c", { server: "s", name: "lookup", arguments: { q: SECRET } });
+  /** @type {any} */
+  const reply = { calls: [wrapper], finishReason: "tool_calls" };
+  if (mode === "beside a read") reply.calls.push(call("r", "read_file", { path: "a.js" }));
+  if (mode === "missing its closing brace") wrapper.arguments = wrapper.arguments.slice(0, -1);
+  if (mode === "escaped and missing its closing brace") wrapper.arguments = wrapper.arguments.replace("DemoValue", "\\u0044emo\\u0056alue").slice(0, -1);
+  if (mode === "with a wrong key") wrapper.arguments = wrapper.arguments.replace("\"name\"", "\"tool\"");
+  if (mode === "in a damaged reply") reply.damaged = true;
+  if (mode === "in a cut-off reply") reply.finishReason = "length";
+  if (mode === "marked nonText") wrapper.nonText = true;
+  if (mode === "beside another wrapper") reply.calls.push(call("t", "mcp_tools", {}));
+  if (mode === "in its names") wrapper.arguments = JSON.stringify({ server: "s", name: "lookup", arguments: { [SECRET]: 1 } });
+  return reply;
+}
+for (const mode of ["beside a read", "missing its closing brace", "escaped and missing its closing brace", "with a wrong key", "in a damaged reply",
+  "in a cut-off reply", "marked nonText", "beside another wrapper", "in its names"]) {
+  test(`engine: a wrapper holding a known secret ${mode} is withheld: {} saved, the credential text, nothing in the file or the next request`, async () => {
+    const run = async (/** @type {string[]} */ secrets) => {
+      const w = await world({ script: { secrets }, replies: [secretReply(mode), { content: "Ok." }] });
+      await w.engine.ask(w.chat, "Look");
+      return w;
+    };
+    const w = await run([SECRET]);
+    const plain = await run([]);
+    const saved = JSON.stringify(w.saved());
+    for (const form of [SECRET, "\\u0044emo\\u0056alue"]) {
+      assert.equal(saved.includes(form), false, `${mode}: not in the file`);
+      assert.equal(JSON.stringify(w.requests.slice(1)).includes(form), false, `${mode}: not in the next request`);
+    }
+    const reply = w.chat.messages.find((/** @type {any} */ m) => m.role === "assistant" && m.tool_calls);
+    assert.equal(reply.tool_calls.find((/** @type {any} */ c) => c.id === "c").function.arguments, "{}");
+    const results = toolResults(w.chat);
+    assert.equal(results.find((/** @type {any} */ m) => m.tool_call_id === "c").content, MCP.withheld.credential, mode);
+    assert.deepEqual(results.map((/** @type {any} */ m) => m.tool_call_id).sort(), reply.tool_calls.map((/** @type {any} */ c) => c.id).sort(), "one result each");
+    const others = (/** @type {any} */ chat) => toolResults(chat).filter((/** @type {any} */ m) => m.tool_call_id !== "c").map((/** @type {any} */ m) => [m.tool_call_id, m.content]);
+    assert.deepEqual(others(w.chat), others(plain.chat), `${mode}: the other calls' results are as they'd be with no secret`);
+    assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0);
+  });
+}
+
+test("engine: a result that echoes a known secret, as it is or escaped, is withheld before it's saved or sent on", async () => {
+  for (const text of [SECRET, `{"v":"Demo\\u0056alue"}`, `{"v":"${SECRET.slice(0, 4)}\\"x"}`]) {
+    const echoes = text !== `{"v":"${SECRET.slice(0, 4)}\\"x"}`;
+    const w = await world({ script: { secrets: [SECRET], answer: () => ({ kind: "result", isError: false, text }) },
+      replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
+    await w.engine.ask(w.chat, "Look");
+    const result = toolResults(w.chat)[0];
+    if (!echoes) { assert.equal(result.meta.mcp.state, "done", "no secret: shown"); continue; }
+    assert.equal(result.content, MCP.withheld.present, text);
+    assert.equal(result.meta.mcp.state, "withheld");
+    const attempt = Object.values(w.saved().messages[0].meta.mcp.attempts)[0];
+    assert.deepEqual([attempt.state, attempt.reason], ["withheld", "echo"]);
+    for (const form of [SECRET, "Demo\\u0056alue", "Demo\\\\u0056alue"]) {
+      assert.equal(JSON.stringify(w.saved()).includes(form), false, `${text}: not in the file`);
+      assert.equal(JSON.stringify(w.requests[1]).includes(form), false, `${text}: not in the next request`);
+    }
+  }
+});

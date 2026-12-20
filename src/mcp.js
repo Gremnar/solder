@@ -252,6 +252,8 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
           session: entry.session,
           signal,
           clock,
+          // Every connected session's, and this call's own even if it was closed meanwhile.
+          secrets: () => [...manager.secrets(), ...(Array.isArray(entry.session?.secrets) ? entry.session.secrets : [])],
         });
         return { ...outcome, attemptKey: ticket.key };
       } finally {

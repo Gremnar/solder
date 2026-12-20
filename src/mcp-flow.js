@@ -304,26 +304,38 @@ function planBatch(calls, { offered, cutOff, damaged, known, unparsable, secrets
   const scrub = new Set();
   const steps = calls.map((call, index) => {
     if (!isWrapper(call)) return null;
-    if (cutOff) return { refusal: TEXTS.interrupted };
-    if (broken) return { refusal: call.nonText ? MCP.objectForm : MCP.damaged };
-    if (separate) return { refusal: call.name === "mcp_call" ? MCP.separate : TEXTS.notRun };
     const decoded = /** @type {any} */ (decodedAll[index]);
-    if (!decoded.ok) return { refusal: decoded.problem };
-    if (holdsSecret([call.arguments, decoded.body], secrets)) {
+    // A known secret first, before any other refusal: whatever else is wrong with the wrapper, its text is never
+    // saved or sent on (plan B3.2). Its raw text, read loosely for escapes too, and what it decoded to, if it did.
+    if (holdsSecret([call.arguments, ...(decoded.ok ? [decoded.body, ...Object.values(decoded.args)] : [])], secrets)) {
       scrub.add(index);
       return { refusal: MCP.withheld.credential, withheld: true };
     }
+    if (cutOff) return { refusal: TEXTS.interrupted };
+    if (broken) return { refusal: call.nonText ? MCP.objectForm : MCP.damaged };
+    if (separate) return { refusal: call.name === "mcp_call" ? MCP.separate : TEXTS.notRun };
+    if (!decoded.ok) return { refusal: decoded.problem };
     return { decoded };
   });
   return { separate, steps, scrub };
 }
 
-/** Whether any text holds a known secret, as it is or JSON-escaped. @param {unknown[]} texts @param {unknown[]} secrets */
+/** JSON's escapes read loosely (\uXXXX and the one-character ones), so an escaped value is found in text that isn't JSON. @param {string} text */
+function unescapedLoosely(text) {
+  /** @type {Record<string, string>} */
+  const simple = { "\"": "\"", "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+  return text.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])/g, (_, escape) => escape.length > 1 ? String.fromCharCode(parseInt(escape.slice(1), 16)) : simple[escape]);
+}
+
+/**
+ * Whether any text holds a known secret: as it is, JSON-escaped, or behind escapes read loosely (text that didn't
+ * decode still counts). Known values only. @param {unknown[]} texts @param {unknown[]} secrets
+ */
 function holdsSecret(texts, secrets) {
   const values = secrets.filter((secret) => typeof secret === "string" && secret.length > 0);
   if (!values.length) return false;
   const forms = values.flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1)]);
-  return texts.some((text) => typeof text === "string" && forms.some((form) => text.includes(form)));
+  return texts.some((text) => typeof text === "string" && [text, unescapedLoosely(text)].some((read) => forms.some((form) => read.includes(form))));
 }
 
 // ================================================================ the ownership guard (B3.5)
@@ -368,16 +380,18 @@ function reasonOf(code) {
  * A transport's answer to tools/call, checked whole. Stage 1 knows a minimal shape (stage 2's client makes it):
  * {kind: "result", isError, text} or {kind: "rpc-error"}. A JSON-RPC error is an unknown outcome, as in Alloy; only
  * isError on a valid result is a reported error; a success whose text can't be shown within the output limit is
- * withheld. Anything else is an unknown outcome. @param {any} raw
- * @returns {{state: "done", content: string} | {state: "error"} | {state: "possibly"} | {state: "withheld", kind: "present"}}
+ * withheld, and so is one that echoes a secret this window knows (kind echo: the model is told it couldn't be shown).
+ * Anything else is an unknown outcome. @param {any} raw @param {unknown[]} [secrets]
+ * @returns {{state: "done", content: string} | {state: "error"} | {state: "possibly"} | {state: "withheld", kind: "present" | "echo"}}
  */
-function validateResult(raw) {
+function validateResult(raw, secrets = []) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { state: "possibly" };
   if (raw.kind === "rpc-error") return { state: "possibly" };
   if (raw.kind !== "result" || typeof raw.isError !== "boolean") return { state: "possibly" };
   if (raw.isError) return { state: "error" };
   if (typeof raw.text !== "string") return { state: "possibly" };
   if (framed(raw.text).length > MAX_OUTPUT_CHARS || /\0/.test(raw.text)) return { state: "withheld", kind: "present" };
+  if (holdsSecret([raw.text], secrets)) return { state: "withheld", kind: "echo" };
   return { state: "done", content: raw.text };
 }
 
@@ -385,13 +399,14 @@ function validateResult(raw) {
  * One approved call, from the click to its outcome: G1, the policy read again, the tool list again, the policy again,
  * the attempt marker, then the transport (G3 inside it, then the handoff, then the bytes), the answer checked whole,
  * and G4 before it's published. Every wait is followed by G2. Before the handoff, any stop or failure is unsent;
- * after it, anything short of a validated success is an unknown outcome. Never throws.
+ * after it, anything short of a validated success is an unknown outcome. The answer is checked against the secrets
+ * this window knows before G4, so an echo is never published. Never throws.
  * @param {{ticket: {tool: string, body: string}, guard: (phase: any) => string | null, refreshPolicy: () => Promise<void>,
  *   relist: (op: any) => Promise<boolean>, saveMarker: () => Promise<void>, transport: any, session: any,
- *   signal: AbortSignal, clock: () => number, callMs?: number}} deps
+ *   signal: AbortSignal, clock: () => number, callMs?: number, secrets?: () => unknown[]}} deps
  * @returns {Promise<{state: string, reason?: string, kind?: string, content?: string, marked: boolean}>}
  */
-async function runCall({ ticket, guard: check, refreshPolicy, relist, saveMarker, transport, session, signal, clock, callMs = 90_000 }) {
+async function runCall({ ticket, guard: check, refreshPolicy, relist, saveMarker, transport, session, signal, clock, callMs = 90_000, secrets }) {
   let marked = false;
   const unsent = (/** @type {string} */ reason) => ({ state: "unsent", reason, marked });
   const failing = (/** @type {any} */ phase) => {
@@ -433,7 +448,12 @@ async function runCall({ ticket, guard: check, refreshPolicy, relist, saveMarker
   }
   // A transport that answers without saying it handed the bytes over may have sent them.
   if (!handed) return { state: "possibly", marked };
-  const outcome = validateResult(raw);
+  // Secrets that can't be listed can't be ruled out: a success is withheld.
+  /** @type {unknown[] | null} */
+  let known = [];
+  try { known = secrets ? Array.from(secrets()) : []; } catch { known = null; }
+  const checked = validateResult(raw, known ?? []);
+  const outcome = !known && checked.state === "done" ? { state: "withheld", kind: "echo" } : checked;
   if (check("G4")) {
     return outcome.state === "done" || outcome.state === "withheld" ? { state: "withheld", kind: "changed", marked } : { state: "possibly", marked };
   }

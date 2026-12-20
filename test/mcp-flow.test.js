@@ -271,6 +271,7 @@ function scripted(setup = {}) {
     },
     saveMarker: async () => { timeline.push("marker"); await setup.steps?.marker?.(h); },
     transport, session: { server: "s" }, signal: controller.signal, clock: () => 1000,
+    ...(setup.secrets ? { secrets: setup.secrets } : {}),
   };
   return { ...h, run: () => runCall(deps) };
 }
@@ -430,4 +431,33 @@ test("flow: a record put back after a failed save is the one that was there; a m
   flow.restoreRecord(before);
   assert.equal(kept.messages[2].meta.mcp, record, "the earlier record, the same object");
   assert.equal(kept.messages[2].meta.worked, 5);
+});
+
+test("holdsSecret: as it is, JSON-escaped, or behind escapes read loosely, in text that doesn't decode too", () => {
+  const secrets = ["DemoValue", "a\"b"];
+  for (const text of ["x DemoValue", "{\"q\":\"\\u0044emoValue\"", "Demo\\u0056alue", "\\u0044\\u0065\\u006d\\u006fValue", "a\\\"b", "{\"k\":\"a\\u0022b\"}"]) {
+    assert.equal(flow.holdsSecret([text], secrets), true, text);
+  }
+  for (const text of ["Demo Value", "Demo\\\\u0056alue", "DemoValu", "", "ab"]) assert.equal(flow.holdsSecret([text], secrets), false, text);
+  assert.equal(flow.holdsSecret([undefined, 5, null], secrets), false);
+});
+
+test("validateResult: a success that echoes a known secret is withheld (kind echo); an error's text is never shown, so it stays an error", () => {
+  assert.deepEqual(flow.validateResult({ kind: "result", isError: false, text: "it is DemoValue" }, ["DemoValue"]), { state: "withheld", kind: "echo" });
+  assert.deepEqual(flow.validateResult({ kind: "result", isError: false, text: "{\"v\":\"Demo\\u0056alue\"}" }, ["DemoValue"]), { state: "withheld", kind: "echo" });
+  assert.deepEqual(flow.validateResult({ kind: "result", isError: false, text: "fine" }, ["DemoValue"]), { state: "done", content: "fine" });
+  assert.deepEqual(flow.validateResult({ kind: "result", isError: true, text: "DemoValue" }, ["DemoValue"]), { state: "error" });
+  assert.equal(flow.stateResult("withheld", { kind: "echo" }).output, MCP.withheld.present, "told it couldn't be shown");
+});
+
+test("runCall: the answer is checked against the secrets before G4; secrets that can't be listed withhold a success", async () => {
+  const echo = scripted({ secrets: () => ["Found"] });
+  assert.deepEqual(await echo.run(), { state: "withheld", kind: "echo", marked: true });
+  assert.equal(echo.timeline.at(-1), "G4", "checked, then G4");
+  const failing = scripted({ secrets: () => { throw new Error("gone"); } });
+  assert.deepEqual(await failing.run(), { state: "withheld", kind: "echo", marked: true });
+  const none = scripted({ secrets: () => ["absent"] });
+  assert.equal((await none.run()).state, "done");
+  const changed = scripted({ secrets: () => ["Found"], failAt: { policy: "G4" } });
+  assert.deepEqual(await changed.run(), { state: "withheld", kind: "changed", marked: true }, "G4 failing still withholds");
 });
