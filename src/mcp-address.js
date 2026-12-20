@@ -160,20 +160,40 @@ function checkPath(path) {
   if (/(?! )[\p{C}\p{Z}]/u.test(decoded) || decoded.split("/").some((segment) => segment === "." || segment === "..")) throw new AddressError(BAD_URL);
 }
 
+/** Space-separated OAuth scopes, as Alloy takes them. */
+const SCOPE = /^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/;
+
 /**
- * A saved server's fields, checked: a name up to 80 characters and a URL the address rules take (plain HTTP to this PC
- * is checked again at Connect, against the setting). Returns the fields or {problem}.
- * @param {any} form @returns {{name: string, url: string, auth: "none" | "bearer"} | {problem: string}}
+ * Browser sign-in's fields, as Alloy checks them: the issuer under the same URL rules as a server (HTTPS, or HTTP on
+ * this PC), a public client ID or none, and the scopes. "" when they're fine, else the problem.
+ * @param {unknown} issuer @param {unknown} clientId @param {unknown} scope
+ */
+function checkOauth(issuer, clientId, scope) {
+  try { checkUrl(issuer, { allowHttp: true }); } catch { return "MCP OAuth requires an approved HTTPS identity provider."; }
+  if (typeof clientId !== "string" || !/^[!-~]{0,512}$/.test(clientId)) return "Enter the registered public OAuth client ID.";
+  if (typeof scope !== "string" || scope.length > 2048 || (scope && !SCOPE.test(scope))) return "Use space-separated MCP OAuth scopes.";
+  return "";
+}
+
+/**
+ * A saved server's fields, checked: a name up to 80 characters, a URL the address rules take (plain HTTP to this PC
+ * is checked again at Connect, against the setting), and for browser sign-in its issuer, client ID and scopes.
+ * Returns the fields or {problem}.
+ * @param {any} form
+ * @returns {{name: string, url: string, auth: "none" | "bearer"} | {name: string, url: string, auth: "oauth", issuer: string, clientId: string, scope: string} | {problem: string}}
  */
 function checkServer(form) {
   // Text only, as typed: anything else (an object, a number) is an empty field, never its String().
-  const name = typeof form?.name === "string" ? form.name.trim() : "";
-  const url = typeof form?.url === "string" ? form.url.trim() : "";
-  const auth = form?.auth === "bearer" ? "bearer" : form?.auth === "none" ? "none" : "";
+  const text = (/** @type {string} */ key) => typeof form?.[key] === "string" ? form[key].trim() : "";
+  const name = text("name"), url = text("url");
+  const auth = ["none", "bearer", "oauth"].includes(form?.auth) ? form.auth : "";
   if (!name || name.length > 80 || /[\p{C}]/u.test(name)) return { problem: "Name the server: up to 80 characters." };
   try { checkUrl(url, { allowHttp: true }); } catch (error) { return { problem: /** @type {Error} */ (error).message }; }
-  if (!auth) return { problem: "Choose no sign-in or a bearer token." };
-  return { name, url, auth };
+  if (!auth) return { problem: "Choose no sign-in, a bearer token or sign-in with a browser." };
+  if (auth !== "oauth") return { name, url, auth };
+  const issuer = text("issuer"), clientId = text("clientId"), scope = text("scope");
+  const problem = checkOauth(issuer, clientId, scope);
+  return problem ? { problem } : { name, url, auth, issuer, clientId, scope };
 }
 
 /**
@@ -207,4 +227,4 @@ async function resolve(target, list, lookup) {
   return { address: parsed[0].address, family: /** @type {4 | 6} */ (parsed[0].ip?.version) };
 }
 
-module.exports = { AddressError, BAD_URL, parseIp, parseNet, classify, allowed, parseList, listOrNone, entryFor, checkUrl, checkServer, resolve };
+module.exports = { AddressError, BAD_URL, SCOPE, parseIp, parseNet, classify, allowed, parseList, listOrNone, entryFor, checkUrl, checkOauth, checkServer, resolve };

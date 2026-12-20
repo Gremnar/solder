@@ -40,7 +40,7 @@ async function world(setup) {
   const transport = fakeTransport(setup.script);
   const policy = { revision: 1, readAt: Date.now(), permits: () => true, async refresh() { this.readAt = Date.now(); } };
   const manager = createManager({ transports: new Map([["fake", transport]]), profiles: { list: () => [{ id: "s", transport: "fake", generation: 1 }] }, policy });
-  assert.equal(await manager.connect("s"), true);
+  assert.equal(await manager.connect("s"), "connected");
   /** @type {any[]} */
   const events = [];
   /** @type {any[]} */
@@ -158,7 +158,7 @@ test("engine: within a stable offer set the system prompt and tools are byte for
   w.manager.disconnect("s");
   assert.equal(w.manager.counts().sessions, 0);
   await w.engine.ask(w.chat, "And the closed ones"); // asked while disconnected: the offer stays, the call is refused
-  assert.equal(await w.manager.connect("s"), true);
+  assert.equal(await w.manager.connect("s"), "connected");
   await w.engine.ask(w.chat, "And the stale ones");
   await w.engine.resume(w.chat);
   assert.equal(w.requests.length, 7);

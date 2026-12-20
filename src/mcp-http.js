@@ -10,8 +10,10 @@
  * socket's own remote address is checked), TLS over it for the server's name, then one HTTP request on it.
  *
  * The bearer token is read at Connect from the token(server) the panel gives (asked for then, held in memory only) and
- * kept on the session. A session's secrets are the token and the session ID. What went wrong with a server's last
- * Connect or list is kept in `problems`, for Settings: the manager only learns that it failed.
+ * kept on the session. Browser sign-in (mcp-oauth) runs at Connect, its requests to the issuer going through the same
+ * address rules and connection code as the server's; its tokens live on the session only, and a relist renews them
+ * when they're about to expire. A session's secrets are its tokens and its session ID. What went wrong with a
+ * server's last Connect or list is kept in `problems`, for Settings: the manager only learns that it failed.
  *
  * No vscode here: tested under plain node against test/mcp-server.js.
  */
@@ -22,6 +24,7 @@ const dns = require("node:dns");
 const { SseParser } = require("./gateway.js");
 const where = require("./mcp-address.js");
 const flow = require("./mcp-flow.js");
+const oauth = require("./mcp-oauth.js");
 const { canonicalNumber } = require("./mcp-json.js");
 const { MCP } = require("./prompt.js");
 const { version } = require("../package.json");
@@ -41,6 +44,7 @@ const MAX_EVENTS = 256;
 const TEXT = {
   catalog: "The MCP tool list is incomplete, ambiguous or too large.",
   auth: "The MCP server rejected the credential or permissions. Check the token and connect again.",
+  signedOut: "The MCP server rejected the credential or permissions. Review sign-in and connect again.",
   badReply: "Invalid MCP response or request ID.",
   changed: "MCP tools changed. Reconnect and review them again.",
   json: "The MCP server returned invalid or excessive JSON.",
@@ -55,7 +59,10 @@ const TEXT = {
   session: "The MCP session changed. Connect again.",
 };
 
-class McpError extends Error {}
+class McpError extends Error {
+  /** @param {string} message @param {boolean} [signIn] a sign-in failure (the manager's Connect says so) */
+  constructor(message, signIn = false) { super(message); this.signIn = signIn; }
+}
 /** Only server/discover falls back to the 2025 handshake; a tool call never does. */
 class LegacyProbe extends Error {}
 
@@ -348,9 +355,16 @@ function readEvents(res, id, probe) {
   });
 }
 
+/** A JSON body, up to a limit. @param {http.IncomingMessage} res @param {number} limit */
+async function readJson(res, limit) {
+  const type = String(res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  if (type !== "application/json") throw new McpError("MCP expected an application/json response.");
+  return parseJson(await readBody(res, limit));
+}
+
 /** An error as Settings may show it: Solder's own words, never a server's or the system's. @param {any} error */
 function plain(error) {
-  if (error instanceof McpError || error instanceof LegacyProbe || error instanceof flow.Unsent) return error;
+  if (error instanceof McpError || error instanceof LegacyProbe || error instanceof flow.Unsent || error instanceof oauth.OAuthError) return error;
   if (error instanceof where.AddressError) return new McpError(error.message);
   if (/CERT|SSL|TLS|SELF_SIGNED|UNABLE_TO|ALTNAME/i.test(String(error?.code || ""))) return new McpError(TEXT.certificate);
   return new McpError(TEXT.failed);
@@ -358,11 +372,14 @@ function plain(error) {
 
 /**
  * The HTTP transport. settings() gives the user's Allowed public addresses (text) and whether plain HTTP on this PC
- * is on, read at every request; token(server) the bearer token typed at Connect.
- * @param {{settings: () => {allowedPublic: string, allowLoopback: boolean}, token?: (server: string) => string | undefined,
- *   lookup?: (host: string) => Promise<string[]>}} options
+ * is on, read at every request; token(server) the bearer token typed at Connect (awaited). signIn is what browser
+ * sign-in needs from the window: open(url) opens the system browser (false: it didn't), and mark and settle save a
+ * registration's intent and its outcome (a client ID, or null to withdraw it) with the server.
+ * @param {{settings: () => {allowedPublic: string, allowLoopback: boolean}, token?: (server: string) => string | undefined | Promise<string | undefined>,
+ *   lookup?: (host: string) => Promise<string[]>, signIn?: {open: (url: string) => unknown, mark: (profile: any, port: number) => Promise<void>,
+ *   settle: (profile: any, port: number, clientId: string | null) => Promise<void>}}} options
  */
-function createHttpTransport({ settings, token = () => undefined, lookup = lookupAll }) {
+function createHttpTransport({ settings, token = () => undefined, lookup = lookupAll, signIn }) {
   /** @type {Map<string, string>} what went wrong with each server's last Connect or list, for Settings */
   const problems = new Map();
 
@@ -370,31 +387,33 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
    * A session the server rejected (the credential, or its session ID lost or changed): never used again. The manager
    * sees a new generation, so it stops serving, and Settings offers Reconnect. @param {any} session @param {string} text
    */
-  function retire(session, text) {
+  function retire(session, text, signedOut = false) {
     session.generation = null;
     session.closed = true;
     problems.set(session.server, text);
-    return new McpError(text);
+    return new McpError(text, signedOut);
   }
 
   /** @param {string} server @param {any} error */
   function note(server, error) {
     const shown = plain(error);
-    if (shown instanceof McpError) problems.set(server, shown.message);
+    if (shown instanceof McpError || shown instanceof oauth.OAuthError) problems.set(server, shown.message);
     else if (shown instanceof LegacyProbe) problems.set(server, TEXT.failed);
     return shown;
   }
 
   /**
-   * One request to the session's URL, on a connection of its own to the checked address. A tools/call is handed
-   * over (callOp.handedOff) synchronously just before its first byte.
-   * @param {any} session @param {any} op @param {{text: string, headers: Record<string, string>, call: boolean}} message
+   * One request to the session's URL (or, for sign-in, another under the same rules), on a connection of its own to
+   * the checked address. A tools/call is handed over (callOp.handedOff), and onSend told, synchronously just before
+   * the first byte.
+   * @param {any} session @param {any} op
+   * @param {{text: string, headers: Record<string, string>, call: boolean, url?: string, method?: string, onSend?: () => void}} message
    * @param {(res: http.IncomingMessage) => Promise<any>} receive
    */
   async function exchange(session, op, message, receive) {
     if (session.closed) throw new McpError("Connect this MCP server first.");
     const { allowedPublic, allowLoopback } = settings();
-    const target = where.checkUrl(session.url, { allowHttp: allowLoopback === true });
+    const target = where.checkUrl(message.url ?? session.url, { allowHttp: allowLoopback === true });
     const signal = AbortSignal.any([op.signal, session.stop.signal]);
     op.sendGuard();
     // The lookup is inside the operation's deadline and stops with it, and isn't started once either is over.
@@ -426,8 +445,9 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
         try {
           op.sendGuard();
           if (Date.now() >= op.deadline) throw new McpError(TEXT.timedOut); // checked here, just before any byte
-          const req = new http.ClientRequest({ method: "POST", path: target.path, setHost: false, createConnection: () => socket,
-            headers: { Host: target.authority, Connection: "close", ...message.headers, "Content-Length": String(Buffer.byteLength(message.text)) } });
+          const method = message.method ?? "POST";
+          const req = new http.ClientRequest({ method, path: target.path, setHost: false, createConnection: () => socket,
+            headers: { Host: target.authority, Connection: "close", ...message.headers, ...(method === "GET" ? {} : { "Content-Length": String(Buffer.byteLength(message.text)) }) } });
           req.on("error", fail);
           req.on("response", (res) => {
             if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400) return fail(new McpError("MCP blocked a redirect. Configure the exact destination."));
@@ -435,7 +455,8 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
             receive(res).then((value) => finish(null, value), fail);
           });
           if (message.call) op.handedOff();
-          req.end(message.text);
+          message.onSend?.();
+          req.end(method === "GET" ? undefined : message.text);
         } catch (error) { fail(error); }
       };
       const raw = new net.Socket();
@@ -480,7 +501,7 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
     const probe = method === "server/discover";
     return exchange(session, op, { text, headers, call: !!call }, async (res) => {
       const status = res.statusCode;
-      if (status === 401 || status === 403) throw retire(session, TEXT.auth);
+      if (status === 401 || status === 403) throw retire(session, session.oauth ? TEXT.signedOut : TEXT.auth, true);
       if (status === 404 && session.sessionId) throw retire(session, TEXT.session);
       if (status !== (id === null ? 202 : 200)) {
         if (probe && (status === 400 || status === 404 || status === 405)) {
@@ -504,11 +525,80 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
       if (id === null) { res.resume(); return null; }
       const type = String(res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
       if (type === "text/event-stream") return readEvents(res, id, probe);
-      if (type !== "application/json") throw new McpError("MCP expected an application/json response.");
-      const value = resultOf(parseJson(await readBody(res, MAX_RESPONSE)), id, probe);
+      const value = resultOf(await readJson(res, MAX_RESPONSE), id, probe);
       if (value === null) throw new McpError("MCP notification arrived without a response.");
       return value;
     });
+  }
+
+  /**
+   * Sign-in's first look, as Alloy's: an unauthenticated server/discover whose 401 or 403 carries the challenge's hints.
+   * @param {any} session @param {any} op
+   */
+  function probe(session, op) {
+    const text = JSON.stringify({ jsonrpc: "2.0", id: session.nextId++, method: "server/discover", params: { _meta: META } });
+    const headers = { Accept: "application/json, text/event-stream", "Content-Type": "application/json", "Mcp-Method": "server/discover", "MCP-Protocol-Version": MODERN };
+    return exchange(session, op, { text, headers, call: false }, async (res) => {
+      res.resume();
+      if (res.statusCode === 401 || res.statusCode === 403) return oauth.challenge(res.headersDistinct["www-authenticate"] || []);
+      if (![200, 400, 404, 405].includes(Number(res.statusCode))) throw new oauth.OAuthError(oauth.TEXT.probe);
+      return {};
+    });
+  }
+
+  /**
+   * Sign in (Connect: the browser) or renew (a relist: the refresh token). The tokens join the session's secrets, so
+   * an echo of one is withheld. @param {any} session @param {any} op @param {string} refresh
+   */
+  async function authorize(session, op, refresh) {
+    if (!signIn) throw new McpError("Choose an HTTP authentication method.");
+    const hints = await probe(session, op);
+    const signal = () => AbortSignal.any([op.signal, session.stop.signal]);
+    const profile = session.profile;
+    const deps = {
+      fetch: (/** @type {string} */ url, /** @type {any} */ init, /** @type {(res: any) => Promise<any>} */ receive) =>
+        exchange(session, op, { url, method: init.method, headers: init.headers, text: init.body ?? "", call: false, onSend: init.onSend },
+          (res) => receive({ status: res.statusCode, json: () => readJson(res, oauth.DOC_LIMIT) })),
+      check: async (/** @type {string} */ url) => {
+        const { allowedPublic, allowLoopback } = settings();
+        await bounded(where.resolve(where.checkUrl(url, { allowHttp: allowLoopback === true }), where.listOrNone(allowedPublic), lookup), signal(), op.deadline);
+      },
+      bounded: (/** @type {Promise<any>} */ promise) => bounded(promise, signal(), op.deadline),
+      open: (/** @type {string} */ url) => signIn.open(url),
+      registration: {
+        mark: (/** @type {number} */ port) => signIn.mark(profile, port),
+        settle: (/** @type {number} */ port, /** @type {string | null} */ clientId) => signIn.settle(profile, port, clientId),
+      },
+    };
+    const values = await oauth.authorize(op, deps, refresh ? { ...profile, clientId: session.oauth.clientId } : profile, hints, refresh);
+    if (session.closed) throw new McpError(TEXT.stopped);
+    session.secrets.push(values.token, ...(values.refreshToken ? [values.refreshToken] : []));
+    session.token = values.token;
+    session.oauth = values;
+  }
+
+  /** A signed-in session whose sign-in ended: never used again, and the call is unsent. @param {any} session @param {string} text */
+  function expire(session, text) {
+    retire(session, text, true);
+    return new flow.Unsent("signInExpired");
+  }
+
+  /**
+   * At a relist, tokens about to expire are renewed (Alloy's 30 seconds). A renewal may be another principal or other
+   * scopes, so the call it was for isn't sent (the manager withdraws the server's other approvals too); a refused or
+   * failed sign-in ends the session. @param {any} session @param {any} op
+   */
+  async function renew(session, op) {
+    if (!session.oauth.refreshToken) {
+      if (Date.now() < session.oauth.expiresAt) return;
+      throw expire(session, oauth.TEXT.expired);
+    }
+    try { await authorize(session, op, session.oauth.refreshToken); }
+    catch (error) {
+      if (error instanceof oauth.OAuthError) throw expire(session, error instanceof oauth.RefreshRejected ? oauth.TEXT.expired : error.message);
+      throw error;
+    }
+    throw new flow.Unsent("renewed");
   }
 
   /** The handshake: server/discover, or initialize and its notification when the server is from 2025. @param {any} session @param {any} op */
@@ -535,10 +625,11 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
     async connect(profile, op) {
       problems.delete(profile.id);
       try {
-        const session = { server: profile.id, url: profile.url, token: "", protocol: MODERN, sessionId: "", nextId: 1,
+        const session = { server: profile.id, url: profile.url, profile, token: "", protocol: MODERN, sessionId: "", nextId: 1,
           /** @type {Map<string, [string[], string, string][]>} */ headers: new Map(), generation: {}, /** @type {string[]} */ secrets: [],
-          closed: false, stop: new AbortController() };
-        if (profile.auth === "bearer") session.secrets.push(session.token = checkToken(token(profile.id)));
+          closed: false, ready: false, stop: new AbortController(), /** @type {any} */ oauth: null };
+        if (profile.auth === "bearer") session.secrets.push(session.token = checkToken(await token(profile.id)));
+        else if (profile.auth === "oauth") await authorize(session, op, "");
         else if (profile.auth !== "none") throw new McpError("Choose an HTTP authentication method.");
         await handshake(session, op);
         return session;
@@ -551,6 +642,7 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
      */
     async list(session, op) {
       try {
+        if (session.ready && session.oauth && Date.now() + 30_000 >= session.oauth.expiresAt) await renew(session, op);
         const tools = [], names = new Set(), cursors = new Set(), headers = new Map();
         /** @type {any} */
         let params = {};
@@ -572,6 +664,7 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
             const listing = { tools, omitted: names.size - tools.length };
             if (flow.holdsSecret([JSON.stringify(listing)], session.secrets)) throw new McpError(TEXT.echo);
             session.headers = headers;
+            session.ready = true;
             problems.delete(session.server);
             return listing;
           }
@@ -590,6 +683,7 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
      */
     async call(session, tool, body, callOp) {
       if (!session.headers.has(tool)) throw new McpError("Review a listed MCP tool and its arguments first.");
+      if (session.oauth && Date.now() >= session.oauth.expiresAt) throw expire(session, oauth.TEXT.expired);
       return toResult(await rpc(session, callOp, "tools/call", null, { tool, body }));
     },
 

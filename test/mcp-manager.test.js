@@ -49,7 +49,7 @@ test("manager: with the empty registry nothing is capable, offered, prepared or 
   assert.equal(manager.capable(), false);
   for (const eligible of [true, false, undefined]) assert.equal(manager.offered({ eligible }), 0);
   assert.deepEqual(manager.prepare({ chatId: "c1", callId: "x", decoded: decoded(), conditions: all() }), { refusal: MCP.unavailable });
-  assert.equal(await manager.connect("s"), false);
+  assert.equal(await manager.connect("s"), "unavailable");
   assert.deepEqual(manager.secrets(), []);
   assert.equal(manager.withdraw("all", "stopped"), 0);
   assert.deepEqual(manager.counts(), { tickets: 0, sessions: 0, busy: false });
@@ -76,7 +76,7 @@ test("manager: offered to an eligible chat while a permitted profile uses a regi
 test("manager: a card needs a connected, permitted server, a listed tool and room; G0 must hold", async () => {
   const f = withFake();
   assert.deepEqual(prepare(f.manager), { refusal: MCP.unknownTool }, "not connected");
-  assert.equal(await f.manager.connect("s"), true);
+  assert.equal(await f.manager.connect("s"), "connected");
   assert.deepEqual(prepare(f.manager, "c1", "other"), { refusal: MCP.unknownTool }, "not in its list");
   const card = /** @type {any} */ (prepare(f.manager));
   assert.match(card.ticketId, /^[0-9a-f]{32}$/);
@@ -163,7 +163,7 @@ test("manager: the slot isn't held while a card waits, and a click while it's bu
   await settle();
   assert.equal(f.manager.counts().busy, true);
   assert.deepEqual(await f.manager.execute(second.ticketId, owner(second)), { state: "unsent", reason: "busy", marked: false, attemptKey: decoded().key });
-  assert.equal(await f.manager.connect("s"), false, "Connect needs the slot too");
+  assert.equal(await f.manager.connect("s"), "busy", "Connect needs the slot too");
   hold.open();
   assert.equal((await running).state, "done");
   assert.equal(f.manager.counts().busy, false);
@@ -295,7 +295,7 @@ test("manager: a reconnect retires the old session's cards at once and closes it
     const waiting = /** @type {any} */ (prepare(f.manager));
     const approved = /** @type {any} */ (prepare(f.manager));
     run(f, approved);
-    assert.equal(await f.manager.connect("s"), true);
+    assert.equal(await f.manager.connect("s"), "connected");
     assert.deepEqual(await waiting.decision, { choice: "withdrawn", reason: "changed" }, `same ${same}: resolved, not left until answered`);
     assert.equal(f.manager.counts().tickets, 0);
     assert.equal(closes(f), 1, "the replaced session is closed");
@@ -318,7 +318,7 @@ test("manager: Disconnect or the window closing while Connect is pending install
     } });
     const connecting = f.manager.connect("s");
     hold.open();
-    assert.equal(await connecting, false, how);
+    assert.equal(await connecting, "stopped", how);
     assert.equal(abortedAtOnce, true, `${how}: the pending Connect is aborted at once`);
     assert.deepEqual(f.manager.counts(), { tickets: 0, sessions: 0, busy: false }, how);
     assert.equal(closes(f), 1, `${how}: the session it opened is closed`);
@@ -327,7 +327,7 @@ test("manager: Disconnect or the window closing while Connect is pending install
   /** @type {any} */
   let g;
   g = withFake({ connect: async () => { g.manager.disconnect("other"); } });
-  assert.equal(await g.manager.connect("s"), true);
+  assert.equal(await g.manager.connect("s"), "connected");
 });
 
 test("manager: Disconnect aborts a pending Connect for its server through the slot", async () => {
@@ -341,20 +341,20 @@ test("manager: Disconnect aborts a pending Connect for its server through the sl
   f.manager.disconnect("s");
   assert.equal(/** @type {any} */ (seen)?.aborted, true, "the Connect's signal is aborted at once");
   hold.open();
-  assert.equal(await connecting, false);
+  assert.equal(await connecting, "stopped");
   assert.equal(f.manager.counts().busy, false);
 });
 
 test("manager: a first listing that fails after Connect closes the session; so does a profile replaced while connecting", async () => {
   const f = withFake({ list: async () => { throw new Error("failed"); } });
-  assert.equal(await f.manager.connect("s"), false);
+  assert.equal(await f.manager.connect("s"), "failed");
   assert.equal(closes(f), 1);
   assert.equal(f.manager.counts().sessions, 0);
 
   /** @type {any} */
   let g;
   g = withFake({ connect: async () => { g.profiles[0] = { ...g.profiles[0], generation: 2 }; } });
-  assert.equal(await g.manager.connect("s"), false, "connected for a profile that's no longer the one listed");
+  assert.equal(await g.manager.connect("s"), "stopped", "connected for a profile that's no longer the one listed");
   assert.equal(closes(g), 1);
   assert.equal(g.manager.counts().sessions, 0);
 });
@@ -404,7 +404,7 @@ test("manager: a tool list that can't be fingerprinted gets no card (security re
   const cyclic = () => { const schema = /** @type {any} */ ({ type: "object" }); schema.self = schema; return { tools: [{ name: "lookup", inputSchema: schema }] }; };
   assert.equal(catalogueOf(cyclic()).fingerprint, "");
   const f = withFake({ list: async () => cyclic() });
-  assert.equal(await f.manager.connect("s"), true);
+  assert.equal(await f.manager.connect("s"), "connected");
   assert.deepEqual(prepare(f.manager), { refusal: MCP.unknownTool });
   assert.equal(f.manager.counts().tickets, 0);
   assert.equal(f.transport.log.filter((/** @type {any} */ entry) => entry.what === "call").length, 0);

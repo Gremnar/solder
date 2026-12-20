@@ -28,8 +28,8 @@ async function connected(options = {}) {
   const manager = createManager({ transports: new Map([["http", transport]]), profiles: { list: () => [profile] },
     policy: { revision: 1, get readAt() { return Date.now(); }, permits: () => true, refresh: async () => {} } });
   test.after(() => manager.dispose());
-  const ok = await manager.connect(ID);
-  return { server, transport, manager, ok, problem: () => transport.problems.get(ID) };
+  const result = await manager.connect(ID);
+  return { server, transport, manager, result, ok: result === "connected", problem: () => transport.problems.get(ID) };
 }
 
 /** One approved mcp_call through the manager. @param {any} manager @param {string} tool @param {any} args */
@@ -212,7 +212,7 @@ test("a deadline already passed sends nothing; Disconnect frees the manager at o
   assert.equal(manager.counts().busy, true);
   manager.disconnect(ID);
   assert.equal(manager.counts().busy, false);
-  assert.equal(await connecting, false);
+  assert.equal(await connecting, "stopped");
 });
 
 test("a session the server rejects is retired: not served, and Settings sees it; the same list with its keys reordered still matches", async () => {

@@ -104,10 +104,14 @@ test("the lookup at a connection: this PC's own address for a loopback host; eve
   await assert.rejects(where.resolve(where.checkUrl("https://loop.example.invalid/"), [], loop), (/** @type {any} */ e) => /^MCP blocked/.test(e.message) && !e.blocked, "a name resolving to loopback can't be allowed");
 });
 
-test("a server's fields: a name up to 80 characters, a URL the rules take, no sign-in or a bearer token", () => {
+test("a server's fields: a name up to 80 characters, a URL the rules take, no sign-in, a bearer token or browser sign-in", () => {
   assert.deepEqual(where.checkServer({ name: " Issues ", url: " https://mcp.example.invalid/mcp ", auth: "bearer" }), { name: "Issues", url: "https://mcp.example.invalid/mcp", auth: "bearer" });
   assert.ok("name" in where.checkServer({ name: "x".repeat(80), url: "http://127.0.0.1:9/", auth: "none" }), "plain HTTP is checked at Connect");
   for (const name of ["", "x".repeat(81), "a\u0007b"]) assert.deepEqual(where.checkServer({ name, url: "https://mcp.example.invalid/", auth: "none" }), { problem: "Name the server: up to 80 characters." });
   assert.deepEqual(where.checkServer({ name: "a", url: "https://x/?q", auth: "none" }), { problem: where.BAD_URL });
-  assert.deepEqual(where.checkServer({ name: "a", url: "https://mcp.example.invalid/", auth: "oauth" }), { problem: "Choose no sign-in or a bearer token." });
+  assert.deepEqual(where.checkServer({ name: "a", url: "https://mcp.example.invalid/", auth: "basic" }), { problem: "Choose no sign-in, a bearer token or sign-in with a browser." });
+  const oauth = { name: "a", url: "https://mcp.example.invalid/", auth: "oauth", issuer: " https://id.example.invalid/t ", scope: "tools read" };
+  assert.deepEqual(where.checkServer(oauth), { name: "a", url: "https://mcp.example.invalid/", auth: "oauth", issuer: "https://id.example.invalid/t", clientId: "", scope: "tools read" });
+  assert.deepEqual(where.checkServer({ ...oauth, issuer: "http://id.example.invalid/" }), { problem: "MCP OAuth requires an approved HTTPS identity provider." });
+  assert.deepEqual(where.checkServer({ ...oauth, scope: "tools  read" }), { problem: "Use space-separated MCP OAuth scopes." });
 });

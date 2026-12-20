@@ -2,8 +2,10 @@
 "use strict";
 /**
  * MCP in this window (plan C1, C2): the HTTP transport and the manager, the servers you saved (solder.mcpServers in
- * your user settings), a bearer token typed at each Connect (kept in memory, never saved), the question at Connect when
- * a server is at a public address, and what Settings > MCP shows. A connected server serves every eligible chat in the
+ * your user settings), a bearer token typed at each Connect (kept in memory, never saved), browser sign-in (its tokens
+ * on the session only; the public client ID and callback port of an app it registered saved with the server, bound to
+ * what the server connects to), the question at Connect when a server or its issuer is at a public address, and what
+ * Settings > MCP shows. A connected server serves every eligible chat in the
  * window, until you disconnect it, change what it connects to, MCP is turned off, or the server rejects its session
  * (then Settings offers Reconnect). A Connect is bound to the server it started with: a change to that server, the
  * addresses, plain HTTP or the off switches cancels it, and so does Cancel.
@@ -14,8 +16,9 @@
  */
 const vscode = require("vscode");
 const crypto = require("node:crypto");
-const { createManager } = require("./mcp.js");
+const { createManager, identityOf } = require("./mcp.js");
 const { createHttpTransport, lookupAll, bounded, TEXT } = require("./mcp-http.js");
+const { TEXT: SIGN_IN } = require("./mcp-oauth.js");
 const where = require("./mcp-address.js");
 const { config: solderSettings, policy, readOnly } = require("./config.js");
 
@@ -27,13 +30,58 @@ const CHECK_MS = 45_000;
 // VS Code's own MCP policies are read at every policy read, from the first (this loads before activation reads it).
 policy.readsVscode = true;
 
-/** The servers saved, as far as they read: an ID, a name, a URL and how it signs in. */
+/** What a registration is bound to: the server's identity (what it connects to and how it signs in). @param {any} server */
+const bindingOf = (server) => crypto.createHash("sha256").update(identityOf({ ...server, transport: "http" })).digest("hex");
+
+/**
+ * The servers saved, as far as they read: an ID, a name, a URL and how it signs in; for browser sign-in its issuer,
+ * client ID and scopes, and the app a Connect registered (its client ID and callback port) when there is one.
+ * @returns {{id: string, name: string, url: string, auth: string, issuer?: string, clientId?: string, scope?: string, registration?: {port: number, clientId: string}}[]}
+ */
 function servers() {
   const saved = solderSettings().get("mcpServers", []);
+  const text = (/** @type {unknown} */ value) => typeof value === "string" ? value : "";
   return (Array.isArray(saved) ? saved : []).filter((s) => s && typeof s === "object" && typeof s.id === "string" && ID.test(s.id)
-    && typeof s.name === "string" && typeof s.url === "string" && (s.auth === "none" || s.auth === "bearer"))
-    .slice(0, MAX_SERVERS).map((s) => ({ id: s.id, name: s.name, url: s.url, auth: /** @type {"none" | "bearer"} */ (s.auth) }));
+    && typeof s.name === "string" && typeof s.url === "string" && ["none", "bearer", "oauth"].includes(s.auth))
+    .slice(0, MAX_SERVERS).map((s) => {
+      const server = { id: s.id, name: s.name, url: s.url, auth: s.auth };
+      if (s.auth !== "oauth") return server;
+      const signIn = { ...server, issuer: text(s.issuer), clientId: text(s.clientId), scope: text(s.scope) };
+      if (s.registration === undefined) return signIn;
+      const r = s.registration;
+      const valid = !!r && typeof r === "object" && Number.isInteger(r.port) && r.port >= 1024 && r.port <= 65535 && typeof r.clientId === "string"
+        && /^[!-~]{0,512}$/.test(r.clientId) && !signIn.clientId && r.binding === bindingOf(signIn);
+      // One that doesn't read, or isn't this server's as it is now, counts as unconfirmed: never registered twice.
+      return { ...signIn, registration: valid ? { port: r.port, clientId: r.clientId } : { port: 0, clientId: "" } };
+    });
 }
+
+/** Change a server's saved registration, if the server is still the one sign-in started with. @param {any} profile @param {(entry: any) => any} change */
+async function saveRegistration(profile, change) {
+  const config = solderSettings();
+  const saved = config.get("mcpServers", []);
+  const list = Array.isArray(saved) ? saved : [];
+  const at = list.findIndex((s) => s?.id === profile.id);
+  const now = servers().find((s) => s.id === profile.id);
+  if (at < 0 || !now || bindingOf(now) !== bindingOf(profile)) throw new Error("The server changed.");
+  const entry = change(list[at]);
+  await config.update("mcpServers", list.map((s, i) => (i === at ? entry : s)), vscode.ConfigurationTarget.Global);
+}
+
+/** Browser sign-in's part in the window: the system browser, and the registration saved before and after its request. */
+const signIn = {
+  open: (/** @type {string} */ url) => vscode.env.openExternal(vscode.Uri.parse(url, true)),
+  mark: (/** @type {any} */ profile, /** @type {number} */ port) => saveRegistration(profile, (entry) => {
+    if (entry.auth !== "oauth" || entry.clientId || entry.registration !== undefined) throw new Error("The server changed.");
+    return { ...entry, registration: { port, clientId: "", binding: bindingOf(profile) } };
+  }),
+  settle: (/** @type {any} */ profile, /** @type {number} */ port, /** @type {string | null} */ clientId) => saveRegistration(profile, (entry) => {
+    const r = entry.registration;
+    if (!r || r.port !== port || r.clientId !== "" || r.binding !== bindingOf(profile)) throw new Error("The server changed.");
+    const { registration: _intent, ...rest } = entry;
+    return clientId === null ? rest : { ...rest, registration: { ...r, clientId } };
+  }),
+};
 
 /** What the transport reads at every request: the Allowed public addresses and plain HTTP on this PC. */
 function network() {
@@ -67,12 +115,17 @@ function createMcp({ changed = () => {} } = {}) {
   /** @type {Map<string, string>} the token typed at Connect, by server */
   const tokens = new Map();
   /**
-   * Each Connect under way, from the click to its end: what it started with, and its stop (Cancel, or a change that
-   * cancels it). The manager knows connected servers. @type {Map<string, {url: string, auth: string, stop: AbortController}>}
+   * Each Connect under way, from the click to its end: the identity it started with, and its stop (Cancel, or a change
+   * that cancels it). The manager knows connected servers. @type {Map<string, {identity: string, stop: AbortController}>}
    */
   const pending = new Map();
-  const http = createHttpTransport({ settings: network, token: (id) => tokens.get(id) });
-  const usable = (/** @type {string} */ url) => { try { where.checkUrl(url, { allowHttp: network().allowLoopback }); return true; } catch { return false; } };
+  const http = createHttpTransport({ settings: network, token: (id) => tokens.get(id), signIn });
+  /** Whether the server (and its issuer) can be reached as plain HTTP is set now. @param {any} server */
+  const usable = (server) => {
+    try { for (const url of [server.url, ...(server.auth === "oauth" ? [server.issuer] : [])]) where.checkUrl(url, { allowHttp: network().allowLoopback }); return true; }
+    catch { return false; }
+  };
+  const identity = (/** @type {any} */ server) => identityOf({ ...server, transport: "http" });
   let revision = 1;
   const manager = createManager({
     transports: new Map([["http", http]]),
@@ -81,7 +134,7 @@ function createMcp({ changed = () => {} } = {}) {
     policy: {
       get revision() { return revision; },
       get readAt() { return Date.now(); },
-      permits: (/** @type {any} */ profile) => !offReason() && usable(profile.url),
+      permits: (/** @type {any} */ profile) => !offReason() && usable(profile),
       refresh: async () => {},
     },
   });
@@ -95,7 +148,7 @@ function createMcp({ changed = () => {} } = {}) {
   }
 
   /** The servers connected or connecting, and what each connected (or is connecting) to. */
-  const held = () => [...[...pending].map(([server, p]) => ({ server, url: p.url, auth: p.auth })), ...manager.status()];
+  const held = () => [...[...pending].map(([server, p]) => ({ server, identity: p.identity })), ...manager.status()];
 
   /** After a change to the servers, the policy or the settings: servers no longer allowed, or changed, disconnect. */
   function reconcile() {
@@ -104,7 +157,7 @@ function createMcp({ changed = () => {} } = {}) {
     const now = new Map(servers().map((s) => [s.id, s]));
     for (const was of held()) {
       const is = now.get(was.server);
-      if (off || !is || is.url !== was.url || is.auth !== was.auth || !usable(is.url)) disconnect(was.server);
+      if (off || !is || identity(is) !== was.identity || !usable(is)) disconnect(was.server);
     }
     manager.revalidate();
     changed();
@@ -125,10 +178,11 @@ function createMcp({ changed = () => {} } = {}) {
   });
 
   /**
-   * Connect: reserved at the click, then plain HTTP checked against the setting, a public address allowed (the
-   * question, saved to the list), the token asked for, and the manager's connect and tool list. After every wait it
-   * goes on only for the server it started with, MCP still on and not cancelled; the manager checks again before
-   * each request. @param {string} id @param {(text: string, kind?: "ok" | "bad" | "") => void} note
+   * Connect: reserved at the click, then plain HTTP checked against the setting, a public address of the server or
+   * its issuer allowed (the question, saved to the list), the token asked for, and the manager's connect (with
+   * browser sign-in, the browser's part too) and tool list. After every wait it goes on only for the server it started
+   * with, MCP still on and not cancelled; the manager checks again before each request.
+   * @param {string} id @param {(text: string, kind?: "ok" | "bad" | "") => void} note
    */
   async function connect(id, note) {
     const off = offReason();
@@ -136,30 +190,40 @@ function createMcp({ changed = () => {} } = {}) {
     const server = servers().find((s) => s.id === id);
     if (!server || pending.has(id)) return;
     const stop = new AbortController();
-    pending.set(id, { url: server.url, auth: server.auth, stop });
+    const started = identity(server);
+    pending.set(id, { identity: started, stop });
     changed();
     const current = () => {
       const now = servers().find((s) => s.id === id);
-      return !stop.signal.aborted && !offReason() && now?.url === server.url && now?.auth === server.auth;
+      return !stop.signal.aborted && !offReason() && !!now && identity(now) === started;
     };
     const cancelled = () => note("Connect cancelled.");
     let ok = false;
     try {
-      const target = where.checkUrl(server.url, { allowHttp: network().allowLoopback });
-      if (!target.loopback) {
-        try { await bounded(where.resolve(target, where.listOrNone(network().allowedPublic), lookupAll), stop.signal, Date.now() + CHECK_MS); }
+      // The server's host, and for browser sign-in its issuer's: every request sign-in makes is to one of the two.
+      const targets = [server.url, ...(server.auth === "oauth" ? [server.issuer] : [])].map((url) => where.checkUrl(url, { allowHttp: network().allowLoopback }));
+      const deadline = Date.now() + CHECK_MS;
+      /** @type {string[]} */
+      const blocked = [];
+      for (const target of targets.filter((t) => !t.loopback)) {
+        try { await bounded(where.resolve(target, where.listOrNone(network().allowedPublic), lookupAll), stop.signal, deadline); }
         catch (error) {
-          const blocked = /** @type {any} */ (error).blocked;
-          if (!blocked) throw error;
-          const allow = "Allow and connect";
-          const pick = await vscode.window.showWarningMessage(`${server.name} is at a public address: ${blocked.join(", ")}. Allow Solder to connect to it?`,
-            { modal: true, detail: "It's added to Allowed public addresses in Settings > MCP, where you can remove it. Internal addresses need no entry." }, allow);
-          if (pick !== allow) return;
-          if (!current()) return cancelled();
-          const next = [network().allowedPublic.trim(), ...blocked.map(where.entryFor)].filter(Boolean).join("\n");
-          where.parseList(next);
-          await solderSettings().update("mcpAllowedPublicAddresses", next, vscode.ConfigurationTarget.Global);
+          const more = /** @type {any} */ (error).blocked;
+          if (!more) throw error;
+          blocked.push(...more.filter((/** @type {string} */ a) => !blocked.includes(a)));
         }
+        if (!current()) return cancelled();
+      }
+      if (blocked.length) {
+        const allow = "Allow and connect";
+        const who = server.auth === "oauth" ? `${server.name} or its identity provider` : server.name;
+        const pick = await vscode.window.showWarningMessage(`${who} is at a public address: ${blocked.join(", ")}. Allow Solder to connect to it?`,
+          { modal: true, detail: "It's added to Allowed public addresses in Settings > MCP, where you can remove it. Internal addresses need no entry." }, allow);
+        if (pick !== allow) return;
+        if (!current()) return cancelled();
+        const next = [network().allowedPublic.trim(), ...blocked.map(where.entryFor)].filter(Boolean).join("\n");
+        where.parseList(next);
+        await solderSettings().update("mcpAllowedPublicAddresses", next, vscode.ConfigurationTarget.Global);
       }
       if (server.auth === "bearer") {
         if (!current()) return cancelled();
@@ -177,10 +241,12 @@ function createMcp({ changed = () => {} } = {}) {
         tokens.set(id, token.trim());
       }
       if (!current()) return cancelled();
-      ok = await manager.connect(id, { signal: stop.signal });
+      const result = await manager.connect(id, { signal: stop.signal });
+      ok = result === "connected";
       if (ok) note(`Connected to ${server.name}.`, "ok");
-      else if (stop.signal.aborted) cancelled();
-      else note(http.problems.get(id) || "MCP couldn't connect. Another MCP request may still be running: try again when it finishes.", "bad");
+      else if (result === "stopped" || stop.signal.aborted) cancelled();
+      else if (result === "busy") note("Another MCP operation is still running. Try again when it finishes.", "bad");
+      else note(http.problems.get(id) || (result === "sign-in" ? SIGN_IN.auth : "MCP couldn't connect. Check the server and its settings."), "bad");
     } catch (error) {
       if (stop.signal.aborted) return cancelled();
       http.problems.set(id, /** @type {Error} */ (error).message);
@@ -226,8 +292,10 @@ function createMcp({ changed = () => {} } = {}) {
       const list = Array.isArray(saved) ? saved : [];
       const server = servers().find((s) => s.id === id);
       switch (String(message.op || "")) {
-        case "mcpAdd": view.mcpForm = { id: "", name: "", url: "", auth: "none" }; return;
-        case "mcpEdit": if (server) view.mcpForm = { ...server }; return;
+        case "mcpAdd": view.mcpForm = { id: "", name: "", url: "", auth: "none", issuer: "", clientId: "", scope: "" }; return;
+        case "mcpEdit":
+          if (server) view.mcpForm = { id: server.id, name: server.name, url: server.url, auth: server.auth, issuer: server.issuer ?? "", clientId: server.clientId ?? "", scope: server.scope ?? "" };
+          return;
         case "mcpCancel": view.mcpForm = null; return;
         case "mcpSave": {
           if (!view.mcpForm) return;
@@ -237,8 +305,13 @@ function createMcp({ changed = () => {} } = {}) {
           if (!editing && list.length >= MAX_SERVERS) return note(`Solder supports up to ${MAX_SERVERS} MCP servers.`, "bad");
           let newId = editing;
           while (!newId || (!editing && list.some((s) => s?.id === newId))) newId = crypto.randomBytes(4).toString("hex");
+          /** @type {Record<string, any>} */
           const entry = { id: newId, ...checked };
-          if (editing && (server?.url !== entry.url || server?.auth !== entry.auth)) disconnect(editing);
+          // A saved app registration stays while the server's identity does (a rename keeps it), as in Alloy.
+          const before = editing ? list.find((s) => s?.id === editing) : undefined;
+          const was = servers().find((s) => s.id === editing);
+          if (was && before?.registration !== undefined && identity(was) === identity(entry)) entry.registration = before.registration;
+          if (editing) disconnect(editing);
           await config.update("mcpServers", editing ? list.map((s) => (s?.id === editing ? entry : s)) : [...list, entry], vscode.ConfigurationTarget.Global);
           view.mcpForm = null;
           return note(editing ? "Server saved." : "Server added. Connect it to use its tools.", "ok");

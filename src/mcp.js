@@ -17,8 +17,8 @@
  *   transports  Map of transport name -> Transport (below). Empty in stage 1: capable() is false, offered() is 0,
  *               prepare() refuses with MCP.unavailable and connect() is false.
  *   profiles    {list(): profile[], onChange?(listener)}. A profile is a plain object with id and transport; its
- *               identity (identityOf) is id, transport, url, auth, issuer, clientId, scopes and generation. Name and
- *               history are left out, so updating them changes nothing.
+ *               identity (identityOf) is id, transport, url, auth, issuer, clientId, scope and generation. Name, history
+ *               and a saved registration are left out, so updating them changes nothing.
  *   policy      {revision: number, readAt: number, permits(profile): boolean, refresh(): Promise<void>, onChange?(listener)}.
  *               A card holds its revision; a call needs the same revision and a read no older than 60 s (read again
  *               first when older than 30 s).
@@ -26,9 +26,11 @@
  *
  * The manager's methods:
  *   capable(), offered({eligible}) -> 0 | 2, secrets() -> string[] (every connected session's session.secrets).
- *   status() -> [{server, url, auth, serving, tools, omitted}]: each server with a session, the profile it connected
- *     with, whether it still serves, and the tool list it accepted (the one mcp_tools gives).
- *   connect(server, {signal}) -> boolean. Holds the window's one network slot, which names its server. Before each
+ *   status() -> [{server, url, auth, identity, serving, tools, omitted}]: each server with a session, the profile it
+ *     connected with, whether it still serves, and the tool list it accepted (the one mcp_tools gives).
+ *   connect(server, {signal}) -> "connected", or why not: "unavailable" (not listed or permitted), "busy" (the slot is
+ *     held), "stopped" (cancelled, or the profile changed), "sign-in" (the transport says sign-in failed) or "failed".
+ *     Holds the window's one network slot, which names its server. Before each
  *     request the profile must still be listed and permitted with the identity it started with. It closes the
  *     session on any failure after it opened: a failed list, a stop, or a profile whose identity changed during the
  *     connect. It closes a session it replaces, then revalidate()s. A list JSON can't write is kept, but gets no card.
@@ -61,7 +63,10 @@
  *     The transport calls handedOff() synchronously just before the first byte goes out. A throw before it is
  *     unsent; a throw after it, or an answer without it, is possibly sent.
  *   close(session): may throw; the session counts as closed either way.
- *   op (connect and list) has signal, deadline and sendGuard().
+ *   op (connect and list) has signal, deadline and sendGuard(). A transport may move op.deadline on (browser sign-in
+ *     gives the browser its own time). An error with signIn: true is a sign-in failure. A list at a call's relist may
+ *     throw Unsent("renewed") (the sign-in was renewed: this call isn't sent and the server's other approvals are
+ *     withdrawn) or Unsent("signInExpired").
  *
  * The engine's side (host.mcp, built by the panel's mcpHooks): secrets, tools, prepare, execute and withdraw as above.
  *   context(chat) is store.approvedContextOf: every message hashed, the task marker's MCP record without the attempts
@@ -116,7 +121,7 @@ const NO_POLICY = Object.freeze({ revision: 0, readAt: 0, permits: () => false, 
 function identityOf(profile) {
   if (!profile || typeof profile !== "object") return "";
   try {
-    return JSON.stringify(["id", "transport", "url", "auth", "issuer", "clientId", "scopes", "generation"].map((key) => profile[key] ?? null));
+    return JSON.stringify(["id", "transport", "url", "auth", "issuer", "clientId", "scope", "generation"].map((key) => profile[key] ?? null));
   } catch { return ""; }
 }
 
@@ -215,7 +220,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
 
     /** For Settings: each server with a session, what it connected to, whether it still serves, and its accepted tool list. */
     status() {
-      return [...sessions.values()].map((entry) => ({ server: entry.server, url: entry.profile.url, auth: entry.profile.auth, serving: serving(entry),
+      return [...sessions.values()].map((entry) => ({ server: entry.server, url: entry.profile.url, auth: entry.profile.auth, identity: entry.identity, serving: serving(entry),
         tools: [...entry.catalogue.tools.keys()], omitted: entry.catalogue.omitted }));
     },
 
@@ -225,12 +230,15 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
     },
 
     /**
-     * Connect a permitted server and list its tools, holding the network slot (stage 2's Connect). False when it
-     * can't: not permitted, the slot busy, or the connection or listing failed. @param {string} server @param {{signal?: AbortSignal}} [options]
+     * Connect a permitted server and list its tools, holding the network slot (stage 2's Connect). "connected", or why
+     * it couldn't: not permitted, the slot busy, stopped, sign-in or the connection failed.
+     * @param {string} server @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<"connected" | "unavailable" | "busy" | "stopped" | "sign-in" | "failed">}
      */
     async connect(server, { signal } = {}) {
       const profile = profileNow(server);
-      if (!profile || slot) return false;
+      if (!profile) return "unavailable";
+      if (slot) return "busy";
       const identity = identityOf(profile);
       const snapshot = Object.freeze({ ...profile });
       const controller = new AbortController();
@@ -257,8 +265,10 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
         opened = false;
         if (old) closeQuietly(old.transport, old.session); // replaced: closed, and its cards retired below
         manager.revalidate();
-        return true;
-      } catch { return false; }
+        return "connected";
+      } catch (error) {
+        return op.signal.aborted || error instanceof flow.Unsent ? "stopped" : /** @type {any} */ (error)?.signIn === true ? "sign-in" : "failed";
+      }
       finally {
         if (opened) closeQuietly(transport, session); // anything after the session opened that didn't install it
         if (slot === held) slot = null;
@@ -445,7 +455,14 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
           guard: (phase) => flow.guard(phase, conditions),
           refreshPolicy: async () => { if (clock() - policy.readAt > POLICY_STALE_MS) await policy.refresh(); },
           relist: async (op) => {
-            const listed = catalogueOf(await entry.transport.list(entry.session, op));
+            let listing;
+            try { listing = await entry.transport.list(entry.session, op); }
+            catch (error) {
+              // A renewed sign-in may be another principal or other scopes: every other approval for the server goes, as in Alloy.
+              if (error instanceof flow.Unsent && error.reason === "renewed") for (const other of tickets.values()) if (other.server === ticket.server && other !== ticket) retire(other, "changed");
+              throw error;
+            }
+            const listed = catalogueOf(listing);
             if (listed.fingerprint === ticket.catalogue && listed.fingerprint === entry.catalogue.fingerprint) return true;
             // The tools changed under a connected server: its session is dropped, as Alloy drops it (Settings: Reconnect).
             entry.lost = true;
