@@ -763,9 +763,13 @@ test("Hardening: a click starts a command once when a scan of names or obj could
   }
 });
 
+/** Why a test that needs a file held by another process skips where that can't be done. */
+const UNHELD = "another process's open with no sharing doesn't stop a read here";
+
 /**
  * Holds `file` open with no sharing from another process, as an editor or a virus scanner may, until the function it
- * gives back lets go. @param {any} t @param {string} file
+ * gives back lets go. Null where a read still succeeds while it's held, as on GitHub's Windows runners: the caller skips.
+ * @param {any} t @param {string} file
  */
 async function hold(t, file) {
   const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -773,13 +777,19 @@ async function hold(t, file) {
     "$f = [IO.File]::Open($env:SOLDER_LOCKED, 'Open', 'Read', 'None'); 'locked'; [void][Console]::In.ReadLine(); $f.Close()"],
   { env: { ...process.env, SOLDER_LOCKED: file }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   const exited = new Promise(resolve => holder.on("exit", resolve));
-  // Let go of the file whatever happens: the fixture's clean-up can't remove a folder with it held.
-  t.after(() => { holder.kill(); return exited; });
+  // Let go of the file whatever happens: the fixture's clean-up can't remove a folder with it held. Its pipes are closed
+  // too, so nothing the holder left running keeps this file's tests from ending.
+  t.after(() => { holder.kill(); return exited.then(() => { holder.stdin.destroy(); holder.stdout.destroy(); }); });
   await new Promise((resolve, reject) => {
     holder.stdout.on("data", (/** @type {Buffer} */ data) => String(data).includes("locked") && resolve(undefined));
     holder.on("exit", () => reject(new Error("PowerShell ended before it held the file")));
   });
-  assert.throws(() => fs.readFileSync(file), { code: "EBUSY" });
+  try {
+    fs.readFileSync(file);
+    return null;
+  } catch (error) {
+    if (/** @type {any} */ (error).code !== "EBUSY") throw error;
+  }
   return async () => {
     holder.stdin.end();
     await exited;
@@ -796,10 +806,14 @@ test("Hardening: with an obj file held open by another program only while the ca
   const file = path.join(a, "obj", "Unrelated.targets");
   for (const atCard of [true, false]) {
     let release = atCard ? await hold(t, file) : null;
+    if (atCard && !release) return t.skip(UNHELD);
     const card = plan();
     assert.ok(card && !card.allowed);
     assert.equal(card.repeatable, !atCard);
-    if (release) { await release(); release = null; } else release = await hold(t, file);
+    if (release) { await release(); release = null; } else {
+      release = await hold(t, file);
+      if (!release) return t.skip(UNHELD);
+    }
     const count = fake.started.length;
     const result = await card.execute(true, live(), always, { approved: true, started() {} });
     if (release) await release();

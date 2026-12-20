@@ -1937,13 +1937,20 @@ test("Hardening: a file in obj that another program holds open makes a dotnet co
     "$f = [IO.File]::Open($env:SOLDER_LOCKED, 'Open', 'Read', 'None'); 'locked'; [void][Console]::In.ReadLine(); $f.Close()"],
   { env: { ...process.env, SOLDER_LOCKED: file }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   const exited = new Promise(resolve => holder.on("exit", resolve));
-  // Let go of the file here, whatever happens: the fixture's own clean-up can't remove a folder with it held.
+  // Let go of the file here, whatever happens: the fixture's own clean-up can't remove a folder with it held. Its pipes
+  // are closed too, so nothing the holder left running keeps this file's tests from ending.
   try {
     await new Promise((resolve, reject) => {
       holder.stdout.on("data", (/** @type {Buffer} */ data) => String(data).includes("locked") && resolve(undefined));
       holder.on("exit", () => reject(new Error("PowerShell ended before it held the file")));
     });
-    assert.throws(() => fs.readFileSync(file), { code: "EBUSY" });
+    // Where a read still succeeds while it's held, as on GitHub's Windows runners, there's nothing to test.
+    try {
+      fs.readFileSync(file);
+      return t.skip("another process's open with no sharing doesn't stop a read here");
+    } catch (error) {
+      if (/** @type {any} */ (error).code !== "EBUSY") throw error;
+    }
     for (const args of [["build"], ["build", "App.csproj"], ["test"], ["--version"], ["restore"]]) {
       const locked = plan(args);
       assert.ok(locked, args.join(" "));
@@ -1954,6 +1961,8 @@ test("Hardening: a file in obj that another program holds open makes a dotnet co
   } finally {
     holder.kill();
     await exited;
+    holder.stdin.destroy();
+    holder.stdout.destroy();
   }
   assert.equal(plan(["build"])?.repeatable, true);
 });
