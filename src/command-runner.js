@@ -633,6 +633,26 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       }
     };
     if (manifests) walk(run, manifests);
+    // MSBuild imports every <project file>.*.props and .targets in a project's obj folder, so a target written there
+    // runs under the next build. NuGet writes its own there on a restore, the same again when what it restores hasn't
+    // changed, so their contents keep the stamp. Those in the run folder's obj (and a named project's, below) are
+    // stamped; the rest of obj, the restore's results and the build's output, is no import.
+    const imports = (/** @type {string} */ dir) => {
+      if (kind !== "dotnet") return;
+      const obj = path.join(dir, "obj");
+      let entries;
+      try { entries = fs.opendirSync(obj); } catch (error) {
+        if (!["ENOENT", "ENOTDIR"].includes(/** @type {any} */ (error).code)) listed = false;
+        return;
+      }
+      try {
+        for (let entry, budget = NAMES_BUDGET; (entry = entries.readSync());) {
+          if (!budget--) { listed = false; break; }
+          if (/\.(?:props|targets)$/i.test(entry.name) && !saved(path.join(obj, entry.name))) listed = false;
+        }
+      } finally { entries.closeSync(); }
+    };
+    imports(run);
     if (kind === "pytest") {
       // A run repeats only when it names its test files and carries no option but the flags in FLAGS: a folder, or no
       // target at all, collects files nothing stamps, and any other option, written apart or attached (`-c../x.ini`,
@@ -724,12 +744,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         if (found.includes(undefined) || !found.every(one => one && goFolders(one))) listed = false;
       }
       // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
-      for (const file of projects) {
-        for (const name of [file, fs.realpathSync.native(file)]) {
-          walk(path.dirname(name), /** @type {RegExp} */ (manifests));
-          programs(path.dirname(name));
-        }
-      }
+      for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
+      // A named project's Exec runs in its folder, and MSBuild imports from that folder's obj.
+      for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) { programs(path.dirname(name)); imports(path.dirname(name)); }
     }
 
     // A script's own arguments, which its saved code reads. Each must be a flag, a plain value, a comma list of plain
@@ -775,7 +792,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const command = (win ? "& " + quote(program, true) : quote(program)) + argv.map(a => " " + quote(a)).join("");
     const key = hash(JSON.stringify(["run", binding, program, runtime, root, identity(root), run, identity(run), argv,
       Object.entries(child)]));
-    return { program, argv, cwd: run, command, key, stamp: hash(JSON.stringify([key, [...files].sort(), repeatable, [...names].sort()])),
+    // The names stamped count with the files, under ids no path has.
+    for (const [id, kept] of names) files.set("names " + id, JSON.stringify(kept));
+    return { program, argv, cwd: run, command, key, stamp: hash(JSON.stringify([key, [...files].sort(), repeatable])),
       repeatable, env: child };
   } catch { return refuse(); }
 }

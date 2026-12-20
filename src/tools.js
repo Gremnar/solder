@@ -3852,7 +3852,8 @@ function emptyDocument(file) {
  * Yarn's script shells, direnv, MSBuild's targets for every project below). Also the tool settings a remembered command
  * watches that are no everyday project file: rustup's toolchain file and global.json pick the compiler or SDK that
  * runs; MSBuild reads its response files as more of its command line and imports the solution files, the central
- * package versions and a project's .user file; NuGet's settings, a solution filter and go.work decide which packages
+ * package versions, a project's .user file and the .props and .targets in its obj folder (NuGet writes its own there
+ * on a restore, which asks nothing); NuGet's settings, a solution filter and go.work decide which packages
  * and projects build; pytest reads its own settings files and tox.ini. The everyday ones (package.json, Cargo.toml,
  * build.rs, go.mod, project and solution files, pyproject.toml, setup.cfg, conftest.py) stay free: the next run of a
  * remembered command asks again after a change to any of them. Lower case. */
@@ -3861,8 +3862,12 @@ const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig", ".npmrc", 
   "directory.build.props", "directory.build.targets", ".devcontainer.json", "rust-toolchain", "rust-toolchain.toml",
   "global.json", "msbuild.rsp", "directory.build.rsp", "directory.packages.props", "directory.solution.props",
   "directory.solution.targets", "nuget.config", "go.work", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini"];
-/** The same by shape: a project's .user file, a solution filter, a solution's before and after targets. Lower case. */
-const PROGRAM_NAMES = /\.[^.]*proj\.user$|\.slnf$|^(?:before|after)\..+\.slnx?\.targets$/;
+/** The same by shape: a project's .user file, a solution filter, what MSBuild imports beside a project from its obj folder
+ * (App.csproj.<anything>.props or .targets, wherever a project's settings move that folder), a solution's before and
+ * after targets. Lower case. */
+const PROGRAM_NAMES = /\.[^.]*proj\.user$|\.slnf$|\.[^.]*proj\..+\.(?:props|targets)$|^(?:before|after)\..+\.slnx?\.targets$/;
+/** MSBuild imports every <project file>.*.props and .targets in a project's obj folder, whatever the project file's name. */
+const OBJ_IMPORT = /\.(?:props|targets)$/;
 const WORKSPACE_FILE = ".code-workspace";
 const RUNS_PROGRAMS = (/** @type {string} */ what) =>
   `It changes ${what}, where a change can make programs run (git's hooks and filters, VS Code's tasks and settings).`;
@@ -3885,6 +3890,7 @@ function runsPrograms(full) {
   const folder = parts.slice(0, -1).find((part) => PROGRAM_FOLDERS.includes(part));
   if (folder) return folder;
   const last = parts[parts.length - 1];
+  if (parts[parts.length - 2] === "obj" && OBJ_IMPORT.test(last)) return last;
   // A workspace file (name.code-workspace) holds the same settings and tasks as .vscode does.
   return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || PROGRAM_NAMES.test(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
 }

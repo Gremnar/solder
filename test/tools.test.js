@@ -609,6 +609,36 @@ test("asked first: the tool settings a remembered command watches (toolchain, MS
   }
 });
 
+test("Hardening: asked first: the .props and .targets MSBuild imports beside a project from its obj folder, by folder or by name", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-obj-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // MSBuild imports every obj\<project file>.*.props and .targets: a target written there runs under the next build.
+    // By name too (App.csproj.<anything>.props), wherever a project's settings move its obj folder.
+    for (const given of ["obj/App.csproj.marker.targets", "obj/App.csproj.marker.props", "app/obj/Lib.fsproj.nuget.g.targets", "obj/x.props",
+      "OBJ/App.csproj.X.TARGETS", "obj./y.targets", "artifacts/obj/App/App.csproj.nuget.g.props", "App.csproj.EntityFrameworkCore.targets",
+      "dirs.proj.x.props", "obj/App.csproj.marker.targets::$DATA"]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "obj/App.csproj.y.targets" })), /app\.csproj\.y\.targets, where/);
+    assert.equal(runsPrograms(path.join(ws, "obj", "App.csproj.marker.targets")), "app.csproj.marker.targets");
+    // What else obj holds, and .props or .targets files elsewhere, stay free: a project names those it imports itself.
+    for (const given of ["obj/project.assets.json", "obj/App.csproj.nuget.dgspec.json", "obj/Debug/x.targets", "obj/App.csproj",
+      "build/App.props", "App.targets", "objects/x.targets", "src/obj.targets", "App.csproj.bak", "App.csproj.props.md"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test("asked first: a change to a rules file, to a project's .solder folder, or to a workspace file", () => {
   const { WorkspaceTools, followedLater, runsPrograms } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rules-"));

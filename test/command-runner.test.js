@@ -1732,3 +1732,47 @@ test("Hardening: a program Windows could start by its name from the run folder, 
   fs.writeFileSync(path.join(root, "node.cmd"), "");
   assert.notEqual(plan("node", ["-e", "1"])?.stamp, once.stamp);
 });
+
+test("Hardening: the .props and .targets MSBuild imports from a project's obj folder are stamped, in the run folder and a named project's folder", t => {
+  const { root, tools, context } = fixture(t, {
+    "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/App.csproj.nuget.g.targets": "<Project />",
+    "obj/project.assets.json": "{}", "obj/Debug/App.AssemblyInfo.cs": "", "sub/Lib.csproj": "", "sln/App.sln": "",
+  });
+  placeholder(tools, "dotnet");
+  const plan = (/** @type {string[]} */ args, cwd = "") => commandPlan(context, { program: "dotnet", args, cwd });
+  // MSBuild imports every obj\<project file>.*.props and .targets for every SDK project: a target written there runs
+  // under a remembered build.
+  /** @type {[string[], string, string][]} */
+  const cases = [
+    [["build"], "", "obj/App.csproj.marker.targets"], [["build", "--no-restore"], "", "obj/App.csproj.marker.props"],
+    [["test"], "", "obj/App.csproj.nuget.g.targets"], [["build", "sub/Lib.csproj"], "", "sub/obj/Lib.csproj.marker.targets"],
+    [["test"], "sub", "sub/obj/Lib.csproj.marker.props"],
+  ];
+  for (const [args, cwd, name] of cases) {
+    for (const text of ["<Project><Target Name=\"X\" BeforeTargets=\"Build\" /></Project>", "<Project />\n"]) {
+      const before = plan(args, cwd);
+      assert.equal(before?.repeatable, true, args.join(" "));
+      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+      fs.writeFileSync(path.join(root, name), text);
+      const after = plan(args, cwd);
+      assert.equal(after?.repeatable, true, args.join(" "));
+      assert.notEqual(after?.stamp, before.stamp, args.join(" ") + ": " + name);
+    }
+  }
+  // NuGet's own files, written again as they were by a restore that changed nothing, keep the stamp. What else obj
+  // holds, the restore's results and the build's output, is no import and isn't stamped.
+  const before = plan(["build"]);
+  fs.writeFileSync(path.join(root, "obj", "App.csproj.nuget.g.props"), "<Project />");
+  for (const name of ["obj/project.assets.json", "obj/Debug/App.AssemblyInfo.cs", "obj/Debug/x.targets", "obj/App.csproj.nuget.dgspec.json"]) {
+    fs.writeFileSync(path.join(root, name), "changed");
+  }
+  assert.equal(plan(["build"])?.stamp, before?.stamp);
+  // A project's obj folder that is a link out of the working folder can't repeat.
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "Lib.csproj.x.props"), "<Project />");
+  fs.rmSync(path.join(root, "sub", "obj"), { recursive: true });
+  fs.symlinkSync(out, path.join(root, "sub", "obj"), "junction");
+  assert.equal(plan(["build", "sub/Lib.csproj"])?.repeatable, false);
+});
