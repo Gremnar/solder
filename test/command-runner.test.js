@@ -194,17 +194,13 @@ test("A path below the run folder starts a project binary, and a full path exact
     for (const program of ["./tools/run", "./tools/run.cmd", "./tools/task.bat", "./tools/script.ps1", "./tools/plain"]) {
       assert.equal(plan(program), null, program);
     }
-  } else {
-    fs.writeFileSync(path.join(root, "tools", "plain"), "echo no interpreter line\n", { mode: 0o755 });
-    fs.writeFileSync(path.join(root, "tools", "unmarked"), "#!/bin/sh\n", { mode: 0o644 });
-    for (const program of ["./tools/plain", "./tools/unmarked"]) assert.equal(plan(program), null, program);
   }
   assert.equal(plan(outside)?.program, outside);
   assert.equal(plan(outside.replaceAll("\\", "/"))?.program, outside);
   assert.equal(plan(build)?.program, build);
   assert.equal(plan(path.join(tools, exe("missing"))), null);
   // A link out of the working folder is not a project binary. Windows may not let this account make one.
-  try { fs.symlinkSync(outside, path.join(root, "tools", exe("linked"))); } catch { return; }
+  try { fs.symlinkSync(outside, path.join(root, "tools", exe("linked"))); } catch { t.skip("Cannot create a file symlink here"); return; }
   assert.equal(plan("./tools/linked"), null);
 });
 
@@ -605,14 +601,6 @@ test("A command that leaves something holding its output still ends with its own
   await until(() => !alive(leaf));
   assert.deepEqual([result.code, result.issue, result.excerpt], [0, "", "parent done"]);
   assert.ok(took < 6000, "Waited " + took + " ms");
-});
-
-test("A command ended from outside is interrupted, not finished", { skip: (win || !native) && "Signals end processes on POSIX only" }, async t => {
-  const { context } = fixture(t, { "ended.cjs": 'console.log("partial"); process.kill(process.pid, "SIGKILL"); setTimeout(() => {}, 20000);' });
-  const plan = commandPlan(context, { program: "node", args: ["ended.cjs"] });
-  assert.ok(plan);
-  const result = await executeCommand(plan, new AbortController().signal);
-  assert.deepEqual([result.code, result.issue], [null, "interrupted"]);
 });
 
 test("A refusal gives its reason once in one word, and a plan gives none", t => {

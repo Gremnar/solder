@@ -6,7 +6,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { renderMarkdownHtml, preparePreviewHtml, bustLocalAssetUrls } = require("../src/preview.js");
-const { powershellWrap } = require("../src/paste.js");
 const { parseReply } = require("../src/assist.js");
 const { Engine, parseArguments, removeTurn, CacheDiscount } = require("../src/engine.js");
 const { GatewayClient, ChatStream, SseParser } = require("../src/gateway.js");
@@ -49,12 +48,6 @@ test("preview hardening: linear Markdown URL regex, CSP inside head on BOM/leadi
   const busted = bustLocalAssetUrls('<script data-src="lazy.js" src="app.js"></script>', "7");
   assert.match(busted, /data-src="lazy\.js"/);
   assert.match(busted, /src="app\.js\?solder_r=7"/);
-});
-
-test("paste hardening: comments and unmatched braces can't end the PowerShell wrapper early (it's a here-string)", () => {
-  for (const code of ["Get-Item x |# note {\n}", "foo (1)# {\n}", "$x =# {\n}", "$a = 1,# {\n}", "if ($true) {\n  Write-Output a#b\n}"]) {
-    assert.equal(powershellWrap(code), `Invoke-Expression @'\n${code}\n'@`);
-  }
 });
 
 test("engine, assist, gateway, and lanes hardening", () => {

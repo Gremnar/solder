@@ -634,6 +634,11 @@ test("Edit refuses oversized image merges before changing history or the draft",
   await panel.changeMessage(true, 0);
   assert.equal(chat.messages.length, 2);
   assert.equal(JSON.stringify(panel.attachments), chips);
+  panel.attachments[0].bytes = 1;
+  const staleChips = JSON.stringify(panel.attachments);
+  await panel.changeMessage(true, 0);
+  assert.equal(chat.messages.length, 2);
+  assert.equal(JSON.stringify(panel.attachments), staleChips);
   assert.ok(!writes.some(m => m.type === "editText"));
   assert.match(notice.mock.calls.at(-1).arguments[0], /images.*too large/);
   assert.equal(requests.length, 1);

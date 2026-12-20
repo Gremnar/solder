@@ -165,15 +165,8 @@ test("a write outside the workspace asks first: declined with a note, or allowed
   const results = chat.messages.filter((m) => m.role === "tool");
   assert.equal(results[0].content, TEXTS.declined + "\n\n" + TEXTS.userNote("keep it in the repo"));
   assert.equal(results[1].content, "write_file ok");
+  assert.equal(host.ran.length, 1);
   assert.deepEqual(events.filter((e) => e.type === "approval").map((e) => e.id), ["1", "2"]);
-});
-
-test("writing outside the workspace asks", async () => {
-  const host = fakeHost({ approval: () => ({ decision: "decline" }) });
-  const client = fakeClient([{ calls: [call("1", "write_file", { path: "C:/x.txt", content: "" })] }, { content: "ok" }]);
-  const chat = Engine.newChat();
-  await engine(client, host).ask(chat, "go");
-  assert.equal(host.ran.length, 0);
 });
 
 test("near the step limit it's told to wrap up; past it, calls are answered and it stops", async () => {
