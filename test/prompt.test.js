@@ -9,8 +9,8 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "a9affba3646403df";
-const { COORDINATION } = require("../src/prompt.js");
+const PINNED = "5a6b5c5e7bafce79";
+const { COORDINATION, MCP } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
@@ -121,6 +121,12 @@ function everything() {
     results: filled(RESULTS, RESULT_SAMPLES, "RESULTS"),
     time: timeNote(new Date(2026, 10, 4, 14, 5)),
     probe: PROBE,
+    // MCP, stage 1: the wrapper definitions and every fixed text. Not sent while no transport is registered.
+    mcp: (() => {
+      const { tools, reasons, withheld, ...rest } = MCP;
+      return { tools, reasons, withheld, texts: filled(rest, { names: [["mcp_call"], ["mcp_tools"]], text: [["mcp_call", "server"], ["mcp_tools", "query"]],
+        unsent: [["REASON"]] }, "MCP") };
+    })(),
   };
 }
 
@@ -252,4 +258,28 @@ test("read-only mode: only the tools that look are offered, the model is told wh
   assert.doesNotMatch(assist, /To save a new skill/);
   assert.doesNotMatch(assist, /throwaway scripts/);
   assert.equal(assistText(TEXTS.readOnly).includes("the user"), false, "the refusal reads in the first person on the Assist lane");
+});
+
+test("MCP: the two wrappers are well formed, kept out of TOOLS, and their texts take only the wrapper's own names", () => {
+  assert.deepEqual(Object.keys(MCP.tools), ["mcp_tools", "mcp_call"]);
+  for (const [name, definition] of Object.entries(MCP.tools)) {
+    const fn = definition.function;
+    assert.equal(definition.type, "function");
+    assert.equal(fn.name, name);
+    assert.ok(!(name in TOOLS), `${name} is never one of TOOLS`);
+    assert.ok(!toolDefinitions().some((tool) => tool.function.name === name));
+    assert.equal(fn.parameters.type, "object");
+    assert.equal(fn.parameters.additionalProperties, false);
+    for (const [arg, schema] of Object.entries(fn.parameters.properties)) {
+      assert.ok(["string", "object"].includes(/** @type {any} */ (schema).type), `${name}.${arg}: a type`);
+      assert.ok(/** @type {any} */ (schema).description.endsWith("."), `${name}.${arg}: a one-line description`);
+    }
+  }
+  assert.deepEqual(MCP.tools.mcp_call.function.parameters.required, ["server", "name", "arguments"]);
+  assert.equal(/** @type {any} */ (MCP.tools.mcp_tools.function.parameters).required, undefined, "{} lists the servers");
+  assert.equal(MCP.names("mcp_call"), "mcp_call needs its exact argument names.");
+  assert.equal(MCP.text("mcp_tools", "query"), "mcp_tools needs text for query.");
+  assert.equal(MCP.unsent(MCP.reasons.stopped), "No tools/call was sent. The user stopped it.");
+  for (const text of [...Object.values(MCP.reasons), ...Object.values(MCP.withheld)]) assert.match(text, /^[A-Z].*\.$/);
+  assert.ok(!RULES.includes("mcp_") && !systemPrompt({ workspace: "C:\\work" }).includes("mcp_"), "the rules don't mention them");
 });
