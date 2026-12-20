@@ -18,7 +18,7 @@ Not yet assigned to a release. A security review of 0.9.3 found five ways a mode
 
 **What asks now that was remembered.** A bash or sh command naming a saved file whose name holds `[`, `{` or `'`, or starts with `~` or `@`, or a path with a backslash and `(`, `)` or `}`, unless the word also holds a space, a tab or `"`, which Git Bash reads as written; a bash or sh path that goes up a `..` after a link, a junction, a name that isn't there or is a file, or a folder written in a spelling other than its real one, such as an 8.3 short name; a bash or sh flag word whose first part names a link, a junction or a file; and a PowerShell command naming a file whose name holds `[` or a backtick, or with a script word or a flag's value starting with `~`. A remembered command whose folders hold more than 16,384 entries together or take more than 1,024 lookups to tell their packages apart (about 256 folders with names Python can import, across the folders it checks), or that Solder can't read in full, asks each time, even when nothing changed; clicking **Run command** starts it once, and it isn't remembered. Any other remembered command asks again only after one of the changes above: a program file added to or removed from its run folder, a named project's folder or, for npm, a `node_modules\.bin` up to the workspace folder; an `obj` import changed; or a Python module or package added or removed where Python looks first.
 
-## 0.9.3 (Unreleased)
+## 0.9.3 (2026-12-20)
 
 A small release after 0.9.2. The fixed prompts and tool definitions are unchanged, so existing cached chats don't miss on them.
 
