@@ -579,7 +579,19 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const listings = new Map();
     /** How many more entries this plan may read for names. */
     let left = NAMES_BUDGET;
-    const folderId = (/** @type {string} */ dir) => win ? dir.toLowerCase() : dir;
+    /** A folder's id in this plan: its real path, which Windows gives in the case each name has on disk, or for one not
+     * made yet its nearest folder's and the rest. So a folder named in another case, by a short name or through a link is
+     * read once, and two whose names differ only in case, in a folder Windows treats case-sensitively (as WSL makes
+     * them), stay two. One that can't be looked at goes by the name it was given. @type {Map<string, string>} */
+    const ids = new Map();
+    const folderId = (/** @type {string} */ dir) => {
+      let id = ids.get(dir);
+      if (id === undefined) {
+        try { id = nearestReal(dir); } catch { id = "?" + dir; }
+        ids.set(dir, id);
+      }
+      return id;
+    };
     /** @param {string} dir */
     const listing = dir => {
       const id = folderId(dir);
@@ -767,7 +779,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       if (!entries) { whole = false; pieces.set("imports " + id, null); return; }
       // MSBuild's imports match files only, in any case.
       const found = entries.filter(entry => !entry.isDirectory?.() && /\.(?:props|targets)$/i.test(entry.name));
-      pieces.set("imports " + id, JSON.stringify(found.map(entry => folderId(entry.name)).sort()));
+      pieces.set("imports " + id, JSON.stringify(found.map(entry => entry.name).sort()));
       for (const entry of found) {
         const file = path.join(obj, entry.name);
         /** The import's stamp, or what it is instead of one; null when it couldn't be read. @type {string | null} */
@@ -782,7 +794,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         } catch {
           if (problem === "unsaved") { unsaved = true; problem = "other"; part = "unsaved"; } else whole = false;
         }
-        pieces.set("import " + folderId(file), part);
+        pieces.set("import " + path.join(id, entry.name), part);
       }
     };
     if (kind === "dotnet") scan.imports.push(run);

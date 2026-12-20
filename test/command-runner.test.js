@@ -2557,3 +2557,32 @@ test("Hardening: a bash or sh word that goes up a \"..\" in a full path, or afte
   try { fs.symlinkSync(path.join(root, "sub"), path.join(root, "link"), "dir"); } catch { return; }
   for (const program of ["bash", "sh"]) assert.equal(plan(program, "link/../data.txt"), false, program);
 });
+
+test("Hardening: folders whose names differ only in case, in a folder Windows treats case-sensitively, are each scanned", { skip: !win && "Needs Windows' case-sensitive folders" }, t => {
+  const { root, tools, context } = fixture(t);
+  for (const name of ["python", "dotnet"]) placeholder(tools, name);
+  const work = path.join(root, "work");
+  fs.mkdirSync(work);
+  // As WSL makes folders on a Windows drive, or fsutil does. Without it there are no such folders to tell apart.
+  const made = require("node:child_process").spawnSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "fsutil.exe"),
+    ["file", "setCaseSensitiveInfo", work, "enable"], { windowsHide: true });
+  if (made.status !== 0) return t.skip("This account can't make a folder case-sensitive");
+  for (const [name, text] of Object.entries({ "tests/test_a.py": "", "TESTS/test_b.py": "", "app/A.csproj": "<Project />", "APP/B.csproj": "<Project />",
+    "app/obj/keep.txt": "", "APP/obj/keep.txt": "" })) {
+    fs.mkdirSync(path.dirname(path.join(work, name)), { recursive: true });
+    fs.writeFileSync(path.join(work, name), text);
+  }
+  assert.deepEqual(fs.readdirSync(work).sort(), ["APP", "TESTS", "app", "tests"]);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan({ ...context, cwd: work }, { program, args });
+  const pytest = ["python", ["-m", "pytest", "tests/test_a.py", "TESTS/test_b.py"]], build = ["dotnet", ["build", "app/A.csproj", "APP/B.csproj"]];
+  for (const [[program, args], added] of /** @type {[[string, string[]], string][]} */ ([[pytest, "tests/json.py"], [pytest, "TESTS/json.py"],
+    [build, "app/git.cmd"], [build, "APP/git.cmd"], [build, "app/obj/A.csproj.x.targets"], [build, "APP/obj/B.csproj.x.targets"]])) {
+    const before = plan(program, args);
+    assert.equal(before?.repeatable, true, program + ": " + added);
+    fs.writeFileSync(path.join(work, added), "<Project />");
+    const after = plan(program, args);
+    assert.equal(after?.repeatable, true, program + ": " + added);
+    assert.notEqual(after.stamp, before.stamp, program + ": " + added);
+    fs.rmSync(path.join(work, added));
+  }
+});
