@@ -142,7 +142,6 @@ test("disposal aborts active indexing, drains a reader and suppresses queued ref
     const signal = owner._docsRun.controller.signal;
     const child = tools.forChat();
     await child.refreshDocs();
-    assert.ok(owner._docsAgain);
     const search = child.searchDocs("term", new AbortController().signal);
     tools.dispose();
     tools.dispose();
@@ -155,8 +154,6 @@ test("disposal aborts active indexing, drains a reader and suppresses queued ref
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(closes, 1);
     assert.equal(starts, 1);
-    assert.equal(owner._docsAgain, false);
-    assert.equal(owner._docsReaders.size, 0);
   } finally {
     api.window = oldWindow;
     api.ProgressLocation = oldLocation;

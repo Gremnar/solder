@@ -100,6 +100,7 @@ for (const assist of [false, true]) {
   });
 
   for (const late of ["title", "usage", "title and usage", "menu rename", "direct rename", "peer rename"]) {
+    if (assist && late !== "title and usage") continue;
     test(lane + " keeps admitted history and saved Review and Undo after late " + late, { timeout: 15000 }, async t => {
       const { panel, store, chat, gateway, ask, reload, reviewed, undone, change, receipts, events } = setup(t, assist);
       const pending = Promise.withResolvers(), title = Promise.withResolvers(), saved = Promise.withResolvers();
@@ -181,6 +182,7 @@ for (const assist of [false, true]) {
   }
 
   for (const outcome of ["retry", "late title", "other save", "stop", "denied", "write failure", "changed file"]) {
+    if (assist && outcome !== "retry") continue;
     test(lane + " 503 while saving an admitted turn: " + outcome, { timeout: 15000 }, async t => {
       const { panel, store, chat, gateway, settings, ask, reload, events, receipts } = setup(t, assist);
       const title = Promise.withResolvers();

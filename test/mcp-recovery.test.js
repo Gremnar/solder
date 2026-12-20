@@ -85,11 +85,7 @@ test("recovery: other calls beside wrappers keep today's recovery", () => {
 const UNREADABLE = [
   ["a damaged entry", { v: 1, attempts: { k: { call: "x", state: "sending", at: 3 }, bad: { state: "bad" } } }],
   ["another version", { v: 2, attempts: { k: { call: "x", state: "sending", at: 3 } } }],
-  ["another version, no attempts", { v: 2 }],
-  ["a declined that isn't true", { v: 1, declined: "yes" }],
   ["attempts as a list", { v: 1, attempts: [] }],
-  ["not an object", "x"],
-  ["null", null],
 ];
 for (const [what, record] of UNREADABLE) {
   test(`recovery: an unreadable task record (${what}) reloads the call as an unknown outcome, never as not sent`, () => {

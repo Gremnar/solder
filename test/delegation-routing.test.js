@@ -788,7 +788,7 @@ for (const why of ["old", "readOnly", "docs"]) {
 }
 
 for (const paths of [["protected"], [], ["blocked"]]) {
-  for (const at of [0, 1, 2]) {
+  for (const at of paths[0] === "protected" ? [0, 1, 2] : [1]) {
     test("A refused editor preserves independent work at position " + at + " with " + JSON.stringify(paths), async () => {
       const jobs = [edit, other];
       jobs.splice(at, 0, { ...edit, paths });

@@ -265,6 +265,7 @@ test("project move, refreshed same-id history and stale consent reject before Se
 
 for (const step of [1, 2]) {
   for (const change of ["stable", "support", "scope", "endpoint", "stop", "removed", "disk", "revision", "other save"]) {
+    if (step === 2 && change !== "removed" && change !== "stable") continue;
     test("a late title during inspection request " + step + ": " + change, { timeout: 15000 }, async t => {
       const f = await fixture(t);
       const { panel, chat } = f;

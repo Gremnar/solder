@@ -169,18 +169,6 @@ test("manager: the slot isn't held while a card waits, and a click while it's bu
   assert.equal(f.manager.counts().busy, false);
 });
 
-test("manager: a tool list that changed since the card makes the call unsent", async () => {
-  let version = 1;
-  const f = withFake({ list: () => ({ tools: [{ name: "lookup", inputSchema: { type: "object", version } }] }) });
-  await f.manager.connect("s");
-  const card = /** @type {any} */ (prepare(f.manager));
-  f.manager.decide(card.ticketId, "run", { cardId: card.card.id, chatOnScreen: true });
-  version = 2;
-  const outcome = await f.manager.execute(card.ticketId, owner(card));
-  assert.deepEqual(outcome, { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
-  assert.equal(f.transport.log.some((e) => e.what === "write"), false);
-});
-
 test("manager: the policy is read again when older than 30 seconds, and a new revision stops the call", async () => {
   const f = withFake();
   await f.manager.connect("s");

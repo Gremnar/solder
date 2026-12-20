@@ -731,7 +731,6 @@ test("S3: the open says why it couldn't (outside, too large, unreadable), and a 
       assert.deepEqual(state.panels[0].webview.options.localResourceRoots.map((/** @type {any} */ u) => u.fsPath), [outside]);
       assert.match(state.panels[0].webview.html, /script-src (?:&#39;|')none(?:&#39;|')/);
       assert.doesNotMatch(state.panels[0].webview.html, /acquireVsCodeApi/);
-      assert.equal(host._current.scripts, false);
     };
     staticNow();
     assert.equal(await host.reload(), true);

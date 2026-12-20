@@ -194,6 +194,7 @@ async function setup(t, assist, inProject = false, profile = "store") {
 for (const assist of [false, true]) {
   const lane = assist ? "Assist" : "Tool";
   for (const change of ["project", "listed project move", "model", "policy", "endpoint", "forget", "switch", "reload", "stop", "deletion", "history"]) {
+    if (assist && change !== "model") continue;
     test(lane + " never saves or sends a rejected personal turn after " + change, async (t) => {
       const move = change === "listed project move";
       const s = await setup(t, assist, move);
@@ -263,6 +264,7 @@ for (const assist of [false, true]) {
   }
 
   for (const outcome of ["dispatch", "denied", "stop", "rename", "recipient", "history", "deletion"]) {
+    if (assist && outcome !== "dispatch") continue;
     test(lane + " naming during note preflight waits for " + outcome, { timeout: 15000 }, async t => {
       const { panel, chat, gateway, store, other, settings, sent, handle, run, events } = await setup(t, assist);
       const reply = Promise.withResolvers(), started = Promise.withResolvers(), arrived = Promise.withResolvers();

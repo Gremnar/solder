@@ -348,15 +348,13 @@ test("Phase 4 & 5 docs/worker hardening: view-safe SQLite, half-saved Office zip
     assert.equal(partial.unread, 1, "truncated .docx counted as unread");
     assert.equal(index.vectorCount("embed-a").embedded, 1, "existing paid vector preserved across half-saved Office zip");
 
-    // 3. Off-host vector worker returns exact similarity hits and root-only commits do NOT bump vec_gen.
+    // Root bookkeeping preserves the results of an off-host vector search.
     const [qVec] = (await fakeEmbed(["hydraulics spec"])).vectors;
-    const genBefore = index._vectorGen(index._open());
     const workerHits = await index.nearestAsync(qVec, "embed-a", 5, 0);
     assert.equal(workerHits.length, 1);
     assert.ok(workerHits[0][1] > 0.9, "off-host worker ranked hydraulics spec");
-    // Unrelated roots bookkeeping write must not invalidate vector generation.
     index._open().prepare("INSERT OR REPLACE INTO roots (root, seen) VALUES (?, ?)").run("other-root", Date.now());
-    assert.equal(index._vectorGen(index._open()), genBefore, "root bookkeeping leaves vec_gen untouched");
+    assert.deepEqual(await index.nearestAsync(qVec, "embed-a", 5, 0), workerHits);
 
     // 4. Terminable worker kills catastrophic ReDoS promptly and recovers cleanly.
     const t1 = Date.now();

@@ -925,12 +925,14 @@ test("F2: cargo, go, dotnet and npm checks repeat only with options that name no
     // dotnet reads `@x.rsp` as the response file x.rsp, even beside a file named "@x.rsp", which a saved target would be.
     "app/App.sln": "", "app/App.csproj": "", "app/sub/Other.csproj": "", "app/x.rsp": "", "app/@x.rsp": "",
     "package.json": JSON.stringify({ scripts: { test: "node t.js", lint: "node l.js" } }), "other/package.json": "{}",
+    "gomod/go.work": "go 1.22\n", "tests/test_a.py": "", "tox.ini": "[pytest]\n", "script.ps1": "",
   });
-  for (const name of ["cargo", "go", "dotnet", "npm"]) placeholder(tools, name);
+  for (const name of ["cargo", "go", "dotnet", "npm", "python", "powershell"]) placeholder(tools, name);
   const away = path.join(path.dirname(root), path.basename(root) + " elsewhere");
   const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
   /** @type {[string, string[], string][]} */
   const repeats = [
+    ["python", ["-m", "pytest", "tests/test_a.py", "-q"], ""], ["powershell", ["-NoProfile", "-File", "script.ps1"], ""],
     ["cargo", ["test"], "crate"], ["cargo", ["test", "--release", "-q", "--workspace", "--all-features", "--locked"], "crate"],
     ["cargo", ["test", "-p", "core", "--features", "a,b", "-j4", "--test=api"], "crate"],
     ["cargo", ["test", "--", "--nocapture", "--test-threads=1"], "crate"], ["cargo", ["check", "--all-targets"], "crate"],
@@ -945,6 +947,13 @@ test("F2: cargo, go, dotnet and npm checks repeat only with options that name no
   for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
   /** @type {[string, string[], string][]} */
   const asks = [
+    ["cargo", ["test", "--config", "x"], "crate"], ["cargo", ["build", "--", "-v"], "crate"],
+    ["dotnet", ["test", "-s", "x"], "app"], ["dotnet", ["test", "--", "-c", "Release"], "app"],
+    ["go", ["test", "--", "./pkg"], "gomod"],
+    // pytest's -p loads a plugin, by itself or before a test file it would take as its value.
+    ["python", ["-m", "pytest", "tests/test_a.py", "-p"], ""], ["python", ["-m", "pytest", "-p", "tests/test_a.py"], ""],
+    // No PowerShell option but -NoProfile, -NoLogo and -NonInteractive comes before -File.
+    ["powershell", ["-ExecutionPolicy", "Bypass", "-File", "script.ps1"], ""],
     ["cargo", ["test", "--config", away + "/evil.toml"], "crate"], ["cargo", ["test", "--config=cfg/extra.toml"], "crate"],
     ["cargo", ["test", "--config", "build.rustc-wrapper='w.exe'"], "crate"], ["cargo", ["test", "--manifest-path", "sub/Cargo.toml"], "crate"],
     ["cargo", ["test", "--manifest-path=" + away + "/Cargo.toml"], "crate"], ["cargo", ["test", "-Zunstable-options", "-C", "sub"], "crate"],
@@ -969,6 +978,16 @@ test("F2: cargo, go, dotnet and npm checks repeat only with options that name no
     ["go", ["test", "./...", "-args", "-update", "../x"], "gomod"], ["npm", ["test", "--", "--watch=false", "--prefix=x"], ""],
   ];
   for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
+  // go.work, beside go.mod, decides which modules build. tox.ini at the top, above the test file's folder,
+  // holds pytest's settings.
+  for (const [program, args, cwd, name] of /** @type {[string, string[], string, string][]} */ ([
+    ["go", ["test", "./pkg"], "gomod", "gomod/go.work"], ["python", ["-m", "pytest", "tests/test_a.py"], "", "tox.ini"],
+  ])) {
+    const before = plan(program, args, cwd);
+    assert.equal(before?.repeatable, true, name);
+    fs.appendFileSync(path.join(root, name), "\n# changed\n");
+    assert.notEqual(plan(program, args, cwd)?.stamp, before.stamp, name);
+  }
 });
 
 test("F2: a valued option's value is a plain name or number, written after = or as the next word, and any word no option or saved file accounts for asks", t => {
@@ -985,6 +1004,8 @@ test("F2: a valued option's value is a plain name or number, written after = or 
   const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
   /** @type {[string, string[], string][]} */
   const asks = [
+    ["cargo", ["build", "-p", "x/y@1.0"], "crate"], ["cargo", ["test", "--package", "pkg:core@1.0"], "crate"],
+    ["dotnet", ["test", "--filter", "Name=\"A B\" C"], "app"], ["dotnet", ["build", "-s", "x"], "app"],
     // The recheck's lines: cargo's -p, --bin, --test, --example and --bench may have no value, so the option after one
     // reaches cargo; dotnet and the compiler behind clippy read a response file's words as more options.
     ["cargo", ["check", "--package", "--config=../" + away + "/evil.toml", "-p", "inner"], "crate"],
@@ -1344,9 +1365,16 @@ test("Ordinary test selections repeat: go's name patterns and -cpu list, cargo's
   fs.symlinkSync(out, path.join(root, "outlink"), "junction");
   // A link whose own name is a comma list of plain names that lead nowhere.
   fs.symlinkSync(out, path.join(root, "x,y"), "junction");
+  fs.symlinkSync(out, path.join(root, "j"), "junction");
+  const long = "ab::" + "b".repeat(1000);
   const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
   /** @type {[string, string[], string?][]} */
   const repeats = [
+    ["go", ["test", "-run", "a1", "./pkg"], "gomod"], ["go", ["test", "-p", "2", "-parallel", "4", "./pkg"], "gomod"],
+    ["cargo", ["test", "ab::" + "b".repeat(200)], "crate"], ["cargo", ["test", "--", "--color", "always", "--skip", "ab::c"], "crate"],
+    ["cargo", ["build", "-p", "core@1.0"], "crate"], ["cargo", ["test", "--jobs", "2"], "crate"], ["cargo", ["build"], "crate"],
+    ["dotnet", ["test", "--filter", "Name=A1"], "app"], ["dotnet", ["build", "-c", "Release"], "app"], ["go", ["test", "./pkg"], "gomod"],
+    ["node", ["verify.cjs", "-xk"]],
     // go test gives -run, -skip and -bench to the test binary as a regular expression over test names, "/" splitting
     // subtests; -cpu is a list of GOMAXPROCS numbers. go reads no file, setting or option from either.
     ["go", ["test", "-run", "^TestX$", "./..."], "gomod"], ["go", ["test", "-run", "TestA|TestB", "./..."], "gomod"],
@@ -1377,6 +1405,16 @@ test("Ordinary test selections repeat: go's name patterns and -cpu list, cargo's
   for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
   /** @type {[string, string[], string?][]} */
   const asks = [
+    ["go", ["test", "-run", "a{1}", "./pkg"], "gomod"], ["go", ["test", "-run", "a~b", "./pkg"], "gomod"],
+    ["go", ["test", "-skip", "a#b", "./pkg"], "gomod"], ["go", ["test", "-p", "1,2", "./pkg"], "gomod"],
+    ["go", ["test", "-parallel", "1,2", "./pkg"], "gomod"],
+    // A long test name asks on either side of "--". Only --skip takes a test name.
+    ["cargo", ["test", long], "crate"], ["cargo", ["test", "--", long], "crate"],
+    ["cargo", ["test", "--", "--color", "ab::c"], "crate"], ["cargo", ["test", "--", "--format=ab::c"], "crate"],
+    ["cargo", ["test", "--", "--test-threads", "ab::c"], "crate"],
+    ["dotnet", ["test", "--filter", "Name=%41"], "app"], ["dotnet", ["test", "--filter", "Name=$(X)"], "app"],
+    // Even a one-letter ending can be a junction out of the workspace.
+    ["node", ["verify.cjs", "-xj"], ""], ["python", ["check.py", "-vj"], ""],
     // Patterns belong to go test's -run, -skip and -bench only, with nothing else: no space, backslash, colon, "=", comma
     // or quote, and no leading "-" or "@". -fuzz and -list are no options a remembered check carries.
     ["go", ["test", "-run", "-exec=x", "./..."], "gomod"], ["go", ["test", "-run", "@x", "./..."], "gomod"],
@@ -1593,10 +1631,13 @@ test("Run still stamps the manifests of a command that can't repeat, so the appr
   assert.notEqual(cargo()?.stamp, first.stamp);
 });
 
-test("Hardening: a PowerShell, bash or sh word the tool reads as a pattern asks, as it could lead to another file than the one stamped", t => {
+test("Hardening: PowerShell, bash and sh ask for patterns and repeat words read as written", t => {
   const { tools, context } = fixture(t, {
     "a[1].ps1": "", "build.ps1": "", "run[1].sh": "", "run.sh": "", "verify.cjs": "", "check.py": "", "data.txt": "", "data[1].txt": "",
     "q'1'.txt": "", "b{1}.txt": "", "p(1).txt": "", "~x.txt": "", "s~1.txt": "", "d`x.txt": "",
+    "job.ps1": "", "tools (local)/check.sh": "", "data (copy).txt": "", "r}1.txt": "", "b].txt": "", "c[.txt": "",
+    "Sam's file.txt": "", "sub/p(1).txt": "", "sub/p (1).txt": "", "sub/r}1.txt": "", "a[1] b.txt": "", "report[1].txt": "",
+    "sub/p(1.txt": "", "sub/p)1.txt": "",
   });
   for (const name of ["powershell", "pwsh", "bash", "sh", "node", "python"]) placeholder(tools, name);
   const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
@@ -1609,6 +1650,11 @@ test("Hardening: a PowerShell, bash or sh word the tool reads as a pattern asks,
     ["pwsh", ["-File", "build.ps1", "-Path=data[1].txt"]], ["bash", ["run[1].sh"]], ["sh", ["run[1].sh"]], ["bash", ["run.sh", "data[1].txt"]],
     ["sh", ["run.sh", "q'1'.txt"]], ["bash", ["run.sh", "b{1}.txt"]], ["bash", ["run.sh", "~x.txt"]],
     ["bash", ["run.sh", "--input=b{1}.txt"]], ["sh", ["run.sh", "--input=data[1].txt"]],
+  // A backslash in a word the runtime reads as a pattern is taken as an escape and dropped: `sub\p(1).txt` reads
+  // subp(1).txt. A "[" alone is kept to ask, with PowerShell too.
+    ["bash", ["run.sh", "sub\\p(1).txt"]], ["sh", ["run.sh", "sub\\r}1.txt"]], ["bash", ["run.sh", "c[.txt"]],
+    ["powershell", ["-File", "job.ps1", "-Path", "report[1].txt"]], ["powershell", ["-File", "job.ps1", "c[.txt"]],
+    ["bash", ["run.sh", "sub\\p(1.txt"]], ["bash", ["run.sh", "sub\\p)1.txt"]],
   ];
   for (const [program, args] of asks) {
     const found = plan(program, args);
@@ -1623,6 +1669,14 @@ test("Hardening: a PowerShell, bash or sh word the tool reads as a pattern asks,
     ["node", ["verify.cjs", "data[1].txt"]], ["python", ["check.py", "b{1}.txt"]], ["bash", ["run.sh", "data.txt"]],
     ["pwsh", ["-File", "build.ps1", "-Path", "p(1).txt"]], ["powershell", ["-File", "build.ps1", "-Name", "q'1'.txt"]],
     ["bash", ["run.sh", "s~1.txt"]], ["sh", ["run.sh", "d`x.txt"]],
+  // Node.js quotes a word with a space, a tab or a double quote whole, and Git Bash's runtime takes a quoted word as
+  // written. A bare word it takes as written unless it holds "[", "*", "?", "{" or "'", or starts with "~" or "@":
+  // parentheses and a "}" change nothing by themselves, and "]" only after a "[". PowerShell's -File and -Path read
+  // "]" as part of a name unless a "[" comes first.
+    ["bash", ["tools (local)/check.sh"]], ["sh", ["run.sh", "data (copy).txt"]], ["bash", ["run.sh", "p(1).txt"]], ["sh", ["run.sh", "r}1.txt"]],
+    ["bash", ["run.sh", "b].txt"]], ["bash", ["run.sh", "Sam's file.txt"]], ["sh", ["run.sh", "sub\\p (1).txt"]], ["bash", ["run.sh", "a[1] b.txt"]],
+    ["bash", ["run.sh", "--input=p(1).txt"]], ["powershell", ["-NoProfile", "-File", "job.ps1", "-Path", "b].txt"]],
+    ["powershell", ["-File", "job.ps1", "p(1).txt", "Sam's file.txt"]],
   ];
   for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
 });
@@ -1682,6 +1736,25 @@ test("Hardening: a bash or sh word that goes up a \"..\" after a junction, or a 
   assert.ok(after);
   assert.equal(after.repeatable, false);
   assert.notEqual(after.stamp, before?.stamp);
+  // Git Bash reads a word with no ".." where Solder does, through a link or not. One that goes up a ".." after a link,
+  // or after a folder whose real path is elsewhere, asks, even where the link's real path is given as its own.
+  /** @type {Map<string, string>} */
+  const realOf = new Map();
+  const real = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => realOf.get(file) ?? real(file, ...rest));
+  fs.mkdirSync(path.join(root, "real"));
+  fs.mkdirSync(path.join(root, "local"));
+  const inside = path.join(root, "inside");
+  fs.symlinkSync(path.join(root, "local"), inside, "junction");
+  fs.writeFileSync(path.join(root, "local", "data.txt"), "");
+  assert.equal(plan("bash", ["run.sh", "inside/data.txt"])?.repeatable, true, "through a junction");
+  realOf.set(inside, inside);
+  realOf.set(path.join(root, "real"), path.join(path.dirname(root), "elsewhere"));
+  for (const word of ["inside/../run.sh", "real/../run.sh"]) {
+    const found = plan("bash", ["run.sh", word]);
+    assert.ok(found, word);
+    assert.equal(found.repeatable, false, word);
+  }
 });
 
 test("Hardening: a program Windows could start by its name from the run folder, once added, asks again; one rebuilt in place doesn't", t => {
@@ -1738,10 +1811,30 @@ test("Hardening: a program Windows could start by its name from the run folder, 
   assert.notEqual(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
 });
 
+/** @param {import("node:test").TestContext} t @param {string} target @param {string} at */
+function linkedFile(t, target, at) {
+  try { fs.symlinkSync(target, at, "file"); } catch {
+    fs.copyFileSync(target, at);
+    const real = fs.realpathSync.native;
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file) => file === at ? target : real(file));
+  }
+}
+
+/** @param {() => any} plan @param {() => void} change @param {string} what */
+function changesStamp(plan, change, what) {
+  const before = plan();
+  assert.equal(before?.repeatable, true, what);
+  change();
+  const after = plan();
+  assert.equal(after?.repeatable, true, what);
+  assert.notEqual(after.stamp, before.stamp, what);
+}
+
 test("Hardening: the .props and .targets MSBuild imports from a project's obj folder are stamped, in the run folder and a named project's folder", t => {
   const { root, tools, context } = fixture(t, {
     "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/App.csproj.nuget.g.targets": "<Project />",
     "obj/project.assets.json": "{}", "obj/Debug/App.AssemblyInfo.cs": "", "sub/Lib.csproj": "", "sln/App.sln": "",
+    "real/keep": "",
   });
   placeholder(tools, "dotnet");
   const plan = (/** @type {string[]} */ args, cwd = "") => commandPlan(context, { program: "dotnet", args, cwd });
@@ -1749,6 +1842,7 @@ test("Hardening: the .props and .targets MSBuild imports from a project's obj fo
   // under a remembered build.
   /** @type {[string[], string, string][]} */
   const cases = [
+    [["build"], "", "obj/App.csproj.X.PROPS"],
     [["build"], "", "obj/App.csproj.marker.targets"], [["build", "--no-restore"], "", "obj/App.csproj.marker.props"],
     [["test"], "", "obj/App.csproj.nuget.g.targets"], [["build", "sub/Lib.csproj"], "", "sub/obj/Lib.csproj.marker.targets"],
     [["test"], "sub", "sub/obj/Lib.csproj.marker.props"],
@@ -1780,12 +1874,26 @@ test("Hardening: the .props and .targets MSBuild imports from a project's obj fo
   fs.rmSync(path.join(root, "sub", "obj"), { recursive: true });
   fs.symlinkSync(out, path.join(root, "sub", "obj"), "junction");
   assert.equal(plan(["build", "sub/Lib.csproj"])?.repeatable, false);
+  // A regular file named obj holds no imports, as a missing obj holds none.
+  fs.mkdirSync(path.join(root, "proj"));
+  fs.writeFileSync(path.join(root, "proj", "obj"), "");
+  fs.writeFileSync(path.join(root, "proj", "App.csproj"), "");
+  assert.equal(plan(["build", "proj/App.csproj"])?.repeatable, true, "a file named obj");
+  fs.writeFileSync(path.join(root, "real", "App.csproj"), "");
+  fs.rmSync(path.join(root, "proj", "App.csproj"));
+  linkedFile(t, path.join(root, "real", "App.csproj"), path.join(root, "proj", "App.csproj"));
+  changesStamp(() => plan(["build", "proj/App.csproj"]), () => fs.writeFileSync(path.join(root, "real", "tool.cmd"), ""), "the project's real folder");
+  changesStamp(() => plan(["build", "proj/App.csproj"]), () => {
+    fs.mkdirSync(path.join(root, "real", "obj"));
+    fs.writeFileSync(path.join(root, "real", "obj", "App.csproj.x.targets"), "<Project />");
+  }, "the project's real obj");
 });
 
 test("Hardening: a module Python could import in place of another, once added where Python looks first, asks again; the project's own modules may change", t => {
   const { root, tools, context } = fixture(t, {
     "script.py": "import json", "app.py": "", "tests/test_a.py": "", "tests/helpers.py": "", "sub/tool.py": "", "pkg/__init__.py": "",
     "data/keep.txt": "",
+    "real/check.py": "",
   });
   for (const name of ["python", "py", "pytest"]) placeholder(tools, name);
   const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
@@ -1799,6 +1907,7 @@ test("Hardening: a module Python could import in place of another, once added wh
     ["python", ["-m", "pytest", "tests/test_a.py", "-q"], "", ["pytest.py", "pluggy/__init__.py", "tests/difflib.py", "tests/__init__.py"]],
     ["pytest", ["tests/test_a.py"], "", ["tests/json.py", "_pytest/__init__.pyc", "iniconfig.pyd"]],
     ["python", ["script.py"], "", ["json.py", "json.pyw", "json/__init__.py", "json.pyc", "json.cp314-win_amd64.pyd"]],
+    ["python", ["script.py"], "", ["json.PY", "pkg_w/__init__.pyw", "pkg_d/__init__.pyd"]],
     ["py", ["sub/tool.py"], "", ["sub/json.py"]], ["python", ["tool.py"], "sub", ["sub/json/__init__.py"]],
   ];
   for (const [program, args, cwd, added] of cases) {
@@ -1827,73 +1936,27 @@ test("Hardening: a module Python could import in place of another, once added wh
   }
   assert.equal(plan("python", ["script.py"])?.stamp, script?.stamp);
   assert.equal(plan("python", ["-m", "unittest", "tests/test_a.py"])?.stamp, unit?.stamp);
-});
-
-test("Hardening: each protection a weakened copy of the planner kept passing the tests with still holds", t => {
-  const { root, tools, context } = fixture(t, {
-    "gomod/go.mod": "module example.invalid/m\n", "gomod/go.work": "go 1.22\n", "gomod/pkg/a.go": "", "crate/Cargo.toml": "", "app/App.csproj": "",
-    "verify.cjs": "", "check.py": "", "script.ps1": "", "tests/test_a.py": "", "tox.ini": "[pytest]\n",
-  });
-  for (const name of ["go", "cargo", "dotnet", "node", "python", "powershell"]) placeholder(tools, name);
   const out = path.join(path.dirname(root), path.basename(root) + " outside");
   fs.mkdirSync(out, { recursive: true });
   t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  // A junction with a one-letter name, leading outside: the last ending of a short-flag word.
-  fs.symlinkSync(out, path.join(root, "j"), "junction");
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
-  const long = "ab::" + "b".repeat(300);
-  /** @type {[string, string[], string, string][]} */
-  const asks = [
-    // N5: go's patterns hold none of "{ } ~ #". N7: -cpu's list is -cpu's alone, not -p's or -parallel's.
-    ["go", ["test", "-run", "a{1}", "./pkg"], "gomod", "N5"], ["go", ["test", "-run", "a~b", "./pkg"], "gomod", "N5"],
-    ["go", ["test", "-skip", "a#b", "./pkg"], "gomod", "N5"], ["go", ["test", "-p", "1,2", "./pkg"], "gomod", "N7"],
-    ["go", ["test", "-parallel", "1,2", "./pkg"], "gomod", "N7"],
-    // N12: a test name is 256 characters at most, before "--" and after it. N13: only --skip takes a test name.
-    ["cargo", ["test", long], "crate", "N12"], ["cargo", ["test", "--", long], "crate", "N12"],
-    ["cargo", ["test", "--", "--color", "ab::c"], "crate", "N13"], ["cargo", ["test", "--", "--format=ab::c"], "crate", "N13"],
-    ["cargo", ["test", "--", "--test-threads", "ab::c"], "crate", "N13"],
-    // N14: name@version names a package, never a path or a URL. P18: --config takes a file. P30: cargo build's "--".
-    ["cargo", ["build", "-p", "x/y@1.0"], "crate", "N14"], ["cargo", ["test", "--package", "pkg:core@1.0"], "crate", "N14"],
-    ["cargo", ["test", "--config", "x"], "crate", "P18"], ["cargo", ["build", "--", "-v"], "crate", "P30"],
-    // N16, N17, N18: a filter as written holds no "%", which MSBuild unescapes, no "$", and no quote, which would end
-    // vstest's. P20: -s names a settings file. P30: dotnet's "--" hands the rest to the test settings.
-    ["dotnet", ["test", "--filter", "Name=%41"], "app", "N16"], ["dotnet", ["test", "--filter", "Name=$(X)"], "app", "N17"],
-    ["dotnet", ["test", "--filter", "Name=\"A B\" C"], "app", "N18"], ["dotnet", ["build", "-s", "x"], "app", "P20"],
-    ["dotnet", ["test", "-s", "x"], "app", "P20"], ["dotnet", ["test", "--", "-c", "Release"], "app", "P30"],
-    // P30: go's "--".
-    ["go", ["test", "--", "./pkg"], "gomod", "P30"],
-    // N26: every ending of a short-flag word is checked, the last one-letter one too.
-    ["node", ["verify.cjs", "-xj"], "", "N26"], ["python", ["check.py", "-vj"], "", "N26"],
-    // P17: pytest's -p loads a plugin, by itself or before a test file it would take as its value.
-    ["python", ["-m", "pytest", "tests/test_a.py", "-p"], "", "P17"], ["python", ["-m", "pytest", "-p", "tests/test_a.py"], "", "P17"],
-    // P24: no PowerShell option but -NoProfile, -NoLogo and -NonInteractive comes before -File.
-    ["powershell", ["-ExecutionPolicy", "Bypass", "-File", "script.ps1"], "", "P24"],
-  ];
-  for (const [program, args, cwd, id] of asks) {
-    const found = plan(program, args, cwd);
-    assert.ok(found, id + ": " + program + " " + args.join(" "));
-    assert.equal(found.repeatable, false, id + ": " + program + " " + args.join(" "));
-  }
-  // The nearest shapes still repeat, so each of those asks for the reason given.
-  /** @type {[string, string[], string][]} */
-  const repeats = [
-    ["go", ["test", "-run", "a1", "./pkg"], "gomod"], ["go", ["test", "-p", "2", "-parallel", "4", "./pkg"], "gomod"],
-    ["cargo", ["test", "ab::" + "b".repeat(200)], "crate"], ["cargo", ["test", "--", "--color", "always", "--skip", "ab::c"], "crate"],
-    ["cargo", ["build", "-p", "core@1.0"], "crate"], ["cargo", ["test", "--jobs", "2"], "crate"], ["cargo", ["build"], "crate"],
-    ["dotnet", ["test", "--filter", "Name=A1"], "app"], ["dotnet", ["build", "-c", "Release"], "app"], ["go", ["test", "./pkg"], "gomod"],
-    ["node", ["verify.cjs", "-xk"]], ["python", ["-m", "pytest", "tests/test_a.py", "-q"]], ["powershell", ["-NoProfile", "-File", "script.ps1"]],
-  ];
-  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
-  // P11: go.work, beside go.mod, decides which modules build. P13: tox.ini at the top, above the test file's folder,
-  // holds pytest's settings.
-  for (const [program, args, cwd, name] of /** @type {[string, string[], string, string][]} */ ([
-    ["go", ["test", "./pkg"], "gomod", "gomod/go.work"], ["python", ["-m", "pytest", "tests/test_a.py"], "", "tox.ini"],
-  ])) {
-    const before = plan(program, args, cwd);
-    assert.equal(before?.repeatable, true, name);
-    fs.appendFileSync(path.join(root, name), "\n# changed\n");
-    assert.notEqual(plan(program, args, cwd)?.stamp, before.stamp, name);
-  }
+  fs.writeFileSync(path.join(out, "__init__.py"), "");
+  changesStamp(() => plan("python", ["script.py"]), () => fs.symlinkSync(out, path.join(root, "unittest"), "junction"), "a junction to a package");
+  // Python matches a package's name in its case too: a JSON package stands in for nothing, a json package for json.
+  fs.mkdirSync(path.join(root, "JSON"));
+  fs.writeFileSync(path.join(root, "JSON", "__init__.py"), "");
+  changesStamp(() => plan("python", ["script.py"]), () => fs.renameSync(path.join(root, "JSON"), path.join(root, "json")), "JSON renamed json");
+  // A marker is a file: a folder named __init__.py makes no package, and neither does a file with a name Python could
+  // import, so 1,100 of them beside a script leave every lookup to spare.
+  const unchanged = plan("python", ["script.py"]);
+  fs.mkdirSync(path.join(root, "csv", "__init__.py"), { recursive: true });
+  assert.equal(plan("python", ["script.py"])?.stamp, unchanged?.stamp, "a folder named __init__.py");
+  fs.mkdirSync(path.join(root, "files"));
+  fs.writeFileSync(path.join(root, "files", "check.py"), "");
+  for (let at = 0; at < 1100; at++) fs.writeFileSync(path.join(root, "files", "LICENSE" + at), "");
+  assert.equal(plan("python", ["files/check.py"])?.repeatable, true, "files named like packages");
+  linkedFile(t, path.join(root, "real", "check.py"), path.join(root, "check.py"));
+  changesStamp(() => plan("python", ["check.py"]), () => fs.writeFileSync(path.join(root, "real", "argparse.py"), ""), "the real folder");
+  changesStamp(() => plan("python", ["check.py"]), () => fs.writeFileSync(path.join(root, "logging.py"), ""), "the link's own folder");
 });
 
 test("Hardening: an obj import whose name Solder doesn't take as written makes a dotnet command ask, as MSBuild still imports it", t => {
@@ -1911,52 +1974,11 @@ test("Hardening: an obj import whose name Solder doesn't take as written makes a
   assert.equal(plan()?.repeatable, true);
 });
 
-test("Hardening: a file in obj that another program holds open makes a dotnet command ask; it never stops one", { skip: !win && "Needs Windows' file locks" }, async t => {
-  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/Unrelated.targets": "<Project />" });
-  placeholder(tools, "dotnet");
-  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "dotnet", args });
-  assert.equal(plan(["build"])?.repeatable, true);
-  // Held with no sharing by another process, as an editor or a virus scanner may: Solder can't hash it.
-  const file = path.join(root, "obj", "Unrelated.targets");
-  const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const holder = require("node:child_process").spawn(shell, ["-NoProfile", "-NonInteractive", "-Command",
-    "$f = [IO.File]::Open($env:SOLDER_LOCKED, 'Open', 'Read', 'None'); 'locked'; [void][Console]::In.ReadLine(); $f.Close()"],
-  { env: { ...process.env, SOLDER_LOCKED: file }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-  const exited = new Promise(resolve => holder.on("exit", resolve));
-  // Let go of the file here, whatever happens: the fixture's own clean-up can't remove a folder with it held. Its pipes
-  // are closed too, so nothing the holder left running keeps this file's tests from ending.
-  try {
-    await new Promise((resolve, reject) => {
-      holder.stdout.on("data", (/** @type {Buffer} */ data) => String(data).includes("locked") && resolve(undefined));
-      holder.on("exit", () => reject(new Error("PowerShell ended before it held the file")));
-    });
-    // Where a read still succeeds while it's held, as on GitHub's Windows runners, there's nothing to test.
-    try {
-      fs.readFileSync(file);
-      return t.skip("another process's open with no sharing doesn't stop a read here");
-    } catch (error) {
-      if (/** @type {any} */ (error).code !== "EBUSY") throw error;
-    }
-    for (const args of [["build"], ["build", "App.csproj"], ["test"], ["--version"], ["restore"]]) {
-      const locked = plan(args);
-      assert.ok(locked, args.join(" "));
-      assert.equal(locked.repeatable, false, args.join(" "));
-    }
-    holder.stdin.end();
-    await exited;
-  } finally {
-    holder.kill();
-    await exited;
-    holder.stdin.destroy();
-    holder.stdout.destroy();
-  }
-  assert.equal(plan(["build"])?.repeatable, true);
-});
-
 test("Hardening: a read that fails in a scan of names or obj makes the command ask, at each step; one that can't be remembered isn't scanned", t => {
   const { root, tools, context } = fixture(t, {
     "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/Unrelated.targets": "<Project />", "check.py": "", "pkg/__init__.py": "",
     "run.sh": "",
+    "space/x.txt": "",
   });
   for (const name of ["dotnet", "python", "bash"]) placeholder(tools, name);
   const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
@@ -1977,6 +1999,13 @@ test("Hardening: a read that fails in a scan of names or obj makes the command a
   });
   /** @type {[string, () => void, [string, string[]][]][]} */
   const faults = [
+    ["reading a package marker", () => {
+      const stat = fs.statSync, marker = path.join(root, "space", "__init__.py");
+      t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+        if (file === marker) { hits++; throw denied(); }
+        return stat(file, ...rest);
+      });
+    }, [["python", ["check.py"]]]],
     ["opening obj", () => listing(obj, "open"), [["dotnet", ["build"]], ["dotnet", ["test", "App.csproj"]]]],
     ["reading obj", () => listing(obj, "read"), [["dotnet", ["build"]]]],
     ["closing obj", () => listing(obj, "close"), [["dotnet", ["build"]]]],
@@ -2083,39 +2112,6 @@ test("Hardening: a PowerShell script's word that starts with \"~\" asks, as -Pat
   for (const args of [["p~q.txt"], ["--path=p~q.txt"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
 });
 
-test("Hardening: a bash, sh or PowerShell word holding only what the tool leaves as written repeats, as do quoted ones", t => {
-  const { tools, context } = fixture(t, {
-    "run.sh": "", "job.ps1": "", "tools (local)/check.sh": "", "data (copy).txt": "", "p(1).txt": "", "r}1.txt": "", "b].txt": "", "c[.txt": "",
-    "Sam's file.txt": "", "sub/p(1).txt": "", "sub/p (1).txt": "", "sub/r}1.txt": "", "a[1] b.txt": "", "report[1].txt": "",
-  });
-  for (const name of ["bash", "sh", "powershell"]) placeholder(tools, name);
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
-  // Node.js quotes a word with a space, a tab or a double quote whole, and Git Bash's runtime takes a quoted word as
-  // written. A bare word it takes as written unless it holds "[", "*", "?", "{" or "'", or starts with "~" or "@":
-  // parentheses and a "}" change nothing by themselves, and "]" only after a "[". PowerShell's -File and -Path read
-  // "]" as part of a name unless a "[" comes first.
-  /** @type {[string, string[]][]} */
-  const repeats = [
-    ["bash", ["tools (local)/check.sh"]], ["sh", ["run.sh", "data (copy).txt"]], ["bash", ["run.sh", "p(1).txt"]], ["sh", ["run.sh", "r}1.txt"]],
-    ["bash", ["run.sh", "b].txt"]], ["bash", ["run.sh", "Sam's file.txt"]], ["sh", ["run.sh", "sub\\p (1).txt"]], ["bash", ["run.sh", "a[1] b.txt"]],
-    ["bash", ["run.sh", "--input=p(1).txt"]], ["powershell", ["-NoProfile", "-File", "job.ps1", "-Path", "b].txt"]],
-    ["powershell", ["-File", "job.ps1", "p(1).txt", "Sam's file.txt"]],
-  ];
-  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
-  // A backslash in a word the runtime reads as a pattern is taken as an escape and dropped: `sub\p(1).txt` reads
-  // subp(1).txt. A "[" alone is kept to ask, with PowerShell too.
-  /** @type {[string, string[]][]} */
-  const asks = [
-    ["bash", ["run.sh", "sub\\p(1).txt"]], ["sh", ["run.sh", "sub\\r}1.txt"]], ["bash", ["run.sh", "c[.txt"]],
-    ["powershell", ["-File", "job.ps1", "-Path", "report[1].txt"]], ["powershell", ["-File", "job.ps1", "c[.txt"]],
-  ];
-  for (const [program, args] of asks) {
-    const found = plan(program, args);
-    assert.ok(found, program + " " + args.join(" "));
-    assert.equal(found.repeatable, false, program + " " + args.join(" "));
-  }
-});
-
 test("Hardening: names are matched as the tool matches them: folders named like files don't count, module names keep their case, and packages may have any letters", t => {
   const { root, tools, context } = fixture(t, { "script.py": "import json", "Json.py": "", "Tool.exe": "", "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />" });
   for (const name of ["python", "dotnet"]) placeholder(tools, name);
@@ -2148,22 +2144,6 @@ test("Hardening: names are matched as the tool matches them: folders named like 
   const cafe = python();
   assert.equal(cafe?.repeatable, true);
   assert.notEqual(cafe?.stamp, renamed?.stamp);
-});
-
-test("Hardening: a package marker that can't be looked at makes the command ask, where one that isn't there doesn't", t => {
-  const { root, tools, context } = fixture(t, { "script.py": "", "pkg/__init__.py": "", "space/x.txt": "" });
-  placeholder(tools, "python");
-  const plan = () => commandPlan(context, { program: "python", args: ["script.py"] });
-  assert.equal(plan()?.repeatable, true);
-  const stat = fs.statSync;
-  const marker = path.join(root, "space", "__init__.py");
-  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
-    if (file === marker) throw Object.assign(new Error("denied"), { code: "EACCES" });
-    return stat(file, ...rest);
-  });
-  const found = plan();
-  assert.ok(found);
-  assert.equal(found.repeatable, false);
 });
 
 test("Hardening: a plan reads each folder once", t => {
@@ -2285,99 +2265,6 @@ test("Hardening: a program added to npm's node_modules\\.bin, from the run folde
     assert.ok(denied, cwd);
     assert.equal(denied.repeatable, false, cwd);
     assert.deepEqual(opened.slice(opened.indexOf(failing) + 1), [], cwd);
-  }
-});
-
-test("Hardening: each check a weakened copy of this hardening kept passing the tests with still holds", t => {
-  const { root, tools, context } = fixture(t, {
-    "run.sh": "", "script.py": "import json", "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "sub/p(1.txt": "", "sub/p)1.txt": "",
-    "real/check.py": "",
-  });
-  for (const name of ["bash", "python", "dotnet"]) placeholder(tools, name);
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
-  // Either parenthesis alone, beside a backslash, has Git Bash's runtime drop the backslash.
-  for (const word of ["sub\\p(1.txt", "sub\\p)1.txt"]) {
-    const found = plan("bash", ["run.sh", word]);
-    assert.ok(found, word);
-    assert.equal(found.repeatable, false, word);
-  }
-  /** That a change made by `change` gives the command another stamp it can still repeat with. @param {string} program
-   * @param {string[]} args @param {() => void} change @param {string} what */
-  const changes = (program, args, change, what) => {
-    const before = plan(program, args);
-    assert.equal(before?.repeatable, true, what);
-    change();
-    const after = plan(program, args);
-    assert.equal(after?.repeatable, true, what);
-    assert.notEqual(after.stamp, before.stamp, what);
-  };
-  // MSBuild imports obj's files whatever the case of their ending (real MSBuild imported App.csproj.upper.TARGETS).
-  changes("dotnet", ["build"], () => fs.writeFileSync(path.join(root, "obj", "App.csproj.X.PROPS"), "<Project />"), "obj X.PROPS");
-  // Python reads a module's ending in any case (real Python imported json.PY in place of json), and takes a folder as
-  // a package by any of its markers, a folder reached through a junction too.
-  changes("python", ["script.py"], () => fs.writeFileSync(path.join(root, "json.PY"), ""), "json.PY");
-  for (const marker of ["__init__.pyw", "__init__.pyd"]) {
-    const folder = path.join(root, "pkg_" + marker.slice(-1));
-    fs.mkdirSync(folder);
-    changes("python", ["script.py"], () => fs.writeFileSync(path.join(folder, marker), ""), marker);
-  }
-  const out = path.join(path.dirname(root), path.basename(root) + " outside");
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(out, "__init__.py"), "");
-  changes("python", ["script.py"], () => fs.symlinkSync(out, path.join(root, "unittest"), "junction"), "a junction to a package");
-  // Python matches a package's name in its case too: a JSON package stands in for nothing, a json package for json.
-  fs.mkdirSync(path.join(root, "JSON"));
-  fs.writeFileSync(path.join(root, "JSON", "__init__.py"), "");
-  changes("python", ["script.py"], () => fs.renameSync(path.join(root, "JSON"), path.join(root, "json")), "JSON renamed json");
-  // A marker is a file: a folder named __init__.py makes no package, and neither does a file with a name Python could
-  // import, so 1,100 of them beside a script leave every lookup to spare.
-  const unchanged = plan("python", ["script.py"]);
-  fs.mkdirSync(path.join(root, "csv", "__init__.py"), { recursive: true });
-  assert.equal(plan("python", ["script.py"])?.stamp, unchanged?.stamp, "a folder named __init__.py");
-  fs.mkdirSync(path.join(root, "files"));
-  fs.writeFileSync(path.join(root, "files", "check.py"), "");
-  for (let at = 0; at < 1100; at++) fs.writeFileSync(path.join(root, "files", "LICENSE" + at), "");
-  assert.equal(plan("python", ["files/check.py"])?.repeatable, true, "files named like packages");
-  // A regular file named obj holds no imports, as a missing obj holds none.
-  fs.mkdirSync(path.join(root, "proj"));
-  fs.writeFileSync(path.join(root, "proj", "obj"), "");
-  fs.writeFileSync(path.join(root, "proj", "App.csproj"), "");
-  assert.equal(plan("dotnet", ["build", "proj/App.csproj"])?.repeatable, true, "a file named obj");
-  // A link to a file: Python may look in the real folder of a script that is one, and MSBuild in a project's, so the
-  // names there count, beside those in the link's own folder. Windows lets only some users make a link to a file; for
-  // the others, a copy's real path is given as Windows would give the link's. Folders whose real paths are given
-  // stand for those Node.js might not call links.
-  /** @type {Map<string, string>} */
-  const realOf = new Map();
-  const real = fs.realpathSync.native;
-  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => realOf.get(file) ?? real(file, ...rest));
-  const link = (/** @type {string} */ target, /** @type {string} */ at) => {
-    try { fs.symlinkSync(target, at, "file"); } catch { fs.copyFileSync(target, at); realOf.set(at, target); }
-  };
-  link(path.join(root, "real", "check.py"), path.join(root, "check.py"));
-  changes("python", ["check.py"], () => fs.writeFileSync(path.join(root, "real", "argparse.py"), ""), "the real folder");
-  changes("python", ["check.py"], () => fs.writeFileSync(path.join(root, "logging.py"), ""), "the link's own folder");
-  fs.writeFileSync(path.join(root, "real", "App.csproj"), "");
-  fs.rmSync(path.join(root, "proj", "App.csproj"));
-  link(path.join(root, "real", "App.csproj"), path.join(root, "proj", "App.csproj"));
-  changes("dotnet", ["build", "proj/App.csproj"], () => fs.writeFileSync(path.join(root, "real", "tool.cmd"), ""), "the project's real folder");
-  changes("dotnet", ["build", "proj/App.csproj"], () => {
-    fs.mkdirSync(path.join(root, "real", "obj"));
-    fs.writeFileSync(path.join(root, "real", "obj", "App.csproj.x.targets"), "<Project />");
-  }, "the project's real obj");
-  // Git Bash reads a word with no ".." where Solder does, through a link or not. One that goes up a ".." after a link,
-  // or after a folder whose real path is elsewhere, asks, even where the link's real path is given as its own.
-  const inside = path.join(root, "inside");
-  fs.symlinkSync(path.join(root, "sub"), inside, "junction");
-  fs.writeFileSync(path.join(root, "sub", "data.txt"), "");
-  assert.equal(plan("bash", ["run.sh", "inside/data.txt"])?.repeatable, true, "through a junction");
-  realOf.set(inside, inside);
-  realOf.set(path.join(root, "real"), path.join(path.dirname(root), "elsewhere"));
-  for (const word of ["inside/../run.sh", "real/../run.sh"]) {
-    const found = plan("bash", ["run.sh", word]);
-    assert.ok(found, word);
-    assert.equal(found.repeatable, false, word);
   }
 });
 

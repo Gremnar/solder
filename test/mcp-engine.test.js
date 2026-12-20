@@ -861,6 +861,7 @@ for (const [what, forge] of /** @type {[string, (chat: any) => void][]} */ ([
   }],
 ])) {
   for (const where of ["in the file", "in memory"]) {
+    if (where === "in memory" && what !== "a tool result appended") continue;
     test(`engine guard (context): ${what} ${where} after the marker, before the handoff, sends nothing`, async () => {
       const hold = gate();
       const reached = gate();

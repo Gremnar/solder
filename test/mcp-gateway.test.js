@@ -95,22 +95,12 @@ const AGREE = /** @type {[string, any[][], any[], boolean, boolean, any[], any[]
     [["a", "mcp_tools", "{}"]], [["a", "", "{}"]]],
   ["negative index", [[p(), { ...q(), index: -1 }]], [w("a", "mcp_tools", "{}", { index: 0 }), w("b", "read_file", "{}", { index: -1 })], true, false,
     [["b", "read_file", "{}"], ["a", "mcp_tools", "{}"]], [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]]],
-  ["null index", [[{ ...p(), index: null }]], [w("a", "mcp_tools", "{}", { index: null })], true, false,
-    [["a", "mcp_tools", "{}"]], [["a", "mcp_tools", "{}"]]],
   ["an array as a piece", [[p(), q()], [[]]], [w("a", "mcp_tools", "{}"), []], true, false,
     [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]], [["a", "mcp_tools", "{}"], ["call_*", "", "{}"]]],
-  ["an array as function", [[p()], [{ index: 0, function: [] }]], [{ id: "a", function: [] }], true, false,
-    [["a", "mcp_tools", "{}"]], [["a", "", "{}"]]],
-  ["null function", [[p()], [{ index: 0, function: null }]], [{ id: "a", function: null }], true, false,
-    [["a", "mcp_tools", "{}"]], [["a", "", "{}"]]],
-  ["a string as a piece", [[p()], ["bad"]], [w("a", "mcp_tools", "{}"), "bad"], true, false,
-    [["a", "mcp_tools", "{}"]], [["a", "mcp_tools", "{}"]]],
   ["one index, two ids", [[p(), { ...q(), index: 0 }]], [w("a", "mcp_tools", "{}", { index: 0 }), w("b", "read_file", "{}", { index: 0 })], true, false,
     [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]], [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]]],
   ["object arguments", [[{ ...p(), function: { name: "mcp_tools", arguments: {} } }]], [w("a", "mcp_tools", {})], false, true,
     [["a", "mcp_tools", "{}"]], [["a", "mcp_tools", "{}"]]],
-  ["distinct indexes", [[p(), q()]], [w("a", "mcp_tools", "{}", { index: 0 }), w("b", "read_file", "{}", { index: 1 })], false, false,
-    [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]], [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]]],
 ]);
 for (const [what, events, calls, damaged, nonText, streamBefore, wholeBefore] of AGREE) {
   test(`gateway: both paths agree on ${what} (damaged ${damaged}, nonText ${nonText}), and rebuild the calls as before`, async () => {

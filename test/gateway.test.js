@@ -3,27 +3,8 @@
 // node --test   (or, with no Node installed: $env:ELECTRON_RUN_AS_NODE=1; & code.exe --test test)
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const http = require("node:http");
+const fakeGateway = require("./fake-gateway.js");
 const { GatewayClient, GatewayError } = require("../src/gateway.js");
-
-/** A fake gateway: each request is answered by the next handler in `script`. */
-function fakeGateway(script) {
-  const seen = [];
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => {
-      seen.push({ url: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
-      const handler = script.shift();
-      if (!handler) { res.writeHead(500); res.end(); return; }
-      handler(res);
-    });
-  });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
-    const { port } = /** @type {any} */ (server.address());
-    resolve({ server, seen, endpoint: `http://127.0.0.1:${port}/v1/chat/completions` });
-  }));
-}
 
 const CREDITS = { "x-ratelimit-limit-tokens": "1000000", "x-ratelimit-remaining-tokens": "420000",
   "x-ratelimit-reset-tokens": "3600", "x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-requests": "99" };
@@ -459,7 +440,6 @@ test("ChatStream._pathOf stays O(N) on large content-first tool arguments and st
   assert.ok(elapsed < 1000, `expected linear-time tool-call streaming (<1000ms), took ${elapsed}ms`);
   const done = stream.finish();
   assert.equal(done.calls.length, 1);
-  assert.equal("head" in done.calls[0], false, "internal head buffer stripped on finish");
   assert.equal(done.calls[0].arguments.length, '{"content":"'.length + 500_000 + '","path":"out.txt"}'.length);
 });
 

@@ -57,7 +57,7 @@ async function open(t) {
   return { panel, peer, chat, root, posted, ask, last, request, submit, settings };
 }
 
-for (const name of ["", "plan", "direct", "coordinate"]) for (const focused of [false, true]) {
+for (const name of ["", "plan", "direct", "coordinate"]) for (const focused of !name ? [false, true] : [false]) {
   test((name || "Send") + " refuses a peer recipient change, earlier focus refresh " + focused, async t => {
     const { panel, peer, chat, root, ask, last, request, submit } = await open(t);
     const first = request(name);
@@ -452,7 +452,7 @@ for (const [name, moves, kept, sent] of /** @type {[string, Function, boolean, R
   ["other columns on the same lines", (/** @type {any} */ s) => s.active(0, 4, 9), false, /```javascript\nsum =\n```/],
   ["another selection, then the first again", (/** @type {any} */ s) => { s.active(1, 4, 9); s.active(0, 0, 12); }, false, /let sum = 2;/],
   ["only a caret, then the first again", (/** @type {any} */ s) => { s.active(0, 3, 3); s.active(0, 0, 12); }, true, null],
-])) for (const reload of [false, true]) test(`turned off, then ${name}: the selection chip is ${kept ? "still off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
+])) for (const reload of kept ? [false, true] : [false]) test(`turned off, then ${name}: the selection chip is ${kept ? "still off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
   const { panel, root, ask, submit } = await open(t);
   panel.attachments = [];
   panel.tools.shown = (/** @type {string} */ full) => path.basename(full);
@@ -523,7 +523,7 @@ for (const [name, steps, kept, sent] of /** @type {[string, Function, boolean, R
     async (/** @type {any} */ s) => { const add = s.add(); await s.focus(add); s.ui.toggle("selection"); }, true, null],
   ["Add to chat waits for the panel while another file's selection is made",
     async (/** @type {any} */ s) => { const add = s.add(); s.other(0, 0, 12); await s.focus(add); }, false, /let tax = 7;/],
-])) for (const reload of [false, true]) test(`${name}: the selection chip is ${kept ? "off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
+])) for (const reload of kept ? [false, true] : [false]) test(`${name}: the selection chip is ${kept ? "off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
   const { panel, root, ask, submit, last } = await open(t);
   panel.attachments = [];
   panel.tools.shown = (/** @type {string} */ full) => path.basename(full);

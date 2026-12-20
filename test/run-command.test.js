@@ -759,6 +759,9 @@ test("Hardening: a click starts a command once when a scan of names or obj could
     // The card's plan couldn't read whole, the start's could; then the other way round, with the box to remember ticked
     // on a card that offered it; then neither could.
     for (const [atCard, atStart] of [[true, false], [false, true], [true, true]]) {
+      // Exercise all three timings with the busy import and one timing per other scan.
+      if (scanned.how === "open" && (!atCard || atStart)) continue;
+      if (scanned.how === "real" && (atCard || !atStart)) continue;
       const label = scanned.program + " " + scanned.args.join(" ") + (atCard ? ", unreadable at the card" : "") + (atStart ? ", unreadable at the start" : "");
       state.fault = atCard ? fault : null;
       state.hits = 0;

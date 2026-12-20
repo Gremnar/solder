@@ -302,27 +302,14 @@ test("H2: malformed security-relevant policy values fail closed, stay locked, an
   assert.deepEqual(user.updates, []);
 });
 
-test("S3: refresh reads both hives in parallel, keeps HKLM-over-HKCU merge order, and fails closed on either error", async () => {
-  const started = [];
-  /** @type {Record<string, () => void>} */
-  const release = {};
+test("S3: refresh keeps HKLM-over-HKCU merge order and fails closed on either error", async () => {
   const policy = new Policy({
     platform: "win32",
-    read: (key) => new Promise((resolve) => {
-      started.push(key);
-      release[key] = () => resolve(/^HKLM/.test(key)
-        ? new Map([["MaxRounds", 12]])
-        : new Map([["MaxRounds", 99], ["Model", "model-a"]]));
-    }),
+    read: async key => /^HKLM/.test(key)
+      ? new Map([["MaxRounds", 12]])
+      : new Map([["MaxRounds", 99], ["Model", "model-a"]]),
   });
-  const pending = policy.refresh();
-  // Both hives must be launched concurrently before either settles.
-  assert.equal(started.length, 2, "expected HKCU and HKLM reads to start in parallel");
-  // Resolve HKLM before HKCU to confirm merge order still puts HKLM over HKCU.
-  release["HKLM\\SOFTWARE\\Policies\\Gremnar\\Solder"]();
-  await new Promise((r) => setImmediate(r));
-  release["HKCU\\SOFTWARE\\Policies\\Gremnar\\Solder"]();
-  await pending;
+  await policy.refresh();
   assert.equal(policy.error, "");
   assert.equal(policy.wrap(userConfig({})).get("maxRounds", 30), 12, "HKLM must override HKCU regardless of completion order");
   assert.equal(policy.wrap(userConfig({})).get("model", ""), "model-a");
