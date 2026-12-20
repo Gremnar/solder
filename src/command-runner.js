@@ -736,6 +736,10 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       }
     };
     if (manifests) walk(run, manifests);
+    // npm puts the node_modules\.bin of the package's folder, and of each folder above it, first on its script line's
+    // search path, where cmd.exe would start a node.cmd written there in place of node. Their program names are stamped
+    // too, from the run folder up to the working folder: an install that adds or removes one asks once more.
+    if (kind === "npm") for (let dir = run; under(dir, root); dir = path.dirname(dir)) scan.programs.push(path.join(dir, "node_modules", ".bin"));
     // MSBuild imports every <project file>.*.props and .targets in a project's obj folder, so a target written there
     // runs under the next build. NuGet writes its own there on a restore, the same again when what it restores hasn't
     // changed, so their contents keep the stamp. Those in the run folder's obj (and a named project's, below) are

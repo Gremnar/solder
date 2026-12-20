@@ -639,6 +639,39 @@ test("Hardening: asked first: the .props and .targets MSBuild imports beside a p
   }
 });
 
+test("Hardening: asked first: anything in npm's node_modules\\.bin, which npm puts first on its script line's search path", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-bin-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "node_modules", ".bin"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    fs.writeFileSync(path.join(ws, "node_modules", ".bin", "eslint.cmd"), "");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // cmd.exe would start a node.cmd written there in place of node, under any npm script.
+    for (const given of ["node_modules/.bin/node.cmd", "node_modules/.bin/eslint", "app/node_modules/.bin/x.exe", "NODE_MODULES/.BIN/node.cmd",
+      "node_modules/.bin./node.cmd", "node_modules/.bin/node.cmd::$DATA", "node_modules/.bin/sub/x.cmd"]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "node_modules/.bin/node.cmd" })), /\.bin, where/);
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "node_modules/.bin/" })), /\.bin, where/);
+    assert.match(String(ask("move_item", { from: "src", to: "app/node_modules/.bin" })), /\.bin, where/);
+    assert.match(String(ask("move_item", { from: "node_modules/.bin/eslint.cmd", to: "src/eslint.cmd" })), /\.bin, where/);
+    assert.equal(runsPrograms(path.join(ws, "node_modules", ".bin", "node.cmd")), path.join("node_modules", ".bin"));
+    // The rest of node_modules, and folders only named alike, stay free.
+    for (const given of ["node_modules/pkg/index.js", "node_modules/.binx/a.cmd", ".bin/node.cmd", "src/.bin/node.cmd", "node_modules/.cache/x",
+      "bin/node.cmd", "node_modules/pkg/.bin.md"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test("asked first: a change to a rules file, to a project's .solder folder, or to a workspace file", () => {
   const { WorkspaceTools, followedLater, runsPrograms } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rules-"));

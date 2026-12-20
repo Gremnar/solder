@@ -2260,3 +2260,55 @@ test("Hardening: the folders whose names a plan stamps may hold 16,384 entries t
     assert.equal(over.repeatable, false, program);
   }
 });
+
+test("Hardening: a program added to npm's node_modules\\.bin, from the run folder up to the working folder, asks again", t => {
+  const script = (/** @type {string} */ line) => JSON.stringify({ scripts: { test: line } });
+  const { root, tools, context } = fixture(t, {
+    "package.json": script("node verify.cjs"), "verify.cjs": "", "sub/package.json": script("node verify.cjs"), "sub/verify.cjs": "",
+    "node_modules/.bin/eslint.cmd": "@echo v1", "node_modules/.bin/eslint": "", "node_modules/.bin/eslint.ps1": "",
+  });
+  placeholder(tools, "node");
+  // npm's launcher beside its Node.js, as the npm test above has it.
+  const home = folder(t, "run node home ");
+  placeholder(home, "node");
+  fs.mkdirSync(path.join(home, "node_modules", "npm", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(home, win ? "npm.cmd" : "npm"), "");
+  fs.writeFileSync(path.join(home, "node_modules", "npm", "bin", "npm-cli.js"), "");
+  const env = envWith(tools, home);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan({ ...context, env }, { program, args, cwd });
+  // npm puts the node_modules\.bin of the package's folder and of each folder above it first on its script line's
+  // search path, where cmd.exe starts a node.cmd in place of node.
+  for (const [cwd, where] of [["", "node_modules/.bin"], ["sub", "sub/node_modules/.bin"], ["sub", "node_modules/.bin"]]) {
+    for (const name of ["node.cmd", "node.EXE", "Node.bat"]) {
+      const before = plan("npm", ["test"], cwd);
+      assert.equal(before?.repeatable, true, cwd);
+      const file = path.join(root, where, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "@echo other");
+      const after = plan("npm", ["test"], cwd);
+      assert.equal(after?.repeatable, true, cwd + ": " + where + "/" + name);
+      assert.equal(after.key, before.key);
+      assert.notEqual(after.stamp, before.stamp, cwd + ": " + where + "/" + name);
+      fs.rmSync(file);
+      assert.equal(plan("npm", ["test"], cwd)?.stamp, before.stamp, "and back again");
+    }
+  }
+  // A tool's shim rebuilt in place keeps the stamp, as do the names cmd.exe doesn't start (npm's extension-less and
+  // PowerShell shims). Node.js alone doesn't read the folder.
+  const npm = plan("npm", ["test"]), node = plan("node", ["verify.cjs"]);
+  fs.writeFileSync(path.join(root, "node_modules", ".bin", "eslint.cmd"), "@echo v2");
+  for (const name of ["node", "node.ps1"]) fs.writeFileSync(path.join(root, "node_modules", ".bin", name), "");
+  assert.equal(plan("npm", ["test"])?.stamp, npm?.stamp);
+  fs.writeFileSync(path.join(root, "node_modules", ".bin", "node.cmd"), "");
+  assert.equal(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
+  assert.notEqual(plan("npm", ["test"])?.stamp, npm?.stamp);
+  // A .bin that can't be read makes npm ask; it never stops it.
+  const bin = path.join(root, "node_modules", ".bin"), open = fs.opendirSync;
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
+    if (dir === bin) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return open(dir, ...rest);
+  });
+  const denied = plan("npm", ["test"]);
+  assert.ok(denied);
+  assert.equal(denied.repeatable, false);
+});
