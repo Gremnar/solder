@@ -2506,6 +2506,16 @@ test("Hardening: a clicked command may start once only when its two plans differ
   assert.equal(led.repeatable, false);
   assert.equal(startsOnce(whole, led), false, "an import leading outside");
   outside = "";
+  // An import with unsaved edits is known for what it is: with another unreadable, the card's plan isn't refused, and
+  // once the import is saved with other contents, it has changed. Unsaved on both, it hasn't.
+  unreadable = b;
+  const dirty = commandPlan({ ...context, dirty: (/** @type {string} */ file) => file === a }, { program: "dotnet", args: ["build"] });
+  assert.ok(dirty && !dirty.repeatable);
+  assert.equal(startsOnce(dirty, dirty), true, "unsaved on both");
+  unreadable = "";
+  fs.writeFileSync(a, "<Project><Import Project=\"x\" /></Project>");
+  assert.equal(startsOnce(dirty, plan()), false, "saved with other contents by the click");
+  fs.writeFileSync(a, "<Project />");
   // Plans without what the stamp rests on, or from another command, never start.
   assert.equal(startsOnce(whole, { ...partial, scan: undefined }), false);
   assert.equal(startsOnce(whole, commandPlan(context, { program: "dotnet", args: ["build", "--no-restore"] })), false);
