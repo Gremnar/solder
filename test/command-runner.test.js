@@ -1611,3 +1611,36 @@ test("Run still stamps the manifests of a command that can't repeat, so the appr
   fs.writeFileSync(path.join(root, "crate", "Cargo.toml"), "[package]\n");
   assert.notEqual(cargo()?.stamp, first.stamp);
 });
+
+test("Hardening: a PowerShell, bash or sh word the tool reads as a pattern asks, as it could lead to another file than the one stamped", t => {
+  const { tools, context } = fixture(t, {
+    "a[1].ps1": "", "build.ps1": "", "run[1].sh": "", "run.sh": "", "verify.cjs": "", "check.py": "", "data.txt": "", "data[1].txt": "",
+    "q'1'.txt": "", "b{1}.txt": "", "p(1).txt": "", "~x.txt": "", "s~1.txt": "", "d`x.txt": "",
+  });
+  for (const name of ["powershell", "pwsh", "bash", "sh", "node", "python"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // PowerShell reads -File's path as a wildcard pattern, and a script may hand its arguments to -Path, which does too:
+  // with a1.ps1 written beside it, `-File a[1].ps1` runs a1.ps1. Git Bash's runtime expands wildcards, braces and
+  // quotes in its own arguments, and a "~" at the start: `run[1].sh` runs run1.sh and `q'1'.txt` reads q1.txt.
+  /** @type {[string, string[]][]} */
+  const asks = [
+    ["powershell", ["-NoProfile", "-File", "a[1].ps1"]], ["pwsh", ["-File", "build.ps1", "-Path", "data[1].txt"]],
+    ["pwsh", ["-File", "build.ps1", "-Path=data[1].txt"]], ["bash", ["run[1].sh"]], ["sh", ["run[1].sh"]], ["bash", ["run.sh", "data[1].txt"]],
+    ["sh", ["run.sh", "q'1'.txt"]], ["bash", ["run.sh", "b{1}.txt"]], ["bash", ["run.sh", "p(1).txt"]], ["bash", ["run.sh", "~x.txt"]],
+    ["bash", ["run.sh", "--input=b{1}.txt"]], ["sh", ["run.sh", "--input=data[1].txt"]],
+  ];
+  for (const [program, args] of asks) {
+    const found = plan(program, args);
+    assert.ok(found, program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, program + " " + args.join(" "));
+  }
+  // Node.js and Python hand a script its words as they are, and PowerShell's wildcards are only "*", "?" and brackets.
+  // A "~" after the start, and a backtick, mean nothing to Git Bash's runtime.
+  /** @type {[string, string[]][]} */
+  const repeats = [
+    ["node", ["verify.cjs", "data[1].txt"]], ["python", ["check.py", "b{1}.txt"]], ["bash", ["run.sh", "data.txt"]],
+    ["pwsh", ["-File", "build.ps1", "-Path", "p(1).txt"]], ["powershell", ["-File", "build.ps1", "-Name", "q'1'.txt"]],
+    ["bash", ["run.sh", "s~1.txt"]], ["sh", ["run.sh", "d`x.txt"]], ["powershell", ["-File", "build.ps1", "-Path", "d`x.txt"]],
+  ];
+  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+});

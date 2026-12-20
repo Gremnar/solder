@@ -42,6 +42,16 @@ const REFUSED = /^(?:cmd|sudo|su|doas|pkexec|runas|gsudo)$/;
 /** Programs whose first argument can be a saved script. */
 const RUNNER = /^(?:node|python(?:3(?:\.\d+)?)?|py|bash|sh)$/;
 const POWERSHELL = /^(?:pwsh|powershell)$/;
+const SHELL = /^(?:bash|sh)$/;
+/**
+ * What a remembered PowerShell, bash or sh command's words may not hold, because the tool reads such a word as a
+ * pattern before it opens a file, so it could lead to another file than the one stamped. PowerShell reads -File's path
+ * as a wildcard pattern, and a script may hand its arguments to -Path, which does too: with a1.ps1 beside it,
+ * `-File a[1].ps1` runs a1.ps1 ("*" and "?" are no part of a saved file's name already). Git Bash's runtime expands
+ * wildcards, braces and quotes in its own arguments, and a "~" at the start: `run[1].sh` runs run1.sh, `q'1'.txt` reads
+ * q1.txt.
+ */
+const PATTERNED = { powershell: /[[\]]/, shell: /[[\]*?{}()'"]|^~/ };
 /**
  * Files in the run folder and above it, up to the working folder, that decide what a named command does. cargo's
  * include rustup's toolchain file, which picks the cargo and compiler that run (by name, or any folder's by path).
@@ -705,6 +715,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         && scriptWords(list.slice(at + 2), /^--?[a-z][\w-]*(?:=([^]*))?$/i);
     } else if (RUNNER.test(tool) && kind === tool) repeatable = hits[0] === true && scriptWords(list.slice(1), /^-[a-z]$|^--[a-z][\w-]*(?:=([^]*))?$/i, true);
     else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
+    const patterned = POWERSHELL.test(tool) ? PATTERNED.powershell : SHELL.test(tool) ? PATTERNED.shell : null;
+    if (patterned && list.some(word => patterned.test(word))) repeatable = false;
     repeatable &&= listed;
 
     const child = childEnv(env, dirs, roots);
