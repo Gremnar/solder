@@ -15,7 +15,7 @@ const childProcess = require("node:child_process");
 const Module = /** @type {any} */ (require("node:module"));
 const { SCENARIOS, STREAMS, previewsOf, fakeClient, hostOf, engineOf, chatOf, call } = require("./mcp-scenarios.js");
 const { ChatStore, serializeChat } = require("../src/store.js");
-const { TEXTS, TOOLS } = require("../src/prompt.js");
+const { TEXTS, TOOLS, MCP } = require("../src/prompt.js");
 const { Policy, SETTINGS } = require("../src/policy.js");
 
 const GOLDEN = JSON.parse(fs.readFileSync(path.join(__dirname, "mcp-inert.golden.json"), "utf8"));
@@ -424,3 +424,24 @@ for (const [what, events, base, now] of MOVED) {
     assert.notDeepEqual(base, now, "the base showed the path earlier");
   });
 }
+
+test("B2.2 an unoffered reply that died mid-batch is settled by the engine with today's text, never MCP's recovery (E22)", async () => {
+  /** @param {string} name */
+  const settled = async (name) => {
+    const client = fakeClient([{ content: "Carrying on." }]);
+    const chat = chatOf({ limitHit: true, messages: [
+      { role: "user", content: "Look", meta: { mcp: { v: 1, attempts: { k: { call: "x", state: "sending", at: 3 } } } } },
+      { role: "assistant", content: "", tool_calls: [{ id: "x", type: "function", function: { name, arguments: "{\"server\":\"s\",\"name\":\"lookup\",\"arguments\":{}}" } }] },
+    ] });
+    await engineOf(client, hostOf(), {}).resume(chat);
+    return { result: chat.messages[2], sent: client.sent[0] };
+  };
+  // Even with a task record that names this call: the reply didn't offer wrappers, so it isn't MCP's to recover.
+  const got = await settled("mcp_call");
+  const control = await settled("nope_call");
+  assert.equal(got.result.role, "tool");
+  assert.ok(!hasMcpKey(got.result), "no MCP field on the result");
+  assert.equal(JSON.stringify(control.result).replaceAll("nope_", "mcp_"), JSON.stringify(got.result), "the same result as any unknown tool's");
+  assert.equal(control.sent.replaceAll("nope_", "mcp_"), got.sent, "and the same request");
+  assert.ok(![MCP.possibly, MCP.notSent].includes(got.result.content), "not MCP's recovery text");
+});

@@ -438,7 +438,9 @@ async function runCall({ ticket, guard: check, refreshPolicy, relist, saveMarker
   const callOp = {
     ...op,
     finalGuard() { const code = check("G3"); if (code) throw new Unsent(reasonOf(code)); },
-    handedOff() { handed = true; },
+    // G3 again, here: a transport that forgot finalGuard still can't mark a handoff the guard refuses. Synchronous,
+    // just before the write, so nothing can change between this check and the bytes.
+    handedOff() { callOp.finalGuard(); handed = true; },
   };
   let raw;
   try { raw = await transport.call(session, ticket.tool, ticket.body, callOp); }

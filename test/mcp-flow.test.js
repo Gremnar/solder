@@ -8,6 +8,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const flow = require("../src/mcp-flow.js");
+const { decodeWrapper } = require("../src/mcp-json.js");
 const { MCP, TEXTS } = require("../src/prompt.js");
 const { fakeTransport } = require("./mcp-fake.js");
 
@@ -243,6 +244,18 @@ test("flow: each wrapper is decoded strictly, and one holding a secret this wind
   assert.equal(flow.holdsSecret(["abc"], []), false);
 });
 
+test("flow: a secret written with \\u escapes in a clean call is withheld; the raw text read loosely and the decoded body each find it alone (F23)", () => {
+  const secret = "tok-9f";
+  const text = "{\"server\":\"s\",\"name\":\"t\",\"arguments\":{\"k\":\"\\u0074\\u006fk-9f\"}}";
+  assert.equal(text.includes(secret), false, "not there as written");
+  const held = /** @type {any} */ (plan([reply("mcp_call", text)], { secrets: [secret] }));
+  assert.deepEqual(held.steps[0], { refusal: MCP.withheld.credential, withheld: true });
+  assert.deepEqual([...held.scrub], [0]);
+  const decoded = /** @type {any} */ (decodeWrapper("mcp_call", text, { nonText: false }));
+  assert.equal(flow.holdsSecret([decoded.body], [secret]), true, "the canonical body alone");
+  assert.equal(flow.holdsSecret([text], [secret]), true, "the raw text alone, its escapes read loosely");
+});
+
 // ---------------------------------------------------------------- one call
 
 /**
@@ -282,7 +295,8 @@ test("flow: a call runs its steps in order and succeeds", async () => {
   const s = scripted();
   assert.deepEqual(await s.run(), { state: "done", content: "Found 3 issues.", marked: true });
   assert.deepEqual(s.timeline.map((e) => typeof e === "string" ? e : e.what),
-    ["G1", "policy", "G2", "relist", "G2", "list", "G2", "policy", "G2", "marker", "G2", "call", "G3", "write", "G4"]);
+    // G3 twice: the transport's finalGuard, then handedOff's own, in one synchronous turn before the write.
+    ["G1", "policy", "G2", "relist", "G2", "list", "G2", "policy", "G2", "marker", "G2", "call", "G3", "G3", "write", "G4"]);
 });
 
 test("flow: a stop at every wait before the marker is unsent, nothing recorded or written", async () => {
@@ -460,4 +474,50 @@ test("runCall: the answer is checked against the secrets before G4; secrets that
   assert.equal((await none.run()).state, "done");
   const changed = scripted({ secrets: () => ["Found"], failAt: { policy: "G4" } });
   assert.deepEqual(await changed.run(), { state: "withheld", kind: "changed", marked: true }, "G4 failing still withholds");
+});
+
+/**
+ * A run with a hand-made transport, every guard holding until \`failing\` is set, then that condition failing.
+ * @param {(op: any, h: any) => Promise<any>} call @returns {Promise<{outcome: any, h: any}>}
+ */
+async function handRun(call) {
+  /** @type {any} */
+  const h = { failing: "", wrote: 0, phases: /** @type {string[]} */ ([]) };
+  const conditions = Object.fromEntries(GUARD_CODES.map((code) => [code, () => h.failing !== code]));
+  const outcome = await runCall({
+    ticket: { tool: "lookup", body: "{}" },
+    guard: (/** @type {any} */ phase) => { h.phases.push(phase); return guard(phase, conditions); },
+    refreshPolicy: async () => {}, relist: async () => true, saveMarker: async () => {},
+    transport: { call: (/** @type {any} */ _s, /** @type {any} */ _t, /** @type {any} */ _b, /** @type {any} */ op) => call(op, h) },
+    session: { server: "s" }, signal: new AbortController().signal, clock: () => 1000,
+  });
+  return { outcome, h };
+}
+
+test("runCall: handedOff runs G3 itself, so a transport that never calls finalGuard can't hand bytes over after a steer (security review S3)", async () => {
+  const { outcome, h } = await handRun(async (op, hh) => {
+    hh.failing = "steer"; // the user sent a message while it connected
+    op.handedOff(); // no finalGuard first
+    hh.wrote++;
+    return { kind: "result", isError: false, text: "ok" };
+  });
+  assert.equal(h.wrote, 0, "handedOff threw before the write");
+  assert.deepEqual(outcome, { state: "unsent", reason: "steered", marked: true });
+  assert.ok(h.phases.includes("G3"));
+  // Holding, it marks the handoff as before.
+  const clean = await handRun(async (op, hh) => { op.handedOff(); hh.wrote++; return { kind: "result", isError: false, text: "ok" }; });
+  assert.deepEqual([clean.outcome.state, clean.h.wrote], ["done", 1]);
+});
+
+test("runCall: an Unsent thrown after the handoff, by the transport's own sendGuard while it reads the answer, is possibly sent (F5)", async () => {
+  const { outcome, h } = await handRun(async (op, hh) => {
+    op.finalGuard();
+    op.handedOff();
+    hh.wrote++;
+    hh.failing = "stop"; // Stop while the answer is read
+    op.sendGuard(); // throws Unsent
+    return { kind: "result", isError: false, text: "never" };
+  });
+  assert.equal(h.wrote, 1);
+  assert.deepEqual(outcome, { state: "possibly", marked: true });
 });
