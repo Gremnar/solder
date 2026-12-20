@@ -49,6 +49,7 @@ async function main() {
     check("Save adds the server to user settings, with an ID", saved.length === 1 && /^[0-9a-f]{8}$/.test(saved[0].id) && saved[0].url === server.url, saved);
     check("... and closes the form", view.mcpForm === null);
     const id = saved[0]?.id;
+    await mcp.action({ op: "mcpAdd" }, view, note);
     await mcp.action({ op: "mcpSave", name: "Bad", url: "https://user:pw@example.invalid/mcp", auth: "none" }, view, note);
     check("a URL with credentials is refused and not saved", last().kind === "bad" && (solder().get("mcpServers") || []).length === 1, last());
 
