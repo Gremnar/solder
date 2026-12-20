@@ -112,6 +112,6 @@ test("a server's fields: a name up to 80 characters, a URL the rules take, no si
   assert.deepEqual(where.checkServer({ name: "a", url: "https://mcp.example.invalid/", auth: "basic" }), { problem: "Choose no sign-in, a bearer token or sign-in with a browser." });
   const oauth = { name: "a", url: "https://mcp.example.invalid/", auth: "oauth", issuer: " https://id.example.invalid/t ", scope: "tools read" };
   assert.deepEqual(where.checkServer(oauth), { name: "a", url: "https://mcp.example.invalid/", auth: "oauth", issuer: "https://id.example.invalid/t", clientId: "", scope: "tools read" });
-  assert.deepEqual(where.checkServer({ ...oauth, issuer: "http://id.example.invalid/" }), { problem: "MCP OAuth requires an approved HTTPS identity provider." });
+  assert.deepEqual(where.checkServer({ ...oauth, issuer: "http://id.example.invalid/" }), { problem: "MCP OAuth requires an approved HTTPS identity provider. Plain HTTP works only for one on this PC, with Plain HTTP on this PC turned on." });
   assert.deepEqual(where.checkServer({ ...oauth, scope: "tools  read" }), { problem: "Use space-separated MCP OAuth scopes." });
 });

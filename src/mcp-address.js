@@ -169,7 +169,7 @@ const SCOPE = /^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/;
  * @param {unknown} issuer @param {unknown} clientId @param {unknown} scope
  */
 function checkOauth(issuer, clientId, scope) {
-  try { checkUrl(issuer, { allowHttp: true }); } catch { return "MCP OAuth requires an approved HTTPS identity provider."; }
+  try { checkUrl(issuer, { allowHttp: true }); } catch { return "MCP OAuth requires an approved HTTPS identity provider. Plain HTTP works only for one on this PC, with Plain HTTP on this PC turned on."; }
   if (typeof clientId !== "string" || !/^[!-~]{0,512}$/.test(clientId)) return "Enter the registered public OAuth client ID.";
   if (typeof scope !== "string" || scope.length > 2048 || (scope && !SCOPE.test(scope))) return "Use space-separated MCP OAuth scopes.";
   return "";
