@@ -2091,3 +2091,19 @@ test("Hardening: a \"..\" that starts a bash or sh flag's value goes up from the
   assert.ok(found);
   assert.equal(found.repeatable, false);
 });
+
+test("Hardening: a PowerShell script's word that starts with \"~\" asks, as -Path reads it from the home folder", t => {
+  const { tools, context } = fixture(t, { "read.ps1": "", "~/d.txt": "", "p~q.txt": "", "~pq.txt": "" });
+  placeholder(tools, "powershell");
+  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "powershell", args: ["-NoProfile", "-File", "read.ps1", ...args] });
+  // A script that hands its arguments to -Path reads `~/d.txt` from the home folder, not the d.txt Solder stamps in the
+  // working folder's "~" folder; a flag's value is a word the script may hand on too. Any word that starts so asks, as
+  // for bash and sh.
+  for (const args of [["~/d.txt"], ["~\\d.txt"], ["-Path", "~/d.txt"], ["--path=~/d.txt"], ["~pq.txt"]]) {
+    const found = plan(args);
+    assert.ok(found, args.join(" "));
+    assert.equal(found.repeatable, false, args.join(" "));
+  }
+  // A "~" after the start is part of the name.
+  for (const args of [["p~q.txt"], ["--path=p~q.txt"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
+});
