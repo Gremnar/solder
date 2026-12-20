@@ -521,3 +521,25 @@ test("runCall: an Unsent thrown after the handoff, by the transport's own sendGu
   assert.equal(h.wrote, 1);
   assert.deepEqual(outcome, { state: "possibly", marked: true });
 });
+
+test("flow: taskStart and modelOf tell the same as the engine's own (security review S7)", () => {
+  const engine = require("../src/engine.js");
+  const flow = require("../src/mcp-flow.js");
+  // Written the same, so a change to one copy shows here; and asked the same questions, so they answer alike.
+  const text = (/** @type {any} */ fn) => String(fn).replace(/\r\n/g, "\n"); // a checkout may have either line ending
+  for (const name of ["taskStart", "modelOf"]) assert.equal(text(flow[name]), text(engine[name]), name);
+  const user = (/** @type {any} */ meta) => ({ role: "user", content: "u", ...(meta ? { meta } : {}) });
+  const chats = [
+    { messages: [] },
+    { messages: [user()] },
+    { messages: [user(), { role: "assistant", content: "a" }, user({ resume: true })] },
+    { messages: [user({ resume: true }), { role: "assistant", content: "a" }] },
+    { messages: [user(), { role: "assistant", content: "a" }, user(), { role: "tool", content: "t" }, user({ resume: true })] },
+    { messages: [{ role: "assistant", content: "a" }, user({ direct: true }), user({ resume: false })] },
+  ];
+  for (const chat of chats) assert.equal(flow.taskStart(chat), engine.taskStart(chat), JSON.stringify(chat));
+  const settings = [{ model: "model-a" }, { model: "model-a", modelLocked: true }, { model: "", modelLocked: false }, { model: undefined, modelLocked: true }];
+  for (const chat of [{ model: "model-b" }, { model: "" }, {}]) {
+    for (const each of settings) assert.equal(flow.modelOf(chat, each), engine.modelOf(chat, each), JSON.stringify([chat, each]));
+  }
+});

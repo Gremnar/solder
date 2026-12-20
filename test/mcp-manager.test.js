@@ -397,3 +397,15 @@ test("manager: only the owner that prepared a ticket runs it; a caller with the 
   assert.equal((await f.manager.execute(card.ticketId, owner(card))).state, "done", "its owner still runs it");
   assert.equal(writes(f), 1);
 });
+
+test("manager: a tool list that can't be fingerprinted gets no card (security review S7, its A14)", async () => {
+  // A listing JSON can't write (a cycle here; a schema too deep to write, or a BigInt, does the same) has fingerprint
+  // "". Two such listings would compare equal at relist even when the tools differ, so no card is offered on one.
+  const cyclic = () => { const schema = /** @type {any} */ ({ type: "object" }); schema.self = schema; return { tools: [{ name: "lookup", inputSchema: schema }] }; };
+  assert.equal(catalogueOf(cyclic()).fingerprint, "");
+  const f = withFake({ list: async () => cyclic() });
+  assert.equal(await f.manager.connect("s"), true);
+  assert.deepEqual(prepare(f.manager), { refusal: MCP.unknownTool });
+  assert.equal(f.manager.counts().tickets, 0);
+  assert.equal(f.transport.log.filter((/** @type {any} */ entry) => entry.what === "call").length, 0);
+});

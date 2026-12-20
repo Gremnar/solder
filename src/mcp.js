@@ -233,7 +233,8 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       if (!entry || !profile) return { refusal: MCP.unknownTool };
       // Connected for a profile or a session generation that's no longer the one there: nothing is approved on it.
       if (!serving(entry)) return { refusal: MCP.unsent(MCP.reasons.changed) };
-      if (!entry.catalogue.tools.has(name)) return { refusal: MCP.unknownTool };
+      // A list JSON couldn't write has no fingerprint, and two such lists would pass as the same at relist (G2).
+      if (!entry.catalogue.fingerprint || !entry.catalogue.tools.has(name)) return { refusal: MCP.unknownTool };
       if (live() >= MAX_TICKETS) return { refusal: MCP.waiting };
       /** @type {Ticket} */
       const ticket = {
@@ -369,7 +370,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
         return !!entry && entry === ticket.entry && entry.session === ticket.session && entry.session?.generation === ticket.sessionGeneration;
       },
       ticket: () => ticket.state === "running" && !ticket.withdrawn,
-      catalogue: () => sessions.get(ticket.server)?.catalogue.fingerprint === ticket.catalogue,
+      catalogue: () => !!ticket.catalogue && sessions.get(ticket.server)?.catalogue.fingerprint === ticket.catalogue,
       manager: () => !disposed,
     };
   }
