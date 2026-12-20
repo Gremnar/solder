@@ -672,6 +672,35 @@ test("Hardening: asked first: anything in npm's node_modules\\.bin, which npm pu
   }
 });
 
+test("Hardening: asked first: Python's start-up files, a .pth file and the sitecustomize and usercustomize modules, anywhere", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-pth-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // Python runs a .pth file's import lines, and imports sitecustomize and usercustomize, before any script a virtual
+    // environment's Python starts.
+    for (const given of [".venv/Lib/site-packages/zz.pth", "x.pth", ".venv/zz.PTH", "Lib/site-packages/SITECUSTOMIZE.PY", "usercustomize.py",
+      ".venv/Lib/site-packages/sitecustomize/__init__.py", "sitecustomize.pyc", "x.pth::$DATA", "x.pth."]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: ".venv/Lib/site-packages/zz.pth" })), /zz\.pth, where/);
+    assert.match(String(ask("move_item", { from: "src/pkg", to: ".venv/Lib/site-packages/sitecustomize" })), /sitecustomize, where/);
+    assert.equal(runsPrograms(path.join(ws, "a.pth")), "a.pth");
+    // Names only alike stay free.
+    for (const given of ["pth.txt", "x.pth.md", "mysitecustomize.py", "sitecustomize_test.py", "site.py", "customize.py", "docs/pth/readme.md"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test("asked first: a change to a rules file, to a project's .solder folder, or to a workspace file", () => {
   const { WorkspaceTools, followedLater, runsPrograms } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rules-"));

@@ -3849,12 +3849,12 @@ function emptyDocument(file) {
 
 /** Where a change can make programs run: git's settings, hooks and filters, VS Code's tasks and settings, and the
  * toolchain settings that name programs to start (Cargo's wrappers and runners, a dev container's commands, npm's and
- * Yarn's script shells and npm's node_modules\.bin, direnv, MSBuild's targets for every project below). Also the tool
- * settings a remembered command watches that are no everyday project file: rustup's toolchain file and global.json
- * pick the compiler or SDK that runs; MSBuild reads its response files as more of its command line and imports the
- * solution files, the central package versions, a project's .user file and the .props and .targets in its obj folder
- * (NuGet writes its own there on a restore, which asks nothing); NuGet's settings, a solution filter and go.work
- * decide which packages and projects build; pytest reads its own settings files and tox.ini. The everyday ones
+ * Yarn's script shells and npm's node_modules\.bin, direnv, MSBuild's targets for every project below, Python's start-up
+ * files). Also the tool settings a remembered command watches that are no everyday project file: rustup's toolchain
+ * file and global.json pick the compiler or SDK that runs; MSBuild reads its response files as more of its command line
+ * and imports the solution files, the central package versions, a project's .user file and the .props and .targets in
+ * its obj folder (NuGet writes its own there on a restore, which asks nothing); NuGet's settings, a solution filter and
+ * go.work decide which packages and projects build; pytest reads its own settings files and tox.ini. The everyday ones
  * (package.json, Cargo.toml, build.rs, go.mod, project and solution files, pyproject.toml, setup.cfg, conftest.py) stay
  * free: the next run of a remembered command asks again after a change to any of them. Lower case. */
 const PROGRAM_FOLDERS = [".git", ".vscode", ".cargo", ".devcontainer"];
@@ -3893,6 +3893,11 @@ function runsPrograms(full) {
   if (parts[parts.length - 2] === "obj" && OBJ_IMPORT.test(last)) return last;
   // npm puts node_modules\.bin first on its script lines' search path: a node.cmd there runs in place of node.
   if (parts.some((part, at) => part === ".bin" && parts[at - 1] === "node_modules")) return path.join("node_modules", ".bin");
+  // Python runs a .pth file's import lines, and imports sitecustomize and usercustomize, when it starts: a virtual
+  // environment's start-up files run before any script its Python is given.
+  const startup = parts.find((part) => /^(?:site|user)customize(?:\.|$)/.test(part));
+  if (startup) return startup;
+  if (last.endsWith(".pth")) return last;
   // A workspace file (name.code-workspace) holds the same settings and tasks as .vscode does.
   return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || PROGRAM_NAMES.test(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
 }
