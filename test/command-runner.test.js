@@ -1728,8 +1728,9 @@ test("Hardening: a program Windows could start by its name from the run folder, 
       const file = path.join(root, where, name);
       fs.writeFileSync(file, "@echo other");
       const after = plan(program, args, cwd);
-      assert.equal(after?.key, before.key);
-      assert.notEqual(after?.stamp, before.stamp, program + " " + args.join(" ") + ": " + path.join(where, name));
+      assert.equal(after?.repeatable, true, program + " " + args.join(" ") + ": " + path.join(where, name));
+      assert.equal(after.key, before.key);
+      assert.notEqual(after.stamp, before.stamp, program + " " + args.join(" ") + ": " + path.join(where, name));
       fs.rmSync(file);
       assert.equal(plan(program, args, cwd)?.stamp, before.stamp, "and back again");
     }
@@ -2302,13 +2303,155 @@ test("Hardening: a program added to npm's node_modules\\.bin, from the run folde
   fs.writeFileSync(path.join(root, "node_modules", ".bin", "node.cmd"), "");
   assert.equal(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
   assert.notEqual(plan("npm", ["test"])?.stamp, npm?.stamp);
-  // A .bin that can't be read makes npm ask; it never stops it.
-  const bin = path.join(root, "node_modules", ".bin"), open = fs.opendirSync;
+  // A .bin that can't be read makes npm ask; it never stops it. Nothing more is read once one fails: not the working
+  // folder's .bin after sub's.
+  const open = fs.opendirSync;
+  /** @type {string[]} */
+  let opened = [];
+  let failing = "";
   t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
-    if (dir === bin) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    opened.push(dir);
+    if (dir === failing) throw Object.assign(new Error("denied"), { code: "EACCES" });
     return open(dir, ...rest);
   });
-  const denied = plan("npm", ["test"]);
-  assert.ok(denied);
-  assert.equal(denied.repeatable, false);
+  for (const cwd of ["", "sub"]) {
+    failing = path.join(root, cwd, "node_modules", ".bin");
+    opened = [];
+    const denied = plan("npm", ["test"], cwd);
+    assert.ok(denied, cwd);
+    assert.equal(denied.repeatable, false, cwd);
+    assert.deepEqual(opened.slice(opened.indexOf(failing) + 1), [], cwd);
+  }
+});
+
+test("Hardening: each check a weakened copy of this hardening kept passing the tests with still holds", t => {
+  const { root, tools, context } = fixture(t, {
+    "run.sh": "", "script.py": "import json", "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "sub/p(1.txt": "", "sub/p)1.txt": "",
+    "real/check.py": "",
+  });
+  for (const name of ["bash", "python", "dotnet"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // Either parenthesis alone, beside a backslash, has Git Bash's runtime drop the backslash.
+  for (const word of ["sub\\p(1.txt", "sub\\p)1.txt"]) {
+    const found = plan("bash", ["run.sh", word]);
+    assert.ok(found, word);
+    assert.equal(found.repeatable, false, word);
+  }
+  /** That a change made by `change` gives the command another stamp it can still repeat with. @param {string} program
+   * @param {string[]} args @param {() => void} change @param {string} what */
+  const changes = (program, args, change, what) => {
+    const before = plan(program, args);
+    assert.equal(before?.repeatable, true, what);
+    change();
+    const after = plan(program, args);
+    assert.equal(after?.repeatable, true, what);
+    assert.notEqual(after.stamp, before.stamp, what);
+  };
+  // MSBuild imports obj's files whatever the case of their ending (real MSBuild imported App.csproj.upper.TARGETS).
+  changes("dotnet", ["build"], () => fs.writeFileSync(path.join(root, "obj", "App.csproj.X.PROPS"), "<Project />"), "obj X.PROPS");
+  // Python reads a module's ending in any case (real Python imported json.PY in place of json), and takes a folder as
+  // a package by any of its markers, a folder reached through a junction too.
+  changes("python", ["script.py"], () => fs.writeFileSync(path.join(root, "json.PY"), ""), "json.PY");
+  for (const marker of ["__init__.pyw", "__init__.pyd"]) {
+    const folder = path.join(root, "pkg_" + marker.slice(-1));
+    fs.mkdirSync(folder);
+    changes("python", ["script.py"], () => fs.writeFileSync(path.join(folder, marker), ""), marker);
+  }
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "__init__.py"), "");
+  changes("python", ["script.py"], () => fs.symlinkSync(out, path.join(root, "unittest"), "junction"), "a junction to a package");
+  // Python matches a package's name in its case too: a JSON package stands in for nothing, a json package for json.
+  fs.mkdirSync(path.join(root, "JSON"));
+  fs.writeFileSync(path.join(root, "JSON", "__init__.py"), "");
+  changes("python", ["script.py"], () => fs.renameSync(path.join(root, "JSON"), path.join(root, "json")), "JSON renamed json");
+  // A marker is a file: a folder named __init__.py makes no package, and neither does a file with a name Python could
+  // import, so 1,100 of them beside a script leave every lookup to spare.
+  const unchanged = plan("python", ["script.py"]);
+  fs.mkdirSync(path.join(root, "csv", "__init__.py"), { recursive: true });
+  assert.equal(plan("python", ["script.py"])?.stamp, unchanged?.stamp, "a folder named __init__.py");
+  fs.mkdirSync(path.join(root, "files"));
+  fs.writeFileSync(path.join(root, "files", "check.py"), "");
+  for (let at = 0; at < 1100; at++) fs.writeFileSync(path.join(root, "files", "LICENSE" + at), "");
+  assert.equal(plan("python", ["files/check.py"])?.repeatable, true, "files named like packages");
+  // A regular file named obj holds no imports, as a missing obj holds none.
+  fs.mkdirSync(path.join(root, "proj"));
+  fs.writeFileSync(path.join(root, "proj", "obj"), "");
+  fs.writeFileSync(path.join(root, "proj", "App.csproj"), "");
+  assert.equal(plan("dotnet", ["build", "proj/App.csproj"])?.repeatable, true, "a file named obj");
+  // A link to a file: Python may look in the real folder of a script that is one, and MSBuild in a project's, so the
+  // names there count, beside those in the link's own folder. Windows lets only some users make a link to a file; for
+  // the others, a copy's real path is given as Windows would give the link's. Folders whose real paths are given
+  // stand for those Node.js might not call links.
+  /** @type {Map<string, string>} */
+  const realOf = new Map();
+  const real = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => realOf.get(file) ?? real(file, ...rest));
+  const link = (/** @type {string} */ target, /** @type {string} */ at) => {
+    try { fs.symlinkSync(target, at, "file"); } catch { fs.copyFileSync(target, at); realOf.set(at, target); }
+  };
+  link(path.join(root, "real", "check.py"), path.join(root, "check.py"));
+  changes("python", ["check.py"], () => fs.writeFileSync(path.join(root, "real", "argparse.py"), ""), "the real folder");
+  changes("python", ["check.py"], () => fs.writeFileSync(path.join(root, "logging.py"), ""), "the link's own folder");
+  fs.writeFileSync(path.join(root, "real", "App.csproj"), "");
+  fs.rmSync(path.join(root, "proj", "App.csproj"));
+  link(path.join(root, "real", "App.csproj"), path.join(root, "proj", "App.csproj"));
+  changes("dotnet", ["build", "proj/App.csproj"], () => fs.writeFileSync(path.join(root, "real", "tool.cmd"), ""), "the project's real folder");
+  changes("dotnet", ["build", "proj/App.csproj"], () => {
+    fs.mkdirSync(path.join(root, "real", "obj"));
+    fs.writeFileSync(path.join(root, "real", "obj", "App.csproj.x.targets"), "<Project />");
+  }, "the project's real obj");
+  // Git Bash reads a word with no ".." where Solder does, through a link or not. One that goes up a ".." after a link,
+  // or after a folder whose real path is elsewhere, asks, even where the link's real path is given as its own.
+  const inside = path.join(root, "inside");
+  fs.symlinkSync(path.join(root, "sub"), inside, "junction");
+  fs.writeFileSync(path.join(root, "sub", "data.txt"), "");
+  assert.equal(plan("bash", ["run.sh", "inside/data.txt"])?.repeatable, true, "through a junction");
+  realOf.set(inside, inside);
+  realOf.set(path.join(root, "real"), path.join(path.dirname(root), "elsewhere"));
+  for (const word of ["inside/../run.sh", "real/../run.sh"]) {
+    const found = plan("bash", ["run.sh", word]);
+    assert.ok(found, word);
+    assert.equal(found.repeatable, false, word);
+  }
+});
+
+test("Hardening: a plan looks for 1,024 package markers at most, and asks before looking when more folders could be packages", t => {
+  const { root, tools, context } = fixture(t, { "a/script.py": "", "b/script.py": "" });
+  placeholder(tools, "python");
+  const plan = (/** @type {string} */ script) => commandPlan(context, { program: "python", args: [script] });
+  const stat = fs.statSync;
+  let probes = 0;
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+    if (/__init__\.py[wcd]?$/i.test(String(file))) probes++;
+    return stat(file, ...rest);
+  });
+  /** Packages `from` to `to` in `dir`, each found by its first lookup. @param {string} dir @param {number} from @param {number} to */
+  const packages = (dir, from, to) => {
+    for (let at = from; at < to; at++) {
+      fs.mkdirSync(path.join(root, dir, "p" + at));
+      fs.writeFileSync(path.join(root, dir, "p" + at, "__init__.py"), "");
+    }
+  };
+  /** That `script` repeats or asks after `lookups` lookups. @param {string} script @param {boolean} repeats @param {number} lookups */
+  const check = (script, repeats, lookups) => {
+    probes = 0;
+    const found = plan(script);
+    assert.ok(found, script);
+    assert.equal(found.repeatable, repeats, script);
+    assert.equal(probes, lookups, script);
+  };
+  // 1,024 packages, a lookup each, are all looked at. One more asks before any is.
+  packages("a", 0, 1024);
+  check("a/script.py", true, 1024);
+  packages("a", 1024, 1025);
+  check("a/script.py", false, 0);
+  // A folder that is no package takes four: with 1,020 packages that's 1,024 lookups. One more package would take a
+  // 1,025th, so the command asks instead.
+  packages("b", 0, 1020);
+  fs.mkdirSync(path.join(root, "b", "plain"));
+  check("b/script.py", true, 1024);
+  packages("b", 1020, 1021);
+  check("b/script.py", false, 1024);
 });
