@@ -1680,3 +1680,55 @@ test("Hardening: a bash or sh word that goes up a \"..\" after naming a folder a
   ];
   for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
 });
+
+test("Hardening: a program Windows could start by its name from the run folder, once added, asks again; one rebuilt in place doesn't", t => {
+  const { root, tools, context } = fixture(t, {
+    "package.json": JSON.stringify({ scripts: { test: "node verify.cjs" } }), "verify.cjs": "", "check.py": "", "app/App.csproj": "",
+    "sub/keep.txt": "", "tool.exe": "v1", "build.cmd": "@echo v1",
+  });
+  for (const name of ["node", "python", "dotnet"]) placeholder(tools, name);
+  // npm's launcher beside its Node.js, as the npm test above has it.
+  const home = folder(t, "run node home ");
+  if (win) {
+    placeholder(home, "node");
+    fs.mkdirSync(path.join(home, "node_modules", "npm", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, "npm.cmd"), "");
+    fs.writeFileSync(path.join(home, "node_modules", "npm", "bin", "npm-cli.js"), "");
+  } else fs.writeFileSync(path.join(home, "npm"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  const env = envWith(tools, home);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan({ ...context, env }, { program, args, cwd });
+  // cmd.exe tries PATHEXT's endings in its current folder before the search path: npm hands it the script line in the
+  // run folder, MSBuild's Exec in the project's folder, and any script may start a program by name through it. Windows
+  // and Node.js try .exe and .com there too. A node.cmd or git.cmd written there would run instead of node or git.
+  /** @type {[string, string[], string, string][]} */
+  const commands = [
+    ["npm", ["test"], "", ""], ["node", ["verify.cjs"], "", ""], ["python", ["check.py"], "", ""],
+    ["dotnet", ["build", "app/App.csproj"], "", "app"], ["dotnet", ["build"], "app", "app"], ["dotnet", ["test"], "app", "app"],
+  ];
+  for (const [program, args, cwd, where] of commands) {
+    for (const name of ["node.cmd", "git.CMD", "Node.bat", "python.com", "git.exe"]) {
+      const before = plan(program, args, cwd);
+      assert.equal(before?.repeatable, true, program + " " + args.join(" "));
+      const file = path.join(root, where, name);
+      fs.writeFileSync(file, "@echo other");
+      const after = plan(program, args, cwd);
+      assert.equal(after?.key, before.key);
+      assert.notEqual(after?.stamp, before.stamp, program + " " + args.join(" ") + ": " + path.join(where, name));
+      fs.rmSync(file);
+      assert.equal(plan(program, args, cwd)?.stamp, before.stamp, "and back again");
+    }
+  }
+  // A program already there keeps its name when it's rebuilt or edited in place, as a build's own output is each time:
+  // what it does is the project's code, as an imported file's is. One in a subfolder, or with an ending cmd.exe doesn't
+  // try, counts no more than any other file there. A command that can't repeat is stamped the same way, so the
+  // approval card's plan must still match at the start.
+  const node = plan("node", ["verify.cjs"]), once = plan("node", ["-e", "1"]);
+  assert.equal(once?.repeatable, false);
+  fs.writeFileSync(path.join(root, "tool.exe"), "v2");
+  fs.writeFileSync(path.join(root, "build.cmd"), "@echo v2");
+  for (const name of ["sub/node.cmd", "node.ps1", "node.js", "git.cmd.txt"]) fs.writeFileSync(path.join(root, name), "");
+  assert.equal(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
+  assert.equal(plan("node", ["-e", "1"])?.stamp, once.stamp);
+  fs.writeFileSync(path.join(root, "node.cmd"), "");
+  assert.notEqual(plan("node", ["-e", "1"])?.stamp, once.stamp);
+});

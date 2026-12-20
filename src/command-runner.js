@@ -52,6 +52,11 @@ const SHELL = /^(?:bash|sh)$/;
  * q1.txt.
  */
 const PATTERNED = { powershell: /[[\]]/, shell: /[[\]*?{}()'"]|^~/ };
+/** What cmd.exe starts from its current folder, before it looks on the search path, for a program a script line names
+ * without a folder (PATHEXT's endings), and what Windows and Node.js start from there too (.exe and .com). */
+const STARTED = /\.(?:bat|cmd|com|exe)$/i;
+/** How many entries a folder whose names are stamped may hold before the command asks instead. */
+const NAMES_BUDGET = 4096;
 /** Whether a word goes up a ".." after naming a folder (`link/../x`, `a\..\x`). Git Bash follows a link before it goes
  * up, so it reaches the file beside the link's target, where Solder, Node.js, Python and PowerShell read the name and
  * stay in the folder that holds the link. A ".." that starts the word goes up from the run folder, whose folders are
@@ -527,6 +532,35 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         stat.size > MAX_HASHED ? [stat.size, stat.mtimeNs, stat.ino].join() : hash(fs.readFileSync(real))]));
       return true;
     };
+    /** Names a folder holds that would change what runs if one were added, by what they are and the folder. Only the
+     * names are stamped: what such a file does is the project's own code, as an imported file's is. @type {Map<string, string[]>} */
+    const names = new Map();
+    /** Stamp, once, the lower-cased names of the entries `keep` picks in `dir`. A folder with more entries than
+     * NAMES_BUDGET, or one that can't be read, can't repeat.
+     * @param {string} what @param {string} dir @param {(entry: fs.Dirent) => boolean} keep */
+    const stampNames = (what, dir, keep) => {
+      const id = what + " " + dir;
+      if (names.has(id)) return;
+      /** @type {string[]} */
+      const kept = [];
+      names.set(id, kept);
+      try {
+        const entries = fs.opendirSync(dir);
+        try {
+          for (let entry, budget = NAMES_BUDGET; (entry = entries.readSync());) {
+            if (!budget--) { listed = false; break; }
+            if (keep(entry)) kept.push(entry.name.toLowerCase());
+          }
+        } finally { entries.closeSync(); }
+      } catch { listed = false; }
+      kept.sort();
+    };
+    // cmd.exe looks in its current folder first for a program a script line names: npm runs its script line there in
+    // the run folder, MSBuild its Exec in a project's folder, and any script may start a program by name through it,
+    // or through Windows or Node.js, which try .exe and .com there too. So a node.cmd added beside package.json would
+    // run in place of node. Such names in the run folder (and a named dotnet project's, below) are stamped.
+    const programs = (/** @type {string} */ dir) => { if (win) stampNames("programs", dir, entry => STARTED.test(entry.name)); };
+    programs(run);
     saved(program);
     const hits = list.map(a => {
       const value = /^--?[^=]+=(.+)$/.exec(a);
@@ -690,7 +724,12 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         if (found.includes(undefined) || !found.every(one => one && goFolders(one))) listed = false;
       }
       // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
-      for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
+      for (const file of projects) {
+        for (const name of [file, fs.realpathSync.native(file)]) {
+          walk(path.dirname(name), /** @type {RegExp} */ (manifests));
+          programs(path.dirname(name));
+        }
+      }
     }
 
     // A script's own arguments, which its saved code reads. Each must be a flag, a plain value, a comma list of plain
@@ -736,7 +775,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const command = (win ? "& " + quote(program, true) : quote(program)) + argv.map(a => " " + quote(a)).join("");
     const key = hash(JSON.stringify(["run", binding, program, runtime, root, identity(root), run, identity(run), argv,
       Object.entries(child)]));
-    return { program, argv, cwd: run, command, key, stamp: hash(JSON.stringify([key, [...files].sort(), repeatable])),
+    return { program, argv, cwd: run, command, key, stamp: hash(JSON.stringify([key, [...files].sort(), repeatable, [...names].sort()])),
       repeatable, env: child };
   } catch { return refuse(); }
 }
