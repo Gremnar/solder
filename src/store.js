@@ -875,9 +875,16 @@ class ChatStore {
           }
           this.merged.set(chat, { base: /** @type {Revision} */ (base), peer: { stamp: stampOf(target) ?? "", hash, body: bodyOf(theirs), set } });
         }
+        // The last await was the file's read: from here to the snapshot nothing else runs, so the file's context
+        // (checked above, under the lock) and this window's copy (checked again now: a setting changed while the
+        // file was read) are the snapshot's. What's written is that snapshot, and the hash returned describes it.
         holdBatch(chat, this.folder);
-        await this.write(chat);
-        return { contextHash: approvedContextOf(chat, settings).hash };
+        const now = approvedContextOf(chat, settings);
+        const drift = contextDiffers(now, expected);
+        if (drift) throw new ContextChanged(drift);
+        const snapshot = { ...serializeChat(chat), set: settable(chat) };
+        await this.write(chat, snapshot);
+        return { contextHash: now.hash };
       } finally { release(); }
     });
     this._cacheSet(chat.id, chat);
@@ -930,13 +937,16 @@ class ChatStore {
     this.lastListed = items;
   }
 
-  /** The chat written to its file, once settled. @param {any} chat */
-  async write(chat) {
+  /**
+   * The chat written to its file, once settled: as it is now, or as `snapshot` caught it (the MCP marker's write,
+   * whose context was checked on that very snapshot). @param {any} chat
+   * @param {{text: string, body: string, set: any}} [snapshot]
+   */
+  async write(chat, snapshot) {
     const target = this.file(chat.id);
     // A temporary file of this window's own: two windows saving the same chat don't write into each other's.
     const temporary = `${target}.${process.pid}.tmp`;
-    const { text, body } = serializeChat(chat);
-    const set = settable(chat);
+    const { text, body, set } = snapshot ?? { ...serializeChat(chat), set: settable(chat) };
     try {
       await fs.promises.writeFile(temporary, text, "utf8");
       if (this.removed.has(chat.id)) {

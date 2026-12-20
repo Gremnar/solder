@@ -448,3 +448,33 @@ test("engine: a fork carries the task's attempts and Skip, and then each chat ke
   copy.messages[0].meta.mcp.attempts = { other: { call: "z", state: "done", at: 1 } };
   assert.equal(w.chat.messages[0].meta.mcp.attempts, undefined, "separate records after the fork");
 });
+
+for (const method of /** @type {const} */ (["readFile", "writeFile"])) {
+  test(`engine: a setting changed while the marker's write is in ${method} sends nothing, and the call is unsent`, async () => {
+    const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
+    w.chat.effort = "low";
+    const original = fs.promises[method];
+    /** @type {Promise<any> | undefined} */
+    let queued;
+    /** @type {any} */ (fs.promises)[method] = async (/** @type {any[]} */ ...args) => {
+      const value = await /** @type {any} */ (original)(...args);
+      if (String(args[0]).includes("c1.json") && w.chat.messages[0].meta?.mcp?.attempts) {
+        fs.promises[method] = original;
+        w.chat.effort = "high"; // as the panel's effort handler does, with its ordinary save
+        queued = w.store.save(w.chat);
+      }
+      return value;
+    };
+    try {
+      await w.engine.ask(w.chat, "Look the issues up");
+      await queued;
+    } finally { fs.promises[method] = original; }
+    assert.ok(queued, "the change was made during the marker's write");
+    assert.equal(w.transport.log.some((e) => e.what === "write"), false, "no byte handed to the server");
+    assert.equal(w.transport.log.some((e) => e.what === "call"), false);
+    const result = toolResults(w.chat)[0];
+    assert.equal(result.meta.mcp.state, "unsent");
+    assert.equal(result.content, MCP.unsent(MCP.reasons.changed));
+    assert.equal(w.saved().effort, "high");
+  });
+}

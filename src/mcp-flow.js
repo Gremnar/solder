@@ -369,7 +369,8 @@ async function runCall({ ticket, guard: check, refreshPolicy, relist, saveMarker
   if ((why = failing("G2"))) return unsent(why);
   try { await refreshPolicy(); } catch (error) { return unsent(afterFailure(error, "changed")); }
   if ((why = failing("G2"))) return unsent(why);
-  try { await saveMarker(); } catch { return unsent("unrecorded"); }
+  // A marker that wasn't written: unrecorded, unless the reason is that the approved context changed meanwhile.
+  try { await saveMarker(); } catch (error) { return unsent(afterFailure(error, "unrecorded")); }
   marked = true;
   if ((why = failing("G2"))) return unsent(why);
   let handed = false;

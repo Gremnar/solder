@@ -1596,7 +1596,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const marker = chat.messages[markerIndex];
     const steers = this.steerCount;
     const context = manager.context(chat);
-    let contextHash = context.hash;
+    // The approved context is the invariant every later guard checks: the marker's write must describe exactly it.
+    const contextHash = context.hash;
     // The engine's half of the ownership guard (plan B3.5); the manager adds policy, profile, session, ticket,
     // catalogue and manager.
     const conditions = {
@@ -1646,8 +1647,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       // The attempt marker: recorded as sending, written only while the approved context holds.
       saveMarker: async () => {
         if (!mcpFlow.beginAttempt(chat, key, call.id, Date.now())) throw new Error("The MCP attempt couldn't be begun.");
-        try { contextHash = (await manager.saveExpecting(chat, context)).contextHash; }
-        catch (error) { mcpFlow.finishAttempt(chat, key, "unsent", "unrecorded"); throw error; }
+        try {
+          const written = await manager.saveExpecting(chat, context);
+          // A write that describes another context isn't this approval's marker (the next guard, G2, fails on it too).
+          if (written?.contextHash !== contextHash) throw new Error("The MCP attempt marker describes another context.");
+        } catch (error) { mcpFlow.finishAttempt(chat, key, "unsent", "unrecorded"); throw error; }
       },
     });
     if (outcome.marked) mcpFlow.finishAttempt(chat, key, outcome.state, outcome.reason ?? outcome.kind);

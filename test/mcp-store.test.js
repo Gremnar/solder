@@ -272,3 +272,42 @@ test("store: atContext after this window's writes and another's", async () => {
     assert.equal(removed.first.atContext(removed.chat.id, removed.expected.hash), false, "removed in this window");
   } finally { removed.done(); }
 });
+
+/**
+ * Change the chat in this window the moment an fs.promises call on its file completes, before the awaiting code goes
+ * on (what the effort handler does while the marker's write waits). @param {"readFile" | "writeFile"} method @param {() => void} change
+ */
+function onceAfter(method, change) {
+  const original = fs.promises[method];
+  /** @type {any} */ (fs.promises)[method] = async (/** @type {any[]} */ ...args) => {
+    const value = await /** @type {any} */ (original)(...args);
+    if (String(args[0]).includes("sample.json")) { fs.promises[method] = original; change(); }
+    return value;
+  };
+  return () => { fs.promises[method] = original; };
+}
+
+test("store: a setting changed while the marker's write reads the file is caught before anything is serialised", async () => {
+  const w = await twoWindows();
+  const restore = onceAfter("readFile", () => { w.chat.effort = "high"; });
+  try {
+    const before = fs.readFileSync(w.file, "utf8");
+    mark(w.chat);
+    await assert.rejects(w.first.saveExpecting(w.chat, w.expected), changed("settings"));
+    assert.equal(fs.readFileSync(w.file, "utf8"), before, "nothing written");
+    assert.equal(w.first.atContext(w.chat.id, w.expected.hash), false);
+  } finally { restore(); w.done(); }
+});
+
+test("store: a setting changed while the marker is being written leaves the approved hash, which then no longer holds", async () => {
+  const w = await twoWindows();
+  const restore = onceAfter("writeFile", () => { w.chat.effort = "high"; });
+  try {
+    mark(w.chat);
+    const written = await w.first.saveExpecting(w.chat, w.expected);
+    assert.equal(written.contextHash, w.expected.hash, "the hash describes the snapshot that was serialised");
+    assert.equal(JSON.parse(fs.readFileSync(w.file, "utf8")).effort, "low", "the snapshot is the approved context");
+    assert.equal(w.first.atContext(w.chat.id, w.expected.hash), false, "this window's copy changed after it");
+    assert.notEqual(approvedContextOf(w.chat, settings).hash, written.contextHash);
+  } finally { restore(); w.done(); }
+});
