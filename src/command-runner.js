@@ -584,12 +584,16 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     /** A folder's id in this plan: its real path, which Windows gives in the case each name has on disk, or for one not
      * made yet its nearest folder's and the rest. So a folder named in another case, by a short name or through a link is
      * read once, and two whose names differ only in case, in a folder Windows treats case-sensitively (as WSL makes
-     * them), stay two. One that can't be looked at goes by the name it was given. @type {Map<string, string>} */
-    const ids = new Map();
+     * them), stay two. One that can't be looked at goes by the name it was given, and for any reason but not being there
+     * its names can't be read whole (`unknown`). @type {Map<string, string>} */
+    const ids = new Map(), unknown = new Set();
     const folderId = (/** @type {string} */ dir) => {
       let id = ids.get(dir);
       if (id === undefined) {
-        try { id = nearestReal(dir); } catch { id = "?" + dir; }
+        try { id = nearestReal(dir); } catch (error) {
+          id = "?" + dir;
+          if (!["ENOENT", "ENOTDIR"].includes(/** @type {any} */ (error)?.code)) unknown.add(id);
+        }
         ids.set(dir, id);
       }
       return id;
@@ -629,7 +633,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       /** @type {string[]} */
       const kept = [];
       names.set(id, kept);
-      const entries = listing(dir);
+      const entries = unknown.has(folderId(dir)) ? null : listing(dir);
       let read = !!entries;
       if (entries) try {
         for (const entry of entries) {
@@ -790,7 +794,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       const obj = path.join(dir, "obj"), id = folderId(obj);
       if (imported.has(id)) return;
       imported.add(id);
-      const entries = listing(obj);
+      const entries = unknown.has(id) ? null : listing(obj);
       if (!entries) { whole = false; pieces.set("imports " + id, null); return; }
       // MSBuild's imports match files only, in any case.
       const found = entries.filter(entry => !entry.isDirectory?.() && /\.(?:props|targets)$/i.test(entry.name));

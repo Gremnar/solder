@@ -690,9 +690,10 @@ function writeAll(dir, files) {
 
 /**
  * The commands a scan of names or obj serves, the files each needs, and the folder or file whose read a test makes fail:
- * a file in obj that can't be read, npm's node_modules\.bin or the run folder that can't be opened. A folder that fails
- * holds a program name, which the plan that reads it whole keeps and the other can't.
- * @type {{program:string, args:string[], files:Record<string, string>, fails:string, how:"open"|"read"}[]}
+ * a file in obj that can't be read, npm's node_modules\.bin or the run folder that can't be opened, or a folder whose
+ * real path Windows can't give. A folder that fails holds a program name, which the plan that reads it whole keeps and
+ * the other can't.
+ * @type {{program:string, args:string[], files:Record<string, string>, fails:string, how:"open"|"read"|"real"}[]}
  */
 const SCANNED = [
   { program: "dotnet", args: ["build"], files: { "App.csproj": "<Project />", "obj/Unrelated.targets": "<Project />" }, fails: "obj/Unrelated.targets", how: "read" },
@@ -700,6 +701,9 @@ const SCANNED = [
     fails: "node_modules/.bin", how: "open" },
   { program: "python", args: ["test.py"], files: { "test.py": "", "build.cmd": "" }, fails: ".", how: "open" },
   { program: "bash", args: ["run.sh"], files: { "run.sh": "", "build.cmd": "" }, fails: ".", how: "open" },
+  { program: "npm", args: ["test"], files: { "package.json": JSON.stringify({ scripts: { test: "node test.js" } }), "node_modules/.bin/jest.cmd": "" },
+    fails: "node_modules/.bin", how: "real" },
+  { program: "python", args: ["sub/test_x.py"], files: { "sub/test_x.py": "", "sub/build.cmd": "" }, fails: "sub", how: "real" },
 ];
 
 /**
@@ -708,7 +712,7 @@ const SCANNED = [
  */
 function faults(t) {
   const state = { fault: /** @type {{how: string, file: string} | null} */ (null), hits: 0 };
-  const open = fs.opendirSync, read = fs.readFileSync;
+  const open = fs.opendirSync, read = fs.readFileSync, real = fs.realpathSync.native;
   const hit = (/** @type {string} */ how, /** @type {unknown} */ at) =>
     state.fault?.how === how && typeof at === "string" && !path.relative(at, state.fault.file) && ++state.hits;
   t.mock.method(fs, "opendirSync", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
@@ -718,6 +722,10 @@ function faults(t) {
   t.mock.method(fs, "readFileSync", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
     if (hit("read", at)) throw Object.assign(new Error("busy"), { code: "EBUSY" });
     return read(at, ...rest);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
+    if (hit("real", at)) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return real(at, ...rest);
   });
   return state;
 }
