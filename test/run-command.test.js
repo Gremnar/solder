@@ -92,11 +92,26 @@ function fakeRunner(t) {
   return fake;
 }
 
+/** How to end each process `hold` started that may still hold a file: a fixture ends them before it removes its folder. */
+const holders = new Set(/** @type {(() => Promise<void>)[]} */ ([]));
+
 /** Two chats in one trusted workspace, working in folders `a` and `b`; the first is on screen. @param {any} t */
 async function fixture(t) {
   // Its real path, as the runtime takes the working folder only by that: the system Temp folder may have a short name.
   const top = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-")));
-  t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
+  // Removing the folder fails while another process still has a file in it open, and a clean-up step that throws skips
+  // every step after it. So a holder still running is ended first, and a failed removal is reported only after the
+  // fixture's other steps have run: one stuck file can't leave this file's tests running to their time limit.
+  /** @type {unknown} */
+  let removal = null;
+  t.after(async () => {
+    for (const end of [...holders]) await end();
+    try {
+      fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 });
+    } catch (error) {
+      removal = error;
+    }
+  });
   const root = path.join(top, "workspace"), storage = path.join(top, "store");
   const a = path.join(root, "a"), b = path.join(root, "b");
   for (const dir of [a, b]) fs.mkdirSync(dir, { recursive: true });
@@ -142,6 +157,7 @@ async function fixture(t) {
     return begin(chat);
   };
   const fake = fakeRunner(t);
+  t.after(() => { if (removal) throw removal; });
   const args = { program: "npm", args: ["test"] };
   const live = () => new AbortController().signal;
   return { root, a, b, panel, run, other, first, second, fake, args, live, addChat, plan: () => panel.prepareCommand(run, first, args) };
@@ -768,7 +784,8 @@ const UNHELD = "another process's open with no sharing doesn't stop a read here"
 
 /**
  * Holds `file` open with no sharing from another process, as an editor or a virus scanner may, until the function it
- * gives back lets go. Null where a read still succeeds while it's held, as on GitHub's Windows runners: the caller skips.
+ * gives back lets go. Null where a read still succeeds while it's held, as on GitHub's Windows runners, where it's held
+ * against deletes only: the holder has ended by then, and the caller skips.
  * @param {any} t @param {string} file
  */
 async function hold(t, file) {
@@ -777,18 +794,31 @@ async function hold(t, file) {
     "$f = [IO.File]::Open($env:SOLDER_LOCKED, 'Open', 'Read', 'None'); 'locked'; [void][Console]::In.ReadLine(); $f.Close()"],
   { env: { ...process.env, SOLDER_LOCKED: file }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   const exited = new Promise(resolve => holder.on("exit", resolve));
-  // Let go of the file whatever happens: the fixture's clean-up can't remove a folder with it held. Its pipes are closed
-  // too, so nothing the holder left running keeps this file's tests from ending.
-  t.after(() => { holder.kill(); return exited.then(() => { holder.stdin.destroy(); holder.stdout.destroy(); }); });
+  // Let go of the file whatever happens, and close Node's pipes to the holder: here when the hold has no effect, else by
+  // the fixture's clean-up before it removes its folder, or by this test's own.
+  const end = async () => {
+    holders.delete(end);
+    holder.kill();
+    await exited;
+    holder.stdin.destroy();
+    holder.stdout.destroy();
+  };
+  holders.add(end);
+  t.after(end);
   await new Promise((resolve, reject) => {
     holder.stdout.on("data", (/** @type {Buffer} */ data) => String(data).includes("locked") && resolve(undefined));
     holder.on("exit", () => reject(new Error("PowerShell ended before it held the file")));
   });
+  let readable = true;
   try {
     fs.readFileSync(file);
-    return null;
   } catch (error) {
     if (/** @type {any} */ (error).code !== "EBUSY") throw error;
+    readable = false;
+  }
+  if (readable) {
+    await end();
+    return null;
   }
   return async () => {
     holder.stdin.end();
