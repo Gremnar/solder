@@ -12,11 +12,16 @@ const os = require("node:os");
 const path = require("node:path");
 const { ChatStore, beginBatch, endBatch, approvedContextOf, ContextChanged } = require("../src/store.js");
 
+/** Every temporary folder this file makes, removed when its tests are done. @type {string[]} */
+const temps = [];
+test.after(() => { for (const dir of temps) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held: left for the system */ } } });
+const temp = (/** @type {string} */ prefix) => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); temps.push(dir); return dir; };
+
 const settings = { model: "model-a" };
 
 /** Two windows' stores over one folder, and a chat in a batch the first window owns, saved by it. */
 async function twoWindows() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-mcp-store-"));
+  const dir = temp("solder-mcp-store-");
   const first = new ChatStore(dir, { settings: () => settings });
   const peer = new ChatStore(dir, { settings: () => settings });
   /** @type {any} */

@@ -12,11 +12,16 @@ const path = require("node:path");
 const { ChatStore } = require("../src/store.js");
 const { MCP, TEXTS } = require("../src/prompt.js");
 
+/** Every temporary folder this file makes, removed when its tests are done. @type {string[]} */
+const temps = [];
+test.after(() => { for (const dir of temps) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held: left for the system */ } } });
+const temp = (/** @type {string} */ prefix) => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); temps.push(dir); return dir; };
+
 const callText = "{\"server\":\"s\",\"name\":\"lookup\",\"arguments\":{}}";
 
 /** A chat file left by a window that died mid-batch, read back by a fresh store. @param {any} chat */
 function reload(chat) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-mcp-recovery-"));
+  const dir = temp("solder-mcp-recovery-");
   fs.mkdirSync(path.join(dir, "chats"));
   // A lock-guarded owner whose lock file is gone: nobody holds the batch any more.
   chat.batchOwner = { pid: process.pid, id: "a".repeat(32), guard: "lock" };
