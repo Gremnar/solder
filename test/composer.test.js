@@ -495,6 +495,63 @@ test("a selection in an editor that isn't a file's has a name too, so its chip t
   assert.deepEqual(JSON.parse(JSON.stringify(ui.saved().chips)), { file: true, selection: false, place: last("editor").place });
 });
 
+// Add to chat takes the editor's selection, waits for the panel to have focus, and then tells the page.
+for (const [name, steps, kept, sent] of /** @type {[string, Function, boolean, RegExp | null][]} */ ([
+  ["Add to chat waits for the panel while another file's selection is turned off",
+    async (/** @type {any} */ s) => { const add = s.add(); s.other(0, 0, 12); s.ui.toggle("selection"); await s.focus(add); }, true, null],
+  ["Add to chat waits for the panel while its own selection is turned off",
+    async (/** @type {any} */ s) => { const add = s.add(); s.ui.toggle("selection"); await s.focus(add); }, true, null],
+  ["its selection is turned off, then Add to chat waits for the panel",
+    async (/** @type {any} */ s) => { s.ui.toggle("selection"); const add = s.add(); await s.focus(add); }, false, /let sum = 2;/],
+  ["Add to chat arrives, then its selection is turned off",
+    async (/** @type {any} */ s) => { const add = s.add(); await s.focus(add); s.ui.toggle("selection"); }, true, null],
+  ["Add to chat waits for the panel while another file's selection is made",
+    async (/** @type {any} */ s) => { const add = s.add(); s.other(0, 0, 12); await s.focus(add); }, false, /let tax = 7;/],
+])) for (const reload of [false, true]) test(`${name}: the selection chip is ${kept ? "off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
+  const { panel, root, ask, submit, last } = await open(t);
+  panel.attachments = [];
+  panel.tools.shown = (/** @type {string} */ full) => path.basename(full);
+  const editors = { active: activeFile(root), other: activeFile(root, "other.js", ["let tax = 7;"]) };
+  const move = (/** @type {Function} */ select) => (/** @type {number} */ line, /** @type {number} */ from, /** @type {number} */ to) => {
+    select(line, from, to);
+    panel.postEditor();
+  };
+  editors.active(0, 0, 12);
+  const post = panel.view.webview.postMessage;
+  let ui = composer(panel);
+  panel.postEditor();
+  const started = last("editor");
+  await ui.type("check this");
+  /** @type {Function[]} */
+  const focused = [];
+  api.commands = { executeCommand: () => new Promise(resolve => focused.push(resolve)) };
+  t.after(() => { delete api.commands; });
+  const s = {
+    get ui() { return ui; }, other: move(editors.other),
+    add: () => panel.fromEditor("add"),
+    focus: async (/** @type {Promise<void>} */ add) => { focused.shift()?.(); await add; },
+  };
+  await steps(s);
+  const added = last("attachSelection");
+  if (reload) {
+    const stored = ui.saved();
+    ui.dispose();
+    panel.view.webview.postMessage = post;
+    ui = composer(panel, stored);
+    await panel.onMessage({ type: "ready" });
+    await ui.flush();
+  }
+  const message = ui.click();
+  await submit(message);
+  assert.equal(ask.mock.callCount(), 1);
+  const { context } = ask.mock.calls[0].arguments[2];
+  assert.equal(message.selection, !kept);
+  if (kept) assert.doesNotMatch(context, /let sum|let tax/, "the selection turned off stays out");
+  else assert.match(context, /** @type {RegExp} */ (sent));
+  assert.ok(started.place);
+  assert.equal(added.place, started.place, "the Add names the selection it started on");
+});
+
 for (const lost of ["delivery", "acknowledgement"]) test(`a chat deleted elsewhere: the new chat's Send waits for the draft it takes over, with its first ${lost} late`, async t => {
   const { panel, peer, chat, ask, submit } = await open(t);
   panel.unreadChats = new Map();

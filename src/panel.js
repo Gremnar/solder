@@ -4413,8 +4413,12 @@ class SolderPanel {
     const editor = vscode.window.activeTextEditor; // taken before the panel gets focus
     const picked = editor ? this.selectionBlock(editor) : null; // and the selection with it
     if (!editor || !picked) return;
+    // Add to chat names the selection it starts on and tells a page already there that it has started: the page takes it
+    // only while that selection is the one shown, and not after a click on its chip in between.
+    const add = kind === "add" ? { id: crypto.randomUUID(), place: this.selectionPlace(editor) } : null;
+    if (add && this.view) void this.tryPost(this.view, { type: "addStarted", id: add.id });
     await vscode.commands.executeCommand("solder.chat.focus");
-    if (kind === "add") { this.view?.webview.postMessage({ type: "attachSelection" }); return; }
+    if (add) { this.view?.webview.postMessage({ type: "attachSelection", ...add }); return; }
     let text = kind === "fix" ? SELECTION.fix : SELECTION.explain;
     if (kind === "fix") {
       const range = editor.selection;
@@ -5594,14 +5598,22 @@ class SolderPanel {
     if (ekey === this._lastEditorKey) return;
     this._lastEditorKey = ekey;
     this._editorVersion = crypto.randomUUID();
-    // The selection's editor and exact range as an opaque name: the webview keeps a selection chip turned off with it. A
-    // file is named as Windows reads it, one file whatever the case of its path (as this file's other path keys do).
+    void this.tryPost(this.view, { type: "editor", file, selection, place: this.selectionPlace(editor), version: this._editorVersion });
+  }
+
+  /**
+   * The selection's editor and exact range as an opaque name ("" with nothing selected): the webview keeps a selection
+   * chip turned off with it, and Add to chat names the selection it started on. A file is named as Windows reads it, one
+   * file whatever the case of its path (as this file's other path keys do).
+   * @param {vscode.TextEditor | undefined} editor
+   */
+  selectionPlace(editor) {
     const uri = editor?.document.uri;
-    const where = !editor || !uri || !selection ? "" : uri.scheme === "file" ? path.resolve(uri.fsPath).toLowerCase() : String(uri);
-    const place = editor && where ? crypto.createHash("sha256").update(JSON.stringify([where,
-      editor.selection.start.line, editor.selection.start.character, editor.selection.end.line, editor.selection.end.character]))
-      .digest("hex").slice(0, 32) : "";
-    void this.tryPost(this.view, { type: "editor", file, selection, place, version: this._editorVersion });
+    if (!editor || !uri || editor.selection.isEmpty) return "";
+    const where = uri.scheme === "file" ? path.resolve(uri.fsPath).toLowerCase() : String(uri);
+    const { start, end } = editor.selection;
+    return crypto.createHash("sha256").update(JSON.stringify([where, start.line, start.character, end.line, end.character]))
+      .digest("hex").slice(0, 32);
   }
 
   /**

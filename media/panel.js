@@ -26,6 +26,9 @@
   let offPlace = saved.chips?.selection === false && typeof saved.chips.place === "string" ? saved.chips.place : "";
   if (saved.chips?.file === false) chipsOn.file = false;
   const chipChoices = () => ({ file: chipsOn.file, selection: !offPlace, place: offPlace });
+  // Add to chat from the editor, from when the host took the selection (it then gives the panel focus) until it arrives:
+  // a click on the selection chip in that time overrules it.
+  const addsStarted = new Set(), addsOverruled = new Set();
   let savedChips = JSON.stringify(chipChoices());
   input.value = saved.drafts ? "" : saved.draft || "";
   // Text and attachments follow the same chat. Until the host accepts Send, save
@@ -3014,11 +3017,19 @@
       else input.value = joinDraft(message.text, input.value);
       saveDraft();
       autosize();
+    } else if (message.type === "addStarted") {
+      if (typeof message.id === "string") addsStarted.add(message.id);
     } else if (message.type === "attachSelection") {
-      // "Add to chat" from the editor: the selection chip on, the cursor in the box.
-      offPlace = "";
-      chipsOn.selection = true;
-      saveDraft();
+      // "Add to chat" from the editor: the selection chip on for the selection it started on (`place`), if that is still
+      // the one shown and its chip wasn't clicked since; the cursor in the box either way. One without a name takes the
+      // selection shown.
+      const overruled = addsOverruled.delete(message.id);
+      addsStarted.delete(message.id);
+      if (!overruled && (typeof message.place !== "string" || message.place === editor.place)) {
+        offPlace = "";
+        chipsOn.selection = true;
+        saveDraft();
+      }
       if (state) renderComposer();
       input.focus();
     } else if (message.type === "focusInput") {
@@ -3414,7 +3425,12 @@
     else if (d.model) { closeMenus(); vscode.postMessage({ type: "model", id: d.model }); }
     else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
     else if (d.chip) {
-      if (d.chip === "selection") { offPlace = chipsOn.selection ? editor.place : ""; chipsOn.selection = !offPlace; }
+      if (d.chip === "selection") {
+        offPlace = chipsOn.selection ? editor.place : "";
+        chipsOn.selection = !offPlace;
+        for (const id of addsStarted) addsOverruled.add(id);
+        addsStarted.clear();
+      }
       else chipsOn.file = !chipsOn.file;
       saveDraft();
       renderComposer();
