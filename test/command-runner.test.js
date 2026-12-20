@@ -2053,3 +2053,25 @@ test("Hardening: a bash or sh word that starts with \"@\" asks, as Git Bash's ru
     assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
   }
 });
+
+test("Hardening: a \"..\" that starts a bash or sh flag's value goes up from the run folder, as one that starts a word does", t => {
+  const { root, tools, context } = fixture(t, { "dir/nest/job.sh": "", "data.txt": "", "dir/ok.txt": "" });
+  for (const name of ["bash", "sh"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args, cwd: "dir/nest" });
+  // Solder reads `--input=../../data.txt` as a flag with the value ../../data.txt, which names no folder before it goes
+  // up: the run folder and those above it are real.
+  /** @type {[string, string[]][]} */
+  const repeats = [
+    ["bash", ["job.sh", "--input=../../data.txt"]], ["bash", ["job.sh", "--input=./../ok.txt"]], ["sh", ["job.sh", "--input=../ok.txt"]],
+    ["bash", ["job.sh", "../../data.txt"]],
+  ];
+  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+  // A value that goes up after naming a junction still asks: Git Bash goes up from where it leads.
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "dir", "nest", "sub"), "junction");
+  const found = plan("bash", ["job.sh", "--input=sub/../../ok.txt"]);
+  assert.ok(found);
+  assert.equal(found.repeatable, false);
+});

@@ -819,7 +819,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
     const patterned = POWERSHELL.test(tool) ? PATTERNED.powershell : SHELL.test(tool) ? PATTERNED.shell : null;
     if (patterned && list.some(word => patterned.test(word))) repeatable = false;
-    if (SHELL.test(tool) && list.some(climbs)) repeatable = false;
+    // A flag's value is checked as the word it is: Solder reads `--input=../x` as a flag with the value ../x, never as
+    // a path through a folder named "--input=..".
+    if (SHELL.test(tool) && list.some(word => climbs(/^-[^=]*=/.test(word) ? word.slice(word.indexOf("=") + 1) : word))) repeatable = false;
     repeatable &&= listed;
     // The names a repeat depends on, read only for a command the rest of the plan lets be remembered. A folder or file
     // that can't be read whole leaves the list incomplete: the command asks each time, and still runs once approved.
