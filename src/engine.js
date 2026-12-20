@@ -17,7 +17,7 @@ const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { testFiles } = require("./test-runner.js");
 const { validCommand } = require("./command-runner.js");
-const { TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, MCP, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
 const { normalizeLockPath } = require("./runs.js");
 const { automaticWorkers, scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
@@ -27,6 +27,7 @@ function isReadOnlyCall(name, args) {
   return name === "delegate" ? delegateMode(args) !== "edit" : READ_ONLY.has(name);
 }
 const { beginBatch, endBatch, batchAlive } = require("./store.js");
+const mcpFlow = require("./mcp-flow.js");
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
 const { sessionPlan, holdSession, heldThroughCut, stoppedInSession, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
@@ -192,6 +193,12 @@ class Engine {
     this.now = now;
     /** @type {Map<string, (decision: {decision: string, note?: string}) => void>} */
     this.approvals = new Map();
+    /** Messages typed while it works, counted for good: an MCP approval fails once one arrived, even if taken back. */
+    this.steerCount = 0;
+    /** The chat whose MCP card is waiting (a new message withdraws it). @type {string | undefined} */
+    this.pendingMcp = undefined;
+    /** An MCP card was made in this run: its approvals are withdrawn when the run ends. */
+    this.mcpUsed = false;
     /** @type {{id:string, name:string} | undefined} */
     this.pendingExecution = undefined;
     /** While a command is queued, steering can interrupt the folder wait without stopping a running program.
@@ -352,7 +359,9 @@ class Engine {
         // It stopped mid-answer (or all of it is in the recap): ask it to carry on, since the history
         // can't end with its own turn.
         const note = limited ? TEXTS.resumeLimit(this._roundLimit(chat)) : stoppedSteps ? TEXTS.resumeStopped : TEXTS.resume;
-        chat.messages.push({ role: "user", content: `${timeNote(this.now())}\n\n${note}`,
+        // An MCP call whose outcome is unknown or that reported an error, in the stopped batch: not to be repeated.
+        const clause = mcpFlow.resumeNeedsClause(chat) ? "\n\n" + MCP.resume : "";
+        chat.messages.push({ role: "user", content: `${timeNote(this.now())}\n\n${note}${clause}`,
           meta: { typed: "Carry on", resume: true } });
         await this._save(chat);
         this.emit({ type: "message", chat: chat.id });
@@ -389,7 +398,9 @@ class Engine {
   steer(text, extra = {}) {
     if (!text.trim()) return;
     this.steers.push({ text: text.trim(), context: extra.context || "", chips: extra.chips || [], restore: extra.restore || [] });
+    this.steerCount++;
     this.withdrawExecution();
+    if (this.pendingMcp !== undefined) this.host.mcp?.withdraw({ chatId: this.pendingMcp }, "steered");
   }
 
   /** Take back a queued message before it goes: all of it, or null. @param {number} index */
@@ -518,6 +529,11 @@ class Engine {
       this.controller = null;
       this.approvals.clear();
       this.pendingExecution = undefined;
+      this.pendingMcp = undefined;
+      if (this.mcpUsed) {
+        this.mcpUsed = false;
+        this.host.mcp?.withdraw({ chatId: chat.id }, "stopped"); // the run ended: its approvals go with it
+      }
       if (this.steers.length) {
         // Not delivered (the reply ended without another step): sent as the next message. Not after a Stop, and not
         // after a failure: then it goes back in the box, the error stays up with its Resume, and you choose. (Sent at
@@ -567,8 +583,10 @@ class Engine {
       /** @type {Stored} */
       let assistant;
       let unread = "";
-      let offeredWorkers = false, offeredWrites = !settings.readOnly, offeredTests = false, offeredRun = false;
+      let offeredWorkers = false, offeredWrites = !settings.readOnly, offeredTests = false, offeredRun = false, offeredMcp = 0;
       let interrupted = false;
+      /** MCP's whole-reply plan, with what the reply was written by (for the ownership guard). @type {any} */
+      let mcpContext = null;
       const assistLane = laneOf(model, settings) === "assist";
       if (assistLane) {
         // The Assist lane: plain text, the gateway's session, tool requests written in the reply (assist.js).
@@ -651,6 +669,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         offeredRun = tools.some(tool => tool.function.name === "run");
         offeredWorkers = tools.some(tool => tool.function.name === "delegate");
         offeredWrites = tools.some(tool => tool.function.name === "edit_file");
+        offeredMcp = tools.some(tool => tool.function.name === "mcp_call") ? 2 : 0;
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
         // Compaction can release the receipt identifying a worker.
@@ -679,7 +698,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun);
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, offeredMcp);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
@@ -696,6 +715,18 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const used = new Set(chat.messages.flatMap((m) => (m.tool_calls || []).map((/** @type {any} */ c) => c.id)));
           assistant.tool_calls = reply.calls.map((/** @type {any} */ call) => ({ id: unique(call.id, used), type: "function",
             function: { name: call.name, arguments: call.arguments }, ...(call.extra ? { extra_content: call.extra } : {}) }));
+          if (offeredMcp) {
+            // MCP's rules for the whole reply, before the batch save and any look-ahead (plan B3.2). A wrapper this request
+            // didn't offer isn't on this path: it gets today's unknown-tool answer.
+            const names = new Set(tools.map((/** @type {any} */ tool) => tool.function.name));
+            const plan = mcpFlow.planBatch(reply.calls, { offered: offeredMcp, cutOff: interrupted, damaged: !!reply.damaged,
+              known: (name) => names.has(name), unparsable: unparsableArguments, secrets: this.host.mcp?.secrets?.() ?? [] });
+            if (plan) {
+              for (const at of plan.scrub) assistant.tool_calls[at].function.arguments = "{}"; // a secret is never saved
+              assistant.meta = { ...assistant.meta, mcp: { offered: offeredMcp } };
+              mcpContext = { plan, replyModel: model, origin: originOf(this.client) };
+            }
+          }
         }
         chat.messages.push(assistant);
       }
@@ -741,7 +772,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
       const firstResult = chat.messages.length;
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
-        offeredWorkers && !interrupted, offeredWrites, offeredTests && !interrupted, offeredRun && !interrupted);
+        offeredWorkers && !interrupted, offeredWrites, offeredTests && !interrupted, offeredRun && !interrupted, mcpContext);
       if (signal.aborted) throw new Cancelled();
       // A finished assignment can exceed the retention cap or fail after it
       // claimed the old thread. Stop offering that ID in the very next request.
@@ -882,9 +913,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {boolean} [offeredWrites] whether this request allowed changes when it left the host
    * @param {boolean} [offeredTests] actual outbound test tool, never inferred from the reply
    * @param {boolean} [offeredRun] actual outbound run tool, likewise
+   * @param {{plan: any, replyModel: string, origin: string} | null} [mcp] MCP's whole-reply plan, when the reply holds a wrapper its request offered
    * @returns {Promise<boolean>} only unavailable workers were requested
    */
-  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false, offeredWrites = false, offeredTests = false, offeredRun = false) {
+  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false, offeredWrites = false, offeredTests = false, offeredRun = false, mcp = null) {
     const calls = assistant.tool_calls || [];
     const failure = new AbortController();
     /** @type {Error | null} */
@@ -909,7 +941,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // (One file's check waits a moment for its language server; one after each change made twenty changes twenty
     // waits, checked files before the rest were written, and reported the errors a half-made change always has.)
     const group = calls[0]?.id || "";
-    const parsedAll = calls.map((call, index) => parseArguments(call.function.name, call.function.arguments, cutOff && index === calls.length - 1));
+    /** A wrapper's step on the MCP path (its refusal or its strictly decoded arguments), or null. @param {number} at */
+    const mcpAt = (at) => mcp?.plan?.steps[at] ?? null;
+    // A wrapper on the MCP path is never read by the generic decoder.
+    const parsedAll = calls.map((call, index) => mcpAt(index) ? { args: mcpAt(index).decoded?.args ?? {} }
+      : parseArguments(call.function.name, call.function.arguments, cutOff && index === calls.length - 1));
+    /** @param {number} at */
+    const labelAt = (at) => mcpAt(at) ? mcpFlow.mcpLabel(calls[at].function.name, parsedAll[at].args) : labelOf(calls[at].function.name, parsedAll[at].args);
     // By the arguments as they're run (another agent's name for path, a call's slips forgiven), not as written.
     const editsTo = calls.map((other, index) => GROUPED.has(other.function.name) ? pathKey(parsedAll[index].args.path) : "");
     // Reads started ahead of their turn (see READS_AT_ONCE): the call's place in the reply, and its result on the way.
@@ -1048,12 +1086,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         running++;
       }
     };
+    // mcp_call wasn't alone: nothing in the reply runs (each wrapper is told why).
+    if (mcp?.plan?.separate) skip = TEXTS.notRun;
     try {
       for (let index = 0; index < calls.length; index++) {
         const call = calls[index];
         const name = call.function.name;
         const parsed = parsedAll[index];
-        const label = labelOf(name, parsed.args);
+        const label = labelAt(index);
         /** @type {ToolResult} */
         let result;
         // Refused before it ran (its arguments, a stand-in for text): a change refused so is a change that failed.
@@ -1073,6 +1113,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (!skip && together(index)) startAhead(index);
           this.emit({ type: "running", chat: chat.id, id: call.id, label });
           result = await /** @type {Promise<ToolResult>} */ (ahead.get(index));
+        } else if (mcpAt(index) && within[index] && !signal.aborted && (!skip || mcp?.plan?.separate)) {
+          result = await this._mcpStep(chat, call, mcpAt(index), label, signal, /** @type {any} */ (mcp));
         } else if (skip) {
           result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (!within[index]) {
@@ -1208,7 +1250,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             ...(result.keep ? { keep: result.keep } : {}),
             ...(result.ms !== undefined ? { ms: result.ms } : {}),
             ...(result.change ? { change: result.change } : {}),
-            ...(hasChanges ? { changes: result.changes } : {}) } };
+            ...(hasChanges ? { changes: result.changes } : {}),
+            ...(/** @type {any} */ (result).mcp ? { mcp: /** @type {any} */ (result).mcp } : {}) } };
         chat.messages.push(message);
         added.push(message);
         if (groupPlan && index === calls.length - 1) {
@@ -1229,8 +1272,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           message.meta.summary = check.status + (evidence.incomplete ? " · evidence gaps" : "") + " · " + result.summary;
           this.emit({ type: "combined", chat: chat.id, id: call.id });
         }
+        // An MCP outcome or Skip is saved with its result at once; if that fails the task stops (plan B3.7).
+        const mcpSave = /** @type {any} */ (result).mcpSave;
+        if (mcpSave) {
+          try { await this._save(chat); }
+          catch { throw new Error(mcpSave === "decline" ? "The decline couldn't be saved, so Solder stopped this task." : "The MCP call's outcome couldn't be saved. Solder stopped this task. The call may have run."); }
+          batchDirty = false;
+        }
         // Save immediately after file mutations (including delegated subagent edits, so Undo survives a crash) or abort.
-        if (result.change || hasChanges || signal.aborted) { await this._save(chat); batchDirty = false; }
+        else if (result.change || hasChanges || signal.aborted) { await this._save(chat); batchDirty = false; }
         else batchDirty = true;
         this.emit({ type: "message", chat: chat.id });
       }
@@ -1240,7 +1290,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       for (let at = added.length; at < calls.length; at++) {
         const call = calls[at];
         const name = call.function.name;
-        const label = labelOf(name, parsedAll[at].args);
+        const label = labelAt(at);
         const work = ahead.get(at);
         const result = reconcile(at, (await work?.catch(() => null)) || {
           output: assistant.meta?.pendingChanges?.[at] ? TEXTS.recovered : TEXTS.notRunFailed, summary: "Interrupted: " + label, failed: true,
@@ -1518,6 +1568,93 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     return { ...result, ms, invocation: { command: plan.command, cwd: plan.cwd, repeat: allowed, kind: "run" } };
   }
 
+  /**
+   * One MCP wrapper call on the MCP path (plan B3.2–B3.8): a refusal decided before the batch save, mcp_tools handed to
+   * the manager, or an mcp_call's card (never on the generic approvals), its decision and its outcome, recorded on the
+   * task. Steps never started ahead. @param {Chat} chat @param {any} call
+   * @param {{refusal?: string, decoded?: any, withheld?: boolean}} step @param {string} label @param {AbortSignal} signal
+   * @param {{replyModel: string, origin: string}} mcp what the reply was written by
+   * @returns {Promise<ToolResult & {mcp?: {key: string, state: string}, mcpSave?: "outcome" | "decline"}>}
+   */
+  async _mcpStep(chat, call, step, label, signal, mcp) {
+    const name = call.function.name;
+    const refused = (/** @type {string} */ text) => mcpFlow.stateResult("refused", { text });
+    if (step.refusal) return refused(step.refusal);
+    const kind = mcpTaskRefusal(chat, name);
+    if (kind) return refused(kind);
+    const manager = this.host.mcp;
+    if (!manager) return refused(MCP.unavailable);
+    if (name === "mcp_tools") return manager.tools(step.decoded.args);
+    if (name !== "mcp_call") return refused(MCP.unknownTool);
+    const decoded = step.decoded;
+    const key = decoded.key;
+    if (mcpFlow.duplicateOf(chat, key)) return refused(MCP.duplicate);
+    if (!mcpFlow.roomFor(chat, key)) return refused(MCP.unavailable);
+    const run = this.controller;
+    const ownerId = chat.batchOwner?.id;
+    const markerIndex = taskStart(chat);
+    const marker = chat.messages[markerIndex];
+    const steers = this.steerCount;
+    const context = manager.context(chat);
+    let contextHash = context.hash;
+    // The engine's half of the ownership guard (plan B3.5); the manager adds policy, profile, session, ticket,
+    // catalogue and manager.
+    const conditions = {
+      run: () => !!run && this.controller === run && !run.signal.aborted && !!ownerId && chat.batchOwner?.id === ownerId,
+      stop: () => !signal.aborted,
+      steer: () => this.steerCount === steers,
+      task: () => {
+        const now = this.settings();
+        return taskStart(chat) === markerIndex && chat.messages[markerIndex] === marker && !mcpTaskRefusal(chat, "mcp_call")
+          && !now.readOnly && laneOf(modelOf(chat, now), now) === "tool";
+      },
+      model: () => modelOf(chat, this.settings()) === mcp.replyModel,
+      gateway: () => originOf(this.client) === mcp.origin,
+      context: () => manager.atContext(chat, contextHash) === true,
+    };
+    this.mcpUsed = true;
+    const prepared = manager.prepare({ chatId: chat.id, callId: call.id, decoded, conditions });
+    if (!prepared || "refusal" in prepared) return refused(prepared?.refusal ?? MCP.unavailable);
+    const { card } = prepared;
+    const asked = Date.now();
+    const onAbort = () => manager.withdraw({ chatId: chat.id }, "stopped");
+    signal.addEventListener("abort", onAbort, { once: true });
+    this.pendingMcp = chat.id;
+    /** @type {{choice: string, reason?: string}} */
+    let decision;
+    try {
+      this.emit({ type: "approval", kind: "mcp", chat: chat.id, id: card.id, ticket: prepared.ticketId, name, label,
+        server: card.server, tool: card.tool, display: card.display, marks: card.marks });
+      if (signal.aborted) onAbort();
+      decision = await prepared.decision;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      this.pendingMcp = undefined;
+      this.waited = (this.waited || 0) + Date.now() - asked;
+    }
+    this.emit({ type: "approval-done", chat: chat.id, id: card.id, decision: decision.choice });
+    if (decision.choice === "skip") {
+      mcpFlow.declineTask(chat);
+      return { ...mcpFlow.stateResult("declined"), mcp: { key, state: "declined" }, mcpSave: "decline" };
+    }
+    if (decision.choice !== "run") return { ...mcpFlow.stateResult("unsent", { reason: decision.reason }), mcp: { key, state: "unsent" } };
+    this.emit({ type: "running", chat: chat.id, id: call.id, label });
+    const began = Date.now();
+    const outcome = await manager.execute(prepared.ticketId, {
+      signal,
+      conditions,
+      // The attempt marker: recorded as sending, written only while the approved context holds.
+      saveMarker: async () => {
+        if (!mcpFlow.beginAttempt(chat, key, call.id, Date.now())) throw new Error("The MCP attempt couldn't be begun.");
+        try { contextHash = (await manager.saveExpecting(chat, context)).contextHash; }
+        catch (error) { mcpFlow.finishAttempt(chat, key, "unsent", "unrecorded"); throw error; }
+      },
+    });
+    if (outcome.marked) mcpFlow.finishAttempt(chat, key, outcome.state, outcome.reason ?? outcome.kind);
+    const result = mcpFlow.stateResult(outcome.state, { reason: outcome.reason, kind: outcome.kind, content: outcome.content, label });
+    return { ...result, ms: Date.now() - began, mcp: { key, state: outcome.state }, ...(outcome.marked ? { mcpSave: "outcome" } : {}) };
+  }
+
   /** One call: asked about first when it must be, then run. @returns {Promise<ToolResult>} */
   async _runOne(/** @type {Chat} */ chat, /** @type {string} */ id, /** @type {string} */ name, /** @type {any} */ args,
     /** @type {string} */ label, /** @type {AbortSignal} */ signal, /** @type {{group: string, more: boolean} | undefined} */ edit,
@@ -1741,8 +1878,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * Detect unexpected drops in cached prompt tokens between consecutive Tool replies in the same epoch and model,
    * recording `chat.usage.cacheDrops` and emitting `cache-drop` with elapsed idle time for diagnostics.
    * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run]
+   * @param {number} [mcp] MCP's offered set (0, 2 or 3): a change is a deliberate tool change, not a cache drop
    */
-  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false) {
+  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, mcp = 0) {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -1751,13 +1889,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const u = /** @type {any} */ (chat.usage);
     const prev = u.lastReply;
     if (prev && prev.epoch === epoch && prev.model === model && prev.workers === workers && !!prev.tests === tests && !!prev.run === run
+      && (prev.mcp || 0) === mcp
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
       && prompt >= prev.prompt * 0.9 && cached < prev.cached * 0.6) {
       const idleMs = Math.max(0, nowMs - (prev.at || nowMs));
       u.cacheDrops = (u.cacheDrops || 0) + 1;
       this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
     }
-    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run };
+    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, ...(mcp ? { mcp } : {}) };
   }
 
   /**
@@ -1990,6 +2129,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (message.role !== "assistant") continue;
       for (const call of message.tool_calls || []) {
         if (answered.has(call.id)) continue;
+        if (message.meta?.mcp && mcpFlow.WRAPPERS.includes(call.function.name)) {
+          // A reply that offered MCP's wrappers: recovered as a reload and Resume recover them (plan B3.9).
+          const recovered = mcpFlow.recoverMcpCall(chat, call);
+          chat.messages.push({ role: "tool", tool_call_id: call.id, content: recovered.output, meta: { name: call.function.name,
+            label: mcpFlow.labelOfCall(call), summary: recovered.summary, failed: true,
+            ...(recovered.key ? { mcp: { key: recovered.key, state: recovered.state } } : {}) } });
+          continue;
+        }
         const args = parseArguments(call.function.name, call.function.arguments, false).args;
         chat.messages.push({ role: "tool", tool_call_id: call.id, content: why, meta: { name: call.function.name,
           label: labelOf(call.function.name, args), summary: "Not run: " + labelOf(call.function.name, args), failed: true } });
@@ -3083,7 +3230,44 @@ function executionPrefix(chat, settings, prefix) {
   const offer = offersExecution(chat, settings);
   const tests = settings?.testRunner === true && offer, run = settings?.runEnabled === true && offer;
   const system = run ? runSystem(prefix.system, tests) : tests && testSystem(prefix.system);
-  return system ? { ...prefix, system, tools: [...prefix.tools, ...(tests ? [TESTS.tool] : []), ...(run ? [RUN.tool(tests)] : [])] } : prefix;
+  const executing = system ? { ...prefix, system, tools: [...prefix.tools, ...(tests ? [TESTS.tool] : []), ...(run ? [RUN.tool(tests)] : [])] } : prefix;
+  // MCP's wrappers go after the run and test tools, whether or not those were offered or an old pinned first line kept
+  // the prefix as it was (plan B3.3). Never in TOOLS, never pinned.
+  return mcpOfferOf(chat, settings) ? { ...executing, tools: [...executing.tools, MCP.tools.mcp_tools, MCP.tools.mcp_call] } : executing;
+}
+
+/**
+ * MCP's offered set for a chat: 2 (mcp_tools and mcp_call) when the window offers it (settings.mcpOffered, present
+ * only while a transport is registered) and the chat is a writable Tool parent; else 0. Decided by the chat alone, as
+ * run is: a task that may not call (a plan, a note, a Skip) is refused, not left unoffered. @param {Chat} chat @param {any} settings
+ */
+function mcpOfferOf(chat, settings) {
+  if (typeof settings?.mcpOffered !== "function" || !offersExecution(chat, settings)) return 0;
+  try { return settings.mcpOffered(chat) === 2 ? 2 : 0; } catch { return 0; }
+}
+
+/**
+ * Why a wrapper may not run in the task ("" when it may): a note, an inspection or coordinated work refuses both;
+ * a /plan or review refuses mcp_call; a Skip, or a record Solder can't read, closes mcp_call. @param {Chat} chat @param {string} name
+ */
+function mcpTaskRefusal(chat, name) {
+  const task = /** @type {any} */ (chat?.messages?.[taskStart(chat)])?.meta;
+  if (task?.personalNote || task?.visualFrame || task?.coordinated) return MCP.unavailable;
+  if (name !== "mcp_call") return "";
+  if (task?.readOnlyTurn) return TEXTS.readOnlyTurn;
+  return mcpFlow.taskRefusal(chat);
+}
+
+/** The gateway's origin, as the ownership guard compares it ("" when there's none). @param {any} client */
+function originOf(client) {
+  try { return new URL(String(client?.endpoint ?? "")).origin; } catch { return ""; }
+}
+
+/** Whether a call's arguments can't be read as JSON at all (empty is read as none). @param {any} call */
+function unparsableArguments(call) {
+  if (typeof call?.arguments !== "string") return true;
+  if (!call.arguments.trim()) return false;
+  try { JSON.parse(call.arguments); return false; } catch { return true; }
 }
 
 /** @param {Chat} chat @param {string} liveSystem @param {any} settings */

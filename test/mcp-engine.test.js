@@ -1,0 +1,390 @@
+// @ts-check
+"use strict";
+/**
+ * MCP stage 1 in the engine (plan B3.2 engine rules, B3.3, B3.7–B3.9): where the wrappers are offered, the whole-
+ * reply rules before the batch save and before any look-ahead, one mcp_call's card and outcome, Skip, the saves that
+ * must not fail silently, settle and reload giving the same text, and Resume's clause. Driven by a real ChatStore, a
+ * real manager and the test-only fake transport; no network.
+ */
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { Engine } = require("../src/engine.js");
+const { ChatStore, approvedContextOf } = require("../src/store.js");
+const { createManager } = require("../src/mcp.js");
+const { MCP, TEXTS } = require("../src/prompt.js");
+const { fakeTransport, gate } = require("./mcp-fake.js");
+const { hostOf, chatOf, call } = require("./mcp-scenarios.js");
+
+const CALL = { server: "s", name: "lookup", arguments: { q: "open" } };
+
+/**
+ * A world: a store in a temporary folder, a manager with the fake transport connected to server "s", an engine whose
+ * settings offer MCP (unless told otherwise), and a client that answers from `replies` and records each request.
+ * `answer` decides each MCP card ("run", "skip", or a function).
+ * @param {{replies: any[], script?: any, settings?: any, answer?: string | ((event: any, w: any) => void), host?: any}} setup
+ */
+async function world(setup) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-mcp-engine-"));
+  const settings = { model: "model-a", compactAt: 100_000, maxRounds: 30, runEnabled: false, testRunner: false, mcpOffered: () => 2, ...setup.settings };
+  const store = new ChatStore(dir, { settings: () => settings });
+  const transport = fakeTransport(setup.script);
+  const policy = { revision: 1, readAt: Date.now(), permits: () => true, async refresh() { this.readAt = Date.now(); } };
+  const manager = createManager({ transports: new Map([["fake", transport]]), profiles: { list: () => [{ id: "s", transport: "fake", generation: 1 }] }, policy });
+  assert.equal(await manager.connect("s"), true);
+  /** @type {any[]} */
+  const events = [];
+  /** @type {any[]} */
+  const requests = [];
+  const replies = [...setup.replies];
+  /** @type {string[]} */
+  const ran = [];
+  const client = {
+    endpoint: "https://example.invalid/v1/chat/completions",
+    /** @param {any} request */
+    async reply(request) {
+      requests.push({ tools: (request.tools || []).map((/** @type {any} */ t) => t.function.name), messages: request.messages });
+      const next = replies.shift();
+      if (!next) throw new Error("no more scripted replies");
+      return { content: "", calls: [], finishReason: "stop", usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }, credits: null, ...next };
+    },
+  };
+  const base = hostOf();
+  const host = {
+    ...base,
+    /** @param {string} name @param {any} args */
+    async runTool(name, args) { ran.push(name); return base.runTool(name, args); },
+    save: (/** @type {any} */ chat) => store.save(chat),
+    mcp: {
+      secrets: () => manager.secrets(),
+      tools: (/** @type {any} */ args) => manager.tools(args),
+      prepare: (/** @type {any} */ request) => manager.prepare(request),
+      execute: (/** @type {string} */ id, /** @type {any} */ owner) => manager.execute(id, owner),
+      withdraw: (/** @type {any} */ filter, /** @type {string} */ reason) => manager.withdraw(filter, reason),
+      context: (/** @type {any} */ chat) => approvedContextOf(chat, settings),
+      atContext: (/** @type {any} */ chat, /** @type {string} */ hash) => store.atContext(chat.id, hash),
+      saveExpecting: (/** @type {any} */ chat, /** @type {any} */ expected) => store.saveExpecting(chat, expected),
+    },
+    ...setup.host,
+  };
+  const w = { dir, settings, store, transport, manager, events, requests, ran, host, chat: /** @type {any} */ (chatOf()), engine: /** @type {any} */ (null),
+    file: () => path.join(dir, "chats", "c1.json"), saved: () => JSON.parse(fs.readFileSync(path.join(dir, "chats", "c1.json"), "utf8")) };
+  w.engine = new Engine({ client, host, retryDelays: [0, 0], now: () => new Date(2026, 10, 4, 14, 5), settings: () => settings,
+    onEvent: (event) => {
+      events.push(event);
+      if (event.type !== "approval" || event.kind !== "mcp") return;
+      const answer = setup.answer ?? "run";
+      if (typeof answer === "function") answer(event, w);
+      else queueMicrotask(() => manager.decide(event.ticket, /** @type {any} */ (answer), { cardId: event.id, chatOnScreen: true }));
+    } });
+  return w;
+}
+
+/** @param {any} chat */
+const toolResults = (chat) => chat.messages.filter((/** @type {any} */ m) => m.role === "tool");
+const mcpCall = (id = "m1", args = CALL) => call(id, "mcp_call", args);
+
+// ---------------------------------------------------------------- offers
+
+test("engine: the wrappers go last, after the run and test tools, only to an eligible chat", async () => {
+  const w = await world({ replies: [{ content: "Hi." }], settings: { runEnabled: true, testRunner: true } });
+  await w.engine.ask(w.chat, "Hello");
+  assert.deepEqual(w.requests[0].tools.slice(-4), ["run_tests", "run", "mcp_tools", "mcp_call"]);
+  assert.equal(w.saved().usage.lastReply.mcp, 2);
+
+  const neither = await world({ replies: [{ content: "Hi." }] });
+  await neither.engine.ask(neither.chat, "Hello");
+  assert.deepEqual(neither.requests[0].tools.slice(-2), ["mcp_tools", "mcp_call"]);
+
+  for (const [what, settings] of /** @type {[string, any][]} */ ([["worker", { isSubagent: true }], ["read-only", { readOnly: true }],
+    ["not offered", { mcpOffered: () => 0 }], ["no hook", { mcpOffered: undefined }], ["odd answer", { mcpOffered: () => "2" }]])) {
+    const off = await world({ replies: [{ content: "Hi." }], settings });
+    await off.engine.ask(off.chat, "Hello");
+    assert.equal(off.requests[0].tools.some((/** @type {string} */ t) => t.startsWith("mcp_")), false, what);
+    assert.equal("mcp" in (off.saved().usage.lastReply ?? {}), false, what);
+  }
+});
+
+test("engine: an old pinned prefix that can't be rewritten still gets the wrappers appended", async () => {
+  const w = await world({ replies: [{ content: "Carrying on." }], settings: { runEnabled: true, testRunner: true, promptCaching: "auto", cacheDiscount: "on" } });
+  const old = "You are an older Solder. You can't run anything.\n\n# The workspace\nC:\\work";
+  Object.assign(w.chat, {
+    messages: [{ role: "user", content: "(earlier)\n\nhello", meta: { typed: "hello" } }, { role: "assistant", content: "Hi." }],
+    cachePrefix: { epoch: 0, workerRules: 4, readOnly: false, hasDocs: true, hasGit: true, allowDelegate: true, system: old, liveHash: "0000000000000000", compactAt: 225_000 },
+  });
+  await w.engine.ask(w.chat, "Go on");
+  assert.deepEqual(w.requests[0].tools.slice(-2), ["mcp_tools", "mcp_call"]);
+  assert.equal(w.requests[0].tools.includes("run"), false, "the old prefix offers neither run tool");
+});
+
+// ---------------------------------------------------------------- one call
+
+test("engine: an approved mcp_call runs once, is recorded on the task, saved with its result and labelled", async () => {
+  const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "Three open issues." }] });
+  await w.engine.ask(w.chat, "Look the issues up");
+  const card = w.events.find((e) => e.type === "approval");
+  assert.equal(card.kind, "mcp");
+  assert.equal(card.name, "mcp_call");
+  assert.equal(card.server, "s");
+  assert.equal(card.tool, "lookup");
+  assert.equal(card.display, "{\"q\":\"open\"}");
+  assert.equal(w.engine.approvals.size, 0, "never on the generic approvals map");
+  const [result] = toolResults(w.chat);
+  assert.equal(result.content, MCP.succeeded + "\n\nFound 3 issues.");
+  assert.equal(result.meta.label, "MCP · lookup on s");
+  assert.equal(result.meta.summary, "MCP · lookup on s");
+  assert.equal(result.meta.failed, false);
+  const key = result.meta.mcp.key;
+  assert.deepEqual(result.meta.mcp, { key, state: "done" });
+  assert.deepEqual(w.chat.messages[0].meta.mcp, { v: 1, attempts: { [key]: { call: "m1", state: "done", at: w.chat.messages[0].meta.mcp.attempts[key].at } } });
+  assert.deepEqual(w.chat.messages[1].meta, { mcp: { offered: 2 } });
+  const saved = w.saved();
+  assert.equal(saved.messages[0].meta.mcp.attempts[key].state, "done");
+  assert.equal(saved.messages[2].content, result.content);
+  assert.equal(w.transport.log.filter((e) => e.what === "write").length, 1);
+  assert.equal(w.transport.log.find((e) => e.what === "write").body, "{\"q\":\"open\"}");
+  assert.match(w.requests[1].messages.at(-1).content, /Found 3 issues\./);
+});
+
+test("engine: the generic decide can't approve an MCP card", async () => {
+  const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "Stopped." }], answer: (event, ww) => {
+    ww.engine.decide(event.id, { decision: "allow" });
+    ww.engine.decide(event.ticket, { decision: "allow" });
+    setTimeout(() => ww.engine.stop(), 20);
+  } });
+  await w.engine.ask(w.chat, "Look the issues up");
+  assert.equal(w.transport.log.some((e) => e.what === "write"), false);
+  assert.equal(toolResults(w.chat)[0].content, MCP.unsent(MCP.reasons.stopped));
+});
+
+test("engine: Skip closes MCP calls for the task; mcp_tools still goes to the manager", async () => {
+  const w = await world({ answer: "skip", replies: [
+    { calls: [mcpCall()] }, { calls: [mcpCall("m2", { ...CALL, arguments: { q: "closed" } })] }, { calls: [call("t1", "mcp_tools", {})] }, { content: "Ok." }] });
+  await w.engine.ask(w.chat, "Look the issues up");
+  const [skipped, closed, tools] = toolResults(w.chat);
+  assert.equal(skipped.content, MCP.declined);
+  assert.equal(skipped.meta.summary, "MCP call skipped");
+  assert.equal(closed.content, MCP.closed);
+  assert.equal(tools.content, MCP.unavailable);
+  assert.equal(tools.meta.summary, "MCP · list tools · unavailable");
+  assert.equal(w.chat.messages[0].meta.mcp.declined, true);
+  assert.equal(w.saved().messages[0].meta.mcp.declined, true);
+  assert.equal(w.events.filter((e) => e.type === "approval").length, 1, "no second card");
+  assert.equal(w.transport.log.some((e) => e.what === "write"), false);
+});
+
+test("engine: the same call again in the task is a duplicate and writes nothing", async () => {
+  const w = await world({ replies: [{ calls: [mcpCall()] }, { calls: [mcpCall("m2", { server: "s", name: "lookup", arguments: { q: "open" } })] }, { content: "Ok." }] });
+  await w.engine.ask(w.chat, "Look the issues up");
+  const [first, again] = toolResults(w.chat);
+  assert.equal(first.meta.mcp.state, "done");
+  assert.equal(again.content, MCP.duplicate);
+  assert.equal(Object.keys(w.chat.messages[0].meta.mcp.attempts).length, 1);
+  assert.equal(Object.values(w.chat.messages[0].meta.mcp.attempts)[0].call, "m1", "the earlier outcome stays");
+  assert.equal(w.transport.log.filter((e) => e.what === "write").length, 1);
+});
+
+test("engine: a Stop or a new message while the card waits makes it unsent, with nothing recorded", async () => {
+  const stopped = await world({ replies: [{ calls: [mcpCall()] }], answer: (_e, ww) => setTimeout(() => ww.engine.stop(), 5) });
+  await stopped.engine.ask(stopped.chat, "Look the issues up");
+  assert.equal(toolResults(stopped.chat)[0].content, MCP.unsent(MCP.reasons.stopped));
+  assert.equal(stopped.chat.messages[0].meta?.mcp, undefined);
+  assert.equal(stopped.saved().messages[2].content, MCP.unsent(MCP.reasons.stopped));
+
+  const steered = await world({ replies: [{ calls: [mcpCall()] }, { content: "Following your message." }], answer: (_e, ww) => setTimeout(() => ww.engine.steer("Wait, not that."), 5) });
+  await steered.engine.ask(steered.chat, "Look the issues up");
+  assert.equal(toolResults(steered.chat)[0].content.startsWith(MCP.unsent(MCP.reasons.steered)), true);
+  assert.equal(steered.transport.log.some((e) => e.what === "write"), false);
+  assert.equal(steered.manager.counts().tickets, 0);
+});
+
+// ---------------------------------------------------------------- the whole reply
+
+test("engine: mcp_call beside another call refuses the whole reply before any look-ahead", async () => {
+  const w = await world({ replies: [{ calls: [call("r1", "read_file", { path: "a.js" }), mcpCall(), call("r2", "read_file", { path: "b.js" })] }, { content: "Ok." }] });
+  await w.engine.ask(w.chat, "Read and look up");
+  assert.deepEqual(w.ran, [], "nothing ran, nothing started ahead");
+  assert.deepEqual(toolResults(w.chat).map((m) => m.content), [TEXTS.notRun, MCP.separate, TEXTS.notRun]);
+  assert.equal(w.events.some((e) => e.type === "approval"), false);
+});
+
+test("engine: a damaged or cut-off reply refuses its wrappers, local ones too; other calls go on as today", async () => {
+  const damaged = await world({ replies: [{ damaged: true, calls: [call("t1", "mcp_tools", {}), call("r1", "read_file", { path: "a.js" })] }, { content: "Ok." }] });
+  await damaged.engine.ask(damaged.chat, "Look");
+  assert.deepEqual(toolResults(damaged.chat).map((m) => m.content.slice(0, 40)), [MCP.damaged.slice(0, 40), "read_file result for {\"path\":\"a.js\"}".slice(0, 40)]);
+  assert.deepEqual(damaged.ran, ["read_file"]);
+
+  const object = await world({ replies: [{ calls: [{ ...call("t1", "mcp_tools", {}), nonText: true }] }, { content: "Ok." }] });
+  await object.engine.ask(object.chat, "Look");
+  assert.equal(toolResults(object.chat)[0].content, MCP.objectForm);
+
+  const cut = await world({ replies: [{ finishReason: "length", calls: [call("t1", "mcp_tools", {})] }, { content: "Ok." }] });
+  await cut.engine.ask(cut.chat, "Look");
+  assert.equal(toolResults(cut.chat)[0].content, TEXTS.interrupted);
+});
+
+test("engine: a wrapper the request didn't offer gets today's unknown-tool answer, even if MCP is offered later", async () => {
+  /** @type {any} */
+  let ref = null;
+  // Offered from the moment the first request has gone.
+  const w = await world({ settings: { mcpOffered: () => (ref?.requests.length ? 2 : 0) }, replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
+  ref = w;
+  await w.engine.ask(w.chat, "Look");
+  assert.equal(w.requests[1].tools.includes("mcp_call"), true, "offered by the next request");
+  assert.equal(w.requests[0].tools.includes("mcp_call"), false);
+  assert.equal(toolResults(w.chat)[0].content, TEXTS.unknownTool("mcp_call", Object.keys(require("../src/prompt.js").TOOLS)));
+  assert.equal(w.chat.messages[1].meta?.mcp, undefined);
+  assert.equal(w.events.some((e) => e.type === "approval"), false);
+});
+
+test("engine: arguments holding a secret this window knows are withheld and never saved", async () => {
+  const secret = "tok-secret-0451";
+  const w = await world({ script: { secrets: [secret] }, replies: [{ calls: [mcpCall("m1", { server: "s", name: "lookup", arguments: { token: secret } })] }, { content: "Ok." }] });
+  await w.engine.ask(w.chat, "Look");
+  assert.equal(w.chat.messages[1].tool_calls[0].function.arguments, "{}");
+  assert.equal(toolResults(w.chat)[0].content, MCP.withheld.credential);
+  assert.equal(fs.readFileSync(w.file(), "utf8").includes(secret), false);
+  assert.equal(w.events.some((e) => e.type === "approval"), false);
+});
+
+test("engine: a plan or review turn refuses mcp_call; a note refuses both wrappers", async () => {
+  const plan = await world({ replies: [{ calls: [mcpCall()] }, { calls: [call("t1", "mcp_tools", {})] }, { content: "Plan." }] });
+  await plan.engine.ask(plan.chat, "Plan it", { readOnlyTurn: true });
+  assert.equal(toolResults(plan.chat)[0].content, TEXTS.readOnlyTurn);
+  assert.equal(toolResults(plan.chat)[1].content, MCP.unavailable, "mcp_tools went to the manager (stage 1 lists nothing)");
+  assert.equal(toolResults(plan.chat)[1].meta.summary, "MCP · list tools · unavailable");
+
+  const note = await world({ replies: [{ calls: [call("t1", "mcp_tools", {})] }, { calls: [mcpCall()] }, { content: "Noted." }] });
+  await note.engine.ask(note.chat, "Remember this", { personalNote: true });
+  assert.deepEqual(toolResults(note.chat).map((m) => m.content), [MCP.unavailable, MCP.unavailable]);
+  assert.equal(toolResults(note.chat)[0].meta.summary, "MCP call not run · " + MCP.unavailable);
+});
+
+// ---------------------------------------------------------------- saves that must not fail silently
+
+test("engine: an outcome that can't be saved stops the task, and the file still says sending", async () => {
+  const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "never" }] });
+  let failing = false;
+  const real = w.host.save;
+  w.host.save = async (/** @type {any} */ chat) => { if (failing) throw new Error("disk full"); return real(chat); };
+  w.host.mcp.saveExpecting = async (/** @type {any} */ chat, /** @type {any} */ expected) => {
+    const done = await w.store.saveExpecting(chat, expected);
+    failing = true; // every save after the marker fails
+    return done;
+  };
+  await w.engine.ask(w.chat, "Look");
+  const error = w.events.find((e) => e.type === "error");
+  assert.equal(error.message, "The MCP call's outcome couldn't be saved. Solder stopped this task. The call may have run.");
+  const key = Object.keys(w.saved().messages[0].meta.mcp.attempts)[0];
+  assert.equal(w.saved().messages[0].meta.mcp.attempts[key].state, "sending");
+  // Reloaded where nobody holds the batch: an unknown outcome.
+  const reloaded = reloadElsewhere(w);
+  assert.equal(reloaded.messages.at(-1).content, MCP.possibly);
+});
+
+test("engine: a Skip that can't be saved stops the task, and the task stays closed in memory", async () => {
+  const w = await world({ answer: "skip", replies: [{ calls: [mcpCall()] }, { content: "never" }] });
+  const real = w.host.save;
+  let saves = 0;
+  w.host.save = async (/** @type {any} */ chat) => { if (++saves > 2) throw new Error("disk full"); return real(chat); };
+  await w.engine.ask(w.chat, "Look");
+  assert.equal(w.events.find((e) => e.type === "error").message, "The decline couldn't be saved, so Solder stopped this task.");
+  assert.equal(w.chat.messages[0].meta.mcp.declined, true);
+});
+
+// ---------------------------------------------------------------- recovery
+
+/**
+ * The chat's file as a window that didn't die would leave it, read by a fresh store as if its owner had: the batch
+ * owner's ID swapped for one nobody holds. @param {any} w
+ */
+function reloadElsewhere(w) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-mcp-reload-"));
+  fs.mkdirSync(path.join(dir, "chats"));
+  const chat = JSON.parse(fs.readFileSync(w.file(), "utf8"));
+  chat.batchOwner = { pid: process.pid, id: "b".repeat(32), guard: "lock" }; // a batch nobody holds any more
+  fs.writeFileSync(path.join(dir, "chats", "c1.json"), JSON.stringify(chat));
+  return /** @type {any} */ (new ChatStore(dir).load("c1"));
+}
+
+test("engine: reloaded at each checkpoint, the call reads as it stood", async () => {
+  // Before the marker: the card waits.
+  const waiting = await world({ replies: [{ calls: [mcpCall()] }], answer: (_e, ww) => {
+    queueMicrotask(() => { ww.checkpoint = reloadElsewhere(ww); ww.engine.stop(); });
+  } });
+  await waiting.engine.ask(waiting.chat, "Look");
+  assert.equal(/** @type {any} */ (waiting).checkpoint.messages.at(-1).content, MCP.notSent);
+
+  // After the marker, before the handoff; then after the handoff.
+  for (const where of ["connecting", "answering"]) {
+    const hold = gate();
+    /** @type {any} */
+    let seen = null;
+    const script = where === "connecting" ? { waits: [() => hold.promise] } : { answer: () => hold.promise.then(() => ({ kind: "result", isError: false, text: "ok" })) };
+    const w = await world({ script, replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
+    const asked = w.engine.ask(w.chat, "Look");
+    for (let n = 0; n < 300 && !w.transport.log.some((e) => e.what === (where === "connecting" ? "call" : "write")); n++) await new Promise((r) => setTimeout(r, 10));
+    seen = reloadElsewhere(w);
+    hold.open();
+    await asked;
+    assert.equal(seen.messages.at(-1).content, MCP.possibly, where);
+    assert.equal(Object.values(seen.messages[0].meta.mcp.attempts)[0].state, "possibly", where);
+  }
+
+  // After the outcome: nothing left to recover.
+  const done = await world({ replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
+  await done.engine.ask(done.chat, "Look");
+  const after = reloadElsewhere(done);
+  assert.equal(after.messages[2].content, MCP.succeeded + "\n\nFound 3 issues.");
+});
+
+test("engine: settle at the next run and a reload give the same text", async () => {
+  for (const state of ["sending", undefined]) {
+    const w = await world({ replies: [{ content: "Carrying on." }] });
+    w.chat.messages = [
+      { role: "user", content: "Look", ...(state ? { meta: { mcp: { v: 1, attempts: { k: { call: "m1", state, at: 1 } } } } } : {}) },
+      { role: "assistant", content: "", meta: { mcp: { offered: 2 } }, tool_calls: [{ id: "m1", type: "function", function: { name: "mcp_call", arguments: JSON.stringify(CALL) } }] },
+    ];
+    await w.store.save(w.chat);
+    const reloaded = reloadElsewhere(w);
+    await w.engine.resume(w.chat);
+    assert.equal(w.chat.messages[2].content, reloaded.messages[2].content, String(state));
+    assert.equal(w.chat.messages[2].content, state ? MCP.possibly : MCP.notSent);
+    assert.equal(w.chat.messages[2].meta.label, "MCP · lookup on s");
+  }
+});
+
+test("engine: a Resume note asks not to repeat an unknown outcome, and only then", async () => {
+  const w = await world({ replies: [{ content: "Checking the server first." }] });
+  w.chat.limitHit = true; // stopped at the step limit: Resume adds its note
+  w.chat.messages = [
+    { role: "user", content: "Look", meta: { mcp: { v: 1, attempts: { k: { call: "m1", state: "possibly", at: 1 } } } } },
+    { role: "assistant", content: "", meta: { mcp: { offered: 2 } }, tool_calls: [{ id: "m1", type: "function", function: { name: "mcp_call", arguments: JSON.stringify(CALL) } }] },
+    { role: "tool", tool_call_id: "m1", content: MCP.possibly, meta: { name: "mcp_call", label: "MCP · lookup on s", summary: "MCP call: outcome unknown", failed: true, mcp: { key: "k", state: "possibly" } } },
+  ];
+  await w.engine.resume(w.chat);
+  const note = w.chat.messages[3];
+  assert.equal(note.meta.resume, true);
+  assert.equal(note.content.endsWith(TEXTS.resumeLimit(30) + "\n\n" + MCP.resume), true);
+
+  // With no note (the batch's last result is the call's own), nothing is added: its own text says not to retry.
+  const quiet = await world({ replies: [{ content: "Checking the server first." }] });
+  quiet.chat.messages = w.chat.messages.slice(0, 3);
+  await quiet.engine.resume(quiet.chat);
+  assert.equal(quiet.chat.messages.filter((/** @type {any} */ m) => m.meta?.resume).length, 0);
+
+  const plain = await world({ replies: [{ content: "Carrying on." }] });
+  plain.chat.messages = [
+    { role: "user", content: "Look" },
+    { role: "assistant", content: "", meta: { mcp: { offered: 2 } }, tool_calls: [
+      { id: "t1", type: "function", function: { name: "mcp_tools", arguments: "{}" } },
+      { id: "r1", type: "function", function: { name: "read_file", arguments: "{\"path\":\"a\"}" } }] },
+    { role: "tool", tool_call_id: "t1", content: TEXTS.notRunStopped, meta: { name: "mcp_tools", label: "MCP · list tools", summary: "Not run", failed: true } },
+    { role: "tool", tool_call_id: "r1", content: TEXTS.notRunStopped, meta: { name: "read_file", label: "a", summary: "Not run", failed: true } },
+  ];
+  await plain.engine.resume(plain.chat);
+  assert.equal(plain.chat.messages[4].content.includes(MCP.resume), false);
+  assert.equal(plain.chat.messages[4].content.endsWith(TEXTS.resumeStopped), true);
+});
