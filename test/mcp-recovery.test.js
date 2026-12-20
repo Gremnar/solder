@@ -27,7 +27,7 @@ function reload(chat) {
 /** @param {any[]} calls @param {any} [marker] @param {boolean} [offered] */
 function interrupted(calls, marker, offered = true) {
   return { id: "r1", title: "Example", created: 1, updated: 2, usage: { tokens: 0 }, messages: [
-    { role: "user", content: "Look the issue up.", ...(marker ? { meta: { mcp: marker } } : {}) },
+    { role: "user", content: "Look the issue up.", ...(marker !== undefined ? { meta: { mcp: marker } } : {}) },
     { role: "assistant", content: "", ...(offered ? { meta: { mcp: { offered: 2 } } } : {}),
       tool_calls: calls.map(([id, name, args]) => ({ id, type: "function", function: { name, arguments: args } })) },
   ] };
@@ -73,3 +73,29 @@ test("recovery: other calls beside wrappers keep today's recovery", () => {
   assert.equal(chat.messages[3].content, TEXTS.unknownOutcome);
   assert.equal(chat.messages[3].meta.summary, "Interrupted: read_file");
 });
+
+// Review round 2, finding 5: evidence Solder can't read is uncertain. A record with one damaged entry, another
+// version or another shape can't say the call wasn't sent, so the call reloads as an unknown outcome (don't retry),
+// the record is left as it is, and the task stays closed for MCP.
+const UNREADABLE = [
+  ["a damaged entry", { v: 1, attempts: { k: { call: "x", state: "sending", at: 3 }, bad: { state: "bad" } } }],
+  ["another version", { v: 2, attempts: { k: { call: "x", state: "sending", at: 3 } } }],
+  ["another version, no attempts", { v: 2 }],
+  ["a declined that isn't true", { v: 1, declined: "yes" }],
+  ["attempts as a list", { v: 1, attempts: [] }],
+  ["not an object", "x"],
+  ["null", null],
+];
+for (const [what, record] of UNREADABLE) {
+  test(`recovery: an unreadable task record (${what}) reloads the call as an unknown outcome, never as not sent`, () => {
+    const { recordOf, taskRefusal } = require("../src/mcp-flow.js");
+    const chat = reload(interrupted([["x", "mcp_call", callText]], record));
+    const result = chat.messages[2];
+    assert.equal(result.content, MCP.possibly, what);
+    assert.deepEqual(result.meta, { name: "mcp_call", label: "MCP · lookup on s", summary: "MCP call: outcome unknown", failed: true,
+      interrupted: true, mcp: { state: "possibly" } });
+    assert.deepEqual(chat.messages[0].meta.mcp, record, "the record isn't rewritten");
+    assert.equal(recordOf(chat).readable, false);
+    assert.equal(taskRefusal(chat), MCP.unavailable, "the task stays closed for MCP");
+  });
+}

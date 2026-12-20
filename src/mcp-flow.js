@@ -217,12 +217,19 @@ function framed(content) {
  * What an unanswered wrapper call in the latest reply becomes, for every path (plan B3.9): reload, the engine's
  * settle and the Resume note. mcp_tools is local: today's not-run text. An mcp_call with an attempt still sending is
  * an unknown outcome, and the attempt is set to possibly (saved with the next save). With no attempt, nothing was
- * approved or recorded. @param {any} chat @param {any} call
+ * approved or recorded. A task record Solder can't read (a damaged entry, another version) is evidence it can't
+ * weigh, so the outcome is unknown: the record is left as it is, and taskRefusal keeps the task closed for MCP.
+ * @param {any} chat @param {any} call
  * @returns {{state: string, output: string, summary: string, key?: string}}
  */
 function recoverMcpCall(chat, call) {
   const name = call?.function?.name;
   if (name !== "mcp_call") return { state: "stopped", output: TEXTS.notRunStopped, summary: "Not run: " + labelOfCall(call) };
+  const { marker, readable } = recordOf(chat);
+  if (marker && !readable) {
+    const result = stateResult("possibly");
+    return { state: "possibly", output: result.output, summary: result.summary };
+  }
   const found = attemptByCall(chat, call?.id);
   if (!found) return { state: "notSent", output: MCP.notSent, summary: "MCP call not sent" };
   const { key } = found;

@@ -113,6 +113,34 @@ test("B2.2 saved chats: a new turn saved through the store writes no MCP field a
   } finally { fs.rmSync(top, { recursive: true, force: true }); }
 });
 
+/**
+ * The limit of B2's "no new text" (review round 2, finding 5): it holds for chats with no MCP state. A stopped batch
+ * left by a window that died recovers with today's texts when nothing in the chat is MCP's; a chat that already
+ * carries MCP records (saved by a later version, or edited by hand) gets MCP's recovery texts, and a task record
+ * Solder can't read makes the outcome unknown rather than "not sent".
+ */
+test("B2.2 saved chats: recovery adds no new text for a chat with no MCP state, and only for that one", () => {
+  const top = temp("solder-mcp-recover-");
+  try {
+    const store = new ChatStore(top);
+    /** @param {string} id @param {any} [task] @param {any} [reply] */
+    const reload = (id, task, reply) => {
+      fs.writeFileSync(store.file(id), JSON.stringify({ id, title: "Stopped", created: 1, updated: 2, usage: { tokens: 0 },
+        batchOwner: { pid: process.pid, id: "a".repeat(32), guard: "lock" },
+        messages: [{ role: "user", content: "Look", ...(task ? { meta: task } : {}) },
+          { role: "assistant", content: "", ...(reply ? { meta: reply } : {}),
+            tool_calls: [{ id: "x", type: "function", function: { name: "mcp_call", arguments: "{\"server\":\"s\",\"name\":\"lookup\",\"arguments\":{}}" } }] }] }));
+      return /** @type {any} */ (new ChatStore(top).load(id)).messages[2];
+    };
+    const plain = reload("p1");
+    assert.equal(plain.content, TEXTS.unknownOutcome, "no MCP state: today's recovery");
+    assert.ok(!hasMcpKey(plain));
+    const later = reload("p2", { mcp: { v: 2, attempts: { k: { call: "x", state: "sending", at: 3 } } } }, { mcp: { offered: 2 } });
+    assert.notEqual(later.content, TEXTS.unknownOutcome, "MCP records from a later version: MCP's recovery texts");
+    assert.equal(later.meta.mcp.state, "possibly");
+  } finally { fs.rmSync(top, { recursive: true, force: true }); }
+});
+
 // ------------------------------------------------------------------------------------- 3. unsolicited wrappers --
 
 /**

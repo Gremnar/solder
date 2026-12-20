@@ -564,3 +564,28 @@ for (const mode of /** @type {const} */ (["once", "always"])) {
     else assert.equal(toolResults(disk).some((m) => m.tool_call_id === "m1"), false);
   });
 }
+
+test("engine: Resume of a stopped batch whose task record can't be read says the outcome is unknown, adds the clause and keeps MCP closed", async () => {
+  for (const record of [
+    { v: 1, attempts: { k: { call: "m1", state: "sending", at: 3 }, bad: { state: "bad" } } },
+    { v: 2, attempts: { k: { call: "m1", state: "sending", at: 3 } } },
+  ]) {
+    const w = await world({ replies: [{ content: "Checking the server first." }] });
+    w.chat.limitHit = true;
+    w.chat.messages = [
+      { role: "user", content: "Look", meta: { mcp: record } },
+      { role: "assistant", content: "", meta: { mcp: { offered: 2 } }, tool_calls: [{ id: "m1", type: "function", function: { name: "mcp_call", arguments: JSON.stringify(CALL) } }] },
+    ];
+    await w.store.save(w.chat);
+    const reloaded = reloadElsewhere(w);
+    await w.engine.resume(w.chat);
+    for (const chat of [w.chat, reloaded]) {
+      assert.equal(chat.messages[2].content, MCP.possibly, JSON.stringify(record));
+      assert.deepEqual(chat.messages[2].meta.mcp, { state: "possibly" });
+    }
+    assert.equal(w.chat.messages[3].meta.resume, true);
+    assert.equal(w.chat.messages[3].content.endsWith(MCP.resume), true, "the note asks not to repeat it");
+    assert.deepEqual(w.chat.messages[0].meta.mcp, record, "the record is left as it is");
+    assert.equal(require("../src/mcp-flow.js").taskRefusal(w.chat), MCP.unavailable);
+  }
+});
