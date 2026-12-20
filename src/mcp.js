@@ -33,7 +33,7 @@ const NO_POLICY = Object.freeze({ revision: 0, readAt: 0, permits: () => false, 
 
 /**
  * @typedef {{id: string, cardId: string, chatId: string, callId: string, server: string, tool: string, key: string,
- *   body: string, display: string, policyRevision: number, entry: Entry, session: any, identity: string, sessionGeneration: unknown,
+ *   body: string, display: string, policyRevision: number, entry: Entry, session: any, identity: string, sessionGeneration: unknown, token: object,
  *   catalogue: string, expiresAt: number, state: "waiting" | "approved" | "running", withdrawn: string,
  *   resolve: (decision: {choice: string, reason?: string}) => void, timer: any, controller: AbortController | null}} Ticket
  */
@@ -219,9 +219,10 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
 
     /**
      * A card for one mcp_call, with no network: the server permitted and connected, the tool in its list, room for
-     * another approval and G0 holding. Returns the ticket's ID, the card (a random ID of its own) and the decision to
-     * wait for, or a refusal. @param {{chatId: string, callId: string, decoded: any, conditions: Record<string, () => unknown>}} request
-     * @returns {{ticketId: string, card: {id: string, server: string, tool: string, display: string, marks: any[]}, decision: Promise<{choice: string, reason?: string}>} | {refusal: string}}
+     * another approval and G0 holding. Returns the ticket's ID, the card (a random ID of its own), the decision to
+     * wait for and the owner's token, which execute requires (a ticket's ID alone runs nothing), or a refusal.
+     * @param {{chatId: string, callId: string, decoded: any, conditions: Record<string, () => unknown>}} request
+     * @returns {{ticketId: string, card: {id: string, server: string, tool: string, display: string, marks: any[]}, decision: Promise<{choice: string, reason?: string}>, token: object} | {refusal: string}}
      */
     prepare({ chatId, callId, decoded, conditions }) {
       if (!capable()) return { refusal: MCP.unavailable };
@@ -238,8 +239,8 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       const ticket = {
         id: random(16).toString("hex"), cardId: random(16).toString("hex"), chatId, callId, server, tool: name, key: decoded.key,
         body: decoded.body, display: decoded.display.text, policyRevision: policy.revision, entry, session: entry.session,
-        identity: entry.identity, sessionGeneration: entry.generation, catalogue: entry.catalogue.fingerprint, expiresAt: clock() + TICKET_MS,
-        state: "waiting", withdrawn: "", resolve: () => {}, timer: null, controller: null,
+        identity: entry.identity, sessionGeneration: entry.generation, token: Object.freeze({}), catalogue: entry.catalogue.fingerprint,
+        expiresAt: clock() + TICKET_MS, state: "waiting", withdrawn: "", resolve: () => {}, timer: null, controller: null,
       };
       const failed = flow.guard("G0", { ...conditions, ...own(ticket) });
       if (failed) return { refusal: MCP.unsent(MCP.reasons[/** @type {keyof typeof MCP.reasons} */ (flow.reasonOf(failed))]) };
@@ -247,7 +248,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       const decision = new Promise((resolve) => { ticket.resolve = resolve; });
       ticket.timer = timers.set(() => retire(ticket, "expired"), TICKET_MS);
       tickets.set(ticket.id, ticket);
-      return { ticketId: ticket.id, card: { id: ticket.cardId, server, tool: name, display: ticket.display, marks: decoded.display.marks }, decision };
+      return { ticketId: ticket.id, card: { id: ticket.cardId, server, tool: name, display: ticket.display, marks: decoded.display.marks }, decision, token: ticket.token };
     },
 
     /**
@@ -287,13 +288,15 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
     /**
      * Run an approved call (B3.7 steps 3–10) for its owner: the engine, with its guard conditions (run, stop, steer,
      * task, model, gateway, context), its signal and the marker's save. Holds the network slot from G1 to the end of
-     * the answer; a busy slot makes the call unsent. Never throws.
-     * @param {string} ticketId @param {{signal: AbortSignal, conditions: Record<string, () => unknown>, saveMarker: () => Promise<void>}} owner
+     * the answer; a busy slot makes the call unsent. Only the owner that prepared the ticket (its token) runs it: anyone
+     * else is refused without touching the ticket. Never throws.
+     * @param {string} ticketId @param {{token: object, signal: AbortSignal, conditions: Record<string, () => unknown>, saveMarker: () => Promise<void>}} owner
      * @returns {Promise<{state: string, reason?: string, kind?: string, content?: string, marked: boolean, attemptKey: string}>}
      */
     async execute(ticketId, owner) {
       const ticket = tickets.get(ticketId);
-      if (!ticket || ticket.state !== "approved") return { state: "unsent", reason: "changed", marked: false, attemptKey: ticket?.key ?? "" };
+      if (!ticket || owner?.token !== ticket.token) return { state: "unsent", reason: "changed", marked: false, attemptKey: "" };
+      if (ticket.state !== "approved") return { state: "unsent", reason: "changed", marked: false, attemptKey: ticket.key };
       if (ticket.withdrawn) {
         tickets.delete(ticket.id);
         return { state: "unsent", reason: ticket.withdrawn, marked: false, attemptKey: ticket.key };

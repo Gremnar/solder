@@ -41,8 +41,8 @@ const all = () => ({ run: () => true, stop: () => true, steer: () => true, task:
 const decoded = (tool = "lookup", args = {}) => /** @type {any} */ (decodeWrapper("mcp_call", JSON.stringify({ server: "s", name: tool, arguments: args }), {}));
 /** @param {any} manager @param {string} [chatId] @param {string} [tool] */
 const prepare = (manager, chatId = "c1", tool = "lookup") => manager.prepare({ chatId, callId: "x", decoded: decoded(tool), conditions: all() });
-/** @param {AbortSignal} [signal] */
-const owner = (signal = new AbortController().signal, marker = async () => {}) => ({ signal, conditions: all(), saveMarker: marker });
+/** The run that prepared `card`, with its token. @param {any} card @param {AbortSignal} [signal] */
+const owner = (card, signal = new AbortController().signal, marker = async () => {}) => ({ token: card?.token, signal, conditions: all(), saveMarker: marker });
 
 test("manager: with the empty registry nothing is capable, offered, prepared or listed", async () => {
   const manager = createManager();
@@ -132,7 +132,7 @@ test("manager: a withdrawal makes a waiting card's decision withdrawn, with its 
   assert.equal(f.manager.decide(other.ticketId, "run", { cardId: other.card.id, chatOnScreen: true }), true);
   // Approved, then withdrawn before it ran: unsent with the reason.
   f.manager.withdraw({ server: "s" }, "changed");
-  assert.deepEqual(await f.manager.execute(other.ticketId, owner()), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
+  assert.deepEqual(await f.manager.execute(other.ticketId, owner(other)), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
 });
 
 test("manager: an approved call runs through the flow and succeeds", async () => {
@@ -141,13 +141,13 @@ test("manager: an approved call runs through the flow and succeeds", async () =>
   const card = /** @type {any} */ (prepare(f.manager));
   f.manager.decide(card.ticketId, "run", { cardId: card.card.id, chatOnScreen: true });
   let marked = 0;
-  const outcome = await f.manager.execute(card.ticketId, owner(undefined, async () => { marked++; }));
+  const outcome = await f.manager.execute(card.ticketId, owner(card, undefined, async () => { marked++; }));
   assert.deepEqual(outcome, { state: "done", content: "Found 3 issues.", marked: true, attemptKey: decoded().key });
   assert.equal(marked, 1);
   assert.deepEqual(f.transport.log.map((e) => e.what), ["connect", "list", "list", "call", "write"]);
   assert.equal(f.transport.log.at(-1).body, decoded().body, "the canonical body is what's written");
   assert.deepEqual(f.manager.counts(), { tickets: 0, sessions: 1, busy: false });
-  assert.deepEqual(await f.manager.execute(card.ticketId, owner()), { state: "unsent", reason: "changed", marked: false, attemptKey: "" }, "single use");
+  assert.deepEqual(await f.manager.execute(card.ticketId, owner(card)), { state: "unsent", reason: "changed", marked: false, attemptKey: "" }, "single use");
 });
 
 test("manager: the slot isn't held while a card waits, and a click while it's busy is unsent", async () => {
@@ -159,10 +159,10 @@ test("manager: the slot isn't held while a card waits, and a click while it's bu
   assert.equal(f.manager.counts().busy, false, "two cards waiting, the slot free");
   f.manager.decide(first.ticketId, "run", { cardId: first.card.id, chatOnScreen: true });
   f.manager.decide(second.ticketId, "run", { cardId: second.card.id, chatOnScreen: true });
-  const running = f.manager.execute(first.ticketId, owner());
+  const running = f.manager.execute(first.ticketId, owner(first));
   await settle();
   assert.equal(f.manager.counts().busy, true);
-  assert.deepEqual(await f.manager.execute(second.ticketId, owner()), { state: "unsent", reason: "busy", marked: false, attemptKey: decoded().key });
+  assert.deepEqual(await f.manager.execute(second.ticketId, owner(second)), { state: "unsent", reason: "busy", marked: false, attemptKey: decoded().key });
   assert.equal(await f.manager.connect("s"), false, "Connect needs the slot too");
   hold.open();
   assert.equal((await running).state, "done");
@@ -176,7 +176,7 @@ test("manager: a tool list that changed since the card makes the call unsent", a
   const card = /** @type {any} */ (prepare(f.manager));
   f.manager.decide(card.ticketId, "run", { cardId: card.card.id, chatOnScreen: true });
   version = 2;
-  const outcome = await f.manager.execute(card.ticketId, owner());
+  const outcome = await f.manager.execute(card.ticketId, owner(card));
   assert.deepEqual(outcome, { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
   assert.equal(f.transport.log.some((e) => e.what === "write"), false);
 });
@@ -186,24 +186,24 @@ test("manager: the policy is read again when older than 30 seconds, and a new re
   await f.manager.connect("s");
   const fresh = /** @type {any} */ (prepare(f.manager));
   f.manager.decide(fresh.ticketId, "run", { cardId: fresh.card.id, chatOnScreen: true });
-  await f.manager.execute(fresh.ticketId, owner());
+  await f.manager.execute(fresh.ticketId, owner(fresh));
   assert.equal(f.policy.refreshed, 0, "read just now");
   const old = /** @type {any} */ (prepare(f.manager));
   f.manager.decide(old.ticketId, "run", { cardId: old.card.id, chatOnScreen: true });
   f.tick(31_000);
-  assert.equal((await f.manager.execute(old.ticketId, owner())).state, "done");
+  assert.equal((await f.manager.execute(old.ticketId, owner(old))).state, "done");
   assert.equal(f.policy.refreshed, 1, "before the listing; before the marker it's fresh again");
   const changed = /** @type {any} */ (prepare(f.manager));
   f.manager.decide(changed.ticketId, "run", { cardId: changed.card.id, chatOnScreen: true });
   f.policy.revision = 2;
-  assert.deepEqual(await f.manager.execute(changed.ticketId, owner()), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
+  assert.deepEqual(await f.manager.execute(changed.ticketId, owner(changed)), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
   // Read more than a minute ago at a guard: fails too.
   f.policy.revision = 1;
   const stale = /** @type {any} */ (prepare(f.manager));
   f.manager.decide(stale.ticketId, "run", { cardId: stale.card.id, chatOnScreen: true });
   f.tick(61_000);
   f.policy.refresh = async () => {}; // the read doesn't land
-  assert.equal((await f.manager.execute(stale.ticketId, owner())).reason, "changed");
+  assert.equal((await f.manager.execute(stale.ticketId, owner(stale))).reason, "changed");
 });
 
 test("manager: Disconnect and the window closing stop a running call without waiting for it", async () => {
@@ -212,7 +212,7 @@ test("manager: Disconnect and the window closing stop a running call without wai
   await f.manager.connect("s");
   const card = /** @type {any} */ (prepare(f.manager));
   f.manager.decide(card.ticketId, "run", { cardId: card.card.id, chatOnScreen: true });
-  const running = f.manager.execute(card.ticketId, owner());
+  const running = f.manager.execute(card.ticketId, owner(card));
   await settle();
   f.manager.disconnect("s");
   const outcome = await running;
@@ -224,7 +224,7 @@ test("manager: Disconnect and the window closing stop a running call without wai
   await g.manager.connect("s");
   const after = /** @type {any} */ (prepare(g.manager));
   g.manager.decide(after.ticketId, "run", { cardId: after.card.id, chatOnScreen: true });
-  const sent = g.manager.execute(after.ticketId, owner());
+  const sent = g.manager.execute(after.ticketId, owner(after));
   await settle();
   g.manager.dispose();
   assert.equal((await sent).state, "possibly", "stopped after the handoff");
@@ -269,7 +269,7 @@ test("manager: a profile replaced after Connect (a new generation or identity) s
   const kept = /** @type {any} */ (prepare(history.manager));
   history.profiles[0] = { ...history.profiles[0], name: "Renamed", history: { lastConnected: 5, addresses: ["192.0.2.1"] } };
   assert.equal(run(history, kept), true);
-  assert.equal((await history.manager.execute(kept.ticketId, owner())).state, "done", "another window updating history isn't an authority change");
+  assert.equal((await history.manager.execute(kept.ticketId, owner(kept))).state, "done", "another window updating history isn't an authority change");
 });
 
 test("manager: a session whose generation changes in place, before or after the card, serves nothing", async () => {
@@ -282,7 +282,7 @@ test("manager: a session whose generation changes in place, before or after the 
   const card = /** @type {any} */ (prepare(f.manager));
   run(f, card);
   session.generation++;
-  assert.deepEqual(await f.manager.execute(card.ticketId, owner()), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
+  assert.deepEqual(await f.manager.execute(card.ticketId, owner(card)), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
   assert.deepEqual(prepare(f.manager), { refusal: MCP.unsent(MCP.reasons.changed) }, "and no new card on it");
   assert.equal(writes(f), 0);
 });
@@ -299,7 +299,7 @@ test("manager: a reconnect retires the old session's cards at once and closes it
     assert.deepEqual(await waiting.decision, { choice: "withdrawn", reason: "changed" }, `same ${same}: resolved, not left until answered`);
     assert.equal(f.manager.counts().tickets, 0);
     assert.equal(closes(f), 1, "the replaced session is closed");
-    assert.deepEqual(await f.manager.execute(approved.ticketId, owner()), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
+    assert.deepEqual(await f.manager.execute(approved.ticketId, owner(approved)), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
     assert.equal(writes(f), 0);
   }
 });
@@ -379,4 +379,21 @@ test("manager: a policy or profile change retires waiting cards when it happens,
   policy.permits = () => false;
   assert.equal(manager.revalidate(), 1);
   assert.deepEqual(await other.decision, { choice: "withdrawn", reason: "changed" });
+});
+
+test("manager: only the owner that prepared a ticket runs it; a caller with the ticket's ID alone, or another token, is refused and the ticket stays its owner's (security review S4)", async () => {
+  const f = withFake();
+  await f.manager.connect("s");
+  const card = /** @type {any} */ (prepare(f.manager));
+  const other = /** @type {any} */ (prepare(f.manager));
+  run(f, card);
+  assert.equal(typeof card.token, "object");
+  assert.notEqual(card.token, other.token);
+  for (const foreign of [{ signal: new AbortController().signal, conditions: all(), saveMarker: async () => {} }, owner(other), owner({ token: {} })]) {
+    assert.deepEqual(await f.manager.execute(card.ticketId, foreign), { state: "unsent", reason: "changed", marked: false, attemptKey: "" });
+  }
+  assert.equal(writes(f), 0);
+  assert.equal(f.manager.counts().tickets, 2, "the ticket wasn't consumed");
+  assert.equal((await f.manager.execute(card.ticketId, owner(card))).state, "done", "its owner still runs it");
+  assert.equal(writes(f), 1);
 });

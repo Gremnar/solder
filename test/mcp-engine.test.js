@@ -823,3 +823,17 @@ test("engine guard (steer): a message sent while the call connects, even one tak
     assert.ok(toolResults(w.chat)[0].content.startsWith(MCP.unsent(MCP.reasons.steered)), `taken back ${takeBack}`);
   }
 });
+
+test("engine: a second caller with the ticket's ID, racing the engine after the click, runs nothing; the engine's own call does (security review S4)", async () => {
+  /** @type {Promise<any> | null} */
+  let foreign = null;
+  const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "Ok." }], answer: (event, ww) => queueMicrotask(() => {
+    ww.manager.decide(event.ticket, "run", { cardId: event.id, chatOnScreen: true });
+    foreign = ww.manager.execute(event.ticket, { signal: new AbortController().signal, saveMarker: async () => {},
+      conditions: { run: () => true, stop: () => true, steer: () => true, task: () => true, model: () => true, gateway: () => true, context: () => true } });
+  }) });
+  await w.engine.ask(w.chat, "Look");
+  assert.equal((await /** @type {any} */ (foreign)).state, "unsent");
+  assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 1, "one write, the engine's");
+  assert.equal(toolResults(w.chat)[0].meta.mcp.state, "done", "and the chat records what happened");
+});

@@ -1662,6 +1662,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     this.emit({ type: "running", chat: chat.id, id: call.id, label });
     const began = Date.now();
     const outcome = await manager.execute(prepared.ticketId, {
+      token: prepared.token, // only the run that made the card can run it
       signal,
       conditions,
       // The attempt marker: recorded as sending, written only while the approved context holds.
