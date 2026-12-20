@@ -5594,8 +5594,9 @@ class SolderPanel {
     if (ekey === this._lastEditorKey) return;
     this._lastEditorKey = ekey;
     this._editorVersion = crypto.randomUUID();
-    // The selection's file and exact range as an opaque name: the webview keeps a selection chip turned off with it.
-    const place = editor && file && selection ? crypto.createHash("sha256").update(JSON.stringify([editor.document.uri.fsPath,
+    // The selection's file and exact range as an opaque name: the webview keeps a selection chip turned off with it. The
+    // file is named as Windows reads it, one file whatever the case of its path (as this file's other path keys do).
+    const place = editor && file && selection ? crypto.createHash("sha256").update(JSON.stringify([path.resolve(editor.document.uri.fsPath).toLowerCase(),
       editor.selection.start.line, editor.selection.start.character, editor.selection.end.line, editor.selection.end.character]))
       .digest("hex").slice(0, 32) : "";
     void this.tryPost(this.view, { type: "editor", file, selection, place, version: this._editorVersion });

@@ -416,6 +416,37 @@ for (const [name, before, after, kept] of /** @type {[string, Function, Function
   if (name.includes("file chip")) assert.doesNotMatch(context, /active\.js/, "the file chip's own click counts");
 });
 
+test("a new page keeps the selection chip off when the same file comes back written in another case", async t => {
+  const { message, context } = await turnedOff(t, {
+    before: (/** @type {Function} */ select) => {
+      select(0, 0, 12);
+      const uri = api.window.activeTextEditor.document.uri;
+      uri.fsPath = path.join(path.dirname(uri.fsPath).toUpperCase(), "ACTIVE.js");
+    },
+  });
+  assert.equal(message.selection, false);
+  assert.doesNotMatch(context, /let sum/, "the selection stays out");
+});
+
+test("a selection's name is the same for one file in another case and differs for another file; Send's editor check still tells the spellings apart", async t => {
+  const { panel, root, ask, request, last, submit } = await open(t);
+  const doc = { uri: { scheme: "file", fsPath: path.join(root, "active.js") }, version: 1 };
+  api.window.activeTextEditor = { document: doc, selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 0, character: 7 } } };
+  const at = (/** @type {string} */ full) => { doc.uri = { scheme: "file", fsPath: full }; panel.postEditor(); return last("editor"); };
+  const first = at(path.join(root, "active.js"));
+  const again = at(path.join(root.toUpperCase(), "ACTIVE.JS"));
+  assert.notEqual(again.version, first.version, "a new editor event");
+  assert.ok(first.place);
+  assert.equal(again.place, first.place);
+  assert.notEqual(at(path.join(root, "other.js")).place, first.place);
+  // A click made while the editor showed one spelling isn't taken once it shows another.
+  const { version } = at(path.join(root, "active.js"));
+  doc.uri = { scheme: "file", fsPath: path.join(root, "ACTIVE.js") };
+  await submit({ ...request(), selection: true, editorVersion: version });
+  assert.equal(last("draftResult").accepted, false);
+  assert.equal(ask.mock.callCount(), 0);
+});
+
 for (const lost of ["delivery", "acknowledgement"]) test(`a chat deleted elsewhere: the new chat's Send waits for the draft it takes over, with its first ${lost} late`, async t => {
   const { panel, peer, chat, ask, submit } = await open(t);
   panel.unreadChats = new Map();
