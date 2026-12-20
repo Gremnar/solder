@@ -1776,3 +1776,50 @@ test("Hardening: the .props and .targets MSBuild imports from a project's obj fo
   fs.symlinkSync(out, path.join(root, "sub", "obj"), "junction");
   assert.equal(plan(["build", "sub/Lib.csproj"])?.repeatable, false);
 });
+
+test("Hardening: a module Python could import in place of another, once added where Python looks first, asks again; the project's own modules may change", t => {
+  const { root, tools, context } = fixture(t, {
+    "script.py": "import json", "app.py": "", "tests/test_a.py": "", "tests/helpers.py": "", "sub/tool.py": "", "pkg/__init__.py": "",
+    "data/keep.txt": "",
+  });
+  for (const name of ["python", "py", "pytest"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  // `python -m` puts the run folder first on Python's path, before the standard library and what's installed, and a
+  // script its own folder; pytest adds each test file's folder, or the first above it without __init__.py. A source,
+  // bytecode or extension file, or a package folder, added there runs in place of the module it's named after,
+  // unittest and pytest themselves included.
+  /** @type {[string, string[], string, string[]][]} */
+  const cases = [
+    ["python", ["-m", "unittest", "tests/test_a.py"], "", ["unittest.py", "argparse.py", "unittest/__init__.py"]],
+    ["python", ["-m", "pytest", "tests/test_a.py", "-q"], "", ["pytest.py", "pluggy/__init__.py", "tests/difflib.py", "tests/__init__.py"]],
+    ["pytest", ["tests/test_a.py"], "", ["tests/json.py", "_pytest/__init__.pyc", "iniconfig.pyd"]],
+    ["python", ["script.py"], "", ["json.py", "json.pyw", "json/__init__.py", "json.pyc", "json.cp314-win_amd64.pyd"]],
+    ["py", ["sub/tool.py"], "", ["sub/json.py"]], ["python", ["tool.py"], "sub", ["sub/json/__init__.py"]],
+  ];
+  for (const [program, args, cwd, added] of cases) {
+    for (const name of added) {
+      const before = plan(program, args, cwd);
+      assert.equal(before?.repeatable, true, program + " " + args.join(" "));
+      const file = path.join(root, name), made = !fs.existsSync(path.dirname(file));
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "");
+      const after = plan(program, args, cwd);
+      assert.equal(after?.key, before.key);
+      assert.equal(after?.repeatable, true);
+      assert.notEqual(after?.stamp, before.stamp, program + " " + args.join(" ") + ": " + name);
+      fs.rmSync(made ? path.dirname(file) : file, { recursive: true });
+      assert.equal(plan(program, args, cwd)?.stamp, before.stamp, "and back again");
+    }
+  }
+  // Changing a module that is already there changes the project's code, which a remembered check lets the model fix:
+  // the stamp stays. So it does for a folder Python reads only as a namespace (no __init__), a name in another case,
+  // which Python on Windows doesn't take, and anything Python imports nothing from. unittest adds no test file's folder.
+  const script = plan("python", ["script.py"]), unit = plan("python", ["-m", "unittest", "tests/test_a.py"]);
+  for (const [name, text] of [["app.py", "x = 2"], ["pkg/__init__.py", "x = 2"], ["tests/helpers.py", "x = 2"], ["json2/x.py", ""],
+    ["JSON.txt", ""], ["data/new.py", ""], ["notes.md", ""], ["tests/json.py", ""]]) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), text);
+  }
+  assert.equal(plan("python", ["script.py"])?.stamp, script?.stamp);
+  assert.equal(plan("python", ["-m", "unittest", "tests/test_a.py"])?.stamp, unit?.stamp);
+});

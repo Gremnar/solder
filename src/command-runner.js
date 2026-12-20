@@ -55,6 +55,14 @@ const PATTERNED = { powershell: /[[\]]/, shell: /[[\]*?{}()'"]|^~/ };
 /** What cmd.exe starts from its current folder, before it looks on the search path, for a program a script line names
  * without a folder (PATHEXT's endings), and what Windows and Node.js start from there too (.exe and .com). */
 const STARTED = /\.(?:bat|cmd|com|exe)$/i;
+/** Python, which looks for a module first in the folder it puts at the front of its path. */
+const PYTHON = /^(?:python(?:3(?:\.\d+)?)?|py)$/;
+/** A file Python imports a module from: source, bytecode or an extension (`json.py`, `json.cp314-win_amd64.pyd`). */
+const MODULE_FILE = /\.(?:py|pyw|pyc|pyd)$/i;
+/** A folder name Python's import statement can name, and the files that make such a folder a package. A folder with
+ * none of them is read only as a namespace, which never takes a module's place. */
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const INITS = ["__init__.py", "__init__.pyw", "__init__.pyc", "__init__.pyd"];
 /** How many entries a folder whose names are stamped may hold before the command asks instead. */
 const NAMES_BUDGET = 4096;
 /** Whether a word goes up a ".." after naming a folder (`link/../x`, `a\..\x`). Git Bash follows a link before it goes
@@ -569,6 +577,19 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     });
     const kind = RUNNER.test(tool) && list[0] === "-m" && /^(?:pytest|unittest)$/.test(list[1]) ? "pytest" : tool;
     const manifests = MANIFESTS.get(kind);
+    // Python looks for a module first in the folder at the front of its path, before the standard library and what is
+    // installed: the run folder for `python -m`, a script's own folder, and for pytest a test file's folder or one
+    // above it. A json.py or a unittest package added there would run in place of the real one, so the names of what
+    // Python could import from such a folder are stamped. Their contents aren't: changing the project's own modules is
+    // what a remembered check lets the model do.
+    const modules = (/** @type {string} */ dir) => stampNames("modules", dir, entry => MODULE_FILE.test(entry.name)
+      || (IDENTIFIER.test(entry.name) && !!(entry.isDirectory?.() || entry.isSymbolicLink?.())
+        && INITS.some(init => fs.existsSync(path.join(dir, entry.name, init)))));
+    if (kind === "pytest" && RUNNER.test(tool)) modules(run);
+    else if (PYTHON.test(tool) && hits[0] === true) {
+      const script = path.resolve(run, list[0]);
+      for (const name of [script, fs.realpathSync.native(script)]) modules(path.dirname(name));
+    }
     // A missing optional file contributes nothing until created. An unreadable or dangling link cannot repeat.
     const optional = (/** @type {string} */ file) => {
       if (fs.lstatSync(file, { throwIfNoEntry: false }) && !saved(file)) listed = false;
@@ -688,6 +709,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
             for (const file of PYTEST_FILES) optional(path.join(dir, file));
             dir = path.dirname(dir);
           }
+          // pytest puts a test file's folder, or the first above it without __init__.py, at the front of Python's path.
+          if (!unittest) for (let at = stat.isDirectory() ? name : path.dirname(name); under(at, root); at = path.dirname(at)) modules(at);
         }
       }
       if (!named) listed = false;
