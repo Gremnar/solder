@@ -192,6 +192,19 @@ Choose up to eight saved files such as `unit/price.test.js` or `sum.spec.mjs` fo
 
 When execution is unavailable, ask Solder to write or show the test, give you a command to copy and mark the result **unrun**. You can attach the terminal output to continue.
 
+### Use MCP servers
+
+In a trusted local workspace with changes on, a Tool chat can use the tools of an MCP server over HTTP. Add the server in **Settings → MCP** with a name, its exact address, and no sign-in or a bearer token, then **Connect** it.
+
+- A server at an internal address (10/8, 172.16/12, 192.168/16, fc00::/7) connects over HTTPS.
+- A server at a public address connects once you allow it: Connect names the address, asks, and adds it to **Allowed public addresses**.
+- Plain HTTP works only for a server on this PC, with **Plain HTTP on this PC** turned on.
+- A bearer token is asked for at each Connect and kept in memory until you disconnect or close the window. It's never saved.
+
+A connected server's tools are offered to every Tool chat in the window. The model lists and searches them, then asks to run one. Each call shows a card with the server, the tool and its exact arguments: **Run once** runs it, and **Skip** stops MCP calls for the rest of the task. Results reach the model marked as untrusted data, up to 16,000 characters. Signing in through the browser (OAuth) isn't supported yet.
+
+To try it, run any MCP server on `http://127.0.0.1:<port>/mcp` without sign-in, turn on **Plain HTTP on this PC**, add and connect it, and ask a Tool chat to list the MCP tools. Your organization can turn MCP off with [AllowMcp](docs/POLICY.md). Where VS Code's own policies turn MCP off or restrict its servers, Solder's MCP is off too.
+
 ## Your docs
 
 Point Solder at folders of reference documentation that only exist on your PC: in-house APIs, schematics, specifications. The model then searches them when a task needs them.
@@ -331,6 +344,7 @@ Under the box, the chat shows what it has **spent** (every request added up) and
 | **Skills folders** | your skills (see [Skills](#skills)); a new one is saved in the first |
 | **Tool models**, **Assist session block** | which models are Tool models, and where an Assist model's session comes (see [Assist models in detail](#assist-models-in-detail)) |
 | **Storage limit GB** | the most disk space Undo's backups may use, 5 GB by default; past it, the oldest go first |
+| **MCP servers**, **MCP allowed public addresses**, **MCP allow loopback** | the MCP servers you added, the public networks they may be at, and plain HTTP to a server on this PC (see [Use MCP servers](#use-mcp-servers)); set in **Settings → MCP**, and not enforced by policy |
 
 The API key is set with **Solder: Set API key**, or in the guided setup. It's never stored in settings.
 

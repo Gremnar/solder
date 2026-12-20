@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+**MCP servers over HTTP.** In a trusted local workspace, add an MCP server in **Settings → MCP** and connect it. A Tool chat can then list its tools and call one, each call after your approval on its card: **Run once**, or **Skip**, which stops MCP calls for the task.
+
+- Sign-in: none, or a bearer token typed at each Connect and kept in memory only.
+- Addresses: internal addresses connect over HTTPS. A public address connects once you allow it: Connect asks and adds it to **Allowed public addresses**. Plain HTTP works only to this PC, and only when you turn it on.
+- Results reach the model as untrusted data, between a begin line and an end line with a random tag, clipped at 16,000 characters.
+- Policy: your organization can turn MCP off with the new **Allow MCP servers** policy (`AllowMcp`). VS Code's own policies that turn MCP off or restrict its servers turn Solder's off too.
+- Not yet: signing in through the browser.
+
+A window with no MCP server sends the same requests as before, so cached chats don't miss.
+
 ## 0.9.3 (2026-12-20)
 
 A small release after 0.9.2. The fixed prompts and tool definitions are unchanged, so existing cached chats don't miss on them.
