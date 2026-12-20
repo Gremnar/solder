@@ -241,3 +241,135 @@ test("manager: secrets come from the sessions, and the catalogue leaves out tool
   assert.equal(catalogueOf({ tools: [{ name: "b" }, { name: "a" }] }).fingerprint, catalogueOf({ tools: [{ name: "a" }, { name: "b" }] }).fingerprint);
   assert.notEqual(catalogueOf({ tools: [{ name: "a", x: 1 }] }).fingerprint, catalogueOf({ tools: [{ name: "a", x: 2 }] }).fingerprint);
 });
+
+// ---------------------------------------------------------------- session and connection lifetime (review round 2, finding 3)
+
+const writes = (/** @type {any} */ f) => f.transport.log.filter((/** @type {any} */ e) => e.what === "write").length;
+const closes = (/** @type {any} */ f) => f.transport.log.filter((/** @type {any} */ e) => e.what === "close").length;
+/** @param {any} f @param {any} card */
+const run = (f, card) => f.manager.decide(card.ticketId, "run", { cardId: card.card.id, chatOnScreen: true });
+
+test("manager: a profile replaced after Connect (a new generation or identity) serves no card and no call; name and history aren't identity", async () => {
+  const before = withFake();
+  await before.manager.connect("s");
+  before.profiles[0] = { ...before.profiles[0], generation: 2 };
+  assert.deepEqual(prepare(before.manager), { refusal: MCP.unsent(MCP.reasons.changed) }, "replaced before prepare");
+  assert.equal(writes(before), 0);
+
+  const during = withFake();
+  await during.manager.connect("s");
+  const card = /** @type {any} */ (prepare(during.manager));
+  during.profiles[0] = { ...during.profiles[0], url: "https://other.example.invalid/mcp" };
+  assert.equal(run(during, card), false, "a click on a card whose profile changed decides nothing");
+  assert.deepEqual(await card.decision, { choice: "withdrawn", reason: "changed" });
+  assert.equal(during.manager.counts().tickets, 0);
+
+  const history = withFake();
+  await history.manager.connect("s");
+  const kept = /** @type {any} */ (prepare(history.manager));
+  history.profiles[0] = { ...history.profiles[0], name: "Renamed", history: { lastConnected: 5, addresses: ["192.0.2.1"] } };
+  assert.equal(run(history, kept), true);
+  assert.equal((await history.manager.execute(kept.ticketId, owner())).state, "done", "another window updating history isn't an authority change");
+});
+
+test("manager: a session whose generation changes in place, before or after the card, serves nothing", async () => {
+  /** @type {any} */
+  let session;
+  const f = withFake();
+  const connect = f.transport.connect;
+  f.transport.connect = async (/** @type {any[]} */ ...args) => (session = await connect(...args));
+  await f.manager.connect("s");
+  const card = /** @type {any} */ (prepare(f.manager));
+  run(f, card);
+  session.generation++;
+  assert.deepEqual(await f.manager.execute(card.ticketId, owner()), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
+  assert.deepEqual(prepare(f.manager), { refusal: MCP.unsent(MCP.reasons.changed) }, "and no new card on it");
+  assert.equal(writes(f), 0);
+});
+
+test("manager: a reconnect retires the old session's cards at once and closes it, even when it returns the same generation", async () => {
+  for (const same of [false, true]) {
+    const f = withFake();
+    if (same) { const connect = f.transport.connect; f.transport.connect = async (/** @type {any[]} */ ...args) => ({ ...(await connect(...args)), generation: 1 }); }
+    await f.manager.connect("s");
+    const waiting = /** @type {any} */ (prepare(f.manager));
+    const approved = /** @type {any} */ (prepare(f.manager));
+    run(f, approved);
+    assert.equal(await f.manager.connect("s"), true);
+    assert.deepEqual(await waiting.decision, { choice: "withdrawn", reason: "changed" }, `same ${same}: resolved, not left until answered`);
+    assert.equal(f.manager.counts().tickets, 0);
+    assert.equal(closes(f), 1, "the replaced session is closed");
+    assert.deepEqual(await f.manager.execute(approved.ticketId, owner()), { state: "unsent", reason: "changed", marked: false, attemptKey: decoded().key });
+    assert.equal(writes(f), 0);
+  }
+});
+
+test("manager: Disconnect or the window closing while Connect is pending installs nothing and closes what it opened", async () => {
+  for (const how of ["disconnect", "dispose"]) {
+    /** @type {any} */
+    let f;
+    const hold = gate();
+    f = withFake({ connect: async () => { if (how === "disconnect") f.manager.disconnect("s"); else f.manager.dispose(); await hold.promise; } });
+    const connecting = f.manager.connect("s");
+    hold.open();
+    assert.equal(await connecting, false, how);
+    assert.deepEqual(f.manager.counts(), { tickets: 0, sessions: 0, busy: false }, how);
+    assert.equal(closes(f), 1, `${how}: the session it opened is closed`);
+  }
+  // Disconnect of another server leaves the pending Connect alone.
+  /** @type {any} */
+  let g;
+  g = withFake({ connect: async () => { g.manager.disconnect("other"); } });
+  assert.equal(await g.manager.connect("s"), true);
+});
+
+test("manager: Disconnect aborts a pending Connect for its server through the slot", async () => {
+  /** @type {AbortSignal | null} */
+  let seen = null;
+  const hold = gate();
+  const f = withFake({ connect: async (/** @type {any} */ op) => { seen = op.signal; await hold.promise; } });
+  const connecting = f.manager.connect("s");
+  await settle();
+  assert.equal(f.manager.counts().busy, true);
+  f.manager.disconnect("s");
+  assert.equal(/** @type {any} */ (seen)?.aborted, true, "the Connect's signal is aborted at once");
+  hold.open();
+  assert.equal(await connecting, false);
+  assert.equal(f.manager.counts().busy, false);
+});
+
+test("manager: a first listing that fails after Connect closes the session; so does a profile replaced while connecting", async () => {
+  const f = withFake({ list: async () => { throw new Error("failed"); } });
+  assert.equal(await f.manager.connect("s"), false);
+  assert.equal(closes(f), 1);
+  assert.equal(f.manager.counts().sessions, 0);
+
+  /** @type {any} */
+  let g;
+  g = withFake({ connect: async () => { g.profiles[0] = { ...g.profiles[0], generation: 2 }; } });
+  assert.equal(await g.manager.connect("s"), false, "connected for a profile that's no longer the one listed");
+  assert.equal(closes(g), 1);
+  assert.equal(g.manager.counts().sessions, 0);
+});
+
+test("manager: a policy or profile change retires waiting cards when it happens, through their onChange or revalidate", async () => {
+  /** @type {(() => void)[]} */
+  const listeners = [];
+  const f = withFake({}, {});
+  const policy = { revision: 1, readAt: 1_000_000, permits: () => true, async refresh() {}, onChange: (/** @type {() => void} */ fn) => { listeners.push(fn); } };
+  const profiles = [{ id: "s", transport: "fake", generation: 1 }];
+  const manager = createManager({ transports: new Map([["fake", f.transport]]), profiles: { list: () => profiles, onChange: (/** @type {() => void} */ fn) => { listeners.push(fn); } },
+    policy, clock: () => 1_000_000, timers: fakeTimers() });
+  assert.equal(listeners.length, 2, "one for the policy, one for the profiles");
+  await manager.connect("s");
+  const card = /** @type {any} */ (manager.prepare({ chatId: "c1", callId: "x", decoded: decoded(), conditions: all() }));
+  policy.revision = 2;
+  for (const fn of listeners) fn();
+  assert.deepEqual(await card.decision, { choice: "withdrawn", reason: "changed" });
+  policy.revision = 1;
+  const other = /** @type {any} */ (manager.prepare({ chatId: "c1", callId: "x", decoded: decoded(), conditions: all() }));
+  assert.equal(manager.revalidate(), 0, "nothing changed: nothing retired");
+  policy.permits = () => false;
+  assert.equal(manager.revalidate(), 1);
+  assert.deepEqual(await other.decision, { choice: "withdrawn", reason: "changed" });
+});

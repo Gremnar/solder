@@ -691,6 +691,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           }
         }
         this.emit({ type: "thinking", chat: chat.id });
+        // The gateway this request goes to: MCP binds an approved call to the origin its reply came from.
+        const sentTo = originOf(this.client);
         reply = await this._patient(chat, { model, messages, tools,
           effort: this._turnEffort(chat, settings), signal });
         // The server's count over our estimate, so compaction triggers on real tokens (code runs about 30% over).
@@ -725,7 +727,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             if (plan) {
               for (const at of plan.scrub) assistant.tool_calls[at].function.arguments = "{}"; // a secret is never saved
               assistant.meta = { ...assistant.meta, mcp: { offered: offeredMcp } };
-              mcpContext = { plan, replyModel: model, origin: originOf(this.client) };
+              // Changed while the reply was on its way: which gateway wrote it can't be told, so no call is bound to one.
+              mcpContext = { plan, replyModel: model, origin: originOf(this.client) === sentTo ? sentTo : "" };
             }
           }
         }
@@ -1626,7 +1629,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           && !now.readOnly && laneOf(modelOf(chat, now), now) === "tool";
       },
       model: () => modelOf(chat, this.settings()) === mcp.replyModel,
-      gateway: () => originOf(this.client) === mcp.origin,
+      gateway: () => !!mcp.origin && originOf(this.client) === mcp.origin,
       context: () => manager.atContext(chat, contextHash) === true,
     };
     this.mcpUsed = true;

@@ -677,3 +677,35 @@ test("engine: a result that echoes a known secret, as it is or escaped, is withh
     }
   }
 });
+
+test("engine: the gateway an approved call is bound to is the one its reply came from: an endpoint changed while the reply returned, or none, sends nothing", async () => {
+  for (const [what, change] of /** @type {[string, (client: any) => void][]} */ ([
+    ["changed as the reply returned", (client) => { client.endpoint = "https://new.example.invalid/v1/chat/completions"; }],
+    ["unreadable", (client) => { client.endpoint = "not a url"; }],
+  ])) {
+    const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
+    const client = w.engine.client;
+    const reply = client.reply;
+    let first = true;
+    client.reply = async (/** @type {any} */ request) => { const answer = await reply.call(client, request); if (first) { first = false; change(client); } return answer; };
+    await w.engine.ask(w.chat, "Look");
+    assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0, what);
+    const result = toolResults(w.chat)[0];
+    assert.equal(result.content, MCP.unsent(MCP.reasons.changed), what);
+  }
+  // Unchanged (the same origin, another path): it runs.
+  const same = await world({ replies: [{ calls: [mcpCall()] }, { content: "Ok." }] });
+  const client = same.engine.client;
+  const reply = client.reply;
+  client.reply = async (/** @type {any} */ request) => { const answer = await reply.call(client, request); client.endpoint = "https://example.invalid/other"; return answer; };
+  await same.engine.ask(same.chat, "Look");
+  assert.equal(toolResults(same.chat)[0].meta.mcp.state, "done");
+});
+
+test("engine: a reconnect while the card waits settles the call as unsent at once, with no click and nothing sent", async () => {
+  const w = await world({ replies: [{ calls: [mcpCall()] }, { content: "Ok." }], answer: (_event, w) => { void w.manager.connect("s"); } });
+  await w.engine.ask(w.chat, "Look");
+  assert.equal(toolResults(w.chat)[0].content, MCP.unsent(MCP.reasons.changed));
+  assert.equal(w.transport.log.filter((/** @type {any} */ e) => e.what === "write").length, 0);
+  assert.deepEqual(w.transport.log.map((/** @type {any} */ e) => e.what), ["connect", "list", "connect", "list", "close"]);
+});

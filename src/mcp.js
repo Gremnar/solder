@@ -25,11 +25,30 @@ const TOOL_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 const NO_POLICY = Object.freeze({ revision: 0, readAt: 0, permits: () => false, refresh: async () => {} });
 
 /**
+ * A connected server, as Connect left it: the profile's identity when it connected (frozen), the session instance and
+ * its generation then, and its tool list.
+ * @typedef {{server: string, identity: string, profile: Readonly<any>, transport: any, session: any, generation: unknown,
+ *   catalogue: {tools: Map<string, any>, fingerprint: string}}} Entry
+ */
+
+/**
  * @typedef {{id: string, cardId: string, chatId: string, callId: string, server: string, tool: string, key: string,
- *   body: string, display: string, policyRevision: number, profileGeneration: unknown, sessionGeneration: unknown,
+ *   body: string, display: string, policyRevision: number, entry: Entry, session: any, identity: string, sessionGeneration: unknown,
  *   catalogue: string, expiresAt: number, state: "waiting" | "approved" | "running", withdrawn: string,
  *   resolve: (decision: {choice: string, reason?: string}) => void, timer: any, controller: AbortController | null}} Ticket
  */
+
+/**
+ * The fields that make a profile's identity (plan B4.3 and B3.5): what it connects to, how it signs in and its shared
+ * generation. Name and history aren't part of it, so another window updating history changes nothing. "" when it
+ * can't be told (never equal to a real identity). @param {any} profile
+ */
+function identityOf(profile) {
+  if (!profile || typeof profile !== "object") return "";
+  try {
+    return JSON.stringify(["id", "transport", "url", "auth", "issuer", "clientId", "scopes", "generation"].map((key) => profile[key] ?? null));
+  } catch { return ""; }
+}
 
 /**
  * A tool list as the manager keeps it: tools with a valid name (others left out whole), at most 1,024, and a
@@ -58,9 +77,12 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
   random = (bytes) => crypto.randomBytes(bytes), timers = { set: unrefTimer, clear: clearTimeout } } = {}) {
   /** @type {Map<string, Ticket>} */
   const tickets = new Map();
-  /** @type {Map<string, {profile: any, transport: any, session: any, generation: unknown, catalogue: {tools: Map<string, any>, fingerprint: string}}>} */
+  /** @type {Map<string, Entry>} */
   const sessions = new Map();
-  /** The window's one network slot: who holds it, and how to stop them. @type {{controller: AbortController} | null} */
+  /**
+   * The window's one network slot: who holds it, and how to stop them. A Connect names its server, so Disconnect can
+   * cancel it. @type {{controller: AbortController, kind: "connect" | "call", server: string} | null}
+   */
   let slot = null;
   let disposed = false;
 
@@ -79,6 +101,17 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
 
   /** A connected server's profile as it's listed and permitted now, or null. @param {string} server */
   const profileNow = (server) => permitted().find((profile) => profile.id === server) ?? null;
+
+  /**
+   * Whether a connected server can still serve: its profile listed and permitted now with the identity it connected
+   * with, and its session's generation as it was then. @param {Entry} entry
+   */
+  const serving = (entry) => !!entry.identity && identityOf(profileNow(entry.server)) === entry.identity && entry.session?.generation === entry.generation;
+
+  /** Close a session; a transport that throws has closed it either way. @param {any} transport @param {any} session */
+  function closeQuietly(transport, session) {
+    try { transport.close(session); } catch { /* closed either way */ }
+  }
 
   /** Tickets that count toward the limit. */
   const live = () => [...tickets.values()].filter((ticket) => !ticket.withdrawn).length;
@@ -117,30 +150,66 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
     async connect(server, { signal } = {}) {
       const profile = profileNow(server);
       if (!profile || slot) return false;
+      const identity = identityOf(profile);
+      const snapshot = Object.freeze({ ...profile });
       const controller = new AbortController();
-      const held = { controller };
+      /** @type {{controller: AbortController, kind: "connect", server: string}} */
+      const held = { controller, kind: "connect", server };
       slot = held;
       const op = { signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, deadline: clock() + 45_000,
         sendGuard() { if (op.signal.aborted || disposed) throw new flow.Unsent("stopped"); } };
+      const transport = transports.get(profile.transport);
+      /** @type {any} */
+      let session = null;
+      let opened = false;
       try {
-        const transport = transports.get(profile.transport);
-        const session = await transport.connect(profile, op);
+        session = await transport.connect(profile, op);
+        opened = true;
         op.sendGuard();
         const catalogue = catalogueOf(await transport.list(session, op));
         op.sendGuard();
-        sessions.set(server, { profile, transport, session, generation: session?.generation, catalogue });
+        // Connected for the profile that's listed now, not one replaced meanwhile.
+        if (!identity || identityOf(profileNow(server)) !== identity) throw new flow.Unsent("changed");
+        const old = sessions.get(server);
+        sessions.set(server, { server, identity, profile: snapshot, transport, session, generation: session?.generation, catalogue });
+        opened = false;
+        if (old) closeQuietly(old.transport, old.session); // replaced: closed, and its cards retired below
+        manager.revalidate();
         return true;
       } catch { return false; }
-      finally { if (slot === held) slot = null; }
+      finally {
+        if (opened) closeQuietly(transport, session); // anything after the session opened that didn't install it
+        if (slot === held) slot = null;
+      }
     },
 
-    /** Close a server's session: its waiting approvals are withdrawn and a call holding the slot is stopped. @param {string} server */
+    /**
+     * Close a server's session: its waiting approvals are withdrawn, a Connect pending for it is cancelled and a call
+     * holding the slot is stopped. @param {string} server
+     */
     disconnect(server) {
       const entry = sessions.get(server);
       for (const ticket of tickets.values()) if (ticket.server === server) retire(ticket, "changed");
+      if (slot?.kind === "connect" && slot.server === server) slot.controller.abort();
       if (!entry) return;
       sessions.delete(server);
-      try { entry.transport.close(entry.session); } catch { /* closed either way */ }
+      closeQuietly(entry.transport, entry.session);
+    },
+
+    /**
+     * Retire every card and approval whose policy, profile, session or tool list changed since it was made, resolving a
+     * waiting decision as withdrawn (changed) at once. Runs on the policy's and the profiles' onChange when they have
+     * one, and on Connect and a click; stage 1b calls it on every policy or profile change it sees. A call already
+     * running is left to its guard. Returns how many were retired.
+     */
+    revalidate() {
+      let count = 0;
+      for (const ticket of [...tickets.values()]) {
+        if (ticket.withdrawn || ticket.state === "running" || stillBound(ticket)) continue;
+        retire(ticket, "changed");
+        count++;
+      }
+      return count;
     },
 
     /** mcp_tools. Listings are rendered from stage 2 on (plan C1.5); stage 1 has nothing to list. @param {any} _args */
@@ -160,13 +229,16 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       const name = decoded?.args?.name;
       const entry = typeof server === "string" ? sessions.get(server) : undefined;
       const profile = entry && profileNow(server);
-      if (!entry || !profile || !entry.catalogue.tools.has(name)) return { refusal: MCP.unknownTool };
+      if (!entry || !profile) return { refusal: MCP.unknownTool };
+      // Connected for a profile or a session generation that's no longer the one there: nothing is approved on it.
+      if (!serving(entry)) return { refusal: MCP.unsent(MCP.reasons.changed) };
+      if (!entry.catalogue.tools.has(name)) return { refusal: MCP.unknownTool };
       if (live() >= MAX_TICKETS) return { refusal: MCP.waiting };
       /** @type {Ticket} */
       const ticket = {
         id: random(16).toString("hex"), cardId: random(16).toString("hex"), chatId, callId, server, tool: name, key: decoded.key,
-        body: decoded.body, display: decoded.display.text, policyRevision: policy.revision, profileGeneration: profile.generation,
-        sessionGeneration: entry.generation, catalogue: entry.catalogue.fingerprint, expiresAt: clock() + TICKET_MS,
+        body: decoded.body, display: decoded.display.text, policyRevision: policy.revision, entry, session: entry.session,
+        identity: entry.identity, sessionGeneration: entry.generation, catalogue: entry.catalogue.fingerprint, expiresAt: clock() + TICKET_MS,
         state: "waiting", withdrawn: "", resolve: () => {}, timer: null, controller: null,
       };
       const failed = flow.guard("G0", { ...conditions, ...own(ticket) });
@@ -188,6 +260,7 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
       if (!ticket || ticket.state !== "waiting" || ticket.withdrawn) return false;
       if (clock() >= ticket.expiresAt) { retire(ticket, "expired"); return false; }
       if (click?.cardId !== ticket.cardId || click?.chatOnScreen !== true) return false;
+      if (!stillBound(ticket)) { retire(ticket, "changed"); return false; }
       if (choice !== "run" && choice !== "skip") return false;
       timers.clear(ticket.timer);
       if (choice === "skip") tickets.delete(ticket.id);
@@ -230,7 +303,8 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
         return { state: "unsent", reason: "busy", marked: false, attemptKey: ticket.key };
       }
       const controller = new AbortController();
-      const held = { controller };
+      /** @type {{controller: AbortController, kind: "call", server: string}} */
+      const held = { controller, kind: "call", server: ticket.server };
       slot = held;
       ticket.state = "running";
       ticket.controller = controller;
@@ -279,18 +353,42 @@ function createManager({ transports = new Map(), profiles = { list: () => [] }, 
 
   /**
    * The manager's own guard conditions for a ticket: policy (same revision, still permits, read within a minute),
-   * profile (still listed and permitted, same generation), session (the same one, same generation), ticket (consumed by
-   * this flow, not withdrawn), catalogue (same fingerprint) and manager (not disposed). @param {Ticket} ticket
+   * profile (listed and permitted now with the identity the session connected with), session (the very entry and
+   * session instance the card was made on, its live generation unchanged), ticket (consumed by this flow, not
+   * withdrawn), catalogue (same fingerprint) and manager (not disposed). @param {Ticket} ticket
    */
   function own(ticket) {
     return {
       policy: () => policy.revision === ticket.policyRevision && clock() - policy.readAt <= POLICY_MAX_MS && !!profileNow(ticket.server),
-      profile: () => profileNow(ticket.server)?.generation === ticket.profileGeneration,
-      session: () => { const entry = sessions.get(ticket.server); return !!entry && entry.generation === ticket.sessionGeneration; },
+      profile: () => !!ticket.identity && ticket.identity === ticket.entry.identity && identityOf(profileNow(ticket.server)) === ticket.identity,
+      session: () => {
+        const entry = sessions.get(ticket.server);
+        return !!entry && entry === ticket.entry && entry.session === ticket.session && entry.generation === ticket.sessionGeneration
+          && entry.session?.generation === ticket.sessionGeneration;
+      },
       ticket: () => ticket.state === "running" && !ticket.withdrawn,
       catalogue: () => sessions.get(ticket.server)?.catalogue.fingerprint === ticket.catalogue,
       manager: () => !disposed,
     };
+  }
+
+  /**
+   * Whether what a card was made on still holds: the policy revision and permission, the profile, the session and the
+   * tool list (not the policy's freshness: a card may wait an hour). @param {Ticket} ticket
+   */
+  function stillBound(ticket) {
+    const checks = own(ticket);
+    try {
+      return policy.revision === ticket.policyRevision && checks.profile() && checks.session() && checks.catalogue() && checks.manager();
+    } catch { return false; }
+  }
+
+  // A policy or profile store that says when it changed: waiting cards are checked then, not only when clicked.
+  for (const source of [policy, profiles]) {
+    const onChange = /** @type {any} */ (source)?.onChange;
+    if (typeof onChange === "function") {
+      try { onChange.call(source, () => { manager.revalidate(); }); } catch { /* checked at the click and by the guard */ }
+    }
   }
 
   return manager;
@@ -303,4 +401,4 @@ function unrefTimer(fn, ms) {
   return timer;
 }
 
-module.exports = { createManager, catalogueOf, MAX_TICKETS, TICKET_MS };
+module.exports = { createManager, catalogueOf, identityOf, MAX_TICKETS, TICKET_MS };
