@@ -72,6 +72,8 @@ async function saveRegistration(profile, change) {
 /** Browser sign-in's part in the window: the system browser, and the registration saved before and after its request. */
 const signIn = {
   open: (/** @type {string} */ url) => vscode.env.openExternal(vscode.Uri.parse(url, true)),
+  /** The address as VS Code's opener hands it to the system: the Uri's unencoded text, through encodeURI. @param {string} url */
+  handed: (url) => encodeURI(vscode.Uri.parse(url, true).toString(true)),
   mark: (/** @type {any} */ profile, /** @type {number} */ port) => saveRegistration(profile, (entry) => {
     if (entry.auth !== "oauth" || entry.clientId || entry.registration !== undefined) throw new Error("The server changed.");
     return { ...entry, registration: { port, clientId: "", binding: bindingOf(profile) } };

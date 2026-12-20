@@ -111,6 +111,14 @@ async function main() {
       const registration = ((solder().get("mcpServers") || [])[0] || {}).registration || {};
       check("Connect registers Solder, signs in through VS Code's opener and lists the tools", state().state === "connected" && state().tools === 2
         && registration.clientId === "client-1" && handed.includes(`redirect_uri=http://127.0.0.1:${registration.port}/callback`), { state: state(), note: last(), registration, handed });
+      // A client ID this VS Code's Uri would change on its way to the browser: Connect stops before the opener.
+      await mcp.action({ op: "mcpEdit", id: signed.id }, view, note);
+      await mcp.action({ op: "mcpSave", name: "Signed", url: issuing.url, auth: "oauth", issuer: issuing.issuerUrl, clientId: "AA+BB", scope: "" }, view, note);
+      let opened = false;
+      own.env.openExternal = async () => { opened = true; return false; };
+      try { await mcp.action({ op: "mcpConnect", id: signed.id }, view, note); } finally { own.env.openExternal = opener; }
+      check("... a client ID VS Code would change is refused before the browser opens, naming the field", !opened && state().state !== "connected"
+        && /change the client ID/.test(last().text || ""), { state: state(), note: last() });
     }
   } finally {
     mcp.dispose();

@@ -58,11 +58,8 @@ class OAuthError extends Error {
   /** @param {string} message */
   constructor(message) { super(message); this.signIn = true; }
 }
-/** The issuer refused the refresh token: only Connect may sign in again. */
-class RefreshRejected extends OAuthError {}
-
-const isObject = (/** @type {any} */ value) => !!value && typeof value === "object" && !Array.isArray(value);
-const has = (/** @type {any} */ value, /** @type {string} */ key) => isObject(value) && Object.hasOwn(value, key);
+/** A JSON document's own key (deps' json() gives only objects). */
+const has = (/** @type {any} */ value, /** @type {string} */ key) => Object.hasOwn(value, key);
 const printable = (/** @type {string} */ text) => !/(?! )[\p{C}\p{Z}]/u.test(text);
 const b64url = (/** @type {Buffer} */ bytes) => bytes.toString("base64url");
 
@@ -153,9 +150,7 @@ async function metadata(deps, owner, urls) {
     const document = await deps.fetch(sameOrigin(url, owner), { method: "GET", headers: { Accept: "application/json" } }, async (/** @type {any} */ res) => {
       if (res.status === 404 || res.status === 405) return null;
       if (res.status !== 200) throw new OAuthError(TEXT.discovery);
-      const value = await res.json();
-      if (!isObject(value)) throw new OAuthError(TEXT.discovery);
-      return value;
+      return res.json();
     });
     if (document) return document;
   }
@@ -277,12 +272,27 @@ function answer(server, open, host, state, meta) {
         try {
           const code = callbackCode(raw, host, state, meta.issuer, issRequired);
           reply(socket, !!code);
-          if (code) resolve(code);
+          if (code) { server.close(); resolve(code); } // later callbacks find nothing listening
         } catch (error) { reply(socket, false); reject(error); }
       });
     });
     server.on("close", () => reject(new OAuthError(TEXT.declined)));
   });
+}
+
+/**
+ * The first parameter of the issuer's page that would reach the browser changed, named as Settings names it, or "".
+ * @param {string} built the address Solder made @param {((url: string) => string) | undefined} hand the opener's handling
+ */
+function changedField(built, hand) {
+  /** @type {Record<string, string>} */
+  const names = { client_id: "client ID", scope: "scopes", resource: "server URL", redirect_uri: "callback address" };
+  let a, b;
+  try { a = new URL(built); b = new URL(hand ? hand(built) : built); } catch { return "sign-in address"; }
+  const x = [...a.searchParams], y = [...b.searchParams];
+  if (a.origin + a.pathname !== b.origin + b.pathname) return "sign-in address";
+  const at = x.findIndex(([key, value], i) => y[i]?.[0] !== key || y[i]?.[1] !== value);
+  return at >= 0 ? names[x[at][0]] ?? x[at][0] : x.length === y.length ? "" : "sign-in address";
 }
 
 /**
@@ -303,7 +313,15 @@ async function register(deps, profile, meta, scope, redirect, port) {
   /** @type {Record<string, any>} */
   const request = { client_name: "Solder", application_type: "native", redirect_uris: [redirect], token_endpoint_auth_method: "none",
     grant_types: grants, response_types: ["code"], ...(scope ? { scope } : {}) };
-  try { await deps.registration.mark(port); } catch { throw new OAuthError(TEXT.notStarted); }
+  // Saved within Connect's stop and time: an intent written after Connect gave up was never sent, so it's withdrawn.
+  const marking = Promise.resolve().then(() => deps.registration.mark(port));
+  const marked = await deps.bounded(marking.then(() => true, () => false)).catch((/** @type {any} */ error) => {
+    marking.then(() => deps.registration.settle(port, null)).catch(() => {});
+    throw error;
+  });
+  if (!marked) throw new OAuthError(TEXT.notStarted);
+  /** The outcome saved, within Connect's stop and time. @param {string | null} clientId */
+  const save = (clientId) => deps.bounded(Promise.resolve().then(() => deps.registration.settle(port, clientId)));
   let sent = false;
   try {
     return await deps.fetch(endpoint, { method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
@@ -312,35 +330,36 @@ async function register(deps, profile, meta, scope, redirect, port) {
       if (res.status === 401 || res.status === 403) denial = "The issuer restricts app registration.";
       else if (res.status === 400) {
         const refusal = await res.json();
-        if (isObject(refusal) && !has(refusal, "client_id") && typeof refusal.error === "string" && Object.hasOwn(REFUSED, refusal.error)) {
+        if (!has(refusal, "client_id") && typeof refusal.error === "string" && Object.hasOwn(REFUSED, refusal.error)) {
           denial = REFUSED[/** @type {keyof typeof REFUSED} */ (refusal.error)];
         }
       }
       if (denial) {
-        await deps.registration.settle(port, null);
+        await save(null);
         sent = false;
         throw new OAuthError(`${denial} ${MANUAL}`);
       }
       if (res.status !== 201) throw new OAuthError(TEXT.unknown);
       const data = await res.json();
-      const client = data?.client_id;
+      const client = data.client_id;
       const granted = has(data, "grant_types") ? data.grant_types : grants;
       let sameScope = false;
       try { sameScope = !has(data, "scope") || [...scopes(data.scope)].sort().join(" ") === [...scopes(scope)].sort().join(" "); } catch { /* refused below */ }
-      if (!isObject(data) || typeof client !== "string" || !/^[!-~]{1,512}$/.test(client) || has(data, "error") || has(data, "client_secret")
+      if (typeof client !== "string" || !/^[!-~]{1,512}$/.test(client) || has(data, "error") || has(data, "client_secret")
         || client === data.registration_access_token
         || ["application_type", "redirect_uris", "token_endpoint_auth_method", "response_types"].some((key) => has(data, key) && JSON.stringify(data[key]) !== JSON.stringify(request[key]))
         || !Array.isArray(granted) || !granted.includes("authorization_code") || granted.some((g) => !grants.includes(g)) || !sameScope) {
         throw new OAuthError("Incompatible public client response. " + TEXT.unknown);
       }
-      await deps.registration.settle(port, client);
+      await save(client);
       return client;
     });
   } catch (error) {
     if (error instanceof OAuthError) throw error;
     if (sent) throw new OAuthError(TEXT.unknown);
-    // Nothing went out: the intent is withdrawn (kept, if even that fails).
-    try { await deps.registration.settle(port, null); } catch { throw new OAuthError(TEXT.unknown); }
+    // Nothing went out: the intent is withdrawn, after Connect if it ends first (kept, if even that fails).
+    const withdrawn = Promise.resolve().then(() => deps.registration.settle(port, null)).then(() => true, () => false);
+    if (!(await deps.bounded(withdrawn).catch(() => true))) throw new OAuthError(TEXT.unknown);
     throw error;
   }
 }
@@ -368,6 +387,9 @@ async function login(op, deps, profile, meta, resource, scope) {
     const params = { response_type: "code", client_id: clientId, redirect_uri: redirect, state, resource, code_challenge: challenged,
       code_challenge_method: "S256", ...(scope ? { scope } : {}) };
     const url = meta.authorization_endpoint + "?" + Object.entries(params).map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join("&");
+    // A parameter VS Code would hand the browser changed never goes.
+    const altered = changedField(url, deps.handed);
+    if (altered) throw new OAuthError(`VS Code would change the ${altered} on its way to the browser, so sign-in didn't start. Check it for +, &, # or ?.`);
     // The browser owns navigation after this one handoff, to an address the same rules allow.
     await deps.check(meta.authorization_endpoint);
     op.sendGuard();
@@ -375,10 +397,9 @@ async function login(op, deps, profile, meta, resource, scope) {
     op.deadline = start + CALLBACK_MS;
     let code;
     try {
-      const waiting = deps.bounded(answer(server, sockets, host, state, meta));
-      waiting.catch(() => {}); // heard below, or ended by the listener closing after the browser failed to open
-      if ((await deps.open(url)) === false) throw new OAuthError(TEXT.declined);
-      code = await waiting;
+      // Both waits end with Stop or the time: the browser's answer, and the opener (false: it didn't open).
+      const opened = Promise.resolve().then(() => deps.open(url)).then((ok) => { if (ok === false) throw new OAuthError(TEXT.declined); return new Promise(() => {}); });
+      code = await deps.bounded(Promise.race([answer(server, sockets, host, state, meta), opened]));
     } catch (error) {
       if (preferred && preferred !== port) throw new OAuthError(`Sign-in incomplete. If your provider requires port ${preferred}, free that port and connect again.`);
       throw error;
@@ -401,7 +422,7 @@ function refreshOf(value) {
  * Sign in (no refresh token: the browser) or renew (with one), discovering both endpoints afresh each time. Returns
  * the tokens, when the access token expires, and the client ID used (a registered one, after registering).
  * @param {any} op @param {{fetch: Function, check: (url: string) => Promise<void>, bounded: <T>(p: Promise<T>) => Promise<T>,
- *   open: (url: string) => unknown, registration: {mark: (port: number) => Promise<void>, settle: (port: number, clientId: string | null) => Promise<void>}}} deps
+ *   open: (url: string) => unknown, handed?: (url: string) => string, registration: {mark: (port: number) => Promise<void>, settle: (port: number, clientId: string | null) => Promise<void>}}} deps
  * @param {any} profile url, issuer, clientId, scope, and registration {port, clientId} when one is saved
  * @param {{resource_metadata?: string, scope?: string}} hints @param {string} [refreshToken]
  * @returns {Promise<{token: string, refreshToken: string, expiresAt: number, clientId: string}>}
@@ -419,7 +440,7 @@ async function authorize(op, deps, profile, hints, refreshToken = "") {
   const body = new URLSearchParams({ ...grant, client_id: clientId, resource }).toString();
   const token = await deps.fetch(meta.token_endpoint, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }, body },
     async (/** @type {any} */ res) => {
-      if (refreshToken && [400, 401, 403].includes(res.status)) throw new RefreshRejected(TEXT.expired);
+      if (refreshToken && [400, 401, 403].includes(res.status)) throw new OAuthError(TEXT.expired);
       if (res.status !== 200) {
         if (registered && !refreshToken) {
           throw new OAuthError(`Sign-in grant rejected. Check permissions and the public Client ID. If the provider requires port ${registered}, free it and reconnect.`);
@@ -428,7 +449,7 @@ async function authorize(op, deps, profile, hints, refreshToken = "") {
       }
       return res.json();
     });
-  if (!isObject(token) || typeof token.token_type !== "string" || token.token_type.toLowerCase() !== "bearer" || has(token, "error")) throw new OAuthError(TEXT.auth);
+  if (typeof token.token_type !== "string" || token.token_type.toLowerCase() !== "bearer" || has(token, "error")) throw new OAuthError(TEXT.auth);
   const access = token.access_token;
   if (typeof access !== "string" || access.length < 1 || access.length > 16384 || !/^[A-Za-z0-9._~+/-]+=*$/.test(access)) throw new OAuthError(TEXT.token);
   if (has(token, "scope")) {
@@ -442,4 +463,4 @@ async function authorize(op, deps, profile, hints, refreshToken = "") {
   return { token: access, refreshToken: has(token, "refresh_token") ? refreshOf(token.refresh_token) : refreshToken, expiresAt: Date.now() + lifetime * 1000, clientId };
 }
 
-module.exports = { authorize, challenge, OAuthError, RefreshRejected, TEXT, DOC_LIMIT, CALLBACK_MS };
+module.exports = { authorize, challenge, OAuthError, TEXT, DOC_LIMIT, CALLBACK_MS };

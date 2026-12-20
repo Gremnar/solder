@@ -19,7 +19,7 @@ const TOOLS = [
 /**
  * @param {{legacy?: boolean, stream?: boolean, token?: string, tools?: any[], call?: (name: string, args: any) => any,
  *   handle?: (message: any, res: http.ServerResponse, req: http.IncomingMessage) => boolean,
- *   issuer?: {registration?: "refuse", expiresIn?: number, rejectRefresh?: boolean}}} [options]
+ *   issuer?: {registration?: "refuse" | "lost", expiresIn?: number, refresh?: "refuse" | "broken" | "lost"}}} [options]
  */
 async function startServer(options = {}) {
   /** @type {{headers: http.IncomingHttpHeaders, text: string, message: any}[]} */
@@ -41,6 +41,7 @@ async function startServer(options = {}) {
       case "POST /issuer/register": {
         const request = JSON.parse(text);
         issuer.registrations.push(request);
+        if (options.issuer?.registration === "lost") return req.socket.destroy(); // received, its answer lost
         return options.issuer?.registration === "refuse" ? json(400, { error: "invalid_redirect_uri" }) : json(201, { ...request, client_id: "client-1" });
       }
       case "POST /issuer/token": {
@@ -51,7 +52,9 @@ async function startServer(options = {}) {
           issuer.codes.delete(form.code);
           if (!asked || asked.client_id !== form.client_id || asked.redirect_uri !== form.redirect_uri || asked.resource !== form.resource
             || crypto.createHash("sha256").update(form.code_verifier).digest("base64url") !== asked.code_challenge) return json(400, { error: "invalid_grant" });
-        } else if (form.grant_type !== "refresh_token" || options.issuer?.rejectRefresh || !issuer.refresh.has(form.refresh_token)) return json(400, { error: "invalid_grant" });
+        } else if (options.issuer?.refresh === "lost") return req.socket.destroy();
+        else if (options.issuer?.refresh === "broken") return res.writeHead(200, { "Content-Type": "application/json" }).end("{");
+        else if (form.grant_type !== "refresh_token" || options.issuer?.refresh === "refuse" || !issuer.refresh.has(form.refresh_token)) return json(400, { error: "invalid_grant" });
         const n = ++issuer.count;
         issuer.access.add(`access-${n}`);
         issuer.refresh.add(`refresh-${n}`);

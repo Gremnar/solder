@@ -373,10 +373,11 @@ function plain(error) {
 /**
  * The HTTP transport. settings() gives the user's Allowed public addresses (text) and whether plain HTTP on this PC
  * is on, read at every request; token(server) the bearer token typed at Connect (awaited). signIn is what browser
- * sign-in needs from the window: open(url) opens the system browser (false: it didn't), and mark and settle save a
+ * sign-in needs from the window: open(url) opens the system browser (false: it didn't), handed(url) is the address
+ * that opener would give the browser, and mark and settle save a
  * registration's intent and its outcome (a client ID, or null to withdraw it) with the server.
  * @param {{settings: () => {allowedPublic: string, allowLoopback: boolean}, token?: (server: string) => string | undefined | Promise<string | undefined>,
- *   lookup?: (host: string) => Promise<string[]>, signIn?: {open: (url: string) => unknown, mark: (profile: any, port: number) => Promise<void>,
+ *   lookup?: (host: string) => Promise<string[]>, signIn?: {open: (url: string) => unknown, handed?: (url: string) => string, mark: (profile: any, port: number) => Promise<void>,
  *   settle: (profile: any, port: number, clientId: string | null) => Promise<void>}}} options
  */
 function createHttpTransport({ settings, token = () => undefined, lookup = lookupAll, signIn }) {
@@ -558,13 +559,18 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
     const deps = {
       fetch: (/** @type {string} */ url, /** @type {any} */ init, /** @type {(res: any) => Promise<any>} */ receive) =>
         exchange(session, op, { url, method: init.method, headers: init.headers, text: init.body ?? "", call: false, onSend: init.onSend },
-          (res) => receive({ status: res.statusCode, json: () => readJson(res, oauth.DOC_LIMIT) })),
+          (res) => receive({ status: res.statusCode, json: async () => {
+            const value = await readJson(res, oauth.DOC_LIMIT);
+            if (!isObject(value)) throw new McpError(TEXT.json);
+            return value;
+          } })),
       check: async (/** @type {string} */ url) => {
         const { allowedPublic, allowLoopback } = settings();
         await bounded(where.resolve(where.checkUrl(url, { allowHttp: allowLoopback === true }), where.listOrNone(allowedPublic), lookup), signal(), op.deadline);
       },
       bounded: (/** @type {Promise<any>} */ promise) => bounded(promise, signal(), op.deadline),
       open: (/** @type {string} */ url) => signIn.open(url),
+      handed: signIn.handed,
       registration: {
         mark: (/** @type {number} */ port) => signIn.mark(profile, port),
         settle: (/** @type {number} */ port, /** @type {string | null} */ clientId) => signIn.settle(profile, port, clientId),
@@ -585,8 +591,8 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
 
   /**
    * At a relist, tokens about to expire are renewed (Alloy's 30 seconds). A renewal may be another principal or other
-   * scopes, so the call it was for isn't sent (the manager withdraws the server's other approvals too); a refused or
-   * failed sign-in ends the session. @param {any} session @param {any} op
+   * scopes, so the call it was for isn't sent (the manager withdraws the server's other approvals too). A renewal
+   * without a usable answer ends the session, as Alloy's does: its refresh token is never sent twice. @param {any} session @param {any} op
    */
   async function renew(session, op) {
     if (!session.oauth.refreshToken) {
@@ -595,8 +601,10 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
     }
     try { await authorize(session, op, session.oauth.refreshToken); }
     catch (error) {
-      if (error instanceof oauth.OAuthError) throw expire(session, error instanceof oauth.RefreshRejected ? oauth.TEXT.expired : error.message);
-      throw error;
+      if (session.closed) throw error; // disconnected, or already retired
+      const shown = plain(error);
+      retire(session, shown instanceof McpError || shown instanceof oauth.OAuthError ? shown.message : oauth.TEXT.expired, true);
+      throw error instanceof flow.Unsent || op.signal.aborted ? error : new flow.Unsent("signInExpired");
     }
     throw new flow.Unsent("renewed");
   }

@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const net = require("node:net");
 const { createManager } = require("../src/mcp.js");
-const { createHttpTransport } = require("../src/mcp-http.js");
+const { createHttpTransport, TEXT: HTTP } = require("../src/mcp-http.js");
 const { TEXT } = require("../src/mcp-oauth.js");
 const { decodeWrapper } = require("../src/mcp-json.js");
 const { startServer } = require("./mcp-server.js");
@@ -34,10 +34,20 @@ async function freePort() {
 }
 
 /**
+ * The address VS Code's opener hands on (seen in VS Code 1.148): the query's escapes decoded, # and ? escaped again, then
+ * the whole through encodeURI. @param {string} url
+ */
+function vscodeHands(url) {
+  const at = url.indexOf("?");
+  return url.slice(0, at + 1) + encodeURI(decodeURIComponent(url.slice(at + 1)).replace(/[#?]/g, (c) => (c === "#" ? "%23" : "%3F")));
+}
+
+/**
  * A server with its fake issuer, and a manager whose one saved server signs in with the browser. browser plays the
- * system browser; the registration is saved in memory, as the panel saves it in settings.
+ * system browser, through VS Code's handling; the registration is saved in memory, as the panel saves it in settings,
+ * once beforeMark (when given) is done.
  * @param {{issuer?: any, clientId?: string, registration?: {port: number, clientId: string},
- *   browser?: (url: string, server: any) => unknown}} [options]
+ *   browser?: (url: string, server: any) => unknown, beforeMark?: () => Promise<void>}} [options]
  */
 async function signIn(options = {}) {
   const server = await startServer({ issuer: options.issuer ?? {} });
@@ -47,7 +57,8 @@ async function signIn(options = {}) {
   const browser = options.browser ?? ((/** @type {string} */ url) => { void visit(server.answer(url)); });
   const transport = createHttpTransport({ settings: () => ({ allowedPublic: "", allowLoopback: true }), signIn: {
     open: async (url) => { saved.opened.push(url); return browser(url, server); },
-    mark: async (_profile, port) => { saved.marks.push(["mark", port]); saved.registration = { port, clientId: "" }; },
+    handed: vscodeHands,
+    mark: async (_profile, port) => { await options.beforeMark?.(); saved.marks.push(["mark", port]); saved.registration = { port, clientId: "" }; },
     settle: async (_profile, port, clientId) => { saved.marks.push(["settle", port, clientId]); saved.registration = clientId === null ? undefined : { port, clientId }; },
   } });
   const profile = () => ({ id: ID, name: "Issues", url: server.url, auth: "oauth", transport: "http", issuer: server.issuerUrl, clientId: options.clientId ?? "",
@@ -152,20 +163,63 @@ test("tokens about to expire are renewed at the call's relist: that call isn't s
   assert.ok(manager.secrets().includes("refresh-2"));
 });
 
-test("a renewal the issuer refuses ends the session: the call isn't sent, and Settings says to connect again", async () => {
-  const { server, manager, problem } = await signIn({ issuer: { expiresIn: 20, rejectRefresh: true } });
-  assert.equal(await manager.connect(ID), "connected");
-  const outcome = await run(manager, approved(manager));
-  assert.deepEqual([outcome.state, outcome.reason], ["unsent", "signInExpired"]);
-  assert.equal(server.sent("tools/call").length, 0);
-  assert.equal(manager.status()[0].serving, false);
-  assert.equal(problem(), TEXT.expired);
+test("a renewal refused, its answer lost or broken ends the session: the call isn't sent, the refresh token never goes twice", async () => {
+  for (const [refresh, text] of [["refuse", TEXT.expired], ["lost", HTTP.failed], ["broken", HTTP.json]]) {
+    const { server, manager, problem } = await signIn({ issuer: { expiresIn: 20, refresh } });
+    assert.equal(await manager.connect(ID), "connected");
+    const outcome = await run(manager, approved(manager));
+    assert.deepEqual([outcome.state, outcome.reason], ["unsent", "signInExpired"], refresh);
+    assert.equal(server.sent("tools/call").length, 0);
+    assert.equal(manager.status()[0].serving, false, "Settings offers Reconnect");
+    assert.equal(problem(), text);
+    const decoded = decodeWrapper("mcp_call", JSON.stringify({ server: ID, name: "lookup", arguments: { id: 7 } }), { nonText: false });
+    assert.equal(/** @type {any} */ (manager.prepare({ chatId: "c1", callId: "y", decoded, conditions: all() })).ticketId, undefined, "nothing to send it again with");
+    assert.equal(server.issuer.tokens.filter((t) => t.grant_type === "refresh_token").length, 1, refresh);
+  }
 });
 
-test("Cancel while the browser is open stops sign-in and closes the callback", async () => {
-  const stop = new AbortController();
-  const { server, manager, saved } = await signIn({ clientId: "typed-client", browser: () => { setImmediate(() => stop.abort()); } });
+test("Cancel while the opener or the registration's saved intent is still out stops at once: the callback closes, an intent never sent goes", async () => {
+  let stop = new AbortController();
+  let tries = 0;
+  const { server, manager, saved } = await signIn({ clientId: "typed-client", browser: (url, s) => {
+    if (tries++) return void visit(s.answer(url));
+    setImmediate(() => stop.abort());
+    return new Promise(() => {}); // VS Code's opener, still out
+  } });
   assert.equal(await manager.connect(ID, { signal: stop.signal }), "stopped");
   await assert.rejects(visit(server.answer(saved.opened[0])), { code: "ECONNREFUSED" });
   assert.equal(server.issuer.tokens.length, 0);
+  assert.equal(await manager.connect(ID), "connected", "the next Connect isn't kept waiting");
+
+  stop = new AbortController();
+  /** @type {() => void} */
+  let release = () => {};
+  const held = new Promise((resolve) => { release = () => resolve(undefined); });
+  const registering = await signIn({ beforeMark: () => { setImmediate(() => stop.abort()); return held; } });
+  assert.equal(await registering.manager.connect(ID, { signal: stop.signal }), "stopped");
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const port = registering.saved.marks[0][1];
+  assert.deepEqual(registering.saved.marks, [["mark", port], ["settle", port, null]]);
+  assert.equal(registering.saved.registration, undefined);
+  assert.equal(registering.server.issuer.registrations.length, 0);
+  await assert.rejects(visit(`http://127.0.0.1:${port}/callback`), { code: "ECONNREFUSED" });
+});
+
+test("a parameter VS Code would hand on changed stops sign-in before the browser opens, naming the field", async () => {
+  const { server, manager, saved, problem } = await signIn({ clientId: "AA&BB" });
+  assert.equal(await manager.connect(ID), "sign-in");
+  assert.equal(problem(), "VS Code would change the client ID on its way to the browser, so sign-in didn't start. Check it for +, &, # or ?.");
+  assert.deepEqual([saved.opened.length, server.issuer.tokens.length], [0, 0]);
+});
+
+test("an uncertain registration is kept, and the next Connect asks the user instead of registering again", async () => {
+  const { server, manager, saved, problem } = await signIn({ issuer: { registration: "lost" } });
+  assert.equal(await manager.connect(ID), "sign-in");
+  assert.equal(problem(), TEXT.unknown);
+  const port = saved.marks[0][1];
+  assert.deepEqual(saved.registration, { port, clientId: "" });
+  assert.equal(await manager.connect(ID), "sign-in");
+  assert.equal(problem(), TEXT.unknown);
+  assert.deepEqual([server.issuer.registrations.length, saved.marks.length, saved.opened.length], [1, 1, 0]);
 });
