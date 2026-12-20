@@ -80,7 +80,7 @@ const load = /** @type {any} */ (Module)._load;
       } } } : load.call(this, request, ...rest);
 };
 
-test("read_file hands over a skill whole and kept, needs no approval, and doesn't send it twice", async () => {
+test("read_file hands over a skill whole and kept, needs no approval, and doesn't send it twice", async t => {
   const { WorkspaceTools } = require("../src/tools.js");
   const { RESULTS } = require("../src/prompt.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-skillread-"));
@@ -122,6 +122,9 @@ test("read_file hands over a skill whole and kept, needs no approval, and doesn'
     chat.compaction = { through: 1, summary: "S" };
     assert.ok((await tools.run("read_file", { path: file }, { chat, signal: new AbortController().signal })).keep);
 
+    // Keep the synthetic share off the network, including the allowed path.
+    const real = fs.realpathSync.native;
+    const lookup = t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p.startsWith("\\\\") ? p : real(p));
     // A network path is opened only inside a network folder that's set up as docs or skills, compared as written.
     assert.throws(() => tools.resolve("\\\\server\\share\\skills\\a.md"), /Network paths/);
     tools.skillsFolders = () => ["\\\\server\\share\\skills"];
@@ -129,6 +132,7 @@ test("read_file hands over a skill whole and kept, needs no approval, and doesn'
     assert.throws(() => tools.resolve("\\\\server\\share\\skills\\..\\secret.txt"), /Network paths/);
     assert.throws(() => tools.resolve("\\\\server\\share\\skillset\\a.md"), /Network paths/);
     assert.throws(() => tools.resolve("\\\\evil\\share\\skills\\a.md"), /Network paths/);
+    lookup.mock.restore();
     tools.skillsFolders = () => [folder];
 
     // Not a skill: a file in a subfolder, and a skill file with nothing to follow, are read as files.

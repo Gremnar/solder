@@ -5,7 +5,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
+const tempFolder = require("./temp-folder.js");
 const path = require("node:path");
 const { ChatStore, adoptChats } = require("../src/store.js");
 
@@ -13,7 +13,7 @@ const chat = (/** @type {string} */ id, /** @type {any} */ more = {}) =>
   ({ id, title: "chat " + id, created: 1, updated: 1, compaction: null, usage: { tokens: 0 }, messages: [{ role: "user", content: "hi " + id }], ...more });
 
 function setup() {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-adopt-"));
+  const top = tempFolder("solder-adopt-");
   const old = path.join(top, "workspace-storage");
   const from = path.join(old, "chats");
   fs.mkdirSync(from, { recursive: true });

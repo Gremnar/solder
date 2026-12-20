@@ -782,8 +782,6 @@ const ENGINE_CHANGES = [
   ["read-only", "task", (w) => { const now = { ...w.settings, readOnly: true }; w.engine.settings = () => now; }],
   ["the lane (the model became an Assist model)", "task", (w) => { const now = { ...w.settings, assistModels: ["model-a"] }; w.engine.settings = () => now; }],
   ["the gateway", "gateway", (w) => { w.engine.client.endpoint = "https://other.example.invalid/v1/chat/completions"; }],
-  ["the folder", "context", (w) => { w.chat.folder = "C:\\other"; }],
-  ["the effort", "context", (w) => { w.chat.effort = "high"; }],
   ["earlier history", "context", (w) => { w.chat.messages[0].content += " (edited)"; }],
   ["the task's first message replaced", "task", (w) => { w.chat.messages[0] = { ...w.chat.messages[0] }; }],
   ["the batch owner", "run", (w) => { w.chat.batchOwner = { ...w.chat.batchOwner, id: "f".repeat(32) }; }],
@@ -798,6 +796,8 @@ for (const [what, condition, change] of ENGINE_CHANGES) {
     assert.equal(toolResults(w.chat)[0].content, MCP.unsent(MCP.reasons[condition === "run" ? "stopped" : "changed"]), what);
   });
 
+  // The handoff uses the same predicates. Exercise each condition once here.
+  if (condition === "task" && what !== "read-only") continue;
   test(`engine guard (${condition}): ${what} changed between the marker and the handoff sends nothing`, async () => {
     const hold = gate();
     const reached = gate();

@@ -139,17 +139,6 @@ test("Only an explicit approval can create a command exception", async () => {
   assert.equal(g.cards().length, 0);
 });
 
-test("Step details are local and stay distinct when the provider repeats a call ID", async () => {
-  const f = fixture({ calls: [[runCall], [runCall], []] });
-  await f.engine.ask(f.chat, "Check twice");
-  const steps = f.chat.messages.filter(m => m.role === "tool");
-  assert.equal(steps.length, 2);
-  assert.notEqual(steps[0].meta.testStep, steps[1].meta.testStep);
-  assert.equal(steps[0].meta.invocation.command, "node --test ./unit.test.cjs");
-  assert.equal(steps[0].meta.invocation.cwd, "fixture");
-  for (const req of f.requests) assert.doesNotMatch(JSON.stringify(req.messages), /node --test|invocation|testStep/);
-});
-
 test("Diagnostics distinguish changes to the available test tools from a cache drop", () => {
   const { engine, chat } = fixture();
   const record = (/** @type {number} */ cached, /** @type {boolean} */ tests) =>

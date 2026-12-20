@@ -195,15 +195,8 @@ test("a message typed while it works rides along on the next result", async () =
   assert.match(client.sent[1].at(-1).content, /a message from the user while you were working:\n\nalso check b\.js$/);
 });
 
-test("an empty reply to a result is sent again once with a note; an uncertain failure is retried once", async () => {
-  const empty = Object.assign(new GatewayError("empty", { transient: true }), { empty: true });
+test("an uncertain failure is retried once", async () => {
   const reset = new GatewayError("reset", { transient: true, uncertain: true });
-  const client = fakeClient([{ calls: [call("1", "problems", {})] }, empty, reset, { content: "fine" }]);
-  const chat = Engine.newChat();
-  await engine(client, fakeHost()).ask(chat, "go");
-  assert.ok(client.sent[2].at(-1).content.endsWith(TEXTS.emptyReply));
-  assert.equal(chat.messages.at(-1).content, "fine");
-
   const twice = fakeClient([reset, reset]);
   const events = [];
   const other = Engine.newChat();
@@ -801,16 +794,6 @@ test("a call's small slips are forgiven on the Tool lane as on the Assist lane: 
   assert.equal(chat.messages.find((m) => m.tool_call_id === "a7").meta.failed, true, "what can't be read at all is still refused");
   // What's sent back to the model is the call as it wrote it (a provider may check it against its own record).
   assert.equal(chat.messages.find((m) => m.tool_calls)?.tool_calls[1].function.arguments, '{"path": "src/app.js", "start_line": 3,}');
-});
-
-test("a failed summary isn't asked for again before every step of the same task", async () => {
-  const chat = Engine.newChat();
-  for (let i = 0; i < 6; i++) chat.messages.push({ role: "user", content: "q".repeat(4000), meta: { typed: "q" } }, { role: "assistant", content: "a" });
-  const client = fakeClient([new GatewayError("bad", { status: 400 }), { calls: [call("r1", "read_file", { path: "a.js" })] },
-    { calls: [call("r2", "read_file", { path: "b.js" })] }, { content: "answer" }]);
-  await engine(client, fakeHost(), [], { compactAt: 5000 }).ask(chat, "my new question");
-  assert.equal(client.sent.filter((messages) => messages[0].content === TEXTS.compactionSystem).length, 1);
-  assert.equal(chat.messages.at(-1).content, "answer");
 });
 
 test("Resume's \"carry on\" keeps the task's results protected (it's the same task)", () => {

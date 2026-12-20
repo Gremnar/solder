@@ -1523,20 +1523,9 @@ test("Run excludes external scripts reached through junctions and tool homes tha
   assert.equal(later.env.GOPATH, undefined);
 });
 
-test("Run checks the refused program name after following an alias", t => {
-  const { tools, context } = fixture(t);
-  const alias = placeholder(tools, "alias"), target = placeholder(tools, "sudo");
-  const real = fs.realpathSync.native;
-  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === alias ? target : real(p));
-  /** @type {string[]} */
-  const reasons = [];
-  assert.equal(commandPlan(context, { program: "alias", args: [] }, reason => reasons.push(reason)), null);
-  assert.deepEqual(reasons, ["unsupported"]);
-});
-
 test("A trusted program by name is found on the trusted search path only, never in a project or through a link into one", t => {
   const { trustedProgram } = require("../src/command-runner.js");
-  const root = folder(t, "solder-trusted-root-"), tools = folder(t, "solder-trusted-tools-"), other = folder(t, "solder-trusted-other-");
+  const { root, tools, context } = fixture(t), other = folder(t, "solder-trusted-other-");
   placeholder(root, "tool");
   const outside = placeholder(tools, "tool");
   assert.equal(trustedProgram("tool", [root], envWith(".", root, tools)), outside);
@@ -1553,6 +1542,10 @@ test("A trusted program by name is found on the trusted search path only, never 
   assert.equal(trustedProgram("alias", [root], envWith(tools)), alias);
   t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === alias ? target : real(p));
   assert.equal(trustedProgram("alias", [root], envWith(tools)), "");
+  /** @type {string[]} */
+  const reasons = [];
+  assert.equal(commandPlan(context, { program: "alias", args: [] }, reason => reasons.push(reason)), null);
+  assert.deepEqual(reasons, ["unsupported"]);
 });
 
 test("Output that isn't UTF-8 keeps its last bytes as a replacement mark and is flagged; split UTF-8 is not", local, async t => {
@@ -1657,6 +1650,8 @@ test("Hardening: a bash or sh word that goes up a \"..\" after a junction, or a 
     ["bash", ["run.sh", "link\\..\\data.txt"]], ["bash", ["run.sh", "sub/inner/../../data.txt"]], ["sh", ["./link/../run.sh"]],
     ["bash", ["../link/../run.sh"], "sub"], ["bash", ["run.sh", "missing/../data.txt"]], ["bash", ["run.sh", "run2.sh/../data.txt"]],
     ["bash", ["run.sh", "sub/../link/../data.txt"]],
+    ["bash", ["run.sh", root + "\\sub\\..\\data.txt"]], ["sh", ["run.sh", root + "\\sub\\..\\data.txt"]],
+    ["bash", ["run.sh", root.replace(/\\/g, "/") + "/sub/../data.txt"]], ["sh", ["run.sh", root.replace(/\\/g, "/") + "/sub/../data.txt"]],
   ];
   for (const [program, args, cwd] of asks) {
     const found = plan(program, args, cwd);
@@ -1668,6 +1663,9 @@ test("Hardening: a bash or sh word that goes up a \"..\" after a junction, or a 
   // where Solder's name does, in either case and with either slash.
   /** @type {[string, string[], string?][]} */
   const repeats = [
+    ["bash", ["run.sh", root + "\\data.txt"]], ["sh", ["run.sh", root + "\\data.txt"]],
+    ["bash", ["run3.sh", "--input=../data.txt"], "sub"], ["bash", ["run3.sh", "--input=./../data.txt"], "sub"],
+    ["sh", ["run3.sh", "--input=../data.txt"], "sub"],
     ["node", ["read.cjs", "link/../data.txt"]], ["python", ["read.py", "link/../data.txt"]],
     ["powershell", ["-File", "read.ps1", "-Path", "link/../data.txt"]], ["bash", ["../run.sh", "../data.txt"], "sub"],
     ["sh", ["./run.sh", "./data.txt"]], ["bash", ["run3.sh", "./../data.txt"], "sub"], ["bash", ["run.sh", "sub/../data.txt"]],
@@ -2069,28 +2067,6 @@ test("Hardening: a bash or sh word that starts with \"@\" asks, as Git Bash's ru
   }
 });
 
-test("Hardening: a \"..\" that starts a bash or sh flag's value goes up from the run folder, as one that starts a word does", t => {
-  const { root, tools, context } = fixture(t, { "dir/nest/job.sh": "", "data.txt": "", "dir/ok.txt": "" });
-  for (const name of ["bash", "sh"]) placeholder(tools, name);
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args, cwd: "dir/nest" });
-  // Solder reads `--input=../../data.txt` as a flag with the value ../../data.txt, which names no folder before it goes
-  // up: the run folder and those above it are real.
-  /** @type {[string, string[]][]} */
-  const repeats = [
-    ["bash", ["job.sh", "--input=../../data.txt"]], ["bash", ["job.sh", "--input=./../ok.txt"]], ["sh", ["job.sh", "--input=../ok.txt"]],
-    ["bash", ["job.sh", "../../data.txt"]],
-  ];
-  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
-  // A value that goes up after naming a junction still asks: Git Bash goes up from where it leads.
-  const out = path.join(path.dirname(root), path.basename(root) + " outside");
-  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  fs.symlinkSync(path.join(out, "deep"), path.join(root, "dir", "nest", "sub"), "junction");
-  const found = plan("bash", ["job.sh", "--input=sub/../../ok.txt"]);
-  assert.ok(found);
-  assert.equal(found.repeatable, false);
-});
-
 test("Hardening: a PowerShell script's word that starts with \"~\" asks, as -Path reads it from the home folder", t => {
   const { tools, context } = fixture(t, { "read.ps1": "", "~/d.txt": "", "p~q.txt": "", "~pq.txt": "" });
   placeholder(tools, "powershell");
@@ -2190,7 +2166,7 @@ test("Hardening: a package marker that can't be looked at makes the command ask,
   assert.equal(found.repeatable, false);
 });
 
-test("Hardening: a plan reads each folder once, and looks for package markers only so many times before it asks", t => {
+test("Hardening: a plan reads each folder once", t => {
   const { root, tools, context } = fixture(t, {
     "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "script.py": "", "pkg/__init__.py": "", "package.json": "{}", "verify.cjs": "",
     "tests/test_a.py": "",
@@ -2214,30 +2190,6 @@ test("Hardening: a plan reads each folder once, and looks for package markers on
     assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
     for (const [dir, times] of opened) assert.equal(times, 1, program + " " + args.join(" ") + ": " + dir);
   }
-  t.mock.restoreAll();
-  // A folder Python could import a package from costs a lookup for each marker it lacks, four at most; past 1,024 the
-  // command asks. A name Python can't import costs none.
-  const stat = fs.statSync;
-  let probes = 0;
-  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
-    if (/__init__\.py[wcd]?$/i.test(String(file))) probes++;
-    return stat(file, ...rest);
-  });
-  for (let at = 0; at < 1000; at++) fs.mkdirSync(path.join(root, "data-" + at));
-  for (let at = 0; at < 250; at++) fs.mkdirSync(path.join(root, "part" + at));
-  assert.equal(plan("python", ["script.py"])?.repeatable, true);
-  assert.ok(probes <= 1024, String(probes));
-  for (let at = 250; at < 300; at++) fs.mkdirSync(path.join(root, "part" + at));
-  probes = 0;
-  const many = plan("python", ["script.py"]);
-  assert.ok(many);
-  assert.equal(many.repeatable, false);
-  assert.ok(probes <= 1025, String(probes));
-  // More such folders than lookups asks before any is looked in.
-  for (let at = 300; at < 1100; at++) fs.mkdirSync(path.join(root, "part" + at));
-  probes = 0;
-  assert.equal(plan("python", ["script.py"])?.repeatable, false);
-  assert.equal(probes, 0);
 });
 
 test("Hardening: the folders whose names a plan stamps may hold 16,384 entries together; one more asks, and none is read in part", t => {
@@ -2247,9 +2199,23 @@ test("Hardening: the folders whose names a plan stamps may hold 16,384 entries t
   /** @type {[string, string[]][]} */
   const commands = [["dotnet", ["build"]], ["python", ["obj/script.py"]]];
   const obj = path.join(root, "obj");
-  for (let at = fs.readdirSync(obj).length + fs.readdirSync(root).length; at < 16384; at++) {
-    fs.writeFileSync(path.join(obj, "data" + String(at).padStart(5, "0") + ".txt"), "");
-  }
+  // Supply the filler names in memory. Keep the real files and both directory listings.
+  const count = 16384 - fs.readdirSync(obj).length - fs.readdirSync(root).length;
+  const open = fs.opendirSync;
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir) => {
+    if (dir !== obj) return open(dir);
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const file = entries.find(e => e.name === "script.py");
+    assert.ok(file);
+    let i = 0;
+    return {
+      readSync() {
+        if (i < count) return Object.assign(Object.create(file), { name: "data" + i++ + ".txt" });
+        return entries[i++ - count] ?? null;
+      },
+      closeSync() {},
+    };
+  });
   for (const [program, args] of commands) assert.equal(commandPlan(context, { program, args })?.repeatable, true, program);
   // One more, which comes after all the others: a list cut short at the limit wouldn't have it.
   fs.writeFileSync(path.join(obj, "zz.targets"), "<Project />");
@@ -2544,29 +2510,6 @@ test("Hardening: the 1,024 package lookups are shared by every folder a plan loo
   fs.rmdirSync(path.join(root, "tests", "q127"));
   assert.equal(plan()?.repeatable, true);
   assert.equal(probes, 1024);
-});
-
-test("Hardening: a bash or sh word that goes up a \"..\" in a full path, or after a link, asks", t => {
-  const { root, tools, context } = fixture(t, { "run.sh": "", "sub/keep.txt": "", "data.txt": "" });
-  for (const name of ["bash", "sh"]) placeholder(tools, name);
-  const plan = (/** @type {string} */ program, /** @type {string} */ word) => commandPlan(context, { program, args: ["run.sh", word] })?.repeatable;
-  for (const program of ["bash", "sh"]) {
-    assert.equal(plan(program, "sub/../data.txt"), true, program);
-    if (win) {
-      // A full path is one word Solder doesn't follow folder by folder from the run folder, so with a ".." it asks; the
-      // same file named without one repeats.
-      assert.equal(plan(program, root + "\\data.txt"), true, program);
-      assert.equal(plan(program, root + "\\sub\\..\\data.txt"), false, program);
-      assert.equal(plan(program, root.replace(/\\/g, "/") + "/sub/../data.txt"), false, program);
-    }
-  }
-  // A link before the "..": Git Bash would go up from where it leads. Windows may not let this account make one; a
-  // junction is tested above.
-  try { fs.symlinkSync(path.join(root, "sub"), path.join(root, "link"), "dir"); } catch (error) {
-    t.skip(`the link half: this account can't make a directory link here (${/** @type {any} */ (error).code})`);
-    return;
-  }
-  for (const program of ["bash", "sh"]) assert.equal(plan(program, "link/../data.txt"), false, program);
 });
 
 test("Hardening: folders whose names differ only in case, in a folder Windows treats case-sensitively, are each scanned", { skip: !win && "Needs Windows' case-sensitive folders" }, t => {

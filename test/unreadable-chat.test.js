@@ -5,7 +5,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
+const tempFolder = require("./temp-folder.js");
 const path = require("node:path");
 const Module = /** @type {any} */ (require("node:module"));
 
@@ -36,7 +36,7 @@ const make = (id, updated) => ({ id, title: "chat " + id, created: updated, upda
 
 /** A folder with a readable chat (good1) and a newer one damaged inside its messages (bad1), seen by a fresh store. */
 async function folder() {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-unreadable-"));
+  const top = tempFolder("solder-unreadable-");
   const writer = new ChatStore(top);
   await writer.save(make("good1", 1000));
   await writer.save(make("bad1", 2000));

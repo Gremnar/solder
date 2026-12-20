@@ -5,7 +5,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
+const tempFolder = require("./temp-folder.js");
 const path = require("node:path");
 const Module = /** @type {any} */ (require("node:module"));
 
@@ -33,7 +33,7 @@ const make = () => ({ id: "a1", title: "test", created: 1, updated: 1, compactio
 
 /** Two windows' stores over one folder, with the chat saved by the first and open in both. */
 async function twoWindows() {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const top = tempFolder("solder-delete-");
   const a = new ChatStore(top), b = new ChatStore(top);
   await a.save(make());
   return { a, b, mine: a.load("a1"), theirs: b.load("a1") };
@@ -71,7 +71,7 @@ test("store: a new title alone (an automatic one arriving) doesn't stop the dele
 });
 
 test("store: a chat whose last batch was interrupted is deleted without asking again (its recovered results match)", async () => {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const top = tempFolder("solder-delete-");
   const chat = { ...make(), messages: [{ role: "user", content: "go" },
     { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } }] }],
     batchOwner: { pid: process.pid, id: "0".repeat(32), guard: "lock" } };
@@ -140,6 +140,25 @@ for (const route of ["the chat's menu", "the chats list"]) {
   /** @param {any} panel */
   const start = (panel) => route === "the chat's menu" ? panel.handleMessage({ type: "delete" }) : panel.chatAction("delete", "a1");
 
+  test(`panel (${route}): an unchanged chat is deleted after one question; a no leaves it`, async () => {
+    dialogs.asked.length = 0;
+    const { a, mine } = await twoWindows();
+    const { panel } = panelOver(a, mine);
+    let done = start(panel);
+    await settle();
+    dialogs.asked[0].answer(undefined);
+    await done;
+    assert.ok(fs.existsSync(a.file("a1")));
+    done = start(panel);
+    await settle();
+    dialogs.asked[1].answer("Delete");
+    await done;
+    assert.equal(dialogs.asked.length, 2);
+    assert.ok(!fs.existsSync(a.file("a1")));
+  });
+
+  if (route === "the chats list") continue;
+
   test(`panel (${route}): a turn added elsewhere while the question is open: asked again with the chat as it is now`, async () => {
     dialogs.asked.length = 0;
     dialogs.told.length = 0;
@@ -161,23 +180,6 @@ for (const route of ["the chat's menu", "the chats list"]) {
     await done;
     assert.ok(!fs.existsSync(a.file("a1")), "deleted once confirmed again");
     assert.deepEqual(cleaned, ["backups a1", "scratch a1"]);
-  });
-
-  test(`panel (${route}): an unchanged chat is deleted after one question; a no leaves it`, async () => {
-    dialogs.asked.length = 0;
-    const { a, mine } = await twoWindows();
-    const { panel } = panelOver(a, mine);
-    let done = start(panel);
-    await settle();
-    dialogs.asked[0].answer(undefined);
-    await done;
-    assert.ok(fs.existsSync(a.file("a1")));
-    done = start(panel);
-    await settle();
-    dialogs.asked[1].answer("Delete");
-    await done;
-    assert.equal(dialogs.asked.length, 2);
-    assert.ok(!fs.existsSync(a.file("a1")));
   });
 
   test(`panel (${route}): a chat whose last save here didn't land is deleted after one question, with nothing said about another window`, { timeout: 5000 }, async () => {
@@ -286,7 +288,7 @@ test("store: a same-stamp edit elsewhere is seen when the delete is confirmed ag
 });
 
 test("store: a same-stamp edit elsewhere is seen when the chat's interrupted batch is filled in on confirming", { timeout: 5000 }, async () => {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const top = tempFolder("solder-delete-");
   const id = "1".repeat(32);
   const chat = { ...make(), messages: [{ role: "user", content: "first" },
     { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } }] }],
@@ -315,7 +317,7 @@ test("store: a same-stamp edit elsewhere is seen when the chat's interrupted bat
 });
 
 test("store: a forced refresh that fills in an interrupted batch says the chat changed, with its file as it was", { timeout: 5000 }, () => {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const top = tempFolder("solder-delete-");
   const id = "2".repeat(32);
   const chat = { ...make(), messages: [{ role: "user", content: "first" },
     { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } }] }],
@@ -343,9 +345,10 @@ test("store: revision is null once the chat's file was deleted elsewhere", { tim
   assert.equal(a.revision(mine), null);
 });
 
-for (const route of ["the chat's menu", "the chats list"]) {
+{
+  const route = "the chat's menu";
   /** @param {any} panel */
-  const start = (panel) => route === "the chat's menu" ? panel.handleMessage({ type: "delete" }) : panel.chatAction("delete", "a1");
+  const start = (panel) => panel.handleMessage({ type: "delete" });
 
   test(`panel (${route}): a same-stamp edit while the question is open is shown before asking again, then deleted`, { timeout: 5000 }, async () => {
     dialogs.asked.length = 0;

@@ -4,11 +4,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
+const tempFolder = require("./temp-folder.js");
 const path = require("node:path");
 const { ChatStore, acquireFileLock } = require("../src/store.js");
 
-const fresh = () => fs.mkdtempSync(path.join(os.tmpdir(), "solder-lock-"));
+const fresh = () => tempFolder("solder-lock-");
 const denied = (/** @type {string} */ code) => Object.assign(new Error(code + ": injected"), { code });
 
 /** A lock file another process left long ago (its age makes it stale). @param {string} lock */

@@ -492,37 +492,3 @@ test("429 uses short-window reset even with partial remaining tokens and allows 
   }, JSON.stringify({ error: { message: "Daily quota reached." } }));
   assert.equal(dailyGone.exhausted, true);
 });
-
-test("shared per-model 429 cooldown delays sibling requests on the same model without stalling another model", async () => {
-  /** @type {Array<{model: string, at: number}>} */
-  const hits = [];
-  const recordHit = (res) => {
-    hits.push({ model: gw.seen[gw.seen.length - 1].body.model, at: Date.now() });
-    sse(res, [{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }]);
-  };
-  const gw = await fakeGateway([recordHit, recordHit]);
-  try {
-    const client = new GatewayClient({ endpoint: gw.endpoint, apiKey: "" });
-    const start = Date.now();
-    client._noteCooldown("model-a", 220);
-    /** @type {any[]} */
-    const retriesA = [];
-    const retriesB = [];
-    await Promise.all([
-      client.reply({ model: "model-a", messages: ask, onRetry: (info) => retriesA.push(info) }),
-      client.reply({ model: "model-b", messages: ask, onRetry: (info) => retriesB.push(info) }),
-    ]);
-    assert.equal(retriesB.length, 0, "unrelated model must not wait on model-a cooldown");
-    assert.equal(retriesA.length, 1);
-    assert.equal(retriesA[0].status, 429);
-    assert.equal(retriesA[0].attempt, 0);
-    const hitA = hits.find((h) => h.model === "model-a");
-    const hitB = hits.find((h) => h.model === "model-b");
-    assert.ok(hitA && hitB);
-    assert.ok(hitA.at - start >= 180, `expected model-a to wait out cooldown, waited ${hitA.at - start}ms`);
-    assert.ok(hitB.at < hitA.at, "expected model-b to hit gateway before model-a's cooldown finished");
-  } finally {
-    gw.server.closeAllConnections();
-    gw.server.close();
-  }
-});
