@@ -214,6 +214,31 @@ function callId(call) {
     ? value : "";
 }
 
+/** A plain object: not null, not an array. @param {unknown} value @returns {value is Record<string, any>} */
+function plainObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * What one tool call (a whole reply's) or one streamed piece of one says, by the same rules on both paths, for MCP
+ * only (calls are rebuilt as they always were): the reply is damaged when it isn't a plain object, or its function,
+ * name or index is there but isn't a plain object, text or a whole number from 0; the call is nonText when its
+ * arguments are there but aren't text. An explicit null is there: a supplied non-string. @param {unknown} piece
+ */
+function pieceFlags(piece) {
+  if (!plainObject(piece)) return { damaged: true, nonText: false };
+  let damaged = Object.hasOwn(piece, "index") && !(Number.isInteger(piece.index) && piece.index >= 0);
+  if (Object.hasOwn(piece, "function") && !plainObject(piece.function)) damaged = true;
+  const fn = plainObject(piece.function) ? piece.function : {};
+  if (Object.hasOwn(fn, "name") && typeof fn.name !== "string") damaged = true;
+  return { damaged, nonText: Object.hasOwn(fn, "arguments") && typeof fn.arguments !== "string" };
+}
+
+/** Whether two calls share an id: they can't be told apart by their results. @param {{id: string}[]} calls */
+function sharedIds(calls) {
+  return new Set(calls.map((call) => call.id)).size !== calls.length;
+}
+
 /** extra_content (the thought signature), kept only when it's small plain JSON. @param {unknown} call */
 function callExtra(call) {
   const value = call && typeof call === "object" ? /** @type {any} */ (call).extra_content : undefined;
@@ -491,22 +516,29 @@ class GatewayClient {
     const usage = value?.usage && typeof value.usage === "object" ? value.usage : {};
     // Side requests offer no tools and nothing here runs a call, but one that came back is reported: an answer that
     // asked for a tool isn't a finished one, whether or not it says how it finished.
-    // A call that isn't an object, a name that isn't a string, a function that isn't an object or a call with no name
-    // damages the reply; arguments that aren't a string mark the call (MCP wrappers are refused for either).
+    // pieceFlags' rules, as the stream applies them, plus: a call with no name, an index two calls share, or an id
+    // two calls share damages the reply (MCP wrappers are refused for damage or nonText; other calls run as before).
     const listed = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
     let damaged = false;
+    /** @type {Set<number>} */
+    const indexes = new Set();
     const calls = listed
       .filter((/** @type {any} */ call) => (call && typeof call === "object") || !(damaged = true))
       .map((/** @type {any} */ call, /** @type {number} */ n) => {
+        const flags = pieceFlags(call);
+        if (flags.damaged) damaged = true;
+        if (Number.isInteger(call.index)) {
+          if (indexes.has(call.index)) damaged = true;
+          indexes.add(call.index);
+        }
         const fn = call.function;
-        if (fn != null && typeof fn !== "object") damaged = true;
-        if (fn?.name != null && typeof fn.name !== "string") damaged = true;
         const out = { id: callId(call) || `call_${n}`, name: String(fn?.name ?? "").trim(),
           arguments: typeof fn?.arguments === "string" ? fn.arguments : JSON.stringify(fn?.arguments ?? {}) };
         if (!out.name) damaged = true;
-        if (fn?.arguments != null && typeof fn.arguments !== "string") /** @type {any} */ (out).nonText = true;
+        if (flags.nonText) /** @type {any} */ (out).nonText = true;
         return out;
       });
+    if (sharedIds(calls)) damaged = true;
     if (!content.trim()) {
       const error = new GatewayError("The model sent an empty reply.", { transient: finishReason !== "length", uncertain: true });
       /** @type {any} */ (error).empty = true;
@@ -788,7 +820,9 @@ class ChatStream {
       for (let position = 0; position < pieces.length; position++) {
         const piece = pieces[position];
         if (!piece || typeof piece !== "object") { this.damaged = true; continue; }
-        if (piece.index != null && !(Number.isInteger(piece.index) && piece.index >= 0)) this.damaged = true;
+        // pieceFlags' rules, as the whole-reply path applies them. The call is still rebuilt as before.
+        const flags = pieceFlags(piece);
+        if (flags.damaged) this.damaged = true;
         const rawIndex = Number.isInteger(piece.index) ? piece.index : position;
         let index = this.indexMap.get(rawIndex) ?? rawIndex;
         const id = callId(piece);
@@ -802,12 +836,10 @@ class ChatStream {
         const entry = this.calls.get(index) ?? { id: "", name: "", arguments: "", head: "", argsSeen: false };
         entry.id ||= callId(piece);
         entry.extra ??= callExtra(piece);
-        if (piece.function != null && typeof piece.function !== "object") this.damaged = true;
         const fn = piece.function && typeof piece.function === "object" ? piece.function : {};
         if (typeof fn.name === "string") entry.name += fn.name;
-        else if (fn.name != null) this.damaged = true;
         if (fn.arguments != null) entry.argsSeen = true;
-        if (fn.arguments != null && typeof fn.arguments !== "string") entry.nonText = true; // sticky: MCP wrappers refuse it
+        if (flags.nonText) entry.nonText = true; // sticky: MCP wrappers refuse it
         if (typeof fn.arguments === "string") {
           entry.arguments += fn.arguments;
           if (entry.head.length < PATH_LOOK_CHARS) entry.head += fn.arguments.slice(0, PATH_LOOK_CHARS - entry.head.length);
@@ -867,7 +899,7 @@ class ChatStream {
       // A call with no id still needs one: every tool result must answer its call by id.
       return { ...call, id: call.id || `call_${Date.now().toString(36)}_${n}`, name: call.name.trim() };
     });
-    const damaged = this.damaged || calls.some((call) => !call.name);
+    const damaged = this.damaged || calls.some((call) => !call.name) || sharedIds(calls);
     if (!this.text.trim() && !calls.length) {
       const why = this.reason === "length" ? " It ran out of room (the output limit)."
         : this.reason === "content_filter" ? " The gateway filtered it." : "";

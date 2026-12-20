@@ -393,3 +393,32 @@ for (const [name, events] of Object.entries(STREAMS)) {
     assert.deepEqual(previewsOf(events), GOLDEN.previews[name]);
   });
 }
+
+/**
+ * Where previews did move, and why (review round 2, finding 7). B3.2 shows a path only once a call's name is whole
+ * and is a file tool's, so an MCP wrapper's arguments are never shown as a path. That rule moves the preview in the
+ * cases below, none of which the golden streams hold. Each is listed with what the base (e83a6dc) showed, piece by
+ * piece, and what is shown now. Nothing about how calls are rebuilt or run changed.
+ */
+const MOVED = /** @type {[string, any[][], string[][], string[][]][]} */ ([
+  ["a file tool's name in two pieces, arguments with the first (read_ then file)",
+    [[{ index: 0, id: "a", function: { name: "read_", arguments: "{\"path\":\"a\"}" } }], [{ index: 0, function: { name: "file", arguments: "" } }]],
+    [["a"], ["a"]], [[""], ["a"]]],
+  ["arguments before any name, then the name",
+    [[{ index: 0, id: "a", function: { arguments: "{\"path\":\"a\"}" } }], [{ index: 0, function: { name: "read_file" } }]],
+    [["a"], ["a"]], [[""], ["a"]]],
+  ["a tool that isn't a file tool, with an argument named path (delegate; the panel ignores it)",
+    [[{ index: 0, id: "a", function: { name: "delegate", arguments: "{\"path\":\"a\",\"role\":\"x\"}" } }]], [["a"]], [[""]]],
+  ["an MCP wrapper with an argument named path", [[{ index: 0, id: "a", function: { name: "mcp_call", arguments: "{\"path\":\"a\"}" } }]], [["a"]], [[""]]],
+]);
+for (const [what, events, base, now] of MOVED) {
+  test(`B2.8 streaming previews that moved, on purpose: ${what}`, () => {
+    const { ChatStream } = require("../src/gateway.js");
+    /** @type {string[][]} */
+    const seen = [];
+    const stream = new ChatStream(() => {}, (/** @type {any[]} */ calls) => seen.push(calls.map((c) => c.path)));
+    events.forEach((pieces, n) => stream.event(JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: pieces }, ...(n === events.length - 1 ? { finish_reason: "tool_calls" } : {}) }] })));
+    assert.deepEqual(seen, now);
+    assert.notDeepEqual(base, now, "the base showed the path earlier");
+  });
+}

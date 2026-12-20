@@ -1,10 +1,12 @@
 // @ts-check
 "use strict";
 /**
- * MCP stage 1 (plan B3.2, gateway): each call carries a sticky `nonText` when any arguments fragment isn't a string,
- * the reply carries `damaged` when a piece was skipped as malformed, a name fragment wasn't a string, a piece's index
- * or id conflicted, or a call ended with no name; and a path preview is worked out only once a call's name is done
- * and is one of the file tools. Both flags appear only when true, so a clean reply looks exactly as it did.
+ * MCP stage 1 (plan B3.2, gateway): each call carries a sticky `nonText` when any arguments fragment is there but isn't
+ * a string (null included), the reply carries `damaged` when a call or piece isn't a plain object, or its function,
+ * name or index is there but isn't a plain object, text or a whole number from 0 (null included), when an index or an
+ * id conflicts, or when a call ends with no name, by the same rules on the streaming and whole-reply paths; and a path
+ * preview is worked out only once a call's name is done and is one of the file tools. Both flags appear only when
+ * true, so a clean reply looks exactly as it did, and calls are rebuilt as they always were.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -63,14 +65,66 @@ test("gateway: an arguments fragment that isn't a string marks its call nonText,
   assert.equal(both.reply.calls[1].nonText, true);
 });
 
-test("gateway: a null arguments or name fragment counts as absent", () => {
-  const { reply } = streamed([[{ index: 0, id: "a", function: { name: "mcp_tools", arguments: null } }],
-    [{ index: 0, function: { name: null, arguments: "{}" } }]]);
-  assert.equal("nonText" in reply.calls[0], false);
-  assert.equal("damaged" in reply, false);
-  assert.equal(reply.calls[0].name, "mcp_tools");
-  assert.equal(reply.calls[0].arguments, "{}");
+test("gateway: an explicit null is a supplied non-string: null arguments mark the call nonText, a null name damages the reply; rebuilt as before", () => {
+  const args = streamed([[{ index: 0, id: "a", function: { name: "mcp_tools", arguments: null } }], [{ index: 0, function: { arguments: "{}" } }]]);
+  assert.equal(args.reply.calls[0].nonText, true);
+  assert.equal("damaged" in args.reply, false);
+  assert.equal(args.reply.calls[0].arguments, "{}", "nothing added for the null, as before");
+  const name = streamed([[{ index: 0, id: "a", function: { name: "mcp_tools", arguments: "{" } }], [{ index: 0, function: { name: null, arguments: "}" } }]]);
+  assert.equal(name.reply.damaged, true);
+  assert.deepEqual(name.reply.calls.map((/** @type {any} */ c) => [c.name, c.arguments]), [["mcp_tools", "{}"]], "the call itself as before");
 });
+
+/**
+ * One table for both paths (review round 2, finding 7): each case as stream pieces and as a whole reply's calls, the
+ * flags both must give, and the calls each path rebuilt before this change, which must not move (id, name, arguments;
+ * "call_*" is a generated id). Only the flags changed.
+ */
+const p = () => ({ index: 0, id: "a", function: { name: "mcp_tools", arguments: "{}" } });
+const q = () => ({ index: 1, id: "b", function: { name: "read_file", arguments: "{}" } });
+const w = (/** @type {string} */ id, /** @type {any} */ name, /** @type {any} */ args, more = {}) => ({ id, type: "function", function: { name, arguments: args }, ...more });
+const AGREE = /** @type {[string, any[][], any[], boolean, boolean, any[], any[]][]} */ ([
+  // name, stream pieces, whole calls, damaged, nonText (call 0), stream calls before, whole calls before
+  ["clean", [[p(), q()]], [w("a", "mcp_tools", "{}"), w("b", "read_file", "{}")], false, false,
+    [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]], [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]]],
+  ["two calls with one id", [[p(), { ...q(), id: "a" }]], [w("a", "mcp_tools", "{}"), w("a", "read_file", "{}")], true, false,
+    [["a", "mcp_tools", "{}"], ["a", "read_file", "{}"]], [["a", "mcp_tools", "{}"], ["a", "read_file", "{}"]]],
+  ["null arguments", [[{ ...p(), function: { name: "mcp_tools", arguments: null } }]], [w("a", "mcp_tools", null)], false, true,
+    [["a", "mcp_tools", ""]], [["a", "mcp_tools", "{}"]]],
+  ["null name", [[p()], [{ index: 0, function: { name: null, arguments: "" } }]], [w("a", null, "{}")], true, false,
+    [["a", "mcp_tools", "{}"]], [["a", "", "{}"]]],
+  ["negative index", [[p(), { ...q(), index: -1 }]], [w("a", "mcp_tools", "{}", { index: 0 }), w("b", "read_file", "{}", { index: -1 })], true, false,
+    [["b", "read_file", "{}"], ["a", "mcp_tools", "{}"]], [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]]],
+  ["null index", [[{ ...p(), index: null }]], [w("a", "mcp_tools", "{}", { index: null })], true, false,
+    [["a", "mcp_tools", "{}"]], [["a", "mcp_tools", "{}"]]],
+  ["an array as a piece", [[p(), q()], [[]]], [w("a", "mcp_tools", "{}"), []], true, false,
+    [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]], [["a", "mcp_tools", "{}"], ["call_*", "", "{}"]]],
+  ["an array as function", [[p()], [{ index: 0, function: [] }]], [{ id: "a", function: [] }], true, false,
+    [["a", "mcp_tools", "{}"]], [["a", "", "{}"]]],
+  ["null function", [[p()], [{ index: 0, function: null }]], [{ id: "a", function: null }], true, false,
+    [["a", "mcp_tools", "{}"]], [["a", "", "{}"]]],
+  ["a string as a piece", [[p()], ["bad"]], [w("a", "mcp_tools", "{}"), "bad"], true, false,
+    [["a", "mcp_tools", "{}"]], [["a", "mcp_tools", "{}"]]],
+  ["one index, two ids", [[p(), { ...q(), index: 0 }]], [w("a", "mcp_tools", "{}", { index: 0 }), w("b", "read_file", "{}", { index: 0 })], true, false,
+    [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]], [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]]],
+  ["object arguments", [[{ ...p(), function: { name: "mcp_tools", arguments: {} } }]], [w("a", "mcp_tools", {})], false, true,
+    [["a", "mcp_tools", "{}"]], [["a", "mcp_tools", "{}"]]],
+  ["distinct indexes", [[p(), q()]], [w("a", "mcp_tools", "{}", { index: 0 }), w("b", "read_file", "{}", { index: 1 })], false, false,
+    [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]], [["a", "mcp_tools", "{}"], ["b", "read_file", "{}"]]],
+]);
+for (const [what, events, calls, damaged, nonText, streamBefore, wholeBefore] of AGREE) {
+  test(`gateway: both paths agree on ${what} (damaged ${damaged}, nonText ${nonText}), and rebuild the calls as before`, async () => {
+    const shown = (/** @type {any} */ reply) => reply.calls.map((/** @type {any} */ c) => [c.id.startsWith("call_") ? "call_*" : c.id, c.name, c.arguments]);
+    const stream = streamed(events).reply;
+    const answer = await whole(calls);
+    for (const [path, reply, before] of /** @type {[string, any, any[]][]} */ ([["stream", stream, streamBefore], ["whole", answer, wholeBefore]])) {
+      assert.equal(reply.damaged === true, damaged, `${path}: damaged`);
+      assert.equal(reply.damaged === undefined || reply.damaged === true, true, `${path}: the flag appears only when true`);
+      assert.equal(reply.calls[0].nonText === true, nonText, `${path}: nonText`);
+      assert.deepEqual(shown(reply), before, `${path}: rebuilt as before`);
+    }
+  });
+}
 
 test("gateway: a piece skipped as malformed damages the reply", () => {
   for (const bad of [null, "x", 5, true]) {
@@ -163,8 +217,8 @@ test("gateway: the whole-reply path marks nonText and damage the same way", asyn
   assert.equal("damaged" in object, false);
 
   const absent = await whole([{ id: "a", function: { name: "mcp_tools" } }, { id: "b", function: { name: "mcp_tools", arguments: null } }]);
-  assert.equal("nonText" in absent.calls[0], false);
-  assert.equal("nonText" in absent.calls[1], false);
+  assert.equal("nonText" in absent.calls[0], false, "absent arguments are none");
+  assert.equal(absent.calls[1].nonText, true, "null arguments are a supplied non-string");
 
   assert.equal((await whole([null, { id: "a", function: { name: "mcp_tools", arguments: "{}" } }])).damaged, true);
   assert.equal((await whole([{ id: "a", function: { name: 5, arguments: "{}" } }])).damaged, true);
