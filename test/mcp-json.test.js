@@ -218,14 +218,14 @@ test("the identity key: the same across key order and across 1 and 1.0, differen
 });
 
 test("display: the canonical text with invisible and direction characters shown as \\uXXXX, marked", () => {
-  const hidden = ["\u0080", "\u009f", "\u061c", "\u200b", "\u200f", "\u202a", "\u202e", "\u2060", "\u2066", "\u2069", "\u2028", "\u2029", "\ufeff"];
-  const out = ok("mcp_call", call(JSON.stringify({ t: "a" + hidden.join("") + "b", plain: "é\u00a0x" })));
+  const hidden = ["\u0080", "\u009f", "\u061c", "\u200b", "\u200f", "\u202a", "\u202e", "\u2060", "\u2066", "\u2069", "\u2028", "\u2029", "\ufeff", "\u00a0"];
+  const out = ok("mcp_call", call(JSON.stringify({ t: "a" + hidden.join("") + "b", plain: "é中x" })));
   const { text, marks } = out.display;
   assert.equal(marks.length, hidden.length);
   for (const [index, [start, end]] of marks.entries()) {
     assert.equal(text.slice(start, end), "\\u" + hidden[index].charCodeAt(0).toString(16).toUpperCase().padStart(4, "0"));
   }
-  assert.ok(text.includes("é\u00a0x"), "other characters as they are");
+  assert.ok(text.includes("é中x"), "other characters as they are");
   assert.ok(!hidden.some((c) => text.includes(c)));
   assert.ok(out.body.includes(hidden.join("")), "the body keeps every code point");
   assert.deepEqual(displayOf("{\"a\":\"\u200b\"}"), { text: "{\"a\":\"\\u200B\"}", marks: [[6, 12]] });
@@ -280,4 +280,52 @@ test("a written exponent past 400 is refused even when the value's own is within
   assert.notEqual(key("{\"n\":-1}"), key("{\"n\":1}"));
   assert.notEqual(key("{\"n\":-1.5}"), key("{\"n\":1.5}"));
   assert.equal(key("{\"n\":-0}"), key("{\"n\":0.0}"), "zero has no sign");
+});
+
+// Security review S5: the card marks every character a reader can't see or that changes direction, walked by code
+// point (so nothing beyond the basic plane slips by): Default_Ignorable_Code_Point, Bidi_Control, Cc, Cf, Co, Cn, Zl,
+// Zp, Noncharacter_Code_Point, Variation_Selector, and every space but U+0020. This widens the plan's B3.2 list.
+/** The escapes a code point is shown as: its JSON form, a surrogate pair beyond the basic plane. @param {number} cp */
+const escapeOf = (cp) => [...String.fromCodePoint(cp)].length && Array.from({ length: cp > 0xffff ? 2 : 1 }, (_, i) =>
+  "\\u" + String.fromCodePoint(cp).charCodeAt(i).toString(16).toUpperCase().padStart(4, "0")).join("");
+
+test("display: hidden text in Unicode tag characters is marked, character by character, while the body keeps it", () => {
+  const tags = [..."DELETE ALL"].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
+  const out = ok("mcp_call", call(JSON.stringify({ note: "ok" + tags })));
+  assert.equal(out.display.marks.length, 10);
+  assert.ok(out.body.includes(tags), "sent as written");
+  assert.equal(/[\u{E0000}-\u{E007F}]/u.test(out.display.text), false, "none shown raw");
+  assert.equal(out.display.text, `{"note":"ok${[..."DELETE ALL"].map((c) => escapeOf(0xe0000 + c.charCodeAt(0))).join("")}"}`);
+  for (const [start, end] of out.display.marks) assert.match(out.display.text.slice(start, end), /^\\uDB40\\uDC[0-7][0-9A-F]$/);
+});
+
+test("display: one of each class is marked; each mark is exactly its escapes", () => {
+  const classes = /** @type {[string, number[]][]} */ ([
+    ["Default_Ignorable_Code_Point", [0x00ad, 0x034f, 0x115f, 0x1160, 0x3164, 0xffa0, 0x180e, 0x2061, 0x2064, 0x206a, 0x206f, 0x1d173, 0xe0001]],
+    ["Bidi_Control", [0x061c, 0x200e, 0x202e, 0x2066, 0x2069]],
+    ["Cc", [0x007f, 0x0085, 0x009f]],
+    ["Cf", [0x200d, 0xfff9, 0xfffb, 0x110bd]],
+    ["Co", [0xe000, 0xf8ff, 0xf0000, 0x10fffd]],
+    ["Cn", [0x0378, 0xe0080]],
+    ["Zl and Zp", [0x2028, 0x2029]],
+    ["Noncharacter_Code_Point", [0xfdd0, 0xfffe, 0x1fffe, 0x10ffff]],
+    ["Variation_Selector", [0xfe00, 0xfe0f, 0xe0100, 0xe01ef]],
+    ["Zs but U+0020", [0x00a0, 0x1680, 0x2000, 0x200a, 0x202f, 0x205f, 0x3000]],
+  ]);
+  for (const [name, points] of classes) {
+    for (const cp of points) {
+      const shown = displayOf(`{"t":"a${String.fromCodePoint(cp)}b"}`);
+      const escape = escapeOf(cp);
+      assert.deepEqual(shown, { text: `{"t":"a${escape}b"}`, marks: [[7, 7 + escape.length]] }, `${name} U+${cp.toString(16).toUpperCase()}`);
+    }
+  }
+});
+
+test("display: ordinary text (accents, combining marks, CJK, emoji, spaces between words) is shown as it is; an emoji's variation selector is marked", () => {
+  const plain = "a é e\u0301 中文 한국어 😀 👍🏽 Ωλ € \t";
+  const shown = displayOf(JSON.stringify({ t: plain }));
+  assert.deepEqual(shown.marks, []);
+  assert.equal(shown.text, JSON.stringify({ t: plain }));
+  const heart = displayOf(JSON.stringify({ t: "\u2764\ufe0f" }));
+  assert.deepEqual(heart, { text: "{\"t\":\"\u2764\\uFE0F\"}", marks: [[7, 13]] });
 });

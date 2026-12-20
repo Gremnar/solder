@@ -272,28 +272,35 @@ function canonicalText(node) {
   }
 }
 
-/** Characters shown as \uXXXX on display: C1 controls, and invisible or direction-changing ones. @param {number} c */
-function hidden(c) {
-  return (c >= 0x80 && c <= 0x9f) || c === 0x061c || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e)
-    || c === 0x2060 || (c >= 0x2066 && c <= 0x2069) || c === 0x2028 || c === 0x2029 || c === 0xfeff;
+/**
+ * Code points shown as escapes on the card: anything a reader can't see or that changes direction (security review
+ * S5, wider than the plan's B3.2 list): default-ignorable, bidi controls, controls and format characters, private
+ * use, unassigned, line and paragraph separators, noncharacters, variation selectors, and every space but U+0020.
+ */
+const HIDDEN = /[\p{Default_Ignorable_Code_Point}\p{Bidi_Control}\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Noncharacter_Code_Point}\p{Variation_Selector}\p{Zs}]/u;
+
+/** Whether a character (one code point) is shown as escapes. @param {string} character */
+function hidden(character) {
+  return character !== " " && HIDDEN.test(character);
 }
 
 /**
- * The display text of a canonical text: the same, with hidden characters written as \uXXXX, and where each such
- * escape is (start and end in the display text), for showing them in a distinct style.
+ * The display text of a canonical text: the same, with hidden characters written as JSON escapes (\uXXXX; a pair of
+ * them beyond the basic plane), walked by code point, and where each such character's escapes are (start and end in
+ * the display text, one mark a character), for showing them in a distinct style.
  * @param {string} canonical @returns {{text: string, marks: [number, number][]}}
  */
 function displayOf(canonical) {
   let text = "";
   /** @type {[number, number][]} */
   const marks = [];
-  for (let i = 0; i < canonical.length; i++) {
-    const c = canonical.charCodeAt(i);
-    if (hidden(c)) {
-      const escape = "\\u" + c.toString(16).toUpperCase().padStart(4, "0");
+  for (const character of canonical) {
+    if (hidden(character)) {
+      let escape = "";
+      for (let unit = 0; unit < character.length; unit++) escape += "\\u" + character.charCodeAt(unit).toString(16).toUpperCase().padStart(4, "0");
       marks.push([text.length, text.length + escape.length]);
       text += escape;
-    } else text += canonical[i];
+    } else text += character;
   }
   return { text, marks };
 }
