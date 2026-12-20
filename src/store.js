@@ -14,7 +14,7 @@
  * - when both windows added turns, both are kept: this window's under the chat's name, the other's as a copy.
  */
 const { TEXTS } = require("./prompt.js");
-const { taskStart, modelOf } = require("./mcp-flow.js");
+const { taskStart, modelOf, recoverMcpCall, labelOfCall, WRAPPERS } = require("./mcp-flow.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -728,6 +728,14 @@ class ChatStore {
       for (let at = chat.messages.length - last - 1; at < reply.tool_calls.length; at++) {
         const call = reply.tool_calls[at];
         const name = call.function.name;
+        if (reply.meta?.mcp && WRAPPERS.includes(name)) {
+          // A reply that offered MCP's wrappers: recovered as the engine's settle and Resume recover them.
+          const recovered = recoverMcpCall(chat, call);
+          chat.messages.push({ role: "tool", tool_call_id: call.id, content: recovered.output,
+            meta: { name, label: labelOfCall(call), summary: recovered.summary, failed: true, interrupted: true,
+              ...(recovered.key ? { mcp: { key: recovered.key, state: recovered.state } } : {}) } });
+          continue;
+        }
         const changes = pending?.[at];
         const summary = changes ? "Recovered changes: " + name : "Interrupted: " + name;
         chat.messages.push({ role: "tool", tool_call_id: call.id,
