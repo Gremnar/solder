@@ -483,16 +483,32 @@ for (const [name, moves, kept, sent] of /** @type {[string, Function, boolean, R
   else assert.match(context, /** @type {RegExp} */ (sent), "a different selection starts on");
 });
 
-test("a selection in an editor that isn't a file's has a name too, so its chip turns off and stays off", async t => {
-  const { panel, last } = await open(t);
+test("an editor that isn't a file's, whose text never goes, shows no chip, and a selection turned off stays off through one", async t => {
+  const { panel, root, ask, submit, last } = await open(t);
   panel.attachments = [];
-  const doc = { uri: { scheme: "untitled", fsPath: "Untitled-1", toString: () => "untitled:Untitled-1" }, version: 1 };
-  api.window.activeTextEditor = { document: doc, selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 0, character: 4 } } };
+  panel.tools.shown = (/** @type {string} */ full) => path.basename(full);
+  const select = activeFile(root);
+  select(0, 0, 12);
   const ui = composer(panel);
   panel.postEditor();
-  assert.ok(last("editor").place);
+  await ui.type("check this");
+  assert.match(ui.chips(), /data-chip="selection"/);
   ui.toggle("selection");
-  assert.deepEqual(JSON.parse(JSON.stringify(ui.saved().chips)), { file: true, selection: false, place: last("editor").place });
+  for (const name of ["Untitled-1", "Untitled-2"]) {
+    const doc = { uri: { scheme: "untitled", fsPath: name, toString: () => "untitled:" + name }, version: 1, languageId: "plaintext", getText: () => "scratch words" };
+    api.window.activeTextEditor = { document: doc, selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 0, character: 4 } } };
+    panel.postEditor();
+    const { file, selection, place } = last("editor");
+    assert.deepEqual({ file, selection, place }, { file: "", selection: "", place: "" }, name);
+    assert.doesNotMatch(ui.chips(), /data-chip/, name);
+  }
+  select(0, 0, 12);
+  panel.postEditor();
+  const message = ui.click();
+  await submit(message);
+  assert.equal(ask.mock.callCount(), 1);
+  assert.equal(message.selection, false);
+  assert.doesNotMatch(ask.mock.calls[0].arguments[2].context, /let sum|scratch/);
 });
 
 // Add to chat takes the editor's selection, waits for the panel to have focus, and then tells the page.

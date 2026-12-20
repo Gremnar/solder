@@ -5592,7 +5592,9 @@ class SolderPanel {
     if (!this.view || this.view.visible === false) return;
     const editor = vscode.window.activeTextEditor;
     const file = editor && editor.document.uri.scheme === "file" ? vscode.workspace.asRelativePath(editor.document.uri, false) : "";
-    const selection = editor && !editor.selection.isEmpty
+    // A selection only in a file's editor: no other editor's text goes with a message (`selectionBlock`), so one shows no
+    // chip and is, to the page, the same as no editor.
+    const selection = editor && editor.document.uri.scheme === "file" && !editor.selection.isEmpty
       ? `${editor.selection.start.line + 1}–${editor.selection.end.line + (editor.selection.end.character === 0 ? 0 : 1)}` : "";
     const ekey = this.editorKey(editor);
     if (ekey === this._lastEditorKey) return;
@@ -5602,17 +5604,16 @@ class SolderPanel {
   }
 
   /**
-   * The selection's editor and exact range as an opaque name ("" with nothing selected): the webview keeps a selection
-   * chip turned off with it, and Add to chat names the selection it started on. A file is named as Windows reads it, one
-   * file whatever the case of its path (as this file's other path keys do).
+   * A file editor's selection as an opaque name, by the file as Windows reads it (one file whatever the case of its path,
+   * as this file's other path keys do) and the exact range; "" with nothing selected or in another editor. The webview
+   * keeps a selection chip turned off with it, and Add to chat names the selection it started on.
    * @param {vscode.TextEditor | undefined} editor
    */
   selectionPlace(editor) {
-    const uri = editor?.document.uri;
-    if (!editor || !uri || editor.selection.isEmpty) return "";
-    const where = uri.scheme === "file" ? path.resolve(uri.fsPath).toLowerCase() : String(uri);
+    if (!editor || editor.selection.isEmpty || editor.document.uri.scheme !== "file") return "";
     const { start, end } = editor.selection;
-    return crypto.createHash("sha256").update(JSON.stringify([where, start.line, start.character, end.line, end.character]))
+    return crypto.createHash("sha256").update(JSON.stringify([path.resolve(editor.document.uri.fsPath).toLowerCase(),
+      start.line, start.character, end.line, end.character]))
       .digest("hex").slice(0, 32);
   }
 

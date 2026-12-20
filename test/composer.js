@@ -64,6 +64,8 @@ function composer(panel, stored = {}) {
   return { input, posted, sync, flush, saved: () => saved, dispose() { alive = false; },
     /** A click on a chip above the box, as on its button. @param {string} chip */
     toggle(chip) { document.emit("click", { target: { closest: () => ({ dataset: { chip } }) } }); },
+    /** The chips above the box, as drawn. */
+    chips: () => document.getElementById("chips").innerHTML,
     async type(/** @type {string} */ text) { input.value = text; input.emit("input"); await flush(); },
     click() { document.getElementById("send").emit("click"); return posted.findLast(m => m.type === "send"); },
     async open(/** @type {string} */ id = "") {
