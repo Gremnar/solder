@@ -87,17 +87,20 @@ function inexact(value) {
  */
 function bounded(promise, signal, deadline) {
   return new Promise((resolve, reject) => {
+    /** @type {NodeJS.Timeout | undefined} */
+    let timer;
     const end = (/** @type {any} */ error, /** @type {any} */ value) => {
       clearTimeout(timer);
       signal.removeEventListener("abort", stop);
       if (error) reject(error); else resolve(value);
     };
     const stop = () => end(new McpError(TEXT.stopped));
-    const timer = setTimeout(() => end(new McpError(TEXT.timedOut)), Math.max(0, deadline - Date.now()));
+    // Heard whatever ends first: a wait already over still handles the promise it was given.
+    promise.then((value) => end(null, value), (error) => end(error));
     if (signal.aborted) return stop();
     if (Date.now() >= deadline) return end(new McpError(TEXT.timedOut));
+    timer = setTimeout(() => end(new McpError(TEXT.timedOut)), deadline - Date.now());
     signal.addEventListener("abort", stop, { once: true });
-    promise.then((value) => end(null, value), (error) => end(error));
   });
 }
 
@@ -259,7 +262,8 @@ function toResult(value) {
   const notes = [];
   const structured = value.structuredContent ?? null;
   // Structured content holding a number JSON can't keep exactly gives way to the text blocks: never a changed number.
-  const exactText = structured !== null && inexact(structured) && Array.isArray(value.content) && value.content.length > 0;
+  const exactText = structured !== null && inexact(structured) && Array.isArray(value.content)
+    && value.content.some((/** @type {any} */ b) => isObject(b) && b.type === "text" && typeof b.text === "string");
   if (structured !== null && !exactText) {
     if (typeof structured !== "object" || inexact(structured)) throw new McpError(TEXT.invalid);
     text = JSON.stringify(structured);
@@ -393,7 +397,9 @@ function createHttpTransport({ settings, token = () => undefined, lookup = looku
     const target = where.checkUrl(session.url, { allowHttp: allowLoopback === true });
     const signal = AbortSignal.any([op.signal, session.stop.signal]);
     op.sendGuard();
-    // The lookup is inside the operation's deadline and stops with it.
+    // The lookup is inside the operation's deadline and stops with it, and isn't started once either is over.
+    if (signal.aborted) throw new McpError(TEXT.stopped);
+    if (Date.now() >= op.deadline) throw new McpError(TEXT.timedOut);
     const peer = await bounded(where.resolve(target, where.listOrNone(allowedPublic), lookup), signal, op.deadline);
     op.sendGuard();
     if (Date.now() >= op.deadline) throw new McpError(TEXT.timedOut);

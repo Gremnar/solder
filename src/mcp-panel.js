@@ -89,6 +89,7 @@ function createMcp({ changed = () => {} } = {}) {
   /** Disconnect, or cancel a Connect under way. @param {string} id */
   function disconnect(id) {
     pending.get(id)?.stop.abort();
+    pending.delete(id); // the next Connect isn't held up by this one's unwinding
     manager.disconnect(id);
     tokens.delete(id);
   }
@@ -162,10 +163,17 @@ function createMcp({ changed = () => {} } = {}) {
       }
       if (server.auth === "bearer") {
         if (!current()) return cancelled();
-        const token = await vscode.window.showInputBox({ title: `Connect ${server.name}`, password: true, ignoreFocusOut: true,
-          prompt: "The bearer token for this MCP server. Solder keeps it in memory until you disconnect or close the window, and never saves it." });
-        if (!token?.trim()) return;
+        // Cancel (or a change that cancels this Connect) closes the box.
+        const box = new vscode.CancellationTokenSource();
+        const close = () => box.cancel();
+        stop.signal.addEventListener("abort", close, { once: true });
+        let token;
+        try {
+          token = await vscode.window.showInputBox({ title: `Connect ${server.name}`, password: true, ignoreFocusOut: true,
+            prompt: "The bearer token for this MCP server. Solder keeps it in memory until you disconnect or close the window, and never saves it." }, box.token);
+        } finally { stop.signal.removeEventListener("abort", close); box.dispose(); }
         if (!current()) return cancelled();
+        if (!token?.trim()) return;
         tokens.set(id, token.trim());
       }
       if (!current()) return cancelled();
@@ -179,7 +187,7 @@ function createMcp({ changed = () => {} } = {}) {
       note(/** @type {Error} */ (error).message, "bad");
     } finally {
       if (pending.get(id)?.stop === stop) pending.delete(id);
-      if (!ok) tokens.delete(id);
+      if (!ok && !pending.has(id)) tokens.delete(id); // not a token a newer Connect of this server typed
       changed();
     }
   }

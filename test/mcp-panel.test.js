@@ -27,7 +27,7 @@ let warningAnswer;
 const settings = new Map();
 /** @type {((event: any) => void)[]} */
 const listeners = [];
-/** What the next input box does. @type {(options: any) => Promise<string | undefined>} */
+/** What the next input box does. @type {(options: any, token?: any) => Promise<string | undefined>} */
 let inputBox = async () => undefined;
 const editor = /** @type {any} */ ({
   workspace: { isTrusted: true, textDocuments: [],
@@ -42,7 +42,12 @@ const editor = /** @type {any} */ ({
     }),
     onDidChangeConfiguration: (/** @type {any} */ listener) => { listeners.push(listener); return { dispose() {} }; } },
   window: { showInformationMessage() {}, showWarningMessage: async (/** @type {any[]} */ ...args) => { warnings.push(args); return warningAnswer; },
-    showInputBox: (/** @type {any} */ options) => inputBox(options) },
+    showInputBox: (/** @type {any} */ options, /** @type {any} */ token) => inputBox(options, token) },
+  CancellationTokenSource: class {
+    constructor() { /** @type {(() => void)[]} */ const heard = []; this.heard = heard; this.token = { onCancellationRequested: (/** @type {() => void} */ f) => { heard.push(f); return { dispose() {} }; } }; }
+    cancel() { for (const f of this.heard) f(); }
+    dispose() {}
+  },
   commands: { executeCommand: async () => {} }, env: {}, ConfigurationTarget: { Global: 1 },
   Uri: { file: (/** @type {string} */ fsPath) => ({ scheme: "file", fsPath }) },
 });
@@ -201,7 +206,8 @@ test("Connect: a server edited while its token box waits is cancelled, and nothi
   settings.set("solder.mcpServers", servers("Renamed", server.url));
   /** @type {(value: string) => void} */
   let answer = () => {};
-  const asked = new Promise((resolve) => { inputBox = () => { resolve(undefined); return new Promise((done) => { answer = done; }); }; });
+  // The box closes only when the Connect is cancelled (or answered).
+  const asked = new Promise((resolve) => { inputBox = (_options, token) => { resolve(undefined); return new Promise((done) => { answer = done; token.onCancellationRequested(() => done(undefined)); }); }; });
   const mcp = createMcp();
   /** @type {[string, string | undefined][]} */
   const notes = [];
@@ -210,8 +216,8 @@ test("Connect: a server edited while its token box waits is cancelled, and nothi
     await asked;
     assert.equal(mcp.status().servers[0].state, "connecting", "reserved before the token is asked");
     await editor.workspace.getConfiguration("solder").update("mcpServers", servers("Different", server.url + "2"));
-    answer("typed-token");
     await connecting;
+    answer("typed-token");
     assert.equal(server.requests.length, 0, "no discovery, no list, no token, to the old or the new address");
     assert.equal(mcp.status().servers[0].state, "disconnected");
     assert.deepEqual(notes, [["Connect cancelled.", undefined]]);

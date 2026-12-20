@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createManager } = require("../src/mcp.js");
-const { createHttpTransport, toResult, parseJson, TEXT } = require("../src/mcp-http.js");
+const { createHttpTransport, toResult, parseJson, bounded, TEXT } = require("../src/mcp-http.js");
 const { decodeWrapper } = require("../src/mcp-json.js");
 const flow = require("../src/mcp-flow.js");
 const { MCP } = require("../src/prompt.js");
@@ -241,6 +241,7 @@ test("a number JSON can't hold exactly is never shown changed: a result falls ba
   const big = "9007199254740993";
   assert.equal(toResult(parseJson(`{"structuredContent":{"id":${big}},"content":[{"type":"text","text":"{\\"id\\":${big}}"}]}`)).text, `{"id":${big}}`);
   assert.throws(() => toResult(parseJson(`{"structuredContent":{"id":${big}}}`)), { message: TEXT.invalid });
+  assert.throws(() => toResult(parseJson(`{"structuredContent":{"id":${big}},"content":[{"type":"image","data":"","mimeType":"image/png"}]}`)), { message: TEXT.invalid });
   assert.equal(toResult(parseJson(`{"structuredContent":{"id":9007199254740992,"ratio":0.5}}`)).text, `{"id":9007199254740992,"ratio":0.5}`);
   const { manager } = await connected({ handle: (message, res) => {
     if (message.method !== "tools/list") return false;
@@ -249,4 +250,10 @@ test("a number JSON can't hold exactly is never shown changed: a result falls ba
     return true;
   } });
   assert.deepEqual(manager.status().map((/** @type {any} */ s) => [s.tools, s.omitted]), [[["small"], 1]]);
+});
+
+test("a wait whose deadline has passed still handles the lookup it was given", async () => {
+  let heard = false;
+  await assert.rejects(bounded(/** @type {any} */ ({ then() { heard = true; } }), new AbortController().signal, Date.now() - 1), { message: TEXT.timedOut });
+  assert.ok(heard, "its failure has a handler");
 });
