@@ -2668,3 +2668,35 @@ test("Hardening: a bash or sh word holding \"=\" that isn't a flag is read as a 
   // Through a real folder it is remembered.
   assert.equal(plan("bash", ["run.sh", "sub/../a=b.txt"])?.repeatable, true);
 });
+
+test("Hardening: a bash or sh flag word that goes up a \"..\" is checked whole too, as a script may read the whole word as a path", t => {
+  const { root, tools, context } = fixture(t, { "run.sh": "", "data.txt": "", "sub/keep.txt": "" });
+  for (const name of ["bash", "sh"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "data.txt"), "outside");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  const word = "--x=sub/../data.txt";
+  // The value goes up through the real folder sub, or from the run folder, and nothing is named like the whole word's
+  // first part: remembered.
+  for (const [args, cwd] of /** @type {[string[], string?][]} */ ([[["run.sh", word]], [["run.sh", "--input=sub/./../data.txt"]], [["../run.sh", "--input=./../data.txt"], "sub"]])) {
+    assert.equal(plan("bash", args, cwd)?.repeatable, true, args.join(" "));
+  }
+  // A junction named like the flag, beside the real sub: a script that reads the whole word as a path (cat "$1") goes
+  // through it, and Git Bash follows it before it goes up, to the data.txt outside.
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "--x=sub"), "junction");
+  for (const program of ["bash", "sh"]) {
+    const found = plan(program, ["run.sh", word]);
+    assert.ok(found, program);
+    assert.equal(found.repeatable, false, program);
+  }
+  fs.rmSync(path.join(root, "--x=sub"), { recursive: true });
+  // So does a file of that name, or a Windows shortcut Git Bash could follow by it.
+  for (const name of ["--x=sub", "--x=sub.lnk"]) {
+    fs.writeFileSync(path.join(root, name), "");
+    assert.equal(plan("bash", ["run.sh", word])?.repeatable, false, name);
+    fs.rmSync(path.join(root, name));
+  }
+  assert.equal(plan("bash", ["run.sh", word])?.repeatable, true, "back as it was");
+});

@@ -940,20 +940,26 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // folder it names before its last ".." is a real one: no link or junction, which Git Bash would follow first, and
     // there, as Git Bash may find by a name what Solder doesn't (a Windows shortcut, a program with ".exe" added). They
     // are looked at whenever the command is planned, the last time just before it starts, so a folder that becomes a
-    // junction asks again. A flag's value is checked as the word it is: Solder reads `--input=../x` as a flag with the
-    // value ../x, never as a path through a folder named "--input=..".
+    // junction asks again. A flag's value is checked as the word it is, `--input=../x` going up from the run folder; and
+    // the whole word too, as a script may read it as a path: a junction named "--x=sub" beside a real sub would lead
+    // `--x=sub/../x` elsewhere. A flag word's first name that isn't there leads nowhere, unless a Windows shortcut of
+    // that name could, so `--input=./../x` is still remembered.
     const straight = (/** @type {string} */ word) => {
-      if (/^-[^=]*=/.test(word)) word = word.slice(word.indexOf("=") + 1);
+      const value = /^-[^=]*=/.test(word) ? word.indexOf("=") + 1 : 0;
+      return climbsReal(word, value > 0) && (!value || climbsReal(word.slice(value), false));
+    };
+    const climbsReal = (/** @type {string} */ word, /** @type {boolean} */ flag) => {
       if (!climbs(word)) return true;
       if (ABSOLUTE.test(word) || /^[\\/]|:/.test(word)) return false;
       const parts = word.split(/[\\/]/);
       let at = run;
       try {
-        for (const part of parts.slice(0, parts.lastIndexOf(".."))) {
+        for (const [index, part] of parts.slice(0, parts.lastIndexOf("..")).entries()) {
           if (part === "..") at = path.dirname(at);
           else if (part && part !== ".") {
             at = path.join(at, part);
-            const stat = fs.lstatSync(at);
+            const stat = fs.lstatSync(at, { throwIfNoEntry: !(flag && index === 0) });
+            if (!stat) return !fs.lstatSync(at + ".lnk", { throwIfNoEntry: false });
             if (stat.isSymbolicLink() || !stat.isDirectory() || path.relative(at, fs.realpathSync.native(at))) return false;
           }
         }
