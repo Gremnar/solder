@@ -47,8 +47,10 @@ const SHELL = /^(?:bash|sh)$/;
  * Which of a remembered PowerShell, bash or sh command's words the tool reads as a pattern before it opens a file, so
  * it could lead to another file than the one stamped. PowerShell reads -File's path as a wildcard pattern, and a script
  * may hand its arguments to -Path, which does too: with a1.ps1 beside it, `-File a[1].ps1` runs a1.ps1 ("*" and "?" are
- * no part of a saved file's name already, and a "]" with no "[" before it is part of the name). -Path reads a "~" at
- * the start as the home folder, so a word, or a flag's value, that starts with one asks.
+ * no part of a saved file's name already, and a "]" with no "[" before it is part of the name). Both drop a backtick
+ * that comes before a backtick, "[" or "]", so -File a`]b.ps1 runs a]b.ps1 and a``b.ps1 runs a`b.ps1: no saved name
+ * needs one, so a word holding a backtick asks. -Path reads a "~" at the start as the home folder, so a word, or a
+ * flag's value, that starts with one asks.
  *
  * Node.js hands bash.exe or sh.exe a word with a space, a tab or a double quote quoted whole, which Git Bash's runtime
  * takes as written. Any other word it reads as a pattern when it holds one of `?*['(){}` or starts with "~": it expands
@@ -58,7 +60,7 @@ const SHELL = /^(?:bash|sh)$/;
  * words in check, which nothing stamps, not the saved file @check.
  */
 const PATTERNED = {
-  powershell: (/** @type {string} */ word) => /\[|^(?:-[^=]*=)?~/.test(word),
+  powershell: (/** @type {string} */ word) => /[[`]|^(?:-[^=]*=)?~/.test(word),
   shell: (/** @type {string} */ word) => word !== "" && !/[ \t"]/.test(word)
     && (/[[*?{']|^[~@]/.test(word) || (word.includes("\\") && /[()}]/.test(word))),
 };

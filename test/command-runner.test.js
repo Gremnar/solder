@@ -1635,12 +1635,13 @@ test("Hardening: a PowerShell, bash or sh word the tool reads as a pattern asks,
     assert.equal(found.repeatable, false, program + " " + args.join(" "));
   }
   // Node.js and Python hand a script its words as they are, and PowerShell's wildcards are only "*", "?" and brackets.
-  // A "~" after the start, and a backtick, mean nothing to Git Bash's runtime.
+  // A "~" after the start, and a backtick, mean nothing to Git Bash's runtime. (A PowerShell word with a backtick asks:
+  // PowerShell drops one before a backtick or a bracket, and no saved name needs one.)
   /** @type {[string, string[]][]} */
   const repeats = [
     ["node", ["verify.cjs", "data[1].txt"]], ["python", ["check.py", "b{1}.txt"]], ["bash", ["run.sh", "data.txt"]],
     ["pwsh", ["-File", "build.ps1", "-Path", "p(1).txt"]], ["powershell", ["-File", "build.ps1", "-Name", "q'1'.txt"]],
-    ["bash", ["run.sh", "s~1.txt"]], ["sh", ["run.sh", "d`x.txt"]], ["powershell", ["-File", "build.ps1", "-Path", "d`x.txt"]],
+    ["bash", ["run.sh", "s~1.txt"]], ["sh", ["run.sh", "d`x.txt"]],
   ];
   for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
 });
@@ -2622,4 +2623,28 @@ test("Hardening: a named project's folder written in another case is read once, 
     assert.notEqual(now, last, name);
     last = now;
   }
+});
+
+test("Hardening: a PowerShell word that holds a backtick asks, as PowerShell drops one before a backtick, \"[\" or \"]\"", t => {
+  const { tools, context } = fixture(t, {
+    "a``b.ps1": "", "a`]b.ps1": "", "a`b.ps1": "", "job.ps1": "", "verify.cjs": "", "p`]q.txt": "", "p``q.txt": "", "p`q.txt": "", "p]q.txt": "",
+  });
+  for (const name of ["powershell", "pwsh"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // -File reads a``b.ps1 as a`b.ps1 and a`]b.ps1 as a]b.ps1, and -Path reads p`]q.txt as p]q.txt and p``q.txt as
+  // p`q.txt: once the model writes that file, a remembered command would run or read it in place of the stamped one.
+  // No saved name needs a backtick, so any word holding one asks: the script, an argument or a flag's value.
+  for (const program of ["powershell", "pwsh"]) {
+    for (const args of [
+      ["-NoProfile", "-File", "a``b.ps1"], ["-File", "a`]b.ps1"], ["-File", "a`b.ps1"], ["-File", "job.ps1", "-Path", "p`]q.txt"],
+      ["-File", "job.ps1", "p``q.txt"], ["-File", "job.ps1", "-Path", "p`q.txt"], ["-File", "job.ps1", "--path=p`q.txt"],
+    ]) {
+      const found = plan(program, args);
+      assert.ok(found, program + " " + args.join(" "));
+      assert.equal(found.repeatable, false, program + " " + args.join(" "));
+    }
+  }
+  // Without one, a "]" alone is part of the name, as before; and Node.js reads a backtick as written.
+  assert.equal(plan("powershell", ["-File", "job.ps1", "-Path", "p]q.txt"])?.repeatable, true);
+  assert.equal(plan("node", ["verify.cjs", "p`q.txt"])?.repeatable, true);
 });
