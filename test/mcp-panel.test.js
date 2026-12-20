@@ -1,0 +1,142 @@
+// @ts-check
+"use strict";
+/**
+ * MCP stage 1 in the panel (plan B1, B3.1): the manager it makes has an empty registry, so every hook answers "not
+ * offered" or refuses; an MCP card is decided only through MCP's own branch, from that card, in its own chat, on
+ * screen, and its ticket never reaches the webview; Edit and Delete ask first when they'd take out an MCP call whose
+ * outcome is unknown or that reported an error.
+ */
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const Module = /** @type {any} */ (require("node:module"));
+const { MCP } = require("../src/prompt.js");
+const { decodeWrapper } = require("../src/mcp-json.js");
+
+/** @type {any[][]} */
+const warnings = [];
+/** @type {any} */
+let warningAnswer;
+const editor = /** @type {any} */ ({
+  workspace: { isTrusted: true, textDocuments: [], getConfiguration: () => ({ get: (/** @type {any} */ _, /** @type {any} */ d) => d, inspect: () => ({}) }) },
+  window: { showInformationMessage() {}, showWarningMessage: async (/** @type {any[]} */ ...args) => { warnings.push(args); return warningAnswer; } },
+  commands: { executeCommand: async () => {} }, env: {},
+  Uri: { file: (/** @type {string} */ fsPath) => ({ scheme: "file", fsPath }) },
+});
+const original = Module._load;
+Module._load = function (/** @type {string} */ name, /** @type {any[]} */ ...rest) {
+  return name === "vscode" ? editor : original.call(this, name, ...rest);
+};
+/** @type {any} */
+let loaded;
+try { loaded = { ...require("../src/panel.js"), ...require("../src/store.js"), ...require("../src/mcp.js") }; }
+finally { Module._load = original; }
+const { SolderPanel, ChatStore, createManager } = loaded;
+
+const SOURCES = path.join(__dirname, "..", "src");
+
+test("panel: its manager has an empty registry, and nothing else can add a transport", () => {
+  const panelSource = fs.readFileSync(path.join(SOURCES, "panel.js"), "utf8");
+  assert.equal(panelSource.split("createManager(").length - 1, 1);
+  assert.match(panelSource, /this\.mcp = createManager\(\);/);
+  for (const file of fs.readdirSync(SOURCES).filter((f) => f.endsWith(".js"))) {
+    const text = fs.readFileSync(path.join(SOURCES, file), "utf8");
+    if (file !== "mcp.js") assert.equal(/transports\s*:/.test(text), false, file + " hands the manager a transport");
+    if (file !== "mcp.js" && file !== "panel.js") assert.equal(text.includes("createManager"), false, file);
+  }
+  // The offer is only added while a transport is registered.
+  assert.match(panelSource, /\.\.\.\(this\.mcp\?\.capable\(\) \? \{ mcpOffered:/);
+});
+
+test("panel: with the empty registry every MCP hook answers not offered or refuses", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-mcp-panel-"));
+  const panel = Object.assign(Object.create(SolderPanel.prototype), { mcp: createManager(), store: new ChatStore(dir), settings: () => ({ model: "model-a" }) });
+  const hooks = panel.mcpHooks();
+  assert.equal(panel.mcp.capable(), false);
+  assert.equal(panel.mcp.offered({ eligible: true }), 0);
+  assert.deepEqual(hooks.secrets(), []);
+  assert.deepEqual(hooks.tools({}), { output: MCP.unavailable, summary: "MCP · list tools · unavailable", failed: true });
+  const decoded = decodeWrapper("mcp_call", "{\"server\":\"s\",\"name\":\"t\",\"arguments\":{}}", {});
+  assert.deepEqual(hooks.prepare({ chatId: "c1", callId: "x", decoded, conditions: {} }), { refusal: MCP.unavailable });
+  assert.equal(hooks.withdraw("all", "stopped"), 0);
+  assert.equal(hooks.atContext({ id: "c1" }, "0".repeat(64)), false);
+  assert.match(hooks.context({ messages: [] }).hash, /^[0-9a-f]{64}$/);
+  // A panel made without one (as some tests make it) still answers.
+  const bare = Object.create(SolderPanel.prototype).mcpHooks();
+  assert.deepEqual(bare.secrets(), []);
+  assert.equal(bare.withdraw("all", "stopped"), 0);
+  assert.equal(fs.readdirSync(dir).includes("mcp"), false, "no MCP folder");
+});
+
+/** A panel with one run whose MCP card waits. @param {string} onScreen the chat on screen */
+function withCard(onScreen = "c1") {
+  /** @type {any[]} */
+  const decided = [];
+  let generic = 0;
+  const run = { id: "c1", interactive: true, chat: { id: "c1", title: "Example" }, approvals: [], live: "", engine: { decide: () => { generic++; } } };
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    chat: { id: onScreen, title: "Example", messages: [] },
+    runs: { get: (/** @type {string} */ id) => (id === "c1" ? run : null), ids: () => ["c1"] },
+    mcp: { decide: (/** @type {any[]} */ ...args) => { decided.push(args); return true; } },
+    log: { event() {} }, post() {}, postLive() {}, notifyAway() {}, updateStatusBar() {}, _itemsGen: 0, editing: new Set(),
+    view: { visible: true },
+  });
+  panel.onEvent({ type: "approval", kind: "mcp", chat: "c1", id: "card1", ticket: "secret-ticket", name: "mcp_call", label: "MCP · t on s", server: "s", tool: "t", display: "{}", marks: [] }, run);
+  return { panel, run, decided, generic: () => generic };
+}
+
+test("panel: an MCP card's ticket stays in the extension host; the webview's copy has only the card's ID", () => {
+  const { run } = withCard();
+  assert.equal(run.approvals.length, 1);
+  assert.equal("ticket" in run.approvals[0], false);
+  assert.equal(JSON.stringify(run.approvals).includes("secret-ticket"), false);
+  assert.equal(run.mcpTickets.get("card1"), "secret-ticket");
+});
+
+test("panel: Run once and Skip go through MCP's own branch, from that card, in its own chat, on screen", async () => {
+  const on = withCard();
+  await on.panel.onMessage({ type: "decide", id: "card1", chatId: "c1", decision: "allow" });
+  assert.deepEqual(on.decided, [["secret-ticket", "run", { cardId: "card1", chatOnScreen: true }]]);
+  assert.equal(on.generic(), 0, "never the generic decide");
+  await on.panel.onMessage({ type: "decide", id: "card1", chatId: "c1", decision: "decline" });
+  assert.deepEqual(on.decided[1], ["secret-ticket", "skip", { cardId: "card1", chatOnScreen: true }]);
+  await on.panel.onMessage({ type: "decide", id: "card1", chatId: "c1", decision: "always" });
+  await on.panel.onMessage({ type: "decide", id: "other", chatId: "c1", decision: "allow" });
+  assert.equal(on.decided.length, 2, "an answer that isn't Run once or Skip, or another card, does nothing");
+  assert.equal(on.generic(), 0);
+
+  const away = withCard("c2");
+  await away.panel.onMessage({ type: "decide", id: "card1", chatId: "c1", decision: "allow" });
+  assert.deepEqual(away.decided, [["secret-ticket", "run", { cardId: "card1", chatOnScreen: false }]], "the manager ignores a click off screen");
+
+  const done = withCard();
+  done.panel.onEvent({ type: "approval-done", chat: "c1", id: "card1", decision: "run" }, done.run);
+  assert.equal(done.run.mcpTickets.has("card1"), false);
+});
+
+/** A chat whose first task holds an MCP call in `state`. @param {string} state */
+function chatWithMcp(state) {
+  return { id: "c1", title: "Example", titleSource: "user", messages: [
+    { role: "user", content: "Look it up.", meta: { typed: "Look it up." } },
+    { role: "assistant", content: "", tool_calls: [{ id: "m1", type: "function", function: { name: "mcp_call", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "m1", content: "…", meta: { name: "mcp_call", mcp: { key: "k", state } } },
+    { role: "assistant", content: "Done." },
+  ] };
+}
+
+test("panel: Edit and Delete ask first when they'd take out an MCP call whose outcome is unknown or that reported an error", async () => {
+  for (const [state, asks] of [["possibly", true], ["error", true], ["withheld", true], ["done", false], ["unsent", false]]) {
+    warnings.length = 0;
+    warningAnswer = undefined;
+    const chat = chatWithMcp(String(state));
+    const before = JSON.stringify(chat);
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { chat, isChatBusy: () => false, editing: new Set() });
+    await panel.changeMessage(false, 0);
+    assert.equal(JSON.stringify(chat), before, String(state));
+    const asked = warnings.some((w) => w[0] === "This removes an MCP call whose outcome is unknown or that reported an error. The server may have acted, and the chat will no longer show it. Remove anyway?");
+    assert.equal(asked, asks, String(state));
+    if (asks) assert.deepEqual(warnings[0].slice(1), [{ modal: true }, "Remove"]);
+  }
+});

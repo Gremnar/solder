@@ -30,7 +30,9 @@ const { testPlan, trustedRuntime, executeTests, TestPermissions } = require("./t
 // Called through the module object at each use, never destructured, so one module stays the single source of plans.
 const commandRunner = require("./command-runner.js");
 const { TESTS, RUN, systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
-const { ChatStore, adoptChats } = require("./store.js");
+const { ChatStore, adoptChats, approvedContextOf } = require("./store.js");
+const { createManager } = require("./mcp.js");
+const { riskyRemoval } = require("./mcp-flow.js");
 const { KnowledgeUI, warning: knowledgeWarning } = require("./knowledge-ui.js");
 const { KnowledgeError } = require("./knowledge.js");
 const { KnowledgeSend } = require("./knowledge-send.js");
@@ -198,7 +200,13 @@ class SolderPanel {
     this.tools = new WorkspaceTools(context);
     // Chats live in the global storage, each with its home folder: a window shows its folders' chats.
     this.store = new ChatStore(context.globalStorageUri.fsPath, { homes: () => this.tools.roots(),
-      homeOf: (/** @type {any} */ chat) => (chat.folder && path.isAbsolute(chat.folder) && this.tools.rootOf(chat.folder)) || this.tools.root() });
+      homeOf: (/** @type {any} */ chat) => (chat.folder && path.isAbsolute(chat.folder) && this.tools.rootOf(chat.folder)) || this.tools.root(),
+      settings: () => this.settings() });
+    /**
+     * MCP (plan B1): a manager with a registry of transports. Stage 1 registers none, so nothing is offered, no profile
+     * is read or created and no wrapper is dispatched. No setting, variable or command adds one.
+     */
+    this.mcp = createManager();
     this.store.pinnedIds = () => [this.chat?.id, ...this.runs.ids()].filter(Boolean);
     if (context.storageUri) {
       try { adoptChats(context.storageUri.fsPath, this.store, this.tools.root()); } catch { /* the old ones stay where they were */ }
@@ -460,6 +468,7 @@ class SolderPanel {
         this.settingsScreen.close();
         this.setup.dispose();
         this.tools.dispose();
+        this.mcp?.dispose();
       },
     });
     this.updateStatusBar();
@@ -628,10 +637,33 @@ class SolderPanel {
     return run?.note && !request.worker ? run.note.reply(client, guarded) : client.reply(guarded);
   }
 
+  /**
+   * What the engine's MCP path uses (plan B3.10): the manager, and the store's approved-context write and check. Every
+   * hook answers "not offered" or refuses while the registry is empty.
+   */
+  mcpHooks() {
+    return {
+      secrets: () => this.mcp?.secrets() ?? [],
+      tools: (/** @type {any} */ args) => this.mcp.tools(args),
+      prepare: (/** @type {any} */ request) => this.mcp.prepare(request),
+      execute: (/** @type {string} */ ticketId, /** @type {any} */ owner) => this.mcp.execute(ticketId, owner),
+      withdraw: (/** @type {any} */ filter, /** @type {string} */ reason) => this.mcp?.withdraw(filter, reason) ?? 0,
+      context: (/** @type {any} */ chat) => approvedContextOf(chat, this.settings()),
+      atContext: (/** @type {any} */ chat, /** @type {string} */ hash) => this.store.atContext(chat.id, hash),
+      saveExpecting: (/** @type {any} */ chat, /** @type {any} */ expected) => this.store.saveExpecting(chat, expected),
+    };
+  }
+
+  /** Whether this window may offer MCP at all: a trusted, local Windows window. */
+  mcpWindowEligible() {
+    return vscode.workspace.isTrusted === true && !vscode.env.remoteName && process.platform === "win32";
+  }
+
   /** Build an isolated `Engine` instance bound to `run`'s scoped host and event handler. @param {any} run */
   createEngine(run) {
     return new Engine({
-      client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
+      // The endpoint in settings, for MCP's ownership guard (the gateway an approved call's reply came from).
+      client: { reply: (/** @type {any} */ request) => this.replyFor(run, request), get endpoint() { return String(solderSettings().get("endpoint", "") || ""); } },
       host: this.host(run),
       settings: () => ({ ...this.settings(), testRunner: !!this.testsOffered(run), runEnabled: this.commandsOffered(run) }),
       onEvent: (event) => this.onEvent(event, run),
@@ -1117,6 +1149,8 @@ class SolderPanel {
           && !!this.subagents.threads.match(ctx, args.resume, null);
       },
       isRemoved: (/** @type {string} */ id) => this.store.removed.has(id),
+      // MCP's hooks: reached only on the MCP path, which nothing opens while the registry is empty.
+      mcp: this.mcpHooks(),
       updateTitle: async (/** @type {string} */ id, /** @type {(chat: any, current: () => boolean) => Promise<void>} */ apply) => {
         // A title checkpoint would invalidate the disk check on the next frame.
         // Keep it outside the whole inspection, including cooldowns and retries.
@@ -1857,6 +1891,11 @@ class SolderPanel {
     const message = chat.messages[index];
     if (!message || message.role !== "user" || message.meta?.resume) return;
     if (chat.compaction && index < chat.compaction.through) { vscode.window.showInformationMessage("This message has been summarised, so it can't be changed."); return; }
+    // An MCP call whose outcome is unknown or that reported an error would go with these turns: asked first.
+    if (riskyRemoval(chat, index, edit)) {
+      const remove = "Remove";
+      if ((await vscode.window.showWarningMessage("This removes an MCP call whose outcome is unknown or that reported an error. The server may have acted, and the chat will no longer show it. Remove anyway?", { modal: true }, remove)) !== remove) return;
+    }
     const later = laterMessages(chat, index);
     const ask = !edit ? "Delete this message and its reply? Files Solder changed stay as they are."
       : later ? `Edit this message? The ${later === 1 ? "message" : `${later} messages`} after it, and ${later === 1 ? "its reply" : "their replies"}, are removed too. Files Solder changed stay as they are.` : "";
@@ -2985,7 +3024,9 @@ class SolderPanel {
       hasDocs: this.tools.docsFolders().length > 0, hasGit: this.tools.hasGit(),
       // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
       assistTwinOf: (/** @type {string} */ model) => laneOf(model, lanes) === "tool" ? this.laneTarget(model, "assist", lanes) : "",
-      promptCaching, cacheDiscount };
+      promptCaching, cacheDiscount,
+      // MCP's offer, only while a transport is registered (never in stage 1): absent, the engine offers nothing.
+      ...(this.mcp?.capable() ? { mcpOffered: () => this.mcp.offered({ eligible: this.mcpWindowEligible() }) } : {}) };
   }
 
   /** Load persisted cache-discount verdict for the currently configured gateway (resetting if gateway changed). */
@@ -3200,7 +3241,12 @@ class SolderPanel {
       case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
-        active.approvals.push(event);
+        if (event.kind === "mcp") {
+          // An MCP card's ticket stays in the extension host: the webview gets only the card's own random ID.
+          (active.mcpTickets ??= new Map()).set(event.id, event.ticket);
+          const { ticket: _ticket, ...card } = event;
+          active.approvals.push(card);
+        } else active.approvals.push(event);
         if (interactive) {
           if (!isViewed) {
             // You're reading or working in another chat: a banner there, and a notification (the task waits for you).
@@ -3213,7 +3259,7 @@ class SolderPanel {
           }
         }
         break;
-      case "approval-done": active.approvals = active.approvals.filter((/** @type {any} */ a) => a.id !== event.id); break;
+      case "approval-done": active.approvals = active.approvals.filter((/** @type {any} */ a) => a.id !== event.id); active.mcpTickets?.delete(event.id); break;
       case "usage":
         active.answerTokens = event.answer;
         this.lastAnswers.set(active.id, event.answer);
@@ -3693,6 +3739,15 @@ class SolderPanel {
       case "decide": {
         const run = this.targetRun(message);
         const asked = run?.approvals?.find((/** @type {any} */ a) => a.id === message.id);
+        if (asked?.kind === "mcp") {
+          // MCP's own branch, never the generic decide: Run once or Skip from that card, in its own chat, on screen.
+          const ticket = run.mcpTickets?.get(message.id);
+          const choice = message.decision === "allow" ? "run" : message.decision === "decline" ? "skip" : "";
+          if (ticket && choice) {
+            this.mcp?.decide(ticket, choice, { cardId: message.id, chatOnScreen: message.chatId === run.id && this.chat?.id === run.id && this.view?.visible !== false });
+          }
+          return;
+        }
         if (asked?.name === "run_tests" || asked?.name === "run") {
           // Answered only from the card in its own chat, on screen. Remember applies only where the card offered it.
           if (message.chatId !== run.id || this.chat?.id !== run.id || !["allow", "decline"].includes(message.decision)) return;
@@ -4228,7 +4283,11 @@ class SolderPanel {
    * then. @param {string} id @param {string} title @param {{revision?: string, seen?: string, unreadable?: boolean}} how
    */
   removeChat(id, title, how) {
-    try { return this.store.remove(id, how); }
+    try {
+      const removed = this.store.remove(id, how);
+      if (removed === true) this.mcp?.withdraw({ chatId: id }, "stopped"); // its MCP approvals go with it
+      return removed;
+    }
     catch (error) {
       const code = /** @type {any} */ (error)?.code;
       vscode.window.showWarningMessage(`Solder couldn't delete the chat "${title || "Untitled"}"${code ? ` (${code})` : ""}. Try again in a moment.`);
