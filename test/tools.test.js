@@ -1152,3 +1152,38 @@ test("resolve reads Windows' namespace prefixes in a link's target: NT network p
   assert.equal(calls.mock.callCount(), 0, "refused before anything follows a link");
   for (const name of ["long-local", "nt-local", "volume"]) assert.equal(tools.resolve(name + "/x.txt").inside, true, name);
 });
+
+test("Hardening: Python's start-up modules ask under the names Python imports them by; every .pth, and a ._pth, asks", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-pth-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // What Python 3.14 imports as sitecustomize or usercustomize when it starts, from any folder on its path: a file with
+    // an ending it imports, a sourceless .pyc, a cached .pyc in __pycache__ (which runs in place of the source beside it),
+    // a package folder. A .pth file's import lines run in a site folder, which a virtual environment's own folder is
+    // whatever its name, so a model checkpoint's .pth asks too; an embedded Python reads a ._pth beside it as its path.
+    for (const given of ["sitecustomize.py", "sitecustomize.pyw", "sitecustomize.pyc", "sitecustomize.pyd", "sitecustomize.cp314-win_amd64.pyd",
+      "__pycache__/sitecustomize.cpython-314.pyc", "__pycache__/usercustomize.cpython-314.opt-1.pyc", "sitecustomize/__init__.py",
+      "sitecustomize/other.py", "usercustomize.py", "lib/USERCUSTOMIZE.PYW", "sitecustomize", "model/checkpoint.pth", "python314._pth",
+      "embed/python._pth", "x._PTH", "x._pth::$DATA"]) {
+      assert.match(String(ask("write_file", { path: given })), /where a change can make programs run/, given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "sitecustomize.py" })), /sitecustomize\.py, where/);
+    assert.match(String(ask("move_item", { from: "src/pkg", to: "usercustomize" })), /usercustomize, where/);
+    assert.equal(runsPrograms(path.join(ws, "python._pth")), "python._pth");
+    // Names Python never imports those modules by: another ending, or a folder whose name isn't the module's.
+    for (const given of ["sitecustomize.md", "sitecustomize.txt", "sitecustomize.py.md", "usercustomize.notes/doc.txt", "sitecustomize.notes/doc.py",
+      "docs/sitecustomize.html", "usercustomize.py.bak", "pth._txt"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+    assert.equal(ask("move_item", { from: "src/a.txt", to: "notes/sitecustomize.md" }), null);
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});

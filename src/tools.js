@@ -3893,11 +3893,14 @@ function runsPrograms(full) {
   if (parts[parts.length - 2] === "obj" && OBJ_IMPORT.test(last)) return last;
   // npm puts node_modules\.bin first on its script lines' search path: a node.cmd there runs in place of node.
   if (parts.some((part, at) => part === ".bin" && parts[at - 1] === "node_modules")) return path.join("node_modules", ".bin");
-  // Python runs a .pth file's import lines, and imports sitecustomize and usercustomize, when it starts: a virtual
-  // environment's start-up files run before any script its Python is given.
-  const startup = parts.find((part) => /^(?:site|user)customize(?:\.|$)/.test(part));
+  // Python imports sitecustomize and usercustomize when it starts, before any script it is given, from any folder on
+  // its path: as a package folder of that name, or a file of that name with an ending it imports (.py, .pyw, .pyc,
+  // .pyd, an extension's tagged .pyd, a cached .cpython-314.pyc), never as sitecustomize.md or from a folder
+  // usercustomize.notes. It runs a .pth file's import lines in a site folder, which a virtual environment's own folder
+  // is, whatever its name, so every .pth asks; and an embedded Python reads a ._pth beside it as its whole path.
+  const startup = parts.find((part) => /^(?:site|user)customize(?:(?:\.[^.]+)*\.(?:py[wcd]?|so))?$/.test(part));
   if (startup) return startup;
-  if (last.endsWith(".pth")) return last;
+  if (last.endsWith(".pth") || last.endsWith("._pth")) return last;
   // A workspace file (name.code-workspace) holds the same settings and tasks as .vscode does.
   return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || PROGRAM_NAMES.test(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
 }
