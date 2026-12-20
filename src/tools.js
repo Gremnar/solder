@@ -3882,28 +3882,25 @@ function programRisk(full) {
 }
 
 /**
- * What a folder moved or copied from `from` to `to` would bring to its new place that asks there, or "": its own
- * entries, each under its new parent's name, such as a .bin moved in a folder now named node_modules (written there,
- * it would have asked), or a .props in one now named obj. A move renames only the folder it moves, so deeper names
- * keep the parents they had. One listing of the folder's own entries; one that can't be listed is left alone.
- * @param {string} from @param {string} to
+ * What a folder moved or copied from `from` to `to` would bring into being there that asks, or "". Only two names ask
+ * by their parent's name, which a move can give them: a .bin in a folder now named node_modules, and a .props or
+ * .targets in one now named obj. Every other name that asks does so wherever it's written, and a destination with such
+ * a name asks by its own path. A move renames only the folder it moves, so only its own entries can change meaning, and
+ * any other move looks at nothing. A folder that can't be looked at asks. @param {string} from @param {string} to
  */
 function movedEntries(from, to) {
+  const into = nameParts(to).pop();
+  if (into !== "node_modules" && into !== "obj") return "";
   /** @type {fs.Dir | undefined} */
   let dir;
   try {
-    if (!fs.statSync(from).isDirectory()) return "";
+    if (!fs.statSync(from, { throwIfNoEntry: false })?.isDirectory()) return "";
+    if (into === "node_modules") return fs.statSync(path.join(from, ".bin"), { throwIfNoEntry: false }) ? path.join("node_modules", ".bin") : "";
     dir = fs.opendirSync(from);
-    const places = [...new Set([to, realPath(to)])];
-    for (let entry; (entry = dir.readSync());) {
-      for (const place of places) {
-        const found = runsPrograms(path.join(place, entry.name));
-        if (found) return found;
-      }
-    }
+    for (let entry; (entry = dir.readSync());) if (OBJ_IMPORT.test(entry.name.toLowerCase())) return entry.name;
     return "";
   } catch {
-    return "";
+    return into;
   } finally {
     try { dir?.closeSync(); } catch { /* Closed already. */ }
   }

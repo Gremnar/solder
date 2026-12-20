@@ -1188,36 +1188,42 @@ test("Hardening: Python's start-up modules ask under the names Python imports th
   }
 });
 
-test("Hardening: moving or copying a folder asks when one of its entries would become a name that asks there, such as a .bin in a folder now named node_modules", () => {
+test("Hardening: moving or copying a folder asks only when it would bring a .bin into being in a folder named node_modules, or an import in one named obj; no other move lists anything", t => {
   const { WorkspaceTools } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-move-"));
-  try {
-    const ws = path.join(top, "ws");
-    for (const [name, text] of Object.entries({ "staging/.bin/node.cmd": "@echo other", "staging/keep.txt": "", "Upper/.BIN/x.cmd": "",
-      "plain/notes.txt": "", "props/x.targets": "<Project />", "deep/sub/.bin/x.cmd": "", "app/App.csproj": "<Project />", "lib/node_modules/pkg/index.js": "" })) {
-      fs.mkdirSync(path.dirname(path.join(ws, name)), { recursive: true });
-      fs.writeFileSync(path.join(ws, name), text);
-    }
-    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
-    tools.roots = () => [ws];
-    tools.docsFolders = () => [];
-    const ask = (/** @type {any} */ args) => tools.needsApproval("move_item", args);
-    // Writing staging\.bin\node.cmd asks nothing, as .bin isn't in a node_modules there; moving staging to node_modules
-    // makes it node_modules\.bin\node.cmd, which npm runs in place of node. A move only renames the folder it moves,
-    // so its own entries are the ones that can come to sit under a new name: an obj import in a folder now named obj too.
-    for (const [args, what] of /** @type {[any, RegExp][]} */ ([
-      [{ from: "staging", to: "node_modules" }, /node_modules.\.bin, where/], [{ from: "staging", to: "app/node_modules" }, /\.bin, where/],
-      [{ from: "staging", to: "NODE_MODULES." }, /\.bin, where/], [{ from: "Upper", to: "node_modules2/../node_modules" }, /\.bin, where/],
-      [{ from: "staging", to: "node_modules", copy: true }, /\.bin, where/], [{ from: "props", to: "app/obj" }, /x\.targets, where/],
-    ])) assert.match(String(ask(args)), what, JSON.stringify(args));
-    // A folder with no such entry goes ahead, as does one moved into an existing node_modules (its .bin is then a level
-    // further down, not npm's), or one whose .bin lies deeper.
-    for (const args of [{ from: "plain", to: "node_modules2" }, { from: "staging", to: "node_modules/" }, { from: "staging", to: "lib/node_modules" },
-      { from: "deep", to: "node_modules2" },
-      { from: "staging", to: "tools" }, { from: "staging/keep.txt", to: "node_modules2" }]) {
-      assert.equal(ask(args), null, JSON.stringify(args));
-    }
-  } finally {
-    fs.rmSync(top, { recursive: true, force: true });
+  t.after(() => fs.rmSync(top, { recursive: true, force: true }));
+  const ws = path.join(top, "ws");
+  for (const [name, text] of Object.entries({ "staging/.bin/node.cmd": "@echo other", "Upper/.BIN/x.cmd": "", "props/x.targets": "<Project />",
+    "locked/notes.txt": "", "project/.npmrc": "", "project/.vscode/settings.json": "{}", "project/x.pth": "", "project/sitecustomize.py": "",
+    "app/App.csproj": "<Project />", "lib/node_modules/pkg/index.js": "" })) {
+    fs.mkdirSync(path.dirname(path.join(ws, name)), { recursive: true });
+    fs.writeFileSync(path.join(ws, name), text);
   }
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+  tools.roots = () => [ws];
+  tools.docsFolders = () => [];
+  // Every folder listed, and one that can't be.
+  const open = fs.opendirSync, listed = /** @type {string[]} */ ([]);
+  t.mock.method(fs, "opendirSync", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
+    listed.push(path.relative(ws, String(at)));
+    if (path.basename(String(at)) === "locked") throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return open(at, ...rest);
+  });
+  const ask = (/** @type {any} */ args) => tools.needsApproval("move_item", args);
+  // Writing staging\.bin\node.cmd asks nothing, as .bin isn't in a node_modules there; moving or copying staging to
+  // node_modules makes it node_modules\.bin\node.cmd, which npm runs in place of node. An import in a folder now named obj
+  // is the other such name; a folder moved to obj that can't be listed asks too.
+  for (const [args, what] of /** @type {[any, RegExp][]} */ ([
+    [{ from: "staging", to: "node_modules" }, /node_modules.\.bin, where/], [{ from: "staging", to: "node_modules", copy: true }, /\.bin, where/],
+    [{ from: "Upper", to: "app/NODE_MODULES." }, /\.bin, where/], [{ from: "props", to: "app/obj" }, /x\.targets, where/],
+    [{ from: "locked", to: "app/obj" }, /obj, where/],
+  ])) assert.match(String(ask(args)), what, JSON.stringify(args));
+  // Names that ask wherever they're written don't make a project's rename ask, and no other move lists anything: into an
+  // existing node_modules (a .bin is then a level further down, not npm's), elsewhere, or a folder with no .bin.
+  listed.length = 0;
+  for (const args of [{ from: "project", to: "versioned" }, { from: "project", to: "versioned", copy: true }, { from: "staging", to: "node_modules/" },
+    { from: "staging", to: "lib/node_modules" }, { from: "staging", to: "tools" }, { from: "props", to: "node_modules" }]) {
+    assert.equal(ask(args), null, JSON.stringify(args));
+  }
+  assert.deepEqual(listed, []);
 });
