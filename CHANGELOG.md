@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.3 (Unreleased)
+## 0.9.3 (2026-12-20)
 
 A small release after 0.9.2. The fixed prompts and tool definitions are unchanged, so existing cached chats don't miss on them.
 
