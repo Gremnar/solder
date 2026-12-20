@@ -486,7 +486,8 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       const rest = path.relative(root, file);
       return !rest || rest.split(path.sep).every(plain);
     };
-    const saved = (/** @type {string} */ text) => {
+    // A guess (a possible ending of short flags run together, or a part of a comma list) with unsaved edits asks.
+    const saved = (/** @type {string} */ text, guess = false) => {
       if (!text || text.length > 1024 || /^-|[*?"<>|]/.test(text)
         || (win && text.replace(/^[a-z]:(?=[\\/])/i, "").includes(":"))) return false;
       const file = path.resolve(run, text);
@@ -497,6 +498,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       const real = fs.realpathSync.native(file);
       if (!under(real, root)) return listed = false;
       if (dirty(file) || dirty(real)) {
+        if (guess) return listed = false;
         problem = "unsaved";
         throw new Error("Unsaved");
       }
@@ -681,8 +683,9 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       const full = path.resolve(run, word);
       try { return under(full, root) && under(nearestReal(full), root); } catch { return false; }
     };
-    // A plain name the script may read as a path on its own: inside, and stamped when it is a saved file.
-    const plainName = (/** @type {string} */ word) => plainValue(word) && inside(word) && (saved(word), true);
+    // A plain name the script may read as a path on its own: inside, and stamped when it is a saved file. It is only a
+    // guess at what the script reads, so one with unsaved edits asks instead of stopping the command.
+    const plainName = (/** @type {string} */ word) => plainValue(word) && inside(word) && (saved(word, true), true);
     const scriptWord = (/** @type {string} */ word) => (plainValue(word) && inside(word))
       || (word.length <= 256 && LIST.test(word) && inside(word) && word.split(",").every(plainName))
       || (!/^[@/\\]/.test(word) && saved(word));

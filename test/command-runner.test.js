@@ -1440,6 +1440,38 @@ test("Ordinary test selections repeat: go's name patterns and -cpu list, cargo's
   }
 });
 
+test("A short flag's possible ending or a comma list's part that is a file with unsaved edits asks; a word that names one outright still stops", t => {
+  const { context, tools } = fixture(t, { "verify.cjs": "", "build.ps1": "", "cfg": "config", "fg": "text", "api": "text" });
+  for (const name of ["node", "pwsh"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ dirty, /** @type {string} */ program, /** @type {string[]} */ args) => {
+    /** @type {string[]} */
+    const said = [];
+    const result = commandPlan({ ...context, dirty: (/** @type {string} */ file) => path.basename(file) === dirty }, { program, args }, code => said.push(code));
+    return { result, said };
+  };
+  // A script may read -ccfg as -c with cfg, or as -c, -c, -f and -g; fg is one guess at what it reads, as is each part
+  // of a list. Such a guess asks, as 0.9.2 did for all of these, rather than stopping the command.
+  /** @type {[string, string, string[]][]} */
+  const guesses = [
+    ["fg", "node", ["verify.cjs", "-ccfg"]], ["cfg", "node", ["verify.cjs", "-vcfg"]], ["api", "node", ["verify.cjs", "--tags=web,api"]],
+    ["api", "node", ["verify.cjs", "web,api"]], ["api", "pwsh", ["-File", "build.ps1", "-Tags", "web,api"]],
+  ];
+  for (const [dirty, program, args] of guesses) {
+    const { result, said } = plan(dirty, program, args);
+    assert.ok(result, program + " " + args.join(" "));
+    assert.equal(result.repeatable, false, program + " " + args.join(" "));
+    assert.deepEqual(said, []);
+    assert.equal(plan(dirty, program, args).result?.stamp, result.stamp, "the approval card's plan still matches at the start");
+    assert.equal(plan("", program, args).result?.repeatable, true, "saved, it may repeat");
+  }
+  // A word, or a flag's value, that names the unsaved file outright stops the command, as before.
+  for (const [dirty, args] of [["fg", ["verify.cjs", "fg"]], ["api", ["verify.cjs", "--config=api"]], ["cfg", ["verify.cjs", "-c", "cfg"]]]) {
+    const { result, said } = plan(dirty, "node", args);
+    assert.equal(result, null, args.join(" "));
+    assert.deepEqual(said, ["unsaved"]);
+  }
+});
+
 test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {
   const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/test_a.py": "" });
   placeholder(tools, "python");
