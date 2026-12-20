@@ -609,6 +609,98 @@ test("asked first: the tool settings a remembered command watches (toolchain, MS
   }
 });
 
+test("Hardening: asked first: the .props and .targets MSBuild imports beside a project from its obj folder, by folder or by name", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-obj-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // MSBuild imports every obj\<project file>.*.props and .targets: a target written there runs under the next build.
+    // By name too (App.csproj.<anything>.props), wherever a project's settings move its obj folder.
+    for (const given of ["obj/App.csproj.marker.targets", "obj/App.csproj.marker.props", "app/obj/Lib.fsproj.nuget.g.targets", "obj/x.props",
+      "OBJ/App.csproj.X.TARGETS", "obj./y.targets", "artifacts/obj/App/App.csproj.nuget.g.props", "App.csproj.EntityFrameworkCore.targets",
+      "dirs.proj.x.props", "obj/App.csproj.marker.targets::$DATA"]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "obj/App.csproj.y.targets" })), /app\.csproj\.y\.targets, where/);
+    assert.equal(runsPrograms(path.join(ws, "obj", "App.csproj.marker.targets")), "app.csproj.marker.targets");
+    // What else obj holds, and .props or .targets files elsewhere, stay free: a project names those it imports itself.
+    for (const given of ["obj/project.assets.json", "obj/App.csproj.nuget.dgspec.json", "obj/Debug/x.targets", "obj/App.csproj",
+      "build/App.props", "App.targets", "objects/x.targets", "src/obj.targets", "App.csproj.bak", "App.csproj.props.md"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
+test("Hardening: asked first: anything in npm's node_modules\\.bin, which npm puts first on its script line's search path", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-bin-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "node_modules", ".bin"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    fs.writeFileSync(path.join(ws, "node_modules", ".bin", "eslint.cmd"), "");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // cmd.exe would start a node.cmd written there in place of node, under any npm script.
+    for (const given of ["node_modules/.bin/node.cmd", "node_modules/.bin/eslint", "app/node_modules/.bin/x.exe", "NODE_MODULES/.BIN/node.cmd",
+      "node_modules/.bin./node.cmd", "node_modules/.bin/node.cmd::$DATA", "node_modules/.bin/sub/x.cmd"]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "node_modules/.bin/node.cmd" })), /\.bin, where/);
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "node_modules/.bin/" })), /\.bin, where/);
+    assert.match(String(ask("move_item", { from: "src", to: "app/node_modules/.bin" })), /\.bin, where/);
+    assert.match(String(ask("move_item", { from: "node_modules/.bin/eslint.cmd", to: "src/eslint.cmd" })), /\.bin, where/);
+    assert.equal(runsPrograms(path.join(ws, "node_modules", ".bin", "node.cmd")), path.join("node_modules", ".bin"));
+    // The rest of node_modules, and folders only named alike, stay free.
+    for (const given of ["node_modules/pkg/index.js", "node_modules/.binx/a.cmd", ".bin/node.cmd", "src/.bin/node.cmd", "node_modules/.cache/x",
+      "bin/node.cmd", "node_modules/pkg/.bin.md"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
+test("Hardening: asked first: Python's start-up files, a .pth file and the sitecustomize and usercustomize modules, anywhere", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-pth-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // Python runs a .pth file's import lines, and imports sitecustomize and usercustomize, before any script a virtual
+    // environment's Python starts.
+    for (const given of [".venv/Lib/site-packages/zz.pth", "x.pth", ".venv/zz.PTH", "Lib/site-packages/SITECUSTOMIZE.PY", "usercustomize.py",
+      ".venv/Lib/site-packages/sitecustomize/__init__.py", "sitecustomize.pyc", "x.pth::$DATA", "x.pth."]) {
+      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: ".venv/Lib/site-packages/zz.pth" })), /zz\.pth, where/);
+    assert.match(String(ask("move_item", { from: "src/pkg", to: ".venv/Lib/site-packages/sitecustomize" })), /sitecustomize, where/);
+    assert.equal(runsPrograms(path.join(ws, "a.pth")), "a.pth");
+    // Names only alike stay free.
+    for (const given of ["pth.txt", "x.pth.md", "mysitecustomize.py", "sitecustomize_test.py", "site.py", "customize.py", "docs/pth/readme.md"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test("asked first: a change to a rules file, to a project's .solder folder, or to a workspace file", () => {
   const { WorkspaceTools, followedLater, runsPrograms } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rules-"));
@@ -1059,4 +1151,79 @@ test("resolve reads Windows' namespace prefixes in a link's target: NT network p
   for (const name of ["nt-unc", "long-unc", "device-unc", "redirector"]) assert.throws(() => tools.resolve(name + "/x.txt"), /Network paths/, name);
   assert.equal(calls.mock.callCount(), 0, "refused before anything follows a link");
   for (const name of ["long-local", "nt-local", "volume"]) assert.equal(tools.resolve(name + "/x.txt").inside, true, name);
+});
+
+test("Hardening: Python's start-up modules ask under the names Python imports them by; every .pth, and a ._pth, asks", () => {
+  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-pth-"));
+  try {
+    const ws = path.join(top, "ws");
+    fs.mkdirSync(path.join(ws, "src", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
+    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+    tools.roots = () => [ws];
+    tools.docsFolders = () => [];
+    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
+    // What Python 3.14 imports as sitecustomize or usercustomize when it starts, from any folder on its path: a file with
+    // an ending it imports, a sourceless .pyc, a cached .pyc in __pycache__ (which runs in place of the source beside it),
+    // a package folder. A .pth file's import lines run in a site folder, which a virtual environment's own folder is
+    // whatever its name, so a model checkpoint's .pth asks too; an embedded Python reads a ._pth beside it as its path.
+    for (const given of ["sitecustomize.py", "sitecustomize.pyw", "sitecustomize.pyc", "sitecustomize.pyd", "sitecustomize.cp314-win_amd64.pyd",
+      "__pycache__/sitecustomize.cpython-314.pyc", "__pycache__/usercustomize.cpython-314.opt-1.pyc", "sitecustomize/__init__.py",
+      "sitecustomize/other.py", "usercustomize.py", "lib/USERCUSTOMIZE.PYW", "sitecustomize", "model/checkpoint.pth", "python314._pth",
+      "embed/python._pth", "x._PTH", "x._pth::$DATA"]) {
+      assert.match(String(ask("write_file", { path: given })), /where a change can make programs run/, given);
+    }
+    assert.match(String(ask("move_item", { from: "src/a.txt", to: "sitecustomize.py" })), /sitecustomize\.py, where/);
+    assert.match(String(ask("move_item", { from: "src/pkg", to: "usercustomize" })), /usercustomize, where/);
+    assert.equal(runsPrograms(path.join(ws, "python._pth")), "python._pth");
+    // Names Python never imports those modules by: another ending, or a folder whose name isn't the module's.
+    for (const given of ["sitecustomize.md", "sitecustomize.txt", "sitecustomize.py.md", "usercustomize.notes/doc.txt", "sitecustomize.notes/doc.py",
+      "docs/sitecustomize.html", "usercustomize.py.bak", "pth._txt"]) {
+      assert.equal(ask("write_file", { path: given }), null, given);
+    }
+    assert.equal(ask("move_item", { from: "src/a.txt", to: "notes/sitecustomize.md" }), null);
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
+test("Hardening: moving or copying a folder asks only when it would bring a .bin into being in a folder named node_modules, or an import in one named obj; no other move lists anything", t => {
+  const { WorkspaceTools } = require("../src/tools.js");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-move-"));
+  t.after(() => fs.rmSync(top, { recursive: true, force: true }));
+  const ws = path.join(top, "ws");
+  for (const [name, text] of Object.entries({ "staging/.bin/node.cmd": "@echo other", "Upper/.BIN/x.cmd": "", "props/x.targets": "<Project />",
+    "locked/notes.txt": "", "project/.npmrc": "", "project/.vscode/settings.json": "{}", "project/x.pth": "", "project/sitecustomize.py": "",
+    "app/App.csproj": "<Project />", "lib/node_modules/pkg/index.js": "" })) {
+    fs.mkdirSync(path.dirname(path.join(ws, name)), { recursive: true });
+    fs.writeFileSync(path.join(ws, name), text);
+  }
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
+  tools.roots = () => [ws];
+  tools.docsFolders = () => [];
+  // Every folder listed, and one that can't be.
+  const open = fs.opendirSync, listed = /** @type {string[]} */ ([]);
+  t.mock.method(fs, "opendirSync", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
+    listed.push(path.relative(ws, String(at)));
+    if (path.basename(String(at)) === "locked") throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return open(at, ...rest);
+  });
+  const ask = (/** @type {any} */ args) => tools.needsApproval("move_item", args);
+  // Writing staging\.bin\node.cmd asks nothing, as .bin isn't in a node_modules there; moving or copying staging to
+  // node_modules makes it node_modules\.bin\node.cmd, which npm runs in place of node. An import in a folder now named obj
+  // is the other such name; a folder moved to obj that can't be listed asks too.
+  for (const [args, what] of /** @type {[any, RegExp][]} */ ([
+    [{ from: "staging", to: "node_modules" }, /node_modules.\.bin, where/], [{ from: "staging", to: "node_modules", copy: true }, /\.bin, where/],
+    [{ from: "Upper", to: "app/NODE_MODULES." }, /\.bin, where/], [{ from: "props", to: "app/obj" }, /x\.targets, where/],
+    [{ from: "locked", to: "app/obj" }, /obj, where/],
+  ])) assert.match(String(ask(args)), what, JSON.stringify(args));
+  // Names that ask wherever they're written don't make a project's rename ask, and no other move lists anything: into an
+  // existing node_modules (a .bin is then a level further down, not npm's), elsewhere, or a folder with no .bin.
+  listed.length = 0;
+  for (const args of [{ from: "project", to: "versioned" }, { from: "project", to: "versioned", copy: true }, { from: "staging", to: "node_modules/" },
+    { from: "staging", to: "lib/node_modules" }, { from: "staging", to: "tools" }, { from: "props", to: "node_modules" }]) {
+    assert.equal(ask(args), null, JSON.stringify(args));
+  }
+  assert.deepEqual(listed, []);
 });

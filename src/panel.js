@@ -1091,14 +1091,18 @@ class SolderPanel {
         return this.pathLock.withPaths(held, async () => {
           await this.store.saving.get(run.id);
           const again = describe();
+          // A click still starts a command whose plan now differs from its card's only where one of the two couldn't scan
+          // names or obj whole: once, and never remembered. Anything else that changed stops it, and a repeat nobody
+          // clicked for always needs the same stamp.
+          const once = confirmed && !!again && again.plan.stamp !== plan.stamp && commandRunner.startsOnce(plan, again.plan);
           if (signal.aborted || !current() || (!confirmed && this.chat?.id !== run.id) || this.runningCommands.has(run.id) || !this.store.atKnownRevision(run.id)
-            || !again || again.root !== root || again.plan.key !== plan.key || again.plan.stamp !== plan.stamp
+            || !again || again.root !== root || again.plan.key !== plan.key || (again.plan.stamp !== plan.stamp && !once)
             || again.plan.command !== plan.command || again.plan.cwd !== plan.cwd || (allowed && !this.runPermissions.allows(run.id, plan))) {
             return notRun();
           }
           const stop = new AbortController();
           this.runningCommands.set(run.id, stop);
-          if (remember && repeatable && grantVersion === run.commandGrantVersion) this.runPermissions.remember(run.id, plan);
+          if (remember && repeatable && !once && grantVersion === run.commandGrantVersion) this.runPermissions.remember(run.id, plan);
           let ended = false;
           try {
             delivery?.started();

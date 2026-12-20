@@ -1611,3 +1611,1127 @@ test("Run still stamps the manifests of a command that can't repeat, so the appr
   fs.writeFileSync(path.join(root, "crate", "Cargo.toml"), "[package]\n");
   assert.notEqual(cargo()?.stamp, first.stamp);
 });
+
+test("Hardening: a PowerShell, bash or sh word the tool reads as a pattern asks, as it could lead to another file than the one stamped", t => {
+  const { tools, context } = fixture(t, {
+    "a[1].ps1": "", "build.ps1": "", "run[1].sh": "", "run.sh": "", "verify.cjs": "", "check.py": "", "data.txt": "", "data[1].txt": "",
+    "q'1'.txt": "", "b{1}.txt": "", "p(1).txt": "", "~x.txt": "", "s~1.txt": "", "d`x.txt": "",
+  });
+  for (const name of ["powershell", "pwsh", "bash", "sh", "node", "python"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // PowerShell reads -File's path as a wildcard pattern, and a script may hand its arguments to -Path, which does too:
+  // with a1.ps1 written beside it, `-File a[1].ps1` runs a1.ps1. Git Bash's runtime expands wildcards, braces and
+  // quotes in its own arguments, and a "~" at the start: `run[1].sh` runs run1.sh and `q'1'.txt` reads q1.txt.
+  /** @type {[string, string[]][]} */
+  const asks = [
+    ["powershell", ["-NoProfile", "-File", "a[1].ps1"]], ["pwsh", ["-File", "build.ps1", "-Path", "data[1].txt"]],
+    ["pwsh", ["-File", "build.ps1", "-Path=data[1].txt"]], ["bash", ["run[1].sh"]], ["sh", ["run[1].sh"]], ["bash", ["run.sh", "data[1].txt"]],
+    ["sh", ["run.sh", "q'1'.txt"]], ["bash", ["run.sh", "b{1}.txt"]], ["bash", ["run.sh", "~x.txt"]],
+    ["bash", ["run.sh", "--input=b{1}.txt"]], ["sh", ["run.sh", "--input=data[1].txt"]],
+  ];
+  for (const [program, args] of asks) {
+    const found = plan(program, args);
+    assert.ok(found, program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, program + " " + args.join(" "));
+  }
+  // Node.js and Python hand a script its words as they are, and PowerShell's wildcards are only "*", "?" and brackets.
+  // A "~" after the start, and a backtick, mean nothing to Git Bash's runtime. (A PowerShell word with a backtick asks:
+  // PowerShell drops one before a backtick or a bracket, and no saved name needs one.)
+  /** @type {[string, string[]][]} */
+  const repeats = [
+    ["node", ["verify.cjs", "data[1].txt"]], ["python", ["check.py", "b{1}.txt"]], ["bash", ["run.sh", "data.txt"]],
+    ["pwsh", ["-File", "build.ps1", "-Path", "p(1).txt"]], ["powershell", ["-File", "build.ps1", "-Name", "q'1'.txt"]],
+    ["bash", ["run.sh", "s~1.txt"]], ["sh", ["run.sh", "d`x.txt"]],
+  ];
+  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+});
+
+test("Hardening: a bash or sh word that goes up a \"..\" after a junction, or a name that is no real folder, asks, as Git Bash follows a link before it goes up", t => {
+  const { root, tools, context } = fixture(t, {
+    "run.sh": "", "run2.sh": "", "data.txt": "", "read.cjs": "", "read.py": "", "read.ps1": "", "sub/keep.txt": "", "sub/run3.sh": "",
+  });
+  for (const name of ["bash", "sh", "node", "python", "powershell"]) placeholder(tools, name);
+  // A junction inside that leads to a folder outside, beside which lie a data.txt and a run2.sh that nothing stamps.
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  for (const name of ["data.txt", "run2.sh"]) fs.writeFileSync(path.join(out, name), "outside");
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "link"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  // Solder reads link/../data.txt by name, as the data.txt in the working folder, and stamps that one. Git Bash follows
+  // the junction first and then goes up, so it runs or reads the file beside the junction's target. A junction deeper
+  // down counts as much, and so does a name that isn't a folder, or isn't there: Git Bash may still find one by it, a
+  // Windows shortcut or a program with ".exe" added.
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "sub", "inner"), "junction");
+  /** @type {[string, string[], string?][]} */
+  const asks = [
+    ["bash", ["link/../run2.sh"]], ["sh", ["run.sh", "link/../data.txt"]], ["bash", ["run.sh", "--input=link/../data.txt"]],
+    ["bash", ["run.sh", "link\\..\\data.txt"]], ["bash", ["run.sh", "sub/inner/../../data.txt"]], ["sh", ["./link/../run.sh"]],
+    ["bash", ["../link/../run.sh"], "sub"], ["bash", ["run.sh", "missing/../data.txt"]], ["bash", ["run.sh", "run2.sh/../data.txt"]],
+    ["bash", ["run.sh", "sub/../link/../data.txt"]],
+  ];
+  for (const [program, args, cwd] of asks) {
+    const found = plan(program, args, cwd);
+    assert.ok(found, program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, program + " " + args.join(" "));
+  }
+  // Node.js, Python and PowerShell read such a path by name, as Solder does. A ".." that starts the word goes up from
+  // the run folder, whose folders are real, and a "." names no folder. A real folder before the ".." leads Git Bash
+  // where Solder's name does, in either case and with either slash.
+  /** @type {[string, string[], string?][]} */
+  const repeats = [
+    ["node", ["read.cjs", "link/../data.txt"]], ["python", ["read.py", "link/../data.txt"]],
+    ["powershell", ["-File", "read.ps1", "-Path", "link/../data.txt"]], ["bash", ["../run.sh", "../data.txt"], "sub"],
+    ["sh", ["./run.sh", "./data.txt"]], ["bash", ["run3.sh", "./../data.txt"], "sub"], ["bash", ["run.sh", "sub/../data.txt"]],
+    ["sh", ["./sub/../run.sh"]], ["bash", ["../sub/../run.sh"], "sub"], ["sh", ["sub/../run.sh"]], ["bash", ["run.sh", "SUB\\..\\data.txt"]],
+    ["bash", ["run.sh", "--input=sub/./../data.txt"]],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
+  // The folders are looked at each time the command is planned, the last time just before it starts: a folder that
+  // becomes a junction asks again.
+  const before = plan("sh", ["sub/../run.sh"]);
+  fs.rmSync(path.join(root, "sub"), { recursive: true });
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "sub"), "junction");
+  const after = plan("sh", ["sub/../run.sh"]);
+  assert.ok(after);
+  assert.equal(after.repeatable, false);
+  assert.notEqual(after.stamp, before?.stamp);
+});
+
+test("Hardening: a program Windows could start by its name from the run folder, once added, asks again; one rebuilt in place doesn't", t => {
+  const { root, tools, context } = fixture(t, {
+    "package.json": JSON.stringify({ scripts: { test: "node verify.cjs" } }), "verify.cjs": "", "check.py": "", "app/App.csproj": "",
+    "sub/keep.txt": "", "tool.exe": "v1", "build.cmd": "@echo v1",
+  });
+  for (const name of ["node", "python", "dotnet"]) placeholder(tools, name);
+  // npm's launcher beside its Node.js, as the npm test above has it.
+  const home = folder(t, "run node home ");
+  if (win) {
+    placeholder(home, "node");
+    fs.mkdirSync(path.join(home, "node_modules", "npm", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, "npm.cmd"), "");
+    fs.writeFileSync(path.join(home, "node_modules", "npm", "bin", "npm-cli.js"), "");
+  } else fs.writeFileSync(path.join(home, "npm"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  const env = envWith(tools, home);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan({ ...context, env }, { program, args, cwd });
+  // cmd.exe tries PATHEXT's endings in its current folder before the search path: npm hands it the script line in the
+  // run folder, MSBuild's Exec in the project's folder, and any script may start a program by name through it. Windows
+  // and Node.js try .exe and .com there too. A node.cmd or git.cmd written there would run instead of node or git.
+  /** @type {[string, string[], string, string][]} */
+  const commands = [
+    ["npm", ["test"], "", ""], ["node", ["verify.cjs"], "", ""], ["python", ["check.py"], "", ""],
+    ["dotnet", ["build", "app/App.csproj"], "", "app"], ["dotnet", ["build"], "app", "app"], ["dotnet", ["test"], "app", "app"],
+  ];
+  for (const [program, args, cwd, where] of commands) {
+    for (const name of ["node.cmd", "git.CMD", "Node.bat", "python.com", "git.exe"]) {
+      const before = plan(program, args, cwd);
+      assert.equal(before?.repeatable, true, program + " " + args.join(" "));
+      const file = path.join(root, where, name);
+      fs.writeFileSync(file, "@echo other");
+      const after = plan(program, args, cwd);
+      assert.equal(after?.repeatable, true, program + " " + args.join(" ") + ": " + path.join(where, name));
+      assert.equal(after.key, before.key);
+      assert.notEqual(after.stamp, before.stamp, program + " " + args.join(" ") + ": " + path.join(where, name));
+      fs.rmSync(file);
+      assert.equal(plan(program, args, cwd)?.stamp, before.stamp, "and back again");
+    }
+  }
+  // A program already there keeps its name when it's rebuilt or edited in place, as a build's own output is each time:
+  // what it does is the project's code, as an imported file's is. One in a subfolder, or with an ending cmd.exe doesn't
+  // try, counts no more than any other file there. A command that can't be remembered isn't scanned: these names only
+  // matter to a repeat.
+  const node = plan("node", ["verify.cjs"]), once = plan("node", ["-e", "1"]);
+  assert.equal(once?.repeatable, false);
+  fs.writeFileSync(path.join(root, "tool.exe"), "v2");
+  fs.writeFileSync(path.join(root, "build.cmd"), "@echo v2");
+  for (const name of ["sub/node.cmd", "node.ps1", "node.js", "git.cmd.txt"]) fs.writeFileSync(path.join(root, name), "");
+  assert.equal(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
+  assert.equal(plan("node", ["-e", "1"])?.stamp, once.stamp);
+  fs.writeFileSync(path.join(root, "node.cmd"), "");
+  assert.equal(plan("node", ["-e", "1"])?.stamp, once.stamp);
+  assert.notEqual(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
+});
+
+test("Hardening: the .props and .targets MSBuild imports from a project's obj folder are stamped, in the run folder and a named project's folder", t => {
+  const { root, tools, context } = fixture(t, {
+    "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/App.csproj.nuget.g.targets": "<Project />",
+    "obj/project.assets.json": "{}", "obj/Debug/App.AssemblyInfo.cs": "", "sub/Lib.csproj": "", "sln/App.sln": "",
+  });
+  placeholder(tools, "dotnet");
+  const plan = (/** @type {string[]} */ args, cwd = "") => commandPlan(context, { program: "dotnet", args, cwd });
+  // MSBuild imports every obj\<project file>.*.props and .targets for every SDK project: a target written there runs
+  // under a remembered build.
+  /** @type {[string[], string, string][]} */
+  const cases = [
+    [["build"], "", "obj/App.csproj.marker.targets"], [["build", "--no-restore"], "", "obj/App.csproj.marker.props"],
+    [["test"], "", "obj/App.csproj.nuget.g.targets"], [["build", "sub/Lib.csproj"], "", "sub/obj/Lib.csproj.marker.targets"],
+    [["test"], "sub", "sub/obj/Lib.csproj.marker.props"],
+  ];
+  for (const [args, cwd, name] of cases) {
+    for (const text of ["<Project><Target Name=\"X\" BeforeTargets=\"Build\" /></Project>", "<Project />\n"]) {
+      const before = plan(args, cwd);
+      assert.equal(before?.repeatable, true, args.join(" "));
+      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+      fs.writeFileSync(path.join(root, name), text);
+      const after = plan(args, cwd);
+      assert.equal(after?.repeatable, true, args.join(" "));
+      assert.notEqual(after?.stamp, before.stamp, args.join(" ") + ": " + name);
+    }
+  }
+  // NuGet's own files, written again as they were by a restore that changed nothing, keep the stamp. What else obj
+  // holds, the restore's results and the build's output, is no import and isn't stamped.
+  const before = plan(["build"]);
+  fs.writeFileSync(path.join(root, "obj", "App.csproj.nuget.g.props"), "<Project />");
+  for (const name of ["obj/project.assets.json", "obj/Debug/App.AssemblyInfo.cs", "obj/Debug/x.targets", "obj/App.csproj.nuget.dgspec.json"]) {
+    fs.writeFileSync(path.join(root, name), "changed");
+  }
+  assert.equal(plan(["build"])?.stamp, before?.stamp);
+  // A project's obj folder that is a link out of the working folder can't repeat.
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "Lib.csproj.x.props"), "<Project />");
+  fs.rmSync(path.join(root, "sub", "obj"), { recursive: true });
+  fs.symlinkSync(out, path.join(root, "sub", "obj"), "junction");
+  assert.equal(plan(["build", "sub/Lib.csproj"])?.repeatable, false);
+});
+
+test("Hardening: a module Python could import in place of another, once added where Python looks first, asks again; the project's own modules may change", t => {
+  const { root, tools, context } = fixture(t, {
+    "script.py": "import json", "app.py": "", "tests/test_a.py": "", "tests/helpers.py": "", "sub/tool.py": "", "pkg/__init__.py": "",
+    "data/keep.txt": "",
+  });
+  for (const name of ["python", "py", "pytest"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  // `python -m` puts the run folder first on Python's path, before the standard library and what's installed, and a
+  // script its own folder; pytest adds each test file's folder, or the first above it without __init__.py. A source,
+  // bytecode or extension file, or a package folder, added there runs in place of the module it's named after,
+  // unittest and pytest themselves included.
+  /** @type {[string, string[], string, string[]][]} */
+  const cases = [
+    ["python", ["-m", "unittest", "tests/test_a.py"], "", ["unittest.py", "argparse.py", "unittest/__init__.py"]],
+    ["python", ["-m", "pytest", "tests/test_a.py", "-q"], "", ["pytest.py", "pluggy/__init__.py", "tests/difflib.py", "tests/__init__.py"]],
+    ["pytest", ["tests/test_a.py"], "", ["tests/json.py", "_pytest/__init__.pyc", "iniconfig.pyd"]],
+    ["python", ["script.py"], "", ["json.py", "json.pyw", "json/__init__.py", "json.pyc", "json.cp314-win_amd64.pyd"]],
+    ["py", ["sub/tool.py"], "", ["sub/json.py"]], ["python", ["tool.py"], "sub", ["sub/json/__init__.py"]],
+  ];
+  for (const [program, args, cwd, added] of cases) {
+    for (const name of added) {
+      const before = plan(program, args, cwd);
+      assert.equal(before?.repeatable, true, program + " " + args.join(" "));
+      const file = path.join(root, name), made = !fs.existsSync(path.dirname(file));
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "");
+      const after = plan(program, args, cwd);
+      assert.equal(after?.key, before.key);
+      assert.equal(after?.repeatable, true);
+      assert.notEqual(after?.stamp, before.stamp, program + " " + args.join(" ") + ": " + name);
+      fs.rmSync(made ? path.dirname(file) : file, { recursive: true });
+      assert.equal(plan(program, args, cwd)?.stamp, before.stamp, "and back again");
+    }
+  }
+  // Changing a module that is already there changes the project's code, which a remembered check lets the model fix:
+  // the stamp stays. So it does for a folder Python reads only as a namespace (no __init__) and anything Python
+  // imports nothing from, such as a file with another ending. unittest adds no test file's folder.
+  const script = plan("python", ["script.py"]), unit = plan("python", ["-m", "unittest", "tests/test_a.py"]);
+  for (const [name, text] of [["app.py", "x = 2"], ["pkg/__init__.py", "x = 2"], ["tests/helpers.py", "x = 2"], ["json2/x.py", ""],
+    ["JSON.txt", ""], ["data/new.py", ""], ["notes.md", ""], ["tests/json.py", ""]]) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), text);
+  }
+  assert.equal(plan("python", ["script.py"])?.stamp, script?.stamp);
+  assert.equal(plan("python", ["-m", "unittest", "tests/test_a.py"])?.stamp, unit?.stamp);
+});
+
+test("Hardening: each protection a weakened copy of the planner kept passing the tests with still holds", t => {
+  const { root, tools, context } = fixture(t, {
+    "gomod/go.mod": "module example.invalid/m\n", "gomod/go.work": "go 1.22\n", "gomod/pkg/a.go": "", "crate/Cargo.toml": "", "app/App.csproj": "",
+    "verify.cjs": "", "check.py": "", "script.ps1": "", "tests/test_a.py": "", "tox.ini": "[pytest]\n",
+  });
+  for (const name of ["go", "cargo", "dotnet", "node", "python", "powershell"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  // A junction with a one-letter name, leading outside: the last ending of a short-flag word.
+  fs.symlinkSync(out, path.join(root, "j"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  const long = "ab::" + "b".repeat(300);
+  /** @type {[string, string[], string, string][]} */
+  const asks = [
+    // N5: go's patterns hold none of "{ } ~ #". N7: -cpu's list is -cpu's alone, not -p's or -parallel's.
+    ["go", ["test", "-run", "a{1}", "./pkg"], "gomod", "N5"], ["go", ["test", "-run", "a~b", "./pkg"], "gomod", "N5"],
+    ["go", ["test", "-skip", "a#b", "./pkg"], "gomod", "N5"], ["go", ["test", "-p", "1,2", "./pkg"], "gomod", "N7"],
+    ["go", ["test", "-parallel", "1,2", "./pkg"], "gomod", "N7"],
+    // N12: a test name is 256 characters at most, before "--" and after it. N13: only --skip takes a test name.
+    ["cargo", ["test", long], "crate", "N12"], ["cargo", ["test", "--", long], "crate", "N12"],
+    ["cargo", ["test", "--", "--color", "ab::c"], "crate", "N13"], ["cargo", ["test", "--", "--format=ab::c"], "crate", "N13"],
+    ["cargo", ["test", "--", "--test-threads", "ab::c"], "crate", "N13"],
+    // N14: name@version names a package, never a path or a URL. P18: --config takes a file. P30: cargo build's "--".
+    ["cargo", ["build", "-p", "x/y@1.0"], "crate", "N14"], ["cargo", ["test", "--package", "pkg:core@1.0"], "crate", "N14"],
+    ["cargo", ["test", "--config", "x"], "crate", "P18"], ["cargo", ["build", "--", "-v"], "crate", "P30"],
+    // N16, N17, N18: a filter as written holds no "%", which MSBuild unescapes, no "$", and no quote, which would end
+    // vstest's. P20: -s names a settings file. P30: dotnet's "--" hands the rest to the test settings.
+    ["dotnet", ["test", "--filter", "Name=%41"], "app", "N16"], ["dotnet", ["test", "--filter", "Name=$(X)"], "app", "N17"],
+    ["dotnet", ["test", "--filter", "Name=\"A B\" C"], "app", "N18"], ["dotnet", ["build", "-s", "x"], "app", "P20"],
+    ["dotnet", ["test", "-s", "x"], "app", "P20"], ["dotnet", ["test", "--", "-c", "Release"], "app", "P30"],
+    // P30: go's "--".
+    ["go", ["test", "--", "./pkg"], "gomod", "P30"],
+    // N26: every ending of a short-flag word is checked, the last one-letter one too.
+    ["node", ["verify.cjs", "-xj"], "", "N26"], ["python", ["check.py", "-vj"], "", "N26"],
+    // P17: pytest's -p loads a plugin, by itself or before a test file it would take as its value.
+    ["python", ["-m", "pytest", "tests/test_a.py", "-p"], "", "P17"], ["python", ["-m", "pytest", "-p", "tests/test_a.py"], "", "P17"],
+    // P24: no PowerShell option but -NoProfile, -NoLogo and -NonInteractive comes before -File.
+    ["powershell", ["-ExecutionPolicy", "Bypass", "-File", "script.ps1"], "", "P24"],
+  ];
+  for (const [program, args, cwd, id] of asks) {
+    const found = plan(program, args, cwd);
+    assert.ok(found, id + ": " + program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, id + ": " + program + " " + args.join(" "));
+  }
+  // The nearest shapes still repeat, so each of those asks for the reason given.
+  /** @type {[string, string[], string][]} */
+  const repeats = [
+    ["go", ["test", "-run", "a1", "./pkg"], "gomod"], ["go", ["test", "-p", "2", "-parallel", "4", "./pkg"], "gomod"],
+    ["cargo", ["test", "ab::" + "b".repeat(200)], "crate"], ["cargo", ["test", "--", "--color", "always", "--skip", "ab::c"], "crate"],
+    ["cargo", ["build", "-p", "core@1.0"], "crate"], ["cargo", ["test", "--jobs", "2"], "crate"], ["cargo", ["build"], "crate"],
+    ["dotnet", ["test", "--filter", "Name=A1"], "app"], ["dotnet", ["build", "-c", "Release"], "app"], ["go", ["test", "./pkg"], "gomod"],
+    ["node", ["verify.cjs", "-xk"]], ["python", ["-m", "pytest", "tests/test_a.py", "-q"]], ["powershell", ["-NoProfile", "-File", "script.ps1"]],
+  ];
+  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
+  // P11: go.work, beside go.mod, decides which modules build. P13: tox.ini at the top, above the test file's folder,
+  // holds pytest's settings.
+  for (const [program, args, cwd, name] of /** @type {[string, string[], string, string][]} */ ([
+    ["go", ["test", "./pkg"], "gomod", "gomod/go.work"], ["python", ["-m", "pytest", "tests/test_a.py"], "", "tox.ini"],
+  ])) {
+    const before = plan(program, args, cwd);
+    assert.equal(before?.repeatable, true, name);
+    fs.appendFileSync(path.join(root, name), "\n# changed\n");
+    assert.notEqual(plan(program, args, cwd)?.stamp, before.stamp, name);
+  }
+});
+
+test("Hardening: an obj import whose name Solder doesn't take as written makes a dotnet command ask, as MSBuild still imports it", t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />" });
+  placeholder(tools, "dotnet");
+  const plan = () => commandPlan(context, { program: "dotnet", args: ["build"] });
+  assert.equal(plan()?.repeatable, true);
+  // MSBuild's obj\App.csproj.*.targets matches a name with an unseen character in it, which Solder never stamps.
+  for (const name of ["App.csproj.\u200bx.targets", "App.csproj.\u00a0x.props"]) {
+    const file = path.join(root, "obj", name);
+    fs.writeFileSync(file, "<Project />");
+    assert.equal(plan()?.repeatable, false, JSON.stringify(name));
+    fs.rmSync(file);
+  }
+  assert.equal(plan()?.repeatable, true);
+});
+
+test("Hardening: a file in obj that another program holds open makes a dotnet command ask; it never stops one", { skip: !win && "Needs Windows' file locks" }, async t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/Unrelated.targets": "<Project />" });
+  placeholder(tools, "dotnet");
+  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "dotnet", args });
+  assert.equal(plan(["build"])?.repeatable, true);
+  // Held with no sharing by another process, as an editor or a virus scanner may: Solder can't hash it.
+  const file = path.join(root, "obj", "Unrelated.targets");
+  const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const holder = require("node:child_process").spawn(shell, ["-NoProfile", "-NonInteractive", "-Command",
+    "$f = [IO.File]::Open($env:SOLDER_LOCKED, 'Open', 'Read', 'None'); 'locked'; [void][Console]::In.ReadLine(); $f.Close()"],
+  { env: { ...process.env, SOLDER_LOCKED: file }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  const exited = new Promise(resolve => holder.on("exit", resolve));
+  // Let go of the file here, whatever happens: the fixture's own clean-up can't remove a folder with it held.
+  try {
+    await new Promise((resolve, reject) => {
+      holder.stdout.on("data", (/** @type {Buffer} */ data) => String(data).includes("locked") && resolve(undefined));
+      holder.on("exit", () => reject(new Error("PowerShell ended before it held the file")));
+    });
+    assert.throws(() => fs.readFileSync(file), { code: "EBUSY" });
+    for (const args of [["build"], ["build", "App.csproj"], ["test"], ["--version"], ["restore"]]) {
+      const locked = plan(args);
+      assert.ok(locked, args.join(" "));
+      assert.equal(locked.repeatable, false, args.join(" "));
+    }
+    holder.stdin.end();
+    await exited;
+  } finally {
+    holder.kill();
+    await exited;
+  }
+  assert.equal(plan(["build"])?.repeatable, true);
+});
+
+test("Hardening: a read that fails in a scan of names or obj makes the command ask, at each step; one that can't be remembered isn't scanned", t => {
+  const { root, tools, context } = fixture(t, {
+    "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/Unrelated.targets": "<Project />", "check.py": "", "pkg/__init__.py": "",
+    "run.sh": "",
+  });
+  for (const name of ["dotnet", "python", "bash"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  const obj = path.join(root, "obj"), target = path.join(obj, "Unrelated.targets");
+  const open = fs.opendirSync, real = fs.realpathSync.native, read = fs.readFileSync;
+  const denied = () => Object.assign(new Error("denied"), { code: "EACCES" });
+  let hits = 0;
+  /** opendirSync on `dir`, with `step` of the listing ("open", "read" or "close") failing. @param {string} dir @param {string} step */
+  const listing = (dir, step) => t.mock.method(fs, "opendirSync", (/** @type {string} */ at, /** @type {any[]} */ ...rest) => {
+    if (at !== dir) return open(at, ...rest);
+    hits++;
+    if (step === "open") throw denied();
+    const entries = open(at, ...rest);
+    return {
+      readSync: () => { if (step === "read") throw denied(); return entries.readSync(); },
+      closeSync: () => { entries.closeSync(); if (step === "close") throw denied(); },
+    };
+  });
+  /** @type {[string, () => void, [string, string[]][]][]} */
+  const faults = [
+    ["opening obj", () => listing(obj, "open"), [["dotnet", ["build"]], ["dotnet", ["test", "App.csproj"]]]],
+    ["reading obj", () => listing(obj, "read"), [["dotnet", ["build"]]]],
+    ["closing obj", () => listing(obj, "close"), [["dotnet", ["build"]]]],
+    ["the real path of a file in obj", () => t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => {
+      if (p === target) { hits++; throw denied(); }
+      return real(p);
+    }), [["dotnet", ["build"]]]],
+    ["reading a file in obj", () => t.mock.method(fs, "readFileSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+      if (p === target) { hits++; throw Object.assign(new Error("busy"), { code: "EBUSY" }); }
+      return read(p, ...rest);
+    }), [["dotnet", ["build"]]]],
+    // The manifest walk of node, npm, cargo, go, dotnet, pytest and unittest reads the run folder first, and stops a
+    // command it can't read, as it did before. A script's run folder is read only for names.
+    ["opening the run folder", () => listing(root, "open"), [["python", ["check.py"]], ["bash", ["run.sh"]]]],
+    ["reading the run folder", () => listing(root, "read"), [["python", ["check.py"]], ["bash", ["run.sh"]]]],
+    ["closing the run folder", () => listing(root, "close"), [["python", ["check.py"]], ["bash", ["run.sh"]]]],
+  ];
+  for (const [step, inject, commands] of faults) {
+    for (const [program, args] of commands) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+    inject();
+    for (const [program, args] of commands) {
+      hits = 0;
+      const failed = plan(program, args);
+      assert.ok(failed, step + ": " + program + " " + args.join(" "));
+      assert.equal(failed.repeatable, false, step + ": " + program + " " + args.join(" "));
+      assert.ok(hits > 0, step + " was reached");
+    }
+    // A command that asks anyway gets its card as before, and the scan never runs for it.
+    for (const [program, args] of [["dotnet", ["--version"]], ["dotnet", ["restore"]], ["dotnet", ["build", "-p:X=Y"]], ["python", ["-c", "1"]], ["bash", ["-c", "true"]]]) {
+      if (step.includes("run folder") && program === "dotnet") continue;
+      hits = 0;
+      const once = plan(program, args);
+      assert.equal(once?.repeatable, false, step + ": " + program + " " + args.join(" "));
+      assert.equal(hits, 0, step + " isn't read for " + program + " " + args.join(" "));
+    }
+    t.mock.restoreAll();
+  }
+});
+
+test("Hardening: an obj import with unsaved edits stops a dotnet command that would otherwise be remembered, as an unsaved project file does, and no other", t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.x.targets": "<Project />", "sub/Lib.csproj": "" });
+  placeholder(tools, "dotnet");
+  const edited = new Set([path.join(root, "obj", "App.csproj.x.targets")]);
+  const plan = (/** @type {string[]} */ args) => {
+    /** @type {string | undefined} */
+    let problem;
+    const made = commandPlan({ ...context, dirty: (/** @type {string} */ file) => edited.has(file) }, { program: "dotnet", args }, code => { problem = code; });
+    return { made, problem };
+  };
+  // MSBuild reads the copy on disk, so a build that would be remembered stops and the user is asked to save, as with an
+  // unsaved project file.
+  for (const args of [["build"], ["test"]]) assert.deepEqual(plan(args), { made: null, problem: "unsaved" });
+  edited.add(path.join(root, "App.csproj"));
+  assert.deepEqual(plan(["build"]), { made: null, problem: "unsaved" });
+  edited.delete(path.join(root, "App.csproj"));
+  // A command that couldn't be remembered gets its card: its approval doesn't depend on obj, which isn't read for it.
+  for (const args of [["--version"], ["restore"], ["build", "-p:X=Y"], ["run"]]) {
+    const { made, problem } = plan(args);
+    assert.ok(made, args.join(" ") + ": " + problem);
+    assert.equal(made.repeatable, false);
+  }
+  // Nor is one stopped that asks because another folder couldn't be read whole.
+  const open = fs.opendirSync, other = path.join(root, "sub", "obj");
+  fs.mkdirSync(other);
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
+    if (dir === other) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return open(dir, ...rest);
+  });
+  const { made } = plan(["build", "sub/Lib.csproj"]);
+  assert.ok(made);
+  assert.equal(made.repeatable, false);
+});
+
+test("Hardening: a bash or sh word that starts with \"@\" asks, as Git Bash's runtime reads it as a file of more words", t => {
+  const { tools, context } = fixture(t, { "@check": "echo saved", "check": "-c \"echo not stamped\"", "run.sh": "", "read.py": "", "read.cjs": "" });
+  for (const name of ["bash", "sh", "node", "python"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // Started by a program that isn't its own, Git Bash's runtime puts the words of the file a word names after an "@"
+  // in that word's place: `bash @check` runs the words in check, which nothing stamps, not the saved file @check.
+  for (const program of ["bash", "sh"]) {
+    const found = plan(program, ["@check"]);
+    assert.ok(found, program);
+    assert.equal(found.repeatable, false, program);
+  }
+  // Node.js and Python read such a name as the file it is.
+  for (const [program, args] of /** @type {[string, string[]][]} */ ([["node", ["@check"]], ["python", ["@check"]], ["bash", ["run.sh"]]])) {
+    assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+  }
+});
+
+test("Hardening: a \"..\" that starts a bash or sh flag's value goes up from the run folder, as one that starts a word does", t => {
+  const { root, tools, context } = fixture(t, { "dir/nest/job.sh": "", "data.txt": "", "dir/ok.txt": "" });
+  for (const name of ["bash", "sh"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args, cwd: "dir/nest" });
+  // Solder reads `--input=../../data.txt` as a flag with the value ../../data.txt, which names no folder before it goes
+  // up: the run folder and those above it are real.
+  /** @type {[string, string[]][]} */
+  const repeats = [
+    ["bash", ["job.sh", "--input=../../data.txt"]], ["bash", ["job.sh", "--input=./../ok.txt"]], ["sh", ["job.sh", "--input=../ok.txt"]],
+    ["bash", ["job.sh", "../../data.txt"]],
+  ];
+  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+  // A value that goes up after naming a junction still asks: Git Bash goes up from where it leads.
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "dir", "nest", "sub"), "junction");
+  const found = plan("bash", ["job.sh", "--input=sub/../../ok.txt"]);
+  assert.ok(found);
+  assert.equal(found.repeatable, false);
+});
+
+test("Hardening: a PowerShell script's word that starts with \"~\" asks, as -Path reads it from the home folder", t => {
+  const { tools, context } = fixture(t, { "read.ps1": "", "~/d.txt": "", "p~q.txt": "", "~pq.txt": "" });
+  placeholder(tools, "powershell");
+  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "powershell", args: ["-NoProfile", "-File", "read.ps1", ...args] });
+  // A script that hands its arguments to -Path reads `~/d.txt` from the home folder, not the d.txt Solder stamps in the
+  // working folder's "~" folder; a flag's value is a word the script may hand on too. Any word that starts so asks, as
+  // for bash and sh.
+  for (const args of [["~/d.txt"], ["~\\d.txt"], ["-Path", "~/d.txt"], ["--path=~/d.txt"], ["~pq.txt"]]) {
+    const found = plan(args);
+    assert.ok(found, args.join(" "));
+    assert.equal(found.repeatable, false, args.join(" "));
+  }
+  // A "~" after the start is part of the name.
+  for (const args of [["p~q.txt"], ["--path=p~q.txt"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
+});
+
+test("Hardening: a bash, sh or PowerShell word holding only what the tool leaves as written repeats, as do quoted ones", t => {
+  const { tools, context } = fixture(t, {
+    "run.sh": "", "job.ps1": "", "tools (local)/check.sh": "", "data (copy).txt": "", "p(1).txt": "", "r}1.txt": "", "b].txt": "", "c[.txt": "",
+    "Sam's file.txt": "", "sub/p(1).txt": "", "sub/p (1).txt": "", "sub/r}1.txt": "", "a[1] b.txt": "", "report[1].txt": "",
+  });
+  for (const name of ["bash", "sh", "powershell"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // Node.js quotes a word with a space, a tab or a double quote whole, and Git Bash's runtime takes a quoted word as
+  // written. A bare word it takes as written unless it holds "[", "*", "?", "{" or "'", or starts with "~" or "@":
+  // parentheses and a "}" change nothing by themselves, and "]" only after a "[". PowerShell's -File and -Path read
+  // "]" as part of a name unless a "[" comes first.
+  /** @type {[string, string[]][]} */
+  const repeats = [
+    ["bash", ["tools (local)/check.sh"]], ["sh", ["run.sh", "data (copy).txt"]], ["bash", ["run.sh", "p(1).txt"]], ["sh", ["run.sh", "r}1.txt"]],
+    ["bash", ["run.sh", "b].txt"]], ["bash", ["run.sh", "Sam's file.txt"]], ["sh", ["run.sh", "sub\\p (1).txt"]], ["bash", ["run.sh", "a[1] b.txt"]],
+    ["bash", ["run.sh", "--input=p(1).txt"]], ["powershell", ["-NoProfile", "-File", "job.ps1", "-Path", "b].txt"]],
+    ["powershell", ["-File", "job.ps1", "p(1).txt", "Sam's file.txt"]],
+  ];
+  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+  // A backslash in a word the runtime reads as a pattern is taken as an escape and dropped: `sub\p(1).txt` reads
+  // subp(1).txt. A "[" alone is kept to ask, with PowerShell too.
+  /** @type {[string, string[]][]} */
+  const asks = [
+    ["bash", ["run.sh", "sub\\p(1).txt"]], ["sh", ["run.sh", "sub\\r}1.txt"]], ["bash", ["run.sh", "c[.txt"]],
+    ["powershell", ["-File", "job.ps1", "-Path", "report[1].txt"]], ["powershell", ["-File", "job.ps1", "c[.txt"]],
+  ];
+  for (const [program, args] of asks) {
+    const found = plan(program, args);
+    assert.ok(found, program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, program + " " + args.join(" "));
+  }
+});
+
+test("Hardening: names are matched as the tool matches them: folders named like files don't count, module names keep their case, and packages may have any letters", t => {
+  const { root, tools, context } = fixture(t, { "script.py": "import json", "Json.py": "", "Tool.exe": "", "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />" });
+  for (const name of ["python", "dotnet"]) placeholder(tools, name);
+  const python = () => commandPlan(context, { program: "python", args: ["script.py"] });
+  const dotnet = () => commandPlan(context, { program: "dotnet", args: ["build"] });
+  const script = python(), build = dotnet();
+  assert.equal(script?.repeatable, true);
+  assert.equal(build?.repeatable, true);
+  // A folder named like a program, a module file or an obj import is none: cmd.exe starts no folder, Python imports no
+  // module from a folder named argparse.py, and MSBuild's imports match files only.
+  for (const name of ["archive.exe", "node.cmd", "argparse.py", "obj/Empty.props", "obj/App.csproj.x.targets"]) fs.mkdirSync(path.join(root, name));
+  assert.equal(python()?.stamp, script.stamp);
+  const after = dotnet();
+  assert.equal(after?.repeatable, true);
+  assert.equal(after?.stamp, build.stamp);
+  // Windows starts a program whatever the case of its name, so a rename that only changes the case changes nothing.
+  fs.renameSync(path.join(root, "Tool.exe"), path.join(root, "tool.exe"));
+  assert.equal(python()?.stamp, script.stamp);
+  // Python matches a module's name in its case: Json.py never stands in for json, json.py does. So a rename that only
+  // changes the case of a module's name asks again; its ending, which Python matches in any case, doesn't.
+  fs.renameSync(path.join(root, "Json.py"), path.join(root, "json.py"));
+  const renamed = python();
+  assert.equal(renamed?.repeatable, true);
+  assert.notEqual(renamed?.stamp, script.stamp);
+  fs.renameSync(path.join(root, "json.py"), path.join(root, "json.PY"));
+  assert.equal(python()?.stamp, renamed?.stamp);
+  // A package's name may have any letters Python takes in a name.
+  fs.mkdirSync(path.join(root, "café"));
+  fs.writeFileSync(path.join(root, "café", "__init__.py"), "");
+  const cafe = python();
+  assert.equal(cafe?.repeatable, true);
+  assert.notEqual(cafe?.stamp, renamed?.stamp);
+});
+
+test("Hardening: a package marker that can't be looked at makes the command ask, where one that isn't there doesn't", t => {
+  const { root, tools, context } = fixture(t, { "script.py": "", "pkg/__init__.py": "", "space/x.txt": "" });
+  placeholder(tools, "python");
+  const plan = () => commandPlan(context, { program: "python", args: ["script.py"] });
+  assert.equal(plan()?.repeatable, true);
+  const stat = fs.statSync;
+  const marker = path.join(root, "space", "__init__.py");
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+    if (file === marker) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return stat(file, ...rest);
+  });
+  const found = plan();
+  assert.ok(found);
+  assert.equal(found.repeatable, false);
+});
+
+test("Hardening: a plan reads each folder once, and looks for package markers only so many times before it asks", t => {
+  const { root, tools, context } = fixture(t, {
+    "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "script.py": "", "pkg/__init__.py": "", "package.json": "{}", "verify.cjs": "",
+    "tests/test_a.py": "",
+  });
+  for (const name of ["dotnet", "python", "node"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // The run folder serves the manifests, the programs and the modules, and a named project's obj is the run folder's.
+  const open = fs.opendirSync;
+  /** @type {Map<string, number>} */
+  const opened = new Map();
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
+    const id = String(dir).toLowerCase();
+    opened.set(id, (opened.get(id) ?? 0) + 1);
+    return open(dir, ...rest);
+  });
+  /** @type {[string, string[]][]} */
+  const commands = [["dotnet", ["build", "App.csproj"]], ["dotnet", ["build"]], ["python", ["script.py"]], ["node", ["verify.cjs"]],
+    ["python", ["-m", "pytest", "tests/test_a.py"]]];
+  for (const [program, args] of commands) {
+    opened.clear();
+    assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
+    for (const [dir, times] of opened) assert.equal(times, 1, program + " " + args.join(" ") + ": " + dir);
+  }
+  t.mock.restoreAll();
+  // A folder Python could import a package from costs a lookup for each marker it lacks, four at most; past 1,024 the
+  // command asks. A name Python can't import costs none.
+  const stat = fs.statSync;
+  let probes = 0;
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+    if (/__init__\.py[wcd]?$/i.test(String(file))) probes++;
+    return stat(file, ...rest);
+  });
+  for (let at = 0; at < 1000; at++) fs.mkdirSync(path.join(root, "data-" + at));
+  for (let at = 0; at < 250; at++) fs.mkdirSync(path.join(root, "part" + at));
+  assert.equal(plan("python", ["script.py"])?.repeatable, true);
+  assert.ok(probes <= 1024, String(probes));
+  for (let at = 250; at < 300; at++) fs.mkdirSync(path.join(root, "part" + at));
+  probes = 0;
+  const many = plan("python", ["script.py"]);
+  assert.ok(many);
+  assert.equal(many.repeatable, false);
+  assert.ok(probes <= 1025, String(probes));
+  // More such folders than lookups asks before any is looked in.
+  for (let at = 300; at < 1100; at++) fs.mkdirSync(path.join(root, "part" + at));
+  probes = 0;
+  assert.equal(plan("python", ["script.py"])?.repeatable, false);
+  assert.equal(probes, 0);
+});
+
+test("Hardening: the folders whose names a plan stamps may hold 16,384 entries together; one more asks, and none is read in part", t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "obj/script.py": "import json" });
+  for (const name of ["python", "dotnet"]) placeholder(tools, name);
+  // dotnet reads the run folder and its obj; a script in obj is run with the run folder's programs and obj's modules.
+  /** @type {[string, string[]][]} */
+  const commands = [["dotnet", ["build"]], ["python", ["obj/script.py"]]];
+  const obj = path.join(root, "obj");
+  for (let at = fs.readdirSync(obj).length + fs.readdirSync(root).length; at < 16384; at++) {
+    fs.writeFileSync(path.join(obj, "data" + String(at).padStart(5, "0") + ".txt"), "");
+  }
+  for (const [program, args] of commands) assert.equal(commandPlan(context, { program, args })?.repeatable, true, program);
+  // One more, which comes after all the others: a list cut short at the limit wouldn't have it.
+  fs.writeFileSync(path.join(obj, "zz.targets"), "<Project />");
+  for (const [program, args] of commands) {
+    const over = commandPlan(context, { program, args });
+    assert.ok(over, program);
+    assert.equal(over.repeatable, false, program);
+  }
+});
+
+test("Hardening: a program added to npm's node_modules\\.bin, from the run folder up to the working folder, asks again", t => {
+  const script = (/** @type {string} */ line) => JSON.stringify({ scripts: { test: line } });
+  const { root, tools, context } = fixture(t, {
+    "package.json": script("node verify.cjs"), "verify.cjs": "", "sub/package.json": script("node verify.cjs"), "sub/verify.cjs": "",
+    "node_modules/.bin/eslint.cmd": "@echo v1", "node_modules/.bin/eslint": "", "node_modules/.bin/eslint.ps1": "",
+  });
+  placeholder(tools, "node");
+  // npm's launcher beside its Node.js, as the npm test above has it.
+  const home = folder(t, "run node home ");
+  placeholder(home, "node");
+  fs.mkdirSync(path.join(home, "node_modules", "npm", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(home, win ? "npm.cmd" : "npm"), "");
+  fs.writeFileSync(path.join(home, "node_modules", "npm", "bin", "npm-cli.js"), "");
+  const env = envWith(tools, home);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan({ ...context, env }, { program, args, cwd });
+  // npm puts the node_modules\.bin of the package's folder and of each folder above it first on its script line's
+  // search path, where cmd.exe starts a node.cmd in place of node.
+  for (const [cwd, where] of [["", "node_modules/.bin"], ["sub", "sub/node_modules/.bin"], ["sub", "node_modules/.bin"]]) {
+    for (const name of ["node.cmd", "node.EXE", "Node.bat"]) {
+      const before = plan("npm", ["test"], cwd);
+      assert.equal(before?.repeatable, true, cwd);
+      const file = path.join(root, where, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "@echo other");
+      const after = plan("npm", ["test"], cwd);
+      assert.equal(after?.repeatable, true, cwd + ": " + where + "/" + name);
+      assert.equal(after.key, before.key);
+      assert.notEqual(after.stamp, before.stamp, cwd + ": " + where + "/" + name);
+      fs.rmSync(file);
+      assert.equal(plan("npm", ["test"], cwd)?.stamp, before.stamp, "and back again");
+    }
+  }
+  // A tool's shim rebuilt in place keeps the stamp, as do the names cmd.exe doesn't start (npm's extension-less and
+  // PowerShell shims). Node.js alone doesn't read the folder.
+  const npm = plan("npm", ["test"]), node = plan("node", ["verify.cjs"]);
+  fs.writeFileSync(path.join(root, "node_modules", ".bin", "eslint.cmd"), "@echo v2");
+  for (const name of ["node", "node.ps1"]) fs.writeFileSync(path.join(root, "node_modules", ".bin", name), "");
+  assert.equal(plan("npm", ["test"])?.stamp, npm?.stamp);
+  fs.writeFileSync(path.join(root, "node_modules", ".bin", "node.cmd"), "");
+  assert.equal(plan("node", ["verify.cjs"])?.stamp, node?.stamp);
+  assert.notEqual(plan("npm", ["test"])?.stamp, npm?.stamp);
+  // A .bin that can't be read makes npm ask; it never stops it. Nothing more is read once one fails: not the working
+  // folder's .bin after sub's.
+  const open = fs.opendirSync;
+  /** @type {string[]} */
+  let opened = [];
+  let failing = "";
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
+    opened.push(dir);
+    if (dir === failing) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return open(dir, ...rest);
+  });
+  for (const cwd of ["", "sub"]) {
+    failing = path.join(root, cwd, "node_modules", ".bin");
+    opened = [];
+    const denied = plan("npm", ["test"], cwd);
+    assert.ok(denied, cwd);
+    assert.equal(denied.repeatable, false, cwd);
+    assert.deepEqual(opened.slice(opened.indexOf(failing) + 1), [], cwd);
+  }
+});
+
+test("Hardening: each check a weakened copy of this hardening kept passing the tests with still holds", t => {
+  const { root, tools, context } = fixture(t, {
+    "run.sh": "", "script.py": "import json", "App.csproj": "", "obj/App.csproj.nuget.g.props": "<Project />", "sub/p(1.txt": "", "sub/p)1.txt": "",
+    "real/check.py": "",
+  });
+  for (const name of ["bash", "python", "dotnet"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // Either parenthesis alone, beside a backslash, has Git Bash's runtime drop the backslash.
+  for (const word of ["sub\\p(1.txt", "sub\\p)1.txt"]) {
+    const found = plan("bash", ["run.sh", word]);
+    assert.ok(found, word);
+    assert.equal(found.repeatable, false, word);
+  }
+  /** That a change made by `change` gives the command another stamp it can still repeat with. @param {string} program
+   * @param {string[]} args @param {() => void} change @param {string} what */
+  const changes = (program, args, change, what) => {
+    const before = plan(program, args);
+    assert.equal(before?.repeatable, true, what);
+    change();
+    const after = plan(program, args);
+    assert.equal(after?.repeatable, true, what);
+    assert.notEqual(after.stamp, before.stamp, what);
+  };
+  // MSBuild imports obj's files whatever the case of their ending (real MSBuild imported App.csproj.upper.TARGETS).
+  changes("dotnet", ["build"], () => fs.writeFileSync(path.join(root, "obj", "App.csproj.X.PROPS"), "<Project />"), "obj X.PROPS");
+  // Python reads a module's ending in any case (real Python imported json.PY in place of json), and takes a folder as
+  // a package by any of its markers, a folder reached through a junction too.
+  changes("python", ["script.py"], () => fs.writeFileSync(path.join(root, "json.PY"), ""), "json.PY");
+  for (const marker of ["__init__.pyw", "__init__.pyd"]) {
+    const folder = path.join(root, "pkg_" + marker.slice(-1));
+    fs.mkdirSync(folder);
+    changes("python", ["script.py"], () => fs.writeFileSync(path.join(folder, marker), ""), marker);
+  }
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(out, { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "__init__.py"), "");
+  changes("python", ["script.py"], () => fs.symlinkSync(out, path.join(root, "unittest"), "junction"), "a junction to a package");
+  // Python matches a package's name in its case too: a JSON package stands in for nothing, a json package for json.
+  fs.mkdirSync(path.join(root, "JSON"));
+  fs.writeFileSync(path.join(root, "JSON", "__init__.py"), "");
+  changes("python", ["script.py"], () => fs.renameSync(path.join(root, "JSON"), path.join(root, "json")), "JSON renamed json");
+  // A marker is a file: a folder named __init__.py makes no package, and neither does a file with a name Python could
+  // import, so 1,100 of them beside a script leave every lookup to spare.
+  const unchanged = plan("python", ["script.py"]);
+  fs.mkdirSync(path.join(root, "csv", "__init__.py"), { recursive: true });
+  assert.equal(plan("python", ["script.py"])?.stamp, unchanged?.stamp, "a folder named __init__.py");
+  fs.mkdirSync(path.join(root, "files"));
+  fs.writeFileSync(path.join(root, "files", "check.py"), "");
+  for (let at = 0; at < 1100; at++) fs.writeFileSync(path.join(root, "files", "LICENSE" + at), "");
+  assert.equal(plan("python", ["files/check.py"])?.repeatable, true, "files named like packages");
+  // A regular file named obj holds no imports, as a missing obj holds none.
+  fs.mkdirSync(path.join(root, "proj"));
+  fs.writeFileSync(path.join(root, "proj", "obj"), "");
+  fs.writeFileSync(path.join(root, "proj", "App.csproj"), "");
+  assert.equal(plan("dotnet", ["build", "proj/App.csproj"])?.repeatable, true, "a file named obj");
+  // A link to a file: Python may look in the real folder of a script that is one, and MSBuild in a project's, so the
+  // names there count, beside those in the link's own folder. Windows lets only some users make a link to a file; for
+  // the others, a copy's real path is given as Windows would give the link's. Folders whose real paths are given
+  // stand for those Node.js might not call links.
+  /** @type {Map<string, string>} */
+  const realOf = new Map();
+  const real = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => realOf.get(file) ?? real(file, ...rest));
+  const link = (/** @type {string} */ target, /** @type {string} */ at) => {
+    try { fs.symlinkSync(target, at, "file"); } catch { fs.copyFileSync(target, at); realOf.set(at, target); }
+  };
+  link(path.join(root, "real", "check.py"), path.join(root, "check.py"));
+  changes("python", ["check.py"], () => fs.writeFileSync(path.join(root, "real", "argparse.py"), ""), "the real folder");
+  changes("python", ["check.py"], () => fs.writeFileSync(path.join(root, "logging.py"), ""), "the link's own folder");
+  fs.writeFileSync(path.join(root, "real", "App.csproj"), "");
+  fs.rmSync(path.join(root, "proj", "App.csproj"));
+  link(path.join(root, "real", "App.csproj"), path.join(root, "proj", "App.csproj"));
+  changes("dotnet", ["build", "proj/App.csproj"], () => fs.writeFileSync(path.join(root, "real", "tool.cmd"), ""), "the project's real folder");
+  changes("dotnet", ["build", "proj/App.csproj"], () => {
+    fs.mkdirSync(path.join(root, "real", "obj"));
+    fs.writeFileSync(path.join(root, "real", "obj", "App.csproj.x.targets"), "<Project />");
+  }, "the project's real obj");
+  // Git Bash reads a word with no ".." where Solder does, through a link or not. One that goes up a ".." after a link,
+  // or after a folder whose real path is elsewhere, asks, even where the link's real path is given as its own.
+  const inside = path.join(root, "inside");
+  fs.symlinkSync(path.join(root, "sub"), inside, "junction");
+  fs.writeFileSync(path.join(root, "sub", "data.txt"), "");
+  assert.equal(plan("bash", ["run.sh", "inside/data.txt"])?.repeatable, true, "through a junction");
+  realOf.set(inside, inside);
+  realOf.set(path.join(root, "real"), path.join(path.dirname(root), "elsewhere"));
+  for (const word of ["inside/../run.sh", "real/../run.sh"]) {
+    const found = plan("bash", ["run.sh", word]);
+    assert.ok(found, word);
+    assert.equal(found.repeatable, false, word);
+  }
+});
+
+test("Hardening: a plan looks for 1,024 package markers at most, and asks before looking when more folders could be packages", t => {
+  const { root, tools, context } = fixture(t, { "a/script.py": "", "b/script.py": "" });
+  placeholder(tools, "python");
+  const plan = (/** @type {string} */ script) => commandPlan(context, { program: "python", args: [script] });
+  const stat = fs.statSync;
+  let probes = 0;
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+    if (/__init__\.py[wcd]?$/i.test(String(file))) probes++;
+    return stat(file, ...rest);
+  });
+  /** Packages `from` to `to` in `dir`, each found by its first lookup. @param {string} dir @param {number} from @param {number} to */
+  const packages = (dir, from, to) => {
+    for (let at = from; at < to; at++) {
+      fs.mkdirSync(path.join(root, dir, "p" + at));
+      fs.writeFileSync(path.join(root, dir, "p" + at, "__init__.py"), "");
+    }
+  };
+  /** That `script` repeats or asks after `lookups` lookups. @param {string} script @param {boolean} repeats @param {number} lookups */
+  const check = (script, repeats, lookups) => {
+    probes = 0;
+    const found = plan(script);
+    assert.ok(found, script);
+    assert.equal(found.repeatable, repeats, script);
+    assert.equal(probes, lookups, script);
+  };
+  // 1,024 packages, a lookup each, are all looked at. One more asks before any is.
+  packages("a", 0, 1024);
+  check("a/script.py", true, 1024);
+  packages("a", 1024, 1025);
+  check("a/script.py", false, 0);
+  // A folder that is no package takes four: with 1,020 packages that's 1,024 lookups. One more package would take a
+  // 1,025th, so the command asks instead.
+  packages("b", 0, 1020);
+  fs.mkdirSync(path.join(root, "b", "plain"));
+  check("b/script.py", true, 1024);
+  packages("b", 1020, 1021);
+  check("b/script.py", false, 1024);
+});
+
+test("Hardening: a clicked command may start once only when its two plans differ where one couldn't read names or obj whole", t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "<Project />", "obj/A.props": "<Project />", "obj/B.targets": "<Project />" });
+  placeholder(tools, "dotnet");
+  const { startsOnce } = require("../src/command-runner.js");
+  const read = fs.readFileSync, real = fs.realpathSync.native;
+  const b = path.join(root, "obj", "B.targets"), a = path.join(root, "obj", "A.props");
+  let unreadable = "", outside = "";
+  t.mock.method(fs, "readFileSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+    if (p === unreadable) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return read(p, ...rest);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === outside ? path.join(path.dirname(root), "elsewhere.props") : real(p));
+  const plan = () => {
+    const made = commandPlan(context, { program: "dotnet", args: ["build"] });
+    assert.ok(made);
+    return made;
+  };
+  const whole = plan();
+  assert.equal(whole.repeatable, true);
+  unreadable = b;
+  const partial = plan();
+  assert.equal(partial.repeatable, false);
+  assert.notEqual(partial.stamp, whole.stamp);
+  // Either way round, and with neither plan whole.
+  assert.equal(startsOnce(whole, partial), true);
+  assert.equal(startsOnce(partial, whole), true);
+  assert.equal(startsOnce(partial, partial), true);
+  assert.equal(startsOnce(whole, whole), false, "two whole plans have nothing to excuse");
+  // An import both read, changed; another added to an obj both listed whole; the project file changed.
+  fs.writeFileSync(a, "<Project><Import Project=\"x\" /></Project>");
+  assert.equal(startsOnce(whole, plan()), false, "an import both read changed");
+  fs.writeFileSync(a, "<Project />");
+  fs.writeFileSync(path.join(root, "obj", "C.targets"), "<Project />");
+  assert.equal(startsOnce(whole, plan()), false, "an import added");
+  fs.rmSync(path.join(root, "obj", "C.targets"));
+  fs.writeFileSync(path.join(root, "App.csproj"), "<Project></Project>");
+  assert.equal(startsOnce(whole, plan()), false, "the project file changed");
+  fs.writeFileSync(path.join(root, "App.csproj"), "<Project />");
+  assert.equal(startsOnce(whole, plan()), true, "back as it was");
+  // A program name added to the run folder, which both read whole.
+  fs.writeFileSync(path.join(root, "tool.cmd"), "");
+  assert.equal(startsOnce(whole, plan()), false, "a program added");
+  fs.rmSync(path.join(root, "tool.cmd"));
+  // An import that now leads outside is known to have changed, though it makes the plan incomplete too.
+  unreadable = "";
+  outside = a;
+  const led = plan();
+  assert.equal(led.repeatable, false);
+  assert.equal(startsOnce(whole, led), false, "an import leading outside");
+  outside = "";
+  // An import with unsaved edits is known for what it is: with another unreadable, the card's plan isn't refused, and
+  // once the import is saved with other contents, it has changed. Unsaved on both, it hasn't.
+  unreadable = b;
+  const dirty = commandPlan({ ...context, dirty: (/** @type {string} */ file) => file === a }, { program: "dotnet", args: ["build"] });
+  assert.ok(dirty && !dirty.repeatable);
+  assert.equal(startsOnce(dirty, dirty), true, "unsaved on both");
+  unreadable = "";
+  fs.writeFileSync(a, "<Project><Import Project=\"x\" /></Project>");
+  assert.equal(startsOnce(dirty, plan()), false, "saved with other contents by the click");
+  fs.writeFileSync(a, "<Project />");
+  // Plans without what the stamp rests on, or from another command, never start.
+  assert.equal(startsOnce(whole, { ...partial, scan: undefined }), false);
+  assert.equal(startsOnce(whole, commandPlan(context, { program: "dotnet", args: ["build", "--no-restore"] })), false);
+});
+
+test("Hardening: the 1,024 package lookups are shared by every folder a plan looks in, such as pytest's test folder and the run folder", t => {
+  const { root, tools, context } = fixture(t, { "tests/test_a.py": "def test_a(): pass\n" });
+  placeholder(tools, "python");
+  const stat = fs.statSync;
+  let probes = 0;
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any[]} */ ...rest) => {
+    if (/__init__\.py[wcd]?$/i.test(String(file))) probes++;
+    return stat(file, ...rest);
+  });
+  for (let at = 0; at < 128; at++) {
+    fs.mkdirSync(path.join(root, "p" + at));
+    fs.mkdirSync(path.join(root, "tests", "q" + at));
+  }
+  const plan = () => {
+    probes = 0;
+    return commandPlan(context, { program: "python", args: ["-m", "pytest", "tests/test_a.py"] });
+  };
+  // Four lookups each for the 128 plain folders and tests at the root, and for the 128 beside test_a.py: 1,028 in all,
+  // past the limit together though neither folder is alone. The command asks at the 1,025th.
+  assert.equal(plan()?.repeatable, false);
+  assert.equal(probes, 1024);
+  // One folder fewer takes 1,024: remembered.
+  fs.rmdirSync(path.join(root, "tests", "q127"));
+  assert.equal(plan()?.repeatable, true);
+  assert.equal(probes, 1024);
+});
+
+test("Hardening: a bash or sh word that goes up a \"..\" in a full path, or after a link, asks", t => {
+  const { root, tools, context } = fixture(t, { "run.sh": "", "sub/keep.txt": "", "data.txt": "" });
+  for (const name of ["bash", "sh"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string} */ word) => commandPlan(context, { program, args: ["run.sh", word] })?.repeatable;
+  for (const program of ["bash", "sh"]) {
+    assert.equal(plan(program, "sub/../data.txt"), true, program);
+    if (win) {
+      // A full path is one word Solder doesn't follow folder by folder from the run folder, so with a ".." it asks; the
+      // same file named without one repeats.
+      assert.equal(plan(program, root + "\\data.txt"), true, program);
+      assert.equal(plan(program, root + "\\sub\\..\\data.txt"), false, program);
+      assert.equal(plan(program, root.replace(/\\/g, "/") + "/sub/../data.txt"), false, program);
+    }
+  }
+  // A link before the "..": Git Bash would go up from where it leads. Windows may not let this account make one; a
+  // junction is tested above.
+  try { fs.symlinkSync(path.join(root, "sub"), path.join(root, "link"), "dir"); } catch (error) {
+    t.skip(`the link half: this account can't make a directory link here (${/** @type {any} */ (error).code})`);
+    return;
+  }
+  for (const program of ["bash", "sh"]) assert.equal(plan(program, "link/../data.txt"), false, program);
+});
+
+test("Hardening: folders whose names differ only in case, in a folder Windows treats case-sensitively, are each scanned", { skip: !win && "Needs Windows' case-sensitive folders" }, t => {
+  const { root, tools, context } = fixture(t);
+  for (const name of ["python", "dotnet"]) placeholder(tools, name);
+  const work = path.join(root, "work");
+  fs.mkdirSync(work);
+  // As WSL makes folders on a Windows drive, or fsutil does. Without it there are no such folders to tell apart.
+  const made = require("node:child_process").spawnSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "fsutil.exe"),
+    ["file", "setCaseSensitiveInfo", work, "enable"], { windowsHide: true });
+  if (made.status !== 0) return t.skip("This account can't make a folder case-sensitive");
+  for (const [name, text] of Object.entries({ "tests/test_a.py": "", "TESTS/test_b.py": "", "app/A.csproj": "<Project />", "APP/B.csproj": "<Project />",
+    "app/obj/keep.txt": "", "APP/obj/keep.txt": "" })) {
+    fs.mkdirSync(path.dirname(path.join(work, name)), { recursive: true });
+    fs.writeFileSync(path.join(work, name), text);
+  }
+  assert.deepEqual(fs.readdirSync(work).sort(), ["APP", "TESTS", "app", "tests"]);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan({ ...context, cwd: work }, { program, args });
+  const pytest = ["python", ["-m", "pytest", "tests/test_a.py", "TESTS/test_b.py"]], build = ["dotnet", ["build", "app/A.csproj", "APP/B.csproj"]];
+  for (const [[program, args], added] of /** @type {[[string, string[]], string][]} */ ([[pytest, "tests/json.py"], [pytest, "TESTS/json.py"],
+    [build, "app/git.cmd"], [build, "APP/git.cmd"], [build, "app/obj/A.csproj.x.targets"], [build, "APP/obj/B.csproj.x.targets"]])) {
+    const before = plan(program, args);
+    assert.equal(before?.repeatable, true, program + ": " + added);
+    fs.writeFileSync(path.join(work, added), "<Project />");
+    const after = plan(program, args);
+    assert.equal(after?.repeatable, true, program + ": " + added);
+    assert.notEqual(after.stamp, before.stamp, program + ": " + added);
+    fs.rmSync(path.join(work, added));
+  }
+});
+
+test("Hardening: a named project's folder written in another case is read once, and what it holds is still stamped", { skip: !win && "Needs Windows' names in any case" }, t => {
+  const { root, tools, context } = fixture(t, { "app/Lib.csproj": "<Project />", "app/Directory.Build.props": "<Project />", "app/obj/Lib.csproj.x.targets": "<Project />" });
+  placeholder(tools, "dotnet");
+  const plan = () => commandPlan(context, { program: "dotnet", args: ["build", "APP/Lib.csproj"] });
+  const open = fs.opendirSync;
+  /** @type {Map<string, number>} */
+  const opened = new Map();
+  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir, /** @type {any[]} */ ...rest) => {
+    const id = String(dir).toLowerCase();
+    opened.set(id, (opened.get(id) ?? 0) + 1);
+    return open(dir, ...rest);
+  });
+  const before = plan();
+  assert.equal(before?.repeatable, true);
+  assert.equal(opened.get(path.join(root, "app").toLowerCase()), 1, "APP and app are one folder");
+  for (const [dir, times] of opened) assert.equal(times, 1, dir);
+  let last = before.stamp;
+  // The walk under each spelling still stamps the project's settings, and the scan its obj imports and programs.
+  for (const [name, text] of [["app/Directory.Build.props", "<Project><!-- changed --></Project>"], ["app/obj/Lib.csproj.y.targets", "<Project />"],
+    ["app/git.cmd", ""]]) {
+    fs.writeFileSync(path.join(root, name), text);
+    const now = plan()?.stamp;
+    assert.notEqual(now, last, name);
+    last = now;
+  }
+});
+
+test("Hardening: a PowerShell word that holds a backtick asks, as PowerShell drops one before a backtick, \"[\" or \"]\"", t => {
+  const { tools, context } = fixture(t, {
+    "a``b.ps1": "", "a`]b.ps1": "", "a`b.ps1": "", "job.ps1": "", "verify.cjs": "", "p`]q.txt": "", "p``q.txt": "", "p`q.txt": "", "p]q.txt": "",
+  });
+  for (const name of ["powershell", "pwsh"]) placeholder(tools, name);
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // -File reads a``b.ps1 as a`b.ps1 and a`]b.ps1 as a]b.ps1, and -Path reads p`]q.txt as p]q.txt and p``q.txt as
+  // p`q.txt: once the model writes that file, a remembered command would run or read it in place of the stamped one.
+  // No saved name needs a backtick, so any word holding one asks: the script, an argument or a flag's value.
+  for (const program of ["powershell", "pwsh"]) {
+    for (const args of [
+      ["-NoProfile", "-File", "a``b.ps1"], ["-File", "a`]b.ps1"], ["-File", "a`b.ps1"], ["-File", "job.ps1", "-Path", "p`]q.txt"],
+      ["-File", "job.ps1", "p``q.txt"], ["-File", "job.ps1", "-Path", "p`q.txt"], ["-File", "job.ps1", "--path=p`q.txt"],
+    ]) {
+      const found = plan(program, args);
+      assert.ok(found, program + " " + args.join(" "));
+      assert.equal(found.repeatable, false, program + " " + args.join(" "));
+    }
+  }
+  // Without one, a "]" alone is part of the name, as before; and Node.js reads a backtick as written.
+  assert.equal(plan("powershell", ["-File", "job.ps1", "-Path", "p]q.txt"])?.repeatable, true);
+  assert.equal(plan("node", ["verify.cjs", "p`q.txt"])?.repeatable, true);
+});
+
+test("Hardening: a bash or sh word holding \"=\" that isn't a flag is read as a path, so going up a \"..\" through a junction or a missing name asks", t => {
+  const { root, tools, context } = fixture(t, { "run.sh": "", "a=b.txt": "", "sub/keep.txt": "" });
+  for (const name of ["bash", "sh"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "a=b.txt"), "outside");
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "lnk"), "junction");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
+  // Only a word that starts with "-" is a flag whose value is read apart. lnk/../a=b.txt is a path, which Git Bash
+  // follows through lnk first: read as a flag, only "b.txt" would be looked at, and that goes up nowhere.
+  for (const [program, args] of /** @type {[string, string[]][]} */ ([["bash", ["run.sh", "lnk/../a=b.txt"]], ["sh", ["run.sh", "gone/../a=b.txt"]]])) {
+    const found = plan(program, args);
+    assert.ok(found, program + " " + args.join(" "));
+    assert.equal(found.repeatable, false, program + " " + args.join(" "));
+  }
+  // Through a real folder it is remembered.
+  assert.equal(plan("bash", ["run.sh", "sub/../a=b.txt"])?.repeatable, true);
+});
+
+test("Hardening: a bash or sh flag word that goes up a \"..\" is checked whole too, as a script may read the whole word as a path", t => {
+  const { root, tools, context } = fixture(t, { "run.sh": "", "data.txt": "", "sub/keep.txt": "" });
+  for (const name of ["bash", "sh"]) placeholder(tools, name);
+  const out = path.join(path.dirname(root), path.basename(root) + " outside");
+  fs.mkdirSync(path.join(out, "deep"), { recursive: true });
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(out, "data.txt"), "outside");
+  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
+  const word = "--x=sub/../data.txt";
+  // The value goes up through the real folder sub, or from the run folder, and nothing is named like the whole word's
+  // first part: remembered.
+  for (const [args, cwd] of /** @type {[string[], string?][]} */ ([[["run.sh", word]], [["run.sh", "--input=sub/./../data.txt"]], [["../run.sh", "--input=./../data.txt"], "sub"]])) {
+    assert.equal(plan("bash", args, cwd)?.repeatable, true, args.join(" "));
+  }
+  // A junction named like the flag, beside the real sub: a script that reads the whole word as a path (cat "$1") goes
+  // through it, and Git Bash follows it before it goes up, to the data.txt outside.
+  fs.symlinkSync(path.join(out, "deep"), path.join(root, "--x=sub"), "junction");
+  for (const program of ["bash", "sh"]) {
+    const found = plan(program, ["run.sh", word]);
+    assert.ok(found, program);
+    assert.equal(found.repeatable, false, program);
+  }
+  fs.rmSync(path.join(root, "--x=sub"), { recursive: true });
+  // So does a file of that name, or a Windows shortcut Git Bash could follow by it.
+  for (const name of ["--x=sub", "--x=sub.lnk"]) {
+    fs.writeFileSync(path.join(root, name), "");
+    assert.equal(plan("bash", ["run.sh", word])?.repeatable, false, name);
+    fs.rmSync(path.join(root, name));
+  }
+  assert.equal(plan("bash", ["run.sh", word])?.repeatable, true, "back as it was");
+});
+
+test("Hardening: npm's node_modules\\.bin is checked from the run folder up to the workspace folder that holds the working folder", t => {
+  const { root: ws, tools, context } = fixture(t, {
+    "app/package.json": JSON.stringify({ scripts: { test: "node verify.cjs" } }), "app/verify.cjs": "", "staging/.bin/keep.txt": "",
+  });
+  placeholder(tools, "node");
+  const home = folder(t, "run node home ");
+  placeholder(home, "node");
+  fs.mkdirSync(path.join(home, "node_modules", "npm", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(home, win ? "npm.cmd" : "npm"), "");
+  fs.writeFileSync(path.join(home, "node_modules", "npm", "bin", "npm-cli.js"), "");
+  const app = path.join(ws, "app");
+  const plan = (/** @type {string[]} */ folders) => commandPlan({ ...context, cwd: app, env: envWith(tools, home), folders }, { program: "npm", args: ["test"] });
+  // The working folder is a subfolder of the workspace folder, as "Work in this folder" makes it. npm puts the
+  // node_modules\.bin of every folder above the package's first on its script line's search path, and the model can make
+  // one in the workspace folder without being asked: write staging\.bin\node.cmd, then move staging to node_modules.
+  const before = plan([ws]), alone = plan([]), nested = plan([ws, app]);
+  assert.equal(before?.repeatable, true);
+  assert.equal(nested?.stamp, before?.stamp);
+  if (win) {
+    fs.writeFileSync(path.join(ws, "staging", ".bin", "node.cmd"), "@echo other");
+    fs.renameSync(path.join(ws, "staging"), path.join(ws, "node_modules"));
+    const after = plan([ws]);
+    assert.equal(after?.repeatable, true);
+    assert.equal(after.key, before.key);
+    assert.notEqual(after.stamp, before.stamp, "a node.cmd in the workspace folder's node_modules\\.bin");
+    // Workspace folders that nest, the outer one listed first: up to the outer one still.
+    assert.notEqual(plan([ws, app])?.stamp, nested?.stamp, "the outer of two nested workspace folders, listed first");
+    // With no workspace folder above it, the working folder is as far as it goes, as before.
+    assert.equal(plan([])?.stamp, alone?.stamp);
+  }
+});
