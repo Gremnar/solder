@@ -2455,3 +2455,58 @@ test("Hardening: a plan looks for 1,024 package markers at most, and asks before
   packages("b", 1020, 1021);
   check("b/script.py", false, 1024);
 });
+
+test("Hardening: a clicked command may start once only when its two plans differ where one couldn't read names or obj whole", t => {
+  const { root, tools, context } = fixture(t, { "App.csproj": "<Project />", "obj/A.props": "<Project />", "obj/B.targets": "<Project />" });
+  placeholder(tools, "dotnet");
+  const { startsOnce } = require("../src/command-runner.js");
+  const read = fs.readFileSync, real = fs.realpathSync.native;
+  const b = path.join(root, "obj", "B.targets"), a = path.join(root, "obj", "A.props");
+  let unreadable = "", outside = "";
+  t.mock.method(fs, "readFileSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+    if (p === unreadable) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return read(p, ...rest);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === outside ? path.join(path.dirname(root), "elsewhere.props") : real(p));
+  const plan = () => {
+    const made = commandPlan(context, { program: "dotnet", args: ["build"] });
+    assert.ok(made);
+    return made;
+  };
+  const whole = plan();
+  assert.equal(whole.repeatable, true);
+  unreadable = b;
+  const partial = plan();
+  assert.equal(partial.repeatable, false);
+  assert.notEqual(partial.stamp, whole.stamp);
+  // Either way round, and with neither plan whole.
+  assert.equal(startsOnce(whole, partial), true);
+  assert.equal(startsOnce(partial, whole), true);
+  assert.equal(startsOnce(partial, partial), true);
+  assert.equal(startsOnce(whole, whole), false, "two whole plans have nothing to excuse");
+  // An import both read, changed; another added to an obj both listed whole; the project file changed.
+  fs.writeFileSync(a, "<Project><Import Project=\"x\" /></Project>");
+  assert.equal(startsOnce(whole, plan()), false, "an import both read changed");
+  fs.writeFileSync(a, "<Project />");
+  fs.writeFileSync(path.join(root, "obj", "C.targets"), "<Project />");
+  assert.equal(startsOnce(whole, plan()), false, "an import added");
+  fs.rmSync(path.join(root, "obj", "C.targets"));
+  fs.writeFileSync(path.join(root, "App.csproj"), "<Project></Project>");
+  assert.equal(startsOnce(whole, plan()), false, "the project file changed");
+  fs.writeFileSync(path.join(root, "App.csproj"), "<Project />");
+  assert.equal(startsOnce(whole, plan()), true, "back as it was");
+  // A program name added to the run folder, which both read whole.
+  fs.writeFileSync(path.join(root, "tool.cmd"), "");
+  assert.equal(startsOnce(whole, plan()), false, "a program added");
+  fs.rmSync(path.join(root, "tool.cmd"));
+  // An import that now leads outside is known to have changed, though it makes the plan incomplete too.
+  unreadable = "";
+  outside = a;
+  const led = plan();
+  assert.equal(led.repeatable, false);
+  assert.equal(startsOnce(whole, led), false, "an import leading outside");
+  outside = "";
+  // Plans without what the stamp rests on, or from another command, never start.
+  assert.equal(startsOnce(whole, { ...partial, scan: undefined }), false);
+  assert.equal(startsOnce(whole, commandPlan(context, { program: "dotnet", args: ["build", "--no-restore"] })), false);
+});

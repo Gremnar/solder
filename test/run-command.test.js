@@ -94,7 +94,8 @@ function fakeRunner(t) {
 
 /** Two chats in one trusted workspace, working in folders `a` and `b`; the first is on screen. @param {any} t */
 async function fixture(t) {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-"));
+  // Its real path, as the runtime takes the working folder only by that: the system Temp folder may have a short name.
+  const top = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-")));
   t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
   const root = path.join(top, "workspace"), storage = path.join(top, "store");
   const a = path.join(root, "a"), b = path.join(root, "b");
@@ -659,4 +660,223 @@ test("A command's details say what was asked for, where, and whether a remembere
   assert.match(posted[0].output, /^Command request\nWorking folder\nC:\\work\\a b\nCommand\n& 'C:\\Program Files\\nodejs\\npm\.cmd' test\n\nExit 1$/);
   assert.match(posted[1].output, /^Command request · remembered command\n/);
   assert.doesNotMatch(posted[0].output, /Test request/);
+});
+
+const win = process.platform === "win32";
+
+/**
+ * The real planner, on stand-ins for dotnet, npm (its batch file, its entry script and the Node.js beside it), python and
+ * bash first on its search path. The fixture's recording runtime still starts nothing. @param {any} t
+ */
+function realPlanner(t) {
+  const tools = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-tools-")));
+  t.after(() => fs.rmSync(tools, { recursive: true, force: true, maxRetries: 5 }));
+  for (const name of ["dotnet.exe", "python.exe", "bash.exe", "node.exe", "npm.cmd", path.join("node_modules", "npm", "bin", "npm-cli.js")]) {
+    fs.mkdirSync(path.dirname(path.join(tools, name)), { recursive: true });
+    fs.writeFileSync(path.join(tools, name), "");
+  }
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^path$/i.test(name))), PATH: tools };
+  runner.commandPlan = (/** @type {any} */ context, /** @type {any} */ args, /** @type {any} */ report) =>
+    original.commandPlan({ ...context, env }, args, report);
+}
+
+/** Writes `files` into `dir`. @param {string} dir @param {Record<string, string>} files */
+function writeAll(dir, files) {
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), text);
+  }
+}
+
+/**
+ * The commands a scan of names or obj serves, the files each needs, and the folder or file whose read a test makes fail:
+ * a file in obj that can't be read, npm's node_modules\.bin or the run folder that can't be opened.
+ * @type {{program:string, args:string[], files:Record<string, string>, fails:string, how:"open"|"read"}[]}
+ */
+const SCANNED = [
+  { program: "dotnet", args: ["build"], files: { "App.csproj": "<Project />", "obj/Unrelated.targets": "<Project />" }, fails: "obj/Unrelated.targets", how: "read" },
+  { program: "npm", args: ["test"], files: { "package.json": JSON.stringify({ scripts: { test: "node test.js" } }), "node_modules/.bin/keep.txt": "" },
+    fails: "node_modules/.bin", how: "open" },
+  { program: "python", args: ["test.py"], files: { "test.py": "" }, fails: ".", how: "open" },
+  { program: "bash", args: ["run.sh"], files: { "run.sh": "" }, fails: ".", how: "open" },
+];
+
+/**
+ * Makes the read `fault` names fail while it is set, and counts the failures. @param {any} t
+ * @returns {{fault: {how: string, file: string} | null, hits: number}}
+ */
+function faults(t) {
+  const state = { fault: /** @type {{how: string, file: string} | null} */ (null), hits: 0 };
+  const open = fs.opendirSync, read = fs.readFileSync;
+  const hit = (/** @type {string} */ how, /** @type {unknown} */ at) =>
+    state.fault?.how === how && typeof at === "string" && !path.relative(at, state.fault.file) && ++state.hits;
+  t.mock.method(fs, "opendirSync", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
+    if (hit("open", at)) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return open(at, ...rest);
+  });
+  t.mock.method(fs, "readFileSync", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
+    if (hit("read", at)) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return read(at, ...rest);
+  });
+  return state;
+}
+
+test("Hardening: a click starts a command once when a scan of names or obj could read whole on only one of its two plans, and remembers nothing", { skip: !win && "Needs Windows' program names" }, async t => {
+  const { panel, first, a, fake, args, plan, live } = await fixture(t);
+  realPlanner(t);
+  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
+  const state = faults(t);
+  for (const scanned of SCANNED) {
+    writeAll(a, scanned.files);
+    Object.assign(args, { program: scanned.program, args: scanned.args });
+    const fault = { how: scanned.how, file: path.join(a, scanned.fails) };
+    assert.equal(plan()?.repeatable, true, scanned.program + ": read whole, it could be remembered");
+    // The card's plan couldn't read whole, the start's could; then the other way round, with the box to remember ticked
+    // on a card that offered it; then neither could.
+    for (const [atCard, atStart] of [[true, false], [false, true], [true, true]]) {
+      const label = scanned.program + " " + scanned.args.join(" ") + (atCard ? ", unreadable at the card" : "") + (atStart ? ", unreadable at the start" : "");
+      state.fault = atCard ? fault : null;
+      state.hits = 0;
+      const card = plan();
+      assert.ok(card && !card.allowed, label);
+      assert.equal(card.repeatable, !atCard, label);
+      state.fault = atStart ? fault : null;
+      const count = fake.started.length;
+      const result = await card.execute(true, live(), always, { approved: true, started() {} });
+      state.fault = null;
+      assert.ok(state.hits > 0, label + ": the failure was reached");
+      assert.deepEqual(result, RUN.report(fake.result), label);
+      assert.equal(fake.started.length, count + 1, label + ": started once");
+      assert.equal(panel.runPermissions.count(first.id), 0, label + ": nothing remembered");
+      assert.equal(plan()?.allowed, false, label);
+    }
+    for (const name of Object.keys(scanned.files)) fs.rmSync(path.join(a, name.split("/")[0]), { recursive: true, force: true });
+  }
+});
+
+/**
+ * Holds `file` open with no sharing from another process, as an editor or a virus scanner may, until the function it
+ * gives back lets go. @param {any} t @param {string} file
+ */
+async function hold(t, file) {
+  const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const holder = require("node:child_process").spawn(shell, ["-NoProfile", "-NonInteractive", "-Command",
+    "$f = [IO.File]::Open($env:SOLDER_LOCKED, 'Open', 'Read', 'None'); 'locked'; [void][Console]::In.ReadLine(); $f.Close()"],
+  { env: { ...process.env, SOLDER_LOCKED: file }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  const exited = new Promise(resolve => holder.on("exit", resolve));
+  // Let go of the file whatever happens: the fixture's clean-up can't remove a folder with it held.
+  t.after(() => { holder.kill(); return exited; });
+  await new Promise((resolve, reject) => {
+    holder.stdout.on("data", (/** @type {Buffer} */ data) => String(data).includes("locked") && resolve(undefined));
+    holder.on("exit", () => reject(new Error("PowerShell ended before it held the file")));
+  });
+  assert.throws(() => fs.readFileSync(file), { code: "EBUSY" });
+  return async () => {
+    holder.stdin.end();
+    await exited;
+    fs.readFileSync(file);
+  };
+}
+
+test("Hardening: with an obj file held open by another program only while the card is made, or only after, a click still builds once", { skip: !win && "Needs Windows' file locks" }, async t => {
+  const { panel, first, a, fake, args, plan, live } = await fixture(t);
+  realPlanner(t);
+  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
+  writeAll(a, { "App.csproj": "<Project />", "obj/Unrelated.targets": "<Project />" });
+  Object.assign(args, { program: "dotnet", args: ["build"] });
+  const file = path.join(a, "obj", "Unrelated.targets");
+  for (const atCard of [true, false]) {
+    let release = atCard ? await hold(t, file) : null;
+    const card = plan();
+    assert.ok(card && !card.allowed);
+    assert.equal(card.repeatable, !atCard);
+    if (release) { await release(); release = null; } else release = await hold(t, file);
+    const count = fake.started.length;
+    const result = await card.execute(true, live(), always, { approved: true, started() {} });
+    if (release) await release();
+    assert.deepEqual(result, RUN.report(fake.result), "held at the card: " + atCard);
+    assert.equal(fake.started.length, count + 1);
+    assert.equal(panel.runPermissions.count(first.id), 0);
+  }
+  assert.equal(plan()?.repeatable, true, "let go of, it can be remembered again");
+});
+
+test("Hardening: a click still doesn't start a command whose files, permission or folders changed, or whose names changed where both plans read them whole; a remembered repeat still asks", { skip: !win && "Needs Windows' program names" }, async t => {
+  const { panel, first, a, fake, args, plan, live } = await fixture(t);
+  realPlanner(t);
+  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
+  const state = faults(t);
+  /**
+   * The card's plan, a change before the click, then the click. `atCard` or `atStart` makes `fault` fail on that plan.
+   * @param {string} label @param {{how: string, file: string} | null} atCard @param {{how: string, file: string} | null} atStart
+   * @param {() => void} change
+   */
+  const clicked = async (label, atCard, atStart, change) => {
+    state.fault = atCard;
+    const card = plan();
+    assert.ok(card && !card.allowed, label);
+    state.fault = atStart;
+    change();
+    const count = fake.started.length;
+    const result = await card.execute(true, live(), always, { approved: true, started() {} });
+    state.fault = null;
+    assert.equal(result.output, RUN.changed, label);
+    assert.equal(fake.started.length, count, label + ": not started");
+    assert.equal(panel.runPermissions.count(first.id), 0, label);
+  };
+  writeAll(a, { "App.csproj": "<Project />", "obj/Unrelated.targets": "<Project />", "obj/App.csproj.nuget.g.props": "<Project />" });
+  Object.assign(args, { program: "dotnet", args: ["build"] });
+  const unrelated = { how: "read", file: path.join(a, "obj", "Unrelated.targets") };
+  // A project file that changed, the card's obj file unreadable at either plan.
+  let edits = 0;
+  for (const [atCard, atStart] of [[unrelated, null], [null, unrelated]]) {
+    await clicked("dotnet build, App.csproj changed", atCard, atStart, () => fs.writeFileSync(path.join(a, "App.csproj"), "<Project /><!-- " + ++edits + " -->"));
+  }
+  // An obj import both plans read, changed, while another can't be read at the start.
+  await clicked("dotnet build, an import read on both changed", null, unrelated,
+    () => fs.writeFileSync(path.join(a, "obj", "App.csproj.nuget.g.props"), "<Project><Import Project=\"x\" /></Project>"));
+  // A new import in an obj both plans listed whole.
+  await clicked("dotnet build, an import added", null, unrelated, () => fs.writeFileSync(path.join(a, "obj", "App.csproj.x.targets"), "<Project />"));
+  // Read-only mode turned on: no command may start.
+  await clicked("dotnet build, read-only", unrelated, null, () => { machine.readOnly = true; });
+  assert.equal(plan(), null);
+  machine.readOnly = false;
+
+  // A folder before a "..", swapped for a junction, the run folder unreadable at either plan.
+  writeAll(a, { "run.sh": "", "sub/keep.txt": "", "other/keep.txt": "" });
+  Object.assign(args, { program: "bash", args: ["sub/../run.sh"] });
+  const runFolder = { how: "open", file: a };
+  for (const [atCard, atStart] of [[runFolder, null], [null, runFolder]]) {
+    await clicked("bash sub/../run.sh, sub swapped for a junction", atCard, atStart, () => {
+      fs.rmSync(path.join(a, "sub"), { recursive: true });
+      fs.symlinkSync(path.join(a, "other"), path.join(a, "sub"), "junction");
+    });
+    fs.unlinkSync(path.join(a, "sub"));
+    writeAll(a, { "sub/keep.txt": "" });
+  }
+
+  // A program name added to the run folder, which both plans read whole, while npm's node_modules\.bin can't be read at
+  // the start; and a module beside a Python script, both plans reading whole.
+  writeAll(a, { "package.json": JSON.stringify({ scripts: { test: "node test.js" } }), "node_modules/.bin/keep.txt": "", "test.py": "" });
+  Object.assign(args, { program: "npm", args: ["test"] });
+  const bin = { how: "open", file: path.join(a, "node_modules", ".bin") };
+  await clicked("npm test, node.cmd added", null, bin, () => fs.writeFileSync(path.join(a, "node.cmd"), ""));
+  fs.rmSync(path.join(a, "node.cmd"));
+  Object.assign(args, { program: "python", args: ["test.py"] });
+  await clicked("python test.py, json.py added", null, null, () => fs.writeFileSync(path.join(a, "json.py"), ""));
+  fs.rmSync(path.join(a, "json.py"));
+
+  // A remembered npm test whose node_modules\.bin can't be read at the start doesn't start, and the next asks.
+  Object.assign(args, { program: "npm", args: ["test"] });
+  assert.deepEqual(await plan().execute(true, live(), always, { approved: true, started() {} }), RUN.report(fake.result));
+  assert.equal(panel.runPermissions.count(first.id), 1);
+  const repeat = plan();
+  assert.equal(repeat.allowed, true);
+  state.fault = bin;
+  const count = fake.started.length;
+  assert.equal((await repeat.execute(false, live(), always, { approved: false, started() {} })).output, RUN.changed);
+  assert.equal(fake.started.length, count);
+  const asks = plan();
+  state.fault = null;
+  assert.ok(asks && !asks.allowed && !asks.repeatable);
 });

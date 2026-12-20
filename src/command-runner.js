@@ -451,6 +451,9 @@ function quote(word, always = false) {
  * Only a recognised check is repeatable: a script runner with a saved script, or a named sub-command of a build
  * tool. Anything else needs approval every time.
  *
+ * scan says what the stamp rests on, for `startsOnce`: fixed stamps all but the scans of names and obj, whole says
+ * whether those could be read whole, and parts holds what each read, null for one that couldn't be.
+ *
  * With no plan the result is null, and reportProblem, when given, is told why once in one word for the caller's own
  * wording. It never gets a path or an error's text, and a plan tells it nothing. program: missing or unusable.
  * batch: a Windows batch launcher. folder: the working or run folder. unsaved: a named file or manifest has unsaved
@@ -462,7 +465,7 @@ function quote(word, always = false) {
  * @param {any} args
  * @param {(code:"program"|"batch"|"folder"|"unsaved"|"unsupported"|"other")=>void} [reportProblem]
  * @returns {{program:string, argv:string[], cwd:string, command:string, key:string, stamp:string, repeatable:boolean,
- *   env:Record<string,string>} | null}
+ *   env:Record<string,string>, scan:{fixed:string, whole:boolean, parts:Map<string, string|null>}} | null}
  */
 function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [] }, args, reportProblem) {
   /** What stops the plan at this point. @type {"program"|"batch"|"folder"|"unsaved"|"unsupported"|"other"} */
@@ -564,6 +567,11 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     /** Names a folder holds that would change what runs if one were added, by what they are and the folder. Only the
      * names are stamped: what such a file does is the project's own code, as an imported file's is. @type {Map<string, string[]>} */
     const names = new Map();
+    /** Whether the scans of names and obj below could read everything they look at, and what each part of them read:
+     * a folder's names, an obj folder's imports, each import's stamp; null for one that couldn't be read whole.
+     * @type {Map<string, string | null>} */
+    const pieces = new Map();
+    let whole = true;
     /** Each folder whose names a plan looks at is read once, with each entry's kind, by whichever needs it first: the
      * run folder's names serve its manifests, programs and modules alike. A folder that isn't there holds no names.
      * One that can't be read whole, or that takes the folders read past NAMES_BUDGET entries, has none listed (null).
@@ -608,14 +616,16 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       const kept = [];
       names.set(id, kept);
       const entries = listing(dir);
-      if (!entries) listed = false;
-      else try {
+      let read = !!entries;
+      if (entries) try {
         for (const entry of entries) {
           const name = keep(entry);
           if (name) kept.push(name);
         }
-      } catch { listed = false; }
+      } catch { read = false; }
       kept.sort();
+      if (!read) whole = false;
+      pieces.set(id, read ? hash(JSON.stringify(kept)) : null);
     };
     // cmd.exe looks in its current folder first for a program a script line names: npm runs its script line there in
     // the run folder, MSBuild its Exec in a project's folder, and any script may start a program by name through it,
@@ -663,7 +673,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     else if (PYTHON.test(tool) && hits[0] === true) {
       const script = path.resolve(run, list[0]);
       scan.modules.push(path.dirname(script));
-      try { scan.modules.push(path.dirname(fs.realpathSync.native(script))); } catch { listed = false; }
+      try { scan.modules.push(path.dirname(fs.realpathSync.native(script))); } catch { whole = false; }
     }
     // A missing optional file contributes nothing until created. An unreadable or dangling link cannot repeat.
     const optional = (/** @type {string} */ file) => {
@@ -750,17 +760,29 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     let unsaved = false;
     const imported = new Set();
     const imports = (/** @type {string} */ dir) => {
-      const obj = path.join(dir, "obj");
-      if (imported.has(folderId(obj))) return;
-      imported.add(folderId(obj));
+      const obj = path.join(dir, "obj"), id = folderId(obj);
+      if (imported.has(id)) return;
+      imported.add(id);
       const entries = listing(obj);
-      if (!entries) { listed = false; return; }
-      for (const entry of entries) {
-        // MSBuild's imports match files only, in any case.
-        if (entry.isDirectory?.() || !/\.(?:props|targets)$/i.test(entry.name)) continue;
-        try { if (!saved(path.join(obj, entry.name))) listed = false; } catch {
-          if (problem === "unsaved") { unsaved = true; problem = "other"; } else listed = false;
+      if (!entries) { whole = false; pieces.set("imports " + id, null); return; }
+      // MSBuild's imports match files only, in any case.
+      const found = entries.filter(entry => !entry.isDirectory?.() && /\.(?:props|targets)$/i.test(entry.name));
+      pieces.set("imports " + id, JSON.stringify(found.map(entry => folderId(entry.name)).sort()));
+      for (const entry of found) {
+        const file = path.join(obj, entry.name);
+        /** The import's stamp, or what it is instead of one; null when it couldn't be read. @type {string | null} */
+        let part = null;
+        try {
+          if (saved(file)) part = files.get(file) ?? null;
+          else {
+            whole = false;
+            // One that leads outside is known for what it is; one that couldn't be looked at isn't.
+            try { if (!under(fs.realpathSync.native(file), root)) part = "outside"; } catch { /* Not known. */ }
+          }
+        } catch {
+          if (problem === "unsaved") { unsaved = true; problem = "other"; part = "unsaved"; } else whole = false;
         }
+        pieces.set("import " + folderId(file), part);
       }
     };
     if (kind === "dotnet") scan.imports.push(run);
@@ -923,15 +945,18 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     };
     if (SHELL.test(tool) && !list.every(straight)) repeatable = false;
     repeatable &&= listed;
+    // What the approval rests on besides the scans below, as plans compared it before them: the files the command names
+    // and the tool settings it reads, and whether the rest of the plan lets it be remembered.
+    const baseFiles = [...files], scanned = repeatable;
     // The names a repeat depends on, read only for a command the rest of the plan lets be remembered. A folder or file
-    // that can't be read whole leaves the list incomplete: the command asks each time, and still runs once approved.
-    // Nothing more is read once it is.
+    // that can't be read whole leaves the list incomplete: the command asks each time, and still runs once approved
+    // (`startsOnce`). Nothing more is read once it is.
     if (repeatable) {
-      for (const dir of scan.programs) if (listed) programs(dir);
-      if (listed && !fewCandidates(scan.modules)) listed = false;
-      for (const dir of scan.modules) if (listed) modules(dir);
-      for (const dir of scan.imports) if (listed) imports(dir);
-      repeatable = listed;
+      for (const dir of scan.programs) if (whole) programs(dir);
+      if (whole && !fewCandidates(scan.modules)) whole = false;
+      for (const dir of scan.modules) if (whole) modules(dir);
+      for (const dir of scan.imports) if (whole) imports(dir);
+      repeatable = listed && whole;
       if (repeatable && unsaved) return refuse("unsaved");
     }
 
@@ -943,7 +968,7 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     // The names stamped count with the files, under ids no path has.
     for (const [id, kept] of names) files.set("names " + id, JSON.stringify(kept));
     return { program, argv, cwd: run, command, key, stamp: hash(JSON.stringify([key, [...files].sort(), repeatable])),
-      repeatable, env: child };
+      repeatable, env: child, scan: { fixed: hash(JSON.stringify([key, baseFiles.sort(), scanned])), whole: !scanned || whole, parts: pieces } };
   } catch { return refuse(); }
 }
 
@@ -1132,4 +1157,22 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
   });
 }
 
-module.exports = { validCommand, commandPlan, executeCommand, trustedProgram };
+/**
+ * Whether a command the user clicked to approve may still start, once and never remembered, though its plan at the start
+ * differs from its card's: when all the approval rests on besides the scans of names and obj is the same (`scan.fixed`),
+ * one of the two plans couldn't make those scans whole, a read failing or a folder being too large, and every part both
+ * read whole is the same. So a read that fails on only one of them never loses the click, and a program, module or obj
+ * import that changed where both could read still stops the start, as a changed file, folder or permission does.
+ * @param {any} card @param {any} now @returns {boolean}
+ */
+function startsOnce(card, now) {
+  const a = card?.scan, b = now?.scan;
+  if (!a || !b || a.fixed !== b.fixed || (a.whole && b.whole)) return false;
+  for (const [id, part] of a.parts) {
+    const other = b.parts.get(id);
+    if (part !== null && other !== undefined && other !== null && other !== part) return false;
+  }
+  return true;
+}
+
+module.exports = { validCommand, commandPlan, executeCommand, trustedProgram, startsOnce };
