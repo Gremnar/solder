@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "a9affba3646403df";
+const PINNED = "a7f50e3b65aa28ce";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -84,7 +84,7 @@ function everything() {
     readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
     tools: toolDefinitions(),
     testTool: TESTS, testSystem: testSystem(systemPrompt({ workspace: "fixture" })),
-    command: RUN,
+    command: { ...RUN, declined: [RUN.declined(), RUN.declined("use pytest -k auth")] },
     commandTools: [false, true].map(tests => ({
       tool: RUN.tool(tests), system: runSystem(systemPrompt({ workspace: "fixture" }), tests),
     })),

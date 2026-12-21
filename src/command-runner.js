@@ -1,8 +1,9 @@
 // @ts-check
 "use strict";
 /**
- * One approved workspace command: a program and its arguments, started directly. No shell reads a command line.
- * Trusted lookups, a small environment and identity checks limit accidents in trusted code. They are not a sandbox.
+ * General workspace command runner. Runs an approved command via PowerShell on Windows (preferring pwsh.exe
+ * when available, else powershell.exe) or /bin/sh elsewhere, preserving the user's real environment.
+ * Approvals are UX checkpoints for user control, not an adversarial sandbox.
  */
 const fs = require("node:fs");
 const path = require("node:path");
@@ -12,165 +13,32 @@ const { StringDecoder } = require("node:string_decoder");
 const { stripVTControlCharacters } = require("node:util");
 
 const win = process.platform === "win32";
-const DEADLINE = 600_000;
+const DEFAULT_TIMEOUT_S = 120;
+const MIN_TIMEOUT_S = 5;
+const MAX_TIMEOUT_S = 600;
+const MAX_COMMAND_CHARS = 16_000;
 const MAX_BYTES = 2 * 1024 * 1024;
-const MAX_EXCERPT = 6000;
-const HEAD = 2000;
+const MAX_EXCERPT = 24_000;
+const HEAD = 8_000;
 const GAP = "\n[... output omitted ...]\n";
-/** Where a failing command's long output first says what failed in its middle: how much is kept of the output's
- * start, of the lines just before that place and of the output's end. What follows that place has the rest. */
-const START = 800, BEFORE = 300, END = 2400;
-/** Only this much of each end of the output is cleaned, so a flood costs no more than a page. */
+const START = 2_000, BEFORE = 600, END = 10_000;
 const WINDOW = 64 * 1024;
-/** After the command's own exit, how long output held open by something it started must stay quiet. */
+/** After the command's own exit, how long output held open by a background child must stay quiet. */
 const GRACE = 1000;
-/** After a stop, how long to wait for the output to close. */
+/** After a stop/timeout, how long to wait for output pipes to close. */
 const SETTLE = 5000;
-const MAX_HASHED = 1024 * 1024;
 const hash = (/** @type {string|Buffer} */ data) => crypto.createHash("sha256").update(data).digest("hex");
 
-/** Text nobody can see or tell apart on the approval card: controls, format marks, lone surrogates, odd spaces. */
-const UNSEEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]|[^\S ]/u;
-const DEVICE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
-const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$/;
 const ABSOLUTE = win ? /^[a-z]:[\\/]/i : /^\//;
-/** Words that mean the same unquoted in PowerShell and a POSIX shell. Everything else is shown quoted. */
-const BARE = /^(?:\.{1,2}|(?:\.{0,2}\/|[A-Za-z_])[\w./:=+-]*|--|-[A-Za-z][\w-]*|--[A-Za-z][\w-]*(?:=[\w./:+-]*)?)$/;
-
-/** cmd reads its arguments as a command line, which no argument list survives. The others raise privileges. */
-const REFUSED = /^(?:cmd|sudo|su|doas|pkexec|runas|gsudo)$/;
-/** Programs whose first argument can be a saved script. */
-const RUNNER = /^(?:node|python(?:3(?:\.\d+)?)?|py|bash|sh)$/;
-const POWERSHELL = /^(?:pwsh|powershell)$/;
-/**
- * Files in the run folder and above it, up to the working folder, that decide what a named command does. cargo's
- * include rustup's toolchain file, which picks the cargo and compiler that run (by name, or any folder's by path).
- * dotnet's include the central package versions and NuGet's settings (nuget.config, NuGet.config or NuGet.Config),
- * which decide which packages restore and so what code a build or test runs; Directory.Build.rsp and MSBuild.rsp, whose
- * words MSBuild reads as more of its command line; every file it may build when none is named (an extension ending in
- * "proj", a solution or a solution filter) and the .user file it imports beside a project (App.csproj.user); and what a
- * solution's build imports (Directory.Solution.props and .targets, and before.<name>.sln.targets and after.<name>...).
- */
-const MANIFESTS = new Map([
-  ["node", /^package\.json$/i],
-  ["npm", /^(?:package\.json|\.npmrc)$/i],
-  ["npx", /^(?:package\.json|\.npmrc)$/i],
-  ["cargo", /^(?:Cargo\.toml|build\.rs|rust-toolchain(?:\.toml)?)$/i],
-  ["go", /^go\.(?:mod|work)$/i],
-  ["dotnet", /\.(?:sln[xf]?|[^.]*proj(?:\.user)?)$|^(?:global\.json|MSBuild\.rsp|Directory\.(?:Build\.(?:props|targets|rsp)|Packages\.props|Solution\.(?:props|targets))|nuget\.config|(?:before|after)\..+\.slnx?\.targets)$/i],
-  ["pytest", /^(?:pyproject\.toml|\.?pytest\.(?:ini|toml)|tox\.ini|setup\.cfg|conftest\.py)$/i],
-]);
-/** What pytest reads from a test file's folder and those above it: pytest 9 reads pytest.toml and .pytest.toml first. */
-const PYTEST_FILES = ["conftest.py", "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"];
-/** pytest's common options that take no value, so a word after them can be a target. The only options a remembered
- * pytest or unittest run may carry. */
-const FLAGS = /^(?:-[qvxsl]+|--(?:quiet|verbose|exitfirst|showlocals|lf|last-failed|ff|failed-first|sw|stepwise|nf|new-first|no-header|strict-markers|disable-warnings|runxfail))$/;
-/**
- * A plain value, the only kind a remembered command's options may take: ASCII letters, digits and "_" at both ends,
- * and between them only those, ".", "-" and "+". It is no flag, response file (`@x`) or switch (`/p:`), names no path,
- * drive or stream (no separator, no colon, no dot or space at the end, which Windows drops), and holds nothing a tool
- * splits a value at (";", ",", "=", a space). `more` is what a few options' values may also hold between the ends.
- * @param {string} [more] another alternative for the middle */
-const shape = (more = "") => new RegExp(String.raw`^[A-Za-z0-9_](?:(?:[A-Za-z0-9_.+-]${more})*[A-Za-z0-9_])?$`);
-const PLAIN = shape();
-/** cargo's features and go's build tags: names with a comma between them. */
-const NAMES = shape("|,");
-/** clippy's lint names: a tool's lints are `tool::name`. */
-const LINT = shape("|::");
-/** dotnet test's filter: a property, an operator (=, !=, ~ or !~) and a value, joined by | and &, and grouped in
- * parentheses. dotnet gives MSBuild the whole filter as one property's value: none of these characters splits it. */
-const FILTER = shape("|[=!~|&()]");
-/** dotnet test's filter as people write it: the same, with spaces between its parts and a parenthesis at either end,
- * which vstest reads (`Name=A | Name=B`, `(Category=Unit)`). The whole value still reaches MSBuild as the one property.
- * A leading "!" isn't vstest's syntax, so it asks. */
-const WRITTEN_FILTER = /^[A-Za-z0-9_(](?:[A-Za-z0-9_.+=!~|&() -]*[A-Za-z0-9_)])?$/;
-/** go test's -run, -skip and -bench: a regular expression the test binary matches test names with, split at "/" for
- * subtests (`^TestX$`, `TestA|TestB`, `.`, `TestX/sub`). go reads no file, setting or option from it. Letters, digits,
- * "_" and `. - + ^ $ | * ? ( ) [ ] /`, not starting with "-". */
-const PATTERN = /^[A-Za-z0-9_.+^$|*?()[\]/][A-Za-z0-9_.+^$|*?()[\]/-]*$/;
-/** go test's -cpu: GOMAXPROCS values, numbers with a comma between them. */
-const CPUS = /^[0-9]+(?:,[0-9]+)+$/;
-/** A Rust test's name for libtest, which matches it against test names: names joined by "::" (`tests::slow`). Never
- * a drive (`C::x`). */
-const TEST_NAME = new RegExp(String.raw`^(?![A-Za-z]:)` + LINT.source.slice(1));
-/** One plain name, as `shape` has it, for building the sets below. */
-const PART = String.raw`[A-Za-z0-9_](?:[A-Za-z0-9_.+-]*[A-Za-z0-9_])?`;
-/** cargo's -p and --package as name@version, which cargo matches against the packages it has resolved. */
-const PACKAGE = new RegExp(`^${PART}@[0-9](?:[A-Za-z0-9_.+-]*[A-Za-z0-9_])?$`);
-/** A script's comma list: plain names with a comma between them, each checked as a word of its own. */
-const LIST = new RegExp(`^${PART}(?:,${PART})+$`);
-/**
- * The options a remembered cargo, go, dotnet or npm check may carry, by kind, or by kind and verb (`go test`), which
- * comes first: `flags` take no value and are written exactly, and `valued` take a plain value (see `plainValue`), as the
- * next word or after "=" (or, for `attached`, in the same word, as `-p name` may be `-pname`). `more` names the options
- * whose value may also take another shape, and which. None names a file, folder, configuration or program. Any other
- * option makes the command ask each time.
- * @typedef {{flags: RegExp, valued: RegExp, attached?: RegExp, more?: [RegExp, RegExp][]}} OptionSet
- * @type {OptionSet}
- */
-const GO = { flags: /^-(?:v|race|short|cover|failfast|json|benchmem)$/, valued: /^-(?:run|skip|count|timeout|parallel|p|tags|bench|benchtime|cpu|shuffle|covermode)$/,
-  more: [[/^-tags$/, NAMES]] };
-/** @type {OptionSet} */
-const DOTNET = { flags: /^--(?:no-restore|no-build|no-dependencies|no-incremental|nologo)$/, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity))$/ };
-/** @type {Map<string, OptionSet>} */
-const CHECK_OPTIONS = new Map([
-  ["cargo", {
-    flags: /^(?:-[qvr]+|--(?:quiet|verbose|release|workspace|all|lib|bins|tests|benches|examples|all-targets|doc|no-run|no-fail-fast|all-features|no-default-features|locked|frozen|offline|keep-going|ignore-rust-version))$/,
-    valued: /^(?:-[pFj]|--(?:package|exclude|bin|test|example|bench|features|jobs|profile|message-format|color))$/,
-    attached: /^-[pFj]./,
-    more: [[/^(?:-F|--features)$/, NAMES], [/^(?:-p|--package)$/, PACKAGE]],
-  }],
-  ["go", GO],
-  ["go test", { ...GO, more: [...(GO.more || []), [/^-(?:run|skip|bench)$/, PATTERN], [/^-cpu$/, CPUS]] }],
-  ["dotnet", DOTNET],
-  // --filter is test's own: dotnet build hands it to MSBuild, which knows no such switch.
-  ["dotnet test", { ...DOTNET, valued: /^(?:-[cfv]|--(?:configuration|framework|verbosity|filter))$/,
-    more: [[/^--filter$/, FILTER], [/^--filter$/, WRITTEN_FILTER]] }],
-  ["npm", { flags: /^(?:-s|--silent|--if-present)$/, valued: /^(?!)/ }],
-]);
-/** What a remembered `cargo clippy` may pass the compiler after "--": lint levels only. @type {OptionSet} */
-const LINT_OPTIONS = { flags: /^(?!)/, valued: /^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn|cap-lints))$/, attached: /^-[DWAF]./,
-  more: [[/^(?:-[DWAF]|--(?:deny|warn|allow|forbid|force-warn))$/, LINT]] };
-/** What a remembered `cargo test` may pass the test binary after "--": libtest's own options and test names to match,
- * never a log file or an unstable option. @type {OptionSet} */
-const LIBTEST_OPTIONS = {
-  flags: /^(?:-q|--(?:quiet|include-ignored|ignored|exact|nocapture|no-capture|show-output|list|test|bench|fail-fast|force-run-in-process|exclude-should-panic|report-time|shuffle))$/,
-  valued: /^--(?:test-threads|skip|color|format|shuffle-seed)$/,
-  more: [[/^--skip$/, TEST_NAME]],
-};
-/** After npm's "--" the script's own words: saved files only. @type {OptionSet} */
-const NO_OPTIONS = { flags: /^(?!)/, valued: /^(?!)/ };
-/** Whether `value` is a plain value (`shape`) of at most 256 characters, or for option `name` of `set`, one of the
- * option's own other shapes. A word cargo would read as a flag (when its option's value is optional) is none, nor
- * is anything else a check could take for more than a name.
- * @param {string | undefined} value @param {OptionSet} [set] @param {string} [name] */
-const plainValue = (value, set, name = "") => typeof value === "string" && value.length <= 256
-  && (PLAIN.test(value) || !!set?.more?.some(([names, more]) => names.test(name) && more.test(value)));
-/** Common checks that may repeat, by their first argument. */
-const VERBS = new Map([
-  ["npm", /^(?:test|t|run|run-script)$/],
-  ["cargo", /^(?:test|check|build|clippy)$/],
-  ["go", /^(?:test|vet|build)$/],
-  ["dotnet", /^(?:test|build)$/],
-  ["pytest", /^/],
-]);
-const CHECK = /^(?:test|lint|build|check|typecheck|compile|verify)(?:[:._-][\w:.-]*)?$/;
-/** How many files and folders a remembered go check's "/..." may read through before it asks instead. */
-const GO_BUDGET = 20000;
-/** How many folders it may list. One costs about 70 microseconds on a warm local disk (with 8 files in each), and a run
- * plans twice, so 500 keep both plans under 100 ms there; a larger or slower tree asks instead of holding the window. */
-const GO_FOLDERS = 500;
+const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$/;
+const DEVICE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+const REFUSED_TRUSTED = /^(?:cmd|sudo|su|doas|pkexec|runas|gsudo)$/;
 
 const INDENT = String.raw`(?:[ \t]|\x1b\[[0-9;]{0,16}m){0,80}`;
-/** The start of the first line that begins, after indentation and colour, in one of the first ways or holds one of
- * the second. A result line that passed holds none, whatever its name mentions. Every part reads a bounded piece of
- * its line, so a long or odd log costs one pass.
- * @param {string[]} starts @param {string[]} within */
+/** @param {string[]} starts @param {string[]} within */
 const lines = (starts, within) => new RegExp("^(?:" + INDENT + "(?:" + starts.join("|") + ")|(?!" + INDENT
   + String.raw`(?:ok\b|PASS(?:ED)?\b|[\u2714\u2713\u221a]|# Subtest:)).{0,400}?(?:` + within.join("|") + "))", "m");
-/** How a failing command's output says what failed. What only test runners and compilers write comes first: a
- * failed check that is not marked TODO or SKIP, a traceback, an assertion, a compiler's or linter's error. A general
- * error line, which a check that passed may also print, counts when there is none of those. */
+/** Failure-line detectors for preserving the first relevant failure in truncated command output. */
 const SIGNS = [
   lines([String.raw`not ok\b(?!.{0,400}# ?(?:TODO|SKIP|todo|skip)\b)`, String.raw`Traceback \(most recent call last\)`,
     String.raw`error(?:\[\w{1,16}\]| [A-Z]{1,8}\d{1,6}):`, String.raw`\d{1,6}:\d{1,6} {1,12}error\b`, "npm (?:ERR!|error) ", "panic:",
@@ -179,16 +47,6 @@ const SIGNS = [
     String.raw`\bpanicked at\b`]),
   lines(["(?:fatal )?error:", "fatal:", "Failed "], [String.raw`\bERRORS?\b`, String.raw`(?:Error|Exception)(?::| \[)`]),
 ];
-
-/** What the child may know of this session. Nothing else is copied, so tokens and startup options stay behind. */
-const PASS = win
-  ? ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
-    "ProgramData", "ALLUSERSPROFILE", "PUBLIC", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
-    "CommonProgramFiles(x86)", "CommonProgramW6432", "USERNAME", "USERDOMAIN", "COMPUTERNAME", "OS", "PROCESSOR_ARCHITECTURE",
-    "NUMBER_OF_PROCESSORS"]
-  : ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"];
-/** Where toolchains are installed: kept only as a local folder outside the project. */
-const HOMES = ["JAVA_HOME", "GOROOT", "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "DOTNET_ROOT"];
 
 /** @param {string} name */
 function localPath(name) {
@@ -203,532 +61,176 @@ function under(file, parent) {
   return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
 }
 
-/** @param {string} full */
-function identity(full) {
-  const s = fs.statSync(full, { bigint: true });
-  return [s.dev, s.ino, s.birthtimeNs].map(String);
+/** @param {NodeJS.ProcessEnv} env @param {string} name */
+const readEnv = (env, name) => env[win ? Object.keys(env).find(k => k.toUpperCase() === name.toUpperCase()) ?? name : name];
+
+/** Normalize line endings and trim outer whitespace for stable display and remember keys. @param {string} text */
+function normalizeCommand(text) {
+  return String(text || "").replace(/\r\n/g, "\n").trim();
 }
 
-/** A regular local file by where it really is, its identity, size and times. @param {string} file */
-function fileStamp(file) {
-  const real = fs.realpathSync.native(file), s = fs.statSync(real, { bigint: true });
-  if (!localPath(real) || !s.isFile()) throw new Error("Not a local file");
-  return [real, ...[s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs, s.ctimeNs].map(String)];
-}
-
-/** One folder or file name. @param {string} part */
-const plain = part => !!part && !/[\\/:*?"<>|]/.test(part) && !UNSEEN.test(part) && !/^ |[ .]$/.test(part) && !DEVICE.test(part);
-
-/** Names below a folder, with forward slashes. No absolute paths, drives, parents, streams or devices.
- * @param {any} name @returns {string[] | null} */
-function below(name) {
-  if (typeof name !== "string" || name.length > 240) return null;
-  const rest = name.replace(/^\.(?:\/|$)/, "").replace(/(?<=[^/])\/$/, "");
-  const parts = rest ? rest.split("/") : [];
-  return parts.every(plain) ? parts : null;
-}
-
-/** A program named by its full local path. @param {string} name */
-function absolute(name) {
-  const full = path.resolve(name);
-  return name.length <= 240 && localPath(full) && full.slice(path.parse(full).root.length).split(path.sep).every(plain) ? full : "";
+/** Clamp requested timeout seconds to [MIN_TIMEOUT_S, MAX_TIMEOUT_S]. @param {any} value */
+function clampTimeout(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_TIMEOUT_S;
+  return Math.round(Math.min(MAX_TIMEOUT_S, Math.max(MIN_TIMEOUT_S, value)));
 }
 
 /**
- * Exact JSON only: a program, its arguments and an optional folder. No command line, environment, input or time limit.
- * The program is a bare name (looked up on the trusted search path), a path below the run folder written with at
- * least one forward slash, or a full local path.
+ * Validate `run` tool arguments: `{ command: string, cwd?: string, timeout_seconds?: number }`.
  * @param {any} args @returns {boolean}
  */
 function validCommand(args) {
-  if (!args || typeof args !== "object" || Array.isArray(args)
-    || Object.keys(args).some(k => k !== "program" && k !== "args" && k !== "cwd")) return false;
-  const { program, args: list, cwd } = args;
-  if (typeof program !== "string" || !Array.isArray(list) || list.length > 64
-    || list.some(a => typeof a !== "string" || UNSEEN.test(a)) || list.join(" ").length > 4000
-    || (cwd !== undefined && !below(cwd))) return false;
-  if (ABSOLUTE.test(program)) return !!absolute(program);
-  return program.includes("/") ? !program.endsWith("/") && !!below(program)?.length
-    : NAME.test(program) && !DEVICE.test(program) && !program.endsWith(".");
-}
-
-/** @param {NodeJS.ProcessEnv} env @param {string} name */
-const read = (env, name) => env[win ? Object.keys(env).find(k => k.toUpperCase() === name.toUpperCase()) ?? name : name];
-
-/**
- * The search path's folders that are absolute, local, present and outside every project folder, in their order.
- * A bare program name is looked up only here, and the child searches only here too.
- * @param {NodeJS.ProcessEnv} env @param {string[]} roots
- */
-function trustedPath(env, roots) {
-  /** @type {string[]} */
-  const dirs = [];
-  const seen = new Set();
-  for (const raw of String(read(env, "PATH") ?? "").split(path.delimiter).slice(0, 256)) {
-    const dir = ABSOLUTE.test(raw) ? path.resolve(raw) : "";
-    const id = win ? dir.toLowerCase() : dir;
-    if (!localPath(dir) || seen.has(id)) continue;
-    seen.add(id);
-    try {
-      const real = fs.realpathSync.native(dir);
-      if (fs.statSync(real).isDirectory() && !roots.some(folder => under(dir, folder) || under(real, folder))) dirs.push(dir);
-    } catch { /* A missing folder holds no programs. */ }
-  }
-  return dirs;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
+  if (Object.keys(args).some(k => k !== "command" && k !== "cwd" && k !== "timeout_seconds")) return false;
+  const { command, cwd, timeout_seconds: timeout } = args;
+  if (typeof command !== "string" || !command.trim() || command.length > MAX_COMMAND_CHARS
+    || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(command)) return false;
+  if (cwd !== undefined && (typeof cwd !== "string" || cwd.length > 512 || /[\x00-\x1f\x7f]/.test(cwd))) return false;
+  if (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0)) return false;
+  return true;
 }
 
 /**
- * The first match decides, as in a terminal, so a batch file found first is never passed over for a later program.
- * The current folder is never searched.
- * @param {string} name @param {string[]} dirs
- */
-function lookup(name, dirs) {
-  const names = !win || /\.(?:exe|com)$/i.test(name) ? [name] : [".com", ".exe", ".bat", ".cmd"].map(ext => name + ext);
-  for (const dir of dirs) {
-    for (const file of names.map(n => path.join(dir, n))) {
-      try {
-        if (win ? fs.lstatSync(file) : (fs.accessSync(file, fs.constants.X_OK), fs.statSync(file).isFile())) return file;
-      } catch { /* Not in this folder. */ }
-    }
-  }
-  return "";
-}
-
-/** A program's name as the refused list says it: on Windows in any case, without .exe or .com. @param {string} file */
-const programName = file => win ? path.basename(file).toLowerCase().replace(/\.(?:exe|com)$/, "") : path.basename(file);
-
-/**
- * A program found by its bare name as a command finds one: on the trusted search path only, never in the current
- * folder or a project, a local file that starts without a shell, whose real path is outside the projects too.
- * "" when there's none. @param {string} name @param {string[]} folders @param {NodeJS.ProcessEnv} [env]
+ * Locate an executable by bare name on PATH outside project folders (used by `src/tools.js` for `git`).
+ * @param {string} name @param {string[]} folders @param {NodeJS.ProcessEnv} [env]
  */
 function trustedProgram(name, folders, env = process.env) {
-  if (!NAME.test(name) || DEVICE.test(name) || REFUSED.test(programName(name))) return "";
+  const short = win ? path.basename(name).toLowerCase().replace(/\.(?:exe|com)$/, "") : path.basename(name);
+  if (!NAME.test(name) || DEVICE.test(name) || REFUSED_TRUSTED.test(short)) return "";
   const roots = [];
   for (const folder of folders) {
     roots.push(folder);
     try { roots.push(fs.realpathSync.native(folder)); } catch { /* Not there. */ }
   }
-  const found = lookup(win && !/\.(?:exe|com)$/i.test(name) ? name + ".exe" : name, trustedPath(env, roots));
-  try {
-    const real = found && fileStamp(found)[0];
-    return real && !REFUSED.test(programName(real)) && !roots.some(folder => under(real, folder)) ? found : "";
-  } catch { return ""; }
-}
-
-/** On Windows only .exe and .com start without a shell. @param {string} file */
-function direct(file) {
-  return !win || /\.(?:exe|com)$/i.test(file) ? file : [".com", ".exe"].map(ext => file + ext).find(f => fs.existsSync(f)) || "";
-}
-
-/** The system must start the file itself: a binary, or a script that names its interpreter. Anything else would
- * fall back to /bin/sh inside exec. @param {string} file */
-function startable(file) {
-  const fd = fs.openSync(file, "r"), head = Buffer.alloc(4);
-  try { fs.readSync(fd, head, 0, 4, 0); } finally { fs.closeSync(fd); }
-  return /^(?:2321|7f454c46|feedfac[ef]|c[ef]faedfe|cafebabe|bebafeca)/.test(head.toString("hex"));
-}
-
-/** npm test, or npm run with a script that this folder's package.json defines and whose name says it checks.
- * @param {string} folder @param {string[]} list */
-function npmCheck(folder, list) {
-  const name = /^t(?:est)?$/.test(list[0]) ? "test" : list[1];
-  if (!CHECK.test(name || "")) return false;
-  try {
-    const scripts = JSON.parse(fs.readFileSync(path.join(folder, "package.json"), "utf8").replace(/^\ufeff/, "")).scripts;
-    return !!scripts && Object.hasOwn(scripts, name) && typeof scripts[name] === "string";
-  } catch { return false; }
-}
-
-/** Where a folder really is, links followed, even before it's made: its nearest existing folder's real path and the
- * rest. @param {string} folder */
-function nearestReal(folder) {
-  const rest = [];
-  for (let at = folder; ; at = path.dirname(at)) {
-    try { return path.join(fs.realpathSync.native(at), ...rest.reverse()); } catch (error) {
-      if (/** @type {any} */ (error).code !== "ENOENT" || path.dirname(at) === at) throw error;
-    }
-    rest.push(path.basename(at));
-  }
-}
-
-/** @param {NodeJS.ProcessEnv} env @param {string[]} dirs @param {string[]} roots */
-function childEnv(env, dirs, roots) {
-  /** @type {Record<string, string>} */
-  const out = {};
-  for (const name of PASS) {
-    const value = read(env, name);
-    if (typeof value === "string" && value && value.length <= 1024 && !/[\x00-\x1f]/.test(value)) out[name] = value;
-  }
-  for (const name of HOMES) {
-    const value = read(env, name);
-    if (typeof value !== "string" || !localPath(value)) continue;
+  const seen = new Set();
+  const names = !win || /\.(?:exe|com)$/i.test(name) ? [name] : [name + ".exe", name + ".com"];
+  for (const raw of String(readEnv(env, "PATH") ?? "").split(path.delimiter).slice(0, 256)) {
+    const dir = ABSOLUTE.test(raw) ? path.resolve(raw) : "";
+    const id = win ? dir.toLowerCase() : dir;
+    if (!localPath(dir) || seen.has(id)) continue;
+    seen.add(id);
     try {
-      const real = nearestReal(value);
-      if (localPath(real) && !roots.some(folder => under(value, folder) || under(real, folder))) out[name] = value;
-    } catch { /* No verified local toolchain home. */ }
+      const realDir = fs.realpathSync.native(dir);
+      if (!fs.statSync(realDir).isDirectory() || roots.some(f => under(dir, f) || under(realDir, f))) continue;
+      for (const candidate of names.map(n => path.join(dir, n))) {
+        try {
+          const real = fs.realpathSync.native(candidate);
+          const stat = fs.statSync(real);
+          const realShort = win ? path.basename(real).toLowerCase().replace(/\.(?:exe|com)$/, "") : path.basename(real);
+          if (!stat.isFile() || REFUSED_TRUSTED.test(realShort) || roots.some(f => under(real, f))) continue;
+          if (!win) fs.accessSync(real, fs.constants.X_OK);
+          return candidate;
+        } catch { /* Not in this folder. */ }
+      }
+    } catch { /* Missing PATH entry. */ }
   }
-  // Always set, even when empty: Windows gives a child without one this session's whole search path.
-  out[win ? "Path" : "PATH"] = dirs.join(path.delimiter);
-  if (win) {
-    out.PATHEXT = ".COM;.EXE;.BAT;.CMD";
-    if (localPath(out.SystemRoot)) out.ComSpec = path.join(out.SystemRoot, "System32", "cmd.exe");
-  }
-  out.NO_COLOR = "1";
-  // Python trusts a cached import whose source changed within the same second. Without new caches, a fix made
-  // just after a failing run is read on the rerun.
-  out.PYTHONDONTWRITEBYTECODE = "1";
-  return out;
-}
-
-/** One word of the copyable display, as a literal in PowerShell or a POSIX shell. @param {string} word */
-function quote(word, always = false) {
-  if (!always && BARE.test(word)) return word;
-  return win ? "'" + word.replace(/['\u2018-\u201b]/g, c => c + c) + "'" : "'" + word.replaceAll("'", "'\\''") + "'";
+  return "";
 }
 
 /**
- * Capture exactly what would start, for the approval card. Repeat under the project lock before the start and
- * compare the stamps.
- *
- * The key names the command: recipient, program and its identity, folders, arguments and environment. The stamp adds
- * the saved files the command names and the manifests that decide what it does. Code those files import may change.
- * Only a recognised check is repeatable: a script runner with a saved script, or a named sub-command of a build
- * tool. Anything else needs approval every time.
- *
- * With no plan the result is null, and reportProblem, when given, is told why once in one word for the caller's own
- * wording. It never gets a path or an error's text, and a plan tells it nothing. program: missing or unusable.
- * batch: a Windows batch launcher. folder: the working or run folder. unsaved: a named file or manifest has unsaved
- * edits. unsupported: a refused program such as cmd. other: anything else.
- *
- * @param {{cwd:string, binding:string, dirty:(file:string)=>boolean, env?:NodeJS.ProcessEnv, folders?:string[]}} context
- *   cwd is the active working folder. env stands in for this process's environment in tests. folders are further
- *   project and scratch folders whose programs must not be found by name.
- * @param {any} args
- * @param {(code:"program"|"batch"|"folder"|"unsaved"|"unsupported"|"other")=>void} [reportProblem]
- * @returns {{program:string, argv:string[], cwd:string, command:string, key:string, stamp:string, repeatable:boolean,
- *   env:Record<string,string>} | null}
+ * Find the shell executable for `run`. On Windows, prefer `pwsh.exe` on PATH, falling back to `powershell.exe`.
+ * @param {NodeJS.ProcessEnv} env
  */
-function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [] }, args, reportProblem) {
-  /** What stops the plan at this point. @type {"program"|"batch"|"folder"|"unsaved"|"unsupported"|"other"} */
-  let problem = "other";
-  const refuse = (code = problem) => {
-    try { if (typeof reportProblem === "function") reportProblem(code); } catch { /* The refusal stands either way. */ }
+function findShell(env = process.env) {
+  if (!win) return "/bin/sh";
+  const pathDirs = String(readEnv(env, "PATH") ?? "").split(path.delimiter).map(d => d.trim()).filter(Boolean);
+  for (const exe of ["pwsh.exe", "powershell.exe"]) {
+    for (const dir of pathDirs) {
+      const candidate = path.join(dir, exe);
+      try { if (fs.statSync(candidate).isFile()) return candidate; } catch { /* Missing. */ }
+    }
+    if (exe === "powershell.exe") {
+      const sysRoot = readEnv(env, "SystemRoot") || "C:\\Windows";
+      const fallback = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      try { if (fs.statSync(fallback).isFile()) return fallback; } catch { /* Missing. */ }
+    }
+  }
+  return "powershell.exe";
+}
+
+/**
+ * Wrap a PowerShell command for UTF-8 output and faithful exit codes for native executables, cmdlets,
+ * parse errors, and explicit `exit N`, without discarding buffered formatted output.
+ * @param {string} command
+ */
+function powerShellScript(command) {
+  return "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}\n"
+    + "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+    + "$ProgressPreference = 'SilentlyContinue'\n"
+    + "$global:LASTEXITCODE = 0\n"
+    + command + "\n"
+    + "$__solder_ok = $?; $__solder_code = $LASTEXITCODE\n"
+    + "if (-not $__solder_ok) { if ($__solder_code -and $__solder_code -ne 0) { $host.SetShouldExit($__solder_code) } else { $host.SetShouldExit(1) } }\n"
+    + "elseif ($__solder_code -and $__solder_code -ne 0) { $host.SetShouldExit($__solder_code) }\n";
+}
+
+/**
+ * Plan a workspace command for approval and execution.
+ * Resolves `cwd` inside the workspace root and creates a stable per-chat remember key from `(command, resolved cwd)`.
+ * Every valid command is repeatable (`repeatable: true`) and preserves the user's real environment.
+ *
+ * @param {{cwd:string, binding?:string, env?:NodeJS.ProcessEnv}} context
+ * @param {any} args
+ * @param {(code:"invalid"|"folder"|"other")=>void} [reportProblem]
+ * @returns {{program:string, argv:string[], cwd:string, command:string, key:string, stamp:string, repeatable:true,
+ *   timeoutMs:number, timeoutSeconds:number, env:NodeJS.ProcessEnv} | null}
+ */
+function commandPlan({ cwd: root, binding = "", env = process.env }, args, reportProblem) {
+  const refuse = (/** @type {"invalid"|"folder"|"other"} */ code) => {
+    try { if (typeof reportProblem === "function") reportProblem(code); } catch { /* Refusal stands. */ }
     return null;
   };
-  const batch = win && typeof args?.program === "string" && /\.(?:bat|cmd)$/i.test(args.program);
-  if (!validCommand(args)) {
-    const shaped = !!args && typeof args === "object" && !Array.isArray(args);
-    return refuse(!shaped ? "other" : args.cwd !== undefined && !below(args.cwd) ? "folder" : batch ? "batch"
-      : validCommand({ program: args.program, args: [] }) ? "other" : "program");
-  }
-  if (!binding || typeof binding !== "string" || typeof dirty !== "function" || !Array.isArray(folders)) return refuse();
-  const tool = programName(args.program);
-  // No other folder or path would make these run, so they are said before anything is looked up.
-  if (REFUSED.test(tool)) return refuse("unsupported");
-  if (batch) return refuse("batch");
-  if (!localPath(root) || root === path.parse(root).root) return refuse("folder");
+  if (!validCommand(args)) return refuse("invalid");
+  if (typeof root !== "string" || !root.trim()) return refuse("folder");
+  const resolvedRoot = path.resolve(root);
+  if (!localPath(resolvedRoot)) return refuse("folder");
+  let realRoot, runDir, realRun;
   try {
-    problem = "folder";
-    if (path.relative(fs.realpathSync.native(root), root)) return refuse();
-    const parts = below(args.cwd ?? "") || [];
-    let run = root;
-    for (const part of parts) {
-      run = path.join(run, part);
-      if (fs.lstatSync(run).isSymbolicLink()) return refuse();
-    }
-    if (!fs.statSync(run).isDirectory() || path.relative(run, fs.realpathSync.native(run))) return refuse();
-    problem = "other";
-    const roots = [root];
-    for (const folder of folders) {
-      if (!localPath(folder)) return refuse();
-      roots.push(folder);
-      try { roots.push(fs.realpathSync.native(folder)); } catch { /* Not made yet. */ }
-    }
-    const dirs = trustedPath(env, roots);
-
-    problem = "program";
-    const fixed = ABSOLUTE.test(args.program);
-    const named = fixed ? absolute(args.program) : args.program.includes("/") ? path.join(run, ...(below(args.program) || [])) : "";
-    let program = named ? direct(named) : lookup(args.program, dirs);
-    // What a terminal would start from this path is a batch file.
-    if (win && named && !program && [".bat", ".cmd"].some(ext => fs.existsSync(named + ext))) return refuse("batch");
-    /** @type {string[]} */
-    const lead = [];
-    if (win && /\.(?:bat|cmd)$/i.test(program)) {
-      // npm's own launcher is a batch file. Start Node.js with npm's entry script instead, as that file would:
-      // the Node.js beside it, or else the one on the search path.
-      problem = "batch";
-      const home = path.dirname(program), name = args.program.toLowerCase();
-      if (name !== "npm" && name !== "npx") return refuse();
-      lead.push(path.join(home, "node_modules", "npm", "bin", name + "-cli.js"));
-      program = fs.existsSync(path.join(home, "node.exe")) ? path.join(home, "node.exe") : lookup("node.exe", dirs);
-    }
-    if (!program) return refuse();
-    const runtime = [program, ...lead].map(fileStamp);
-    if (REFUSED.test(programName(runtime[0][0]))) return refuse("unsupported");
-    problem = "program";
-    // A name finds only programs outside the projects. A path below the run folder stays inside the working folder.
-    if (named ? !fixed && !under(runtime[0][0], root) : runtime.some(r => roots.some(folder => under(r[0], folder)))) return refuse();
-    if (!win && (fs.accessSync(program, fs.constants.X_OK), !startable(runtime[0][0]))) return refuse();
-    problem = "other";
-    const list = /** @type {string[]} */ (args.args);
-    const argv = [...lead, ...list];
-
-    /** @type {Map<string, string>} */
-    const files = new Map();
-    // A saved file in the working folder that the command names. The process reads the copy on disk, so unsaved
-    // edits stop the run.
-    let listed = true;
-    // Every name a path has below the working folder must be one Windows keeps as written (`plain`). Node.js reads "a."
-    // and "a " as names of their own, which other programs on Windows read as "a", and "a:s" is a stream of "a".
-    const asWritten = (/** @type {string} */ file) => {
-      const rest = path.relative(root, file);
-      return !rest || rest.split(path.sep).every(plain);
-    };
-    // A guess (a possible ending of short flags run together, or a part of a comma list) with unsaved edits asks.
-    const saved = (/** @type {string} */ text, guess = false) => {
-      if (!text || text.length > 1024 || /^-|[*?"<>|]/.test(text)
-        || (win && text.replace(/^[a-z]:(?=[\\/])/i, "").includes(":"))) return false;
-      const file = path.resolve(run, text);
-      /** @type {fs.BigIntStats | undefined} */
-      let stat;
-      try { stat = under(file, root) && asWritten(file) ? fs.statSync(file, { bigint: true }) : undefined; } catch { /* Not a file. */ }
-      if (!stat?.isFile()) return false;
-      const real = fs.realpathSync.native(file);
-      if (!under(real, root)) return listed = false;
-      if (dirty(file) || dirty(real)) {
-        if (guess) return listed = false;
-        problem = "unsaved";
-        throw new Error("Unsaved");
-      }
-      if (!files.has(file)) files.set(file, JSON.stringify([real,
-        stat.size > MAX_HASHED ? [stat.size, stat.mtimeNs, stat.ino].join() : hash(fs.readFileSync(real))]));
-      return true;
-    };
-    saved(program);
-    const hits = list.map(a => {
-      const value = /^--?[^=]+=(.+)$/.exec(a);
-      if (value) saved(value[1]);
-      return saved(a);
-    });
-    const kind = RUNNER.test(tool) && list[0] === "-m" && /^(?:pytest|unittest)$/.test(list[1]) ? "pytest" : tool;
-    const manifests = MANIFESTS.get(kind);
-    // A missing optional file contributes nothing until created. An unreadable or dangling link cannot repeat.
-    const optional = (/** @type {string} */ file) => {
-      if (fs.lstatSync(file, { throwIfNoEntry: false }) && !saved(file)) listed = false;
-    };
-    // go's packages, named by a local path (".", "..", "./…", "../…") or a full one, perhaps ending in "/..." for every
-    // package below it. Their folder must be inside the working folder once links are followed, through its nearest
-    // existing folder, and nothing go reads there or below a "/..." may be a link or anything odd: go 1.23 and later on
-    // Windows walks into junctions. Names go skips (".x", "_x", testdata) don't count. An import path that isn't local
-    // (`fmt`, `all`, `example.com/x`) is found through the module, GOPATH or GOROOT, outside the working folder, and a
-    // "..." anywhere but as a whole last part matches names nothing here lists. A folder named as Windows wouldn't keep
-    // it (`asWritten`), too much to read, or any error, asks. `goPackage` checks a package's name and where it leads,
-    // and gives its folder; `goFolders` reads that folder, and below it for "/...".
-    /** @param {string} word @returns {{dir: string, all: boolean} | undefined} */
-    const goPackage = word => {
-      try {
-        const slashed = win ? word.replace(/\\/g, "/") : word;
-        if (!/^\.\.?(?:\/|$)/.test(slashed) && !path.isAbsolute(word)) return;
-        const all = /(?:^|\/)\.\.\.$/.test(slashed), fixed = all ? slashed.slice(0, -3) || "." : slashed;
-        const dir = path.resolve(run, fixed);
-        if (fixed.includes("...") || !under(dir, root) || !asWritten(dir) || !under(nearestReal(dir), root)) return;
-        return { dir, all };
-      } catch { return; }
-    };
-    /** @param {{dir: string, all: boolean}} found */
-    const goFolders = ({ dir, all }) => {
-      try {
-        const stat = fs.statSync(dir, { throwIfNoEntry: false });
-        if (!stat) return true;
-        if (!stat.isDirectory()) return false;
-        const dirs = [dir];
-        for (let at = 0, budget = GO_BUDGET; at < dirs.length; at++) {
-          const entries = fs.readdirSync(dirs[at], { withFileTypes: true });
-          if ((budget -= entries.length) < 0) return false;
-          for (const entry of entries) {
-            if (/^[._]|^testdata$/.test(entry.name)) continue;
-            if (entry.isDirectory()) { if (all && dirs.push(path.join(dirs[at], entry.name)) > GO_FOLDERS) return false; }
-            else if (!entry.isFile()) return false;
-          }
-        }
-        return true;
-      } catch { return false; }
-    };
-    // Every manifest is stamped even once the command can't repeat: the approval card's plan must still match at the
-    // start. Only a folder too big to list ends the walk.
-    const walked = new Set();
-    /** Stamp the manifests in each folder from `from` up to the working folder that no walk has listed yet.
-     * @param {string} from @param {RegExp} names */
-    const walk = (from, names) => {
-      for (let dir = from, budget = 4096; budget >= 0 && under(dir, root) && !walked.has(dir); dir = path.dirname(dir)) {
-        walked.add(dir);
-        const entries = fs.opendirSync(dir);
-        try {
-          for (let entry; budget >= 0 && (entry = entries.readSync());) {
-            if (!budget--) listed = false;
-            else if (names.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
-          }
-        } finally { entries.closeSync(); }
-        if (kind === "cargo") {
-          optional(path.join(dir, ".cargo", "config.toml"));
-          optional(path.join(dir, ".cargo", "config"));
-        }
-      }
-    };
-    if (manifests) walk(run, manifests);
-    if (kind === "pytest") {
-      // A run repeats only when it names its test files and carries no option but the flags in FLAGS: a folder, or no
-      // target at all, collects files nothing stamps, and any other option, written apart or attached (`-c../x.ini`,
-      // `--rootdir=cfg`, `-o addopts=…`), can name a configuration, folder or plugin that nothing here checks. A word
-      // after an option that may take a value is no target of its own. Every other word must be a saved test file: a
-      // word that names none can be a module name (`sub.evil`), and pytest reads `@file` as more arguments. Each
-      // imports the file by a module name made from its path, unittest from its folders and name joined by dots,
-      // pytest from its name, so a dot elsewhere than before "py" names another module, which a folder with that
-      // name, perhaps a link, would hold. As with the manifests, a target that can't repeat doesn't end the stamping.
-      const seen = new Set();
-      const words = RUNNER.test(tool) ? list.slice(2) : list;
-      const unittest = RUNNER.test(tool) && list[1] === "unittest";
-      let named = false;
-      for (const [at, arg] of words.entries()) {
-        if (arg.startsWith("-")) {
-          if (!FLAGS.test(arg)) listed = false;
-          continue;
-        }
-        const valued = at > 0 && /^-[^=]*$/.test(words[at - 1]) && !FLAGS.test(words[at - 1]);
-        const target = path.resolve(run, unittest ? arg : arg.split("::", 1)[0]);
-        if (arg.startsWith("@") || !under(target, root)) { listed = false; continue; }
-        const stat = fs.statSync(target, { throwIfNoEntry: false });
-        if (!stat) { listed = false; continue; }
-        const real = fs.realpathSync.native(target);
-        if (!under(real, root)) { listed = false; continue; }
-        if (!stat.isFile() || !/^[^.]+\.py$/i.test(unittest ? path.relative(run, target) : path.basename(target))) listed = false;
-        else if (!saved(target)) listed = false;
-        else if (!valued) named = true;
-        for (const name of [target, real]) {
-          let dir = stat.isDirectory() ? name : path.dirname(name);
-          while (path.relative(root, dir) && !seen.has(dir)) {
-            seen.add(dir);
-            for (const file of PYTEST_FILES) optional(path.join(dir, file));
-            dir = path.dirname(dir);
-          }
-        }
-      }
-      if (!named) listed = false;
-    }
-    const options = CHECK_OPTIONS.get(kind + " " + list[0]) ?? CHECK_OPTIONS.get(kind);
-    if (options && VERBS.get(kind)?.test(list[0] ?? "")) {
-      // A remembered check repeats only when every word after the verb is accounted for: a flag in CHECK_OPTIONS
-      // written exactly, or an option there with a plain value (`plainValue`) after "=" or as the next word. Any other
-      // option (`--config`, `--manifest-path`, `-C`, `-Z`, `--target`, go's `-modfile` and `-exec`, dotnet's `-p:`,
-      // npm's `--prefix`) can name a configuration, manifest, folder or program that nothing here stamps. A word that is
-      // no option is a target, which must be a saved file in the working folder that the tool reads as one: dotnet's
-      // project or solution, a file an npm script is given; go's packages stay inside the working folder. cargo reads
-      // none: cargo test hands one such word to the test binaries, which libtest matches against test names, so one
-      // test name (`TEST_NAME`) may come before "--", and any number after it. After "--" come the test binary's,
-      // compiler's or script's own words: cargo test's may be libtest's options and test names, clippy's lint levels,
-      // npm's saved files; dotnet's change the test settings, so they ask, as cargo build's and go's "--" do. go's
-      // "-args", after which the words reach the test binary, is no listed option, so it asks.
-      const words = list.slice(kind === "npm" && !/^t(?:est)?$/.test(list[0]) ? 2 : 1);
-      /** dotnet's named project or solution, and go's packages. @type {string[]} */
-      const projects = [], packages = [];
-      // A saved file with a name no tool reads as a response file or a switch.
-      const target = (/** @type {string} */ word) => {
-        if (/^[@/\\]/.test(word) || !saved(word)) return false;
-        if (kind === "dotnet") projects.push(path.resolve(run, word));
-        return true;
-      };
-      let set = options, names = 0;
-      /** A test name cargo test hands on: one before "--", any number after it. @param {string} word */
-      const testName = word => list[0] === "test" && word.length <= 256 && TEST_NAME.test(word) && (set === LIBTEST_OPTIONS || ++names === 1);
-      for (let at = 0; at < words.length; at++) {
-        const word = words[at];
-        if (set === options && word === "--") {
-          set = kind === "cargo" && list[0] === "clippy" ? LINT_OPTIONS : kind === "cargo" && list[0] === "test" ? LIBTEST_OPTIONS
-            : kind === "npm" ? NO_OPTIONS : set;
-          if (set !== options) continue;
-          listed = false;
-          break;
-        }
-        if (!word.startsWith("-")) {
-          if (kind === "go" && !/\.go$/i.test(word)) packages.push(word);
-          else if (kind === "cargo" ? !testName(word) : !target(word)) listed = false;
-          continue;
-        }
-        const assigned = /^(-[^=]+)=([^]*)$/.exec(word);
-        if (assigned ? set.valued.test(assigned[1]) && plainValue(assigned[2], set, assigned[1]) : set.flags.test(word)) continue;
-        if (!assigned && set.attached?.test(word) && plainValue(word.slice(2), set, word.slice(0, 2))) continue;
-        if (!assigned && set.valued.test(word) && plainValue(words[at + 1], set, word)) { at++; continue; }
-        listed = false;
-      }
-      // go's packages are read last, and only while the command can still repeat: a large tree takes time to read. Every
-      // package's name is checked before any folder is read.
-      if (listed) {
-        const found = packages.map(goPackage);
-        if (found.includes(undefined) || !found.every(one => one && goFolders(one))) listed = false;
-      }
-      // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
-      for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
-    }
-
-    // A script's own arguments, which its saved code reads. Each must be a flag, a plain value, a comma list of plain
-    // values or a saved file, and so must a flag's value: a word that names something, a plain one in the run folder,
-    // must be inside the working folder once links are followed. A flag is `--name`, perhaps with "=" and a value, or
-    // `-x`. A script may read a longer word after one dash as flags run together (`-vx`) or as a letter with its value
-    // attached (`-ccfg`, `-n5`): with only letters and digits after a letter, every ending of it is checked as a plain
-    // value, and the word itself must name nothing in the run folder. PowerShell's -File reads `-Name` as a parameter's
-    // name, whose value is the next word. A path outside, a response file or anything else asks.
-    const inside = (/** @type {string} */ word) => {
-      const full = path.resolve(run, word);
-      try { return under(full, root) && under(nearestReal(full), root); } catch { return false; }
-    };
-    // A plain name the script may read as a path on its own: inside, and stamped when it is a saved file. It is only a
-    // guess at what the script reads, so one with unsaved edits asks instead of stopping the command.
-    const plainName = (/** @type {string} */ word) => plainValue(word) && inside(word) && (saved(word, true), true);
-    const scriptWord = (/** @type {string} */ word) => (plainValue(word) && inside(word))
-      || (word.length <= 256 && LIST.test(word) && inside(word) && word.split(",").every(plainName))
-      || (!/^[@/\\]/.test(word) && saved(word));
-    const short = (/** @type {string} */ word) => {
-      if (!/^-[a-z][a-z0-9]{1,255}$/i.test(word)) return false;
-      try { if (fs.lstatSync(path.resolve(run, word), { throwIfNoEntry: false })) return false; } catch { return false; }
-      return [...word.slice(1)].every((_, at) => plainName(word.slice(1 + at)));
-    };
-    const scriptWords = (/** @type {string[]} */ words, /** @type {RegExp} */ flags, together = false) => words.every(word => {
-      const flag = flags.exec(word);
-      return flag ? flag[1] === undefined || scriptWord(flag[1]) : (together && short(word)) || scriptWord(word);
-    });
-    let repeatable = false;
-    if (POWERSHELL.test(tool)) {
-      const at = list.findIndex(a => !/^-(?:NoProfile|NoLogo|NonInteractive)$/i.test(a));
-      repeatable = at >= 0 && /^-File$/i.test(list[at]) && hits[at + 1] === true
-        && scriptWords(list.slice(at + 2), /^--?[a-z][\w-]*(?:=([^]*))?$/i);
-    } else if (RUNNER.test(tool) && kind === tool) repeatable = hits[0] === true && scriptWords(list.slice(1), /^-[a-z]$|^--[a-z][\w-]*(?:=([^]*))?$/i, true);
-    else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
-    repeatable &&= listed;
-
-    const child = childEnv(env, dirs, roots);
-    // The copyable display is for manual use in the shown folder. Only the program and argv start the process.
-    const command = (win ? "& " + quote(program, true) : quote(program)) + argv.map(a => " " + quote(a)).join("");
-    const key = hash(JSON.stringify(["run", binding, program, runtime, root, identity(root), run, identity(run), argv,
-      Object.entries(child)]));
-    return { program, argv, cwd: run, command, key, stamp: hash(JSON.stringify([key, [...files].sort(), repeatable])),
-      repeatable, env: child };
-  } catch { return refuse(); }
+    realRoot = fs.realpathSync.native(resolvedRoot);
+    if (!fs.statSync(realRoot).isDirectory()) return refuse("folder");
+    const rawCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
+    const candidate = rawCwd ? path.resolve(resolvedRoot, rawCwd) : resolvedRoot;
+    if (!fs.statSync(candidate).isDirectory()) return refuse("folder");
+    realRun = fs.realpathSync.native(candidate);
+    if (!under(realRun, realRoot)) return refuse("folder");
+    // Preserve the workspace root's own spelling (including 8.3 short paths) when the candidate is lexically under it.
+    runDir = under(candidate, resolvedRoot) ? candidate : realRun;
+  } catch {
+    return refuse("folder");
+  }
+  const command = normalizeCommand(args.command);
+  const timeoutSeconds = clampTimeout(args.timeout_seconds);
+  const program = findShell(env);
+  const argv = win
+    ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", powerShellScript(command)]
+    : ["-c", command];
+  const canonicalCwd = win ? realRun.toLowerCase() : realRun;
+  const key = hash(JSON.stringify(["run", binding, command, canonicalCwd]));
+  return {
+    program,
+    argv,
+    cwd: runDir,
+    command,
+    key,
+    stamp: key,
+    repeatable: true,
+    timeoutMs: timeoutSeconds * 1000,
+    timeoutSeconds,
+    env: { ...env },
+  };
 }
 
 /** @param {string} text */
 function clean(text) {
   return stripVTControlCharacters(text).replace(/\r\n/g, "\n").split("\n").map(line => {
-    // A carriage return starts the line again, as progress displays do. Keep what a terminal would show last.
     let end = line.length;
     while (end && line.charCodeAt(end - 1) === 13) end--;
     return line.slice(line.lastIndexOf("\r", end - 1) + 1, end);
-  }).join("\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
+  }).join("\n").replace(/[\x00-\x08\x0b\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
 }
 
 /**
- * Cleaned text in at most `most` characters: all of it, or its first `head` characters and its end around a marker.
+ * Cleaned text in at most `most` characters: all of it, or its start and end around an omission marker.
  * @param {string} text @param {number} head @param {number} most @param {"trim"|"trimStart"|"trimEnd"} [trim]
  */
 function ends(text, head, most, trim = "trim") {
@@ -741,34 +243,28 @@ function ends(text, head, most, trim = "trim") {
 }
 
 /**
- * Truncate before it reaches the transcript. Commands say what failed at the start or the end. A failing one with
- * long output may first say it in the middle, between lines that passed: then that line is kept with a little
- * before it and what follows it, between a shorter start and end. Every cut has its marker and nothing is added.
- * @param {string} text @param {boolean} [failed] The command itself exited with a code other than zero.
+ * Truncate command output to MAX_EXCERPT characters, preserving start, first failure line (when failing), and tail.
+ * @param {string} text @param {boolean} failed
  */
-function excerptOf(text, failed = false) {
+function excerptOf(text, failed) {
   const plain = ends(text, HEAD, MAX_EXCERPT);
   if (!failed || !plain.clipped) return plain;
   const [specific, general] = SIGNS;
   let at = text.search(specific);
   if (at < 0) {
     at = text.search(general);
-    // Keep the longer tail if there is no clue or just a warning well inside the visible start.
     if (at < HEAD - BEFORE) return plain;
   }
-  // The end as cut already shows this line and everything after it.
   if (text.length - at <= MAX_EXCERPT - HEAD - GAP.length) return plain;
-  // Cut at the start of that line: the two sides meet there, with nothing lost or repeated between them.
   const before = ends(text.slice(0, at), START, START + GAP.length + BEFORE, "trimStart");
   const room = MAX_EXCERPT - 1 - before.excerpt.length;
   const after = ends(text.slice(at), room - GAP.length - END, room, "trimEnd");
-  // A line that began again after a carriage return left the earlier side without a line end.
   return { clipped: before.clipped || after.clipped, excerpt: before.excerpt.replace(/[^\n]$/, "$&\n") + after.excerpt };
 }
 
 /**
- * Stop the command and what it started: its process group, or on Windows the tree that taskkill finds from it.
- * @param {ReturnType<typeof spawn>} child @param {boolean} gone Its own process has already exited.
+ * Terminate a command and its full process tree.
+ * @param {ReturnType<typeof spawn>} child @param {boolean} gone
  */
 function killTree(child, gone) {
   const pid = child.pid;
@@ -778,28 +274,22 @@ function killTree(child, gone) {
     try { process.kill(-pid, "SIGKILL"); } catch { single(); }
     return;
   }
-  // A finished process's number can pass to another program. Only a living one is safe to name.
   if (gone) return;
   try {
     const system = process.env.SystemRoot || "";
     const killer = spawn(path.join(localPath(system) ? system : "C:\\Windows", "System32", "taskkill.exe"),
       ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true, shell: false, env: { SystemRoot: system } });
-    // Ending the parent first would hide its children from taskkill.
     killer.once("error", single).once("exit", single);
   } catch { single(); }
 }
 
 /**
- * One non-interactive child with no input and the plan's environment, never this session's. Output is read to the
- * end, a stop, the time limit (ten minutes at most) or 2 MiB, whichever comes first. A number for code means the
- * command itself exited and issue is empty. Otherwise code is null and issue says why: start, stopped, timeout,
- * limit, capture or interrupted. A stop is never a success. Output is read as UTF-8: bytes that aren't, a legacy
- * tool's say, become replacement marks, and lossy is then true. No other encoding is guessed.
+ * Execute a planned command non-interactively with bounded memory capture (2 MiB) and timeout/abort process-tree kill.
  * @param {NonNullable<ReturnType<typeof commandPlan>>} plan @param {AbortSignal} signal
  * @param {number} [timeoutMs]
  * @returns {Promise<{code:number|null, issue:string, excerpt:string, clipped:boolean, lossy?:true}>}
  */
-function executeCommand(plan, signal, timeoutMs = DEADLINE) {
+function executeCommand(plan, signal, timeoutMs = plan.timeoutMs || DEFAULT_TIMEOUT_S * 1000) {
   let lossy = false;
   const report = (/** @type {number|null} */ code, /** @type {string} */ issue, text = "") =>
     ({ code: issue ? null : code, issue, ...excerptOf(text, !issue && !!code), ...(lossy ? { lossy: true } : {}) });
@@ -808,9 +298,8 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
     /** @type {ReturnType<typeof spawn>} */
     let child;
     try {
-      // Its own process group, where there are groups, so a stop reaches what it starts.
       child = spawn(plan.program, plan.argv, {
-        cwd: plan.cwd, env: plan.env || {}, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false, detached: !win,
+        cwd: plan.cwd, env: plan.env || process.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false, detached: !win,
       });
     } catch {
       resolve(report(null, "start"));
@@ -823,15 +312,12 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
     let settle;
     /** @type {string[]} */
     const text = [];
-    /** Each stream's decoder for the text, and a strict one that only tells whether the bytes were UTF-8. */
     const streams = [child.stdout, child.stderr].map(stream => ({ stream, text: new StringDecoder("utf8"),
       strict: new TextDecoder("utf-8", { fatal: true }), open: true }));
     const strictly = (/** @type {typeof streams[number]} */ s, /** @type {Buffer | undefined} */ buffer = undefined) => {
       if (lossy) return;
       try { buffer ? s.strict.decode(buffer, { stream: true }) : s.strict.decode(); } catch { lossy = true; }
     };
-    // A sequence left incomplete at the end of a stream is its last bytes: kept, as a replacement mark. A stop or
-    // the size limit cut it, which is said already.
     const flush = (/** @type {typeof streams[number]} */ s) => {
       if (!s.open) return;
       s.open = false;
@@ -854,12 +340,12 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
       if (reason || done) return;
       reason = why;
       killTree(child, gone);
-      // The output closes once the whole tree has gone. Never wait on a survivor that keeps it open.
       clearTimeout(settle);
       settle = setTimeout(finish, gone ? 0 : SETTLE);
     };
     const abort = () => stop("stopped");
-    const timer = setTimeout(() => stop("timeout"), timeoutMs > 0 && timeoutMs < DEADLINE ? timeoutMs : DEADLINE);
+    const limitMs = timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_S * 1000 ? timeoutMs : DEFAULT_TIMEOUT_S * 1000;
+    const timer = setTimeout(() => stop("timeout"), limitMs);
     signal.addEventListener("abort", abort, { once: true });
     for (const s of streams) {
       s.stream?.on("data", (/** @type {Buffer} */ buffer) => {
@@ -875,7 +361,6 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
       s.stream?.on("error", () => stop("capture"));
     }
     child.once("error", () => {
-      // No running child to wait for on a failed start. Later errors come from stopping one that has gone.
       if (child.pid) return;
       reason ||= "start";
       finish();
@@ -883,8 +368,6 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
     child.once("exit", code => {
       gone = true;
       status = code;
-      // Something the command started may hold the output open. The command's own exit is the result, once what
-      // was written has been read: a quiet second, checked after pending output has had its turn, a few times at most.
       const quiet = (/** @type {number} */ rounds) => {
         const read = size;
         settle = setTimeout(() => setImmediate(() => {
@@ -902,4 +385,16 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
   });
 }
 
-module.exports = { validCommand, commandPlan, executeCommand, trustedProgram };
+module.exports = {
+  validCommand,
+  commandPlan,
+  executeCommand,
+  trustedProgram,
+  normalizeCommand,
+  clampTimeout,
+  findShell,
+  DEFAULT_TIMEOUT_S,
+  MIN_TIMEOUT_S,
+  MAX_TIMEOUT_S,
+  MAX_EXCERPT,
+};

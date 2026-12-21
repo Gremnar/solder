@@ -714,7 +714,9 @@ button.chip:active { transform: scale(0.95); }
 .approval:has(.test-command) { max-height: 52vh; overflow: auto; }
 .approval:has(.test-command) .buttons { flex-wrap: wrap; }
 .test-command code { white-space: pre-wrap; overflow-wrap: anywhere; padding: 5px 7px; background: var(--input-bg); border-radius: 4px; user-select: text; }
-.test-repeat { display: flex; align-items: flex-start; gap: 7px; margin: 10px 0; line-height: 1.4; cursor: pointer; }
+.test-command pre.run-cmd { margin: 0; max-height: 180px; overflow: auto; background: var(--input-bg); border-radius: 4px; padding: 5px 7px; }
+.test-command pre.run-cmd code { display: block; padding: 0; background: none; border-radius: 0; }
+.test-repeat { display: flex; align-items: flex-start; gap: 7px; margin: 8px 0; line-height: 1.4; cursor: pointer; }
 .approval .test-repeat input { appearance: auto; width: auto; flex: none; padding: 0; margin: 3px 0 0; }
 .approval .run-once { margin: 8px 0 10px; color: var(--muted); line-height: 1.4; }
 .test-grants { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin: 3px 0 7px; color: var(--muted); }

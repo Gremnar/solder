@@ -1094,17 +1094,21 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             result = await this._runTests(chat, call.id, parsed.args, label, signal);
           }
         } else if (name === "run") {
-          // As run_tests: its own path, never the generic dispatcher, look-ahead or change approvals.
+          // Executed sequentially in order alongside native tools; never uses look-ahead or file-edit approvals.
           const now = this.settings();
           if (!offeredRun || !offeredWrites || assistLane || this.steers.length || !allowsRun(chat, now)) {
             result = this.steers.length ? { output: RUN.steered, summary: "Command not run after your message", failed: true }
               : offeredRun && offeredWrites && !assistLane && now.runEnabled === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
               : { output: RUN.unavailable, summary: "Command not run", failed: true };
-          } else if (calls.length !== 1 || parsed.problem) {
-            result = { output: calls.length !== 1 ? RUN.separate : RUN.invalid, summary: "Command not run", failed: true };
-            skip = TEXTS.notRun;
+          } else if (parsed.problem) {
+            result = { output: parsed.problem, summary: "Command not run", failed: true };
           } else {
             result = await this._runCommand(chat, call.id, parsed.args, label, signal);
+            if (/** @type {any} */ (result).declined && !signal.aborted) {
+              skip = RUN.skippedAfterDecline;
+            } else if (signal.aborted) {
+              skip = TEXTS.notRunStopped;
+            }
           }
         } else if (name === "delegate" && this.steers.length) {
           result = { output: SUBAGENT.queued, summary: "Not run (new message): " + label, failed: true };
@@ -1446,9 +1450,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   }
 
   /**
-   * One general command, asked about each time unless the user remembered this exact repeatable one. A decline closes
-   * run and run_tests for the task, through Resume. Once the host may have started the program, a failure to report
-   * is never "not run", and a stop is never a success.
+   * One general command, asked about unless remembered in this chat. Declining declines only this command
+   * and passes any optional user reason back to the model so it can adjust and continue.
    * @param {Chat} chat @param {string} callId @param {any} args @param {string} label @param {AbortSignal} signal
    * @returns {Promise<ToolResult>}
    */
@@ -1465,8 +1468,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const reason = RUN.problems[/** @type {keyof typeof RUN.problems} */ (problem)];
       return { failed: true, summary: reason.summary, output: reason.output };
     }
-    const repeatable = plan.repeatable === true;
-    // Only a repeatable plan can carry an exception; anything else is asked about every time.
+    const repeatable = plan.repeatable !== false;
     const allowed = plan.allowed === true && repeatable;
     let remember = false;
     if (!allowed) {
@@ -1476,15 +1478,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.approvals.set(id, resolve);
         this.pendingExecution = { id, name: "run" };
         this.emit({ type: "approval", chat: chat.id, id, name: "run", args, label, command: plan.command, cwd: plan.cwd, repeatable,
-          reason: "Runs with your permissions, outside Undo. It can change files, start programs and use the network. The model receives up to 6,000 characters of output." });
+          reason: "Runs in your workspace with your account's permissions, outside Undo. Up to 24,000 characters of output are sent to the model." });
       });
       this.pendingExecution = undefined;
       this.waited = (this.waited || 0) + Date.now() - asked;
       this.emit({ type: "approval-done", chat: chat.id, id, decision: answer.decision });
       if (signal.aborted || answer.decision === "withdrawn") return stopped();
       if (answer.decision !== "allow") {
-        declineExecution(chat, "runDeclined");
-        return { failed: true, summary: "Command declined", output: RUN.declined };
+        const note = typeof answer.note === "string" ? answer.note.trim() : "";
+        return /** @type {any} */ ({ failed: true, declined: true, summary: "Command declined", output: RUN.declined(note) });
       }
       remember = repeatable && answer.remember === true;
     }
@@ -1512,7 +1514,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     const ms = Date.now() - began;
     if (result.output === RUN.changed && !current()) result = stopped();
-    // The exit the host reported stays as it is, but a step you stopped is never shown as a success.
     else if (signal.aborted && !result.failed) result = { ...result, failed: true, summary: result.summary + " · stopped" };
     this.emit({ type: "ran", chat: chat.id, name: "run", ms, failed: !!result.failed, chars: result.output.length });
     return { ...result, ms, invocation: { command: plan.command, cwd: plan.cwd, repeat: allowed, kind: "run" } };
@@ -3033,17 +3034,18 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
 }
 
 /** Who may start anything: a writable Tool parent's own task, never a worker, Assist, read-only or coordinated work,
- * a note or an inspection, and not after the user declined a run or tests on this task. @param {Chat} chat @param {any} settings */
+ * a note or an inspection. @param {Chat} chat @param {any} settings */
 function mayExecute(chat, settings) {
   const task = chat?.messages?.[taskStart(chat)]?.meta;
   return !settings?.readOnly && !settings?.isSubagent && !task?.readOnlyTurn
-    && !task?.testsDeclined && !task?.runDeclined && !task?.personalNote && !task?.visualFrame && !task?.coordinated
+    && !task?.personalNote && !task?.visualFrame && !task?.coordinated
     && laneOf(modelOf(chat, settings), settings) === "tool";
 }
 
 /** @param {Chat} chat @param {any} settings */
 function allowsTests(chat, settings) {
-  return settings?.testRunner === true && mayExecute(chat, settings);
+  const task = chat?.messages?.[taskStart(chat)]?.meta;
+  return settings?.testRunner === true && !task?.testsDeclined && mayExecute(chat, settings);
 }
 
 /** @param {Chat} chat @param {any} settings */
@@ -3051,7 +3053,7 @@ function allowsRun(chat, settings) {
   return settings?.runEnabled === true && mayExecute(chat, settings);
 }
 
-/** Either decline closes both tools for the task that asked, through Resume. @param {Chat} chat @param {"testsDeclined" | "runDeclined"} flag */
+/** Declining run_tests closes run_tests for that task through Resume. @param {Chat} chat @param {"testsDeclined"} flag */
 function declineExecution(chat, flag) {
   const start = chat.messages[taskStart(chat)];
   start.meta = { ...start.meta, [flag]: true };
@@ -3064,14 +3066,13 @@ function offersExecution(chat, settings) {
   return !settings?.readOnly && !settings?.isSubagent && laneOf(modelOf(chat, settings), settings) === "tool";
 }
 
-/** What the model is told when it asks to start something its task may not, though the tool was offered: a decline's
- * own refusal, a /plan or review's, or (a note, an inspection, coordinated work) the usual one, never "changed".
+/** What the model is told when it asks to start something its task may not, though the tool was offered.
  * @param {Chat} chat @param {"run" | "run_tests"} name @param {string} label @returns {ToolResult} */
 function taskRefusal(chat, name, label) {
   const task = chat?.messages?.[taskStart(chat)]?.meta;
   const texts = name === "run" ? RUN : TESTS;
   const summary = name === "run" ? "Command not run" : "Tests not run";
-  if (task?.runDeclined || task?.testsDeclined) return { output: texts.declined, summary: summary + " (declined on this task)", failed: true };
+  if (name === "run_tests" && task?.testsDeclined) return { output: TESTS.declined, summary: summary + " (declined on this task)", failed: true };
   if (task?.readOnlyTurn) return { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
   return { output: texts.unavailable, summary, failed: true };
 }
@@ -3112,8 +3113,13 @@ function parseArguments(/** @type {string} */ name, /** @type {string} */ text, 
   if (name === "run") {
     try {
       const args = JSON.parse(text);
-      if (!cutOff && args && typeof args === "object" && !Array.isArray(args) && validCommand(args)) return { args };
-    } catch { /* exact JSON only */ }
+      if (!cutOff && args && typeof args === "object" && !Array.isArray(args)) {
+        if (typeof args.timeout_seconds === "string" && /^\d+(?:\.\d+)?$/.test(args.timeout_seconds)) {
+          args.timeout_seconds = Number(args.timeout_seconds);
+        }
+        if (validCommand(args)) return { args };
+      }
+    } catch { /* invalid JSON */ }
     return { args: {}, problem: RUN.invalid };
   }
   const definition = Object.hasOwn(TOOLS, name) ? TOOLS[/** @type {keyof TOOLS} */ (name)] : null;
@@ -3187,8 +3193,10 @@ function fingerprint(name, args) {
 function labelOf(/** @type {string} */ name, /** @type {any} */ args) {
   if (name === "run_tests") return (args.scratch ? "Scratch tests" : "Workspace tests") + (args.files ? " · " + args.files.join(", ").slice(0, 120) : "");
   if (name === "run") {
-    const words = [args.program, ...(Array.isArray(args.args) ? args.args : [])].filter(word => typeof word === "string");
-    const shown = words.join(" ").replace(/\s+/g, " ").trim();
+    const raw = typeof args.command === "string" && args.command.trim()
+      ? args.command
+      : [args.program, ...(Array.isArray(args.args) ? args.args : [])].filter(word => typeof word === "string").join(" ");
+    const shown = raw.replace(/\s+/g, " ").trim();
     return shown ? "Run " + (shown.length > 120 ? shown.slice(0, 119) + "…" : shown) + (args.cwd ? " · in " + String(args.cwd).slice(0, 60) : "") : "Run";
   }
   if (name === "delegate") {

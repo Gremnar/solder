@@ -1589,17 +1589,20 @@
     const command = a.name === "run" ? "run" : a.command ? "tests" : "";
     const repeat = command === "tests"
       ? `<label class="test-repeat"><input type="checkbox" data-repeat-test>Allow this command again in this chat until reload. Test changes require approval again. Imported code may change.</label>`
-      : command === "run" && a.repeatable === true
-        ? `<label class="test-repeat"><input type="checkbox" data-repeat-run>Allow this exact command again in this chat. Reload clears permission. Imports and other files can change.</label>`
-        : command === "run" ? `<div class="run-once" id="ap-once-${id}">This command needs approval every time.</div>` : "";
-    const described = `ap-what-${id} ap-why-${id}` + (command ? ` ap-test-${id}` : "") + (command === "run" && a.repeatable !== true ? ` ap-once-${id}` : "");
+      : command === "run"
+        ? `<label class="test-repeat"><input type="checkbox" data-repeat-run>Remember this command in this chat</label>` : "";
+    const described = `ap-what-${id} ap-why-${id}` + (command ? ` ap-test-${id}` : "");
     return `<div class="approval" data-id="${id}" data-chat="${escape(a.chatId || state.chat.id)}"${command ? ` data-kind="${command}"` : ""} data-enter="a:${id}" role="region" aria-label="${command === "run" ? "Approval needed to run a command" : "Approval needed"}">` +
       `<div class="what" id="ap-what-${id}">${ICONS.shield}<span>${escape(a.label)}</span></div><div class="why" id="ap-why-${id}">${escape(a.reason)}</div>` +
       (a.content ? `<pre><code>${escape(a.content)}</code></pre>` : "") +
       (a.removed !== undefined ? `<pre class="change" aria-label="The text taken out, then the text put in"><code>${changeLines(a.removed, a.added)}${a.cut ? `\n<span class="grey">… (the start of each: Show diff has all of it)</span>` : ""}</code></pre>` : "") +
-      (command ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><code dir="ltr" data-test-command>${escape(a.command)}</code></div>` + repeat :
-        `<input type="text" aria-label="Note for the model" placeholder="A note for the model (optional)">`) +
-      `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="${described}">${command === "run" ? "Run command" : command ? "Run tests" : "Allow"}</button>` +
+      (command === "run"
+        ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><pre class="run-cmd"><code dir="ltr" data-test-command>${escape(a.command)}</code></pre></div>`
+          + repeat + `<input type="text" data-run-note aria-label="Reason for declining (optional)" placeholder="Optional reason if declining (e.g. use pytest -k auth)">`
+        : command
+          ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><code dir="ltr" data-test-command>${escape(a.command)}</code></div>` + repeat
+          : `<input type="text" aria-label="Note for the model" placeholder="A note for the model (optional)">`) +
+      `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="${described}">${command === "run" ? "Run" : command ? "Run tests" : "Allow"}</button>` +
       `<button data-decide="decline" aria-describedby="ap-what-${id}">Decline</button>` +
       (command ? `<button class="show" data-copy-test aria-label="Copy command" title="Copy the command for manual use in the working folder. This does not approve or run it.">${command === "run" ? "Copy" : "Copy command"}</button>` : "") +
       (a.diff ? `<button class="show" data-preview="${id}" title="Open the file as it is beside the file as this change would leave it. Nothing is changed by looking.">Show diff</button>` : "") +
@@ -1617,7 +1620,7 @@
       const had = /** @type {HTMLElement | null} */ (document.activeElement);
       const inside = had && box.contains(had) ? had : null;
       const old = /** @type {HTMLElement | null} */ (inside?.closest(".approval") || null)?.dataset;
-      const what = !inside ? "" : inside.tagName === "INPUT" ? "input"
+      const what = !inside ? "" : inside.tagName === "INPUT" ? `input[type="${/** @type {HTMLInputElement} */ (inside).type || "text"}"]`
         : inside.dataset.copyTest !== undefined ? "[data-copy-test]"
         : inside.dataset.preview !== undefined ? "[data-preview]" : `[data-decide="${inside.dataset.decide}"]`;
       box.innerHTML = approvals;
@@ -3450,9 +3453,11 @@
     } else if (d.decide) {
       const card = /** @type {HTMLElement} */ (el.closest(".approval"));
       const repeat = /** @type {HTMLInputElement | null} */ (card.querySelector("[data-repeat-test], [data-repeat-run]"));
-      // A command card has no note box; one that can't be remembered has no box at all, so it never asks to remember.
-      const data = repeat || card.dataset.kind === "run" ? { remember: repeat?.checked === true }
-        : { note: /** @type {HTMLInputElement | null} */ (card.querySelector("input"))?.value ?? "" };
+      const noteInput = /** @type {HTMLInputElement | null} */ (card.querySelector("input[type='text']"));
+      const data = card.dataset.kind === "run"
+        ? { remember: repeat?.checked === true, note: noteInput?.value ?? "" }
+        : repeat ? { remember: repeat.checked === true }
+        : { note: noteInput?.value ?? "" };
       vscode.postMessage({ type: "decide", id: card.dataset.id, chatId: card.dataset.chat || state.chat.id, decision: d.decide, ...data });
     } else if (d.step) {
       if (open.has(d.step)) {

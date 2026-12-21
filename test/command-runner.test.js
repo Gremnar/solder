@@ -1,1613 +1,201 @@
 // @ts-check
 "use strict";
-
+/**
+ * General workspace command runner tests: PowerShell execution, exit codes (native, cmdlet, parse error, explicit exit),
+ * pipelines, redirects, chaining, .cmd/.bat shims, environment preservation, cwd validation, output truncation (24k),
+ * timeout/Stop process-tree termination, and trustedProgram lookup for git.
+ */
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { setTimeout: wait } = require("node:timers/promises");
-const { validCommand, commandPlan, executeCommand } = require("../src/command-runner.js");
-const { TestPermissions } = require("../src/test-runner.js");
+const {
+  validCommand, commandPlan, executeCommand, trustedProgram,
+  DEFAULT_TIMEOUT_S, MIN_TIMEOUT_S, MAX_TIMEOUT_S, MAX_EXCERPT,
+} = require("../src/command-runner.js");
 
 const win = process.platform === "win32";
-const native = path.basename(process.execPath) === (win ? "node.exe" : "node");
-// The only program these tests start is this Node.js, on the fixed scripts below. Each ends by itself.
-const local = { skip: !native && "Needs a standalone Node.js runtime" };
-const exe = (/** @type {string} */ name) => win ? name + ".exe" : name;
-const SEARCH = win ? "Path" : "PATH";
+const nodeExe = process.execPath;
 
-const SHOW = 'console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), env: process.env }));';
-const LEAF = 'require("node:fs").writeFileSync(process.argv[2], String(process.pid));\nsetTimeout(() => {}, Number(process.argv[3]) || 20000);';
-const TREE = 'require("node:child_process").spawn(process.execPath, [require("node:path").join(__dirname, "leaf.cjs"), process.argv[2]],'
-  + ' { stdio: "inherit", windowsHide: true });\nsetTimeout(() => {}, 20000);';
-const HOLDER = 'require("node:child_process").spawn(process.execPath, [require("node:path").join(__dirname, "leaf.cjs"), process.argv[2], "8000"],'
-  + ' { stdio: "inherit", detached: true, windowsHide: true, cwd: require("node:os").tmpdir() }).unref();\nconsole.log("parent done");';
-// Prints a saved log from its own folder and ends with the given exit code.
-const PRINT = 'process.stdout.write(require("node:fs").readFileSync(process.argv[2]));\nprocess.exitCode = Number(process.argv[3]);';
-const GAP = "\n[... output omitted ...]\n";
-const LONG = 'process.stdout.write("FIRST LINE\\n");\n'
-  + 'for (let i = 0; i < 6000; i++) process.stdout.write("\\u001b[31mfiller " + i + " " + "x".repeat(40) + "\\u001b[0m\\r\\n");\n'
-  + 'process.stdout.write("step 1 of 3\\rstep 2 of 3\\rstep 3 of 3\\nLAST LINE\\n");';
-
-/** This session's environment with a chosen search path, and values no child may receive.
- * @param {string[]} dirs @returns {NodeJS.ProcessEnv} */
-function envWith(...dirs) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^path$/i.test(name)));
-  return { ...env, PATH: dirs.join(path.delimiter), FIXTURE_TOKEN: "do-not-copy", NODE_OPTIONS: "--fixture-must-not-arrive" };
-}
-
-/** @param {import("node:test").TestContext} t @param {string} prefix */
-function folder(t, prefix) {
-  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  // Windows lets go of a folder a moment after the last process in it has ended.
-  t.after(async () => {
-    for (let tries = 0; ; tries++) {
-      try { return fs.rmSync(dir, { recursive: true, force: true }); } catch (error) {
-        if (tries > 30) throw error;
-        await wait(100);
-      }
-    }
-  });
-  return dir;
-}
-
-/** A file the system could start. Tests only plan these and never start one.
- * @param {string} dir @param {string} name */
-function placeholder(dir, name) {
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, exe(name));
-  fs.writeFileSync(file, win ? "" : "#!/bin/sh\n", { mode: 0o755 });
-  return file;
-}
-
-/** A working folder with spaces in its name, an empty tools folder first on the search path, then this Node.js.
- * @param {import("node:test").TestContext} t @param {Record<string, string>} [files] */
+/** @param {any} t @param {Record<string, string>} [files] */
 function fixture(t, files = {}) {
-  const root = folder(t, "run command "), tools = folder(t, "run tools ");
-  for (const [name, text] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
-    fs.writeFileSync(path.join(root, name), text);
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-cmd-"));
+  const root = path.join(top, "workspace");
+  const outside = path.join(top, "outside");
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(root, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
   }
-  const context = { cwd: root, binding: "fixture", dirty: (/** @type {string} */ _file) => false,
-    env: envWith(tools, path.dirname(process.execPath)) };
-  return { root, tools, context };
+  t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
+  return { top, root, outside };
 }
 
-/** A run of lines that passed. @param {number} from @param {number} count */
-function passing(from, count) {
-  return Array.from({ length: count }, (_, i) => "ok " + (from + i) + " - passing check " + (from + i)).join("\n");
-}
-
-/** What long output looked like before failures were looked for, and still does without one. @param {string} log */
-function plain(log) {
-  return log.slice(0, 2000) + GAP + log.slice(-3974);
-}
-
-/** Every part between two markers is one unbroken piece of the real output, in its order and never twice.
- * @param {string} excerpt @param {string} log */
-function unbroken(excerpt, log) {
-  let from = 0;
-  for (const part of excerpt.split(GAP)) {
-    const at = log.indexOf(part, from);
-    assert.ok(part && at >= from, "Not a piece of the output after " + from + ": " + JSON.stringify(part.slice(0, 80)));
-    from = at + part.length;
+test("validCommand validates command, optional cwd, and optional timeout_seconds", () => {
+  assert.equal(validCommand({ command: "npm test" }), true);
+  assert.equal(validCommand({ command: "echo hi | findstr hi", cwd: "sub", timeout_seconds: 30 }), true);
+  assert.equal(validCommand({ command: "Write-Output 'line1'\nWrite-Output 'line2'" }), true);
+  for (const bad of [
+    null, [], {}, { command: "" }, { command: "   " }, { command: 42 },
+    { command: "echo hi", extra: true }, { command: "echo hi", cwd: 123 },
+    { command: "echo hi", timeout_seconds: 0 }, { command: "echo hi", timeout_seconds: -5 },
+    { command: "echo hi", timeout_seconds: "30" }, { command: "a\x00b" },
+    { program: "npm", args: ["test"] },
+  ]) {
+    assert.equal(validCommand(bad), false, JSON.stringify(bad));
   }
-}
+});
 
-/** Starts this Node.js on the fixture that prints a saved log. @param {import("node:test").TestContext} t */
-function printer(t) {
-  const { root, context } = fixture(t, { "print.cjs": PRINT });
-  let logs = 0;
-  return (/** @type {string} */ log, /** @type {number} */ code) => {
-    const name = "log " + ++logs + ".txt";
-    fs.writeFileSync(path.join(root, name), log);
-    const plan = commandPlan(context, { program: "node", args: ["print.cjs", name, String(code)] });
-    assert.ok(plan);
-    return executeCommand(plan, new AbortController().signal);
+test("commandPlan resolves cwd inside workspace, rejects escapes, clamps timeout, and normalizes remember keys", t => {
+  const { root, outside } = fixture(t, { "sub/a.txt": "hi\n" });
+  const link = path.join(root, "escape");
+  fs.symlinkSync(outside, link, win ? "junction" : "dir");
+
+  const base = commandPlan({ cwd: root, binding: "chat-1" }, { command: "  echo hi  " });
+  assert.ok(base);
+  assert.equal(base.command, "echo hi");
+  assert.equal(base.cwd, root);
+  assert.equal(base.repeatable, true);
+  assert.equal(base.timeoutSeconds, DEFAULT_TIMEOUT_S);
+
+  const same = commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi\r\n" });
+  assert.ok(same);
+  assert.equal(same.key, base.key);
+  assert.equal(same.stamp, base.stamp);
+
+  const sub = commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "sub", timeout_seconds: 2 });
+  assert.ok(sub);
+  assert.equal(sub.cwd, path.join(root, "sub"));
+  assert.equal(sub.timeoutSeconds, MIN_TIMEOUT_S);
+  assert.notEqual(sub.key, base.key);
+
+  const clampedHigh = commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", timeout_seconds: 9999 });
+  assert.equal(clampedHigh?.timeoutSeconds, MAX_TIMEOUT_S);
+
+  const problems = /** @type {string[]} */ ([]);
+  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "../outside" }, c => problems.push(c)), null);
+  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "escape" }, c => problems.push(c)), null);
+  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "missing" }, c => problems.push(c)), null);
+  assert.deepEqual(problems, ["folder", "folder", "folder"]);
+});
+
+test("PowerShell execution reports accurate exit codes, UTF-8 output without CLIXML, pipelines, chaining, and .cmd shims", { skip: !win && "Windows PowerShell check" }, async t => {
+  const { root } = fixture(t, {
+    "ok.cjs": 'console.log("café ✔ " + process.env.SOLDER_CUSTOM_VAR + " " + process.env.HTTP_PROXY);\n',
+    "fail.cjs": 'console.error("boom"); process.exit(3);\n',
+    "shim.cmd": "@echo off\r\necho from-shim %1\r\nexit /b %2\r\n",
+  });
+  const env = { ...process.env, SOLDER_CUSTOM_VAR: "preserved", HTTP_PROXY: "http://proxy.invalid:8080" };
+  const run = async (/** @type {string} */ command) => {
+    const plan = commandPlan({ cwd: root, binding: "b", env }, { command });
+    assert.ok(plan, command);
+    return executeCommand(plan, new AbortController().signal, 15_000);
   };
-}
 
-/** @param {number} pid */
-function alive(pid) {
-  try { return process.kill(pid, 0); } catch { return false; }
-}
+  // Native executable success + UTF-8 + full env preservation
+  const rOk = await run(`& '${nodeExe}' ok.cjs`);
+  assert.equal(rOk.code, 0);
+  assert.equal(rOk.issue, "");
+  assert.match(rOk.excerpt, /café ✔ preserved http:\/\/proxy\.invalid:8080/);
+  assert.ok(!rOk.excerpt.includes("CLIXML"));
 
-/** @param {() => any} check */
-async function until(check, ms = 10000) {
-  for (const end = Date.now() + ms; !check();) {
-    if (Date.now() > end) return false;
-    await wait(25);
-  }
-  return true;
-}
+  // Native executable non-zero exit code
+  const rFail = await run(`& '${nodeExe}' fail.cjs`);
+  assert.equal(rFail.code, 3);
+  assert.equal(rFail.issue, "");
+  assert.match(rFail.excerpt, /boom/);
 
-test("Only a program, its arguments and a folder below the working folder are accepted", () => {
-  for (const args of [{ program: "node", args: [] }, { program: "python3.12", args: ["-m", "pytest", "tests/test_a.py"] },
-    { program: "g++", args: ["--version"] }, { program: "./node_modules/.bin/eslint", args: ["."] },
-    { program: "tools/build.exe", args: ["--out=dist dir", "Sam's", "", "ünï 日本 😀"], cwd: "packages/web app" },
-    { program: ".venv/Scripts/python.exe", args: [], cwd: "." }, { program: "npm", args: ["test"], cwd: "./a/b/" },
-    { program: process.execPath, args: ["verify.cjs"], cwd: "" }, { program: process.execPath.replaceAll("\\", "/"), args: [] }]) {
-    assert.equal(validCommand(args), true, JSON.stringify(args));
-  }
-  for (const program of ["", " ", "node ", " node", "a b", "node;calc", "node|x", "-tool", "../tool", "../x/tool", "x/../tool", "./",
-    "/", "tools/", "tools//x", "tools\\build.exe", "C:tool.exe", "a:b/tool", "\\\\server\\share\\tool.exe", "nul", "x/con",
-    "x/aux.exe", "tool.", "x/tool.", "x/tool ", "x/ tool", "x/a*b", "no\nde", "no\u202ede", "n\u043ede", "x".repeat(65),
-    win ? "C:\\tools\\tool.exe:hidden" : "/tools/to|ol", 5, null, undefined, {}, ["node"]]) {
-    assert.equal(validCommand({ program, args: [] }), false, String(program));
-  }
-  for (const args of [undefined, "x", [5], [null], ["a\nb"], ["a\tb"], ["a\u0000b"], ["a\u200bb"], ["a\u00a0b"], ["a\u202eb"],
-    ["\ud83d"], Array(65).fill("x"), ["x".repeat(4001)]]) {
-    assert.equal(validCommand({ program: "node", args }), false, JSON.stringify(args));
-  }
-  for (const cwd of ["..", "a/../b", "/abs", "C:/x", "a\\b", "a//b", " a", "a ", "a.", "nul", 5, null, []]) {
-    assert.equal(validCommand({ program: "node", args: [], cwd }), false, String(cwd));
-  }
-  for (const extra of [{ env: {} }, { shell: true }, { timeout: 5 }, { stdin: "" }, { scratch: true }, { files: [] }, { command: "node" }]) {
-    assert.equal(validCommand({ program: "node", args: [], ...extra }), false, JSON.stringify(extra));
-  }
-  for (const args of [null, undefined, [], "node", 5]) assert.equal(validCommand(args), false);
-  assert.equal(commandPlan({ cwd: os.tmpdir(), binding: "fixture", dirty: () => false }, { program: "node;calc", args: [] }), null);
+  // PowerShell cmdlet success + pipeline formatting preserved
+  const rPipe = await run('Write-Output "a`nb`nc" | Measure-Object -Line');
+  assert.equal(rPipe.code, 0);
+  assert.match(rPipe.excerpt, /\b3\b/);
+  assert.ok(!rPipe.excerpt.includes("CLIXML"));
+
+  // PowerShell cmdlet non-terminating error -> exit 1
+  const rCmdletErr = await run("Get-Item __does_not_exist_xyz__");
+  assert.equal(rCmdletErr.code, 1);
+  assert.match(rCmdletErr.excerpt, /Cannot find path/i);
+  assert.ok(!rCmdletErr.excerpt.includes("CLIXML"));
+
+  // PowerShell parse/syntax error -> exit 1
+  const rParse = await run("if (");
+  assert.equal(rParse.code, 1);
+  assert.ok(!rParse.excerpt.includes("CLIXML"));
+
+  // Explicit exit code
+  const rExit = await run("exit 7");
+  assert.equal(rExit.code, 7);
+
+  // Chaining with ';' and redirect
+  const rChain = await run(`Write-Output "written" > out.txt; Get-Content out.txt`);
+  assert.equal(rChain.code, 0);
+  assert.equal(rChain.excerpt, "written");
+
+  // .cmd shim execution with exit code propagation
+  const rShimOk = await run(".\\shim.cmd hello 0");
+  assert.equal(rShimOk.code, 0);
+  assert.equal(rShimOk.excerpt, "from-shim hello");
+  const rShimFail = await run(".\\shim.cmd nope 5");
+  assert.equal(rShimFail.code, 5);
+  assert.equal(rShimFail.excerpt, "from-shim nope");
 });
 
-test("A bare name finds a program only on the trusted search path, never in the project", t => {
-  const { root, tools, context } = fixture(t);
-  placeholder(root, "tool");
-  placeholder(path.join(root, "bin"), "tool");
-  const found = placeholder(tools, "tool");
-  const args = { program: "tool", args: [] };
-  const search = (/** @type {string[]} */ ...dirs) => commandPlan({ ...context, env: envWith(...dirs) }, args);
-  const plan = search(root, path.join(root, "bin"), ".", "bin", "", win ? "\\\\server\\share" : "relative/dir", tools, tools + path.sep);
-  assert.ok(plan);
-  assert.equal(plan.program, found);
-  assert.equal(plan.env[SEARCH], tools);
-  assert.equal(search(root, path.join(root, "bin")), null);
-  assert.equal(search(), null);
-  assert.equal(commandPlan(context, { program: "tool-not-here", args: [] }), null);
-  // Other project and scratch folders are no place to find programs by name either.
-  assert.equal(commandPlan({ ...context, folders: [tools] }, args), null);
-  assert.equal(commandPlan({ ...context, folders: ["relative"] }, args), null);
-  fs.symlinkSync(path.join(root, "bin"), path.join(tools, "into-project"), "junction");
-  assert.equal(search(path.join(tools, "into-project")), null);
-  if (win) {
-    // The first match decides. A batch file is refused, never skipped for a later program or handed to a shell.
-    const first = folder(t, "run batch ");
-    fs.writeFileSync(path.join(first, "tool.cmd"), "");
-    assert.equal(search(first, tools), null);
-    assert.equal(search(tools, first)?.program, found);
-  }
-});
-
-test("A path below the run folder starts a project binary, and a full path exactly that file", t => {
-  const { root, tools, context } = fixture(t);
-  const build = placeholder(path.join(root, "tools"), "build");
-  const outside = placeholder(tools, "outside");
-  const plan = (/** @type {string} */ program, /** @type {string} */ cwd = "") => commandPlan(context, { program, args: [], cwd });
-  assert.equal(plan("./tools/build")?.program, build);
-  assert.equal(plan("tools/" + exe("build"))?.program, build);
-  assert.equal(plan("./build", "tools")?.program, build);
-  assert.equal(plan("./build"), null);
-  assert.equal(plan("tools/missing"), null);
-  // No shell stands behind a file the system can't start itself.
-  if (win) {
-    for (const name of ["run.cmd", "task.bat", "script.ps1", "plain"]) fs.writeFileSync(path.join(root, "tools", name), "");
-    for (const program of ["./tools/run", "./tools/run.cmd", "./tools/task.bat", "./tools/script.ps1", "./tools/plain"]) {
-      assert.equal(plan(program), null, program);
-    }
-  } else {
-    fs.writeFileSync(path.join(root, "tools", "plain"), "echo no interpreter line\n", { mode: 0o755 });
-    fs.writeFileSync(path.join(root, "tools", "unmarked"), "#!/bin/sh\n", { mode: 0o644 });
-    for (const program of ["./tools/plain", "./tools/unmarked"]) assert.equal(plan(program), null, program);
-  }
-  assert.equal(plan(outside)?.program, outside);
-  assert.equal(plan(outside.replaceAll("\\", "/"))?.program, outside);
-  assert.equal(plan(build)?.program, build);
-  assert.equal(plan(path.join(tools, exe("missing"))), null);
-  // A link out of the working folder is not a project binary. Windows may not let this account make one.
-  try { fs.symlinkSync(outside, path.join(root, "tools", exe("linked"))); } catch { t.skip("Cannot create a file symlink here"); return; }
-  assert.equal(plan("./tools/linked"), null);
-});
-
-test("npm starts through the Node.js beside it, without its batch file or a shell", t => {
-  const { root, context } = fixture(t, {
-    "package.json": JSON.stringify({ scripts: { test: "node --version", "lint:fix": "x", deploy: "x", build: 5 } }),
+test("Long failing output keeps up to 24,000 chars including start, first failure line, and tail", async t => {
+  const { root } = fixture(t, {
+    "noisy.cjs": [
+      'console.log("TAP version 13");',
+      'for (let i = 1; i <= 3000; i++) console.log("ok " + i + " - passing check " + i + " padding padding");',
+      'console.log("not ok 3001 - broken invoice math");',
+      'console.log("  expected 10, got 4");',
+      'for (let i = 3002; i <= 6000; i++) console.log("ok " + i + " - passing check " + i + " padding padding");',
+      'console.log("# fail 1");',
+      'process.exit(1);',
+    ].join("\n"),
   });
-  const home = folder(t, "run node home ");
-  const node = placeholder(home, "node"), bin = path.join(home, "node_modules", "npm", "bin");
-  if (win) {
-    fs.mkdirSync(bin, { recursive: true });
-    for (const name of ["npm", "npx", "yarn"]) fs.writeFileSync(path.join(home, name + ".cmd"), "");
-    for (const name of ["npm", "npx"]) fs.writeFileSync(path.join(bin, name + "-cli.js"), "");
-  } else fs.writeFileSync(path.join(home, "npm"), "#!/usr/bin/env node\n", { mode: 0o755 });
-  const npm = (/** @type {string[]} */ ...args) => commandPlan({ ...context, env: envWith(home) }, { program: "npm", args });
-  const plan = npm("test");
+  const cmd = win ? `& '${nodeExe}' noisy.cjs` : `"${nodeExe}" noisy.cjs`;
+  const plan = commandPlan({ cwd: root, binding: "b" }, { command: cmd });
   assert.ok(plan);
-  if (win) {
-    assert.equal(plan.program, node);
-    assert.deepEqual(plan.argv, [path.join(bin, "npm-cli.js"), "test"]);
-    assert.equal(plan.command, "& '" + node + "' '" + path.join(bin, "npm-cli.js") + "' test");
-    assert.deepEqual(commandPlan({ ...context, env: envWith(home) }, { program: "npx", args: ["tool"] })?.argv, [path.join(bin, "npx-cli.js"), "tool"]);
-    assert.equal(commandPlan({ ...context, env: envWith(home) }, { program: "yarn", args: ["test"] }), null);
-  } else {
-    assert.equal(plan.program, path.join(home, "npm"));
-    assert.deepEqual(plan.argv, ["test"]);
-  }
-  // Only a script the manifest defines, with a name that says it checks, may repeat.
-  for (const args of [["test"], ["t"], ["run", "lint:fix"], ["run-script", "test"]]) {
-    assert.equal(npm(...args)?.repeatable, true, args.join(" "));
-  }
-  // A word after "--" reaches the script, which nothing here checks, unless it is a saved file.
-  for (const args of [["run", "deploy"], ["run", "missing"], ["run", "build"], ["run"], ["install"], ["--silent", "test"], [],
-    ["test", "--", "--watch=false"]]) {
-    assert.equal(npm(...args)?.repeatable, false, args.join(" "));
-  }
-  const unsaved = commandPlan({ ...context, env: envWith(home), dirty: file => path.basename(file) === "package.json" }, { program: "npm", args: ["test"] });
-  assert.equal(unsaved, null);
-  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "node --help" } }));
-  const changed = npm("test");
-  assert.ok(changed);
-  assert.equal(changed.key, plan.key);
-  assert.notEqual(changed.stamp, plan.stamp);
-  if (win) {
-    // An npm installed apart from Node.js has none beside it and uses the one on the search path.
-    const apart = folder(t, "run npm apart ");
-    const entry = path.join(apart, "node_modules", "npm", "bin", "npm-cli.js");
-    fs.mkdirSync(path.dirname(entry), { recursive: true });
-    for (const file of [entry, path.join(apart, "npm.cmd")]) fs.writeFileSync(file, "");
-    const moved = commandPlan({ ...context, env: envWith(apart, home) }, { program: "npm", args: ["test"] });
-    assert.deepEqual([moved?.program, moved?.argv[0]], [node, entry]);
-    assert.equal(commandPlan({ ...context, env: envWith(apart) }, { program: "npm", args: ["test"] }), null);
-    fs.rmSync(path.join(bin, "npm-cli.js"));
-    assert.equal(npm("test"), null);
-  }
+  const result = await executeCommand(plan, new AbortController().signal, 20_000);
+  assert.equal(result.code, 1);
+  assert.equal(result.clipped, true);
+  assert.ok(result.excerpt.length <= MAX_EXCERPT);
+  assert.ok(result.excerpt.length > 10_000, "uses the expanded 24k excerpt budget");
+  assert.match(result.excerpt, /^TAP version 13/);
+  assert.match(result.excerpt, /not ok 3001 - broken invoice math/);
+  assert.match(result.excerpt, /# fail 1$/);
 });
 
-test("The copyable display quotes every word a shell would read differently", t => {
-  const { context } = fixture(t);
-  const home = path.join(folder(t, "run quoting "), "Sam's tools");
-  const tool = placeholder(home, "tool");
-  const words = ["-e", "x", "two words", "it's", "", "-Dfoo.bar=1", "--flag=a.b", "plain.txt", "$HOME", "a;b", "--", "./x", "7", "~", "%PATH%"];
-  const plan = commandPlan({ ...context, env: envWith(home) }, { program: "tool", args: words });
-  assert.ok(plan);
-  assert.equal(plan.program, tool);
-  assert.deepEqual(plan.argv, words);
-  assert.equal(plan.command, win
-    ? "& '" + tool.replace("'", "''") + "' -e x 'two words' 'it''s' '' '-Dfoo.bar=1' --flag=a.b plain.txt '$HOME' 'a;b' -- ./x '7' '~' '%PATH%'"
-    : "'" + tool.replace("'", "'\\''") + "' -e x 'two words' 'it'\\''s' '' '-Dfoo.bar=1' --flag=a.b plain.txt '$HOME' 'a;b' -- ./x '7' '~' '%PATH%'");
-});
-
-test("The run folder is a real folder below the working folder", t => {
-  const { root, tools, context } = fixture(t, { "pkg/web app/Sam's [draft]/keep": "", "file.txt": "" });
-  placeholder(tools, "tool");
-  const command = { program: "tool", args: [] };
-  const at = (/** @type {string} */ cwd) => commandPlan(context, { ...command, cwd });
-  const deep = path.join(root, "pkg", "web app", "Sam's [draft]");
-  const top = commandPlan(context, command);
-  assert.ok(top);
-  assert.equal(top.cwd, root);
-  for (const cwd of ["", ".", "./"]) assert.equal(at(cwd)?.key, top.key);
-  assert.equal(at("pkg/web app/Sam's [draft]")?.cwd, deep);
-  assert.equal(at("./pkg/web app/Sam's [draft]/")?.cwd, deep);
-  assert.notEqual(at("pkg")?.key, top.key);
-  // The folder is shown beside the command, never inside it.
-  assert.equal(at("pkg/web app")?.command, top.command);
-  assert.equal(at("missing"), null);
-  assert.equal(at("file.txt"), null);
-  fs.symlinkSync(deep, path.join(root, "linked"), "junction");
-  assert.equal(at("linked"), null);
-  for (const cwd of [path.parse(root).root, "relative", path.join(root, "missing"), root + path.sep, path.join(root, "linked")]) {
-    assert.equal(commandPlan({ ...context, cwd }, command), null, cwd);
-  }
-  assert.equal(commandPlan({ ...context, binding: "" }, command), null);
-});
-
-test("The child's environment is a short fixed list with a trusted search path", t => {
-  const { root, tools, context } = fixture(t);
-  placeholder(tools, "tool");
-  const env = { ...envWith(tools, root), JAVA_HOME: path.join(root, "jdk"), GOPATH: tools, ComSpec: path.join(root, "cmd.exe"),
-    npm_config_token: "x", GITHUB_TOKEN: "x", PYTHONPATH: root, PYTHONSTARTUP: path.join(root, "start.py") };
-  const plan = commandPlan({ ...context, env }, { program: "tool", args: [] });
-  assert.ok(plan);
-  // Python would otherwise reuse a cached import after a fix saved within the same second.
-  assert.equal(plan.env.PYTHONDONTWRITEBYTECODE, "1");
-  assert.equal(plan.env.NO_COLOR, "1");
-  assert.equal(plan.env[SEARCH], tools);
-  assert.equal(plan.env.GOPATH, tools);
-  const names = Object.keys(plan.env).map(name => name.toUpperCase());
-  for (const name of ["FIXTURE_TOKEN", "NODE_OPTIONS", "JAVA_HOME", "NPM_CONFIG_TOKEN", "GITHUB_TOKEN", "PYTHONPATH", "PYTHONSTARTUP"]) {
-    assert.equal(names.includes(name), false, name);
-  }
-  assert.ok(names.length < 40);
-  if (win) {
-    assert.equal(plan.env.ComSpec, path.join(String(process.env.SystemRoot), "System32", "cmd.exe"));
-    assert.equal(plan.env.PATHEXT, ".COM;.EXE;.BAT;.CMD");
-  }
-  // A different environment is a different command.
-  assert.notEqual(commandPlan({ ...context, env: { ...env, GOPATH: path.dirname(tools) } }, { program: "tool", args: [] })?.key, plan.key);
-});
-
-test("Only a recognised check with a fixed program, script and manifests may repeat", t => {
-  const { root, tools, context } = fixture(t, {
-    "verify.cjs": 'require("./lib/price.cjs");', "lib/price.cjs": "module.exports = 1;", "package.json": "{}",
-    "sub/package.json": "{}", "sub/check.cjs": "", "build.ps1": "", "tests/test_a.py": "", "app/App.sln": "",
-    "rust/Cargo.toml": "", "gomod/go.mod": "", "bare/keep": "",
+test("Timeout and AbortSignal stop the process tree cleanly without hanging", async t => {
+  const { root } = fixture(t, {
+    "sleep.cjs": 'console.log("started"); setTimeout(() => {}, 60000);\n',
   });
-  // Placeholders stand in for every program here, Node.js included. Nothing is started.
-  for (const name of ["tool", "pwsh", "cargo", "go", "dotnet", "python", "pytest", "sudo", "cmd"]) placeholder(tools, name);
-  const node = placeholder(tools, "node");
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
-  for (const [program, args, cwd] of /** @type {[string, string[], string?][]} */ ([
-    ["node", ["verify.cjs"]], [node, ["verify.cjs"]], ["node", ["./sub/check.cjs", "--fast"]], ["node", ["check.cjs"], "sub"],
-    ["pwsh", ["-NoProfile", "-File", "build.ps1", "-Fast"]], ["pwsh", ["-file", "./build.ps1"]], ["python", ["tests/test_a.py"]],
-    ["python", ["-m", "pytest", "tests/test_a.py"]], ["pytest", ["tests/test_a.py"]], ["cargo", ["test"], "rust"],
-    ["go", ["test", "./..."], "gomod"], ["dotnet", ["test"], "app"],
-  ])) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
-  for (const [program, args, cwd] of /** @type {[string, string[], string?][]} */ ([
-    ["node", ["-e", "1"]], ["node", ["--require", "./lib/price.cjs", "verify.cjs"]], ["node", ["missing.cjs"]], ["node", []],
-    ["tool", ["verify.cjs"]], ["pwsh", ["-Command", "build.ps1"]], ["pwsh", ["build.ps1"]], ["pwsh", ["-File"]],
-    ["python", ["-m", "pytest"], "bare"], ["python", ["-m", "http.server"]], ["cargo", ["run"], "rust"], ["cargo", ["test"], "bare"],
-    ["go", ["run", "."], "gomod"], ["dotnet", ["run"], "app"],
-  ])) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
-  assert.equal(plan("sudo", ["node", "verify.cjs"]), null);
-  assert.equal(plan("cmd", ["/c", "verify.cjs"]), null);
-
-  const first = plan("node", ["verify.cjs"]);
-  assert.ok(first);
-  const grants = new TestPermissions();
-  grants.remember("chat", first);
-  // Code the script imports may change between a failing run and its repeat.
-  fs.writeFileSync(path.join(root, "lib", "price.cjs"), "module.exports = 2;");
-  const again = plan("node", ["verify.cjs"]);
-  assert.ok(again);
-  assert.equal(again.stamp, first.stamp);
-  assert.equal(grants.allows("chat", again), true);
-  assert.equal(grants.allows("other chat", again), false);
-  for (const other of [plan("node", ["verify.cjs", "--fast"]), plan("node", ["check.cjs"], "sub"), plan(node, ["./verify.cjs"]),
-    commandPlan({ ...context, binding: "another recipient" }, { program: "node", args: ["verify.cjs"] }),
-    commandPlan({ ...context, env: envWith(tools, root, path.dirname(tools)) }, { program: "node", args: ["verify.cjs"] })]) {
-    assert.ok(other);
-    assert.notEqual(other.key, first.key);
-    assert.equal(grants.allows("chat", other), false);
-  }
-  // The script itself, and the manifest that decides how it loads, need a new approval when they change.
-  fs.appendFileSync(path.join(root, "verify.cjs"), "\n// Edit");
-  const edited = plan("node", ["verify.cjs"]);
-  assert.ok(edited);
-  assert.equal(edited.key, first.key);
-  assert.notEqual(edited.stamp, first.stamp);
-  assert.equal(grants.allows("chat", edited), false);
-  assert.equal(grants.count("chat"), 0);
-  fs.writeFileSync(path.join(root, "package.json"), '{ "type": "commonjs" }');
-  const manifest = plan("node", ["verify.cjs"]);
-  assert.ok(manifest);
-  assert.equal(manifest.key, first.key);
-  assert.notEqual(manifest.stamp, edited.stamp);
-  const nearer = plan("node", ["check.cjs"], "sub");
-  fs.rmSync(path.join(root, "sub", "package.json"));
-  assert.notEqual(plan("node", ["check.cjs"], "sub")?.stamp, nearer?.stamp);
-  // The process reads what is on disk, so a named file with unsaved edits stops the run.
-  const unsaved = (/** @type {string} */ name, args = ["verify.cjs"], program = "node") =>
-    commandPlan({ ...context, dirty: file => !path.relative(file, path.join(root, name)) }, { program, args });
-  assert.equal(unsaved("verify.cjs"), null);
-  assert.equal(unsaved("package.json"), null);
-  assert.equal(unsaved("lib/price.cjs", ["--config=lib/price.cjs"], "tool"), null);
-  assert.ok(unsaved("lib/price.cjs"));
-  assert.ok(unsaved("verify.cjs", ["--version"]));
-});
-
-test("The command receives exactly its arguments, its folder and the small environment", local, async t => {
-  const { tools, context } = fixture(t, { "show.cjs": SHOW, "pkg dir/Sam's [draft]/keep": "" });
-  const words = ["two words", 'say "hi"', "back\\slash\\", "sp ace\\", "%PATH%", "a&b", "^caret", "$x", "", "it's", "*.cjs", "ünï 日本"];
-  const plan = commandPlan(context, { program: "node", args: ["../../show.cjs", ...words], cwd: "pkg dir/Sam's [draft]" });
+  const cmd = win ? `& '${nodeExe}' sleep.cjs` : `"${nodeExe}" sleep.cjs`;
+  const plan = commandPlan({ cwd: root, binding: "b" }, { command: cmd });
   assert.ok(plan);
-  assert.equal(plan.program, path.join(path.dirname(process.execPath), exe("node")));
-  const result = await executeCommand(plan, new AbortController().signal);
-  assert.deepEqual([result.code, result.issue, result.clipped], [0, "", false], result.excerpt);
-  const seen = JSON.parse(result.excerpt);
-  assert.deepEqual(seen.argv, words);
-  assert.equal(fs.realpathSync.native(seen.cwd), plan.cwd);
-  assert.equal(seen.env.PYTHONDONTWRITEBYTECODE, "1");
-  // The child searches the trusted folders only, not this session's own search path.
-  assert.equal(seen.env[SEARCH], plan.env[SEARCH]);
-  assert.equal(plan.env[SEARCH], [tools, path.dirname(process.execPath)].join(path.delimiter));
-  const names = Object.keys(seen.env).map(name => name.toUpperCase());
-  assert.equal(names.filter(name => name === "PATH").length, 1);
-  for (const name of ["FIXTURE_TOKEN", "NODE_OPTIONS"]) assert.equal(names.includes(name), false, name);
-});
 
-test("A failing command keeps its exit code, and long output keeps its start and end", local, async t => {
-  const { context } = fixture(t, {
-    "fail.cjs": 'console.log("checked 3 files"); console.error("2 problems"); process.exitCode = 3;',
-    "long.cjs": LONG, "medium.cjs": 'console.log("HEAD " + "m".repeat(9000) + " TAIL");',
-  });
-  const run = (/** @type {string} */ script) => {
-    const plan = commandPlan(context, { program: "node", args: [script] });
-    assert.ok(plan);
-    return executeCommand(plan, new AbortController().signal);
-  };
-  const failed = await run("fail.cjs");
-  assert.deepEqual([failed.code, failed.issue, failed.clipped], [3, "", false]);
-  assert.match(failed.excerpt, /checked 3 files/);
-  assert.match(failed.excerpt, /2 problems/);
-  const long = await run("long.cjs");
-  assert.deepEqual([long.code, long.issue, long.clipped], [0, "", true]);
-  assert.ok(long.excerpt.length <= 6000);
-  assert.match(long.excerpt, /^FIRST LINE\nfiller 0 x+\nfiller 1 /);
-  assert.match(long.excerpt, /\n\[\.\.\. output omitted \.\.\.\]\n/);
-  assert.match(long.excerpt, /filler 5999 x+\nstep 3 of 3\nLAST LINE$/);
-  assert.doesNotMatch(long.excerpt, /[\u001b\r]|step 1 of 3/);
-  const medium = await run("medium.cjs");
-  assert.equal(medium.clipped, true);
-  assert.equal(medium.excerpt.length, 6000);
-  assert.match(medium.excerpt, /^HEAD m+\n\[\.\.\. output omitted \.\.\.\]\nm+ TAIL$/);
-});
+  const timedOut = await executeCommand(plan, new AbortController().signal, 600);
+  assert.equal(timedOut.code, null);
+  assert.equal(timedOut.issue, "timeout");
 
-test("A failing command's long output keeps the first failed check from between the lines that passed", local, async t => {
-  const run = printer(t);
-  const failure = "not ok 5001 - totals add up\n  ---\n  error: 'Expected 4, got 5'\n  ...";
-  const log = ["TAP version 13", passing(1, 5000), failure, passing(5002, 5000), "# pass 10000", "# fail 1"].join("\n");
-  const failed = await run(log, 1);
-  assert.deepEqual([failed.code, failed.issue, failed.clipped], [1, "", true]);
-  assert.ok(failed.excerpt.length <= 6000);
-  assert.ok(failed.excerpt.startsWith("TAP version 13\nok 1 - passing check 1\n"));
-  assert.ok(failed.excerpt.includes("ok 5000 - passing check 5000\n" + failure + "\nok 5002 - passing check 5002\n"));
-  assert.ok(failed.excerpt.endsWith("ok 10001 - passing check 10001\n# pass 10000\n# fail 1"));
-  // The start, the failed check with its neighbours and the end, with a marker at each of the two cuts.
-  assert.equal(failed.excerpt.split(GAP).length, 3);
-  unbroken(failed.excerpt, log);
-  // The exit code decides. The same output from a command that passed is cut as it always was.
-  assert.deepEqual(await run(log, 0), { code: 0, issue: "", excerpt: plain(log), clipped: true });
-
-  // A measured case: one failed test and its assertion between thousands of lines that passed, then a plain ending.
-  const tests = (/** @type {number} */ from, /** @type {number} */ count) =>
-    Array.from({ length: count }, (_, i) => "PASSED test_case_" + (from + i)).join("\n");
-  const measured = [tests(1, 3100), "FAILED test_round_tax", "AssertionError actual 21 expected 15", tests(3101, 3600),
-    "Finished in 2.4 seconds"].join("\n");
-  const hidden = await run(measured, 1);
-  assert.deepEqual([hidden.code, hidden.issue, hidden.clipped], [1, "", true]);
-  assert.ok(hidden.excerpt.length <= 6000);
-  assert.ok(hidden.excerpt.includes("PASSED test_case_3100\nFAILED test_round_tax\nAssertionError actual 21 expected 15\nPASSED test_case_3101\n"));
-  assert.ok(hidden.excerpt.startsWith("PASSED test_case_1\n") && hidden.excerpt.endsWith("PASSED test_case_6700\nFinished in 2.4 seconds"));
-  assert.equal(hidden.excerpt.split(GAP).length, 3);
-  unbroken(hidden.excerpt, measured);
-
-  // An error line that a check which passed may print gives way to a later line only a test runner writes.
-  const logged = [passing(1, 2000), "Error: refused a negative total, as it should", passing(2001, 3000), failure, passing(5002, 5000)].join("\n");
-  const ranked = await run(logged, 1);
-  assert.ok(ranked.excerpt.includes("ok 5000 - passing check 5000\n" + failure + "\nok 5002 - "));
-  assert.doesNotMatch(ranked.excerpt, /refused a negative total/);
-  unbroken(ranked.excerpt, logged);
-
-  // A failure the end already shows is left as it was, and one in the first line needs only the one cut.
-  const late = [passing(1, 6000), failure, "# fail 1"].join("\n");
-  assert.deepEqual(await run(late, 1), { code: 1, issue: "", excerpt: plain(late), clipped: true });
-  const early = [failure, passing(2, 6000)].join("\n");
-  const first = await run(early, 1);
-  assert.ok(first.excerpt.length <= 6000);
-  assert.ok(first.excerpt.startsWith(failure + "\nok 2 - ") && first.excerpt.endsWith("ok 6001 - passing check 6001"));
-  assert.equal(first.excerpt.split(GAP).length, 2);
-  unbroken(first.excerpt, early);
-});
-
-test("Long failing output with no recognised failure line keeps its start and end as before", local, async t => {
-  const run = printer(t);
-  const quiet = ["TAP version 13", passing(1, 9000), "# pass 9000"].join("\n");
-  assert.deepEqual(await run(quiet, 2), { code: 2, issue: "", excerpt: plain(quiet), clipped: true });
-  // A generic warning already visible at the start should not displace a useful detail near the end.
-  const warning = ["Failed to read optional cache, using defaults", passing(1, 6000),
-    "Totals mismatch: 21 vs 15", passing(6001, 100)].join("\n");
-  const result = await run(warning, 1);
-  assert.ok(result.excerpt.includes("Totals mismatch: 21 vs 15"));
-  assert.equal(result.excerpt, plain(warning));
-  // Lines that passed or were set aside, whatever they mention, and words that only contain a failure word.
-  const mentions = ["ok 4001 - reports Error: when the file is missing", "\u2714 prints FAILED for a wrong total",
-    "PASS src/error.test.js", "# Subtest: throws TypeError: bad input", "not ok 4002 - rounding # TODO not written yet",
-    "    ok 1 - nested AssertionError is caught", "checked error-handling.js, 0 errors", "FAIL_FAST=1 MAX_ERRORS=5"];
-  const log = [passing(1, 4000), ...mentions, passing(4003, 4000), "exit status 1"].join("\n");
-  assert.deepEqual(await run(log, 1), { code: 1, issue: "", excerpt: plain(log), clipped: true });
-});
-
-test("Failure lines of common tools are found, with colour, indentation, other line ends and wide characters", local, async t => {
-  const run = printer(t);
-  const signs = [
-    'Traceback (most recent call last):\n  File "verify.py", line 3, in <module>\nAssertionError: totals differ',
-    "AssertionError [ERR_ASSERTION]: totals differ",
-    "AssertionError actual 21 expected 15",
-    "java.lang.IllegalStateException: totals differ",
-    "Error: refused a negative total",
-    "src/price.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.",
-    "price.c:7:12: error: expected ';' before 'return'",
-    "error[E0308]: mismatched types",
-    "tests/test_price.py::test_total FAILED",
-    "--- FAIL: TestTotal (0.00s)",
-    "    not ok 2 - nested totals",
-    "thread 'main' panicked at src/main.rs:2:5:",
-    "  12:5  error  'total' is assigned a value but never used",
-    "npm error code ELIFECYCLE",
-  ];
-  const around = (/** @type {string} */ sign) => [passing(1, 400), sign, passing(401, 400)].join("\n");
-  const results = await Promise.all(signs.map(sign => run(around(sign), 1)));
-  for (const [i, sign] of signs.entries()) {
-    const { code, excerpt } = results[i];
-    assert.equal(code, 1);
-    assert.ok(excerpt.length <= 6000, sign);
-    assert.ok(excerpt.includes("ok 400 - passing check 400\n" + sign + "\nok 401 - passing check 401\n"), sign);
-    assert.equal(excerpt.split(GAP).length, 3, sign);
-    unbroken(excerpt, around(sign));
-  }
-
-  // Colour codes and Windows line ends are cleaned as before, and a line drawn again shows what a terminal would.
-  const coloured = around("\u001b[31m\u2716 totals add up (1.2ms)\u001b[39m\nrunning 1 of 2\rrunning 2 of 2").replace(/\n/g, "\r\n");
-  const shown = await run(coloured, 1);
-  assert.ok(shown.excerpt.includes("ok 400 - passing check 400\n\u2716 totals add up (1.2ms)\nrunning 2 of 2\nok 401 - "));
-  assert.doesNotMatch(shown.excerpt, /[\u001b\r]|running 1 of 2/);
-  unbroken(shown.excerpt, around("\u2716 totals add up (1.2ms)\nrunning 2 of 2"));
-  // A failure written over a progress line starts where it was written. What it replaced stays as a line of its own.
-  const drawn = await run(around("checking totals\rFAILED totals"), 1);
-  assert.ok(drawn.excerpt.includes("ok 400 - passing check 400\nchecking totals\nFAILED totals\nok 401 - "));
-  unbroken(drawn.excerpt, around("checking totals\nFAILED totals"));
-
-  // Cuts never split a character in two, whichever half of a pair they land on, and unseen characters are removed.
-  for (const name of ["a", "ab"]) {
-    const smiles = "\ud83d\ude00".repeat(4000);
-    const log = [passing(1, 400), "not ok 401 - " + name + " \u0007\u202etotals \u65e5\u672c", smiles, passing(402, 400), smiles,
-      "end " + name].join("\n");
-    const { excerpt } = await run(log, 1);
-    assert.ok(excerpt.length <= 6000);
-    assert.ok(excerpt.includes("ok 400 - passing check 400\nnot ok 401 - " + name + " totals \u65e5\u672c\n\ud83d\ude00"));
-    assert.ok(excerpt.endsWith("\ud83d\ude00\nend " + name));
-    assert.doesNotMatch(excerpt.replace(/[\ud800-\udbff][\udc00-\udfff]/g, ""), /[\ud800-\udfff\u0007\u202e]/);
-    unbroken(excerpt, log.replace(/[\u0007\u202e]/g, ""));
-  }
-});
-
-test("Stop, the time limit and excess output end the whole process tree and never read as success", local, async t => {
-  const { root, context } = fixture(t, {
-    "tree.cjs": TREE, "leaf.cjs": LEAF, "wait.cjs": "setTimeout(() => {}, 20000);",
-    "flood.cjs": 'process.stdout.write("x".repeat(3 * 1024 * 1024));\nsetTimeout(() => {}, 20000);',
-  });
-  const plan = (/** @type {string[]} */ ...args) => {
-    const made = commandPlan(context, { program: "node", args });
-    assert.ok(made);
-    return made;
-  };
-  const mark = path.join(root, "leaf.pid"), controller = new AbortController();
-  const pending = executeCommand(plan("tree.cjs", mark), controller.signal);
-  assert.ok(await until(() => fs.existsSync(mark) && fs.readFileSync(mark, "utf8")));
-  const leaf = Number(fs.readFileSync(mark, "utf8"));
-  assert.equal(alive(leaf), true);
-  controller.abort();
+  const controller = new AbortController();
+  const pending = executeCommand(plan, controller.signal, 15_000);
+  setTimeout(() => controller.abort(), 300);
   const stopped = await pending;
-  assert.deepEqual([stopped.code, stopped.issue], [null, "stopped"]);
-  assert.ok(await until(() => !alive(leaf)), "The stop reaches what the command started");
-  assert.deepEqual(await executeCommand(plan("wait.cjs"), controller.signal), { code: null, issue: "stopped", excerpt: "", clipped: false });
-  const late = await executeCommand(plan("wait.cjs"), new AbortController().signal, 200);
-  assert.deepEqual([late.code, late.issue], [null, "timeout"]);
-  const noisy = await executeCommand(plan("flood.cjs"), new AbortController().signal);
-  assert.deepEqual([noisy.code, noisy.issue, noisy.clipped], [null, "limit", true]);
-  assert.ok(noisy.excerpt.length <= 6000);
-  const missing = { ...plan("wait.cjs"), program: path.join(root, "missing", exe("node")) };
-  assert.deepEqual(await executeCommand(missing, new AbortController().signal), { code: null, issue: "start", excerpt: "", clipped: false });
+  assert.equal(stopped.code, null);
+  assert.equal(stopped.issue, "stopped");
 });
 
-test("A command that leaves something holding its output still ends with its own exit code", local, async t => {
-  const { root, context } = fixture(t, { "holder.cjs": HOLDER, "leaf.cjs": LEAF });
-  const mark = path.join(root, "leaf.pid");
-  const plan = commandPlan(context, { program: "node", args: ["holder.cjs", mark] });
-  assert.ok(plan);
-  const began = Date.now();
-  const result = await executeCommand(plan, new AbortController().signal);
-  const took = Date.now() - began;
-  // The fixture's leftover process ends by itself after eight seconds. End it sooner so the folder can be removed.
-  assert.ok(await until(() => fs.existsSync(mark) && fs.readFileSync(mark, "utf8")));
-  const leaf = Number(fs.readFileSync(mark, "utf8"));
-  try { process.kill(leaf); } catch { /* Already gone. */ }
-  await until(() => !alive(leaf));
-  assert.deepEqual([result.code, result.issue, result.excerpt], [0, "", "parent done"]);
-  assert.ok(took < 6000, "Waited " + took + " ms");
-});
-
-test("A command ended from outside is interrupted, not finished", { skip: (win || !native) && "Signals end processes on POSIX only" }, async t => {
-  const { context } = fixture(t, { "ended.cjs": 'console.log("partial"); process.kill(process.pid, "SIGKILL"); setTimeout(() => {}, 20000);' });
-  const plan = commandPlan(context, { program: "node", args: ["ended.cjs"] });
-  assert.ok(plan);
-  const result = await executeCommand(plan, new AbortController().signal);
-  assert.deepEqual([result.code, result.issue], [null, "interrupted"]);
-});
-
-test("A refusal gives its reason once in one word, and a plan gives none", t => {
-  const { root, tools, context } = fixture(t, {
-    "verify.cjs": "", "package.json": "{}", "file.txt": "", "tools/script.ps1": "", "sub/keep": "",
-  });
-  // Placeholders again, Node.js included. Nothing is started.
-  for (const name of ["tool", "node", "cmd", "sudo"]) placeholder(tools, name);
-  placeholder(path.join(root, "bin"), "planted");
-  fs.symlinkSync(path.join(root, "sub"), path.join(root, "linked"), "junction");
-  const run = (/** @type {any} */ program, /** @type {any} */ args = [], /** @type {any} */ cwd = "") => ({ program, args, cwd });
-  const reason = (/** @type {any} */ args, changes = {}) => {
-    /** @type {string[]} */
-    const codes = [];
-    assert.equal(commandPlan({ ...context, ...changes }, args, code => codes.push(code)), null, JSON.stringify(args));
-    assert.equal(codes.length, 1, JSON.stringify(args));
-    return codes[0];
-  };
-  const unsaved = (/** @type {string} */ name) => ({ dirty: (/** @type {string} */ file) => path.basename(file) === name });
-
-  for (const args of [run("tool-not-here"), run("tools/missing"), run("./tools/script.ps1"), run("node;calc"),
-    run(path.join(tools, exe("missing")))]) assert.equal(reason(args), "program", JSON.stringify(args));
-  // A program planted in the project is not found by name, so it counts as missing.
-  assert.equal(reason(run("planted"), { env: envWith(path.join(root, "bin")) }), "program");
-
-  for (const cwd of ["missing", "file.txt", "linked", "../outside", "sub/missing"]) assert.equal(reason(run("tool", [], cwd)), "folder", cwd);
-  for (const cwd of ["relative", path.parse(root).root, path.join(root, "missing"), path.join(root, "linked")]) {
-    assert.equal(reason(run("tool"), { cwd }), "folder", cwd);
-  }
-
-  assert.equal(reason(run("node", ["verify.cjs"]), unsaved("verify.cjs")), "unsaved");
-  assert.equal(reason(run("node", ["verify.cjs"]), unsaved("package.json")), "unsaved");
-  assert.equal(reason(run("tool", ["--config=verify.cjs"]), unsaved("verify.cjs")), "unsaved");
-
-  // Refused by name, whether or not such a program is there, and before the folder is looked at.
-  for (const args of [run("cmd", ["/c", "dir"]), run("sudo", ["node", "verify.cjs"]), run(path.join(tools, exe("cmd"))),
-    run("cmd", [], "missing")]) assert.equal(reason(args), "unsupported", JSON.stringify(args));
-  assert.equal(reason(run("runas"), { env: envWith() }), "unsupported");
-
-  for (const args of [null, "tool", { program: "tool", args: [], env: {} }, run("tool", ["a\nb"]), run("tool", "x")]) {
-    assert.equal(reason(args), "other", JSON.stringify(args));
-  }
-  assert.equal(reason(run("tool"), { binding: "" }), "other");
-  assert.equal(reason(run("tool"), { folders: ["relative"] }), "other");
-
-  if (win) {
-    const home = folder(t, "run launchers ");
-    for (const name of ["yarn.cmd", "npm.cmd", "npx.cmd"]) fs.writeFileSync(path.join(home, name), "");
-    const bin = path.join(root, "node_modules", ".bin");
-    fs.mkdirSync(bin, { recursive: true });
-    for (const name of ["eslint", "eslint.cmd", "eslint.ps1"]) fs.writeFileSync(path.join(bin, name), "");
-    fs.writeFileSync(path.join(root, "tools", "run.bat"), "");
-    // Named outright, with or without the file, a usable folder or forward slashes.
-    for (const args of [run("build.cmd"), run("./tools/run.bat"), run(path.join(root, "tools", "run.bat")), run("tools\\build.CMD"),
-      run("build.cmd", [], "missing")]) assert.equal(reason(args), "batch", JSON.stringify(args));
-    // Reached the way a terminal would: an npm package's launcher, and one found first on the search path.
-    assert.equal(reason(run("./node_modules/.bin/eslint", ["."])), "batch");
-    assert.equal(reason(run("yarn", ["test"]), { env: envWith(home, tools) }), "batch");
-    // npm's launcher without npm's own entry script, and without any Node.js to start it.
-    assert.equal(reason(run("npm", ["test"]), { env: envWith(home, tools) }), "batch");
-    fs.mkdirSync(path.join(home, "node_modules", "npm", "bin"), { recursive: true });
-    fs.writeFileSync(path.join(home, "node_modules", "npm", "bin", "npx-cli.js"), "");
-    assert.equal(reason(run("npx", ["tool"]), { env: envWith(home) }), "batch");
-  } else assert.equal(reason(run("build.cmd")), "program");
-
-  /** @type {string[]} */
-  const said = [];
-  for (const args of [run("node", ["verify.cjs"]), run("tool", ["--flag"], "sub"), run("./bin/planted"), run(path.join(tools, exe("tool")))]) {
-    assert.ok(commandPlan(context, args, code => said.push(code)), JSON.stringify(args));
-  }
-  assert.deepEqual(said, []);
-  // The reason stays optional, and a reporter that fails changes nothing.
-  assert.equal(commandPlan(context, run("tool-not-here")), null);
-  assert.equal(commandPlan(context, run("tool-not-here"), /** @type {any} */ ("not a function")), null);
-  assert.equal(commandPlan(context, run("tool-not-here"), () => { throw new Error("reporter"); }), null);
-});
-
-test("Run stamps include Cargo configuration and build scripts from the run folder through the root", t => {
-  const { root, tools, context } = fixture(t, { "crate/Cargo.toml": "" });
-  placeholder(tools, "cargo");
-  const plan = () => commandPlan(context, { program: "cargo", args: ["test"], cwd: "crate" });
-  // rustup picks the toolchain, which may be any folder's, by the toolchain file nearest the run folder.
-  for (const name of [".cargo/config.toml", "crate/.cargo/config", "build.rs", "crate/build.rs", "rust-toolchain.toml", "crate/rust-toolchain"]) {
-    const file = path.join(root, name);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    for (const value of ["first", "other"]) {
-      const before = plan();
-      assert.ok(before?.repeatable);
-      fs.writeFileSync(file, value);
-      assert.notEqual(plan()?.stamp, before.stamp, name);
-    }
-  }
-});
-
-test("Run stamps include the package files dotnet restores by, from the run folder through the root, in each spelling", t => {
-  const { root, tools, context } = fixture(t, { "app/src/App.csproj": "" });
-  placeholder(tools, "dotnet");
-  const plan = () => commandPlan(context, { program: "dotnet", args: ["test"], cwd: "app/src" });
-  // A project with none of them repeats as before.
-  assert.equal(plan()?.repeatable, true);
-  // Central package versions and NuGet's sources decide which packages restore, and so what code a build or test runs.
-  // NuGet reads nuget.config, NuGet.config and NuGet.Config; one folder can hold only one of them on Windows.
-  // MSBuild reads Directory.Build.rsp's words as more of its command line.
-  for (const name of ["Directory.Packages.props", "app/src/Directory.Packages.props", "nuget.config", "app/NuGet.config",
-    "app/src/NuGet.Config", "Directory.Build.props", "app/src/Directory.Build.targets", "Directory.Build.rsp", "app/src/Directory.Build.rsp"]) {
-    const file = path.join(root, name);
-    for (const value of ["<Project />", "<Project>\n</Project>"]) {
-      const before = plan();
-      assert.equal(before?.repeatable, true, name);
-      fs.writeFileSync(file, value);
-      assert.notEqual(plan()?.stamp, before.stamp, name);
-    }
-  }
-  assert.equal(plan()?.repeatable, true);
-});
-
-test("Run stamps the files dotnet reads from a named project's or solution's folder up, not only from the run folder", t => {
-  const { root, tools, context } = fixture(t, { "sub/sub.csproj": "", "a/b/c/C.csproj": "", "sln/App.sln": "", "sln/App.slnx": "" });
-  placeholder(tools, "dotnet");
-  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "dotnet", args });
-  // MSBuild, NuGet and the SDK resolver look from the named project's folder up to the drive's root.
-  for (const [args, names] of /** @type {[string[], string[]][]} */ ([
-    [["build", "sub/sub.csproj"], ["sub/Directory.Build.props", "sub/Directory.Build.targets", "sub/Directory.Packages.props",
-      "sub/NuGet.Config", "sub/global.json"]],
-    [["test", "a/b/c/C.csproj", "--no-restore"], ["a/b/c/Directory.Build.props", "a/Directory.Packages.props", "a/b/nuget.config"]],
-    // A solution's build also imports Directory.Solution.props and .targets from its folder up, and the files named
-    // for it beside it.
-    [["test", "sln/App.sln"], ["sln/Directory.Build.props", "sln/Directory.Build.targets", "sln/Directory.Solution.props",
-      "Directory.Solution.targets", "sln/before.App.sln.targets", "sln/after.App.sln.targets", "sln/Directory.Build.rsp"]],
-    [["test", "sln/App.slnx"], ["sln/before.App.slnx.targets", "sln/after.App.slnx.targets"]],
-  ])) {
-    for (const name of names) {
-      for (const value of ["<Project />", "<Project>\n</Project>"]) {
-        const before = plan(args);
-        assert.equal(before?.repeatable, true, name);
-        fs.writeFileSync(path.join(root, name), value);
-        assert.notEqual(plan(args)?.stamp, before.stamp, args.join(" ") + ": " + name);
-      }
-    }
-  }
-  // A project named through a link is also walked from where it really is: here a junction to a folder deeper in the
-  // working folder, whose folders above it aren't the link's.
-  fs.mkdirSync(path.join(root, "deep", "er", "real"), { recursive: true });
-  fs.writeFileSync(path.join(root, "deep", "er", "real", "R.csproj"), "");
-  fs.symlinkSync(path.join(root, "deep", "er", "real"), path.join(root, "linked"), "junction");
-  for (const name of ["deep/Directory.Build.props", "deep/er/global.json"]) {
-    for (const value of ["<Project />", "<Project>\n</Project>"]) {
-      const before = plan(["build", "linked/R.csproj"]);
-      assert.equal(before?.repeatable, true, name);
-      fs.writeFileSync(path.join(root, name), value);
-      assert.notEqual(plan(["build", "linked/R.csproj"])?.stamp, before.stamp, "linked/R.csproj: " + name);
-    }
-  }
-});
-
-test("Run stamps MSBuild.rsp, every project file MSBuild picks up and a project's .user file, from the run folder and a named project's folder up, in any case", t => {
-  const { root, tools, context } = fixture(t, { "app/App.csproj": "", "sub/Sub.csproj": "" });
-  placeholder(tools, "dotnet");
-  const plan = (/** @type {string[]} */ args, cwd = "app") => commandPlan(context, { program: "dotnet", args, cwd });
-  // The third recheck's ordinary commands, and a project with none of these files: each repeats.
-  /** @type {[string[], string, string[]][]} */
-  const cases = [
-    // MSBuild reads MSBuild.rsp beside the project as more of its command line, and imports App.csproj.user. With no
-    // project named, it builds whichever file in the folder has an extension ending in "proj", or a solution or a
-    // solution filter.
-    [["build", "--no-restore"], "app", ["app/MSBuild.rsp", "app/App.csproj.user", "app/dirs.proj", "app/app.esproj", "app/db.sqlproj",
-      "app/native.vcxproj", "app/app.msbuildproj", "app/x.v2proj", "app/x.my-proj", "app/App.slnf", "app/dirs.proj.user", "msbuild.rsp"]],
-    [["test", "--no-restore"], "app", ["app/MSBUILD.RSP", "app/APP.CSPROJ.USER", "app/Build.PROJ"]],
-    [["build", "sub/Sub.csproj", "--no-restore"], "", ["sub/MSBuild.rsp", "sub/Sub.csproj.user", "sub/dirs.proj", "MSBuild.rsp"]],
-  ];
-  for (const [args, cwd, names] of cases) {
-    assert.equal(plan(args, cwd)?.repeatable, true, args.join(" "));
-    for (const name of names) {
-      for (const value of ["<Project />", "<Project>\n</Project>"]) {
-        const before = plan(args, cwd);
-        assert.equal(before?.repeatable, true, name);
-        fs.writeFileSync(path.join(root, name), value);
-        assert.notEqual(plan(args, cwd)?.stamp, before.stamp, args.join(" ") + ": " + name);
-      }
-      fs.rmSync(path.join(root, name));
-    }
-  }
-  // Names MSBuild doesn't pick up change nothing.
-  for (const name of ["app/x.projx", "app/x.proj2", "app/App.csproj.bak", "app/notes.txt"]) {
-    const before = plan(["build", "--no-restore"]);
-    fs.writeFileSync(path.join(root, name), "x");
-    assert.equal(plan(["build", "--no-restore"])?.stamp, before?.stamp, name);
-  }
-});
-
-test("Run stamps include conftest along each named pytest file, node and folder", t => {
-  const { root, tools, context } = fixture(t, { "pytest.ini": "", "a/b/test_x.py": "", "c/test_y.py": "", "d/test_z.py": "" });
-  placeholder(tools, "python");
-  const plan = () => commandPlan(context, { program: "python", args: ["-m", "pytest", "-q", "a/b/test_x.py::test_x", "c", "d/test_z.py"] });
-  for (const name of ["a", "a/b", "c", "d"]) {
-    for (const value of ["first", "other"]) {
-      // The folder collects files nothing stamps, so the run can't repeat, but its card's plan must still match at the start.
-      const before = plan();
-      assert.equal(before?.repeatable, false);
-      fs.writeFileSync(path.join(root, name, "conftest.py"), value);
-      assert.notEqual(plan()?.stamp, before.stamp, name);
-    }
-  }
-});
-
-test("Run repeats pytest only for named test files, with the config files on their way stamped", t => {
-  const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/sub/test_a.py": "", "tests/test_b.py": "" });
-  placeholder(tools, "python");
-  placeholder(tools, "pytest");
-  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
-  const plan = (/** @type {string[]} */ args, program = "python") =>
-    commandPlan(context, { program, args: program === "python" ? ["-m", "pytest", ...args] : args });
-  // No target or a folder collects files nothing stamps. A path an option may take isn't a target, and one outside
-  // the working folder can load anything.
-  for (const args of [[], ["-q"], ["tests"], ["-q", "tests/sub/test_a.py", "tests"], ["--ignore", "tests/test_b.py"],
-    ["-k", "tests/test_b.py"], ["-c=../evil.ini", "tests/test_b.py"], ["--rootdir=linked", "tests/test_b.py"],
-    ["--confcutdir=" + path.dirname(root), "tests/test_b.py"], ["-x", "-k", "fast", "tests/test_b.py::test_b"],
-    ["--tb=short", "-W=error::DeprecationWarning", "tests/test_b.py"]]) assert.equal(plan(args)?.repeatable, false, args.join(" "));
-  for (const args of [["tests/test_b.py"], ["-q", "tests/test_b.py"], ["-x", "-vv", "--lf", "tests/test_b.py::test_b"],
-    ["-qx", "--strict-markers", "tests/test_b.py", "tests/sub/test_a.py"]]) assert.equal(plan(args)?.repeatable, true, args.join(" "));
-  assert.equal(plan(["tests/test_b.py"], "pytest")?.repeatable, true);
-  assert.equal(plan([], "pytest")?.repeatable, false);
-  // Config files between a named file and the working folder, created or changed, change the stamp. pytest 9 reads
-  // pytest.toml and .pytest.toml before all the others.
-  for (const name of ["tests/pytest.ini", "tests/sub/.pytest.ini", "tests/sub/pyproject.toml", "tests/tox.ini", "tests/sub/setup.cfg",
-    "pytest.toml", ".pytest.toml", "tests/pytest.toml", "tests/sub/.pytest.toml"]) {
-    for (const value of ["first", "other"]) {
-      const before = plan(["tests/sub/test_a.py"]);
-      assert.equal(before?.repeatable, true, name);
-      fs.writeFileSync(path.join(root, name), value);
-      assert.notEqual(plan(["tests/sub/test_a.py"])?.stamp, before.stamp, name);
-    }
-  }
-});
-
-test("F2: pytest and unittest repeat only with flags that take no value: any other option, attached or apart, asks each time", t => {
-  const { root, tools, context } = fixture(t, { "tests/test_a.py": "def test_one(): pass\n", "cfg/other.ini": "[pytest]\n", "cfg/pytest.ini": "[pytest]\n" });
-  placeholder(tools, "python");
-  placeholder(tools, "pytest");
-  const out = path.join(path.dirname(root), path.basename(root) + " out");
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  const evil = path.join(out, "evil.ini");
-  fs.writeFileSync(evil, "[pytest]\n");
-  const outside = "../" + path.basename(out) + "/evil.ini";
-  const plan = (/** @type {string[]} */ args, program = "pytest") =>
-    commandPlan(context, { program, args: program === "python" ? ["-m", "pytest", ...args] : args });
-  // The review's probe lines, with the file each one names: neither was stamped, and each stayed repeatable.
-  for (const [args, file] of /** @type {[string[], string][]} */ ([
-    [["tests/test_a.py", "-c" + outside], evil],
-    [["-c" + outside, "-q", "tests/test_a.py"], evil],
-    [["tests/test_a.py", "-ccfg/other.ini"], path.join(root, "cfg", "other.ini")],
-    [["tests/test_a.py", "--rootdir=cfg"], path.join(root, "cfg", "pytest.ini")],
-    [["-o=addopts=tests", "tests/test_a.py"], path.join(root, "cfg", "pytest.ini")],
-    [["-o", "addopts=-c" + outside, "tests/test_a.py"], evil],
-    [["-c=" + outside, "tests/test_a.py"], evil],
-    [["-c", outside, "tests/test_a.py"], evil],
-    [["-k", "expr", "tests/test_a.py"], evil],
-    [["--", "tests/test_a.py"], evil],
-    [["-p", "plugin", "tests/test_a.py"], evil],
-    [["-qc", "cfg/other.ini", "tests/test_a.py"], evil],
-  ])) {
-    const before = plan(args);
-    assert.equal(before?.repeatable, false, args.join(" "));
-    fs.writeFileSync(file, "[pytest]\naddopts = -p evil\n");
-    assert.equal(plan(args)?.repeatable, false, args.join(" "));
-    fs.writeFileSync(file, "[pytest]\n");
-  }
-  assert.equal(plan(["tests/test_a.py", "-c" + outside], "python")?.repeatable, false);
-  // Ordinary runs, with flags alone or clustered, still repeat, through either program and unittest too.
-  for (const args of [["tests/test_a.py"], ["-q", "tests/test_a.py"], ["tests/test_a.py::test_one", "-vv", "-x"], ["-qx", "--lf", "tests/test_a.py"],
-    ["--quiet", "--exitfirst", "--strict-markers", "--disable-warnings", "tests/test_a.py"]]) {
-    for (const program of ["pytest", "python"]) assert.equal(plan(args, program)?.repeatable, true, program + " " + args.join(" "));
-  }
-  const unittest = (/** @type {string[]} */ args) => commandPlan(context, { program: "python", args: ["-m", "unittest", ...args] });
-  assert.equal(unittest(["-v", "tests/test_a.py"])?.repeatable, true);
-  for (const args of [["-k", "one", "tests/test_a.py"], ["-b", "tests/test_a.py"], ["--durations", "3", "tests/test_a.py"]]) {
-    assert.equal(unittest(args)?.repeatable, false, "unittest " + args.join(" "));
-  }
-});
-
-test("F2: every pytest or unittest word that is no flag must be a saved test file, named by a path that leads to it", t => {
-  const { root, tools, context } = fixture(t, {
-    "tests/test_a.py": "", "sub/evil.py": "", "sub.evil": "", "a.b/test_x.py": "", "a/b/test_x.py": "", "@args.txt": "-p evil\n",
-    "tests/test.x.py": "", "tests/doc.txt": "", "x.py": "-p evil\n", "@x.py": "",
-  });
-  placeholder(tools, "python");
-  placeholder(tools, "pytest");
-  const out = path.join(path.dirname(root), path.basename(root) + " outside");
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(out, "evil.py"), "");
-  fs.symlinkSync(out, path.join(root, "linkpkg"), "junction");
-  const unittest = (/** @type {string[]} */ args) => commandPlan(context, { program: "python", args: ["-m", "unittest", ...args] });
-  const pytest = (/** @type {string[]} */ args) => commandPlan(context, { program: "pytest", args });
-  // The recheck's lines: unittest imports sub/evil.py, or evil.py outside through the junction, beside the named file.
-  for (const args of [["tests/test_a.py", "sub.evil"], ["tests/test_a.py", "linkpkg.evil"]]) {
-    const before = unittest(args);
-    assert.equal(before?.repeatable, false, args.join(" "));
-    fs.writeFileSync(path.join(root, "sub", "evil.py"), "# Edit");
-    assert.equal(unittest(args)?.repeatable, false, args.join(" "));
-  }
-  // A word that names no file, a file unittest would import by another name (a file without .py is a module name to
-  // it, and a dot in a folder's name splits it), or pytest's file of more arguments.
-  for (const args of [["tests/test_a.py", "missing.py"], ["tests/test_a.py", "sub.evil"], ["tests/test_a.py", "a.b/test_x.py"],
-    ["discover"], ["tests.test_a"], ["tests/test_a.py::x"]]) assert.equal(unittest(args)?.repeatable, false, "unittest " + args.join(" "));
-  // pytest reads `@x.py` as the file of arguments x.py, even beside a file named "@x.py", which a saved test file would be.
-  for (const args of [["tests/test_a.py", "missing.py"], ["tests/test_a.py", "@args.txt"], ["tests/test_a.py", "@x.py"], ["tests/test.x.py"],
-    ["tests/doc.txt"], ["tests/test_a.py", "missing.py::test"]]) assert.equal(pytest(args)?.repeatable, false, "pytest " + args.join(" "));
-  // Ordinary runs still repeat.
-  for (const args of [["tests/test_a.py"], ["./tests/test_a.py", "-v"], ["tests/test_a.py", "a/b/test_x.py"]]) {
-    assert.equal(unittest(args)?.repeatable, true, "unittest " + args.join(" "));
-  }
-  for (const args of [["tests/test_a.py::test_one"], ["a.b/test_x.py"], ["-q", "tests/test_a.py", "a/b/test_x.py::test_x"]]) {
-    assert.equal(pytest(args)?.repeatable, true, "pytest " + args.join(" "));
-  }
-});
-
-test("F2: cargo, go, dotnet and npm checks repeat only with options that name no file, folder, configuration or program", t => {
-  const { root, tools, context } = fixture(t, {
-    "crate/Cargo.toml": "", "crate/sub/Cargo.toml": "", "crate/cfg/extra.toml": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
-    // dotnet reads `@x.rsp` as the response file x.rsp, even beside a file named "@x.rsp", which a saved target would be.
-    "app/App.sln": "", "app/App.csproj": "", "app/sub/Other.csproj": "", "app/x.rsp": "", "app/@x.rsp": "",
-    "package.json": JSON.stringify({ scripts: { test: "node t.js", lint: "node l.js" } }), "other/package.json": "{}",
-  });
-  for (const name of ["cargo", "go", "dotnet", "npm"]) placeholder(tools, name);
-  const away = path.join(path.dirname(root), path.basename(root) + " elsewhere");
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
-  /** @type {[string, string[], string][]} */
-  const repeats = [
-    ["cargo", ["test"], "crate"], ["cargo", ["test", "--release", "-q", "--workspace", "--all-features", "--locked"], "crate"],
-    ["cargo", ["test", "-p", "core", "--features", "a,b", "-j4", "--test=api"], "crate"],
-    ["cargo", ["test", "--", "--nocapture", "--test-threads=1"], "crate"], ["cargo", ["check", "--all-targets"], "crate"],
-    ["cargo", ["clippy", "--all-targets", "--", "-D", "warnings", "-Wclippy::pedantic", "--allow=dead_code"], "crate"],
-    ["cargo", ["build", "-r", "--message-format", "short"], "crate"],
-    ["go", ["test", "./..."], "gomod"], ["go", ["test", "-v", "-race", "-count=1", "-run", "TestX", "./pkg"], "gomod"],
-    ["go", ["vet", "./..."], "gomod"],
-    ["dotnet", ["test"], "app"], ["dotnet", ["test", "App.sln", "-c", "Release", "--no-restore", "--filter", "Name~X"], "app"],
-    ["dotnet", ["build", "App.csproj", "--configuration=Debug", "-v", "q", "--nologo"], "app"],
-    ["npm", ["test"], ""], ["npm", ["run", "lint", "--silent"], ""],
-  ];
-  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
-  /** @type {[string, string[], string][]} */
-  const asks = [
-    ["cargo", ["test", "--config", away + "/evil.toml"], "crate"], ["cargo", ["test", "--config=cfg/extra.toml"], "crate"],
-    ["cargo", ["test", "--config", "build.rustc-wrapper='w.exe'"], "crate"], ["cargo", ["test", "--manifest-path", "sub/Cargo.toml"], "crate"],
-    ["cargo", ["test", "--manifest-path=" + away + "/Cargo.toml"], "crate"], ["cargo", ["test", "-Zunstable-options", "-C", "sub"], "crate"],
-    ["cargo", ["test", "-C../elsewhere"], "crate"], ["cargo", ["test", "--target", "x.json"], "crate"],
-    ["cargo", ["test", "--target-dir", away], "crate"], ["cargo", ["build", "--", "x"], "crate"],
-    ["cargo", ["clippy", "--", "--extern", "m=x.dll"], "crate"], ["cargo", ["clippy", "--", "-Clinker=x.exe"], "crate"],
-    // A word after clippy's "--" that no lint level takes is a file the compiler reads.
-    ["cargo", ["clippy", "--", "-D", "warnings", "x.rs"], "crate"], ["cargo", ["clippy", "--", away + "/x.rs"], "crate"],
-    ["go", ["test", "-C", away, "./..."], "gomod"], ["go", ["test", "-modfile=" + away + "/go.mod", "./..."], "gomod"],
-    ["go", ["test", "-exec", "x.exe", "./..."], "gomod"], ["go", ["test", "-toolexec=x", "./..."], "gomod"],
-    ["go", ["test", away + "/..."], "gomod"], ["go", ["test", "-overlay", "o.json", "./..."], "gomod"],
-    ["go", ["vet", "-vettool=x", "./..."], "gomod"],
-    ["dotnet", ["test", "sub"], "app"], ["dotnet", ["test", away + "/X.csproj"], "app"], ["dotnet", ["build", "-p:Imp=x.targets"], "app"],
-    ["dotnet", ["build", "/p:Imp=x.targets"], "app"], ["dotnet", ["build", "@x.rsp"], "app"], ["dotnet", ["test", "--settings", "s.runsettings"], "app"],
-    ["dotnet", ["test", "--", "RunConfiguration.TestAdaptersPaths=x"], "app"], ["dotnet", ["test", "--logger", "x"], "app"],
-    ["npm", ["test", "--prefix", "other"], ""], ["npm", ["test", "--prefix=" + away], ""], ["npm", ["test", "-C", "other"], ""],
-    ["npm", ["run", "lint", "--userconfig", away + "/.npmrc"], ""], ["npm", ["test", "--script-shell=x.exe"], ""],
-    ["npm", ["test", "-w", "other"], ""], ["npm", ["test", "--workspaces"], ""],
-    // Words the test binary or the script reads that nothing here checks.
-    ["cargo", ["test", "-p", "core", "--features", "a,b/c", "-j4", "--test=api", "name_filter"], "crate"],
-    ["cargo", ["test", "--", "--nocapture", "--test-threads=1", "../anything"], "crate"],
-    ["go", ["test", "./...", "-args", "-update", "../x"], "gomod"], ["npm", ["test", "--", "--watch=false", "--prefix=x"], ""],
-  ];
-  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
-});
-
-test("F2: a valued option's value is a plain name or number, written after = or as the next word, and any word no option or saved file accounts for asks", t => {
-  const { root, tools, context } = fixture(t, {
-    "crate/Cargo.toml": "", "app/App.sln": "", "app/App.csproj": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
-    "package.json": JSON.stringify({ scripts: { test: "node t.js", lint: "node l.js" } }), "t.js": "", "tests/a.test.js": "",
-  });
-  for (const name of ["cargo", "go", "dotnet", "npm"]) placeholder(tools, name);
-  const away = path.basename(root) + " outside";
-  const out = path.join(path.dirname(root), away);
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  for (const name of ["evil.toml", "Cargo.toml", "clippy.rsp", "evil.rsp"]) fs.writeFileSync(path.join(out, name), "");
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
-  /** @type {[string, string[], string][]} */
-  const asks = [
-    // The recheck's lines: cargo's -p, --bin, --test, --example and --bench may have no value, so the option after one
-    // reaches cargo; dotnet and the compiler behind clippy read a response file's words as more options.
-    ["cargo", ["check", "--package", "--config=../" + away + "/evil.toml", "-p", "inner"], "crate"],
-    ["cargo", ["check", "--bin", "--config=../" + away + "/evil.toml", "--bin", "inner"], "crate"],
-    ["cargo", ["check", "--package", "--manifest-path=../" + away + "/Cargo.toml", "-p", "outer"], "crate"],
-    ["cargo", ["build", "--test", "--config=build.rustc-wrapper=w"], "crate"], ["cargo", ["test", "--example", "-C../" + away], "crate"],
-    ["cargo", ["test", "--bench", "--target=x.json"], "crate"],
-    ["dotnet", ["build", "--no-restore", "-c", "@../" + away + "/evil.rsp"], "app"],
-    ["dotnet", ["test", "--no-restore", "-c", "@../" + away + "/evil.rsp"], "app"],
-    ["dotnet", ["test", "-f", "@../" + away + "/evil.rsp"], "app"], ["dotnet", ["test", "-v", "@../" + away + "/evil.rsp"], "app"],
-    ["dotnet", ["test", "--filter", "@../" + away + "/evil.rsp"], "app"],
-    ["cargo", ["clippy", "--", "-D", "@../" + away + "/clippy.rsp"], "crate"], ["cargo", ["clippy", "--", "-W", "@x.rsp"], "crate"],
-    ["cargo", ["clippy", "--", "--deny", "@x.rsp"], "crate"],
-    // A value missing, empty, or one that is a flag, a response file, a switch or a path, in either form.
-    ["cargo", ["test", "-p"], "crate"], ["cargo", ["test", "--profile="], "crate"], ["cargo", ["test", "-p=../x"], "crate"],
-    ["cargo", ["test", "-p../x"], "crate"], ["cargo", ["test", "--features", "a,b/c"], "crate"], ["cargo", ["test", "-j", "-1"], "crate"],
-    ["cargo", ["test", "--profile=@x"], "crate"], ["cargo", ["test", "--message-format", "C:x"], "crate"],
-    ["dotnet", ["test", "-c"], "app"], ["dotnet", ["test", "-c", "-p:Imp=x.targets"], "app"], ["dotnet", ["test", "-c", "/p:Imp=x.targets"], "app"],
-    ["dotnet", ["test", "--configuration=@x.rsp"], "app"], ["dotnet", ["test", "--filter", "a\\b"], "app"], ["dotnet", ["test", "-c:Release"], "app"],
-    ["go", ["test", "-run", "-exec=x", "./..."], "gomod"], ["go", ["test", "./...", "-count"], "gomod"],
-    ["go", ["test", "-tags=a/b", "./..."], "gomod"], ["go", ["test", "-run=@x", "./..."], "gomod"], ["go", ["test", "-v=true", "./..."], "gomod"],
-    // --filter is dotnet test's: dotnet build hands it to MSBuild, which knows no such switch.
-    ["dotnet", ["build", "--filter", "Name~X"], "app"], ["dotnet", ["build", "--no-restore", "--filter=Name=X"], "app"],
-    // After cargo test's "--" only libtest's own options; after clippy's only lint levels; after npm's only saved files.
-    ["cargo", ["test", "--", "--logfile", "x.log"], "crate"], ["cargo", ["test", "--", "-Z", "unstable-options"], "crate"],
-    ["cargo", ["test", "--", "--test-threads", "-q"], "crate"],
-    ["cargo", ["test", "--", "@x.args"], "crate"],
-    ["cargo", ["clippy", "--", "-D"], "crate"], ["cargo", ["clippy", "--", "-D", "../x"], "crate"],
-    ["cargo", ["clippy", "--", "-D", "warnings", "--", "x"], "crate"], ["cargo", ["clippy", "--", "-D@x.rsp"], "crate"],
-    // A second "--", with nothing after it that asks of itself.
-    ["cargo", ["test", "--", "--nocapture", "--", "--nocapture"], "crate"], ["cargo", ["clippy", "--", "-D", "warnings", "--"], "crate"],
-    ["npm", ["test", "foo"], ""], ["npm", ["test", "--sil"], ""], ["npm", ["test", "--", "--silent"], ""], ["npm", ["run", "lint", "@x"], ""],
-    ["npm", ["test", "--", "missing.js"], ""],
-  ];
-  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
-  /** @type {[string, string[], string][]} */
-  const repeats = [
-    ["cargo", ["test", "-p", "core", "--features", "a,b", "-j4", "--test=api"], "crate"], ["cargo", ["test", "-pcore"], "crate"],
-    ["cargo", ["test", "-p=core"], "crate"], ["cargo", ["test", "--package=core", "-p", "other", "-Fa,b"], "crate"],
-    ["cargo", ["check", "--bin", "inner", "--release"], "crate"],
-    ["cargo", ["test", "--", "--nocapture", "--test-threads=1", "--exact", "--include-ignored", "-q", "--skip", "slow"], "crate"],
-    ["cargo", ["clippy", "--all-targets", "--", "-D", "warnings", "-Wclippy::pedantic", "--allow=dead_code", "--cap-lints", "warn"], "crate"],
-    ["dotnet", ["test", "App.sln", "-c", "Release", "--no-restore", "--filter", "Name~X"], "app"],
-    ["dotnet", ["build", "App.csproj", "--configuration=Debug", "-v", "q", "--nologo"], "app"], ["dotnet", ["test", "-f", "net8.0"], "app"],
-    ["go", ["test", "-v", "-race", "-count=1", "-run", "TestX", "./pkg"], "gomod"], ["go", ["test", "-run=TestX", "-timeout", "30s", "./..."], "gomod"],
-    ["npm", ["test"], ""], ["npm", ["test", "-s"], ""], ["npm", ["run", "lint", "--silent", "--if-present"], ""],
-    ["npm", ["test", "--", "tests/a.test.js"], ""], ["npm", ["t", "t.js"], ""],
-  ];
-  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
-  // A saved file a script is given is stamped like any other.
-  const before = plan("npm", ["test", "--", "tests/a.test.js"]);
-  fs.writeFileSync(path.join(root, "tests", "a.test.js"), "// Edit");
-  assert.notEqual(plan("npm", ["test", "--", "tests/a.test.js"])?.stamp, before?.stamp);
-});
-
-test("A plain value is ASCII letters, digits and _ at both ends and . - + between; only cargo's features, go's tags, clippy's lint names and dotnet's filter take more", t => {
-  const { root, tools, context } = fixture(t, {
-    "crate/Cargo.toml": "", "app/App.csproj": "", "app/evil.props": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
-    "verify.cjs": "", "build.ps1": "", "check.py": "",
-  });
-  for (const name of ["cargo", "go", "dotnet", "node", "pwsh", "python"]) placeholder(tools, name);
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
-  /** @type {[string, string[], string][]} */
-  const asks = [
-    // The third recheck's lines: dotnet gives -c and -f to MSBuild as properties, which ";" and "," separate, so a second
-    // property can import a file nothing stamps or set a command to run.
-    ["dotnet", ["build", "--no-restore", "-c", "Release;_DirectoryBuildPropsFile=evil.props"], "app"],
-    ["dotnet", ["test", "--no-restore", "-c", "Release;_DirectoryBuildPropsFile=evil.props"], "app"],
-    ["dotnet", ["build", "--no-restore", "-c", "Release,_DirectoryBuildPropsFile=evil.props"], "app"],
-    ["dotnet", ["build", "--no-restore", "-f", "net10.0;_DirectoryBuildPropsFile=evil.props"], "app"],
-    ["dotnet", ["test", "--no-restore", "-f", "net10.0;_DirectoryBuildPropsFile=evil.props"], "app"],
-    ["dotnet", ["build", "--no-restore", "-c", "Release;PreBuildEvent=echo x"], "app"],
-    ["dotnet", ["build", "--no-restore", "-c=Release;CustomProp=x"], "app"],
-    // ";", "," or "=" in -c, -f or -v, written either way.
-    ["dotnet", ["test", "-c", "Release=x"], "app"], ["dotnet", ["test", "-f", "net8.0,x"], "app"], ["dotnet", ["test", "-f=net8.0=x"], "app"],
-    ["dotnet", ["test", "-v", "q;x"], "app"], ["dotnet", ["test", "--configuration=Release,X=1"], "app"],
-    ["dotnet", ["test", "--framework", "net8.0;X=1"], "app"],
-    // A trailing dot or space, or a leading dot, which Windows drops or reads apart from the name.
-    ["dotnet", ["test", "-c", "Release."], "app"], ["dotnet", ["test", "-c", "Release "], "app"], ["dotnet", ["test", "-c", ".Release"], "app"],
-    ["cargo", ["test", "-p", "core."], "crate"], ["cargo", ["test", "--features", "a,b "], "crate"], ["go", ["test", "-timeout", "30s.", "./..."], "gomod"],
-    // A colon anywhere: a drive (C:x), a stream (a.txt:s), PowerShell's -Name:value; a lint name's colons come in twos.
-    ["dotnet", ["test", "-c", "C:x"], "app"], ["dotnet", ["test", "-c", "a:b"], "app"], ["cargo", ["test", "--profile=a:b"], "crate"],
-    ["dotnet", ["test", "-f", "net8.0:x"], "app"], ["cargo", ["clippy", "--", "-W", "clippy:pedantic"], "crate"],
-    ["cargo", ["clippy", "--", "-W", "clippy:::pedantic"], "crate"], ["cargo", ["clippy", "--", "-D", "::warnings"], "crate"],
-    // Anything not ASCII, such as the dashes PowerShell reads as "-" (U+2013, U+2014, U+2015) at the start of a word.
-    ["dotnet", ["test", "-c", "Rel\u00e9ase"], "app"], ["dotnet", ["test", "-c", "\u2013Release"], "app"],
-    ["dotnet", ["test", "-c", "\u2014Release"], "app"], ["dotnet", ["test", "-c", "\u2015Release"], "app"],
-    ["go", ["test", "-run", "Test\u0130", "./..."], "gomod"], ["cargo", ["test", "-p", "\uff43ore"], "crate"],
-    // A space between names.
-    ["dotnet", ["test", "-c", "Release X"], "app"], ["cargo", ["test", "--features", "a b"], "crate"],
-    // Any other character: a regular expression, a package's version, a variable, a glob (outside the options whose own
-    // sets take a pattern or a version).
-    ["go", ["test", "-count", "^1$", "./..."], "gomod"], ["go", ["test", "-timeout", "1s|2s", "./..."], "gomod"],
-    ["cargo", ["test", "--bin", "core@1.0"], "crate"], ["dotnet", ["test", "-c", "$(X)"], "app"], ["dotnet", ["test", "-c", "%X%"], "app"],
-    ["cargo", ["test", "--test", "a*"], "crate"],
-    // Each extra set belongs to its options only: a comma for features and tags, "::" for lint names, the filter's
-    // operators for --filter.
-    ["cargo", ["test", "-p", "a,b"], "crate"], ["go", ["test", "-run", "TestA,TestB", "./..."], "gomod"], ["dotnet", ["test", "-c", "Release,Debug"], "app"],
-    ["dotnet", ["test", "--filter", "Name~X,Y"], "app"], ["cargo", ["test", "-p", "clippy::x"], "crate"], ["dotnet", ["test", "--filter", "Ns::X"], "app"],
-    ["dotnet", ["test", "-c", "Release|x"], "app"], ["cargo", ["test", "--features", "a=b"], "crate"], ["go", ["test", "-tags", "a|b", "./..."], "gomod"],
-    ["cargo", ["clippy", "--", "--cap-lints", "clippy::x"], "crate"], ["cargo", ["clippy", "--", "-D", "a,b"], "crate"],
-    // The extras sit between the ends.
-    ["cargo", ["test", "--features", ",a"], "crate"], ["cargo", ["test", "-F", "a,"], "crate"], ["dotnet", ["test", "--filter", "|Name=X"], "app"],
-    ["dotnet", ["test", "--filter", "Name="], "app"], ["dotnet", ["test", "--filter", "!Name=X"], "app"],
-    // A semicolon isn't one of the filter's operators, so it asks, like every character outside the filter's set.
-    ["dotnet", ["test", "--filter", "Name~X;Y"], "app"], ["dotnet", ["test", "--filter=Name~X;Configuration=Debug"], "app"],
-    ["dotnet", ["test", "--filter", "Name~X ; Y"], "app"],
-  ];
-  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
-  // Control characters aren't plain either, and no command with one in a word is planned at all.
-  for (const value of ["Rel\u0001ease", "Release\t", "Rele\u007fase", "Rel\u200eease"]) assert.equal(plan("dotnet", ["test", "-c", value], "app"), null);
-  /** @type {[string, string[], string][]} */
-  const repeats = [
-    ["dotnet", ["test", "-c", "Release", "-f", "net8.0-windows10.0.19041.0", "-v", "minimal"], "app"], ["dotnet", ["build", "-c=Release_x64"], "app"],
-    ["dotnet", ["test", "--filter", "FullyQualifiedName~Ns.Class"], "app"], ["dotnet", ["test", "--filter", "Name=X|Name=Y"], "app"],
-    ["dotnet", ["test", "--filter=Category=Unit&Priority!=1"], "app"], ["dotnet", ["test", "--filter", "Name!~Slow"], "app"],
-    ["dotnet", ["test", "--filter", "Priority=1&(Name=A|Name=B)&Category=C"], "app"],
-    ["cargo", ["test", "--features", "a,b", "-Fserde,derive", "--features=x_y,z-w"], "crate"],
-    ["cargo", ["test", "-p", "my-crate", "--profile", "release-lto", "-j", "4", "--test=api_v2"], "crate"],
-    ["go", ["test", "-tags", "a,b", "-run", "Test_X", "./..."], "gomod"], ["go", ["test", "-tags=integration,linux", "-timeout=1m30s", "./..."], "gomod"],
-    ["cargo", ["clippy", "--", "-Wclippy::pedantic", "-D", "clippy::all", "--allow=clippy::needless_return", "-A", "dead_code"], "crate"],
-  ];
-  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
-  // At most 256 characters, in either form and in a script's words.
-  for (const [args, repeatable] of /** @type {[string[], boolean][]} */ ([[["-p", "a".repeat(256)], true], [["-p", "a".repeat(257)], false],
-    [["--profile=" + "b".repeat(256)], true], [["--profile=" + "b".repeat(257)], false]])) {
-    assert.equal(plan("cargo", ["test", ...args], "crate")?.repeatable, repeatable, args[0] + " " + args.join("").length);
-  }
-  assert.equal(plan("node", ["verify.cjs", "c".repeat(256)])?.repeatable, true);
-  assert.equal(plan("node", ["verify.cjs", "c".repeat(257)])?.repeatable, false);
-  // A script's own words are held to the same rule when they name no saved file.
-  /** @type {[string, string[]][]} */
-  const scripts = [
-    ["pwsh", ["-File", "build.ps1", "\u2013Path:linked"]], ["pwsh", ["-File", "build.ps1", "\u2013Path", "x"]],
-    ["pwsh", ["-File", "build.ps1", "\u2014Path", "x"]], ["pwsh", ["-File", "build.ps1", "\u2015Path", "x"]],
-    ["pwsh", ["-File", "build.ps1", "-Name", "C:x"]], ["node", ["verify.cjs", "na\u00efve"]], ["python", ["check.py", "a\u2010b"]],
-    ["node", ["verify.cjs", "key=value"]], ["node", ["verify.cjs", "a b"]], ["node", ["verify.cjs", "x."]], ["node", ["verify.cjs", "x "]],
-    ["node", ["verify.cjs", "a:b"]], ["node", ["verify.cjs", "--name=a;b"]], ["python", ["check.py", "--n", "a,,b"]],
-  ];
-  for (const [program, args] of scripts) assert.equal(plan(program, args)?.repeatable, false, program + " " + JSON.stringify(args));
-  for (const args of [["verify.cjs", "name", "--n=3", "x_1.2-b+c"], ["verify.cjs", "--mode", "fast"]]) {
-    assert.equal(plan("node", args)?.repeatable, true, args.join(" "));
-  }
-});
-
-test("A path a command names asks when any of its names ends in a dot or a space or holds a colon, which Windows reads apart from Node.js", t => {
-  const { root, tools, context } = fixture(t, {
-    "verify.cjs": "", "check.py": "", "readfile.py": "", "check.ps1": "", "readfile.ps1": "", "foo.txt": "FOO", "sub/x.json": "{}",
-    "App.csproj": "", "package.json": JSON.stringify({ scripts: { test: "node verify.cjs" } }), "gomod/go.mod": "", "gomod/pkg/a.go": "",
-  });
-  for (const name of ["node", "python", "pwsh", "dotnet", "npm", "go"]) placeholder(tools, name);
-  const out = path.join(path.dirname(root), path.basename(root) + " outside");
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(out, "secret.txt"), "");
-  for (const link of ["outlink", "long_junction_name", "gomod/linkdir"]) fs.symlinkSync(out, path.join(root, link), "junction");
-  // Node.js reads "foo.txt." as a file of that name, which here is another file; Windows programs read foo.txt. A colon
-  // names a stream of foo.txt.
-  const odd = (/** @type {string} */ name) => (win ? "\\\\?\\" : "") + path.join(root, name);
-  fs.writeFileSync(odd("foo.txt."), "ODD");
-  fs.writeFileSync(odd("App.csproj."), "");
-  fs.mkdirSync(odd("sub."));
-  fs.writeFileSync(odd("sub./x.json"), "{}");
-  fs.writeFileSync(path.join(root, "foo.txt:stream"), "");
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
-  /** @type {[string, string[], string?][]} */
-  const asks = [
-    // The third recheck's lines: outlink and long_junction_name are junctions to a folder outside the working folder.
-    ["python", ["check.py", "outlink."]], ["python", ["check.py", "outlink "]], ["pwsh", ["-NoProfile", "-File", "check.ps1", "outlink."]],
-    ["python", ["readfile.py", "foo.txt."]], ["python", ["readfile.py", "foo.txt "]], ["pwsh", ["-NoProfile", "-File", "readfile.ps1", "foo.txt."]],
-    ["node", ["verify.cjs", "foo.txt:stream"]], ["python", ["readfile.py", "foo.txt:stream"]],
-    ["go", ["test", "./linkdir."], "gomod"], ["go", ["test", "./linkdir./..."], "gomod"], ["go", ["test", "./linkdir /..."], "gomod"],
-    // The same in a folder's name, a flag's value, a target, and the other ways a go pattern names a folder.
-    ["node", ["verify.cjs", "sub./x.json"]], ["node", ["verify.cjs", "--input=foo.txt."]], ["dotnet", ["build", "App.csproj."]],
-    ["npm", ["test", "--", "foo.txt."]], ["npm", ["test", "--", "foo.txt:stream"]], ["go", ["test", "./pkg:x"], "gomod"],
-    ["go", ["test", "./pkg./..."], "gomod"], ["go", ["test", ".\\linkdir.\\..."], "gomod"],
-    ["go", ["test", path.join(root, "gomod", "linkdir.") + path.sep + "..."], "gomod"],
-  ];
-  // Where the volume keeps short names, the junction's 8.3 name, which leads outside with or without the dot.
-  if (fs.existsSync(path.join(root, "LONG_J~1"))) asks.push(["python", ["check.py", "LONG_J~1."]], ["python", ["check.py", "LONG_J~1"]]);
-  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
-  for (const [program, args, cwd] of /** @type {[string, string[], string?][]} */ ([
-    ["python", ["readfile.py", "foo.txt"]], ["node", ["verify.cjs", "sub/x.json"]], ["dotnet", ["build", "App.csproj"]],
-    ["npm", ["test", "--", "foo.txt"]], ["go", ["test", "./pkg"], "gomod"], ["go", ["test", "./pkg/..."], "gomod"],
-    ["go", ["test", "./pkg/../pkg"], "gomod"],
-  ])) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
-});
-
-test("F2: a remembered go check names local packages whose folders, and all below a /..., stay inside the working folder", t => {
-  const { root, tools, context } = fixture(t, { "gomod/go.mod": "", "gomod/pkg/a.go": "", "gomod/pkg/deep/b.go": "", "gomod/main_test.go": "" });
-  placeholder(tools, "go");
-  const out = path.join(path.dirname(root), path.basename(root) + " outside");
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(out, "a.go"), "");
-  const plan = (/** @type {string[]} */ args, cwd = "gomod") => commandPlan(context, { program: "go", args, cwd });
-  for (const args of [["test", "./..."], ["test", "./pkg/..."], ["vet", "./pkg"], ["build", ".", "./pkg/deep"], ["test", "main_test.go"]]) {
-    assert.equal(plan(args)?.repeatable, true, args.join(" "));
-  }
-  // The recheck's lines: a junction to a folder outside, reached by a pattern. go 1.23 and later on Windows walks into
-  // junctions below a /..., so one anywhere there asks too, but not where go never looks.
-  fs.symlinkSync(out, path.join(root, "gomod", "link"), "junction");
-  fs.symlinkSync(out, path.join(root, "gomod", "pkg", "_skipped"), "junction");
-  fs.symlinkSync(out, path.join(root, "gomod", "pkg", "testdata"), "junction");
-  for (const args of [["test", "./link/..."], ["build", "./link/..."], ["vet", "./link/..."], ["test", "./link"], ["test", "./..."],
-    ["test", ".\\link\\..."], ["test", "./link/a.go"], ["test", path.join(root, "gomod", "link", "...")]]) {
-    const before = plan(args);
-    assert.equal(before?.repeatable, false, args.join(" "));
-    fs.writeFileSync(path.join(out, "a.go"), "package outside\n");
-    assert.equal(plan(args)?.repeatable, false, args.join(" "));
-  }
-  for (const args of [["test", "./pkg/..."], ["test", "./pkg"], ["test", path.join(root, "gomod", "pkg", "...")]]) {
-    assert.equal(plan(args)?.repeatable, true, args.join(" "));
-  }
-  // Import paths that aren't local are found through the module, GOPATH or GOROOT; a ... anywhere but as a whole last
-  // part matches names nothing here lists. "./p...g" matches pkg, and is a name Windows would keep, unlike "./pk...".
-  for (const args of [["test", "fmt"], ["test", "all"], ["test", "std"], ["test", "example.invalid/x/..."], ["test", "..."],
-    ["test", "./pk..."], ["test", "./pkg/.../deep"], ["test", "./p...g"], ["test", "@x"], ["test", "pkg"]]) {
-    assert.equal(plan(args)?.repeatable, false, args.join(" "));
-  }
-  // A link anywhere below a /... asks, and so does a folder too big to read through.
-  fs.rmSync(path.join(root, "gomod", "link"));
-  fs.symlinkSync(out, path.join(root, "gomod", "pkg", "deep", "inner"), "junction");
-  assert.equal(plan(["test", "./pkg/..."])?.repeatable, false);
-  assert.equal(plan(["test", "./pkg"])?.repeatable, true);
-  fs.rmSync(path.join(root, "gomod", "pkg", "deep", "inner"));
-  assert.equal(plan(["test", "./pkg/..."])?.repeatable, true);
-  const many = path.join(root, "gomod", "many"), list = fs.readdirSync;
-  fs.mkdirSync(many);
-  const file = { isDirectory: () => false, isFile: () => true };
-  t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => dir === many
-    ? Array.from({ length: 20001 }, (_, i) => ({ ...file, name: i + ".txt" })) : list(dir, options));
-  assert.equal(plan(["test", "./..."])?.repeatable, false);
-  assert.equal(plan(["test", "./pkg/..."])?.repeatable, true);
-});
-
-test("A go check reads its packages' folders last, only while it can still repeat, and asks past 500 folders", t => {
-  const { root, tools, context } = fixture(t, { "gomod/go.mod": "", "gomod/pkg/a.go": "", "gomod/many/a.go": "" });
-  placeholder(tools, "go");
-  const plan = (/** @type {string[]} */ args) => commandPlan(context, { program: "go", args, cwd: "gomod" });
-  const list = fs.readdirSync, many = path.join(root, "gomod", "many");
-  let reads = 0, folders = 0;
-  const folder = { isDirectory: () => true, isFile: () => false };
-  // `many` holds `folders` folders, each empty; the rest of the tree is as it is.
-  t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
-    reads++;
-    if (dir === many) return Array.from({ length: folders }, (_, i) => ({ ...folder, name: "p" + i }));
-    return dir.startsWith(many + path.sep) ? [] : list(dir, options);
-  });
-  // A word that already makes the command ask, before or after the pattern, reads nothing: the third recheck measured
-  // a whole tree read for a command that would ask anyway.
-  for (const args of [["test", "-exec", "x", "./..."], ["test", "./...", "-exec", "x"], ["test", "./...", "--", "x"], ["test", "./...", "-v=true"]]) {
-    reads = 0;
-    assert.equal(plan(args)?.repeatable, false, args.join(" "));
-    assert.equal(reads, 0, args.join(" "));
-  }
-  // Nor does a package that asks by its name alone, before or after one that would be read: every package's name is
-  // checked before any folder is read.
-  for (const args of [["test", "./...", "./away/../../.."], ["test", "./...", "fmt"], ["test", "./...", "./pk..."], ["test", "fmt", "./..."],
-    ["test", "./many/...", "./pkg", "example.invalid/x"]]) {
-    reads = 0;
-    assert.equal(plan(args)?.repeatable, false, args.join(" "));
-    assert.equal(reads, 0, args.join(" "));
-  }
-  reads = 0;
-  assert.equal(plan(["test", "./..."])?.repeatable, true);
-  assert.ok(reads > 0);
-  // The walk lists at most 500 folders, the pattern's own among them, and asks at the 501st.
-  folders = 499;
-  assert.equal(plan(["test", "./many/..."])?.repeatable, true);
-  folders = 500;
-  reads = 0;
-  assert.equal(plan(["test", "./many/..."])?.repeatable, false);
-  assert.ok(reads <= 500, String(reads));
-  // A package without "/..." lists its own folder only, however many it holds.
-  folders = 5000;
-  assert.equal(plan(["test", "./many"])?.repeatable, true);
-});
-
-test("A script's own arguments repeat as flags, plain values and saved files; a path outside the working folder or a response file asks", t => {
-  // "@args" is also a saved file, which the script would get as a response file.
-  const { root, tools, context } = fixture(t, { "verify.cjs": "", "data/in.json": "{}", "build.ps1": "", "check.py": "", "@args": "" });
-  for (const name of ["node", "pwsh", "python"]) placeholder(tools, name);
-  const away = path.basename(root) + " outside";
-  const out = path.join(path.dirname(root), away);
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(out, "x.json"), "{}");
-  fs.symlinkSync(out, path.join(root, "linked"), "junction");
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
-  /** @type {[string, string[], string?][]} */
-  const repeats = [
-    ["node", ["verify.cjs", "--fast"]], ["node", ["verify.cjs", "--n=3", "name"]], ["node", ["verify.cjs", "data/in.json"]],
-    ["node", ["verify.cjs", "data"]], ["node", ["../verify.cjs", "in.json"], "data"], ["pwsh", ["-File", "build.ps1", "-Fast"]],
-    ["pwsh", ["-NoProfile", "-File", "build.ps1", "-Name", "x"]], ["python", ["check.py", "-v", "--count=2"]],
-    ["node", ["verify.cjs", "--input=data/in.json"]],
-  ];
-  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + args.join(" "));
-  /** @type {[string, string[], string?][]} */
-  const asks = [
-    ["node", ["verify.cjs", "../" + away + "/x.json"]], ["node", ["verify.cjs", path.join(out, "x.json")]], ["node", ["verify.cjs", "@args"]],
-    ["node", ["verify.cjs", "--config=../" + away + "/x.json"]], ["node", ["verify.cjs", "--config", "../" + away + "/x.json"]],
-    ["node", ["verify.cjs", "linked"]], ["node", ["verify.cjs", "linked/x.json"]], ["node", ["verify.cjs", "data/missing.json"]],
-    ["node", ["verify.cjs", ".."]], ["pwsh", ["-File", "build.ps1", "-Path", "../x"]], ["pwsh", ["-File", "build.ps1", "-Name:x"]],
-    ["python", ["check.py", "C:x"]], ["node", ["verify.cjs", "--input=data/missing.json"]], ["node", ["verify.cjs", "--input=linked/x.json"]],
-    ["node", ["verify.cjs", "--input=@x"]],
-    // "." and ".." are no plain names, and name folders, not saved files.
-    ["node", ["verify.cjs", "."]], ["node", ["../verify.cjs", ".."], "data"],
-  ];
-  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + args.join(" "));
-  const before = plan("node", ["verify.cjs", "data/in.json"]);
-  fs.writeFileSync(path.join(root, "data", "in.json"), "[]");
-  assert.notEqual(plan("node", ["verify.cjs", "data/in.json"])?.stamp, before?.stamp);
-});
-
-test("A script's single-dash word is one letter, which takes no value in the same word; PowerShell's -File parameters keep their names", t => {
-  const { root, tools, context } = fixture(t, { "verify.cjs": "", "script.py": "", "run.sh": "", "build.ps1": "", "cfg": "V1" });
-  for (const name of ["node", "python", "bash", "sh", "pwsh", "powershell"]) placeholder(tools, name);
-  const out = path.join(path.dirname(root), path.basename(root) + " outside");
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  fs.symlinkSync(out, path.join(root, "outlink"), "junction");
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args) => commandPlan(context, { program, args });
-  // The third recheck's lines: a script reads -coutlink as -c with a junction to a folder outside. It reads -ccfg as -c
-  // with the value cfg, a saved file, which is now stamped as every ending of a short flag is (the test of short flags
-  // run together, below).
-  /** @type {[string, string[]][]} */
-  const asks = [
-    ["python", ["script.py", "-coutlink"]], ["node", ["verify.cjs", "-coutlink"]],
-    ["sh", ["run.sh", "-coutlink"]], ["node", ["verify.cjs", "-c=cfg"]],
-    ["python", ["script.py", "-c", "outlink"]], ["node", ["verify.cjs", "-1"]],
-  ];
-  for (const [program, args] of asks) assert.equal(plan(program, args)?.repeatable, false, program + " " + args.join(" "));
-  /** @type {[string, string[]][]} */
-  const repeats = [
-    ["python", ["script.py", "-v"]], ["node", ["verify.cjs", "-c", "cfg"]], ["bash", ["run.sh", "-x", "--mode=fast"]], ["node", ["verify.cjs", "--config=cfg"]],
-    ["pwsh", ["-File", "build.ps1", "-Fast", "-Name", "x"]], ["powershell", ["-NoProfile", "-File", "build.ps1", "-Configuration", "Release"]],
-  ];
-  for (const [program, args] of repeats) assert.equal(plan(program, args)?.repeatable, true, program + " " + args.join(" "));
-  // A plain word that names a saved file is that file, stamped.
-  for (const args of [["verify.cjs", "-c", "cfg"], ["verify.cjs", "cfg"]]) {
-    const before = plan("node", args);
-    fs.writeFileSync(path.join(root, "cfg"), "V2" + args.length);
-    assert.notEqual(plan("node", args)?.stamp, before?.stamp, args.join(" "));
-  }
-});
-
-test("Ordinary test selections repeat: go's name patterns and -cpu list, cargo's test names and name@version, dotnet's filter as written, a script's comma lists and short flags; the nearest shapes still ask", t => {
-  const { root, tools, context } = fixture(t, {
-    "crate/Cargo.toml": "", "app/App.csproj": "", "gomod/go.mod": "", "gomod/pkg/a.go": "",
-    "verify.cjs": "", "check.py": "", "run.sh": "", "build.ps1": "", "cfg": "V1", "-vq": "",
-  });
-  for (const name of ["cargo", "go", "dotnet", "node", "python", "bash", "sh", "pwsh"]) placeholder(tools, name);
-  const out = path.join(path.dirname(root), path.basename(root) + " outside");
-  fs.mkdirSync(out, { recursive: true });
-  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
-  fs.symlinkSync(out, path.join(root, "outlink"), "junction");
-  // A link whose own name is a comma list of plain names that lead nowhere.
-  fs.symlinkSync(out, path.join(root, "x,y"), "junction");
-  const plan = (/** @type {string} */ program, /** @type {string[]} */ args, cwd = "") => commandPlan(context, { program, args, cwd });
-  /** @type {[string, string[], string?][]} */
-  const repeats = [
-    // go test gives -run, -skip and -bench to the test binary as a regular expression over test names, "/" splitting
-    // subtests; -cpu is a list of GOMAXPROCS numbers. go reads no file, setting or option from either.
-    ["go", ["test", "-run", "^TestX$", "./..."], "gomod"], ["go", ["test", "-run", "TestA|TestB", "./..."], "gomod"],
-    ["go", ["test", "-bench", ".", "./..."], "gomod"], ["go", ["test", "-run", "TestX/sub_case", "./pkg"], "gomod"],
-    ["go", ["test", "-run=^(TestA|TestB)$", "-skip", "TestSlow.*", "./..."], "gomod"], ["go", ["test", "-run", "TestX.", "./..."], "gomod"],
-    ["go", ["test", "-bench=Benchmark[AB]+", "-benchtime", "100x", "-benchmem", "./..."], "gomod"],
-    ["go", ["test", "-cpu", "1,2,4", "./..."], "gomod"], ["go", ["test", "-cpu=8", "-count", "3", "-timeout", "30s", "./..."], "gomod"],
-    ["go", ["test", "-run", "^TestX?$"], "gomod"], ["go", ["test", "-run", "Test[A-Z]"], "gomod"],
-    // libtest reads a test name, before "--" (cargo hands it on) or after it, and --skip's value, as a part of test names.
-    ["cargo", ["test", "tests::slow"], "crate"], ["cargo", ["test", "name_filter"], "crate"],
-    ["cargo", ["test", "--lib", "tests::slow", "--", "--nocapture"], "crate"], ["cargo", ["test", "--", "name_filter"], "crate"],
-    ["cargo", ["test", "--", "--skip", "tests::slow"], "crate"], ["cargo", ["test", "--", "--skip=tests::slow", "tests::fast", "mod_a::b::c"], "crate"],
-    // cargo matches name@version against the packages it has resolved, for test, check, build and clippy alike.
-    ["cargo", ["test", "-p", "serde@1.0"], "crate"], ["cargo", ["test", "--package=c@0.1.0"], "crate"],
-    ["cargo", ["test", "-pc@0.1.0-alpha.1+b2"], "crate"], ["cargo", ["check", "-p", "c@1", "--package", "core"], "crate"],
-    ["cargo", ["build", "-p", "demo@1.2.0"], "crate"], ["cargo", ["clippy", "--package=demo@1.2.0"], "crate"],
-    // dotnet test hands MSBuild the whole filter as one property; vstest reads spaces and an outer pair of parentheses.
-    ["dotnet", ["test", "--filter", "Name=A | Name=B"], "app"], ["dotnet", ["test", "--filter", "(Category=Unit)"], "app"],
-    ["dotnet", ["test", "--filter=( Name=A | Name=B ) & Priority=1"], "app"], ["dotnet", ["test", "--filter", "Priority=1&(Name=A|Name=B)"], "app"],
-    ["dotnet", ["test", "--filter", "Name = A"], "app"],
-    // A script's comma list, each name checked as a word of its own.
-    ["node", ["verify.cjs", "--tags=a,b"]], ["python", ["check.py", "--items", "a,b"]], ["pwsh", ["-File", "build.ps1", "-Tags", "a,b"]],
-    ["node", ["verify.cjs", "a,b,c_1.2"]], ["node", ["verify.cjs", "cfg,x"]], ["node", ["verify.cjs", "--tags=a,b,c"]],
-    // A script's short flags run together, or with a value attached: every ending is checked as a plain word.
-    ["python", ["check.py", "-vx"]], ["bash", ["run.sh", "-eu"]], ["node", ["verify.cjs", "-n5"]], ["python", ["check.py", "-vv"]],
-    ["sh", ["run.sh", "-ccfg"]], ["node", ["verify.cjs", "-Vx"]],
-  ];
-  for (const [program, args, cwd] of repeats) assert.equal(plan(program, args, cwd)?.repeatable, true, program + " " + JSON.stringify(args));
-  /** @type {[string, string[], string?][]} */
-  const asks = [
-    // Patterns belong to go test's -run, -skip and -bench only, with nothing else: no space, backslash, colon, "=", comma
-    // or quote, and no leading "-" or "@". -fuzz and -list are no options a remembered check carries.
-    ["go", ["test", "-run", "-exec=x", "./..."], "gomod"], ["go", ["test", "-run", "@x", "./..."], "gomod"],
-    ["go", ["test", "-run", "Test X", "./..."], "gomod"], ["go", ["test", "-run", "TestX\\d", "./..."], "gomod"],
-    ["go", ["test", "-run", "Test:X", "./..."], "gomod"], ["go", ["test", "-run", "TestX/n=1", "./..."], "gomod"],
-    ["go", ["test", "-skip", "TestA,TestB", "./..."], "gomod"], ["go", ["test", "-bench", "'.'", "./..."], "gomod"],
-    ["go", ["build", "-run", "^TestX$", "./..."], "gomod"], ["go", ["vet", "-run", "TestA|TestB", "./..."], "gomod"],
-    ["go", ["test", "-timeout", "^1s$", "./..."], "gomod"], ["go", ["test", "-tags", "a|b", "./..."], "gomod"],
-    ["go", ["test", "-fuzz", "FuzzX", "./pkg"], "gomod"], ["go", ["test", "-run", "TestX", "-fuzz=Fuzz.*", "./pkg"], "gomod"],
-    ["go", ["test", "-list", ".", "./..."], "gomod"],
-    // -cpu's list is numbers and commas, and the comma belongs to -cpu (and -tags) only.
-    ["go", ["test", "-cpu", "1,,2", "./..."], "gomod"], ["go", ["test", "-cpu", ",1", "./..."], "gomod"], ["go", ["test", "-cpu", "1,2,", "./..."], "gomod"],
-    ["go", ["test", "-cpu", "1;2", "./..."], "gomod"], ["go", ["test", "-cpu", "a,b", "./..."], "gomod"], ["go", ["test", "-count", "1,2", "./..."], "gomod"],
-    // One test name before "--", only for cargo test; names joined by "::" alone, never a drive, path, stream or file.
-    ["cargo", ["test", "a", "b"], "crate"], ["cargo", ["test", "C::x"], "crate"], ["cargo", ["test", "--", "a::b"], "crate"], ["cargo", ["test", "tests:slow"], "crate"],
-    ["cargo", ["test", "tests:::slow"], "crate"], ["cargo", ["test", "::slow"], "crate"], ["cargo", ["test", "tests::"], "crate"],
-    ["cargo", ["test", "../x"], "crate"], ["cargo", ["test", "tests/slow"], "crate"], ["cargo", ["test", "@x"], "crate"],
-    ["cargo", ["check", "tests::slow"], "crate"], ["cargo", ["build", "slow"], "crate"], ["cargo", ["clippy", "slow"], "crate"],
-    ["cargo", ["clippy", "--", "slow"], "crate"], ["cargo", ["test", "--", "--skip", "C::x"], "crate"], ["cargo", ["test", "--", "x:y"], "crate"],
-    ["cargo", ["test", "--", "--skip", "a,b"], "crate"], ["cargo", ["test", "--test", "tests::slow"], "crate"],
-    // name@version for -p and --package only, the version starting with a digit; no URL, path or older "name:version".
-    ["cargo", ["test", "-p", "serde@"], "crate"], ["cargo", ["test", "-p", "@1.0"], "crate"], ["cargo", ["test", "-p", "serde@x"], "crate"],
-    ["cargo", ["test", "-p", "serde@1.0@2"], "crate"], ["cargo", ["test", "-p", "serde@1.0/x"], "crate"], ["cargo", ["test", "-p", "serde:1.0"], "crate"],
-    ["cargo", ["test", "-p", "https://example.invalid/x#serde@1.0"], "crate"], ["cargo", ["test", "--bin", "c@1.0"], "crate"],
-    ["cargo", ["test", "--features", "a@1"], "crate"], ["cargo", ["test", "--exclude", "c@1.0", "--workspace"], "crate"],
-    // dotnet's written filter: no space or parenthesis the wrong way round at an end; vstest refuses a leading "!".
-    ["dotnet", ["test", "--filter", "!Category=Slow"], "app"], ["dotnet", ["test", "--filter", "!(Name=A)"], "app"],
-    ["dotnet", ["test", "--filter", " Name=A"], "app"], ["dotnet", ["test", "--filter", "Name=A "], "app"],
-    ["dotnet", ["test", "--filter", ")Name=A("], "app"], ["dotnet", ["test", "--filter", "Name=A | Name:B"], "app"],
-    ["dotnet", ["test", "-c", "(Release)"], "app"], ["dotnet", ["test", "-c", "Release X"], "app"],
-    // A comma list's every name is plain and stays inside; a colon (a stream, a drive, host:port, a time) still asks.
-    ["node", ["verify.cjs", "a,,b"]], ["node", ["verify.cjs", ",a"]], ["node", ["verify.cjs", "a,"]], ["node", ["verify.cjs", "a,.."]],
-    ["node", ["verify.cjs", "a,../x"]], ["node", ["verify.cjs", "a,b c"]], ["node", ["verify.cjs", "a,outlink"]], ["node", ["verify.cjs", "--tags=a,outlink"]],
-    ["pwsh", ["-File", "build.ps1", "-Tags", "a,outlink"]], ["node", ["verify.cjs", "a;b"]], ["node", ["verify.cjs", "localhost:3000"]],
-    ["node", ["verify.cjs", "--host=localhost:3000"]], ["node", ["verify.cjs", "--date=2026-12-19T10:00:00Z"]], ["node", ["verify.cjs", "a,C:x"]],
-    // Short flags: letters and digits only after a letter; an ending that leads outside asks, and so does a word that is
-    // itself the name of something in the run folder.
-    ["node", ["verify.cjs", "-n=5"]], ["node", ["verify.cjs", "-1"]], ["python", ["check.py", "-coutlink"]], ["python", ["check.py", "-voutlink"]],
-    ["node", ["verify.cjs", "-v.x"]], ["node", ["verify.cjs", "-vx-y"]], ["node", ["verify.cjs", "-v_x"]], ["node", ["verify.cjs", "-v@x"]],
-    ["node", ["verify.cjs", "-vq"]], ["bash", ["run.sh", "-e:u"]], ["node", ["verify.cjs", "-1x"]],
-    // A pattern starting with "-", which reads as an option; a comma list that, whole, names a link outside.
-    ["go", ["test", "-run", "-v", "./..."], "gomod"], ["node", ["verify.cjs", "x,y"]], ["node", ["verify.cjs", "--tags=x,y"]],
-  ];
-  for (const [program, args, cwd] of asks) assert.equal(plan(program, args, cwd)?.repeatable, false, program + " " + JSON.stringify(args));
-  // A name in a comma list or a short flag's ending that is a saved file is stamped, so editing it asks again.
-  for (const args of [["verify.cjs", "cfg,x"], ["verify.cjs", "--tags=x,cfg"], ["verify.cjs", "-vcfg"], ["verify.cjs", "-ccfg"]]) {
-    const before = plan("node", args);
-    assert.equal(before?.repeatable, true, args.join(" "));
-    fs.writeFileSync(path.join(root, "cfg"), "V" + Math.random());
-    assert.notEqual(plan("node", args)?.stamp, before?.stamp, args.join(" "));
-  }
-});
-
-test("A short flag's possible ending or a comma list's part that is a file with unsaved edits asks; a word that names one outright still stops", t => {
-  const { context, tools } = fixture(t, { "verify.cjs": "", "build.ps1": "", "cfg": "config", "fg": "text", "api": "text" });
-  for (const name of ["node", "pwsh"]) placeholder(tools, name);
-  const plan = (/** @type {string} */ dirty, /** @type {string} */ program, /** @type {string[]} */ args) => {
-    /** @type {string[]} */
-    const said = [];
-    const result = commandPlan({ ...context, dirty: (/** @type {string} */ file) => path.basename(file) === dirty }, { program, args }, code => said.push(code));
-    return { result, said };
-  };
-  // A script may read -ccfg as -c with cfg, or as -c, -c, -f and -g; fg is one guess at what it reads, as is each part
-  // of a list. Such a guess asks, as 0.9.2 did for all of these, rather than stopping the command.
-  /** @type {[string, string, string[]][]} */
-  const guesses = [
-    ["fg", "node", ["verify.cjs", "-ccfg"]], ["cfg", "node", ["verify.cjs", "-vcfg"]], ["api", "node", ["verify.cjs", "--tags=web,api"]],
-    ["api", "node", ["verify.cjs", "web,api"]], ["api", "pwsh", ["-File", "build.ps1", "-Tags", "web,api"]],
-  ];
-  for (const [dirty, program, args] of guesses) {
-    const { result, said } = plan(dirty, program, args);
-    assert.ok(result, program + " " + args.join(" "));
-    assert.equal(result.repeatable, false, program + " " + args.join(" "));
-    assert.deepEqual(said, []);
-    assert.equal(plan(dirty, program, args).result?.stamp, result.stamp, "the approval card's plan still matches at the start");
-    assert.equal(plan("", program, args).result?.repeatable, true, "saved, it may repeat");
-  }
-  // A word, or a flag's value, that names the unsaved file outright stops the command, as before.
-  for (const [dirty, args] of [["fg", ["verify.cjs", "fg"]], ["api", ["verify.cjs", "--config=api"]], ["cfg", ["verify.cjs", "-c", "cfg"]]]) {
-    const { result, said } = plan(dirty, "node", args);
-    assert.equal(result, null, args.join(" "));
-    assert.deepEqual(said, ["unsaved"]);
-  }
-});
-
-test("Run keeps stamping later pytest targets and their conftest after a target outside the working folder", t => {
-  const { root, tools, context } = fixture(t, { "pytest.ini": "", "tests/test_a.py": "" });
-  placeholder(tools, "python");
-  fs.writeFileSync(path.join(tools, "x.py"), "");
-  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
-  for (const first of ["../outside.py", "linked/x.py"]) {
-    const plan = () => commandPlan(context, { program: "python", args: ["-m", "pytest", first, "tests/test_a.py::test_x"] });
-    for (const name of ["tests/conftest.py", "tests/test_a.py"]) {
-      for (const value of ["first", "other"]) {
-        const before = plan();
-        assert.equal(before?.repeatable, false, first);
-        fs.writeFileSync(path.join(root, name), value);
-        assert.notEqual(plan()?.stamp, before.stamp, first + " then " + name);
-      }
-    }
-  }
-});
-
-test("Run follows manifest links for stamps and disables repeats for outside targets", t => {
-  const { root, tools, context } = fixture(t, { "package.json": "{}", "check.js": "" });
-  placeholder(tools, "node");
-  // Simulate the link dirent even where Windows denies creating file symlinks.
-  const open = fs.opendirSync, real = fs.realpathSync.native;
-  t.mock.method(fs, "opendirSync", (/** @type {string} */ dir) => {
-    const entries = open(dir);
-    return {
-      readSync() {
-        const item = entries.readSync();
-        return item?.name === "package.json" ? { name: item.name, isFile: () => false, isSymbolicLink: () => true } : item;
-      },
-      closeSync: () => entries.closeSync(),
-    };
-  });
-  const plan = () => commandPlan(context, { program: "node", args: ["check.js"] });
-  const before = plan();
-  assert.ok(before?.repeatable);
-  const file = path.join(root, "package.json");
-  fs.writeFileSync(file, "changed");
-  assert.notEqual(plan()?.stamp, before.stamp);
-  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === file ? path.join(tools, "external") : real(p));
-  assert.equal(plan()?.repeatable, false);
-});
-
-test("Run excludes external scripts reached through junctions and tool homes that lead back inside", t => {
-  const { root, tools, context } = fixture(t, { "package.json": "{}" });
-  placeholder(tools, "node");
-  fs.writeFileSync(path.join(tools, "check.js"), "");
-  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
-  context.env.CARGO_HOME = path.join(tools, "alias");
-  fs.symlinkSync(root, context.env.CARGO_HOME, "junction");
-  const plan = commandPlan(context, { program: "node", args: ["linked/check.js"] });
-  assert.equal(plan?.repeatable, false);
-  assert.equal(plan.env.CARGO_HOME, undefined);
-  // A home not made yet is kept, judged by where its nearest existing folder really is.
-  context.env.CARGO_HOME = path.join(tools, "not made", "cargo");
-  context.env.GOPATH = path.join(tools, "alias", "not made");
-  const later = commandPlan(context, { program: "node", args: ["linked/check.js"] });
-  assert.equal(later?.env.CARGO_HOME, context.env.CARGO_HOME);
-  assert.equal(later.env.GOPATH, undefined);
-});
-
-test("Run checks the refused program name after following an alias", t => {
-  const { tools, context } = fixture(t);
-  const alias = placeholder(tools, "alias"), target = placeholder(tools, "sudo");
-  const real = fs.realpathSync.native;
-  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === alias ? target : real(p));
-  /** @type {string[]} */
-  const reasons = [];
-  assert.equal(commandPlan(context, { program: "alias", args: [] }, reason => reasons.push(reason)), null);
-  assert.deepEqual(reasons, ["unsupported"]);
-});
-
-test("A trusted program by name is found on the trusted search path only, never in a project or through a link into one", t => {
-  const { trustedProgram } = require("../src/command-runner.js");
-  const root = folder(t, "solder-trusted-root-"), tools = folder(t, "solder-trusted-tools-"), other = folder(t, "solder-trusted-other-");
-  placeholder(root, "tool");
-  const outside = placeholder(tools, "tool");
-  assert.equal(trustedProgram("tool", [root], envWith(".", root, tools)), outside);
-  assert.equal(trustedProgram("tool", [root], envWith(".", root)), "");
-  assert.equal(trustedProgram("tool", [root, tools], envWith(tools)), "", "a further project's folder is a project too");
-  // A search path folder that is a link into the project leads back inside.
-  fs.symlinkSync(root, path.join(other, "linked"), "junction");
-  assert.equal(trustedProgram("tool", [root], envWith(path.join(other, "linked"))), "");
-  for (const name of ["", "../tool", "con", "cmd", "a b"]) assert.equal(trustedProgram(name, [root], envWith(tools)), "", name);
-  // A refused program by any spelling Windows starts it by, or reached through an alias.
-  placeholder(tools, "cmd");
-  if (win) for (const name of ["CMD", "cmd.exe", "Cmd.EXE"]) assert.equal(trustedProgram(name, [root], envWith(tools)), "", name);
-  const alias = placeholder(tools, "alias"), target = placeholder(tools, "sudo"), real = fs.realpathSync.native;
-  assert.equal(trustedProgram("alias", [root], envWith(tools)), alias);
-  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === alias ? target : real(p));
-  assert.equal(trustedProgram("alias", [root], envWith(tools)), "");
-});
-
-test("Output that isn't UTF-8 keeps its last bytes as a replacement mark and is flagged; split UTF-8 is not", local, async t => {
-  const run = printer(t);
-  // A legacy tool's "café" with no line end: the last byte starts a sequence that never ends.
-  assert.deepEqual(await run(/** @type {any} */ (Buffer.from("caf\xe9", "latin1")), 0), { code: 0, issue: "", excerpt: "caf\ufffd", clipped: false, lossy: true });
-  assert.deepEqual(await run(/** @type {any} */ (Buffer.from("a\xe9b\n", "latin1")), 1), { code: 1, issue: "", excerpt: "a\ufffdb", clipped: false, lossy: true });
-  // A replacement mark the program wrote itself is text, not a loss.
-  assert.deepEqual(await run("already \ufffd here\n", 0), { code: 0, issue: "", excerpt: "already \ufffd here", clipped: false });
-  const { context } = fixture(t, { "split.cjs": 'process.stdout.write(Buffer.from([0x63, 0xc3]));\n'
-    + 'setTimeout(() => process.stderr.write("e\\n"), 30);\nsetTimeout(() => process.stdout.write(Buffer.from([0xa9, 0x0a])), 60);' });
-  const plan = commandPlan(context, { program: "node", args: ["split.cjs"] });
-  assert.ok(plan);
-  assert.deepEqual(await executeCommand(plan, new AbortController().signal), { code: 0, issue: "", excerpt: "ce\n\u00e9", clipped: false });
-});
-
-test("Output at the 2 MiB limit decodes whole, and past it stops without a mark for the cut", local, async t => {
-  const run = printer(t);
-  const limit = 2 * 1024 * 1024;
-  const whole = await run("a".repeat(limit - 2) + "\u00e9", 0);
-  assert.deepEqual([whole.code, whole.issue, whole.lossy, whole.excerpt.endsWith("a\u00e9")], [0, "", undefined, true]);
-  const over = await run("a".repeat(limit - 1) + "\u00e9", 0);
-  assert.deepEqual([over.issue, over.lossy, over.excerpt.includes("\ufffd")], ["limit", undefined, false]);
-});
-
-test("Run still stamps the manifests of a command that can't repeat, so the approval card's plan must still match at the start", t => {
-  const { root, tools, context } = fixture(t, { "package.json": "{}", "crate/Cargo.toml": "" });
-  placeholder(tools, "node");
-  placeholder(tools, "cargo");
-  fs.writeFileSync(path.join(tools, "check.js"), "");
-  fs.symlinkSync(tools, path.join(root, "linked"), "junction");
-  // A named script whose real path leaves the working folder: never repeatable, yet its package.json still counts.
-  const node = () => commandPlan(context, { program: "node", args: ["linked/check.js"] });
-  const before = node();
-  assert.equal(before?.repeatable, false);
-  fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
-  assert.notEqual(node()?.stamp, before.stamp);
-  // A Cargo configuration that is a dangling link makes cargo unrepeatable, and the build script beside it still counts.
-  const cargo = () => commandPlan(context, { program: "cargo", args: ["test"], cwd: "crate" });
-  fs.mkdirSync(path.join(root, "crate", ".cargo"));
-  fs.symlinkSync(path.join(tools, "gone"), path.join(root, "crate", ".cargo", "config.toml"), "junction");
-  const first = cargo();
-  assert.equal(first?.repeatable, false);
-  fs.writeFileSync(path.join(root, "crate", "Cargo.toml"), "[package]\n");
-  assert.notEqual(cargo()?.stamp, first.stamp);
+test("trustedProgram locates executables on PATH outside project folders", t => {
+  const { root, outside } = fixture(t, { "bin/tool.exe": "", "bin/tool": "#!/bin/sh\n" });
+  const ext = win ? ".exe" : "";
+  const good = path.join(outside, "tool" + ext);
+  fs.writeFileSync(good, win ? "" : "#!/bin/sh\n", { mode: 0o755 });
+  const env = { [win ? "Path" : "PATH"]: [path.join(root, "bin"), outside].join(path.delimiter) };
+  assert.equal(trustedProgram("tool", [root], env), good);
+  assert.equal(trustedProgram("tool", [root, outside], env), "");
+  assert.equal(trustedProgram("cmd", [root], env), "");
+  assert.equal(trustedProgram("../tool", [root], env), "");
 });

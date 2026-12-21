@@ -1008,10 +1008,8 @@ class SolderPanel {
   }
 
   /**
-   * Bind one command to this chat, connection, recipient and working folder, never the chat's scratch folder.
-   * `args.cwd` is resolved by the runtime against the chat's working folder and must stay inside it. A remembered
-   * command skips the card only while its own chat is selected, and only when the runtime marks it repeatable.
-   * Everything is checked again under the folder lock, just before the start.
+   * Plan one workspace command for approval and execution.
+   * Every command can be remembered per chat by normalized `(command, resolved cwd)`.
    * @param {any} run @param {any} chat @param {any} args @param {(code:string)=>void} [reportProblem]
    * @returns {{command:string, cwd:string, allowed:boolean, repeatable:boolean,
    *   execute(remember:boolean, signal:AbortSignal, current:()=>boolean, delivery?:{approved:boolean, started:()=>void}):Promise<any>} | null}
@@ -1027,54 +1025,37 @@ class SolderPanel {
       if (!model || s.readOnly || (s.modelAllowed && !s.modelAllowed(model)) || laneOf(model, s) !== "tool") return null;
       if (!workerRoutes.has(run.route)) workerRoutes.set(run.route, crypto.randomUUID());
       const binding = JSON.stringify([this.runEpoch, run.id, model, workerRoutes.get(run.route), tools.location.binding, chat.project || ""]);
-      const dirty = (/** @type {string} */ file) => vscode.workspace.textDocuments.some(d =>
-        d.isDirty && d.uri.scheme === "file" && !path.relative(d.uri.fsPath, file));
-      const folders = [...tools.roots(), tools.scratchRoot()];
-      const plan = commandRunner.commandPlan({ cwd: root, folders, binding, dirty }, args, reportProblem);
-      // Defence in depth: the folder shown and started in is the working folder or one inside it.
-      return plan && typeof plan.cwd === "string" && within(plan.cwd, root) && typeof plan.command === "string"
+      const plan = commandRunner.commandPlan({ cwd: root, binding }, args, reportProblem);
+      return plan && typeof plan.cwd === "string" && within(realPath(plan.cwd), realPath(root)) && typeof plan.command === "string"
         && typeof plan.key === "string" && typeof plan.stamp === "string" ? { plan, root } : null;
     };
     const first = describe();
     if (!first) return null;
-    const { plan, root } = first;
-    const repeatable = plan.repeatable === true;
-    // Background work waits for a card in its own chat, even with a prior exception.
-    const allowed = repeatable && this.runPermissions.allows(run.id, plan) && this.chat?.id === run.id;
-    if (!allowed) this.runPermissions.revoke(run.id, plan);
+    const { plan } = first;
+    const allowed = this.runPermissions.allows(run.id, plan) && this.chat?.id === run.id;
     const notRun = () => ({ failed: true, summary: "Command not run", output: RUN.changed });
-    // The command's own folder, by its name and its real path, so Solder's edits, tests and commands there wait for
-    // it and it for them; sibling folders go on meanwhile. This orders Solder's own operations only: it is no
-    // guarantee about what the process does outside that folder, or after it ends.
     const held = [...new Set([plan.cwd, realPath(plan.cwd)])];
-    return { command: plan.command, cwd: plan.cwd, allowed, repeatable,
+    return { command: plan.command, cwd: plan.cwd, allowed, repeatable: true,
       execute: (remember, signal, current, delivery) => {
-        // A click in this chat authorises this one queued command even if the user subsequently changes chats.
-        // Automatic repeats must still have both a current grant and the selected chat at launch.
         const confirmed = !allowed && delivery?.approved === true && this.chat?.id === run.id;
         const grantVersion = run.commandGrantVersion;
         let started = false;
         return this.pathLock.withPaths(held, async () => {
           await this.store.saving.get(run.id);
-          const again = describe();
-          if (signal.aborted || !current() || (!confirmed && this.chat?.id !== run.id) || this.runningCommands.has(run.id) || !this.store.atKnownRevision(run.id)
-            || !again || again.root !== root || again.plan.key !== plan.key || again.plan.stamp !== plan.stamp
-            || again.plan.command !== plan.command || again.plan.cwd !== plan.cwd || (allowed && !this.runPermissions.allows(run.id, plan))) {
+          if (signal.aborted || !current() || (!confirmed && this.chat?.id !== run.id) || this.runningCommands.has(run.id)
+            || !this.commandsAllowed(run) || (allowed && !this.runPermissions.allows(run.id, plan))) {
             return notRun();
           }
+          try { if (!fs.statSync(plan.cwd).isDirectory()) return notRun(); } catch { return notRun(); }
           const stop = new AbortController();
           this.runningCommands.set(run.id, stop);
-          if (remember && repeatable && grantVersion === run.commandGrantVersion) this.runPermissions.remember(run.id, plan);
-          let ended = false;
+          if (remember && grantVersion === run.commandGrantVersion) this.runPermissions.remember(run.id, plan);
           try {
             delivery?.started();
             started = true;
             const result = await commandRunner.executeCommand(plan, AbortSignal.any([signal, stop.signal]));
-            ended = !result?.issue && typeof result?.code === "number";
             return RUN.report(result);
           } finally {
-            // A stop, time limit, capture problem or a throw never leaves an exception behind for the next request.
-            if (!ended) this.runPermissions.revoke(run.id, plan);
             if (this.runningCommands.get(run.id) === stop) this.runningCommands.delete(run.id);
           }
         }, signal).catch((/** @type {unknown} */ error) => {
@@ -3694,10 +3675,11 @@ class SolderPanel {
         const run = this.targetRun(message);
         const asked = run?.approvals?.find((/** @type {any} */ a) => a.id === message.id);
         if (asked?.name === "run_tests" || asked?.name === "run") {
-          // Answered only from the card in its own chat, on screen. Remember applies only where the card offered it.
+          // Answered only from the card in its own chat, on screen.
           if (message.chatId !== run.id || this.chat?.id !== run.id || !["allow", "decline"].includes(message.decision)) return;
-          const remember = message.remember === true && (asked.name === "run_tests" || asked.repeatable === true);
-          run.engine.decide(message.id, { decision: message.decision, remember });
+          const remember = message.remember === true;
+          const note = asked.name === "run" && typeof message.note === "string" ? message.note : "";
+          run.engine.decide(message.id, { decision: message.decision, remember, ...(asked.name === "run" ? { note } : {}) });
         } else if (asked) run.engine.decide(message.id, { decision: message.decision, note: message.note });
         return;
       }
@@ -5402,7 +5384,8 @@ class SolderPanel {
         const detail = invocation ? (invocation.repeat ? kind + " · remembered command" : kind)
           + "\nWorking folder\n" + invocation.cwd + "\nCommand\n" + invocation.command + "\n\n" : "";
         const text = detail + String(m.content || "");
-        output = m.meta?.name === "delegate" ? text : text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
+        output = (m.meta?.name === "delegate" || m.meta?.name === "run") ? text
+          : text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
         break;
       }
     }
@@ -5457,7 +5440,7 @@ class SolderPanel {
     const run = this.runs.get(chat.id);
     return (run ? run.approvals : []).map((/** @type {any} */ a) => ({ id: a.id, chatId: chat.id, name: String(a.name || ""), label: a.label, reason: a.reason, content: a.name === "write_file" ? String(a.args.content || "").slice(0, 2000) : "",
       ...(a.name === "run_tests" ? { command: a.command, cwd: a.cwd } : {}),
-      ...(a.name === "run" ? { command: String(a.command || ""), cwd: String(a.cwd || ""), repeatable: a.repeatable === true } : {}),
+      ...(a.name === "run" ? { command: String(a.command || ""), cwd: String(a.cwd || ""), repeatable: true } : {}),
       ...(a.name === "edit_file" ? { removed: String(a.args.old_text ?? "").slice(0, 1200), added: String(a.args.new_text ?? "").slice(0, 1200),
         cut: String(a.args.old_text ?? "").length > 1200 || String(a.args.new_text ?? "").length > 1200 } : {}),
       diff: a.name === "edit_file" || a.name === "write_file" }));
