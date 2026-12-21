@@ -1151,7 +1151,7 @@ function memoryControls(ui) {
 test("profile preferences travel to a new project, yield to written and local rules, and retire from existing sessions", async t => {
   const { panel, scope, memory, settings, ask, fresh, project } = await memorySetup(t);
   const pick = memoryControls(panel.knowledge);
-  const shell = "Across my work I use Windows PowerShell 5.1.";
+  const shell = "I'm on Windows PowerShell 5.1.";
   const query = "Which PowerShell version should run the utility?";
   await ask(shell, "Personal|powershell");
   fresh(project);
@@ -1170,9 +1170,11 @@ test("profile preferences travel to a new project, yield to written and local ru
   await ask("Use PowerShell 7.4 in this utility.", "Decision|shell-runtime|This tool needs PowerShell 7.4.");
   await ask("We use LDAP for slow connections.", "Decision|ldap-queries|Use LDAP for slow connections.");
   fresh();
-  const here = await ask("Which PowerShell version?");
-  assert.match(here, /needs PowerShell 7\.4/);
-  assert.doesNotMatch(here, /PowerShell 5\.1/);
+  for (const text of ["Which PowerShell version?", "Which Windows PowerShell version?"]) {
+    const here = await ask(text);
+    assert.match(here, /needs PowerShell 7\.4/);
+    assert.doesNotMatch(here, /PowerShell 5\.1/);
+  }
   const combined = await ask("Check the utility PowerShell runtime, LDAP queries, UI layout and short replies.");
   assert.equal((combined.match(/\\"kind\\":\\"(?:Preference|Decision)\\"/g) || []).length, 3);
   assert.equal(memory.read(scope).facts.length, 2);
@@ -1190,9 +1192,11 @@ test("profile preferences travel to a new project, yield to written and local ru
   endpoint = base;
   const normal = panel.promptContext;
   panel.promptContext = () => ({ workspace: "synthetic", rules: "About Me: use PowerShell 7.3." });
-  const written = await ask(query);
-  assert.match(written, /PowerShell 7\.3/);
-  assert.doesNotMatch(written, /PowerShell 5\.1/);
+  for (const text of ["Which PowerShell version?", "Which Windows PowerShell version?"]) {
+    const written = await ask(text);
+    assert.match(written, /PowerShell 7\.3/);
+    assert.doesNotMatch(written, /PowerShell 5\.1/);
+  }
   panel.promptContext = normal;
   settings.assistModels = ["model-a"];
   Object.assign(settings, { assistSessionBlock: "session" });
@@ -1221,6 +1225,42 @@ test("profile preferences travel to a new project, yield to written and local ru
   fresh();
   assert.doesNotMatch(await ask("Which UI layout?"), /compact interfaces/);
   assert.match(await ask("Which PowerShell runtime?"), /needs PowerShell 7\.4/);
+});
+
+test("subsystem mentions preserve decisions, file findings and the specific personal subject", async t => {
+  const { panel, memory, scope, ask, fresh, project } = await memorySetup(t);
+  await memoryControls(panel.knowledge)(true, "toggle", "Enable");
+  await ask("I’m limited to Windows PowerShell 5.1.", "Personal|powershell");
+  await ask("Across my work I prefer 2 spaces for indentation.", "Personal|indentation");
+  await ask("Across my work I prefer explicit types in TypeScript.", "Personal|typescript");
+  await ask("I prefer tabs in Acme.", "Personal|tabs");
+  await ask("Use Windows CRLF line endings for batch scripts.", "Decision|windows-crlf|Use Windows CRLF line endings for batch scripts.");
+  await ask("Use LDAP for Active Directory queries.", "Decision|directory-queries|Use LDAP for Active Directory queries.");
+  const file = path.join(scope.folder, "preview.ps1");
+  fs.writeFileSync(file, "# preview");
+  const state = memory.read(scope);
+  state.facts.push({ topic: "preview-helper", kind: "Finding", text: "The preview helper uses a deferred queue.",
+    updated: Date.now(), source: snapshot(scope, file, 1) });
+  memory.write(scope, state);
+  const mention = "This Windows repository contains Active Directory scripts and a preview helper.";
+  for (const context of [{ instructions: [{ path: "AGENTS.md", text: mention }] }, { rules: mention }]) {
+    panel.promptContext = () => ({ workspace: "synthetic", ...context });
+    fresh();
+    const facts = await ask("Check Active Directory queries and the preview helper.");
+    assert.match(facts, /Use LDAP for Active Directory/);
+    assert.match(facts, /preview helper uses a deferred queue/);
+    for (const question of ["Which PowerShell version?", "Which Windows PowerShell version?"]) {
+      const wire = await ask(question);
+      assert.match(wire, /limited to Windows PowerShell 5\.1/);
+      assert.doesNotMatch(wire, /Windows CRLF/);
+    }
+  }
+  fresh(project);
+  const wire = await ask("Which Windows PowerShell version, indentation and TypeScript types? Are tabs allowed?");
+  assert.match(wire, /limited to Windows PowerShell 5\.1/);
+  assert.match(wire, /2 spaces for indentation/);
+  assert.match(wire, /explicit types in TypeScript/);
+  assert.doesNotMatch(await ask("Which tabs should I prefer?"), /tabs in Acme/);
 });
 
 test("one scoped review can recover and correct personal preferences only with separate consent", async t => {
@@ -1258,19 +1298,22 @@ test("one scoped review can recover and correct personal preferences only with s
   await ask("Unrelated task.");
   await ask("Unrelated task.");
   await pick(true, ...approve);
-  await ask("I prefer compact interfaces. Can you adjust this layout?");
-  await ask("We use LDAP in our utility.");
+  await ask("I prefer compact interfaces. Keep it to this project.", "Personal|interface");
+  await ask("I prefer slim menus. That is for this repo. Can you check the layout?");
   assert.equal(memory.pending, undefined);
+  await ask("I prefer dark themes. Don't use this elsewhere.");
+  await ask("I prefer roomy interfaces. Can you adjust this layout?");
+  await ask("We use LDAP in our utility.");
   answer = "PERSONAL 2 interface";
-  await cycle(3);
+  await cycle(0);
   assert.equal(reviews.length, 2);
-  assert.match(reviews[1], /compact interfaces/);
-  assert.doesNotMatch(reviews[1], /short answers|adjust this layout/);
+  assert.match(reviews[1], /roomy interfaces/);
+  assert.doesNotMatch(reviews[1], /short answers|adjust this layout|compact interfaces|slim menus|dark themes/);
   fresh(project);
   const question = "Which UI layout should we use?";
   const recalled = await ask(question);
-  assert.match(recalled, /compact interfaces/);
-  assert.doesNotMatch(recalled, /LDAP/);
+  assert.match(recalled, /roomy interfaces/);
+  assert.doesNotMatch(recalled, /LDAP|compact interfaces/);
   await ask("I prefer spacious interfaces.");
   await ask("We use a local asset pipeline.");
   answer = "PERSONAL 1 interface";
@@ -1280,7 +1323,7 @@ test("one scoped review can recover and correct personal preferences only with s
   fresh(project);
   const corrected = await ask(question);
   assert.match(corrected, /spacious interfaces/);
-  assert.doesNotMatch(corrected, /compact interfaces/);
+  assert.doesNotMatch(corrected, /roomy interfaces/);
   panel.models = [];
   await ask("I prefer minimal interfaces.");
   await cycle(3);

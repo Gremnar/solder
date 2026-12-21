@@ -63,25 +63,39 @@ function candidate(question) {
   if (typeof question !== "string" || issue(question) || NO_SAVE.test(question) ||
       /[{}|]|\x60{3}|\b(?:private|confidential|sensitive|credential|token|pin)\b/i.test(question)) return "";
   const sentence = question.split(/(?<=[.!])\s+/, 1)[0];
-  if (sentence.length > 240 || sentence.includes("?") || UNCERTAIN.test(sentence) || (terms(sentence).size < 2 && !/^i (?:use|need|require) /i.test(sentence))) return "";
-  return /\b(?:uses?|always|never|decided|decision|chose[n]?|standard(?:ize)?|prefers?|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead of|must)\b/i.test(sentence) || preference(sentence)
+  if (sentence.length > 240 || sentence.includes("?") || UNCERTAIN.test(sentence)) return "";
+  if (preference(sentence)) {
+    // Never detach a preference from a later scope restriction. A project
+    // proposal can still stay local, but no reviewer gets the stripped sentence.
+    const rest = question.slice(sentence.length).trim();
+    if (/\b(?:(?:only|just|solely)\s+(?:in|for|on|here|within|this)|local to|specific to|doesn['’]t apply|not (?:elsewhere|globally))\b/i.test(question) ||
+        /\b(?:locally|elsewhere|anywhere else|outside|global(?:ly)?|generali[sz]e|(?:keep|limit|restrict|confine) (?:it|this|that) (?:to|in|within|for))\b/i.test(rest)) return "";
+    const scope = /\b(?:here|local|projects?|repos?|repositor(?:y|ies)|workspaces?|folders?|codebases?|app|tool|utility|temporary|this time)\b/i;
+    const limit = /\b(?:keep|limit(?:ed)?|restrict(?:ed)?|confine[ds]?|only|just|alone|solely|specific|other|not|never|don['’]t)\b/i;
+    for (const part of rest.split(/(?<=[.!?])\s+/)) {
+      if (scope.test(part) && (!part.endsWith("?") || limit.test(part))) return "";
+    }
+    return sentence;
+  }
+  if (terms(sentence).size < 2 && !/^i (?:use|need|require) /i.test(sentence)) return "";
+  return /\b(?:uses?|always|never|decided|decision|chose[n]?|standard(?:ize)?|prefers?|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead of|must)\b/i.test(sentence)
     ? sentence : "";
 }
 
 // Personal memory is extractive. A model can select a screened statement,
 // never send its own prose, file evidence or a project-specific slug elsewhere.
-const LOCAL = /[\\/:;]|[a-z0-9_]\.[a-z_]|(?:^|\s)[.~]\w|\b(?:here|this|these|that|those|our|we|except|unless|when|because|but|while|if|repo(?:sitory)?|workspace|folder|utility|module|package|service|server|client|app|application|architecture|schema|database|path|bug|issue|error|fix|troubleshoot|file|script|project)\b/i;
+const LOCAL = /[\\/:;]|[a-z0-9_]\.[a-z_]|(?:^|\s)[.~]\w|\b(?:here|this|these|that|those|our|we|local|locally|except|unless|when|because|but|while|if|repo(?:sitory)?|workspace|folder|utility|module|package|service|server|client|app|application|architecture|schema|database|path|bug|issue|error|fix|troubleshoot|file|script|project)\b/i;
 
 /** @param {string} text Screened first sentence of the current typed message. */
 function preference(text) {
   const general = /\b(?:across (?:all (?:of )?)?(?:my )?|(?:in|for|on) (?:all (?:of )?(?:my )?|every ))(?:work|projects?|repos?|workspaces?)\b/i;
   const body = text.replace(general, "").replace(/^[ ,]+|[ ,.!\s]+$/g, "");
-  const rest = body.replace(/^i (?:work in|develop in|am on|am limited to) /i, "I use ");
-  if (!rest || LOCAL.test(rest) || /\b(?:in|on|for|at|with|under|using|from)\s+/i.test(rest)) return false;
+  const rest = body.replace(/^i(?: (?:work in|develop in|am on|am limited to)|['’]m (?:on|limited to))\s+/i, "I use ");
+  if (!rest || LOCAL.test(rest)) return false;
+  if (general.test(text)) return /^(?:i |my |always |never |use |prefer )/i.test(rest);
+  // Without explicit general scope, a preposition may introduce a local name.
+  if (/\b(?:in|on|for|at|with|under|using|from)\s+/i.test(rest)) return false;
   const environment = /^i (?:now )?(?:only )?(?:use|have|need|run) (?:windows|powershell|linux|macos)\b/i.test(rest);
-  // Without an explicit cross-project cue, require an environment statement
-  // or an unqualified personal preference in a reusable domain.
-  if (general.test(text)) return /^(?:i |my |always |never |use |prefer )/i.test(body);
   return environment || /^(?:i (?:now )?(?:always|never|prefer|like)|my (?:default|preference))\b/i.test(body)
     && /\b(?:powershell|windows|terminals?|shell|editor|uis?|interfaces?|layouts?|menus?|themes?|fonts?|responses?|answers?|replies|explanations?|indentation|spaces|tabs|comments?|examples?|tests?|diffs?|commits?|formatting|naming|types?|tools?)\b/i.test(body);
 }
@@ -190,12 +204,16 @@ class ProjectMemory {
       try { return on && !p.settings().readOnly && this.route(p.chat).endpoint === state.endpoint; }
       catch { return false; } // Keep Off, inspect and Forget available.
     };
+    const pausedByProject = personal && !local.exclude && local.reviewModel && local.reviewModel !== state.reviewModel &&
+      local.endpoint === state.endpoint && canSetup();
     const row = await win.showQuickPick([
       { label: (on ? "Turn off " : "Turn on ") + (personal ? "personal memory" : "project memory") + (on ? "" : "…"), action: "toggle",
         detail: on ? "Keep entries. Stop learning, recall and review at this level." :
           personal ? "Use preferences across trusted projects and folders in this profile." : "Share relevant memories with this folder's coding model." },
       ...(state.reviewModel || canSetup() ? [{ label: state.reviewModel ? "Turn off Assist review" : "Set up unbilled Assist review…", action: "review",
-        detail: state.reviewModel ? "Confirmed model · " + state.reviewModel : "Optional review of recent user decisions and memories every five turns" }] : []),
+        detail: state.reviewModel ? "Confirmed model · " + state.reviewModel +
+          (pausedByProject ? " · Paused here because project review uses " + local.reviewModel : "") :
+          "Optional review of recent user decisions and memories every five turns" }] : []),
       { label: "How automatic memory works", action: "help" },
       ...(personal && on ? [{ label: local.exclude ? "Allow personal memory here" : "Pause personal memory here",
         action: "pause", detail: scope.root }] : []),
@@ -440,14 +458,17 @@ class MemoryTurn {
     this.recipient = recipient;
     this.client = owner.panel.client();
     this.words = terms(question.slice(0, 4000));
+    // Windows can qualify PowerShell. Keep both for multi-word matches,
+    // but don't let the platform alone recall a rule or override the version.
+    const lookup = new Set(this.words);
+    if (lookup.has("powershell")) lookup.delete("windows");
     this.project = project;
     this.profile = profile;
     this.reviewProject = project && !!state.reviewModel;
     this.reviewer = this.reviewProject ? state.reviewModel : profile?.reviewModel || "";
     this.reviewPersonal = !!this.reviewer && profile?.reviewModel === this.reviewer;
     const text = profile || this.reviewer ? candidate(question) : "";
-    const personal = !!profile && !!text && preference(text) &&
-      !/\b(?:(?:only|just) (?:in|for|on)|local to|specific to|doesn['’]t apply|not (?:elsewhere|globally))\b/i.test(question);
+    const personal = !!profile && !!text && preference(text);
     this.optOut = NO_SAVE.test(question);
     this.learning = this.optOut ? "" : [project && TEXTS.learn, personal && TEXTS.learnPersonal].filter(Boolean).join("\n");
     /** @type {Candidate|null} */
@@ -462,17 +483,17 @@ class MemoryTurn {
     const recent = run.chat.messages.slice(-6).filter((/** @type {any} */ m) => m.role === "assistant")
       .map((/** @type {any} */ m) => m.content.slice(-4000)).join("\n");
     const preferences = (profile?.facts || []).map(fact => {
-      const hits = [...subjects(fact.text)].filter(t => this.words.has(t));
-      return { fact, score: hits.length >= 2 || hits.some(t => t.length >= 4) ? hits.length : 0 };
-    }).filter(m => m.score).sort((a, b) => b.score - a.score).map(m => m.fact);
-    const shared = subjects(preferences.map(f => f.text).join(" "));
+      const hits = [...subjects(fact.text)].filter(t => lookup.has(t));
+      return { fact, hits, score: hits.length >= 2 || hits.some(t => t.length >= 4) ? hits.length : 0 };
+    }).filter(m => m.score).sort((a, b) => b.score - a.score);
+    const shared = new Set(preferences.flatMap(m => m.hits));
     this.relevant = (project ? state.facts : []).map(fact => {
       const hits = overlap(this.words, fact.topic + " " + fact.text);
-      const score = hits.length >= 2 || hits.some(t => (t.length >= 5 && fact.topic.split("-").includes(t)) ||
-        (fact.kind === "Decision" && shared.has(t))) ? hits.length : 0;
-      return { fact, score };
+      const named = hits.some(t => lookup.has(t) && t.length >= 5 && fact.topic.split("-").includes(t));
+      const exception = fact.kind === "Decision" && hits.some(t => shared.has(t));
+      return { fact, score: hits.length >= 2 || named || exception ? hits.length : 0 };
     }).filter(m => m.score).sort((a, b) => b.score - a.score).slice(0, 5).map(m => m.fact);
-    this.matches = this.select([...this.relevant, ...preferences], question, recent);
+    this.matches = this.select(preferences, question, recent);
     this.label = this.matches.length ? "Memory matches: " + this.matches.map(f =>
       (this.isPersonal(f) ? "personal · " : "project · ") + f.topic).join(", ") :
       project && profile ? "Project and personal memory on" : project ? "Project memory on" : "Personal memory on";
@@ -497,25 +518,27 @@ class MemoryTurn {
     return [...(this.reviewProject ? this.state.facts : []), ...(this.reviewPersonal && this.profile ? this.profile.facts : [])];
   }
 
-  /** Project matches win. Keep the written instructions in their existing
-   * prompt positions and suppress competing observations on the same subject.
-   * @param {Fact[]} ranked @param {string} question @param {string} recent */
-  select(ranked, question, recent) {
+  /** Written instructions retain priority in the prompt. A mention in them
+   * can displace a preference on the queried subject, never a project fact.
+   * @param {{fact:Fact,hits:string[]}[]} preferences @param {string} question @param {string} recent */
+  select(preferences, question, recent) {
+    const ranked = [...this.relevant];
+    if (preferences.length) {
+      const chat = this.run.chat;
+      const explicit = this.owner.panel.promptContext({ ...chat, agentsSeen: [...(chat.agentsSeen || [])] }, true);
+      const rules = subjects([explicit.rules, ...(explicit.instructions || []).map(i => i.text)].join("\n"));
+      const decisions = this.relevant.filter(m => m.kind === "Decision");
+      const local = terms(decisions.map(m => m.topic + " " + m.text).join(" "));
+      for (const { fact, hits } of preferences) {
+        if (!hits.some(t => rules.has(t) || local.has(t)) && !decisions.some(m => m.topic === fact.topic)) ranked.push(fact);
+      }
+    }
     /** @type {Fact[]} */
     const matches = [];
-    if (!ranked.length) return matches;
-    const chat = this.run.chat;
-    const explicit = this.owner.panel.promptContext({ ...chat, agentsSeen: [...(chat.agentsSeen || [])] }, true);
-    const rules = subjects([explicit.rules, ...(explicit.instructions || []).map(i => i.text)].join("\n"));
     const seen = (question + "\n" + recent).toLowerCase();
     for (const f of ranked) {
-      const personal = this.isPersonal(f);
-      const shared = [...subjects(f.text)].filter(w => rules.has(w));
-      if (seen.includes(f.text.toLowerCase()) || shared.length >= 2 || shared.some(w => personal || this.words.has(w)) ||
-          overlap(rules, f.topic).length || !this.fresh(f)) continue;
+      if (seen.includes(f.text.toLowerCase()) || !this.fresh(f)) continue;
       if (matches.some(m => m.topic === f.topic || m.text.toLowerCase() === f.text.toLowerCase())) continue;
-      if (personal && this.project && this.state.facts.some(m => m.kind === "Decision" &&
-          (m.topic === f.topic || overlap(subjects(f.text), m.text).length))) continue;
       matches.push(f);
       if (matches.length === 3) break;
     }
