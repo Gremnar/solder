@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.2 (2026-12-21)
+
+- **Mapped drives with DFS/SMB reparse points and native realpath fallbacks in `run`.** Trusts the workspace and chat working folder directly instead of running network-link checks against ancestor segments, and falls back cleanly when Windows SMB/DFS/offline-files drivers throw from native realpath or return kernel/volume prefixes (`\Device\Mup\...`, `\\?\Volume{...}\...`), while still rejecting external UNC paths and unreadable or external-network child symlinks before touching `statSync`.
+- **Repeated chat-subfolder `cwd` handling and clearer folder errors.** When a chat works inside a workspace subfolder, `run` now resolves a repeated workspace-relative `cwd` prefix cleanly to that subfolder (or a directory inside it) instead of doubling the path, and folder errors include the specific path and reason (without exposing external symlink destinations).
+
 ## 0.11.1 (2026-12-21)
 
 - **Mapped network drives & UNC workspaces in `run`.** Fixed `run` working-directory validation so workspaces opened on Windows mapped network drives (such as `U:\...`) and direct UNC paths (`\\server\share\...`) work as expected. Mapped-drive workspaces launch commands with the mapped drive letter rather than the resolved UNC path so `.cmd`/`.bat` shims (`npm`, `yarn`, `tsc`, etc.) run cleanly, while external network paths and network-pointing symlinks or junctions are still rejected before touching the filesystem.
