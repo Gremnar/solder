@@ -1031,10 +1031,12 @@ class SolderPanel {
     };
     const first = describe();
     if (!first) return null;
-    const { plan } = first;
+    const { plan, root } = first;
     const allowed = this.runPermissions.allows(run.id, plan) && this.chat?.id === run.id;
     const notRun = () => ({ failed: true, summary: "Command not run", output: RUN.changed });
-    const held = [...new Set([plan.cwd, realPath(plan.cwd)])];
+    const expectedRoot = plan.realRoot || realPath(root);
+    const expectedCwd = plan.realCwd || realPath(plan.cwd);
+    const held = [...new Set([plan.cwd, expectedCwd])];
     return { command: plan.command, cwd: plan.cwd, allowed, repeatable: true,
       execute: (remember, signal, current, delivery) => {
         const confirmed = !allowed && delivery?.approved === true && this.chat?.id === run.id;
@@ -1046,14 +1048,19 @@ class SolderPanel {
             || !this.commandsAllowed(run) || (allowed && !this.runPermissions.allows(run.id, plan))) {
             return notRun();
           }
-          try { if (!fs.statSync(plan.cwd).isDirectory()) return notRun(); } catch { return notRun(); }
+          // Re-resolve cwd under the folder lock so a swapped junction cannot redirect launch outside or elsewhere.
+          const liveRoot = tools.base();
+          const rechecked = liveRoot ? commandRunner.resolveWorkspaceCwd(liveRoot, typeof args.cwd === "string" ? args.cwd : "") : null;
+          if (!rechecked || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
+            return notRun();
+          }
           const stop = new AbortController();
           this.runningCommands.set(run.id, stop);
           if (remember && grantVersion === run.commandGrantVersion) this.runPermissions.remember(run.id, plan);
           try {
             delivery?.started();
             started = true;
-            const result = await commandRunner.executeCommand(plan, AbortSignal.any([signal, stop.signal]));
+            const result = await commandRunner.executeCommand({ ...plan, cwd: rechecked.realCwd }, AbortSignal.any([signal, stop.signal]));
             return RUN.report(result);
           } finally {
             if (this.runningCommands.get(run.id) === stop) this.runningCommands.delete(run.id);
@@ -5626,7 +5633,14 @@ class SolderPanel {
           if (call.function.name === "plan") continue; // from before plans were taken out: not shown
           let meta = callMetaCache.get(call);
           if (!meta) {
-            const args = parseArguments(call.function.name, call.function.arguments, false).args;
+            let args = parseArguments(call.function.name, call.function.arguments, false).args;
+            // Preserve readable command labels for pre-0.11.0 saved chats ({ program, args, cwd }) without relaxing live validation.
+            if (call.function.name === "run" && !args.command) {
+              try {
+                const legacy = JSON.parse(call.function.arguments);
+                if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) args = legacy;
+              } catch { /* keep empty args */ }
+            }
             meta = { label: labelOf(call.function.name, args), path: args.path || "" };
             callMetaCache.set(call, meta);
           }
@@ -5642,6 +5656,7 @@ class SolderPanel {
         const subChanges = Array.isArray(meta.changes) ? meta.changes : null;
         const subRemaining = subChanges ? subChanges.filter((/** @type {any} */ c) => c?.path && !c.undone).length : 0;
         if (meta.testStep) step.id = meta.testStep;
+        if (step.name === "run" && step.label === "Run" && typeof meta.label === "string" && meta.label.trim()) step.label = meta.label;
         const summary = meta.testStep ? step.label + " · " + String(meta.summary || "") : meta.summary;
         Object.assign(step, { at: index, pending: false, summary, failed: !!meta.failed,
           hasOutput: !!message.content,

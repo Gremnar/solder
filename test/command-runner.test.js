@@ -199,3 +199,58 @@ test("trustedProgram locates executables on PATH outside project folders", t => 
   assert.equal(trustedProgram("cmd", [root], env), "");
   assert.equal(trustedProgram("../tool", [root], env), "");
 });
+
+test("resolveWorkspaceCwd rejects UNC paths and network-pointing links before statSync or realpathSync", t => {
+  const { root } = fixture(t, { "sub/a.txt": "ok\n" });
+  const link = path.join(root, "netlink");
+  fs.symlinkSync(path.join(root, "sub"), link, win ? "junction" : "dir");
+  const realStat = fs.statSync, realRealpath = fs.realpathSync.native, realReadlink = fs.readlinkSync;
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)) && !String(p).includes("netlink"), "must not stat network path: " + p);
+    return realStat(p, opts);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)) && !String(p).includes("netlink"), "must not realpath network path: " + p);
+    return realRealpath(p);
+  });
+  t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) =>
+    path.resolve(String(p)).toLowerCase() === link.toLowerCase() ? "\\\\unreachable-host\\share\\dir" : realReadlink(p));
+
+  for (const bad of ["\\\\unreachable-host\\share", "//unreachable-host/share", "\\\\?\\UNC\\unreachable-host\\share", "netlink"]) {
+    const problems = /** @type {string[]} */ ([]);
+    assert.equal(commandPlan({ cwd: root, binding: "b" }, { command: "echo hi", cwd: bad }, c => problems.push(c)), null, bad);
+    assert.deepEqual(problems, ["folder"], bad);
+  }
+});
+
+test("Stop while a detached background child holds stdout open after shell exit flags detached=true", async t => {
+  const { root } = fixture(t, {
+    "spawn-detached.cjs": [
+      'const { spawn } = require("node:child_process");',
+      'const os = require("node:os");',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const child = spawn(process.execPath, ["-e", "console.log(\'bg-ready\'); setTimeout(() => {}, 10000);"], { cwd: os.tmpdir(), detached: true, stdio: ["ignore", 1, 2], windowsHide: true });',
+      'fs.writeFileSync(path.join(__dirname, "bg.pid"), String(child.pid));',
+      'child.unref();',
+      'process.exit(0);',
+    ].join("\n"),
+  });
+  t.after(() => {
+    try {
+      const pid = Number(fs.readFileSync(path.join(root, "bg.pid"), "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid);
+    } catch {}
+  });
+  const cmd = win ? `& '${nodeExe}' spawn-detached.cjs` : `"${nodeExe}" spawn-detached.cjs`;
+  const plan = commandPlan({ cwd: root, binding: "b" }, { command: cmd });
+  assert.ok(plan);
+  const controller = new AbortController();
+  const pending = executeCommand(plan, controller.signal, 15_000);
+  // Wait long enough for the shell to exit while the detached child still holds stdout open, then abort.
+  setTimeout(() => controller.abort(), 900);
+  const result = await pending;
+  assert.equal(result.code, null);
+  assert.equal(result.issue, "stopped");
+  assert.equal(result.detached, true);
+});

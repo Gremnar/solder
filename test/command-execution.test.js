@@ -103,7 +103,7 @@ test("run tool schema and system guidance are concise and PowerShell-aware witho
   }
   for (const tests of [false, true]) {
     const fn = RUN.tool(tests).function;
-    assert.ok(fn.description.length < 360);
+    assert.ok(fn.description.length < 400);
     assert.equal(fn.parameters.additionalProperties, false);
     assert.deepEqual(fn.parameters.required, ["command"]);
     assert.deepEqual(Object.keys(fn.parameters.properties), ["command", "cwd", "timeout_seconds"]);
@@ -228,4 +228,62 @@ test("RUN.report, pinnedPrefixOf, parseArguments, and legacy labelOf work as exp
   assert.equal(labelOf("run", { command: "npm test", cwd: "pkg" }), "Run npm test · in pkg");
   assert.equal(labelOf("run", { program: "python", args: ["verify.py"], cwd: "tools" }), "Run python verify.py · in tools");
   assert.equal(labelOf("run", {}), "Run");
+  assert.match(RUN.report({ code: null, issue: "stopped", excerpt: "", clipped: false, detached: true }).output,
+    /detached background process may still be running/);
+});
+
+test("Mixed batch clears read-dedup cache after run executes so later reads return fresh content", async () => {
+  let reads = 0;
+  const f = fixture({
+    calls: [[
+      { name: "read_file", arguments: JSON.stringify({ path: "a.txt" }), id: "r1" },
+      { name: "run", arguments: JSON.stringify({ command: "echo updated > a.txt" }), id: "cmd1" },
+      { name: "read_file", arguments: JSON.stringify({ path: "a.txt" }), id: "r2" },
+    ], []],
+    answer: { decision: "allow" },
+  });
+  f.engine.host.runTool = async () => ({ output: `v${++reads}`, summary: `Read v${reads}` });
+  await f.engine.ask(f.chat, "Read, modify, re-read");
+  const steps = f.steps();
+  assert.equal(reads, 2, "second read_file in same batch was not deduplicated against pre-run read");
+  assert.equal(steps[0].content, "v1");
+  assert.equal(steps[2].content, "v2");
+});
+
+test("Multiple run calls in one reply respect batch budget while keeping exit status and never asking to re-run", async () => {
+  const big = "x".repeat(20_000);
+  const many = Array.from({ length: 12 }, (_, i) => ({ name: "run", arguments: JSON.stringify({ command: `echo ${i}` }), id: `c${i}` }));
+  const f = fixture({
+    settings: { cacheDiscount: "off" },
+    remembered: true,
+    calls: [many, []],
+    execute: () => RUN.report({ code: 0, issue: "", excerpt: big, clipped: false }),
+  });
+  await f.engine.ask(f.chat, "Run twelve checks");
+  const steps = f.steps();
+  assert.equal(steps.length, 12);
+  const totalChars = steps.reduce((sum, m) => sum + m.content.length, 0);
+  assert.ok(totalChars < 130_000, `batch output stayed budgeted (${totalChars} chars)`);
+  assert.ok(steps[0].content.length > 20_000, "first run kept full 20k output");
+  for (const step of steps) {
+    assert.match(step.content, /^Command · exit 0/);
+    assert.doesNotMatch(step.content, /Call it again|run it again/i);
+  }
+  assert.ok(steps.some(s => /truncated to fit reply batch budget; command already executed/.test(s.content)));
+});
+
+test("Steering while a run approval card is open skips remaining edits and runs in the same mixed batch", async () => {
+  const f = fixture({
+    calls: [[runCall, editCall, { name: "run", arguments: JSON.stringify({ command: "npm run lint" }), id: "r2" }], []],
+    noAnswer: true,
+    asked: (/** @type {any} */ _s, /** @type {Engine} */ engine) => engine.steer("Stop and check README first."),
+  });
+  await f.engine.ask(f.chat, "Run and edit");
+  assert.equal(f.launches.length, 0, "neither run nor trailing edit_file executed after steer");
+  const steps = f.steps();
+  assert.equal(steps.length, 3);
+  assert.ok(steps[0].content.startsWith(RUN.steered));
+  assert.ok(steps[1].content.startsWith(RUN.skippedAfterSteer));
+  assert.ok(steps[2].content.startsWith(RUN.skippedAfterSteer));
+  assert.match(steps[2].content, /Stop and check README first/);
 });

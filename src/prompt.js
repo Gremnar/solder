@@ -180,7 +180,7 @@ const TESTS = {
   separate: "Tests did not run. Request run_tests by itself in a separate reply after edits.",
   changed: "Tests did not run. Check for unsaved or missing tests, another run, or a change of permission, chat or working folder.",
   steered: "Tests did not run because the user sent a message. Follow it before deciding whether to request tests again.",
-  declined: "The user declined. Tests did not run. Do not request further runs on this task.",
+  declined: "The user declined. Tests did not run. Do not request further run_tests runs on this task.",
   stopped: "Test run stopped. Results are incomplete.",
   timeout: "Test run exceeded 60 seconds. Results are incomplete.",
   limit: "Test output exceeded 512 KiB. Results are incomplete.",
@@ -204,11 +204,11 @@ const RUN = {
   /** The definition names run_tests only when that tool goes in the same request. @param {boolean} tests */
   tool: (tests) => ({ type: "function", function: {
     name: "run",
-    description: "Run a shell command in the workspace (PowerShell on Windows; use `;` instead of `&&` for Windows PowerShell 5.1 compatibility) with user approval. "
+    description: "Run a shell command in the workspace (PowerShell on Windows: use `;` only for independent statements; for dependent steps, guard with `if ($?) { ... }` or use separate calls so a failure is not masked) with user approval. "
       + `Use for builds, tests, linters, scripts, and CLI tools${tests ? " (use run_tests when running supported Node.js test files)" : ""}. Avoid interactive prompts or indefinite servers.`,
     parameters: { type: "object", additionalProperties: false, required: ["command"], properties: {
       command: { type: "string", description: "Command to execute." },
-      cwd: { type: "string", description: "Working directory relative to the workspace root (defaults to the workspace root)." },
+      cwd: { type: "string", description: "Subdirectory relative to the chat's working folder (defaults to the chat's working folder)." },
       timeout_seconds: { type: "number", description: "Optional timeout in seconds (5–600, default 120)." },
     } },
   } }),
@@ -226,6 +226,7 @@ const RUN = {
   /** @param {string} [note] */
   declined: (note = "") => note ? `Command declined by the user. Reason: ${note}` : "Command declined by the user.",
   skippedAfterDecline: "Not run: an earlier command in this reply was declined by the user, so remaining calls in this reply were skipped. Calls before the declined command already ran.",
+  skippedAfterSteer: "Not run: the user sent a new message while this reply was running, so remaining calls in this reply were skipped. Read the message before deciding what to do next.",
   stopped: "The command was stopped by the user. Results are incomplete.",
   timeout: "The command timed out and was stopped. Results are incomplete.",
   limit: "The command's output exceeded 2 MiB and it was stopped. Results are incomplete.",
@@ -233,14 +234,15 @@ const RUN = {
   start: "Could not start the shell for this command. The command did not run.",
   interrupted: "The command ended without an exit code. Results are incomplete.",
   unknown: "The command's result was lost. It may have run; check its effects before running it again.",
-  /** @param {{code: number | null, issue: string, excerpt: string, clipped: boolean}} result */
+  /** @param {{code: number | null, issue: string, excerpt: string, clipped: boolean, detached?: boolean}} result */
   report(result) {
-    const { code, issue, excerpt, clipped } = result;
+    const { code, issue, excerpt, clipped, detached } = result;
     /** @type {Record<string, string>} */
     const issues = { start: RUN.start, stopped: RUN.stopped, timeout: RUN.timeout, limit: RUN.limit, capture: RUN.capture, interrupted: RUN.interrupted };
     const failure = issue ? (Object.hasOwn(issues, issue) ? issues[issue] : RUN.interrupted) : Number.isInteger(code) ? "" : RUN.interrupted;
     const summary = failure || "Command · exit " + code;
-    const output = summary + (excerpt ? "\nCommand output" + (clipped ? " (excerpt)" : "") + "\n" + excerpt : failure ? "" : "\nNo output.");
+    const detachedNote = detached ? "\nNote: a detached background process may still be running." : "";
+    const output = summary + detachedNote + (excerpt ? "\nCommand output" + (clipped ? " (excerpt)" : "") + "\n" + excerpt : failure ? "" : "\nNo output.");
     return { summary, output, failed: !!failure || code !== 0 };
   },
 };
@@ -321,9 +323,11 @@ one right first, then send this one again.",
   notRunFull: "Not run yet, only because this reply's results reached the size limit for one step. Call it again \
 in your next step, before you answer: nothing is wrong with it.",
   resume: "Please carry on from where you stopped.",
-  resumeLimit: (/** @type {number} */ steps) => `Please carry on from where you stopped. You reached the limit of ${steps} \
+  resumeLimit: (/** @type {number} */ steps) => Number.isFinite(steps)
+    ? `Please carry on from where you stopped. You reached the limit of ${steps} \
 replies with tool calls for one message, and that's reset now: you have ${steps} more. Run again anything that wasn't run, then \
-go on.`,
+go on.`
+    : "Please carry on from where you stopped. The round limit has been lifted; run again anything that wasn't run, then go on.",
   resumeStopped: "Please carry on from where you stopped. I stopped it, but I didn't mean to cancel anything: run \
 again whatever was stopped or not run, then go on.",
   stoppedRunning: "Stopped: the user stopped the reply while this was running, so there's no result.",

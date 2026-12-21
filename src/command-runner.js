@@ -49,6 +49,78 @@ const SIGNS = [
 ];
 
 /** @param {string} name */
+function isNetworkPath(name) {
+  return typeof name === "string" && /^(?:[\\/]{2}|\\\?\?\\UNC\\|\\\\[?.]\\UNC\\)/i.test(name.trim());
+}
+
+/**
+ * Resolve a symlink/junction target string without touching the target filesystem.
+ * @param {string} from @param {string} text @returns {string | null}
+ */
+function linkTarget(from, text) {
+  const named = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(text);
+  if (!named) return path.resolve(from, text);
+  const rest = named[1];
+  if (/^UNC\\/i.test(rest)) return "\\\\" + rest.slice(4);
+  if (/^[a-z]:\\/i.test(rest)) return path.resolve(rest);
+  return /^Volume\{[0-9a-f-]+\}(?:\\|$)/i.test(rest) ? "" : null;
+}
+
+/**
+ * Walk path components via lstat/readlink only to detect any link leading to a UNC/network path
+ * before statSync/realpathSync can block on an unreachable server.
+ * @param {string} full @param {string} baseRoot
+ */
+function hasNetworkLink(full, baseRoot) {
+  for (let at = path.resolve(full), hops = 0; ;) {
+    if (isNetworkPath(at)) return true;
+    const start = under(at, baseRoot) ? baseRoot : path.parse(at).root;
+    const parts = at.slice(start.length).split(/[\\/]/).filter(Boolean);
+    let dir = start, next = "";
+    for (let i = 0; i < parts.length && !next; i++) {
+      dir = path.join(dir, parts[i]);
+      let st;
+      try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { return false; }
+      if (!st || !st.isSymbolicLink()) continue;
+      let target;
+      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
+      if (target === "") return false;
+      if (target === null || isNetworkPath(target) || ++hops > 40) return true;
+      next = path.join(target, ...parts.slice(i + 1));
+    }
+    if (!next) return false;
+    at = next;
+  }
+}
+
+/**
+ * Resolve and validate a command working directory inside a local workspace root.
+ * Rejects UNC/network paths and network-pointing links before touching statSync/realpathSync.
+ * @param {string} root @param {string} [rawCwd]
+ * @returns {{cwd: string, realRoot: string, realCwd: string} | null}
+ */
+function resolveWorkspaceCwd(root, rawCwd = "") {
+  if (typeof root !== "string" || !root.trim() || isNetworkPath(root)) return null;
+  const trimmed = typeof rawCwd === "string" ? rawCwd.trim() : "";
+  if (trimmed && isNetworkPath(trimmed)) return null;
+  const resolvedRoot = path.resolve(root);
+  if (!localPath(resolvedRoot)) return null;
+  const candidate = trimmed ? path.resolve(resolvedRoot, trimmed) : resolvedRoot;
+  if (!localPath(candidate)) return null;
+  if (hasNetworkLink(resolvedRoot, path.parse(resolvedRoot).root) || hasNetworkLink(candidate, resolvedRoot)) return null;
+  try {
+    const realRoot = fs.realpathSync.native(resolvedRoot);
+    if (!localPath(realRoot) || !fs.statSync(realRoot).isDirectory()) return null;
+    if (!fs.statSync(candidate).isDirectory()) return null;
+    const realCwd = fs.realpathSync.native(candidate);
+    if (!localPath(realCwd) || !under(realCwd, realRoot)) return null;
+    return { cwd: under(candidate, resolvedRoot) ? candidate : realCwd, realRoot, realCwd };
+  } catch {
+    return null;
+  }
+}
+
+/** @param {string} name */
 function localPath(name) {
   return typeof name === "string" && path.isAbsolute(name) && path.resolve(name) === name
     && !/^[\\/]{2}|[\x00-\x1f\x7f"*?\u202a-\u202e\u2066-\u2069]/.test(name)
@@ -181,35 +253,23 @@ function commandPlan({ cwd: root, binding = "", env = process.env }, args, repor
     return null;
   };
   if (!validCommand(args)) return refuse("invalid");
-  if (typeof root !== "string" || !root.trim()) return refuse("folder");
-  const resolvedRoot = path.resolve(root);
-  if (!localPath(resolvedRoot)) return refuse("folder");
-  let realRoot, runDir, realRun;
-  try {
-    realRoot = fs.realpathSync.native(resolvedRoot);
-    if (!fs.statSync(realRoot).isDirectory()) return refuse("folder");
-    const rawCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
-    const candidate = rawCwd ? path.resolve(resolvedRoot, rawCwd) : resolvedRoot;
-    if (!fs.statSync(candidate).isDirectory()) return refuse("folder");
-    realRun = fs.realpathSync.native(candidate);
-    if (!under(realRun, realRoot)) return refuse("folder");
-    // Preserve the workspace root's own spelling (including 8.3 short paths) when the candidate is lexically under it.
-    runDir = under(candidate, resolvedRoot) ? candidate : realRun;
-  } catch {
-    return refuse("folder");
-  }
+  const resolved = resolveWorkspaceCwd(root, typeof args.cwd === "string" ? args.cwd : "");
+  if (!resolved) return refuse("folder");
+  const { cwd: runDir, realRoot, realCwd } = resolved;
   const command = normalizeCommand(args.command);
   const timeoutSeconds = clampTimeout(args.timeout_seconds);
   const program = findShell(env);
   const argv = win
     ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", powerShellScript(command)]
     : ["-c", command];
-  const canonicalCwd = win ? realRun.toLowerCase() : realRun;
+  const canonicalCwd = win ? realCwd.toLowerCase() : realCwd;
   const key = hash(JSON.stringify(["run", binding, command, canonicalCwd]));
   return {
     program,
     argv,
     cwd: runDir,
+    realRoot,
+    realCwd,
     command,
     key,
     stamp: key,
@@ -291,8 +351,9 @@ function killTree(child, gone) {
  */
 function executeCommand(plan, signal, timeoutMs = plan.timeoutMs || DEFAULT_TIMEOUT_S * 1000) {
   let lossy = false;
+  let detached = false;
   const report = (/** @type {number|null} */ code, /** @type {string} */ issue, text = "") =>
-    ({ code: issue ? null : code, issue, ...excerptOf(text, !issue && !!code), ...(lossy ? { lossy: true } : {}) });
+    ({ code: issue ? null : code, issue, ...excerptOf(text, !issue && !!code), ...(lossy ? { lossy: true } : {}), ...(detached ? { detached: true } : {}) });
   if (signal.aborted) return Promise.resolve(report(null, "stopped"));
   return new Promise(resolve => {
     /** @type {ReturnType<typeof spawn>} */
@@ -339,9 +400,14 @@ function executeCommand(plan, signal, timeoutMs = plan.timeoutMs || DEFAULT_TIME
     const stop = (/** @type {string} */ why) => {
       if (reason || done) return;
       reason = why;
+      const openPipes = streams.some(s => s.open);
+      if (gone && openPipes && (why === "stopped" || why === "timeout")) detached = true;
       killTree(child, gone);
       clearTimeout(settle);
-      settle = setTimeout(finish, gone ? 0 : SETTLE);
+      settle = setTimeout(() => {
+        if ((why === "stopped" || why === "timeout") && streams.some(s => s.open)) detached = true;
+        finish();
+      }, gone ? 0 : SETTLE);
     };
     const abort = () => stop("stopped");
     const limitMs = timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_S * 1000 ? timeoutMs : DEFAULT_TIMEOUT_S * 1000;
@@ -389,6 +455,7 @@ module.exports = {
   validCommand,
   commandPlan,
   executeCommand,
+  resolveWorkspaceCwd,
   trustedProgram,
   normalizeCommand,
   clampTimeout,

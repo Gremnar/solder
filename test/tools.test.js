@@ -806,6 +806,14 @@ test("edit_file recovery: IDF weighting beats boilerplate ties, nearby same-regi
   assert.match(sigErr.detail, /11\texport function computeInvoiceTotal\(items, taxRate, discount\) \{/);
   assert.ok(sigErr.detail.split("\n").length <= 20, "bounded numbered excerpt");
 
+  // Generic language keywords alone or matches hidden past 300-char line truncation do not produce false 1/1 hints.
+  const kwFile = "const x = 1;\nfunction unrelated() {\n  return 42;\n}\n";
+  const kwErr = notFound("kw.js", kwFile, "function totallyDifferent(a, b) {", "\n");
+  assert.equal(kwErr.detail, "", "generic keyword 'function' alone must not match an unrelated line");
+  const minFile = "const pad = '" + "a".repeat(350) + "'; const uniqueHiddenAnchor = 1;\n";
+  const minErr = notFound("min.js", minFile, "const uniqueHiddenAnchor = 2;", "\n");
+  assert.equal(minErr.detail, "", "anchor past 300-char visible truncation must not claim a visible match");
+
   // withoutLineNumbers accepts bare digit lines for blank lines when other lines have number+tab, but rejects bare digits alone.
   assert.equal(withoutLineNumbers("12\tfoo();\n13\n14\tbar();", "\n"), "foo();\n\nbar();");
   assert.equal(withoutLineNumbers("12\n13\n14", "\n"), null);

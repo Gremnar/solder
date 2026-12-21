@@ -4476,15 +4476,25 @@ function notFound(/** @type {string} */ shown, /** @type {string} */ text, /** @
     }
   }
   // Unambiguous nearby anchor fallback for shorter or signature-changed misses so the model can self-correct without an extra read_file.
+  // Skip generic language keywords and matches hidden past numbered()'s visible line truncation (300 chars).
+  const GENERIC_TOKENS = new Set([
+    "function", "const", "let", "var", "return", "if", "else", "class", "export", "import", "async", "await",
+    "default", "public", "private", "protected", "static", "struct", "interface", "module", "require",
+    "string", "number", "boolean", "object", "undefined", "def", "pub", "fn", "true", "false", "null",
+    "this", "self", "from", "switch", "while", "throw", "catch",
+  ]);
   const firstLine = want.find((l) => l.length >= 4) || anchor.line;
-  const distinctTok = tokenize(firstLine).filter((tok) => tok.length >= 6).sort((a, b) => b.length - a.length)[0];
-  if (firstLine.length >= 6 || distinctTok) {
+  const meaningfulTokens = tokenize(firstLine).filter((tok) => !GENERIC_TOKENS.has(tok));
+  const distinctTok = meaningfulTokens.filter((tok) => tok.length >= 6).sort((a, b) => b.length - a.length)[0];
+  const hasMeaningfulSub = firstLine.length >= 6 && meaningfulTokens.some((tok) => tok.length >= 4);
+  if (hasMeaningfulSub || distinctTok) {
     const firstIdx = want.indexOf(firstLine);
-    const subHits = firstLine.length >= 6
-      ? lines.map((raw, idx) => squash(raw).includes(firstLine) ? idx : -1).filter((idx) => idx >= 0)
+    const visible = (/** @type {string} */ raw) => raw.length > 300 ? raw.slice(0, 300) : raw;
+    const subHits = hasMeaningfulSub
+      ? lines.map((raw, idx) => squash(visible(raw)).includes(firstLine) ? idx : -1).filter((idx) => idx >= 0)
       : [];
     const tokHits = subHits.length === 1 ? subHits
-      : distinctTok ? lines.map((raw, idx) => tokenize(raw).includes(distinctTok) ? idx : -1).filter((idx) => idx >= 0)
+      : distinctTok ? lines.map((raw, idx) => tokenize(visible(raw)).includes(distinctTok) ? idx : -1).filter((idx) => idx >= 0)
       : [];
     if (tokHits.length === 1) {
       const at = tokHits[0] - Math.max(0, firstIdx);

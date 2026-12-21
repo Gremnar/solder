@@ -9,12 +9,12 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "a7f50e3b65aa28ce";
+const PINNED = "785acf729de8ab64";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
 const SAMPLES = {
-  imageGone: [["Pasted image"]], notRunBatch: [[8]], resumeLimit: [[30]], userNote: [["NOTE"]], unknownTool: [["nope", ["a", "b"]]],
+  imageGone: [["Pasted image"]], notRunBatch: [[8]], resumeLimit: [[30], [Infinity]], userNote: [["NOTE"]], unknownTool: [["nope", ["a", "b"]]],
   missing: [["edit_file", ["path"]], ["edit_file", ["old_text", "new_text"], ["old_string", "new_string"]]], ignored: [["read_file", ["offset"]], ["read_file", ["offset", "limit", "mode"]]],
   wrongType: [["read_file", "start_line", "integer"], ["search", "regex", "boolean"], ["search", "query", "string"]],
   wrapUp: [[0], [1], [3]], steer: [["STEER"]], titleRequest: [["EXCERPT"]], commitMessageRequest: [["DIFF", true], ["DIFF", false]], compactionFocus: [["FOCUS"]], systemUpdated: [["CHANGES"]], stub: [["SUMMARY"]], superseded: [["SUMMARY"]], writtenOver: [["SUMMARY"]], resultCut: [[12345]],
@@ -93,6 +93,7 @@ function everything() {
       RUN.report({ issue: "", code: 0, excerpt: "", clipped: false }),
       RUN.report({ issue: "", code: 1, excerpt: "FAIL", clipped: true }),
       RUN.report({ issue: "timeout", code: null, excerpt: "", clipped: false }),
+      RUN.report({ issue: "stopped", code: null, excerpt: "", clipped: false, detached: true }),
     ],
     testReports: [
       TESTS.report({ issue: "", code: 0, passed: 2, failed: 0, skipped: 1, todo: 1, cancelled: 0, ok: true, complete: true, excerpt: "", clipped: false }),

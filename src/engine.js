@@ -895,6 +895,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     signal = AbortSignal.any([signal, failure.signal]);
     const within = calls.map((_, index) => index < MAX_BATCH);
     const seen = new Set();
+    let runExecuted = 0;
     /** @type {string | null} why the rest won't run */
     let skip = null;
     // Keep unrelated edits available when one change in a batch fails.
@@ -1100,15 +1101,26 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           // Executed sequentially in order alongside native tools; never uses look-ahead or file-edit approvals.
           const now = this.settings();
           if (!offeredRun || !offeredWrites || assistLane || this.steers.length || !allowsRun(chat, now)) {
-            result = this.steers.length ? { output: RUN.steered, summary: "Command not run after your message", failed: true }
-              : offeredRun && offeredWrites && !assistLane && now.runEnabled === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
-              : { output: RUN.unavailable, summary: "Command not run", failed: true };
+            if (this.steers.length) {
+              result = { output: RUN.steered, summary: "Command not run after your message", failed: true };
+              skip = RUN.skippedAfterSteer;
+            } else {
+              result = offeredRun && offeredWrites && !assistLane && now.runEnabled === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
+                : { output: RUN.unavailable, summary: "Command not run", failed: true };
+            }
           } else if (parsed.problem) {
             result = { output: parsed.problem, summary: "Command not run", failed: true };
           } else {
             result = await this._runCommand(chat, call.id, parsed.args, label, signal);
+            if (result.invocation) {
+              // Command may have modified workspace files; clear batch read-dedup cache so later reads see fresh state.
+              seen.clear();
+              runExecuted++;
+            }
             if (/** @type {any} */ (result).declined && !signal.aborted) {
               skip = RUN.skippedAfterDecline;
+            } else if (this.steers.length && !signal.aborted) {
+              skip = RUN.skippedAfterSteer;
             } else if (signal.aborted) {
               skip = TEXTS.notRunStopped;
             }
@@ -1202,7 +1214,21 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           prior.add(parsed.args.resume || "");
           this.previousScouts.set(task, prior);
         }
-        const output = capped(result.output, resultCap);
+        let output = capped(result.output, resultCap);
+        // Keep the full 24k excerpt for a single run call, but enforce batchLimit across multiple run calls in one reply
+        // while preserving exit status and never telling the model to re-run an already executed command.
+        if (name === "run" && result.invocation && runExecuted > 1 && batchChars + output.length > batchLimit) {
+          const remaining = Math.max(0, batchLimit - batchChars);
+          const nl = output.indexOf("\n");
+          const head = nl >= 0 ? output.slice(0, nl) : output;
+          const note = "\n[... output truncated to fit reply batch budget; command already executed ...]";
+          if (remaining >= head.length + note.length + 200) {
+            output = output.slice(0, remaining - note.length).replace(/[\ud800-\udbff]$/, "") + note;
+          } else {
+            const snippet = nl >= 0 ? output.slice(nl + 1, nl + 1 + 400).replace(/[\ud800-\udbff]$/, "") : "";
+            output = head + (snippet ? "\n" + snippet : "") + note;
+          }
+        }
         batchChars += output.length;
         const hasChanges = Array.isArray(result.changes) && result.changes.length > 0;
         /** @type {Stored} */

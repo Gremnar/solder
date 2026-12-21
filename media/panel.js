@@ -2697,7 +2697,8 @@
   function isRealStepFailure(item) {
     if (!item || item.kind !== "step" || !item.failed || item.pending) return false;
     const summary = String(item.summary || "");
-    return !/^(Declined|Not run)\b/.test(summary) && !/ · stopped$/.test(summary);
+    return !/^(Declined|Not run|Command declined|Tests declined)\b/.test(summary)
+      && !/ · (?:stopped|Command declined|Tests declined)$/.test(summary);
   }
 
   /** Mid-turn failed-step red flash queue on the working status line (max 3 queued, 1.8s first / 1.2s queued). */
@@ -3508,6 +3509,6 @@
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
   window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
-    tableToTsv, failedStepLabel, chatRowHtml,
+    tableToTsv, failedStepLabel, isRealStepFailure, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

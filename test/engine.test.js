@@ -2162,4 +2162,15 @@ test("Tool chats run past 50 rounds with default maxRounds: 0 without hitting a 
   assert.ok(!results.some((m) => /replies? with tool calls left|last reply with tool calls allowed/i.test(m.content)));
   const done = events.find((e) => e.type === "done");
   assert.ok(done && done.limit === undefined);
+
+  // Resuming an older chat that previously hit a finite round cap under uncapped maxRounds: 0 never mentions "Infinity".
+  const oldCapped = Engine.newChat();
+  oldCapped.titleSource = "user";
+  oldCapped.limitHit = true;
+  oldCapped.messages.push({ role: "user", content: "Start" }, { role: "assistant", content: "Paused at limit." });
+  const resumeClient = fakeClient([{ content: "Finished." }]);
+  await engine(resumeClient, fakeHost(), [], { maxRounds: 0 }).resume(oldCapped);
+  const resumePrompt = oldCapped.messages.find((m) => m.role === "user" && m.meta?.resume)?.content || "";
+  assert.match(resumePrompt, /round limit has been lifted/i);
+  assert.doesNotMatch(resumePrompt, /Infinity/);
 });

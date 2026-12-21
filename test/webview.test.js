@@ -425,6 +425,11 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   const unticked = click({ decide: "allow" }, "[data-decide]", { dataset: { id: "r1", chat: "c1", kind: "run" },
     querySelector: (/** @type {string} */ s) => s.includes("[data-repeat-run]") ? { checked: false } : null });
   assert.equal(unticked.remember, false);
+  // Deliberate declines never trigger the mid-turn "A step failed" flash.
+  for (const summary of ["Command declined", "Run npm test · Command declined", "Tests declined", "Workspace tests · Tests declined"]) {
+    assert.equal(sandbox.window.__solder.isRealStepFailure({ kind: "step", failed: true, pending: false, summary }), false, summary);
+  }
+  assert.equal(sandbox.window.__solder.isRealStepFailure({ kind: "step", failed: true, pending: false, summary: "Run npm test · Command · exit 1" }), true);
   // When a card is replaced, a second keypress on an old control must never approve a new command.
   const cards = elements.get("approvals"), composer = elements.get("input");
   const { contains, querySelector } = cards, focus = composer.focus;

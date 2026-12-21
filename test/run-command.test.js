@@ -58,10 +58,11 @@ function fakeRunner(t) {
   runner.commandPlan = (/** @type {any} */ context, /** @type {any} */ args) => {
     if (!args || typeof args.command !== "string" || !args.command.trim()) return null;
     fake.plans.push({ context, args });
-    const cwd = path.resolve(context.cwd, args.cwd || ".");
+    const resolved = runner.resolveWorkspaceCwd(context.cwd, typeof args.cwd === "string" ? args.cwd : "");
+    if (!resolved) return null;
     const command = args.command.trim();
-    const key = JSON.stringify([context.binding, command, cwd.toLowerCase()]);
-    return { program: "powershell.exe", argv: ["-Command", command], cwd, command, key, stamp: key, repeatable: true, timeoutMs: 120_000, timeoutSeconds: 120, env: {} };
+    const key = JSON.stringify([context.binding, command, resolved.realCwd.toLowerCase()]);
+    return { program: "powershell.exe", argv: ["-Command", command], cwd: resolved.cwd, realRoot: resolved.realRoot, realCwd: resolved.realCwd, command, key, stamp: key, repeatable: true, timeoutMs: 120_000, timeoutSeconds: 120, env: {} };
   };
   runner.executeCommand = (/** @type {any} */ plan, /** @type {AbortSignal} */ signal) => {
     if (fake.result) {
@@ -200,10 +201,46 @@ test("Separate chats and folders run concurrently; targeted Stop ends only its o
   assert.equal(cardB.cwd, b);
   const runningB = cardB.execute(false, live(), always);
   await new Promise(setImmediate);
-  assert.deepEqual(fake.started.map(s => s.plan.cwd), [a, b]);
+  assert.deepEqual(fake.started.map(s => s.plan.cwd), [fs.realpathSync.native(a), fs.realpathSync.native(b)]);
   stopA.abort();
   assert.deepEqual(await runningA, RUN.report({ code: null, issue: "stopped", excerpt: "", clipped: false }));
   assert.equal(fake.started[1].signal.aborted, false);
   fake.finish({ code: 0, issue: "", excerpt: "b only", clipped: false });
   assert.deepEqual(await runningB, RUN.report({ code: 0, issue: "", excerpt: "b only", clipped: false }));
+});
+
+test("Swapping a junction while waiting on pathLock cancels launch before spawning", async t => {
+  const { panel, run, first, a, root, fake, live } = await fixture(t);
+  const realTarget = path.join(a, "real-sub");
+  const outside = path.join(root, "b");
+  const link = path.join(a, "link-sub");
+  fs.mkdirSync(realTarget, { recursive: true });
+  fs.symlinkSync(realTarget, link, process.platform === "win32" ? "junction" : "dir");
+  const card = panel.prepareCommand(run, first, { command: "npm test", cwd: "link-sub" });
+  assert.ok(card);
+  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
+  let pending;
+  await panel.pathLock.withPaths([link], async () => {
+    pending = card.execute(false, live(), always, { approved: true, started() {} });
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
+  });
+  const outcome = await /** @type {any} */ (pending);
+  assert.equal(outcome.failed, true);
+  assert.equal(outcome.output, RUN.changed);
+  assert.equal(fake.started.length, 0, "command never started after junction swap");
+});
+
+test("SolderPanel.items() preserves readable labels for pre-0.11.0 legacy { program, args } run history", async t => {
+  const { panel, first } = await fixture(t);
+  first.messages.push(
+    { role: "user", content: "Run tests" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "run", arguments: JSON.stringify({ program: "npm", args: ["test"], cwd: "pkg" }) } }] },
+    { role: "tool", tool_call_id: "c1", content: "Command · exit 0\nAll passed", meta: { name: "run", testStep: "ts-1", summary: "Command · exit 0", failed: false } },
+  );
+  const rendered = panel.items().items;
+  const step = rendered.find((/** @type {any} */ item) => item.kind === "step");
+  assert.ok(step);
+  assert.equal(step.label, "Run npm test · in pkg");
+  assert.equal(step.summary, "Run npm test · in pkg · Command · exit 0");
 });
