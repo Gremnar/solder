@@ -1066,8 +1066,9 @@ function prefixHash(messages, count) {
  * never saw (the Tool lane answered in between). A partial one (a reply that failed partway) doesn't count: it's left
  * out of what's sent. Whether sessions are on at all is for the caller. @param {any} chat @param {string} model
  */
-function sessionHolds(chat, model) {
+function sessionHolds(chat, model, memory = "") {
   const record = chat.assist;
+  if ((record?.memory || "") !== memory) return false;
   if (!record?.fields || record.lost || record.model !== model || !(record.held <= chat.messages.length)) return false;
   if (prefixHash(chat.messages, record.held) !== record.heldHash) return false;
   return !chat.messages.slice(record.held).some((/** @type {any} */ m) => m.role === "assistant" && !m.meta?.incomplete);
@@ -1084,12 +1085,12 @@ function sessionHolds(chat, model) {
  * @returns {{kind: "stateful" | "fresh" | "carry_over", messages: {role: "user", content: string}[], session: {block: string, fields: Record<string, string>} | null, setup: string, single: any,
  *   left?: number, leftOut?: string[]}} left, leftOut: a carry-over's (carryFit)
  */
-function sessionPlan(chat, model, settings, context, resultText) {
+function sessionPlan(chat, model, settings, context, resultText, memory = "") {
   const record = chat.assist;
   const block = String(settings.assistSessionBlock || "").trim();
   const setup = ASSIST.setup(context);
   const told = sha(setup);
-  if (block && sessionHolds(chat, model)) {
+  if (block && sessionHolds(chat, model, memory)) {
     const after = chat.messages.slice(record.held);
     // Only what's new goes: a partial reply (one that failed partway) is left out.
     if (after.some((/** @type {any} */ m) => m.role !== "assistant")) {

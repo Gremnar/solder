@@ -2,6 +2,7 @@
 "use strict";
 // Only native pickers see unsent notes. The webview gets a removable chip with
 // a one-use handle, never a note body, filesystem location or database id.
+const { ProjectMemory } = require("./memory.js");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const { Knowledge, KnowledgeError, scopes, snapshot, freshness, problem } = require("./knowledge.js");
@@ -33,15 +34,16 @@ class KnowledgeUI {
     };
     this.storage = panel.context.globalStorageUri.fsPath;
     this.store = new Knowledge(this.storage);
+    this.memory = new ProjectMemory(this);
     /** @type {Map<string, {binding:string, recipient:string, id:string, rev:string, chip:{id:string, label:string, tokens:number, knowledge:boolean}}>} */
     this.pending = new Map();
   }
 
-  choices(chat = this.panel.chat) {
+  choices(chat = this.panel.chat, automatic = false) {
     if (chat.project && !this.panel.projects.has(chat.project)) throw new KnowledgeError(MOVED);
     if (chat.home === undefined && this.panel.store?.homeOf) chat = { ...chat, home: this.panel.store.homeOf(chat) };
     return scopes({ roots: this.panel.tools.roots(), chat, storage: this.storage,
-      trusted: this.api.workspace.isTrusted, remote: !!this.api.env.remoteName || this.panel.context.globalStorageUri.scheme !== "file" });
+      trusted: this.api.workspace.isTrusted, remote: !!this.api.env.remoteName || this.panel.context.globalStorageUri.scheme !== "file" }, automatic);
   }
 
   /** Recheck across every user interaction. @param {string} binding */
@@ -166,16 +168,24 @@ class KnowledgeUI {
         choices.map((item) => ({ label: item.folder, scope: item })), { title: "Choose one workspace folder for project knowledge" }))?.scope;
       if (!scope) return;
       const { notes, damaged } = this.store.inspect(this.current(scope.binding));
+      const automatic = this.choices(this.panel.chat, true);
+      const target = automatic.length === 1 ? automatic[0] : undefined;
       const rows = [
         ...["Decision", "Finding"].map((kind) => ({ label: "Save a " + kind.toLowerCase() + "…", kind, note: undefined })),
+        { label: "Automatic memory…", kind: "memory", note: undefined,
+          detail: target ? this.memory.status(target) : "Set a working folder to use automatic memory." },
         ...(damaged.length ? [{ label: "Forget unreadable notes… (" + damaged.length + ")", kind: "", note: undefined }] : []),
         ...notes.map((note) => ({ label: note.kind + " · " + note.text, description: new Date(note.updated).toLocaleDateString(),
           detail: location(note.source), kind: note.kind, note })),
       ];
       const row = await win.showQuickPick(rows, { title: "Project knowledge · " + scope.root,
-        placeHolder: "Local only · Search " + notes.length + " notes by text or source", matchOnDetail: true });
+        placeHolder: "Personal notes stay private until Send · Search " + notes.length + " notes by text or source", matchOnDetail: true });
       if (!row) return;
       this.current(scope.binding);
+      if (row.kind === "memory") {
+        if (!target) throw new KnowledgeError("Set a working folder first so automatic memory stays in one folder.");
+        return await this.memory.open(target);
+      }
       if (!row.kind) {
         if (await win.showWarningMessage("Forget " + damaged.length + " unreadable notes?", { modal: true, detail: scope.root }, "Forget") !== "Forget") return;
         for (const ref of damaged) {

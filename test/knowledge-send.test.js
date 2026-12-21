@@ -1060,3 +1060,134 @@ test("offscreen deletion requires a known file and a confirmed peer removal", as
   assert.equal(panel.draftChats?.size || 0, 0);
   assert.equal(sent.length, 0);
 });
+
+/** @param {import("node:test").TestContext} t */
+async function memorySetup(t) {
+  const s = await setup(t, false, true);
+  const { panel, ui, scope, chat, gateway, sent, run } = s;
+  ui.pending.clear();
+  const memory = ui.memory;
+  t.after(() => memory.cancel());
+  const initial = memory.read(scope);
+  initial.endpoint = memory.route(chat).endpoint;
+  memory.write(scope, initial);
+  const fresh = (project = chat.project) => {
+    panel.chat = { ...Engine.newChat(), home: chat.home, model: chat.model, project, folder: project, titleSource: "user" };
+    return panel.chat;
+  };
+  fresh();
+  const stream = gateway._streamOnce;
+  const ask = async (/** @type {string} */ text, line = "") => {
+    gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+      const result = await stream(...args);
+      const content = "Done." + (line ? "\nSOLDER_MEMORY|" + line : "");
+      args[1](content.slice(0, 12));
+      args[1](content.slice(12));
+      return { ...result, finishReason: "stop", content, session: { fields: { session_id: "synthetic" } } };
+    };
+    const before = sent.length;
+    await run({ type: "send", text, chatId: panel.chat.id });
+    assert.equal(sent.length, before + 1);
+    return JSON.stringify(sent.at(-1));
+  };
+  return { ...s, ask, fresh, memory };
+}
+
+test("automatic learning and fresh recall across lanes, scope, correction and Forget", async t => {
+  const { memory, panel, scope, project, ask, fresh, settings, store, ui, events } = await memorySetup(t);
+  const fact = "Ledger exports use semicolons.";
+  assert.doesNotMatch(await ask("Use semicolons for ledger exports.", "Decision|ledger-exports|" + fact), /private-finding/);
+  assert.equal(memory.read(scope).facts[0]?.text, fact);
+  assert.equal(events.filter(e => e.type === "delta").map(e => e.text).join(""), "Done.");
+  assert.doesNotMatch(store.text(panel.chat.id) || "", /SOLDER_MEMORY/);
+  fresh(project);
+  assert.doesNotMatch(await ask("Implement ledger exports."), /semicolons|SOLDER_MEMORY/);
+  const b = fresh();
+  settings.assistModels = ["model-a"];
+  Object.assign(settings, { assistSessionBlock: "session" });
+  assert.doesNotMatch(await ask("Fix the login form."), /semicolons/);
+  const wire = await ask("Use commas for ledger exports.", "Decision|ledger-exports|Ledger exports use commas.");
+  assert.match(wire, /semicolons/);
+  assert.doesNotMatch(wire, /private-finding/);
+  assert.equal(memory.read(scope).facts.length, 1);
+  assert.doesNotMatch(store.text(b.id) || "", /semicolons|SOLDER_MEMORY/);
+  assert.match(await ask("Check ledger exports."), /Ledger exports use commas/);
+  const forgotten = memory.read(scope);
+  forgotten.facts = [];
+  memory.write(scope, forgotten);
+  assert.doesNotMatch(await ask("Check ledger exports."), /session_id|Ledger exports use commas/);
+  assert.equal(ui.store.list(scope)[0].text, marker);
+  await ask("Check ledger exports.", "Decision|ledger-exports|Ledger exports probably use commas.");
+  await ask("Check ledger exports.", "Finding|ledger-exports|Ledger exports use commas.|unread.md");
+  await ask("Check ledger exports.", "Decision|ledger-exports|Ledger exports owned by name@example.test.");
+  assert.deepEqual(memory.read(scope).facts, []);
+});
+
+test("five-turn review is Assist-only, bounded, interruptible and cannot undo a correction", async t => {
+  const { panel, gateway, memory, scope, settings, ask } = await memorySetup(t);
+  settings.assistModels = ["model-b"];
+  panel.models = [{ id: "model-b" }];
+  panel.listedClient = gateway;
+  const choices = [1, 0];
+  t.mock.method(api.window, "showQuickPick", (/** @type {any[]} */ items) => items[choices.shift() ?? -1]);
+  t.mock.method(api.window, "showWarningMessage", () => "Confirm unbilled");
+  await memory.open(memory.ui.choices(panel.chat, true)[0]);
+  assert.equal(memory.read(scope).reviewer, "model-b");
+  await ask("Use tabs in ledger exports.", "Decision|ledger-exports|Ledger exports use tabs.");
+  await ask("Use tabs for the ledger format.", "Decision|ledger-format|The ledger exports use tabs.");
+  const reviews = /** @type {any[]} */ ([]);
+  const jobs = t.mock.method(memory, "review");
+  let answer = "NONE";
+  gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
+    reviews.push(JSON.parse(String(body)));
+    return { content: answer, finishReason: "stop", calls: [] };
+  };
+  const cycle = async (n = 5) => {
+    for (let i = 0; i < n; i++) await ask("Unrelated synthetic task.");
+    assert.ok(memory.pending);
+    const before = jobs.mock.callCount();
+    while (jobs.mock.callCount() === before && memory.pending) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(jobs.mock.callCount(), before + 1);
+    await jobs.mock.calls.at(-1)?.result.catch(() => {});
+  };
+  await cycle(3);
+  assert.equal(memory.read(scope).facts.length, 2);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].model, "model-b");
+  assert.equal(reviews[0].messages.length, 1);
+  assert.doesNotMatch(JSON.stringify(reviews), /private-finding|Unrelated synthetic|session_id|max_tokens/);
+  await cycle(); // No second review of identical evidence.
+  assert.equal(reviews.length, 1);
+  panel.models = [];
+  await ask("Use tabs in ledger exports.", "Decision|ledger-format|The ledger exports always use tabs.");
+  await cycle(4);
+  assert.equal(reviews.length, 1);
+  panel.models = [{ id: "model-b" }];
+  answer = "DROP 2 KEEP 1";
+  for (let i = 0; i < 5; i++) await ask("Another task");
+  const idle = memory.pending?.signal;
+  await ask("Interrupt maintenance.");
+  assert.ok(idle?.aborted);
+  assert.equal(reviews.length, 1);
+  const whole = gateway._wholeOnce;
+  gateway._wholeOnce = async (/** @type {Buffer} */ body, /** @type {AbortSignal} */ signal) => {
+    await panel.onMessage({ type: "stop", chatId: panel.chat.id });
+    assert.ok(signal.aborted);
+    return whole(body);
+  };
+  await cycle(4);
+  assert.equal(reviews.length, 2);
+  assert.equal(memory.read(scope).facts.length, 2);
+  gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
+    const peer = memory.read(scope);
+    peer.facts[1].text = "Ledger exports use spaces.";
+    memory.write(scope, peer);
+    return whole(body);
+  };
+  await cycle();
+  assert.equal(reviews.length, 3);
+  assert.equal(memory.read(scope).facts[1].text, "Ledger exports use spaces.");
+  gateway._wholeOnce = whole;
+  await cycle();
+  assert.equal(memory.read(scope).facts.length, 1);
+});

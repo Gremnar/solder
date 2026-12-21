@@ -159,6 +159,7 @@ function estimate(text) {
  *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, mayStartWorker?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
+ *   memory?: import("./memory.js").MemoryTurn,
  *   save(chat: Chat): Promise<void>,
  *   inspectChanges?(changes: any[], signal: AbortSignal): Promise<{content: string, image: any} | null>,
  *   imageUrl?(image: {file: string, name: string} | {visual: true, name: string}): string | null,
@@ -514,6 +515,7 @@ class Engine {
       const hadBatch = !!chat.batchOwner;
       endBatch(chat);
       if (loop) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
+      if (!failed && !stopped && !controller.signal.aborted && !this.steers.length) this.host.memory?.finish();
       this.busy = false;
       this.controller = null;
       this.approvals.clear();
@@ -729,6 +731,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           continue;
         }
         if (atLimit) { chat.limitHit = true; await this._save(chat); }
+        if (!atLimit && this.host.memory) this.host.memory.done = true;
         this.emit({ type: "done", chat: chat.id, ...(atLimit ? { limit: maxRounds } : {}) });
         this._title(chat);
         return;
@@ -790,7 +793,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // read. A session holds it all anyway; a carry-over takes what fits in its own budget (carryBudget), newest first.
     const context = (await this.host.assistContext?.(chat)) || { workspace: "" };
     const block = String(settings.assistSessionBlock || "").trim();
-    let plan = sessionPlan(chat, model, settings, context, resultText);
+    const memory = this.host.memory;
+    const suffix = memory?.context() || "";
+    const key = memory && suffix ? memory.key(suffix) : "";
+    let plan = sessionPlan(chat, model, settings, context, resultText, key);
     // An idle (>12h) or small (<15k tok) Assist session that answers 502 is carried over immediately without a 6-12s retry.
     const fastFail = (/** @type {any} */ p) => p.kind === "stateful"
       && (Date.now() - (chat.assist?.usedAt || 0) >= 12 * 3600_000 || estimateMessages(chat.messages) < 15_000);
@@ -798,7 +804,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let dispatched = false;
     const send = (/** @type {any} */ p) => {
       dispatched = false;
-      return this._patient(chat, { model, messages: p.messages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p),
+      return this._patient(chat, { model, messages: p.messages, memoryContext: suffix, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p),
         noUncertainRetry: p.kind === "stateful", signal, onDispatch: () => { dispatched = true; } });
     };
     this.emit({ type: "thinking", chat: chat.id, assistKind: plan.kind });
@@ -858,6 +864,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (parsed.calls.length) assistant.tool_calls = assistCalls(chat, parsed.calls);
     chat.messages.push(assistant);
     const note = holdSession(chat, model, plan, reply, sessionId);
+    if (key && chat.assist?.fields) chat.assist.memory = memory?.proposal ? "retired" : key;
     this.emit({ type: "assist", chat: chat.id, kind: plan.kind, chars: plan.messages[0].content.length, note });
     if (!parsed.calls.length && parsed.found) {
       // A request it meant but that can't be used: asked for again (a couple of times), in the user's words.
@@ -1613,6 +1620,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // An image-bearing request may already have been billed when the connection fails.
     if (request.messages.some((/** @type {any} */ m) => Array.isArray(m.content)
         && m.content.some((/** @type {any} */ p) => p.type === "image_url"))) request = { ...request, noUncertainRetry: true };
+    const memory = side ? undefined : this.host.memory;
+    const suffix = memory ? request.memoryContext ?? memory.context() : "";
+    if (memory) request = memory.prepare(request, suffix);
+    if (request.assist && !side) delete request.memoryContext;
     let uncertainTried = false;
     let emptyTried = false;
     const budgeted = !request.assist && this.settings().isSubagent;
@@ -1637,8 +1648,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let heldBack = "";
       let recentTail = "";
       let cutFound = false;
+      const visible = suffix && memory?.stream();
       try {
         const reply = await this.client.reply({ ...request, ...(side ? { sideRequest: true } : this.host.inspectChanges ? { visualTurn: true } : {}), onText: (/** @type {string} */ text) => {
+          if (visible) text = visible(text);
+          if (!text) return;
           shownChunks.push(text);
           shownLen += text.length;
           if (side) return;
@@ -1685,13 +1699,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           this.emit({ type: "retrying", chat: chat.id, why, waitMs });
         } });
         reconcileUsage(reply.usage);
-        return reply;
+        return memory && suffix ? memory.extract(reply) : reply;
       } catch (error) {
         const e = /** @type {any} */ (error);
         reconcileUsage(e.usage);
         if (e.usage) this._spend(chat, e.usage, e.credits, !!request.assist, !!side); // an empty reply was still billed (an Assist one is free, as ever)
         const stopped = error instanceof Cancelled || request.signal.aborted;
-        const partial = e.partial || getShown();
+        const partial = visible && e.partial ? e.partial.split("\nSOLDER_MEMORY|")[0] : e.partial || getShown();
         if (partial && !side) {
           chat.messages.push(request.assist ? { role: "assistant", content: visibleText(partial), meta: { incomplete: true, lane: "assist", raw: partial } }
             : { role: "assistant", content: partial, meta: { incomplete: true } });

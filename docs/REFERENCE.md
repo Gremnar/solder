@@ -132,6 +132,14 @@ Choose **Attach to this chat…**, review the text and model, then check the oth
 
 Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Solder never adds them automatically. Once dispatched, the sent text belongs to chat history and can be resent, summarized or forked, even if the request failed. Forgetting a note leaves those copies intact. Deleting a chat leaves the saved note intact.
 
+#### Automatic memory
+
+Use **Project knowledge… → Automatic memory…** to opt in for the current trusted local project or standalone working folder. Choose a working folder if several roots apply. **Turn off** stops automatic access while keeping the entries. The setting and up to 40 short observations reside separately from personal notes in the same profile database. The endpoint must match the one you enabled. To share saved memories at another endpoint, turn off and enable again there.
+
+Ordinary writable Tool and Assist sends can include at most three keyword matches. The **Memory matches** chip names the selected topics. A completed answer can propose one decision or one discovery linked to a file read this turn. Open the picker to check the facts, correct or forget them. User corrections are protected. A dirty, unavailable or changed file suppresses its finding. Correcting a changed finding lets you confirm the updated file. Source paths and hashes stay local, although a fact's wording can itself mention a file.
+
+Optional **Set up unbilled Assist review…** requires confirmation for a specific listed Assist model. Every fifth eligible completion can trigger one idle request with up to six current, unedited observations. The reviewer can choose no change or remove a redundant older entry. No other model substitutes. Foreground chat, Stop, policy changes or an unavailable model can skip review. Pricing depends on your gateway. Keep sensitive details out of all chats. Credential checks are limited.
+
 ## Skills
 
 - Each skill is a single `.md` file directly inside a configured skills folder (`solder.skillsFolders`, default `~/.solder/skills`) or a project's `.solder/skills/`.

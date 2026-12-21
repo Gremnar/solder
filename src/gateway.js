@@ -313,11 +313,11 @@ class GatewayClient {
    *          fastFail502?: boolean, stream?: boolean, onText?: (text: string) => void, onCalls?: (calls: any[]) => void,
    *          beforeAttempt?: () => void, onDispatch?: () => void, beforeRetry?: () => Promise<void>,
    *          onRetry?: (info: {waitMs: number, status: number, attempt: number}) => void, signal?: AbortSignal,
-   *          beforeSend?: () => void}} request
+   *          beforeSend?: () => void, background?: boolean}} request
    * @returns {Promise<Reply>}
    */
   async reply({ model, messages, tools, effort, assist = false, session = null, sessionBlock = "", fastFail502 = false, stream = true,
-    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal, beforeAttempt, onDispatch, beforeRetry, beforeSend }) {
+    onText = () => {}, onCalls = () => {}, onRetry = () => {}, signal, beforeAttempt, onDispatch, beforeRetry, beforeSend, background = false }) {
     if (typeof model !== "string" || !model.trim() || model.length > 500) {
       throw new GatewayError("Choose a model before sending a message.");
     }
@@ -352,7 +352,7 @@ class GatewayClient {
     let streamed = false;
     // A dead session answers like a backend hiccup (502): with a session, one more try at most, so the engine can
     // carry the conversation over soon instead of waiting out every retry.
-    const retries = assist && session ? Math.min(this.maxRetries, 1) : this.maxRetries;
+    const retries = background ? 0 : assist && session ? Math.min(this.maxRetries, 1) : this.maxRetries;
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw new Cancelled();
       await this._waitCooldown(model, onRetry, signal);
@@ -372,7 +372,7 @@ class GatewayClient {
         const wait = /** @type {any} */ (error).retryAfterMs ?? BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
         // A busy 429 holds every chat on this model for its wait, whether or not this caller has a retry left (a used-up
         // allowance isn't transient, and is reported instead).
-        if (error.status === 429 && error.transient && !error.exhausted) this._noteCooldown(model, wait);
+        if (!background && error.status === 429 && error.transient && !error.exhausted) this._noteCooldown(model, wait);
         // Never resend once words have reached the user, or when the model may have seen it.
         // Fast-fail expired/small Assist sessions on 502 so the engine carries over immediately instead of waiting out a retry.
         if (!error.transient || error.uncertain || streamed || error.exhausted || attempt >= limit

@@ -220,7 +220,7 @@ Edit returns text and ordinary attachments to the source chat even across naviga
 
 ## Personal project knowledge
 
-Saved decisions and findings belong to the user, like chats. They never become project rules or skills. `src/knowledge.js` keeps them in `knowledge.sqlite` under extension global storage. The database requires Node's built-in SQLite and opens only on a knowledge action. A single conditional statement checks the previous revision on edit or forget. A revision includes a random component and a content hash. A conflict requires reopening the picker. SQLite secure deletion is enabled, with no guarantee about filesystem snapshots or backups.
+Saved decisions and findings belong to the user, like chats. They never become project rules or skills. `src/knowledge.js` keeps them in `knowledge.sqlite` under extension global storage. The database requires Node's built-in SQLite and opens on knowledge actions and checks for enabled memory on eligible sends when the file exists. A single conditional statement checks the previous revision on edit or forget. A revision includes a random component and a content hash. A conflict requires reopening the picker. SQLite secure deletion is enabled, with no guarantee about filesystem snapshots or backups.
 
 The scope key includes the canonical directory, filesystem identity and whether the chat belongs to a project. A replacement folder gets a new scope. Reopening a previously removed project in the same directory restores access to its personal notes. A moved or deleted folder can leave inaccessible rows behind. The window checks the current project list on disk, workspace membership, trust and both lexical and resolved paths. File links compare hashes of saved bytes. The user reviews whether the decision still applies. Remote extension hosts and UNC paths are unsupported.
 
@@ -229,6 +229,14 @@ The scope key includes the canonical directory, filesystem identity and whether 
 `src/knowledge-send.js` stages that turn on a private chat copy. The panel binds the original chat, folder, model, lane and endpoint, checking them again after gateway waits. Before dispatch the original remains available to other saves and forks. Rejection clears only the matching chip and returns the unsent text to its chat. The webview holds drafts across reloads and reconciles them with a short list of outcomes containing only handles, chat IDs and status.
 
 The first main request handed to the HTTP transport makes the turn ordinary chat history, even if the response fails. This boundary cannot establish whether the provider received the body. A compaction of earlier turns cannot admit the staged turn. Automatic naming skips chats with a personal note marker. Normal history, deletion, retry, compaction and cache semantics apply to sent text. Forgetting a saved note cannot recall those copies.
+
+## Automatic project memory
+
+`src/memory.js` uses a separate bounded SQLite row per scope in the same protected store. The working directory itself scopes standalone chats, with no default in an unfocused multi-root workspace. Endpoint consent and the optional confirmed Assist ID are local. A single revision covers options and all entries so a late model answer cannot restore a forgotten fact. Concurrent learning can lose a suggestion. Counting a turn alone preserves the revision.
+
+Only ordinary writable parent sends participate. The main request gets a copy of the latest user message with a short suffix, leaving history, summaries, titles, workers, tools and the system prefix unchanged. A topic label stays in the chat. The Assist session is reusable only with matching scope and context. A proposal retires it. Normal quoted answers can still persist. The engine removes a final proposal line and considers it only after successful completion. Decisions need word overlap with the new question. Findings require a matching parent read and a current saved-file fingerprint. No automatic process reads the personal notes table or mines historical answers.
+
+Every fifth completion with review enabled can schedule one 15-second Assist request after 1.5 seconds idle. No transcript, tools, session, retry or fallback. The model can select one older duplicate of a newer observation, subject to kind, source and text overlap checks. A no-change response suppresses identical work. Dispatch and commit recheck scope, revisions, source freshness, client, current model list, lane and policy. New foreground work in that window aborts the job. Other windows share the revision and count but do not share a scheduler.
 
 ## What's resent every step
 

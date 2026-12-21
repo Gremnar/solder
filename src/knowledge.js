@@ -1,6 +1,6 @@
 // @ts-check
 "use strict";
-// Personal notes. No project files, chat transcripts, indexing, or model calls.
+// Personal notes, shared scope and source checks. No chat transcripts, indexing or model calls.
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -64,7 +64,7 @@ function canonical(full) { return local(fs.realpathSync.native(local(full))); }
  * @param {{roots:string[], chat:any, storage:string, trusted:boolean, remote:boolean}} env
  * @returns {Scope[]}
  */
-function scopes({ roots, chat, storage, trusted, remote }) {
+function scopes({ roots, chat, storage, trusted, remote }, automatic = false) {
   if (!trusted || remote || !roots.length) throw new KnowledgeError("Open a trusted local workspace to use Project knowledge.");
   const listed = roots.map(local);
   const real = listed.map(canonical);
@@ -96,7 +96,8 @@ function scopes({ roots, chat, storage, trusted, remote }) {
         || !inside(canonical(project), canonical(working)) || !isProject(project)) throw new KnowledgeError(unavailable);
     added = item.added;
   } else if (!working && chat.home) owner(home);
-  const choices = project ? [project] : working ? [owner(working)] : listed;
+  const workspace = working && !project ? owner(working) : "";
+  const choices = project ? [project] : working ? [automatic ? working : workspace] : listed;
   return choices.map((folder) => {
     const root = canonical(folder);
     const stat = fs.statSync(root, { bigint: true });
@@ -271,4 +272,4 @@ class Knowledge {
   }
 }
 
-module.exports = { Knowledge, KnowledgeError, scopes, snapshot, freshness, problem };
+module.exports = { digest, validate, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem };

@@ -269,7 +269,21 @@ A project is a folder you work in, with its own rules, skills and chats. Everyth
 
 ### Project knowledge
 
-Open **⋯ → Project knowledge…** in a trusted local workspace. Save a decision or finding in your own words, up to 2,000 characters on one line. The picker searches up to 100 notes by text or source. Select a note to view it in full, edit it, open its source or forget it.
+Open **⋯ → Project knowledge…** in a trusted local workspace. Personal notes and automatic memory are separate.
+
+#### Automatic memory (off by default)
+
+1. Choose **Automatic memory… → Turn on automatic memory…**. Check the folder and gateway before enabling. A listed project has its own memory. Outside projects it follows the working folder, or the sole workspace root. In a multi-root chat, set a working folder first. Read-only mode pauses automatic memory.
+2. In an ordinary Tool or Assist chat, try “Our ledger exports use semicolons. Apply that decision to the exporter.” The model can save one new decision or file discovery as it answers, or correct an earlier one. Check **Automatic memory…** to see what it kept.
+3. Start a fresh chat in that project and ask “How should I parse ledger exports?” Look for **Memory matches** above the question. Up to three matching observations go to the coding model automatically. No attachment is needed. Current instructions and project rules still come first.
+4. Pick a memory to see its text and source status, **Correct** it or **Forget** it. Your corrections are protected from automatic changes. A finding needs a saved text file the model read. Changes anywhere in the file, a missing file or unsaved edits in this window keep it out of recall. Check the file before refreshing a link.
+5. Optionally choose **Set up unbilled Assist review…**. Confirm a listed Assist model only if you know it is unbilled. Every five completed eligible turns, an idle review can send up to six recent automatic memories to that model and remove one redundant older entry. There is no paid fallback. Learning and recall work without review.
+
+**Limits and sharing.** Local word matching can miss paraphrases. Models can miss or misstate facts. The limit is 40 memories of 320 characters each. Forget one to make space. Solder stores them unencrypted in your profile. Keep private details out. Matching topics and text go to your configured endpoint and count toward chat context. Changing endpoints pauses sharing. Turning memory off keeps the entries. Forget cannot retract requests, topic labels or quoted chat history, or prevent a future question teaching the same fact again. No chat archive is scanned. Attachments, selections, slash commands, Resume and chats containing a sent personal note skip automatic memory.
+
+#### Personal notes
+
+Save a decision or finding in your own words, up to 2,000 characters on one line. The picker searches up to 100 notes by text or source. Select a note to view it in full, edit it, open its source or forget it.
 
 - **Scope.** Chats in a listed project share its notes when that project is in the workspace. Other chats have separate notes for the workspace folder they work in. Choose one folder when the chat spans several roots.
 - **Source.** To add a link, place the cursor in a saved text file in that folder before saving the note. Solder keeps a relative path, line and file fingerprint. A change anywhere in the file, unsaved edits in this window or a missing file block attachment and Send. Review the note and use **Edit note or source…** to link the current file again or remove the link. Links exclude files over 2 MiB, linked files and common credential paths.

@@ -215,6 +215,8 @@ class SolderPanel {
     this.view = null;
     /** @type {any} */
     this._chat = Engine.newChat();
+    /** @type {GatewayClient|null} */
+    this.listedClient = null;
     /** @type {{id: string, name: string, route?: string, vision?: boolean}[]} */
     this.models = [];
     this.modelsProblem = "";
@@ -388,6 +390,7 @@ class SolderPanel {
       vscode.window.onDidChangeTextEditorSelection(() => this.postEditor()),
       ...(typeof vscode.workspace.onDidChangeWorkspaceFolders === "function"
         ? [vscode.workspace.onDidChangeWorkspaceFolders(() => {
+            this.knowledge.memory.cancel();
             this.subagents.threads.clear();
             this.resetTests();
             this.resetRuns();
@@ -414,6 +417,7 @@ class SolderPanel {
       this.preview,
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration("solder")) return;
+        this.knowledge.memory.cancel();
         if (["nodeTestRunner", "readOnly", "model", "toolModels", "assistModels", "modelFilter", "scratchFolder"]
           .some(k => event.affectsConfiguration("solder." + k))) this.resetTests();
         // Commands need no setting of their own: a leftover solder.enableRun, at any scope, changes nothing.
@@ -449,6 +453,7 @@ class SolderPanel {
     context.subscriptions.push({
       dispose: () => {
         clearTimeout(timer);
+        this.knowledge.memory?.cancel();
         this.runs.stopAll();
         for (const child of this.childRuns.values()) { try { child.engine?.stop?.(); } catch { /* best effort */ } }
         this.childRuns.clear();
@@ -514,6 +519,7 @@ class SolderPanel {
   set chat(next) {
     const old = this._chat;
     if (old && old.id !== next?.id) {
+      this.knowledge?.memory?.cancel();
       const chips = this.drafts?.get(old.id);
       if (chips && !chips.length && !this.picking?.has(chips)) this.drafts.delete(old.id);
       // A final input event can be queued behind navigation.
@@ -664,6 +670,7 @@ class SolderPanel {
       }
       return null;
     }
+    this.knowledge.memory?.cancel();
     const tools = opts.tools || this.toolsFor(chat, opts.extraAttached);
     const run = this.runs.add({
       id: chat.id,
@@ -688,6 +695,7 @@ class SolderPanel {
       return await fn(run);
     } finally {
       run.visual?.finish();
+      if (run.memory) delete run.tools.observeRead;
       if (run.chat?.messages.length) this.draftChats?.delete(run.id);
       this.runs.delete(run.id, run);
       if (this.chat?.id === run.id) this._clearLiveTimer();
@@ -1087,6 +1095,7 @@ class SolderPanel {
   host(/** @type {any} */ run = null) {
     const tools = run?.tools || this.tools;
     return {
+      get memory() { return run?.memory; },
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       prepareTests: (/** @type {any} */ chat, /** @type {any} */ args) => this.prepareTests(run, chat, args),
       prepareCommand: (/** @type {any} */ chat, /** @type {any} */ args, /** @type {((code:string, detail?:string)=>void) | undefined} */ reportProblem) =>
@@ -1117,11 +1126,11 @@ class SolderPanel {
       },
       isRemoved: (/** @type {string} */ id) => this.store.removed.has(id),
       updateTitle: async (/** @type {string} */ id, /** @type {(chat: any, current: () => boolean) => Promise<void>} */ apply) => {
-        // A title checkpoint would invalidate the disk check on the next frame.
+        // A title checkpoint could invalidate a frame or an automatic memory save.
         // Keep it outside the whole inspection, including cooldowns and retries.
         let active = this.runs.get(id);
         while (active) {
-          const wait = active.visual ? active.completion : active.note && !active.note.sent && active.note.outcome;
+          const wait = active.visual || active.memory ? active.completion : active.note && !active.note.sent && active.note.outcome;
           if (!wait) break;
           await wait;
           active = this.runs.get(id);
@@ -2042,6 +2051,7 @@ class SolderPanel {
    * shown, when nothing runs). An organization that sets the skills leaves no room for a project's. @param {any} chat
    */
   useChat(chat) {
+    this.knowledge?.memory?.cancel();
     if (this.preview?.visual && this.preview.visual.chat !== this.chat) this.preview.close();
     // Active tasks hold their own isolated `WorkspaceTools` clone created by `toolsFor(chat)`, so the root `this.tools`
     // can safely follow whichever chat is open in the panel without moving files out from under a running task.
@@ -3038,6 +3048,8 @@ class SolderPanel {
     this.resetTests();
     this.resetRuns();
     this.subagents?.threads?.clear();
+    this.knowledge?.memory?.cancel();
+    this.listedClient = null;
     this._client = null;
   }
   client() {
@@ -3078,6 +3090,7 @@ class SolderPanel {
    * @returns {Promise<void>}
    */
   refreshModels() {
+    this.listedClient = null;
     const listing = this._listModels(++this._modelsRun);
     this._modelsListing = listing;
     return listing;
@@ -3109,6 +3122,7 @@ class SolderPanel {
       }
       /** @type {Record<string, string>} */
       const names = config.get("modelNames", {});
+      this.listedClient = client;
       this.models = ids.map((id) => ({ id, name: names[id] || id, vision: support.get(id), route: routeKey(client.endpoint, id) }));
     } catch (error) {
       if (!latest()) return this._modelsListing;
@@ -3643,7 +3657,7 @@ class SolderPanel {
       case "command": return this.command(String(message.name || ""), String(message.arg || "").trim(), message);
       case "chatAction": return this.chatAction(String(message.action || ""), String(message.id || ""));
       case "moveChatProject": return this.moveChatToProject(String(message.id || ""), String(message.project ?? ""));
-      case "stop": this.targetRun(message)?.engine.stop(); return;
+      case "stop": this.knowledge.memory?.cancel(); this.targetRun(message)?.engine.stop(); return;
       case "switch-and-resume": {
         // The allowance ran out: this chat (not the default) moves to the Assist twin, which doesn't use it, and carries on.
         const chat = this.chat;
@@ -4828,6 +4842,11 @@ class SolderPanel {
     if (!knowledge) chat.notes = [];
     const kept = this.attachments.filter(a => !a.visual);
     const visualFrame = inspection ? visual?.start(run) : undefined;
+    if (message.type === "send" && !knowledge && !coordinate && !inspection && !kept.length && !picked && !route) {
+      run.memory = this.knowledge.memory?.start(run, text);
+      if (run.memory) chips.push(run.memory.matches.length
+        ? "Memory matches: " + run.memory.matches.map((/** @type {any} */ f) => f.topic).join(", ") : "Memory on");
+    }
     if (knowledge) run.note = new KnowledgeSend(this, run, message, knowledge);
     else this.attachments = [];
     this.errors.delete(chat.id);
