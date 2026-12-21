@@ -53,7 +53,7 @@ function fixture(options = {}) {
         cwd: "fixture", command: "node --test ./unit.test.cjs", allowed: false,
         execute: async () => { launches.push({ tests: c.id, ...a }); return { summary: "1 passed", output: "1 passed" }; },
       }),
-      prepareCommand: (c, a, report) => options.noPlan ? (report?.(options.problem || ""), null) : {
+      prepareCommand: (c, a, report) => options.noPlan ? (report?.(options.problem || "", options.detail || ""), null) : {
         cwd: "fixture", command: a.command, allowed: !!options.remembered, repeatable: true,
         execute: async (remember, signal, current, delivery) => {
           assert.ok(current() && !signal.aborted);
@@ -195,6 +195,10 @@ test("Stop, steering, and folder errors behave cleanly", async () => {
   const badFolder = fixture({ noPlan: true, problem: "folder" });
   await badFolder.engine.ask(badFolder.chat, "Run");
   assert.equal(badFolder.steps()[0].content, RUN.problems.folder.output);
+
+  const detailedFolder = fixture({ noPlan: true, problem: "folder", detail: "directory does not exist: C:\\work\\missing" });
+  await detailedFolder.engine.ask(detailedFolder.chat, "Run");
+  assert.equal(detailedFolder.steps()[0].content, `${RUN.problems.folder.output} (directory does not exist: C:\\work\\missing)`);
 
   const steered = fixture({
     noAnswer: true,

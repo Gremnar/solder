@@ -144,7 +144,7 @@ function estimate(text) {
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
  *   prepareTests?(chat:Chat, args:any): {command:string, cwd:string, allowed:boolean, execute(remember:boolean, signal:AbortSignal, current:()=>boolean):Promise<ToolResult>} | null,
- *   prepareCommand?(chat:Chat, args:any, reportProblem?:(code:string)=>void): {command:string, cwd:string, allowed:boolean, repeatable:boolean,
+ *   prepareCommand?(chat:Chat, args:any, reportProblem?:(code:string, detail?:string)=>void): {command:string, cwd:string, allowed:boolean, repeatable:boolean,
  *     execute(remember:boolean, signal:AbortSignal, current:()=>boolean, delivery?:{approved:boolean, started:()=>void}):Promise<ToolResult>} | null,
  *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
  *   isRemoved?(id: string): boolean,
@@ -1490,12 +1490,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       ? { failed: true, summary: "Command not run after your message", output: RUN.steered }
       : { failed: true, summary: "Command not run", output: signal.aborted ? TEXTS.notRunStopped : RUN.changed };
     if (!current()) return stopped();
-    let problem = "";
-    const plan = this.host.prepareCommand?.(chat, args, code => { problem = code; });
+    let problem = "", detail = "";
+    const plan = this.host.prepareCommand?.(chat, args, (code, info = "") => { problem = code; detail = info; });
     if (!plan) {
       if (!current() || !Object.hasOwn(RUN.problems, problem)) return stopped();
       const reason = RUN.problems[/** @type {keyof typeof RUN.problems} */ (problem)];
-      return { failed: true, summary: reason.summary, output: reason.output };
+      return { failed: true, summary: reason.summary, output: detail ? `${reason.output} (${detail})` : reason.output };
     }
     const repeatable = plan.repeatable !== false;
     const allowed = plan.allowed === true && repeatable;

@@ -1010,22 +1010,31 @@ class SolderPanel {
   /**
    * Plan one workspace command for approval and execution.
    * Every command can be remembered per chat by normalized `(command, resolved cwd)`.
-   * @param {any} run @param {any} chat @param {any} args @param {(code:string)=>void} [reportProblem]
+   * @param {any} run @param {any} chat @param {any} args @param {(code:string, detail?:string)=>void} [reportProblem]
    * @returns {{command:string, cwd:string, allowed:boolean, repeatable:boolean,
    *   execute(remember:boolean, signal:AbortSignal, current:()=>boolean, delivery?:{approved:boolean, started:()=>void}):Promise<any>} | null}
    */
   prepareCommand(run, chat, args, reportProblem) {
     const tools = run?.tools;
+    const resolveRoot = () => {
+      const rawRoot = tools?.base();
+      const workspaceRoot = rawRoot ? tools.rootOf(rawRoot) : "";
+      if (!rawRoot || !workspaceRoot) return null;
+      const root = path.isAbsolute(rawRoot) ? path.resolve(rawRoot) : path.resolve(workspaceRoot, rawRoot);
+      if (!tools.rootOf(root) || (tools.scratchDir && within(root, tools.scratchDir))) return null;
+      return { root, workspaceRoot: path.resolve(workspaceRoot) };
+    };
     /** @returns {any} */
     const describe = () => {
       if (!this.commandsAllowed(run) || chat !== run.chat || chat.id !== run.id || !run.route || run.route !== this._client) return null;
-      const root = tools.base();
-      if (!root || !tools.rootOf(root) || (tools.scratchDir && within(root, tools.scratchDir))) return null;
+      const roots = resolveRoot();
+      if (!roots) return null;
+      const { root, workspaceRoot } = roots;
       const s = this.settings(), model = this.recipientModel(chat, s);
       if (!model || s.readOnly || (s.modelAllowed && !s.modelAllowed(model)) || laneOf(model, s) !== "tool") return null;
       if (!workerRoutes.has(run.route)) workerRoutes.set(run.route, crypto.randomUUID());
       const binding = JSON.stringify([this.runEpoch, run.id, model, workerRoutes.get(run.route), tools.location.binding, chat.project || ""]);
-      const plan = commandRunner.commandPlan({ cwd: root, binding }, args, reportProblem);
+      const plan = commandRunner.commandPlan({ cwd: root, workspaceRoot, binding }, args, reportProblem);
       return plan && typeof plan.cwd === "string" && within(plan.realCwd || realPath(plan.cwd), plan.realRoot || realPath(root)) && typeof plan.command === "string"
         && typeof plan.key === "string" && typeof plan.stamp === "string" ? { plan, root } : null;
     };
@@ -1049,8 +1058,10 @@ class SolderPanel {
             return notRun();
           }
           // Re-resolve cwd under the folder lock so a swapped junction cannot redirect launch outside or elsewhere.
-          const liveRoot = tools.base();
-          const rechecked = liveRoot ? commandRunner.resolveWorkspaceCwd(liveRoot, typeof args.cwd === "string" ? args.cwd : "") : null;
+          const live = resolveRoot();
+          const rechecked = live
+            ? commandRunner.resolveWorkspaceCwd(live.root, typeof args.cwd === "string" ? args.cwd : "", { workspaceRoot: live.workspaceRoot })
+            : null;
           if (!rechecked || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
             return notRun();
           }
@@ -1078,7 +1089,7 @@ class SolderPanel {
     return {
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       prepareTests: (/** @type {any} */ chat, /** @type {any} */ args) => this.prepareTests(run, chat, args),
-      prepareCommand: (/** @type {any} */ chat, /** @type {any} */ args, /** @type {((code:string)=>void) | undefined} */ reportProblem) =>
+      prepareCommand: (/** @type {any} */ chat, /** @type {any} */ args, /** @type {((code:string, detail?:string)=>void) | undefined} */ reportProblem) =>
         this.prepareCommand(run, chat, args, reportProblem),
       forgetWorkerViews: (/** @type {any} */ chat) => this.subagents?.threads?.forgetViews(chat.id),
       workerRoster: (/** @type {any} */ chat, /** @type {boolean} */ onlyReads, /** @type {Map<number,string>|undefined} */ prior,

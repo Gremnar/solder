@@ -75,11 +75,14 @@ test("commandPlan resolves cwd inside workspace, rejects escapes, clamps timeout
   const clampedHigh = commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", timeout_seconds: 9999 });
   assert.equal(clampedHigh?.timeoutSeconds, MAX_TIMEOUT_S);
 
-  const problems = /** @type {string[]} */ ([]);
-  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "../outside" }, c => problems.push(c)), null);
-  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "escape" }, c => problems.push(c)), null);
-  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "missing" }, c => problems.push(c)), null);
-  assert.deepEqual(problems, ["folder", "folder", "folder"]);
+  const problems = /** @type {[string, string][]} */ ([]);
+  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "../outside" }, (c, d = "") => problems.push([c, d])), null);
+  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "escape" }, (c, d = "") => problems.push([c, d])), null);
+  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "missing" }, (c, d = "") => problems.push([c, d])), null);
+  assert.deepEqual(problems.map(([c]) => c), ["folder", "folder", "folder"]);
+  assert.match(problems[0][1], /outside/i);
+  assert.match(problems[1][1], /outside/i);
+  assert.match(problems[2][1], /does not exist/i);
 });
 
 test("PowerShell execution reports accurate exit codes, UTF-8 output without CLIXML, pipelines, chaining, and .cmd shims", { skip: !win && "Windows PowerShell check" }, async t => {
@@ -323,45 +326,75 @@ test("resolveWorkspaceCwd supports mapped network drives and direct UNC workspac
   }
 });
 
-test("resolveWorkspaceCwd rejects a local symlink root pointing to a network share before statSync while allowing real mapped drives", { skip: !win && "Windows symlink and mapped drive paths" }, t => {
+test("resolveWorkspaceCwd trusts mapped drives with DFS reparse points and realpathSync driver quirks", { skip: !win && "Windows mapped drive and DFS paths" }, t => {
   const dirStat = /** @type {any} */ ({ isDirectory: () => true, isSymbolicLink: () => false });
   const linkStat = /** @type {any} */ ({ isDirectory: () => false, isSymbolicLink: () => true });
-  const linkedRoot = "C:\\repo\\a";
-  const mappedRoot = "U:\\project";
+  const wsRoot = "U:\\scripts";
+  const chatRoot = "U:\\scripts\\Projects\\Sample-App";
+  const chatSub = "U:\\scripts\\Projects\\Sample-App\\tools";
   const norm = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
+  const knownDirs = new Set([wsRoot, chatRoot, chatSub].map(norm));
 
-  t.mock.method(fs, "lstatSync", (/** @type {any} */ p) => {
-    const k = norm(p);
-    if (k === linkedRoot.toLowerCase()) return linkStat;
-    if (k === "c:\\repo" || k === mappedRoot.toLowerCase()) return dirStat;
-    return undefined;
-  });
-  t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
-    if (norm(p) === linkedRoot.toLowerCase()) return "\\\\other\\share\\a";
-    throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
-  });
-  t.mock.method(fs, "statSync", (/** @type {any} */ p) => {
-    const k = norm(p);
-    assert.ok(k !== linkedRoot.toLowerCase() && !/^(?:\\\\|\/\/)/.test(String(p)), "must not stat network-linked root: " + p);
-    if (k === mappedRoot.toLowerCase()) return dirStat;
-    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-  });
-  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
-    const k = norm(p);
-    assert.ok(k !== linkedRoot.toLowerCase() && !/^(?:\\\\|\/\/)/.test(String(p)), "must not realpath network-linked root: " + p);
-    if (k === mappedRoot.toLowerCase()) return "\\\\fileserver\\share\\project";
-    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-  });
+  // 1) realpathSync.native throws (EPERM / EINVAL / UNKNOWN) AND ancestor U:\scripts is a DFS reparse point.
+  for (const code of ["EPERM", "EINVAL", "UNKNOWN"]) {
+    t.mock.restoreAll();
+    t.mock.method(fs, "lstatSync", (/** @type {any} */ p) => {
+      const k = norm(p);
+      if (k === norm(wsRoot)) return linkStat;
+      if (knownDirs.has(k)) return dirStat;
+      return undefined;
+    });
+    t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
+      if (norm(p) === norm(wsRoot)) return "\\\\dfs.example\\namespace\\scripts";
+      throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    });
+    t.mock.method(fs, "statSync", (/** @type {any} */ p) => {
+      const k = norm(p);
+      assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)), "must not stat external UNC: " + p);
+      if (knownDirs.has(k)) return dirStat;
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    t.mock.method(fs.realpathSync, "native", () => {
+      throw Object.assign(new Error(code), { code });
+    });
 
-  assert.equal(resolveWorkspaceCwd(linkedRoot), null);
-  assert.equal(resolveWorkspaceCwd(linkedRoot, "."), null);
-  assert.equal(resolveWorkspaceCwd(linkedRoot, ".."), null);
-  assert.deepEqual(resolveWorkspaceCwd(mappedRoot), {
-    cwd: mappedRoot,
-    launchCwd: mappedRoot,
-    realRoot: "\\\\fileserver\\share\\project",
-    realCwd: "\\\\fileserver\\share\\project",
-  });
+    assert.deepEqual(resolveWorkspaceCwd(chatRoot, "", { workspaceRoot: wsRoot }), {
+      cwd: chatRoot, launchCwd: chatRoot, realRoot: chatRoot, realCwd: chatRoot,
+    }, code + " default");
+    assert.deepEqual(resolveWorkspaceCwd(chatRoot, ".", { workspaceRoot: wsRoot }), {
+      cwd: chatRoot, launchCwd: chatRoot, realRoot: chatRoot, realCwd: chatRoot,
+    }, code + " dot");
+    assert.deepEqual(resolveWorkspaceCwd(chatRoot, "tools", { workspaceRoot: wsRoot }), {
+      cwd: chatSub, launchCwd: chatSub, realRoot: chatRoot, realCwd: chatSub,
+    }, code + " sub");
+    // Double-relative cwd (mixed case) resolves cleanly to chatRoot or inside it, never sibling folders.
+    assert.deepEqual(resolveWorkspaceCwd(chatRoot, "projects/sample-app", { workspaceRoot: wsRoot }), {
+      cwd: chatRoot, launchCwd: chatRoot, realRoot: chatRoot, realCwd: chatRoot,
+    }, code + " repeated prefix");
+    assert.deepEqual(resolveWorkspaceCwd(chatRoot, "Projects/Sample-App/tools", { workspaceRoot: wsRoot }), {
+      cwd: chatSub, launchCwd: chatSub, realRoot: chatRoot, realCwd: chatSub,
+    }, code + " repeated prefix sub");
+    assert.equal(resolveWorkspaceCwd(chatRoot, "Other-Project", { workspaceRoot: wsRoot }), null, code + " sibling blocked");
+    assert.equal(resolveWorkspaceCwd(chatRoot, "\\\\other\\share", { workspaceRoot: wsRoot }), null, code + " external UNC blocked");
+  }
+
+  // 2) realpathSync.native returns kernel/volume prefixes (\Device\Mup\... or \\?\Volume{...}\...).
+  for (const odd of ["\\Device\\Mup\\fileserver\\share\\scripts\\projects\\sample-app", "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\scripts\\projects\\sample-app"]) {
+    t.mock.restoreAll();
+    t.mock.method(fs, "lstatSync", (/** @type {any} */ p) => knownDirs.has(norm(p)) ? dirStat : undefined);
+    t.mock.method(fs, "statSync", (/** @type {any} */ p) => {
+      if (knownDirs.has(norm(p))) return dirStat;
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    t.mock.method(fs.realpathSync, "native", () => odd);
+
+    assert.deepEqual(resolveWorkspaceCwd(chatRoot, "", { workspaceRoot: wsRoot }), {
+      cwd: chatRoot, launchCwd: chatRoot, realRoot: chatRoot, realCwd: chatRoot,
+    }, odd);
+    assert.deepEqual(resolveWorkspaceCwd(chatRoot, "tools", { workspaceRoot: wsRoot }), {
+      cwd: chatSub, launchCwd: chatSub, realRoot: chatRoot, realCwd: chatSub,
+    }, odd + " sub");
+  }
 });
 
 test("Stop while a detached background child holds stdout open after shell exit flags detached=true", async t => {

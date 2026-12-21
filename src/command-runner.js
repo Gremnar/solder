@@ -54,31 +54,43 @@ function isNetworkPath(name) {
 }
 
 /**
- * Strip Windows extended-length prefixes (`\\?\UNC\...`, `\\?\C:\...`) from a realpath result
- * so standard path comparisons (`path.relative`, `under`) stay consistent.
+ * Normalize a Windows native realpath result (`\\?\UNC\...` -> `\\...`, `\\?\X:\...` -> `X:\...`),
+ * returning "" for kernel/device/volume paths (e.g. `\Device\Mup\...`, `\\?\Volume{...}\...`) that
+ * cannot be compared as DOS or UNC paths.
  * @param {string} name
  */
 function normalizeRealPath(name) {
   if (!win || typeof name !== "string") return name;
   const extended = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(name);
-  if (!extended) return path.resolve(name);
-  const rest = extended[1];
-  if (/^UNC\\[^\\/:]+\\[^\\/:]+(?:\\.*)?$/i.test(rest)) return path.resolve("\\\\" + rest.slice(4));
-  if (/^[a-z]:\\/i.test(rest)) return path.resolve(rest);
-  return name;
+  if (extended) {
+    const rest = extended[1];
+    if (/^UNC\\[^\\/:]+\\[^\\/:]+(?:\\.*)?$/i.test(rest)) return path.resolve("\\\\" + rest.slice(4));
+    if (/^[a-z]:\\/i.test(rest)) return path.resolve(rest);
+    return "";
+  }
+  if (/^[a-z]:\\/i.test(name) || /^\\\\[^\\/:]+\\[^\\/:]+(?:\\.*)?$/i.test(name)) return path.resolve(name);
+  return "";
 }
 
-/** Standard Windows UNC path (`\\server\share` or `\\server\share\...`), normalized by `path.resolve`. @param {string} name */
-function isUncPath(name) {
-  return win && typeof name === "string" && path.isAbsolute(name) && path.resolve(name) === name
-    && !/[\x00-\x1f\x7f"*?<>|\u202a-\u202e\u2066-\u2069]/.test(name)
-    && /^\\\\(?!\.+(?:\\|$))[^\\/:]+\\(?!\.+(?:\\|$))[^\\/:]+(?:\\[^:]+|\\)?$/i.test(name);
+/**
+ * Try `fs.realpathSync.native` and normalize Windows extended prefixes.
+ * Falls back cleanly to `path.resolve(full)` with `resolved: false` when Windows SMB/DFS/offline-files
+ * drivers throw or return an unmappable kernel/volume path.
+ * @param {string} full
+ * @returns {{path: string, resolved: boolean}}
+ */
+function tryRealPath(full) {
+  const fallback = path.resolve(full);
+  try {
+    const normalized = normalizeRealPath(fs.realpathSync.native(fallback));
+    if (normalized) return { path: normalized, resolved: true };
+  } catch { /* SMB/DFS/offline-files driver error: fall back to lexical path */ }
+  return { path: fallback, resolved: false };
 }
 
-/** Whether a resolved path is an acceptable workspace or command cwd (local/mapped drive or Windows UNC share). @param {string} name */
-function workspacePath(name) {
-  if (localPath(name) || isUncPath(name)) return true;
-  return win && typeof name === "string" && /^[a-z]:\\$/i.test(name) && path.resolve(name) === name;
+/** @param {string} a @param {string} b */
+function samePath(a, b) {
+  return path.relative(a, b) === "";
 }
 
 /**
@@ -95,18 +107,18 @@ function linkTarget(from, text) {
 }
 
 /**
- * Walk path components via lstat/readlink only to detect any link leading to an external UNC/network path
- * before statSync/realpathSync can block on an unreachable server.
- * Walks from the drive or UNC share root so a symlink selected as the workspace folder itself is still caught,
- * while normal directories on a mapped network drive (`U:\project`) or inside an allowed UNC workspace pass.
- * @param {string} full @param {string} [allowedShare]
+ * Walk path components strictly below `stopRoot` via lstat/readlink only to detect any link leading
+ * to an external UNC/network path before statSync/realpathSync can block on an unreachable server.
+ * Segments at or above `stopRoot` belong to the user's trusted workspace/working folder and are never rejected.
+ * @param {string} full @param {string} stopRoot @param {string[]} [allowedShares]
  */
-function hasNetworkLink(full, allowedShare = "") {
-  const allowed = (/** @type {string} */ target) => !!allowedShare && under(target, allowedShare);
+function hasNetworkLink(full, stopRoot, allowedShares = []) {
+  const allowed = (/** @type {string} */ target) => allowedShares.some(share => under(target, share));
+  const rootResolved = path.resolve(stopRoot);
   for (let at = path.resolve(full), hops = 0; ;) {
     if (isNetworkPath(at) && !allowed(at)) return true;
-    const start = path.parse(at).root;
-    const parts = at.slice(start.length).split(/[\\/]/).filter(Boolean);
+    const start = under(at, rootResolved) ? rootResolved : path.parse(at).root;
+    const parts = path.relative(start, at).split(/[\\/]/).filter(Boolean);
     let dir = start, next = "";
     for (let i = 0; i < parts.length && !next; i++) {
       dir = path.join(dir, parts[i]);
@@ -114,9 +126,10 @@ function hasNetworkLink(full, allowedShare = "") {
       try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { continue; }
       if (!st || !st.isSymbolicLink()) continue;
       let target;
-      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
-      if (target === "") return false;
-      if (target === null || (isNetworkPath(target) && !allowed(target)) || ++hops > 40) return true;
+      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { continue; }
+      if (target === "" || target === null) continue;
+      if (isNetworkPath(target) && !allowed(target)) return true;
+      if (++hops > 40) return true;
       next = path.join(target, ...parts.slice(i + 1));
     }
     if (!next) return false;
@@ -125,38 +138,48 @@ function hasNetworkLink(full, allowedShare = "") {
 }
 
 /**
- * Resolve and validate a command working directory inside the workspace root (local drive, mapped network drive,
- * or direct UNC share). Rejects external UNC/network paths and external network-pointing links before touching
- * statSync/realpathSync. Preserves mapped-drive paths in `launchCwd` so Windows `.cmd`/`.bat` shims do not fail
- * with UNC working directories, while tracking normalized `realRoot`/`realCwd` for identity and recheck.
+ * Resolve and validate a command working directory inside the user's trusted workspace / chat working folder
+ * (`root`: local drive, mapped network drive, DFS share, or direct UNC share).
+ * Trusts `root` itself (never rejecting it for mapped-drive/DFS reparse points or `realpathSync.native` driver
+ * quirks), while rejecting model-supplied external UNC strings and external network-pointing links strictly below
+ * `root` before calling `statSync`/`realpathSync`. When `workspaceRoot` is an ancestor of `root` (chat working
+ * subfolder), tolerates a repeated workspace-relative `cwd` prefix that resolves to `root` or inside it.
+ * Preserves mapped-drive paths in `launchCwd` so Windows `.cmd`/`.bat` shims do not fail with UNC working dirs.
  * @param {string} root @param {string} [rawCwd]
+ * @param {{workspaceRoot?: string, onProblem?: (detail: string) => void}} [options]
  * @returns {{cwd: string, launchCwd: string, realRoot: string, realCwd: string} | null}
  */
-function resolveWorkspaceCwd(root, rawCwd = "") {
-  if (typeof root !== "string" || !root.trim()) return null;
+function resolveWorkspaceCwd(root, rawCwd = "", options = {}) {
+  const fail = (/** @type {string} */ detail) => {
+    try { if (typeof options?.onProblem === "function") options.onProblem(detail); } catch { /* ignore */ }
+    return null;
+  };
+  if (typeof root !== "string" || !root.trim()) return fail("no working folder is set");
   const trimmedRoot = root.trim();
-  const rootWasNetwork = isNetworkPath(trimmedRoot);
+  if (!path.isAbsolute(trimmedRoot)) return fail(`working folder is not an absolute path: ${trimmedRoot}`);
   const resolvedRoot = path.resolve(trimmedRoot);
-  if (rootWasNetwork ? !isUncPath(resolvedRoot) : !workspacePath(resolvedRoot)) return null;
-  const rootIsNetwork = isUncPath(resolvedRoot);
+  const rootIsNetwork = isNetworkPath(resolvedRoot);
 
   const trimmed = typeof rawCwd === "string" ? rawCwd.trim() : "";
-  const candidate = trimmed ? path.resolve(resolvedRoot, trimmed) : resolvedRoot;
   if (trimmed && isNetworkPath(trimmed)) {
-    if (!rootIsNetwork || !isUncPath(candidate) || !under(candidate, resolvedRoot)) return null;
+    const directCandidate = path.resolve(resolvedRoot, trimmed);
+    if (!rootIsNetwork || !isNetworkPath(directCandidate) || !under(directCandidate, resolvedRoot)) {
+      return fail(`external network path is not allowed: ${trimmed}`);
+    }
   }
-  if (!workspacePath(candidate)) return null;
-  if (isNetworkPath(candidate) && (!rootIsNetwork || !under(candidate, resolvedRoot))) return null;
 
-  const allowedShare = rootIsNetwork ? resolvedRoot : "";
-  if (hasNetworkLink(resolvedRoot, allowedShare) || (candidate !== resolvedRoot && hasNetworkLink(candidate, allowedShare))) return null;
-  try {
-    if (!fs.statSync(resolvedRoot).isDirectory()) return null;
-    const realRoot = normalizeRealPath(fs.realpathSync.native(resolvedRoot));
-    if (!workspacePath(realRoot)) return null;
-    if (!fs.statSync(candidate).isDirectory()) return null;
-    const realCwd = normalizeRealPath(fs.realpathSync.native(candidate));
-    if (!workspacePath(realCwd) || !under(realCwd, realRoot)) return null;
+  let rootIsDir = false;
+  try { rootIsDir = fs.statSync(resolvedRoot).isDirectory(); } catch { rootIsDir = false; }
+  if (!rootIsDir) return fail(`working folder does not exist or is not a directory: ${resolvedRoot}`);
+
+  const rootReal = tryRealPath(resolvedRoot);
+  const allowedShares = [
+    ...(rootIsNetwork ? [resolvedRoot] : []),
+    ...(isNetworkPath(rootReal.path) ? [rootReal.path] : []),
+  ];
+
+  /** @param {string} realRoot @param {string} realCwd @param {string} candidate */
+  const finish = (realRoot, realCwd, candidate) => {
     const rel = path.relative(realRoot, realCwd);
     const mappedCwd = !rootIsNetwork && isNetworkPath(realCwd)
       ? (rel ? path.join(resolvedRoot, rel) : resolvedRoot)
@@ -164,9 +187,59 @@ function resolveWorkspaceCwd(root, rawCwd = "") {
     const cwd = under(candidate, resolvedRoot) ? candidate : (mappedCwd || realCwd);
     const launchCwd = mappedCwd || realCwd;
     return { cwd, launchCwd, realRoot, realCwd };
-  } catch {
-    return null;
+  };
+
+  if (!trimmed) return finish(rootReal.path, rootReal.path, resolvedRoot);
+
+  let candidate = path.resolve(resolvedRoot, trimmed);
+  if (samePath(candidate, resolvedRoot)) return finish(rootReal.path, rootReal.path, resolvedRoot);
+
+  if (isNetworkPath(candidate) && (!rootIsNetwork || !under(candidate, resolvedRoot))) {
+    return fail(`external network path is not allowed: ${trimmed}`);
   }
+  if (!under(candidate, resolvedRoot)) {
+    return fail(`resolves outside the working folder ${resolvedRoot}: ${candidate}`);
+  }
+
+  if (hasNetworkLink(candidate, resolvedRoot, allowedShares)) {
+    return fail(`contains a link to an external network path: ${candidate}`);
+  }
+
+  let existsAsDir = false;
+  try { existsAsDir = fs.statSync(candidate).isDirectory(); } catch { existsAsDir = false; }
+
+  // If the chat's working folder is a subfolder of the workspace and the model repeated that
+  // workspace-relative prefix (e.g. cwd: "sub/project"), accept it when it lands on or inside `resolvedRoot`.
+  if (!existsAsDir && !path.isAbsolute(trimmed) && !isNetworkPath(trimmed) && typeof options?.workspaceRoot === "string" && options.workspaceRoot.trim()) {
+    const wsRoot = path.resolve(options.workspaceRoot.trim());
+    if (under(resolvedRoot, wsRoot) && !samePath(resolvedRoot, wsRoot)) {
+      const alt = path.resolve(wsRoot, trimmed);
+      if (under(alt, resolvedRoot)) {
+        if (samePath(alt, resolvedRoot)) return finish(rootReal.path, rootReal.path, resolvedRoot);
+        const normalizedAlt = path.join(resolvedRoot, path.relative(resolvedRoot, alt));
+        if (hasNetworkLink(normalizedAlt, resolvedRoot, allowedShares)) {
+          return fail(`contains a link to an external network path: ${normalizedAlt}`);
+        }
+        try {
+          if (fs.statSync(normalizedAlt).isDirectory()) {
+            candidate = normalizedAlt;
+            existsAsDir = true;
+          }
+        } catch { /* keep primary failure below */ }
+      }
+    }
+  }
+
+  if (!existsAsDir) return fail(`directory does not exist or is not a directory: ${candidate}`);
+
+  const cwdReal = tryRealPath(candidate);
+  if (rootReal.resolved && cwdReal.resolved) {
+    if (!under(cwdReal.path, rootReal.path)) {
+      return fail(`resolves outside the working folder ${resolvedRoot}: ${cwdReal.path}`);
+    }
+    return finish(rootReal.path, cwdReal.path, candidate);
+  }
+  return finish(resolvedRoot, candidate, candidate);
 }
 
 /** @param {string} name */
@@ -290,20 +363,24 @@ function powerShellScript(command) {
  * Resolves `cwd` inside the workspace root and creates a stable per-chat remember key from `(command, resolved cwd)`.
  * Every valid command is repeatable (`repeatable: true`) and preserves the user's real environment.
  *
- * @param {{cwd:string, binding?:string, env?:NodeJS.ProcessEnv}} context
+ * @param {{cwd:string, workspaceRoot?:string, binding?:string, env?:NodeJS.ProcessEnv}} context
  * @param {any} args
- * @param {(code:"invalid"|"folder"|"other")=>void} [reportProblem]
+ * @param {(code:"invalid"|"folder"|"other", detail?:string)=>void} [reportProblem]
  * @returns {{program:string, argv:string[], cwd:string, realRoot:string, realCwd:string, command:string, key:string, stamp:string, repeatable:true,
  *   timeoutMs:number, timeoutSeconds:number, env:NodeJS.ProcessEnv} | null}
  */
-function commandPlan({ cwd: root, binding = "", env = process.env }, args, reportProblem) {
-  const refuse = (/** @type {"invalid"|"folder"|"other"} */ code) => {
-    try { if (typeof reportProblem === "function") reportProblem(code); } catch { /* Refusal stands. */ }
+function commandPlan({ cwd: root, workspaceRoot = "", binding = "", env = process.env }, args, reportProblem) {
+  const refuse = (/** @type {"invalid"|"folder"|"other"} */ code, detail = "") => {
+    try { if (typeof reportProblem === "function") reportProblem(code, detail); } catch { /* Refusal stands. */ }
     return null;
   };
   if (!validCommand(args)) return refuse("invalid");
-  const resolved = resolveWorkspaceCwd(root, typeof args.cwd === "string" ? args.cwd : "");
-  if (!resolved) return refuse("folder");
+  let folderDetail = "";
+  const resolved = resolveWorkspaceCwd(root, typeof args.cwd === "string" ? args.cwd : "", {
+    workspaceRoot,
+    onProblem: detail => { folderDetail = detail; },
+  });
+  if (!resolved) return refuse("folder", folderDetail);
   const { cwd: runDir, realRoot, realCwd } = resolved;
   const command = normalizeCommand(args.command);
   const timeoutSeconds = clampTimeout(args.timeout_seconds);

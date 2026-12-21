@@ -55,11 +55,15 @@ function fakeRunner(t) {
       next.settle(r);
     },
   };
-  runner.commandPlan = (/** @type {any} */ context, /** @type {any} */ args) => {
+  runner.commandPlan = (/** @type {any} */ context, /** @type {any} */ args, /** @type {any} */ reportProblem) => {
     if (!args || typeof args.command !== "string" || !args.command.trim()) return null;
     fake.plans.push({ context, args });
-    const resolved = runner.resolveWorkspaceCwd(context.cwd, typeof args.cwd === "string" ? args.cwd : "");
-    if (!resolved) return null;
+    let detail = "";
+    const resolved = runner.resolveWorkspaceCwd(context.cwd, typeof args.cwd === "string" ? args.cwd : "", {
+      workspaceRoot: context.workspaceRoot,
+      onProblem: (/** @type {string} */ d) => { detail = d; },
+    });
+    if (!resolved) { reportProblem?.("folder", detail); return null; }
     const command = args.command.trim();
     const key = JSON.stringify([context.binding, command, resolved.realCwd.toLowerCase()]);
     return { program: "powershell.exe", argv: ["-Command", command], cwd: resolved.cwd, realRoot: resolved.realRoot, realCwd: resolved.realCwd, command, key, stamp: key, repeatable: true, timeoutMs: 120_000, timeoutSeconds: 120, env: {} };
@@ -300,5 +304,44 @@ test("Mapped network drive workspace keeps mapped-drive cwd across prepareComman
   assert.equal(fake.started.at(-1)?.plan.cwd, mappedSub);
 
   assert.equal(panel.prepareCommand(mappedRun, chat, { command: "get-date", cwd: "\\\\other\\share" }), null);
+
+  // Mapped-drive chat subfolder with repeated mixed-case prefix and DFS/realpath fallback works end-to-end.
+  const subChatRoot = "U:\\project\\Projects\\Sample-App";
+  const subChat = { ...Engine.newChat(), folder: "Projects/Sample-App", model: "model-a", titleSource: "user" };
+  t.mock.restoreAll();
+  const subNorm = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
+  const subKnown = new Set([mappedRoot, subChatRoot].map(subNorm));
+  t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    if (subNorm(p) === subNorm(mappedRoot)) return /** @type {any} */ ({ isDirectory: () => false, isSymbolicLink: () => true });
+    if (subKnown.has(subNorm(p))) return dirStat;
+    return realLstat(p, opts);
+  });
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)), "must not stat external UNC: " + p);
+    if (subKnown.has(subNorm(p))) return dirStat;
+    return realStat(p, opts);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    if (subKnown.has(subNorm(p))) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    return realRealpath(p);
+  });
+  panel.chat = subChat;
+  const subRun = { id: subChat.id, chat: subChat, tools: panel.toolsFor(subChat), counted: true, interactive: true, approvals: [], route: panel._client, decided: [] };
+  panel.runs.set(subChat.id, subRun);
+  await panel.store.save(subChat, { strict: true });
+
+  const cardDefault = panel.prepareCommand(subRun, subChat, { command: "get-date" });
+  assert.ok(cardDefault);
+  assert.equal(cardDefault.cwd, subChatRoot);
+  assert.equal((await cardDefault.execute(true, live(), always, { approved: true, started() {} })).failed, false);
+  assert.equal(fake.started.at(-1)?.plan.cwd, subChatRoot);
+
+  const cardRepeated = panel.prepareCommand(subRun, subChat, { command: "get-date", cwd: "projects/sample-app" });
+  assert.ok(cardRepeated);
+  assert.equal(cardRepeated.cwd, subChatRoot);
+  assert.equal(cardRepeated.allowed, true, "repeated chat working folder prefix shares remember key with default cwd");
+  assert.equal((await cardRepeated.execute(false, live(), always, { approved: true, started() {} })).failed, false);
+  assert.equal(fake.started.at(-1)?.plan.cwd, subChatRoot);
+
   panel.chat = first;
 });
