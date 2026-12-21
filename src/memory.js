@@ -11,7 +11,8 @@ const { TEXTS } = require("./prompt.js");
 /** @typedef {import("./knowledge.js").Scope} Scope */
 /** @typedef {import("./knowledge.js").Source} Source */
 /** @typedef {import("./knowledge.js").Entry & {topic:string, updated:number, pinned?:boolean}} Fact */
-/** @typedef {{rev:string, endpoint:string, reviewer:string, facts:Fact[], turns:number, reviewed?:string}} State */
+/** @typedef {{id:string, binding:string, index:number, hash:string, text:string}} Candidate */
+/** @typedef {{rev:string, endpoint:string, reviewModel:string, facts:Fact[], turns:number, reviewed?:string}} State */
 const CHANGED = "Automatic memory or its scope changed. Open Project knowledge again.";
 const LIMIT = 40;
 const TOPIC = /^[a-z][a-z0-9-]{2,47}$/;
@@ -42,6 +43,20 @@ function overlap(words, text) {
   return [...terms(text)].filter(t => words.has(t));
 }
 
+const UNCERTAIN = /\b(?:maybe|probably|presumably|apparently|today|tomorrow|temporarily|temporary|todo|might|guess|perhaps|experiment|for now|this time)\b/i;
+
+/** Take at most one standalone user sentence, never the composed message.
+ * Only the reviewer decides whether this really is a lasting decision.
+ * @param {string} question */
+function candidate(question) {
+  if (typeof question !== "string" || issue(question) || /[?{}|\x60]|(?:do not|don't|never) (?:save|remember|store|share)|\b(?:private|confidential|sensitive|credential|token|pin)\b/i.test(question)
+      || UNCERTAIN.test(question)) return "";
+  const sentence = question.split(/(?<=[.!])\s+/, 1)[0];
+  if (sentence.length > 240 || terms(sentence).size < 2) return "";
+  return /\b(?:uses?|always|never|decided|decision|chose[n]?|standard(?:ize)?|prefer|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead of|must)\b/i.test(sentence)
+    ? sentence : "";
+}
+
 /** @param {Fact} fact */
 function describe(fact) {
   return { topic: fact.topic, kind: fact.kind, text: fact.text, ...(fact.pinned ? { userEdited: true } : {}) };
@@ -54,6 +69,10 @@ class ProjectMemory {
     this.panel = ui.panel;
     /** @type {AbortController|undefined} */
     this.pending = undefined;
+    // Per window, not chat history or SQLite. Forget, corrections and consent
+    // changes invalidate prior candidates even if another window made the change.
+    /** @type {Map<string,{rev:string, turns:number, entries:Candidate[]}>} */
+    this.recent = new Map();
   }
 
   /** @param {Scope} scope @returns {State} */
@@ -61,22 +80,23 @@ class ProjectMemory {
     return this.ui.store.withDB(db => {
       db.exec("CREATE TABLE IF NOT EXISTS automatic(scope TEXT PRIMARY KEY,rev TEXT,turns INTEGER,data BLOB CHECK(length(data)<=384000)) STRICT");
       const row = db.prepare("SELECT rev,turns,data FROM automatic WHERE scope=?").get(scope.key);
-      if (!row) return { rev: "", endpoint: "", reviewer: "", facts: [], turns: 0 };
+      if (!row) return { rev: "", endpoint: "", reviewModel: "", facts: [], turns: 0 };
       const bytes = Buffer.from(/** @type {Uint8Array} */ (row.data));
       const data = JSON.parse(bytes.toString("utf8"));
       if (typeof row.rev !== "string" || !row.rev.endsWith("-" + digest(bytes)) || typeof row.turns !== "number"
         || !Array.isArray(data.facts) || data.facts.length > LIMIT || !data.facts.every(valid))
         throw new KnowledgeError("Automatic memory is damaged.");
-      return { ...data, rev: row.rev, turns: row.turns };
+      // An older duplicate-only review grant never authorizes sharing user text.
+      return { ...data, reviewModel: data.reviewModel || "", rev: row.rev, turns: row.turns };
     });
   }
 
   /** A concurrent change (including Forget or Off followed by On) retires outstanding work.
    * @param {Scope} scope @param {State} state */
   write(scope, state, completed = false, review = false) {
-    const { endpoint, reviewer, facts, turns, reviewed } = state;
+    const { endpoint, reviewModel, facts, turns, reviewed } = state;
     if (!facts.every(valid) || facts.length > LIMIT) throw new KnowledgeError("Invalid automatic memory.");
-    const bytes = Buffer.from(JSON.stringify({ endpoint, reviewer, facts, reviewed }));
+    const bytes = Buffer.from(JSON.stringify({ endpoint, reviewModel, facts, reviewed }));
     const hash = "-" + digest(bytes);
     const rev = completed && state.rev.endsWith(hash) ? state.rev : crypto.randomUUID() + hash;
     this.ui.store.withDB(db => {
@@ -137,8 +157,8 @@ class ProjectMemory {
     const row = await win.showQuickPick([
       { label: on ? "Turn off automatic memory" : "Turn on automatic memory…", action: "toggle",
         detail: on ? "Keep saved memories. Stop learning, recall and review." : "Share relevant memories with this folder's coding model." },
-      ...(on ? [{ label: state.reviewer ? "Turn off Assist review" : "Set up unbilled Assist review…", action: "review",
-        detail: state.reviewer ? "Confirmed model · " + state.reviewer : "Optional duplicate cleanup after five completed turns" }] : []),
+      ...(on ? [{ label: state.reviewModel ? "Turn off Assist review" : "Set up unbilled Assist review…", action: "review",
+        detail: state.reviewModel ? "Confirmed model · " + state.reviewModel : "Optional review of recent user decisions and memories every five turns" }] : []),
       { label: "How automatic memory works", action: "help" },
       ...state.facts.map(fact => ({ label: fact.topic + " · " + fact.text, action: fact.topic, fact,
         detail: fact.kind + (fact.pinned ? " · edited by you" : "") + (fact.source ? " · " + fact.source.file : "") })),
@@ -178,11 +198,11 @@ class ProjectMemory {
       else return;
     } else if (row.action === "help") {
       return void await win.showInformationMessage("Automatic memory", { modal: true, detail:
-        "One trusted project or working folder. On ordinary writable questions, the model can remember a decision or a finding from a saved file. Up to three matching observations go to the configured gateway. Changed or unsaved sources are skipped. Personal notes stay separate.\n\nForget removes the local memory. It cannot retract earlier requests, quoted replies or history. A future turn can learn the fact again. See Guide for limits." });
+        "One trusted project or working folder. On ordinary writable questions, the model can remember a decision or a finding from a saved file. Up to three matching observations go to the configured gateway. Changed or unsaved sources are skipped. Personal notes stay separate. Optional Assist review can send up to five short user sentences and six memories every five completed turns to recover missed decisions, correct or consolidate.\n\nForget removes the local memory. It cannot retract earlier requests, quoted replies or history. A future turn can learn the fact again. See Guide for limits." });
     } else if (row.action === "toggle" && on) {
-      state.endpoint = state.reviewer = "";
-    } else if (row.action === "review" && state.reviewer) {
-      state.reviewer = "";
+      state.endpoint = state.reviewModel = "";
+    } else if (row.action === "review" && state.reviewModel) {
+      state.reviewModel = "";
     } else {
       const { endpoint, origin } = this.route(p.chat);
       if (!on) {
@@ -196,14 +216,16 @@ class ProjectMemory {
         if (!ids.length) throw new KnowledgeError("No listed Assist model available. Check Settings and refresh the model list.");
         const id = await win.showQuickPick(ids, { title: "Choose an unbilled Assist model at " + origin });
         if (!id || await win.showWarningMessage("Confirm this model is unbilled", { modal: true,
-          detail: id + " at " + origin + " can receive up to six automatic memories every five turns to remove duplicates. Solder cannot verify pricing. No fallback." }, "Confirm unbilled") !== "Confirm unbilled") return;
+          detail: scope.root + "\n\nEvery five eligible turns, " + id + " at " + origin +
+            " can receive up to five short sentences from your new messages in this scope (up to 240 characters each) and six automatic memories. It can save a sentence verbatim as a decision, correct one or remove a duplicate. No attachments, personal notes or tool output. Keep sensitive details out. Solder cannot verify pricing. No fallback." }, "Confirm unbilled") !== "Confirm unbilled") return;
         if (!this.candidates().includes(id)) throw new KnowledgeError(CHANGED);
-        state.reviewer = id;
+        state.reviewModel = id;
       }
       if (state.endpoint !== this.route(p.chat).endpoint) throw new KnowledgeError(CHANGED);
     }
     current();
     this.cancel();
+    this.recent.delete(scope.key);
     state.turns = 0;
     delete state.reviewed;
     this.write(scope, state);
@@ -231,14 +253,28 @@ class ProjectMemory {
 
   /** One idle attempt per five successful turns. The fifth checkpoint claims
    * the work across windows. No transcript, tools, session, retry or fallback.
-   * @param {MemoryTurn} turn */
-  schedule(turn) {
-    const { state } = turn;
-    if (!state.reviewer || state.turns % 5 || state.facts.length < 2 || this.pending || this.panel.chat !== turn.run.chat) return;
+   * @param {MemoryTurn} turn @param {string} before */
+  schedule(turn, before) {
+    const { state, scope, run } = turn;
+    if (!state.reviewModel) return;
+    const prior = this.recent.get(scope.key);
+    this.recent.delete(scope.key);
+    let entries = prior?.rev === before && prior.turns + 1 === state.turns ? prior.entries : [];
+    if (before !== state.rev) {
+      // A foreground save takes precedence over related earlier evidence.
+      const saved = terms(state.facts[0].text);
+      entries = entries.filter(e => overlap(saved, e.text).length < 2);
+    } else if (turn.evidence) entries.unshift(turn.evidence);
+    if (state.turns % 5) {
+      if (this.recent.size >= 8) this.recent.delete(this.recent.keys().next().value ?? "");
+      if (entries.length) this.recent.set(scope.key, { rev: state.rev, turns: state.turns, entries });
+      return;
+    }
+    if ((!entries.length && state.facts.length < 2) || this.pending || this.panel.chat !== run.chat) return;
     const controller = this.pending = new AbortController();
     const timer = setTimeout(() => {
       const deadline = setTimeout(() => controller.abort(), 15000);
-      this.review(turn, controller.signal).catch(() => {}).finally(() => {
+      this.review(turn, entries, controller.signal).catch(() => {}).finally(() => {
         clearTimeout(deadline);
         if (this.pending === controller) this.pending = undefined;
       });
@@ -246,26 +282,64 @@ class ProjectMemory {
     controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
   }
 
-  /** @param {MemoryTurn} turn @param {AbortSignal} signal */
-  async review(turn, signal) {
+  /** @param {Candidate} entry */
+  eligible(entry) {
+    const p = this.panel, chat = p.store.held(entry.id);
+    const message = chat?.messages[entry.index];
+    return message?.role === "user" && !message.meta?.personalNote && !message.meta?.attachments?.length
+      && typeof message.meta?.typed === "string" && digest(message.meta.typed) === entry.hash
+      && !p.store.removed.has(entry.id) && !p.store.changedElsewhere(entry.id)
+      && this.ui.choices(chat, true).some(s => s.binding === entry.binding);
+  }
+
+  /** @param {MemoryTurn} turn @param {Candidate[]} entries @param {AbortSignal} signal */
+  async review(turn, entries, signal) {
     const { state, scope, run } = turn, p = this.panel;
-    const model = state.reviewer;
-    const facts = state.facts.filter(f => !f.pinned).slice(0, 6).filter(f => turn.fresh(f));
-    if (facts.length < 2) return;
+    const model = state.reviewModel;
+    const usable = entries.filter(e => this.eligible(e));
+    const decisions = usable.map(e => e.text);
+    const others = [...new Set(usable.map(e => e.id))].filter(id => id !== run.id);
+    const words = terms(decisions.join(" "));
+    const facts = state.facts.filter(f => !f.pinned)
+      .map(f => ({ f, hits: overlap(words, f.text).length })).sort((a, b) => b.hits - a.hits)
+      .slice(0, 6).map(item => item.f).filter(f => turn.fresh(f))
+      .sort((a, b) => state.facts.indexOf(a) - state.facts.indexOf(b));
+    if (!decisions.length && facts.length < 2) return;
     const guard = () => {
       if (signal.aborted || p.runs.size || p.chat !== run.chat || !turn.current(true) || !this.candidates().includes(model)
-          || facts.some(f => !turn.fresh(f))) throw new KnowledgeError(CHANGED);
+          || usable.some(e => !this.eligible(e)) || others.some(id => !p.store.currentOnDisk(id)) || facts.some(f => !turn.fresh(f))) throw new KnowledgeError(CHANGED);
     };
     guard();
-    const fingerprint = digest(JSON.stringify(facts));
+    const fingerprint = digest(JSON.stringify([facts, decisions]));
     if (state.reviewed === fingerprint) return;
-    const content = TEXTS.reviewMemory + "\n" + JSON.stringify(facts.map((fact, i) => ({ number: i + 1, ...describe(fact) })));
+    const content = TEXTS.reviewMemory + "\n" + JSON.stringify({
+      candidates: decisions.map((text, i) => ({ number: i + 1, text })),
+      memories: facts.map((fact, i) => ({ number: i + 1, ...describe(fact) })),
+    });
     const reply = await p.replyFor(null, { model, assist: true, stream: false, background: true, signal,
       messages: [{ role: "user", content }], beforeSend: guard });
     guard();
     if (reply.calls?.length || !/^(?:stop|end_turn|completed)$/.test(reply.finishReason)) return;
     if (reply.content.trim() === "NONE") {
       state.reviewed = fingerprint;
+      this.write(scope, state, false, true);
+      return;
+    }
+    const save = /^SAVE ([1-5]) ([a-z][a-z0-9-]{2,47})$/.exec(reply.content.trim());
+    if (save) {
+      const index = Number(save[1]) - 1, text = decisions[index], topic = save[2];
+      if (!text) return;
+      const fact = { topic, kind: "Decision", text, source: null, updated: Date.now() };
+      const previous = state.facts.find(f => f.topic === topic);
+      const tokens = terms(text);
+      const related = (/** @type {string} */ other) => overlap(tokens, other).length >= 2;
+      if (!valid(fact) || decisions.slice(0, index).some(related)) return;
+      // Only a presented decision can be corrected. Don't bypass a protected
+      // entry or leave contradictory advice behind by inventing another slug.
+      if (previous && (previous.kind !== "Decision" || !facts.includes(previous) || !related(previous.text))) return;
+      if (!previous && state.facts.length >= LIMIT) return;
+      if (state.facts.some(f => f.text === text || (f !== previous && related(f.text)))) return;
+      state.facts = [fact, ...state.facts.filter(f => f !== previous)];
       this.write(scope, state, false, true);
       return;
     }
@@ -289,6 +363,8 @@ class MemoryTurn {
     this.recipient = recipient;
     this.client = owner.panel.client();
     this.words = terms(question.slice(0, 4000));
+    const text = state.reviewModel && candidate(question);
+    this.evidence = text ? { id: run.id, binding: scope.binding, index: run.chat.messages.length, hash: digest(question), text } : null;
     /** @type {Map<string,Source>} */
     this.sources = new Map();
     this.proposal = "";
@@ -397,7 +473,7 @@ class MemoryTurn {
     if (fields.length !== (kind === "Finding" ? 5 : 4) || (file && !source) || !text?.trim()) return;
     const fact = { topic, kind, text: text.trim(), source: source || null, updated: Date.now() };
     if (!valid(fact) || !this.fresh(fact) || (kind === "Decision" && !overlap(this.words, text).length)
-        || /\b(?:maybe|probably|presumably|apparently|today|tomorrow|temporarily|todo|might|guess)\b/i.test(text)) return;
+        || UNCERTAIN.test(text)) return;
     const { facts } = this.state;
     const previous = facts.find(f => f.topic === topic);
     if (previous && (previous.pinned || previous.kind !== kind || (previous.text === fact.text && previous.source?.hash === source?.hash) ||
@@ -413,9 +489,10 @@ class MemoryTurn {
       if (this.proposal) {
         try { this.learn(); } catch { /* discard malformed suggestions */ }
       }
-      if (!this.proposal && !this.state.reviewer) return;
+      if (!this.proposal && !this.state.reviewModel) return;
+      const before = this.state.rev;
       this.owner.write(this.scope, this.state, true);
-      this.owner.schedule(this);
+      this.owner.schedule(this, before);
     } catch { /* Memory never changes a successful chat into a failure. */ }
   }
 }

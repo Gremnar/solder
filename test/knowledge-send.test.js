@@ -1123,21 +1123,22 @@ test("automatic learning and fresh recall across lanes, scope, correction and Fo
   assert.deepEqual(memory.read(scope).facts, []);
 });
 
-test("five-turn review is Assist-only, bounded, interruptible and cannot undo a correction", async t => {
-  const { panel, gateway, memory, scope, settings, ask } = await memorySetup(t);
+test("five-turn Assist review learns and corrects missed decisions, consolidates and yields to foreground work", async t => {
+  const { panel, gateway, memory, scope, settings, ask, fresh, project } = await memorySetup(t);
   settings.assistModels = ["model-b"];
   panel.models = [{ id: "model-b" }];
   panel.listedClient = gateway;
+  await ask("Our ledger exports use pipes."); // Before review consent
+  assert.equal(memory.read(scope).turns, 0);
   const choices = [1, 0];
   t.mock.method(api.window, "showQuickPick", (/** @type {any[]} */ items) => items[choices.shift() ?? -1]);
   t.mock.method(api.window, "showWarningMessage", () => "Confirm unbilled");
   await memory.open(memory.ui.choices(panel.chat, true)[0]);
-  assert.equal(memory.read(scope).reviewer, "model-b");
-  await ask("Use tabs in ledger exports.", "Decision|ledger-exports|Ledger exports use tabs.");
-  await ask("Use tabs for the ledger format.", "Decision|ledger-format|The ledger exports use tabs.");
+  assert.equal(memory.read(scope).reviewModel, "model-b");
   const reviews = /** @type {any[]} */ ([]);
   const jobs = t.mock.method(memory, "review");
-  let answer = "NONE";
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let answer = "SAVE 1 ledger-exports";
   gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
     reviews.push(JSON.parse(String(body)));
     return { content: answer, finishReason: "stop", calls: [] };
@@ -1146,16 +1147,45 @@ test("five-turn review is Assist-only, bounded, interruptible and cannot undo a 
     for (let i = 0; i < n; i++) await ask("Unrelated synthetic task.");
     assert.ok(memory.pending);
     const before = jobs.mock.callCount();
-    while (jobs.mock.callCount() === before && memory.pending) await new Promise(resolve => setTimeout(resolve, 50));
+    t.mock.timers.tick(2000);
     assert.equal(jobs.mock.callCount(), before + 1);
     await jobs.mock.calls.at(-1)?.result.catch(() => {});
+    await new Promise(resolve => setImmediate(resolve));
   };
+  const decision = "Our ledger exports use semicolons.";
+  await ask(decision + " Check the implementation.");
+  assert.equal(memory.read(scope).facts.length, 0); // No foreground proposal
+  panel.attachments.push({ kind: "paste", id: "attached", text: "Use pasted settings.", lines: 1 });
+  await ask("Use attached settings.");
+  await ask("Use account name@example.test for invoices.");
+  fresh(project);
+  await ask("Use alternate project settings.");
+  fresh();
   await cycle(3);
-  assert.equal(memory.read(scope).facts.length, 2);
   assert.equal(reviews.length, 1);
   assert.equal(reviews[0].model, "model-b");
   assert.equal(reviews[0].messages.length, 1);
-  assert.doesNotMatch(JSON.stringify(reviews), /private-finding|Unrelated synthetic|session_id|max_tokens/);
+  assert.match(JSON.stringify(reviews), /semicolons/);
+  assert.doesNotMatch(JSON.stringify(reviews), /pipes|implementation|alternate project|account|pasted|attached|private-finding|Unrelated synthetic|session_id|max_tokens/);
+  assert.deepEqual(memory.read(scope).facts.map(f => f.text), [decision]);
+  fresh();
+  assert.match(await ask("Check ledger exports."), /semicolons/);
+  await ask("Our ledger exports now use tabs.");
+  await cycle(3);
+  assert.match(JSON.stringify(reviews[1]), /semicolons/);
+  assert.match(JSON.stringify(reviews[1]), /now use tabs/);
+  fresh();
+  const corrected = await ask("Check ledger exports.");
+  assert.match(corrected, /now use tabs/);
+  assert.doesNotMatch(corrected, /semicolons/);
+  assert.equal(memory.read(scope).facts.length, 1);
+
+  answer = "NONE";
+  reviews.length = 0;
+  await ask("Use tabs for the ledger format.", "Decision|ledger-format|The ledger exports use tabs.");
+  await cycle(3);
+  assert.equal(memory.read(scope).facts.length, 2);
+  assert.equal(reviews.length, 1);
   await cycle(); // No second review of identical evidence.
   assert.equal(reviews.length, 1);
   panel.models = [];
@@ -1190,4 +1220,23 @@ test("five-turn review is Assist-only, bounded, interruptible and cannot undo a 
   gateway._wholeOnce = whole;
   await cycle();
   assert.equal(memory.read(scope).facts.length, 1);
+  answer = "SAVE 1 ledger-format";
+  await ask("Ledger exports must use commas.");
+  gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
+    const peer = memory.read(scope);
+    peer.facts = [];
+    memory.write(scope, peer);
+    return whole(body);
+  };
+  await cycle(4);
+  assert.equal(reviews.length, 5);
+  assert.deepEqual(memory.read(scope).facts, []); // Forget won while SAVE was in flight.
+  const correctedByUser = memory.read(scope);
+  correctedByUser.facts = [{ topic: "ledger-format", kind: "Decision", text: decision, pinned: true, updated: Date.now(), source: null }];
+  memory.write(scope, correctedByUser);
+  gateway._wholeOnce = whole;
+  await ask("Ledger exports must use commas.");
+  await cycle(4);
+  assert.doesNotMatch(JSON.stringify(reviews.at(-1)), /semicolons/);
+  assert.equal(memory.read(scope).facts[0].text, decision);
 });
