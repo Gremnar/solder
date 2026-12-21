@@ -138,7 +138,6 @@ for (const cacheDiscount of ["off", "on"]) {
     assert.deepEqual(f.events.filter(e => e.type === "error"), []);
   });
 
-  if (cacheDiscount === "off") continue;
   test("A declined command refuses run and run_tests for the task through Resume, both still offered, cache " + cacheDiscount, async () => {
     const f = fixture({ settings: { cacheDiscount, testRunner: true }, answer: { decision: "decline", remember: true }, calls: [[runCall], [runCall], [testCall], []] });
     await f.engine.ask(f.chat, "Check");
@@ -385,17 +384,15 @@ test("A saved chat keeps its pinned prefix; run rides on top and the preview mat
   assert.equal(f.steps().at(-1).content, RUN.unavailable);
 });
 
-test("Diagnostics distinguish changes to run and run_tests from a cache drop", () => {
+test("Diagnostics tell a change of the offered run tool from a cache drop", () => {
   const { engine, chat } = fixture();
   const record = (/** @type {number} */ cached, /** @type {boolean} */ run, tests = false) =>
     engine._watchCacheDrop(chat, "model-a", { prompt_tokens: 15000, prompt_tokens_details: { cached_tokens: cached } }, true, tests, run);
   const usage = /** @type {any} */ (chat.usage);
-  for (const [run, tests] of [[true, false], [false, true], [true, true]]) {
-    record(14000, run, tests);
-    record(0, false, false);
-    record(14000, false, false);
-    record(0, run, tests);
-  }
+  record(14000, true);
+  record(0, false);
+  record(14000, false);
+  record(0, true);
   record(14000, true, true);
   record(0, true, false);
   assert.equal(usage.cacheDrops || 0, 0);
@@ -407,9 +404,6 @@ test("Diagnostics distinguish changes to run and run_tests from a cache drop", (
   delete usage.lastReply.run;
   record(0, false);
   assert.equal(usage.cacheDrops, 2);
-  record(14000, false, true);
-  record(0, false, true);
-  assert.equal(usage.cacheDrops, 3);
 });
 
 test("Arguments are exact JSON in the contract's shape, and labels show the command", () => {

@@ -192,6 +192,7 @@ test("the Assist lane isn't trimmed, has its own step limit, and carries over by
   const gw = await fakeAssist({ script });
   try {
     const client = new GatewayClient({ endpoint: gw.endpoint, apiKey: "" });
+    const state = { model: "model-a" };
     const host = {
       async systemPrompt() { return "SYSTEM"; },
       async assistContext() { return { workspace: "C:\\w" }; },
@@ -200,7 +201,7 @@ test("the Assist lane isn't trimmed, has its own step limit, and carries over by
       async save() {},
     };
     const engine = new Engine({ client, host, retryDelays: [0, 0], now: () => new Date(2026, 10, 9, 10, 0),
-      settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 10, assistMaxRounds: 60, toolModels: "-tools$", assistSessionBlock: "test_session" }), onEvent() {} });
+      settings: () => ({ model: state.model, compactAt: 100_000, maxRounds: 10, assistMaxRounds: 60, toolModels: "-tools$", assistSessionBlock: "test_session" }), onEvent() {} });
     const chat = Engine.newChat();
     for (let turn = 0; turn < 5; turn++) await engine.ask(chat, "What's in a.js?");
     const results = chat.messages.filter((m) => m.role === "tool");
@@ -210,19 +211,12 @@ test("the Assist lane isn't trimmed, has its own step limit, and carries over by
     // The same chat on a Tool model would have its older results cut: that's what trimming does there.
     assert.equal(trim(JSON.parse(JSON.stringify(chat)), 100_000), true);
 
-    // A continuing tool loop stops at the lane's limit, falling back to Max rounds.
-    for (const [model, assistMaxRounds, limit] of /** @type {[string, number | undefined, number][]} */ ([
-      ["model-a", 2, 2], ["model-a-tools", 2, 1], ["model-a", undefined, 1],
-    ])) {
-      const events = /** @type {any[]} */ ([]);
-      const loop = new Engine({ host, onEvent: event => events.push(event),
-        settings: () => ({ model, maxRounds: 1, assistMaxRounds, compactAt: 100_000, toolModels: "-tools$" }),
-        client: /** @type {any} */ ({ reply: async () => ({ content: model === "model-a" ? READ_A : "", finishReason: "tool_calls",
-          calls: [{ id: "r", name: "read_file", arguments: '{"path":"a.js"}' }], usage: {}, credits: null }) }),
-      });
-      await loop.ask(Engine.newChat(), "Read");
-      assert.equal(events.find(e => e.type === "done")?.limit, limit, model);
-    }
+    // Steps a message: the Assist lane's own limit; a Tool model keeps Max rounds.
+    assert.equal(engine._roundLimit(chat), 60);
+    state.model = "model-a-tools";
+    assert.equal(engine._roundLimit(chat), 10);
+    const plain = new Engine({ client, host, settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 10, toolModels: "-tools$" }), onEvent() {} });
+    assert.equal(plain._roundLimit(Engine.newChat()), 10, "with no Assist limit given, Max rounds");
 
     // A carry-over holds what the setting says (tokens, at four characters each), not a share of Compact at.
     assert.equal(carryBudget({ assistCarryTokens: 500_000 }), 2_000_000);

@@ -5,7 +5,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const tempFolder = require("./temp-folder.js");
+const os = require("node:os");
 const path = require("node:path");
 const { ChatStore } = require("../src/store.js");
 
@@ -18,7 +18,7 @@ const FIXED = new Date("2026-01-01T00:00:00Z");
  * time is put back, so its stamp is what D last saw.
  */
 async function sameStampEdit() {
-  const top = tempFolder("solder-stamp-");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-stamp-"));
   const first = new ChatStore(top);
   await first.save(make());
   const file = first.file("a1");
@@ -70,7 +70,7 @@ test("turns added in both windows under the same stamp are both kept", async () 
 });
 
 test("ordinary checkpoints with an unchanged file still save at once, with no copies", async () => {
-  const top = tempFolder("solder-stamp-");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-stamp-"));
   const store = new ChatStore(top);
   const chat = make();
   await store.save(chat);

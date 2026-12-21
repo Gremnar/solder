@@ -39,11 +39,6 @@
       <enabledValue><decimal value="1" /></enabledValue>
       <disabledValue><decimal value="0" /></disabledValue>
     </policy>
-    <policy name="AllowMcp" class="Both" displayName="$(string.AllowMcp)" explainText="$(string.AllowMcp_Help)" key="Software\Policies\Gremnar\Solder" valueName="AllowMcp">
-      <parentCategory ref="Solder" /><supportedOn ref="SUPPORTED_Solder" />
-      <enabledValue><decimal value="1" /></enabledValue>
-      <disabledValue><decimal value="0" /></disabledValue>
-    </policy>
     <policy name="NotifyWhenAway" class="Both" displayName="$(string.NotifyWhenAway)" explainText="$(string.NotifyWhenAway_Help)" key="Software\Policies\Gremnar\Solder" valueName="NotifyWhenAway">
       <parentCategory ref="Solder" /><supportedOn ref="SUPPORTED_Solder" />
       <enabledValue><decimal value="1" /></enabledValue>

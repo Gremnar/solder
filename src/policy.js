@@ -18,8 +18,6 @@ const crypto = require("node:crypto");
 const { execFile } = require("node:child_process");
 
 const KEYS = ["HKLM\\SOFTWARE\\Policies\\Gremnar\\Solder", "HKCU\\SOFTWARE\\Policies\\Gremnar\\Solder"];
-/** VS Code's own policies: where they turn MCP off or restrict its servers, Solder's MCP is off too. */
-const VSCODE_KEYS = ["HKLM\\SOFTWARE\\Policies\\Microsoft\\VSCode", "HKCU\\SOFTWARE\\Policies\\Microsoft\\VSCode"];
 const READ_MS = 10_000;
 
 /**
@@ -56,7 +54,6 @@ const SETTINGS = {
   readOnly: { value: "ReadOnly", kind: "number", failClosed: 1, range: [0, 1] },
   allowTestRuns: { value: "AllowTestRuns", kind: "number", failClosed: 0, range: [0, 1] },
   allowRun: { value: "AllowRun", kind: "number", failClosed: 0, range: [0, 1] },
-  allowMcp: { value: "AllowMcp", kind: "number", failClosed: 0, range: [0, 1] },
   notifyWhenAway: { value: "NotifyWhenAway", kind: "number" },
   autoPreview: { value: "AutoPreview", kind: "number" },
 };
@@ -269,20 +266,14 @@ class Policy {
     this.problems = [];
     /** The setting names enforced, for diagnostics. @type {string[]} */
     this.names = [];
-    /** Whether refresh also reads VS Code's own policies (the panel turns it on: MCP is offered there). */
-    this.readsVscode = false;
-    /** What VS Code's own policies say of MCP: "" (nothing), "off", "restricted" or "unreadable". */
-    this.vscodeMcp = "";
   }
 
   /** Read the policy again. @returns {Promise<boolean>} whether anything changed */
   async refresh() {
     const snapshot = () => JSON.stringify([[...this.values], this.allowUserDocs, this.allowUserSkills, this.orgRules,
-      this.feedbackAddress, this.error, this.problems, this.vscodeMcp]);
+      this.feedbackAddress, this.error, this.problems]);
     const before = snapshot();
     if (this.platform !== "win32") { this.apply(new Map(), ""); return before !== snapshot(); }
-    const vscodeRead = !this.readsVscode ? Promise.resolve("")
-      : Promise.resolve().then(() => Promise.all([...VSCODE_KEYS].reverse().map((key) => this.read(key)))).then(vscodeMcpOf, () => "unreadable");
     try {
       /** @type {Map<string, any>} */
       const merged = new Map();
@@ -290,9 +281,7 @@ class Policy {
       const found = await Promise.all([...KEYS].reverse().map((key) => this.read(key)));
       for (const values of found) for (const [name, value] of values || []) merged.set(name.toLowerCase(), value);
       this.apply(merged, "");
-      this.vscodeMcp = await vscodeRead;
     } catch (error) {
-      await vscodeRead;
       this.apply(new Map(), `Your organization's settings for Solder couldn't be read (${/** @type {any} */ (error)?.message || error}), so Solder won't connect, and stays read-only, until they can be. Ask your IT team.`);
     }
     return before !== snapshot();
@@ -410,22 +399,6 @@ class Policy {
   }
 }
 
-/**
- * What VS Code's MCP policies say, from both hives' values (computer over user): "off" when ChatMCP is none, registry,
- * 0 or anything but all or 1; "restricted" when VS Code allows only managed servers or sets a list of allowed or denied
- * servers (false, 0 or empty is the same as absent); else "". @param {(Map<string, any> | null)[]} found
- */
-function vscodeMcpOf(found) {
-  /** @type {Map<string, any>} */
-  const merged = new Map();
-  for (const values of found) for (const [name, value] of values || []) merged.set(name.toLowerCase(), value);
-  const access = merged.get("chatmcp");
-  if (access !== undefined && access !== 1 && String(access).trim().toLowerCase() !== "all") return "off";
-  const set = (/** @type {any} */ value) => value !== undefined && value !== 0 && !(Array.isArray(value) && !value.length)
-    && !/^\s*(?:0|false|\[\s*\]|\{\s*\})?\s*$/i.test(Array.isArray(value) ? "x" : String(value));
-  return ["chatallowmanagedmcpserversonly", "chatallowedmcpservers", "chatdeniedmcpservers"].some((name) => set(merged.get(name))) ? "restricted" : "";
-}
-
 /** A policy value as its setting needs it, or undefined when it can't be. @param {any} given @param {string} kind @param {string[]} [choices] */
 function coerce(given, kind, choices) {
   const text = Array.isArray(given) ? given.join("\n") : String(given);
@@ -460,4 +433,4 @@ function coerce(given, kind, choices) {
 /** The one policy for this window. */
 const policy = new Policy();
 
-module.exports = { Policy, policy, parseRegFile, parseRegFileStrict, readKey, coerce, vscodeMcpOf, SETTINGS, KEYS, VSCODE_KEYS, ALLOW_USER_DOCS, ALLOW_USER_SKILLS, ORG_RULES, FEEDBACK_ADDRESS };
+module.exports = { Policy, policy, parseRegFile, parseRegFileStrict, readKey, coerce, SETTINGS, KEYS, ALLOW_USER_DOCS, ALLOW_USER_SKILLS, ORG_RULES, FEEDBACK_ADDRESS };

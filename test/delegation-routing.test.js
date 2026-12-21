@@ -95,7 +95,7 @@ test("A native read cannot start an unpaired scout ahead of admission", async ()
   assert.deepEqual(runs.map(r => r.name), ["read_file"]);
 });
 
-for (const n of [27000, 27001]) for (const group of [pair, [edit, other]]) {
+for (const n of [27000, 27001, 28000, 29000]) for (const group of [pair, [edit, other]]) {
   test("The first worker waits for the preceding read and space for two reports: " + n + " " + group[0].task + Object.hasOwn(group[0], "paths"), async () => {
     const gate = Promise.withResolvers(), readStarted = Promise.withResolvers();
     const { engine, chat, runs, errors } = fixture([[read, ...group]], {
@@ -788,7 +788,7 @@ for (const why of ["old", "readOnly", "docs"]) {
 }
 
 for (const paths of [["protected"], [], ["blocked"]]) {
-  for (const at of paths[0] === "protected" ? [0, 1, 2] : [1]) {
+  for (const at of [0, 1, 2]) {
     test("A refused editor preserves independent work at position " + at + " with " + JSON.stringify(paths), async () => {
       const jobs = [edit, other];
       jobs.splice(at, 0, { ...edit, paths });

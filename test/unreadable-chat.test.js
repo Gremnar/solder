@@ -5,9 +5,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const tempFolder = require("./temp-folder.js");
+const os = require("node:os");
 const path = require("node:path");
-const { panelFixture } = require("./panel-fixture.js");
+const Module = /** @type {any} */ (require("node:module"));
 
 const dialogs = {
   /** @type {{text: string, answer: (pick?: string) => void}[]} */ asked: [],
@@ -23,9 +23,12 @@ const api = /** @type {any} */ ({
   },
   workspace: { isTrusted: true, textDocuments: [], workspaceFolders: [], getConfiguration: () => ({ get: (/** @type {string} */ _k, /** @type {any} */ d) => d }) },
 });
-const makePanel = panelFixture(api);
+const load = Module._load;
+Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { SolderPanel } = require("../src/panel.js");
 const { ChatStore } = require("../src/store.js");
 const { Engine } = require("../src/engine.js");
+Module._load = load;
 
 /** @param {string} id @param {number} updated */
 const make = (id, updated) => ({ id, title: "chat " + id, created: updated, updated, compaction: null, usage: { tokens: 0 },
@@ -33,7 +36,7 @@ const make = (id, updated) => ({ id, title: "chat " + id, created: updated, upda
 
 /** A folder with a readable chat (good1) and a newer one damaged inside its messages (bad1), seen by a fresh store. */
 async function folder() {
-  const top = tempFolder("solder-unreadable-");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-unreadable-"));
   const writer = new ChatStore(top);
   await writer.save(make("good1", 1000));
   await writer.save(make("bad1", 2000));
@@ -48,7 +51,7 @@ async function folder() {
 /** A panel with what opening and deleting need. @param {ChatStore} store */
 function panelOver(store) {
   const cleaned = /** @type {string[]} */ ([]);
-  const panel = makePanel({
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
     store, chat: Engine.newChat(), runs: new Map(), unreadChats: new Set(), errors: new Map(), lastAnswers: new Map(),
     isChatBusy: () => false, syncChat: () => "same", post() {}, useChat() {}, _resetPostedLive() {}, _removeAwayDone() {},
     forgetGrants() {}, forgetDraft() {},
@@ -117,32 +120,53 @@ test("a damaged chat another window writes properly while the question is open i
   assert.ok(dialogs.told.some((t) => /can be read again/.test(t)), JSON.stringify(dialogs.told));
 });
 
-test("a chat that can't be read or locked when deleting isn't deleted, and says so", async (t) => {
-  for (const [id, code, fault] of [["bad1", "EBUSY", "read"], ["bad1", "EBUSY", "lock"], ["good1", "EACCES", "read"]]) {
+test("a damaged chat whose file can't be read or locked when deleting isn't deleted, and says so", async (t) => {
+  for (const fault of ["read", "lock"]) {
     dialogs.asked.length = 0;
     dialogs.told.length = 0;
-    const { store } = await folder();
-    const file = store.file(id);
+    const { store, file } = await folder();
     const { panel, cleaned } = panelOver(store);
-    const done = id === "bad1" ? panel.chatAction("delete", id) : panel.askDelete(store.load(id));
+    const done = panel.chatAction("delete", "bad1");
     await settle();
+    // Busy once the question is answered (a virus scanner or backup holding it, say).
     const read = fs.readFileSync, open = fs.openSync;
-    const busy = () => { throw Object.assign(new Error(code), { code }); };
+    const busy = () => { throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" }); };
     const readMock = t.mock.method(fs, "readFileSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) =>
       fault === "read" && p === file ? busy() : read(p, ...rest));
     const openMock = t.mock.method(fs, "openSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) =>
       fault === "lock" && p === file + ".lock" ? busy() : open(p, ...rest));
     dialogs.asked[0].answer("Delete");
-    const result = await done;
-    if (id === "good1") assert.equal(result, false);
+    await done;
     readMock.mock.restore();
     openMock.mock.restore();
     assert.ok(fs.existsSync(file), fault);
     assert.ok(!fs.existsSync(file + ".lock"), fault);
     assert.deepEqual(cleaned, [], fault);
     assert.deepEqual(store.list().map((c) => c.id), ["bad1", "good1"], fault);
-    assert.ok(dialogs.told.some((m) => m.includes(`couldn't delete the chat "chat ${id}" (${code})`)), JSON.stringify(dialogs.told));
+    assert.ok(dialogs.told.some((m) => /couldn't delete the chat "chat bad1" \(EBUSY\)/.test(m)), JSON.stringify(dialogs.told));
   }
+});
+
+test("a chat whose file can't be read when deleting isn't deleted, and says so", async (t) => {
+  dialogs.asked.length = 0;
+  dialogs.told.length = 0;
+  const { store } = await folder();
+  const { panel, cleaned } = panelOver(store);
+  const chat = store.load("good1");
+  const file = store.file("good1");
+  const asking = panel.askDelete(chat);
+  await settle();
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, "readFileSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+    if (p === file) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    return read(p, ...rest);
+  });
+  dialogs.asked[0].answer("Delete");
+  assert.equal(await asking, false);
+  mock.mock.restore();
+  assert.ok(fs.existsSync(file));
+  assert.deepEqual(cleaned, []);
+  assert.ok(dialogs.told.some((m) => /couldn't delete the chat "chat good1" \(EACCES\)/.test(m)), JSON.stringify(dialogs.told));
 });
 
 test("clicking the damaged chat says why it won't open and how to remove it", async () => {

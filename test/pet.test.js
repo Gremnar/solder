@@ -1,7 +1,7 @@
 // @ts-check
 "use strict";
 /**
- * The pet (media/pet.js), under plain node: its drawings are well formed, sample frames of every pet draw inside its
+ * The pet (media/pet.js), under plain node: its drawings are well formed, every frame of every pet draws inside its
  * canvas, what it acts out follows the panel's state, and it comes and goes as it should.
  */
 const test = require("node:test");
@@ -37,11 +37,10 @@ test("each pet's drawing is 16 by 16, in colours it has, with its eyes on it", (
   }
 });
 
-test("sample frames of every pet, in every state, draw whole pixels inside the canvas, in a real colour", () => {
+test("every frame of every pet, in every state, draws whole pixels inside the canvas, in a real colour", () => {
   for (const name of pet.NAMES) for (const state of pet.STATES) for (const corner of [true, false]) for (const light of [false, true]) {
     const { ctx, drawn } = surface();
-    for (const t of [0, 1, 7, 18, 39, 40, 85, 123, 169]) {
-      drawn.length = 0;
+    for (let t = 0; t < 170; t++) {
       pet.render(ctx, { pet: name, state, corner, light, t, since: t % 40 });
       assert.ok(drawn.length > 60, `${name} ${state}: something is drawn`);
       const bad = drawn.find((d) => !(d.w === 1 && d.h === 1 && Number.isInteger(d.x) && Number.isInteger(d.y) && d.x >= 0 && d.y >= 0 && d.x < pet.W && d.y < pet.H) ||

@@ -4,7 +4,8 @@
 // with its schema untrusted and its virtual tables never run; a zip's unpacked size is counted as it really unpacks.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const tempFolder = require("./temp-folder.js");
+const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
 const sqlite = require("node:sqlite");
@@ -28,7 +29,7 @@ function recording(fn) {
 }
 
 function database(/** @type {(db: any) => void} */ fill) {
-  const file = path.join(tempFolder("solder-sqlite-"), "data.db");
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "solder-sqlite-")), "data.db");
   const db = new sqlite.DatabaseSync(file);
   fill(db);
   db.close();

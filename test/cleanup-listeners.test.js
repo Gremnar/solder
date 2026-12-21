@@ -6,7 +6,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const { getEventListeners } = require("node:events");
-const { panelFixture } = require("./panel-fixture.js");
+const Module = /** @type {any} */ (require("node:module"));
 
 const api = /** @type {any} */ ({
   Uri: { file: (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file" }) }, FileType: { File: 1, Directory: 2 }, env: {},
@@ -14,8 +14,11 @@ const api = /** @type {any} */ ({
   commands: { executeCommand: async () => undefined },
   workspace: { isTrusted: true, textDocuments: [], workspaceFolders: [], getConfiguration: () => ({ get: (/** @type {string} */ _k, /** @type {any} */ d) => d }) },
 });
-const makePanel = panelFixture(api);
+const load = Module._load;
+Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { SolderPanel } = require("../src/panel.js");
 const { GatewayClient } = require("../src/gateway.js");
+Module._load = load;
 
 /** A gateway answering each request with the next handler. @param {((res: any) => void)[]} script */
 function gateway(script) {
@@ -98,7 +101,7 @@ async function unhandledDuring(fn) {
 /** A panel showing chat "b" while chat "a" waits on an approval. */
 function panelAway() {
   const run = /** @type {any} */ ({ id: "a", chat: { id: "a", title: "Chat A" }, approvals: [], interactive: true });
-  const panel = makePanel({
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
     _chat: { id: "b" }, chat: { id: "b" }, runs: new Map([["a", run]]), log: { event() {} }, post() {}, view: { visible: false },
   });
   return { panel, run };

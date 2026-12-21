@@ -4,7 +4,7 @@
 // it has grown enough for another try to be worth it. And the panel shows the failure long enough to be read.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { panelFixture } = require("./panel-fixture.js");
+const Module = /** @type {any} */ (require("node:module"));
 const { Engine } = require("../src/engine.js");
 const { TEXTS } = require("../src/prompt.js");
 
@@ -13,7 +13,10 @@ const api = /** @type {any} */ ({
   window: { showWarningMessage: async () => undefined, showInformationMessage: async () => undefined },
   workspace: { isTrusted: true, textDocuments: [], workspaceFolders: [], getConfiguration: () => ({ get: (/** @type {string} */ _k, /** @type {any} */ d) => d }) },
 });
-const makePanel = panelFixture(api);
+const load = Module._load;
+Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { SolderPanel } = require("../src/panel.js");
+Module._load = load;
 
 /** @param {any} request */
 const isSummary = (request) => request.messages.some((/** @type {any} */ m) => m.role === "system" && m.content === TEXTS.compactionSystem)
@@ -158,7 +161,7 @@ test("within a task, a failed summary isn't asked for again before the next step
 });
 
 test("the panel gives every run's engine the same holds, so they outlast the run", () => {
-  const panel = makePanel({
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
     compactHolds: new Map(), host: () => host(), settings: () => ({}), testsOffered: () => false, commandsOffered: () => false,
   });
   const one = panel.createEngine({ id: "c1" }), two = panel.createEngine({ id: "c1" });
@@ -174,7 +177,7 @@ const NOTICE = /Couldn't summarise the older part of this chat/;
 /** A panel with one run in the open chat, recording what's posted. */
 function panelWithRun() {
   const run = { id: "c1", chat: { id: "c1", title: "t" }, live: "", status: "", running: "", approvals: [], interactive: true };
-  const panel = makePanel({
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
     log: { event() {} }, runs: new Map([["c1", run]]), chat: { id: "c1", title: "t" }, post() {}, postLive() {}, _itemsGen: 0,
     _resetRunLive(/** @type {any} */ r) { r.live = ""; },
   });

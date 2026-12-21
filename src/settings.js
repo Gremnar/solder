@@ -23,8 +23,7 @@ class SettingsScreen {
    *          createSkill: (name: string, when: string) => Promise<{file: string} | {problem: string}>,
    *          deleteSkill: (name: string) => Promise<boolean>, orgSkillsFolders: () => string[], policyChanged?: () => void,
    *          testEmbedding: (model: string) => Promise<{dims: number, tokens: number}>, visible?: () => boolean,
-   *          cacheDiscount?: () => {value: "on" | "off", asOf: string, how: string} | null,
-   *          mcp?: {status: () => any, action: (message: any, view: any, note: (text: string, kind?: "ok" | "bad" | "") => void) => Promise<void>}}} hooks
+   *          cacheDiscount?: () => {value: "on" | "off", asOf: string, how: string} | null}} hooks
    * @param {() => void} changed called whenever what the panel shows changes
    */
   constructor(context, key, hooks, changed) {
@@ -45,17 +44,17 @@ class SettingsScreen {
     this._checkController = null;
   }
 
-  /** @param {string} [tab] the tab to open at (connection, docs, skills, rules, mcp or advanced); the last one used otherwise */
+  /** @param {string} [tab] the tab to open at (connection, docs, skills, rules or advanced); the last one used otherwise */
   async open(tab = "", extra = {}) {
     const seq = ++this._seq;
-    const validTab = ["connection", "docs", "skills", "rules", "mcp", "advanced"].includes(tab) ? tab : "";
+    const validTab = ["connection", "docs", "skills", "rules", "advanced"].includes(tab) ? tab : "";
     // Read the policy again; if it changed, the panel follows it too (its connection, models and docs).
     if (await policy.refresh().catch(() => false)) this.hooks.policyChanged?.();
     if (seq !== this._seq) return;
     if (validTab) { this._activeTab = validTab; this._tabSeq++; }
     const values = await this.values();
     if (seq !== this._seq) return;
-    this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, mcpForm: null, notice: "", noticeKind: "", checking: false, saved: "", ...values, ...extra };
+    this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "", ...values, ...extra };
     // While it's open and visible, poll ONLY the active tab (Docs status on Docs tab, Skills on Skills tab)
     // so viewing Connection/Rules/Advanced never hits disk or SQLite every 1.5 s.
     clearInterval(this.timer);
@@ -67,7 +66,7 @@ class SettingsScreen {
       } else if (this._activeTab === "skills") {
         const skills = this.skills();
         if (JSON.stringify(skills) !== JSON.stringify(this.view.skills)) { this.view.skills = skills; this.changed(); }
-      } else if (this._activeTab === "mcp") this.mcpChanged();
+      }
     }, 1500);
     this.changed();
   }
@@ -79,13 +78,6 @@ class SettingsScreen {
     this.timer = null;
     this.view = null;
     this.changed();
-  }
-
-  /** MCP's servers and their state changed: an open Settings screen shows them as they are now. */
-  mcpChanged() {
-    if (!this.view || !this.hooks.mcp) return;
-    const mcp = this.hooks.mcp.status();
-    if (JSON.stringify(mcp) !== JSON.stringify(this.view.mcp)) { this.view.mcp = mcp; this.changed(); }
   }
 
   /** Refresh policy-derived fields and locks while the Settings screen is open. */
@@ -176,7 +168,6 @@ class SettingsScreen {
       skillsFolders: (config.own("skillsFolders", []) || []).map((/** @type {any} */ item) => String(typeof item === "string" ? item : item?.path ?? "")).filter(Boolean),
       orgSkills: policy.orgSkills(), skillsLocked: policy.locked("skillsFolders"), skills: this.skills(), skillsOffered: MAX_SKILLS,
       skillsHome: this.hooks.skillsHome(),
-      mcp: this.hooks.mcp?.status() ?? null,
     };
   }
 
@@ -230,7 +221,7 @@ class SettingsScreen {
       case "close": this.close(); return;
       case "tab": {
         const nextTab = String(message.tab || "").trim();
-        if (["connection", "docs", "skills", "rules", "mcp", "advanced"].includes(nextTab)) {
+        if (["connection", "docs", "skills", "rules", "advanced"].includes(nextTab)) {
           this._activeTab = nextTab;
           if (nextTab === "docs") {
             const docs = this.hooks.docs();
@@ -240,12 +231,6 @@ class SettingsScreen {
             if (JSON.stringify(skills) !== JSON.stringify(view.skills)) { view.skills = skills; changed(); }
           }
         }
-        return;
-      }
-      case "mcp": {
-        // Settings > MCP: its form, its servers, Connect and its two settings (src/mcp-panel.js).
-        try { await this.hooks.mcp?.action(message, view, note); } catch (error) { note(messageOf(error), "bad"); }
-        if (current()) { view.mcp = this.hooks.mcp?.status() ?? null; changed(); }
         return;
       }
       case "vscodeSettings": await vscode.commands.executeCommand("workbench.action.openSettings", "@ext:gremnar.solder"); return;

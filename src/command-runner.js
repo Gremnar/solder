@@ -42,63 +42,6 @@ const REFUSED = /^(?:cmd|sudo|su|doas|pkexec|runas|gsudo)$/;
 /** Programs whose first argument can be a saved script. */
 const RUNNER = /^(?:node|python(?:3(?:\.\d+)?)?|py|bash|sh)$/;
 const POWERSHELL = /^(?:pwsh|powershell)$/;
-const SHELL = /^(?:bash|sh)$/;
-/**
- * Which of a remembered PowerShell, bash or sh command's words the tool reads as a pattern before it opens a file, so
- * it could lead to another file than the one stamped. PowerShell reads -File's path as a wildcard pattern, and a script
- * may hand its arguments to -Path, which does too: with a1.ps1 beside it, `-File a[1].ps1` runs a1.ps1 ("*" and "?" are
- * no part of a saved file's name already, and a "]" with no "[" before it is part of the name). Both drop a backtick
- * that comes before a backtick, "[" or "]", so -File a`]b.ps1 runs a]b.ps1 and a``b.ps1 runs a`b.ps1: no saved name
- * needs one, so a word holding a backtick asks. -Path reads a "~" at the start as the home folder, so a word, or a
- * flag's value, that starts with one asks.
- *
- * Node.js hands bash.exe or sh.exe a word with a space, a tab or a double quote quoted whole, which Git Bash's runtime
- * takes as written. Any other word it reads as a pattern when it holds one of `?*['(){}` or starts with "~": it expands
- * wildcards and braces, drops quotes, reads a "~" as the home folder and takes a backslash as an escape, so `run[1].sh`
- * runs run1.sh, `q'1'.txt` reads q1.txt and `sub\x(1).txt` reads subx(1).txt. Parentheses and a "}" change nothing by
- * themselves. It reads a word that starts with "@" as a file of more words, put in its place: `bash @check` runs the
- * words in check, which nothing stamps, not the saved file @check.
- */
-const PATTERNED = {
-  powershell: (/** @type {string} */ word) => /[[`]|^(?:-[^=]*=)?~/.test(word),
-  shell: (/** @type {string} */ word) => word !== "" && !/[ \t"]/.test(word)
-    && (/[[*?{']|^[~@]/.test(word) || (word.includes("\\") && /[()}]/.test(word))),
-};
-/** What cmd.exe starts from its current folder, before it looks on the search path, for a program a script line names
- * without a folder (PATHEXT's endings), and what Windows and Node.js start from there too (.exe and .com). */
-const STARTED = /\.(?:bat|cmd|com|exe)$/i;
-/** Python, which looks for a module first in the folder it puts at the front of its path. */
-const PYTHON = /^(?:python(?:3(?:\.\d+)?)?|py)$/;
-/** A file Python imports a module from: source, bytecode or an extension (`json.py`, `json.cp314-win_amd64.pyd`). */
-const MODULE_FILE = /\.(?:py|pyw|pyc|pyd)$/i;
-/** A folder name Python's import statement can name (Python's names take letters of any script), and the files that
- * make such a folder a package. A folder with none of them is read only as a namespace, which never takes a module's
- * place. */
-const IDENTIFIER = /^[\p{XID_Start}_]\p{XID_Continue}*$/u;
-const INITS = ["__init__.py", "__init__.pyw", "__init__.pyc", "__init__.pyd"];
-/** A module file's name as Python matches it: the name in its case, and on Windows the ending after its first dot in
- * any case. So `Json.py` never stands in for json, and `json.PY` does. @param {string} name */
-const moduleName = name => {
-  const dot = name.indexOf(".");
-  return win && dot >= 0 ? name.slice(0, dot) + name.slice(dot).toLowerCase() : name;
-};
-/** How many entries the folders whose names a plan stamps (and obj) may hold together before the command asks
- * instead: a folder past it is never read in part. Reading them costs about a microsecond each. */
-const NAMES_BUDGET = 16384;
-/** How many package markers a plan may look for, each a lookup of its own, before the command asks instead: a folder
- * with no marker costs four. */
-const PROBES_BUDGET = 1024;
-/** Whether a word goes up a ".." after naming a folder (`link/../x`, `a\..\x`). Git Bash follows a link before it goes
- * up, so it reaches the file beside the link's target, where Solder, Node.js, Python and PowerShell read the name and
- * stay in the folder that holds the link. A ".." that starts the word goes up from the run folder, whose folders are
- * real. Such a word is looked at further (`straight`, in the plan). @param {string} word */
-function climbs(word) {
-  let named = false;
-  for (const part of word.split(/[\\/]/)) {
-    if (part === "..") { if (named) return true; } else if (part && part !== ".") named = true;
-  }
-  return false;
-}
 /**
  * Files in the run folder and above it, up to the working folder, that decide what a named command does. cargo's
  * include rustup's toolchain file, which picks the cargo and compiler that run (by name, or any folder's by path).
@@ -453,9 +396,6 @@ function quote(word, always = false) {
  * Only a recognised check is repeatable: a script runner with a saved script, or a named sub-command of a build
  * tool. Anything else needs approval every time.
  *
- * scan says what the stamp rests on, for `startsOnce`: fixed stamps all but the scans of names and obj, whole says
- * whether those could be read whole, and parts holds what each read, null for one that couldn't be.
- *
  * With no plan the result is null, and reportProblem, when given, is told why once in one word for the caller's own
  * wording. It never gets a path or an error's text, and a plan tells it nothing. program: missing or unusable.
  * batch: a Windows batch launcher. folder: the working or run folder. unsaved: a named file or manifest has unsaved
@@ -467,7 +407,7 @@ function quote(word, always = false) {
  * @param {any} args
  * @param {(code:"program"|"batch"|"folder"|"unsaved"|"unsupported"|"other")=>void} [reportProblem]
  * @returns {{program:string, argv:string[], cwd:string, command:string, key:string, stamp:string, repeatable:boolean,
- *   env:Record<string,string>, scan:{fixed:string, whole:boolean, parts:Map<string, string|null>}} | null}
+ *   env:Record<string,string>} | null}
  */
 function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [] }, args, reportProblem) {
   /** What stops the plan at this point. @type {"program"|"batch"|"folder"|"unsaved"|"unsupported"|"other"} */
@@ -566,96 +506,6 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         stat.size > MAX_HASHED ? [stat.size, stat.mtimeNs, stat.ino].join() : hash(fs.readFileSync(real))]));
       return true;
     };
-    /** Names a folder holds that would change what runs if one were added, by what they are and the folder. Only the
-     * names are stamped: what such a file does is the project's own code, as an imported file's is. @type {Map<string, string[]>} */
-    const names = new Map();
-    /** Whether the scans of names and obj below could read everything they look at, and what each part of them read:
-     * a folder's names, an obj folder's imports, each import's stamp; null for one that couldn't be read whole.
-     * @type {Map<string, string | null>} */
-    const pieces = new Map();
-    let whole = true;
-    /** Each folder whose names a plan looks at is read once, with each entry's kind, by whichever needs it first: the
-     * run folder's names serve its manifests, programs and modules alike. A folder that isn't there holds no names.
-     * One that can't be read whole, or that takes the folders read past NAMES_BUDGET entries, has none listed (null).
-     * @type {Map<string, fs.Dirent[] | null>} */
-    const listings = new Map();
-    /** How many more entries this plan may read for names. */
-    let left = NAMES_BUDGET;
-    /** A folder's id in this plan: its real path, which Windows gives in the case each name has on disk, or for one not
-     * made yet its nearest folder's and the rest. So a folder named in another case, by a short name or through a link is
-     * read once, and two whose names differ only in case, in a folder Windows treats case-sensitively (as WSL makes
-     * them), stay two. One that can't be looked at goes by the name it was given, and for any reason but not being there
-     * its names can't be read whole (`unknown`). @type {Map<string, string>} */
-    const ids = new Map(), unknown = new Set();
-    const folderId = (/** @type {string} */ dir) => {
-      let id = ids.get(dir);
-      if (id === undefined) {
-        try { id = nearestReal(dir); } catch (error) {
-          id = "?" + dir;
-          if (!["ENOENT", "ENOTDIR"].includes(/** @type {any} */ (error)?.code)) unknown.add(id);
-        }
-        ids.set(dir, id);
-      }
-      return id;
-    };
-    /** @param {string} dir */
-    const listing = dir => {
-      const id = folderId(dir);
-      let entries = listings.get(id);
-      if (entries !== undefined) return entries;
-      let handle;
-      try { handle = fs.opendirSync(dir); } catch (error) {
-        entries = ["ENOENT", "ENOTDIR"].includes(/** @type {any} */ (error)?.code) ? [] : null;
-      }
-      if (handle) {
-        try {
-          /** @type {fs.Dirent[]} */
-          const all = [];
-          for (let entry; (entry = handle.readSync());) {
-            all.push(entry);
-            if (--left < 0) throw new Error("Too many");
-          }
-          entries = all;
-        } catch { entries = null; }
-        try { handle.closeSync(); } catch { entries = null; }
-      }
-      listings.set(id, entries ?? null);
-      return entries ?? null;
-    };
-    /** How many package markers this plan may still look for. */
-    let probes = PROBES_BUDGET;
-    /** Stamp, once, the names `keep` gives for the entries in `dir`, as the tool matches them (an empty name is none).
-     * A folder that can't be listed, or a `keep` that fails, can't repeat.
-     * @param {string} what @param {string} dir @param {(entry: fs.Dirent) => string} keep */
-    const stampNames = (what, dir, keep) => {
-      const id = what + " " + folderId(dir);
-      if (names.has(id)) return;
-      /** @type {string[]} */
-      const kept = [];
-      names.set(id, kept);
-      const entries = unknown.has(folderId(dir)) ? null : listing(dir);
-      let read = !!entries;
-      if (entries) try {
-        for (const entry of entries) {
-          const name = keep(entry);
-          if (name) kept.push(name);
-        }
-      } catch { read = false; }
-      kept.sort();
-      if (!read) whole = false;
-      pieces.set(id, read ? hash(JSON.stringify(kept)) : null);
-    };
-    // cmd.exe looks in its current folder first for a program a script line names: npm runs its script line there in
-    // the run folder, MSBuild its Exec in a project's folder, and any script may start a program by name through it,
-    // or through Windows or Node.js, which try .exe and .com there too. So a node.cmd added beside package.json would
-    // run in place of node. Such names in the run folder (and a named dotnet project's, below) are stamped, in lower
-    // case as Windows matches them. A folder is no program.
-    const programs = (/** @type {string} */ dir) => {
-      if (win) stampNames("programs", dir, entry => !entry.isDirectory?.() && STARTED.test(entry.name) ? entry.name.toLowerCase() : "");
-    };
-    /** The folders whose names, and whose obj imports, a repeat depends on. They are read at the end, and only while
-     * the rest of the plan says the command can be remembered: a command that asks anyway isn't scanned. */
-    const scan = { programs: [run], modules: /** @type {string[]} */ ([]), imports: /** @type {string[]} */ ([]) };
     saved(program);
     const hits = list.map(a => {
       const value = /^--?[^=]+=(.+)$/.exec(a);
@@ -664,35 +514,6 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     });
     const kind = RUNNER.test(tool) && list[0] === "-m" && /^(?:pytest|unittest)$/.test(list[1]) ? "pytest" : tool;
     const manifests = MANIFESTS.get(kind);
-    // Python looks for a module first in the folder at the front of its path, before the standard library and what is
-    // installed: the run folder for `python -m`, a script's own folder, and for pytest a test file's folder or one
-    // above it. A json.py or a unittest package added there would run in place of the real one, so the names of what
-    // Python could import from such a folder are stamped. Their contents aren't: changing the project's own modules is
-    // what a remembered check lets the model do. A module file is no folder; a package is a folder, or a link to one,
-    // with a file Python reads as its marker, in any case. Markers are looked for only in a folder whose name Python can
-    // import, and only PROBES_BUDGET times a plan. One that can't be looked at, or one more, leaves the list incomplete.
-    const marked = (/** @type {string} */ folder) => INITS.some(init => {
-      if (--probes < 0) throw new Error("Too many");
-      return fs.statSync(path.join(folder, init), { throwIfNoEntry: false })?.isFile();
-    });
-    const candidate = (/** @type {fs.Dirent} */ entry) => !MODULE_FILE.test(entry.name) && !entry.isFile?.() && IDENTIFIER.test(entry.name);
-    const modules = (/** @type {string} */ dir) => stampNames("modules", dir, entry => {
-      if (MODULE_FILE.test(entry.name)) return entry.isDirectory?.() ? "" : moduleName(entry.name);
-      return candidate(entry) && marked(path.join(dir, entry.name)) ? entry.name : "";
-    });
-    /** Whether the folders `modules` will look in hold no more folders a package could be than lookups are left, one each
-     * at least: past that the command asks at once, before any is looked in. @param {string[]} dirs */
-    const fewCandidates = dirs => {
-      let count = 0;
-      for (const dir of new Map(dirs.map(dir => [folderId(dir), dir])).values()) count += listing(dir)?.filter(candidate).length ?? 0;
-      return count <= probes;
-    };
-    if (kind === "pytest" && RUNNER.test(tool)) scan.modules.push(run);
-    else if (PYTHON.test(tool) && hits[0] === true) {
-      const script = path.resolve(run, list[0]);
-      scan.modules.push(path.dirname(script));
-      try { scan.modules.push(path.dirname(fs.realpathSync.native(script))); } catch { whole = false; }
-    }
     // A missing optional file contributes nothing until created. An unreadable or dangling link cannot repeat.
     const optional = (/** @type {string} */ file) => {
       if (fs.lstatSync(file, { throwIfNoEntry: false }) && !saved(file)) listed = false;
@@ -743,23 +564,13 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
     const walk = (from, names) => {
       for (let dir = from, budget = 4096; budget >= 0 && under(dir, root) && !walked.has(dir); dir = path.dirname(dir)) {
         walked.add(dir);
-        // A folder this plan has read whole already under another name, in another case or through a link, isn't read
-        // again: its entries are the same, and its files are stamped under this name too.
-        const known = listings.get(folderId(dir));
-        const entries = known ? null : fs.opendirSync(dir);
-        // A folder read whole is kept for the names stamped below, so it isn't read again.
-        /** @type {fs.Dirent[] | null} */
-        let seen = [];
+        const entries = fs.opendirSync(dir);
         try {
-          for (let at = 0, entry; ;) {
-            if (budget < 0) { seen = null; break; }
-            if (!(entry = known ? known[at++] : /** @type {fs.Dir} */ (entries).readSync())) break;
-            seen?.push(entry);
+          for (let entry; budget >= 0 && (entry = entries.readSync());) {
             if (!budget--) listed = false;
             else if (names.test(entry.name) && !saved(path.join(dir, entry.name))) listed = false;
           }
-        } finally { entries?.closeSync(); }
-        if (seen && !listings.has(folderId(dir))) listings.set(folderId(dir), (left -= seen.length) >= 0 ? seen : null);
+        } finally { entries.closeSync(); }
         if (kind === "cargo") {
           optional(path.join(dir, ".cargo", "config.toml"));
           optional(path.join(dir, ".cargo", "config"));
@@ -767,56 +578,6 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       }
     };
     if (manifests) walk(run, manifests);
-    // npm puts the node_modules\.bin of the package's folder, and of each folder above it, first on its script line's
-    // search path, where cmd.exe would start a node.cmd written there in place of node. Their program names are stamped
-    // too, from the run folder up to the workspace folder that holds the working folder (the outermost, when they nest):
-    // the model can make one anywhere in it without being asked, by moving a folder that holds a .bin to node_modules.
-    // Each folder above the run folder costs one more listing, counted in NAMES_BUDGET; above the workspace folder the
-    // model can't write without asking. An install that adds or removes such a program asks once more.
-    if (kind === "npm") {
-      let top = root;
-      for (const folder of folders) if (under(top, folder)) top = folder;
-      for (let dir = run; under(dir, top); dir = path.dirname(dir)) {
-        scan.programs.push(path.join(dir, "node_modules", ".bin"));
-        if (path.dirname(dir) === dir) break;
-      }
-    }
-    // MSBuild imports every <project file>.*.props and .targets in a project's obj folder, so a target written there
-    // runs under the next build. NuGet writes its own there on a restore, the same again when what it restores hasn't
-    // changed, so their contents keep the stamp. Those in the run folder's obj (and a named project's, below) are
-    // stamped; the rest of obj, the restore's results and the build's output, is no import.
-    // A failure to read obj or a file in it leaves the list incomplete, so the command asks; it never stops it. One with
-    // unsaved edits in the editor is noted: it stops a command that would otherwise be remembered (below), as an unsaved
-    // project file does, since MSBuild reads the copy on disk.
-    let unsaved = false;
-    const imported = new Set();
-    const imports = (/** @type {string} */ dir) => {
-      const obj = path.join(dir, "obj"), id = folderId(obj);
-      if (imported.has(id)) return;
-      imported.add(id);
-      const entries = unknown.has(id) ? null : listing(obj);
-      if (!entries) { whole = false; pieces.set("imports " + id, null); return; }
-      // MSBuild's imports match files only, in any case.
-      const found = entries.filter(entry => !entry.isDirectory?.() && /\.(?:props|targets)$/i.test(entry.name));
-      pieces.set("imports " + id, JSON.stringify(found.map(entry => entry.name).sort()));
-      for (const entry of found) {
-        const file = path.join(obj, entry.name);
-        /** The import's stamp, or what it is instead of one; null when it couldn't be read. @type {string | null} */
-        let part = null;
-        try {
-          if (saved(file)) part = files.get(file) ?? null;
-          else {
-            whole = false;
-            // One that leads outside is known for what it is; one that couldn't be looked at isn't.
-            try { if (!under(fs.realpathSync.native(file), root)) part = "outside"; } catch { /* Not known. */ }
-          }
-        } catch {
-          if (problem === "unsaved") { unsaved = true; problem = "other"; part = "unsaved"; } else whole = false;
-        }
-        pieces.set("import " + path.join(id, entry.name), part);
-      }
-    };
-    if (kind === "dotnet") scan.imports.push(run);
     if (kind === "pytest") {
       // A run repeats only when it names its test files and carries no option but the flags in FLAGS: a folder, or no
       // target at all, collects files nothing stamps, and any other option, written apart or attached (`-c../x.ini`,
@@ -852,8 +613,6 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
             for (const file of PYTEST_FILES) optional(path.join(dir, file));
             dir = path.dirname(dir);
           }
-          // pytest puts a test file's folder, or the first above it without __init__.py, at the front of Python's path.
-          if (!unittest) for (let at = stat.isDirectory() ? name : path.dirname(name); under(at, root); at = path.dirname(at)) scan.modules.push(at);
         }
       }
       if (!named) listed = false;
@@ -911,8 +670,6 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
       }
       // MSBuild, NuGet and the SDK resolver look for their files from a named project's or solution's folder up.
       for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) walk(path.dirname(name), /** @type {RegExp} */ (manifests));
-      // A named project's Exec runs in its folder, and MSBuild imports from that folder's obj.
-      for (const file of projects) for (const name of [file, fs.realpathSync.native(file)]) { scan.programs.push(path.dirname(name)); scan.imports.push(path.dirname(name)); }
     }
 
     // A script's own arguments, which its saved code reads. Each must be a flag, a plain value, a comma list of plain
@@ -948,64 +705,15 @@ function commandPlan({ cwd: root, binding, dirty, env = process.env, folders = [
         && scriptWords(list.slice(at + 2), /^--?[a-z][\w-]*(?:=([^]*))?$/i);
     } else if (RUNNER.test(tool) && kind === tool) repeatable = hits[0] === true && scriptWords(list.slice(1), /^-[a-z]$|^--[a-z][\w-]*(?:=([^]*))?$/i, true);
     else if (VERBS.get(kind)?.test(list[0] ?? "")) repeatable = files.size > 0 && (kind !== "npm" || npmCheck(run, list));
-    const patterned = POWERSHELL.test(tool) ? PATTERNED.powershell : SHELL.test(tool) ? PATTERNED.shell : null;
-    if (patterned && list.some(patterned)) repeatable = false;
-    // A bash or sh word that goes up a ".." after naming a folder leads Git Bash where Solder's name does only when every
-    // folder it names before its last ".." is a real one: no link or junction, which Git Bash would follow first, and
-    // there, as Git Bash may find by a name what Solder doesn't (a Windows shortcut, a program with ".exe" added). They
-    // are looked at whenever the command is planned, the last time just before it starts, so a folder that becomes a
-    // junction asks again. A flag's value is checked as the word it is, `--input=../x` going up from the run folder; and
-    // the whole word too, as a script may read it as a path: a junction named "--x=sub" beside a real sub would lead
-    // `--x=sub/../x` elsewhere. A flag word's first name that isn't there leads nowhere, unless a Windows shortcut of
-    // that name could, so `--input=./../x` is still remembered.
-    const straight = (/** @type {string} */ word) => {
-      const value = /^-[^=]*=/.test(word) ? word.indexOf("=") + 1 : 0;
-      return climbsReal(word, value > 0) && (!value || climbsReal(word.slice(value), false));
-    };
-    const climbsReal = (/** @type {string} */ word, /** @type {boolean} */ flag) => {
-      if (!climbs(word)) return true;
-      if (ABSOLUTE.test(word) || /^[\\/]|:/.test(word)) return false;
-      const parts = word.split(/[\\/]/);
-      let at = run;
-      try {
-        for (const [index, part] of parts.slice(0, parts.lastIndexOf("..")).entries()) {
-          if (part === "..") at = path.dirname(at);
-          else if (part && part !== ".") {
-            at = path.join(at, part);
-            const stat = fs.lstatSync(at, { throwIfNoEntry: !(flag && index === 0) });
-            if (!stat) return !fs.lstatSync(at + ".lnk", { throwIfNoEntry: false });
-            if (stat.isSymbolicLink() || !stat.isDirectory() || path.relative(at, fs.realpathSync.native(at))) return false;
-          }
-        }
-        return true;
-      } catch { return false; }
-    };
-    if (SHELL.test(tool) && !list.every(straight)) repeatable = false;
     repeatable &&= listed;
-    // What the approval rests on besides the scans below, as plans compared it before them: the files the command names
-    // and the tool settings it reads, and whether the rest of the plan lets it be remembered.
-    const baseFiles = [...files], scanned = repeatable;
-    // The names a repeat depends on, read only for a command the rest of the plan lets be remembered. A folder or file
-    // that can't be read whole leaves the list incomplete: the command asks each time, and still runs once approved
-    // (`startsOnce`). Nothing more is read once it is.
-    if (repeatable) {
-      for (const dir of scan.programs) if (whole) programs(dir);
-      if (whole && !fewCandidates(scan.modules)) whole = false;
-      for (const dir of scan.modules) if (whole) modules(dir);
-      for (const dir of scan.imports) if (whole) imports(dir);
-      repeatable = listed && whole;
-      if (repeatable && unsaved) return refuse("unsaved");
-    }
 
     const child = childEnv(env, dirs, roots);
     // The copyable display is for manual use in the shown folder. Only the program and argv start the process.
     const command = (win ? "& " + quote(program, true) : quote(program)) + argv.map(a => " " + quote(a)).join("");
     const key = hash(JSON.stringify(["run", binding, program, runtime, root, identity(root), run, identity(run), argv,
       Object.entries(child)]));
-    // The names stamped count with the files, under ids no path has.
-    for (const [id, kept] of names) files.set("names " + id, JSON.stringify(kept));
     return { program, argv, cwd: run, command, key, stamp: hash(JSON.stringify([key, [...files].sort(), repeatable])),
-      repeatable, env: child, scan: { fixed: hash(JSON.stringify([key, baseFiles.sort(), scanned])), whole: !scanned || whole, parts: pieces } };
+      repeatable, env: child };
   } catch { return refuse(); }
 }
 
@@ -1194,22 +902,4 @@ function executeCommand(plan, signal, timeoutMs = DEADLINE) {
   });
 }
 
-/**
- * Whether a command the user clicked to approve may still start, once and never remembered, though its plan at the start
- * differs from its card's: when all the approval rests on besides the scans of names and obj is the same (`scan.fixed`),
- * one of the two plans couldn't make those scans whole, a read failing or a folder being too large, and every part both
- * read whole is the same. So a read that fails on only one of them never loses the click, and a program, module or obj
- * import that changed where both could read still stops the start, as a changed file, folder or permission does.
- * @param {any} card @param {any} now @returns {boolean}
- */
-function startsOnce(card, now) {
-  const a = card?.scan, b = now?.scan;
-  if (!a || !b || a.fixed !== b.fixed || (a.whole && b.whole)) return false;
-  for (const [id, part] of a.parts) {
-    const other = b.parts.get(id);
-    if (part !== null && other !== undefined && other !== null && other !== part) return false;
-  }
-  return true;
-}
-
-module.exports = { validCommand, commandPlan, executeCommand, trustedProgram, startsOnce };
+module.exports = { validCommand, commandPlan, executeCommand, trustedProgram };

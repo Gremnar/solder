@@ -162,15 +162,7 @@ test("bounded, plain, manually written notes only", (t) => {
     assert.throws(() => store.save(scope, { ...entry, text }));
   }
   assert.throws(() => store.save(scope, { ...entry, kind: "Rule" }));
-  // Seed 99 notes in one transaction, then exercise both sides of the real save limit.
-  const seed = store.save(scope, entry);
-  store.withDB(db => {
-    db.exec("BEGIN");
-    const copy = db.prepare("INSERT INTO notes SELECT scope, ?, rev, updated, data FROM notes WHERE scope=? AND id=?");
-    for (let i = 1; i < 99; i++) copy.run(require("node:crypto").randomUUID(), scope.key, seed.id);
-    db.exec("COMMIT");
-  });
-  store.save(scope, entry);
+  for (let i = 0; i < 100; i++) store.save(scope, entry);
   assert.throws(() => store.save(scope, entry), /100 notes/);
   assert.equal(store.list(scope).length, 100);
 });

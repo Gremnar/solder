@@ -3,8 +3,27 @@
 // node --test   (or, with no Node installed: $env:ELECTRON_RUN_AS_NODE=1; & code.exe --test test)
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fakeGateway = require("./fake-gateway.js");
+const http = require("node:http");
 const { GatewayClient, GatewayError } = require("../src/gateway.js");
+
+/** A fake gateway: each request is answered by the next handler in `script`. */
+function fakeGateway(script) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      seen.push({ url: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
+      const handler = script.shift();
+      if (!handler) { res.writeHead(500); res.end(); return; }
+      handler(res);
+    });
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
+    const { port } = /** @type {any} */ (server.address());
+    resolve({ server, seen, endpoint: `http://127.0.0.1:${port}/v1/chat/completions` });
+  }));
+}
 
 const CREDITS = { "x-ratelimit-limit-tokens": "1000000", "x-ratelimit-remaining-tokens": "420000",
   "x-ratelimit-reset-tokens": "3600", "x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-requests": "99" };
@@ -440,6 +459,7 @@ test("ChatStream._pathOf stays O(N) on large content-first tool arguments and st
   assert.ok(elapsed < 1000, `expected linear-time tool-call streaming (<1000ms), took ${elapsed}ms`);
   const done = stream.finish();
   assert.equal(done.calls.length, 1);
+  assert.equal("head" in done.calls[0], false, "internal head buffer stripped on finish");
   assert.equal(done.calls[0].arguments.length, '{"content":"'.length + 500_000 + '","path":"out.txt"}'.length);
 });
 
@@ -471,4 +491,38 @@ test("429 uses short-window reset even with partial remaining tokens and allows 
     "x-ratelimit-reset-tokens-minute": "30",
   }, JSON.stringify({ error: { message: "Daily quota reached." } }));
   assert.equal(dailyGone.exhausted, true);
+});
+
+test("shared per-model 429 cooldown delays sibling requests on the same model without stalling another model", async () => {
+  /** @type {Array<{model: string, at: number}>} */
+  const hits = [];
+  const recordHit = (res) => {
+    hits.push({ model: gw.seen[gw.seen.length - 1].body.model, at: Date.now() });
+    sse(res, [{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }]);
+  };
+  const gw = await fakeGateway([recordHit, recordHit]);
+  try {
+    const client = new GatewayClient({ endpoint: gw.endpoint, apiKey: "" });
+    const start = Date.now();
+    client._noteCooldown("model-a", 220);
+    /** @type {any[]} */
+    const retriesA = [];
+    const retriesB = [];
+    await Promise.all([
+      client.reply({ model: "model-a", messages: ask, onRetry: (info) => retriesA.push(info) }),
+      client.reply({ model: "model-b", messages: ask, onRetry: (info) => retriesB.push(info) }),
+    ]);
+    assert.equal(retriesB.length, 0, "unrelated model must not wait on model-a cooldown");
+    assert.equal(retriesA.length, 1);
+    assert.equal(retriesA[0].status, 429);
+    assert.equal(retriesA[0].attempt, 0);
+    const hitA = hits.find((h) => h.model === "model-a");
+    const hitB = hits.find((h) => h.model === "model-b");
+    assert.ok(hitA && hitB);
+    assert.ok(hitA.at - start >= 180, `expected model-a to wait out cooldown, waited ${hitA.at - start}ms`);
+    assert.ok(hitB.at < hitA.at, "expected model-b to hit gateway before model-a's cooldown finished");
+  } finally {
+    gw.server.closeAllConnections();
+    gw.server.close();
+  }
 });

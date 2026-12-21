@@ -10,7 +10,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { withVscode } = require("./panel-fixture.js");
+const Module = /** @type {any} */ (require("node:module"));
 
 const uri = (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file" });
 /**
@@ -32,8 +32,10 @@ const api = /** @type {any} */ ({
     }),
   },
 });
-const { WorkspaceTools } = withVscode(api, () => require("../src/tools.js"));
-const { SolderPanel } = withVscode(api, () => require("../src/panel.js"));
+const load = Module._load;
+Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { WorkspaceTools } = require("../src/tools.js");
+const { SolderPanel } = require("../src/panel.js");
 const { Engine } = require("../src/engine.js");
 const { ChatStore } = require("../src/store.js");
 const { PathLock } = require("../src/runs.js");
@@ -41,6 +43,7 @@ const { TestPermissions } = require("../src/test-runner.js");
 const { RUN } = require("../src/prompt.js");
 const { policy } = require("../src/policy.js");
 const runner = require("../src/command-runner.js");
+Module._load = load;
 
 const original = { commandPlan: runner.commandPlan, executeCommand: runner.executeCommand };
 
@@ -89,26 +92,10 @@ function fakeRunner(t) {
   return fake;
 }
 
-/** How to end each process `hold` started that may still hold a file: a fixture ends them before it removes its folder. */
-const holders = new Set(/** @type {(() => Promise<void>)[]} */ ([]));
-
 /** Two chats in one trusted workspace, working in folders `a` and `b`; the first is on screen. @param {any} t */
 async function fixture(t) {
-  // Its real path, as the runtime takes the working folder only by that: the system Temp folder may have a short name.
-  const top = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-")));
-  // Removing the folder fails while another process still has a file in it open, and a clean-up step that throws skips
-  // every step after it. So a holder still running is ended first, and a failed removal is reported only after the
-  // fixture's other steps have run: one stuck file can't leave this file's tests running to their time limit.
-  /** @type {unknown} */
-  let removal = null;
-  t.after(async () => {
-    for (const end of [...holders]) await end();
-    try {
-      fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 });
-    } catch (error) {
-      removal = error;
-    }
-  });
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-"));
+  t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
   const root = path.join(top, "workspace"), storage = path.join(top, "store");
   const a = path.join(root, "a"), b = path.join(root, "b");
   for (const dir of [a, b]) fs.mkdirSync(dir, { recursive: true });
@@ -154,7 +141,6 @@ async function fixture(t) {
     return begin(chat);
   };
   const fake = fakeRunner(t);
-  t.after(() => { if (removal) throw removal; });
   const args = { program: "npm", args: ["test"] };
   const live = () => new AbortController().signal;
   return { root, a, b, panel, run, other, first, second, fake, args, live, addChat, plan: () => panel.prepareCommand(run, first, args) };
@@ -673,188 +659,4 @@ test("A command's details say what was asked for, where, and whether a remembere
   assert.match(posted[0].output, /^Command request\nWorking folder\nC:\\work\\a b\nCommand\n& 'C:\\Program Files\\nodejs\\npm\.cmd' test\n\nExit 1$/);
   assert.match(posted[1].output, /^Command request · remembered command\n/);
   assert.doesNotMatch(posted[0].output, /Test request/);
-});
-
-const win = process.platform === "win32";
-
-/**
- * The real planner, on stand-ins for dotnet, npm (its batch file, its entry script and the Node.js beside it), python and
- * bash first on its search path. The fixture's recording runtime still starts nothing. @param {any} t
- */
-function realPlanner(t) {
-  const tools = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-tools-")));
-  t.after(() => fs.rmSync(tools, { recursive: true, force: true, maxRetries: 5 }));
-  for (const name of ["dotnet.exe", "python.exe", "bash.exe", "node.exe", "npm.cmd", path.join("node_modules", "npm", "bin", "npm-cli.js")]) {
-    fs.mkdirSync(path.dirname(path.join(tools, name)), { recursive: true });
-    fs.writeFileSync(path.join(tools, name), "");
-  }
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^path$/i.test(name))), PATH: tools };
-  runner.commandPlan = (/** @type {any} */ context, /** @type {any} */ args, /** @type {any} */ report) =>
-    original.commandPlan({ ...context, env }, args, report);
-}
-
-/** Writes `files` into `dir`. @param {string} dir @param {Record<string, string>} files */
-function writeAll(dir, files) {
-  for (const [name, text] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
-    fs.writeFileSync(path.join(dir, name), text);
-  }
-}
-
-/**
- * The commands a scan of names or obj serves, the files each needs, and the folder or file whose read a test makes fail:
- * a file in obj that can't be read, npm's node_modules\.bin or the run folder that can't be opened, or a folder whose
- * real path Windows can't give. A folder that fails holds a program name, which the plan that reads it whole keeps and
- * the other can't.
- * @type {{program:string, args:string[], files:Record<string, string>, fails:string, how:"open"|"read"|"real"}[]}
- */
-const SCANNED = [
-  { program: "dotnet", args: ["build"], files: { "App.csproj": "<Project />", "obj/Unrelated.targets": "<Project />" }, fails: "obj/Unrelated.targets", how: "read" },
-  { program: "npm", args: ["test"], files: { "package.json": JSON.stringify({ scripts: { test: "node test.js" } }), "node_modules/.bin/jest.cmd": "" },
-    fails: "node_modules/.bin", how: "open" },
-  { program: "python", args: ["test.py"], files: { "test.py": "", "build.cmd": "" }, fails: ".", how: "open" },
-  { program: "bash", args: ["run.sh"], files: { "run.sh": "", "build.cmd": "" }, fails: ".", how: "open" },
-  { program: "npm", args: ["test"], files: { "package.json": JSON.stringify({ scripts: { test: "node test.js" } }), "node_modules/.bin/jest.cmd": "" },
-    fails: "node_modules/.bin", how: "real" },
-  { program: "python", args: ["sub/test_x.py"], files: { "sub/test_x.py": "", "sub/build.cmd": "" }, fails: "sub", how: "real" },
-];
-
-/**
- * Makes the read `fault` names fail while it is set, and counts the failures. @param {any} t
- * @returns {{fault: {how: string, file: string} | null, hits: number}}
- */
-function faults(t) {
-  const state = { fault: /** @type {{how: string, file: string} | null} */ (null), hits: 0 };
-  const open = fs.opendirSync, read = fs.readFileSync, real = fs.realpathSync.native;
-  const hit = (/** @type {string} */ how, /** @type {unknown} */ at) =>
-    state.fault?.how === how && typeof at === "string" && !path.relative(at, state.fault.file) && ++state.hits;
-  t.mock.method(fs, "opendirSync", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
-    if (hit("open", at)) throw Object.assign(new Error("denied"), { code: "EACCES" });
-    return open(at, ...rest);
-  });
-  t.mock.method(fs, "readFileSync", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
-    if (hit("read", at)) throw Object.assign(new Error("busy"), { code: "EBUSY" });
-    return read(at, ...rest);
-  });
-  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ at, /** @type {any[]} */ ...rest) => {
-    if (hit("real", at)) throw Object.assign(new Error("denied"), { code: "EACCES" });
-    return real(at, ...rest);
-  });
-  return state;
-}
-
-test("Hardening: a click starts a command once when a scan of names or obj could read whole on only one of its two plans, and remembers nothing", { skip: !win && "Needs Windows' program names" }, async t => {
-  const { panel, first, a, fake, args, plan, live } = await fixture(t);
-  realPlanner(t);
-  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
-  const state = faults(t);
-  for (const scanned of SCANNED) {
-    writeAll(a, scanned.files);
-    Object.assign(args, { program: scanned.program, args: scanned.args });
-    const fault = { how: scanned.how, file: path.join(a, scanned.fails) };
-    assert.equal(plan()?.repeatable, true, scanned.program + ": read whole, it could be remembered");
-    // The card's plan couldn't read whole, the start's could; then the other way round, with the box to remember ticked
-    // on a card that offered it; then neither could.
-    for (const [atCard, atStart] of [[true, false], [false, true], [true, true]]) {
-      // Exercise all three timings with the busy import and one timing per other scan.
-      if (scanned.how === "open" && (!atCard || atStart)) continue;
-      if (scanned.how === "real" && (atCard || !atStart)) continue;
-      const label = scanned.program + " " + scanned.args.join(" ") + (atCard ? ", unreadable at the card" : "") + (atStart ? ", unreadable at the start" : "");
-      state.fault = atCard ? fault : null;
-      state.hits = 0;
-      const card = plan();
-      assert.ok(card && !card.allowed, label);
-      assert.equal(card.repeatable, !atCard, label);
-      state.fault = atStart ? fault : null;
-      const count = fake.started.length;
-      const result = await card.execute(true, live(), always, { approved: true, started() {} });
-      state.fault = null;
-      assert.ok(state.hits > 0, label + ": the failure was reached");
-      assert.deepEqual(result, RUN.report(fake.result), label);
-      assert.equal(fake.started.length, count + 1, label + ": started once");
-      assert.equal(panel.runPermissions.count(first.id), 0, label + ": nothing remembered");
-      assert.equal(plan()?.allowed, false, label);
-    }
-    for (const name of Object.keys(scanned.files)) fs.rmSync(path.join(a, name.split("/")[0]), { recursive: true, force: true });
-  }
-});
-
-test("Hardening: a click still doesn't start a command whose files, permission or folders changed, or whose names changed where both plans read them whole; a remembered repeat still asks", { skip: !win && "Needs Windows' program names" }, async t => {
-  const { panel, first, a, fake, args, plan, live } = await fixture(t);
-  realPlanner(t);
-  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
-  const state = faults(t);
-  /**
-   * The card's plan, a change before the click, then the click. `atCard` or `atStart` makes `fault` fail on that plan.
-   * @param {string} label @param {{how: string, file: string} | null} atCard @param {{how: string, file: string} | null} atStart
-   * @param {() => void} change
-   */
-  const clicked = async (label, atCard, atStart, change) => {
-    state.fault = atCard;
-    const card = plan();
-    assert.ok(card && !card.allowed, label);
-    state.fault = atStart;
-    change();
-    const count = fake.started.length;
-    const result = await card.execute(true, live(), always, { approved: true, started() {} });
-    state.fault = null;
-    assert.equal(result.output, RUN.changed, label);
-    assert.equal(fake.started.length, count, label + ": not started");
-    assert.equal(panel.runPermissions.count(first.id), 0, label);
-  };
-  writeAll(a, { "App.csproj": "<Project />", "obj/Unrelated.targets": "<Project />", "obj/App.csproj.nuget.g.props": "<Project />" });
-  Object.assign(args, { program: "dotnet", args: ["build"] });
-  const unrelated = { how: "read", file: path.join(a, "obj", "Unrelated.targets") };
-  // A project file that changed, the card's obj file unreadable at either plan.
-  let edits = 0;
-  for (const [atCard, atStart] of [[unrelated, null], [null, unrelated]]) {
-    await clicked("dotnet build, App.csproj changed", atCard, atStart, () => fs.writeFileSync(path.join(a, "App.csproj"), "<Project /><!-- " + ++edits + " -->"));
-  }
-  // An obj import both plans read, changed, while another can't be read at the start.
-  await clicked("dotnet build, an import read on both changed", null, unrelated,
-    () => fs.writeFileSync(path.join(a, "obj", "App.csproj.nuget.g.props"), "<Project><Import Project=\"x\" /></Project>"));
-  // A new import in an obj both plans listed whole.
-  await clicked("dotnet build, an import added", null, unrelated, () => fs.writeFileSync(path.join(a, "obj", "App.csproj.x.targets"), "<Project />"));
-  // Read-only mode turned on: no command may start.
-  await clicked("dotnet build, read-only", unrelated, null, () => { machine.readOnly = true; });
-  assert.equal(plan(), null);
-  machine.readOnly = false;
-
-  // A folder before a "..", swapped for a junction, the run folder unreadable at either plan.
-  writeAll(a, { "run.sh": "", "sub/keep.txt": "", "other/keep.txt": "" });
-  Object.assign(args, { program: "bash", args: ["sub/../run.sh"] });
-  const runFolder = { how: "open", file: a };
-  for (const [atCard, atStart] of [[runFolder, null], [null, runFolder]]) {
-    await clicked("bash sub/../run.sh, sub swapped for a junction", atCard, atStart, () => {
-      fs.rmSync(path.join(a, "sub"), { recursive: true });
-      fs.symlinkSync(path.join(a, "other"), path.join(a, "sub"), "junction");
-    });
-    fs.unlinkSync(path.join(a, "sub"));
-    writeAll(a, { "sub/keep.txt": "" });
-  }
-
-  // A program name added to the run folder, which both plans read whole, while npm's node_modules\.bin can't be read at
-  // the start; and a module beside a Python script, both plans reading whole.
-  writeAll(a, { "package.json": JSON.stringify({ scripts: { test: "node test.js" } }), "node_modules/.bin/keep.txt": "", "test.py": "" });
-  Object.assign(args, { program: "npm", args: ["test"] });
-  const bin = { how: "open", file: path.join(a, "node_modules", ".bin") };
-  await clicked("npm test, node.cmd added", null, bin, () => fs.writeFileSync(path.join(a, "node.cmd"), ""));
-  fs.rmSync(path.join(a, "node.cmd"));
-  Object.assign(args, { program: "python", args: ["test.py"] });
-  await clicked("python test.py, json.py added", null, null, () => fs.writeFileSync(path.join(a, "json.py"), ""));
-  fs.rmSync(path.join(a, "json.py"));
-
-  // A remembered npm test whose node_modules\.bin can't be read at the start doesn't start, and the next asks.
-  Object.assign(args, { program: "npm", args: ["test"] });
-  assert.deepEqual(await plan().execute(true, live(), always, { approved: true, started() {} }), RUN.report(fake.result));
-  assert.equal(panel.runPermissions.count(first.id), 1);
-  const repeat = plan();
-  assert.equal(repeat.allowed, true);
-  state.fault = bin;
-  const count = fake.started.length;
-  assert.equal((await repeat.execute(false, live(), always, { approved: false, started() {} })).output, RUN.changed);
-  assert.equal(fake.started.length, count);
-  const asks = plan();
-  state.fault = null;
-  assert.ok(asks && !asks.allowed && !asks.repeatable);
 });

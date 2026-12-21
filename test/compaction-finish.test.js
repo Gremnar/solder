@@ -63,33 +63,33 @@ const abnormal = [
   ["a tool-call finish without calls", { content: "partial summary", finishReason: "tool_calls" }],
 ];
 
-test("/compact: abnormal finishes keep the recap and turns, report failure and count once", async () => {
-  for (const [why, answer] of abnormal) {
+for (const [why, answer] of abnormal) {
+  test(`/compact: a summary with ${why} leaves the recap and the turns as they were, says so, and is counted once`, async () => {
     const chat = chatWithRecap();
     const before = JSON.parse(JSON.stringify({ messages: chat.messages, compaction: chat.compaction }));
     const events = /** @type {any[]} */ ([]);
     const client = fakeClient([{ ...answer, usage: { total_tokens: 37 } }]);
     const result = await engine(client, events).compactNow(chat);
-    assert.equal(result, "failed", why);
-    assert.deepEqual(chat.compaction, before.compaction, why + ": " + "the previous recap stays");
-    assert.deepEqual(chat.messages, before.messages, why + ": " + "nothing pruned");
-    assert.equal(chat.usage.side, 37, why + ": " + "the summary request is counted once");
+    assert.equal(result, "failed");
+    assert.deepEqual(chat.compaction, before.compaction, "the previous recap stays");
+    assert.deepEqual(chat.messages, before.messages, "nothing pruned");
+    assert.equal(chat.usage.side, 37, "the summary request is counted once");
     const failed = events.filter((e) => e.type === "compaction-failed");
-    assert.equal(failed.length, 1, why + ": " + "the failed compaction is surfaced");
-    assert.ok(failed[0].message, why + ": " + "with why");
-    assert.ok(!events.some((e) => e.type === "compacted"), why);
-  }
-});
+    assert.equal(failed.length, 1, "the failed compaction is surfaced");
+    assert.ok(failed[0].message, "with why");
+    assert.ok(!events.some((e) => e.type === "compacted"));
+  });
+}
 
-test("/compact uses summaries with accepted finishes", async () => {
-  for (const finishReason of ["stop", "STOP", "end_turn", "stop_sequence", "completed", "eos"]) {
+for (const finishReason of ["stop", "STOP", "end_turn", "stop_sequence", "completed", "eos"]) {
+  test(`/compact: a summary that finished with ${finishReason} is used`, async () => {
     const chat = chatWithRecap();
     const events = /** @type {any[]} */ ([]);
     const result = await engine(fakeClient([{ content: "NEW RECAP", finishReason }]), events).compactNow(chat);
-    assert.equal(result, "done", finishReason);
-    assert.deepEqual(chat.compaction, { through: 6, summary: "NEW RECAP" }, finishReason);
-  }
-});
+    assert.equal(result, "done");
+    assert.deepEqual(chat.compaction, { through: 6, summary: "NEW RECAP" });
+  });
+}
 
 test("automatic compaction: a cut-off summary is surfaced, nothing is pruned, and the turn goes on with the originals", async () => {
   const chat = Engine.newChat();
@@ -188,35 +188,32 @@ test("a Stop while a free twin's summary is on its way still stops the compactio
 // A summary sent whole (stream: false, as Assist models answer side requests) may come back without saying how it
 // finished: some gateways leave finish_reason out of whole answers. A complete answer with words and no tool calls
 // stands; anything that says it ended abnormally still doesn't, and a streamed summary still has to say it finished.
-test("Assist uses a whole summary with words, no calls and no finish", async () => {
-  for (const finishReason of ["", undefined, null]) {
-    const label = JSON.stringify(finishReason) ?? "undefined";
+for (const finishReason of ["", undefined, null]) {
+  const label = JSON.stringify(finishReason) ?? "undefined";
+  test(`/compact on an Assist chat: a whole summary with words, no calls and no finish (${label}) is used`, async () => {
     const chat = chatWithRecap();
     chat.model = "assist-a";
     const events = /** @type {any[]} */ ([]);
     const client = fakeClient([{ content: "WHOLE RECAP", finishReason, usage: { total_tokens: 12 } }]);
     const e = engine(client, events, { model: "assist-a", assistModels: ["assist-a"] });
-    assert.equal(await e.compactNow(chat), "done", label + ": " + JSON.stringify(events.find((x) => x.type === "compaction-failed")));
-    assert.equal(client.sent[0].stream, false, label + ": " + "the summary was asked for whole");
-    assert.deepEqual(chat.compaction, { through: 6, summary: "WHOLE RECAP" }, label);
-    assert.ok(!events.some((x) => x.type === "compaction-failed"), label);
-  }
-});
+    assert.equal(await e.compactNow(chat), "done", JSON.stringify(events.find((x) => x.type === "compaction-failed")));
+    assert.equal(client.sent[0].stream, false, "the summary was asked for whole");
+    assert.deepEqual(chat.compaction, { through: 6, summary: "WHOLE RECAP" });
+    assert.ok(!events.some((x) => x.type === "compaction-failed"));
+  });
 
-test("a whole twin summary with no finish saves asking the chat's own model", async () => {
-  for (const finishReason of ["", undefined, null]) {
-    const label = JSON.stringify(finishReason) ?? "undefined";
+  test(`a free Assist twin's whole summary with no finish (${label}) is used, and the chat's own model isn't asked`, async () => {
     const chat = chatWithRecap();
     chat.model = "model-a-tools";
     const events = /** @type {any[]} */ ([]);
     const client = fakeClient([{ content: "TWIN RECAP", finishReason, usage: { total_tokens: 40 } }]);
     const e = engine(client, events, { model: "model-a-tools", toolModels: "-tools$", assistTwinOf: () => "model-a" });
-    assert.equal(await e.compactNow(chat), "done", label + ": " + JSON.stringify(events.find((x) => x.type === "compaction-failed")));
-    assert.deepEqual(client.sent.map((r) => [r.model, r.stream]), [["model-a", false]], label);
-    assert.equal(chat.compaction?.summary, "TWIN RECAP", label);
-    assert.equal(chat.usage.assistTokens, 40, label);
-  }
-});
+    assert.equal(await e.compactNow(chat), "done", JSON.stringify(events.find((x) => x.type === "compaction-failed")));
+    assert.deepEqual(client.sent.map((r) => [r.model, r.stream]), [["model-a", false]]);
+    assert.equal(chat.compaction?.summary, "TWIN RECAP");
+    assert.equal(chat.usage.assistTokens, 40);
+  });
+}
 
 const wholeRefused = [
   ["no words", { content: "   ", finishReason: "" }],
@@ -227,19 +224,19 @@ const wholeRefused = [
   ["a tool-call finish without calls", { content: "partial summary", finishReason: "tool_calls" }],
   ["a provider's own finish word", { content: "partial summary", finishReason: "finished" }],
 ];
-test("Assist refuses empty or incomplete summaries without changing the chat", async () => {
-  for (const [why, answer] of wholeRefused) {
+for (const [why, answer] of wholeRefused) {
+  test(`/compact on an Assist chat: a whole summary with ${why} still leaves the chat as it was`, async () => {
     const chat = chatWithRecap();
     chat.model = "assist-a";
     const before = JSON.parse(JSON.stringify({ messages: chat.messages, compaction: chat.compaction }));
     const events = /** @type {any[]} */ ([]);
     const client = fakeClient([{ ...answer, usage: { total_tokens: 12 } }]);
     const e = engine(client, events, { model: "assist-a", assistModels: ["assist-a"] });
-    assert.equal(await e.compactNow(chat), "failed", why);
-    assert.deepEqual({ messages: chat.messages, compaction: chat.compaction }, before, why);
-    assert.equal(events.filter((x) => x.type === "compaction-failed").length, 1, why);
-  }
-});
+    assert.equal(await e.compactNow(chat), "failed");
+    assert.deepEqual({ messages: chat.messages, compaction: chat.compaction }, before);
+    assert.equal(events.filter((x) => x.type === "compaction-failed").length, 1);
+  });
+}
 
 test("a streamed summary with no finish is still refused, from a Tool chat's own model and from its warm prefix", async () => {
   const chat = chatWithRecap();

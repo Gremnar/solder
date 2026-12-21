@@ -57,41 +57,43 @@ test("The fixed test command is absent by default, including Assist text definit
   }
 });
 
-test("Every test call has an independent approval, even with reused IDs", async () => {
-  const f = fixture({ calls: [[runCall], [runCall], []] });
-  await f.engine.ask(f.chat, "Run twice", { direct: true });
-  assert.equal(f.cards().length, 2);
-  assert.notEqual(f.cards()[0].id, f.cards()[1].id);
-  assert.equal(f.launches.length, 2);
-  assert.ok(f.launches.every(x => x.remember === false && !x.generic));
-  assert.ok(f.requests.every(x => offered(x) && !x.tools.some((/** @type {any} */ t) => t.function.name === "delegate")));
-  assert.match(f.requests[0].messages[0].content, /request run_tests/);
-  assert.doesNotMatch(JSON.stringify(f.chat.cachePrefix || {}), /run_tests/);
-  const preview = pinnedPrefixOf(f.chat, systemPrompt({ workspace: "fixture" }), f.settings);
-  assert.ok(offered(preview));
-  f.settings.testRunner = false;
-  assert.ok(!offered(pinnedPrefixOf(f.chat, "", f.settings)));
-  assert.deepEqual(f.events.filter(e => e.type === "error"), []);
-});
+for (const cacheDiscount of ["off", "on"]) {
+  test("Every test call has an independent approval, even with reused IDs and cache " + cacheDiscount, async () => {
+    const f = fixture({ settings: { cacheDiscount }, calls: [[runCall], [runCall], []] });
+    await f.engine.ask(f.chat, "Run twice", { direct: true });
+    assert.equal(f.cards().length, 2);
+    assert.notEqual(f.cards()[0].id, f.cards()[1].id);
+    assert.equal(f.launches.length, 2);
+    assert.ok(f.launches.every(x => x.remember === false && !x.generic));
+    assert.ok(f.requests.every(x => offered(x) && !x.tools.some((/** @type {any} */ t) => t.function.name === "delegate")));
+    assert.match(f.requests[0].messages[0].content, /request run_tests/);
+    assert.doesNotMatch(JSON.stringify(f.chat.cachePrefix || {}), /run_tests/);
+    const preview = pinnedPrefixOf(f.chat, systemPrompt({ workspace: "fixture" }), f.settings);
+    assert.ok(offered(preview));
+    f.settings.testRunner = false;
+    assert.ok(!offered(pinnedPrefixOf(f.chat, "", f.settings)));
+    assert.deepEqual(f.events.filter(e => e.type === "error"), []);
+  });
 
-test("A decline blocks re-prompting and survives Resume", async () => {
-  const f = fixture({ answer: { decision: "decline", remember: true }, calls: [[runCall], [runCall], []] });
-  await f.engine.ask(f.chat, "Check");
-  assert.equal(f.cards().length, 1);
-  assert.equal(f.launches.length, 0);
-  // Still offered, so the cached prefix holds; asked for again, it's refused with the decline's own words.
-  assert.ok(offered(f.requests[1]));
-  assert.equal(f.requests[1].messages[0].content, f.requests[0].messages[0].content);
-  assert.deepEqual(f.chat.messages.filter((/** @type {any} */ m) => m.role === "tool").map((/** @type {any} */ m) => m.content), [TESTS.declined, TESTS.declined]);
-  const saved = JSON.parse(JSON.stringify(f.chat));
-  f.calls.push([runCall], []);
-  await f.engine.resume(saved);
-  assert.equal(f.cards().length, 1);
-  assert.equal(f.launches.length, 0);
-  f.calls.push([runCall], []);
-  await f.engine.ask(saved, "Try a new task");
-  assert.equal(f.cards().length, 2);
-});
+  test("A decline blocks re-prompting and survives Resume, cache " + cacheDiscount, async () => {
+    const f = fixture({ settings: { cacheDiscount }, answer: { decision: "decline", remember: true }, calls: [[runCall], [runCall], []] });
+    await f.engine.ask(f.chat, "Check");
+    assert.equal(f.cards().length, 1);
+    assert.equal(f.launches.length, 0);
+    // Still offered, so the cached prefix holds; asked for again, it's refused with the decline's own words.
+    assert.ok(offered(f.requests[1]));
+    assert.equal(f.requests[1].messages[0].content, f.requests[0].messages[0].content);
+    assert.deepEqual(f.chat.messages.filter((/** @type {any} */ m) => m.role === "tool").map((/** @type {any} */ m) => m.content), [TESTS.declined, TESTS.declined]);
+    const saved = JSON.parse(JSON.stringify(f.chat));
+    f.calls.push([runCall], []);
+    await f.engine.resume(saved);
+    assert.equal(f.cards().length, 1);
+    assert.equal(f.launches.length, 0);
+    f.calls.push([runCall], []);
+    await f.engine.ask(saved, "Try a new task");
+    assert.equal(f.cards().length, 2);
+  });
+}
 
 for (const [what, opt] of Object.entries({
   "missing program": { settings: { testRunner: false } },
@@ -135,6 +137,32 @@ test("Only an explicit approval can create a command exception", async () => {
   await g.engine.ask(g.chat, "Again");
   assert.deepEqual(g.launches, [{ chat: g.chat.id, ...args, remember: false }]);
   assert.equal(g.cards().length, 0);
+});
+
+test("Step details are local and stay distinct when the provider repeats a call ID", async () => {
+  const f = fixture({ calls: [[runCall], [runCall], []] });
+  await f.engine.ask(f.chat, "Check twice");
+  const steps = f.chat.messages.filter(m => m.role === "tool");
+  assert.equal(steps.length, 2);
+  assert.notEqual(steps[0].meta.testStep, steps[1].meta.testStep);
+  assert.equal(steps[0].meta.invocation.command, "node --test ./unit.test.cjs");
+  assert.equal(steps[0].meta.invocation.cwd, "fixture");
+  for (const req of f.requests) assert.doesNotMatch(JSON.stringify(req.messages), /node --test|invocation|testStep/);
+});
+
+test("Diagnostics distinguish changes to the available test tools from a cache drop", () => {
+  const { engine, chat } = fixture();
+  const record = (/** @type {number} */ cached, /** @type {boolean} */ tests) =>
+    engine._watchCacheDrop(chat, "model-a", { prompt_tokens: 15000, prompt_tokens_details: { cached_tokens: cached } }, true, tests);
+  const usage = /** @type {any} */ (chat.usage);
+  record(14000, true);
+  record(0, false);
+  record(14000, false);
+  record(0, true);
+  assert.equal(usage.cacheDrops || 0, 0);
+  record(14000, true);
+  record(0, true);
+  assert.equal(usage.cacheDrops, 1);
 });
 
 test("New input during a card takes priority over Allow and explains the skip", async () => {

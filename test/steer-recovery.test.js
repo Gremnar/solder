@@ -8,7 +8,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { panelFixture } = require("./panel-fixture.js");
+const Module = /** @type {any} */ (require("node:module"));
 const { Engine } = require("../src/engine.js");
 const { ChatStore } = require("../src/store.js");
 const { RunRegistry } = require("../src/runs.js");
@@ -22,7 +22,10 @@ const api = /** @type {any} */ ({
   workspace: { textDocuments: [], isTrusted: true, getConfiguration: () => ({ inspect() {}, get: (/** @type {string} */ k, /** @type {any} */ fallback) =>
     k === "endpoint" ? "https://example.invalid/" : k === "readOnly" ? false : fallback }) },
 });
-const makePanel = panelFixture(api);
+const load = Module._load;
+Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { SolderPanel } = require("../src/panel.js");
+Module._load = load;
 
 const STEER = "Use the second total instead";
 const SELECTED = ["const a = 1;", "const total = a + 2;"];
@@ -65,7 +68,7 @@ async function fixture(t) {
   const host = { async systemPrompt() { return "SYSTEM"; }, needsApproval: () => null,
     async runTool() { return { output: "ok", summary: "ok" }; }, save: (/** @type {any} */ chat) => store.save(chat) };
   const settings = { model: "model-a", compactAt: 100000, maxRounds: 30, allowDelegate: false };
-  const panel = makePanel({
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
     store, chat: a, runs: new RunRegistry(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(), unreadChats: new Map(),
     awayDone: [], draftReceipts: new Map(), submitting: new Set(), draftReplies: new Map(), editing: new Set(), noteReceipts: new Map(),
     knowledge: { pending: new Map() }, preview: {}, setup: {}, settingsScreen: {}, models: [], _itemsCache: {}, _itemsGen: 0, noteView: 0,
@@ -186,7 +189,6 @@ const views = {
 };
 
 for (const [ending, end] of Object.entries(endings)) for (const [view, leave] of Object.entries(views)) {
-  if (view !== "visible" && ending !== "stop") continue;
   test(`steering not delivered (${ending}, A ${view}) comes back once into A's box, B untouched, nothing sent`, async t => {
     const s = await fixture(t);
     const run = await s.start();
@@ -243,6 +245,7 @@ test("the engine keeps each queued message's record with it, gives it back whole
   e.busy = true;
   e.steer("kept", { restore: [{ typed: "kept" }] });
   e.steer("plain");
+  assert.deepEqual(e._queued().restore, [{ typed: "kept" }]);
   assert.deepEqual(e.takeBack(0), { text: "kept", context: "", chips: [], restore: [{ typed: "kept" }] });
   assert.equal(e.takeBack(5), null);
   assert.equal(e.unsteer(0), "plain");

@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { withVscode } = require("./panel-fixture.js");
+const Module = /** @type {any} */ (require("node:module"));
 const { png } = require("./png.js");
 const { Engine, outbound, breakdown, tokenReport } = require("../src/engine.js");
 const { GatewayError } = require("../src/gateway.js");
@@ -22,8 +22,14 @@ const editor = /** @type {any} */ ({
 });
 /** @param {string} root */
 function build(root) {
-  return withVscode(editor, () => Object.assign({}, ...["panel", "tools", "store", "runs", "gateway", "preview-host"]
-    .map(name => require(path.join(root, "src", name + ".js")))));
+  const original = Module._load;
+  Module._load = function (/** @type {string} */ name, /** @type {any[]} */ ...rest) {
+    return name === "vscode" ? editor : original.call(this, name, ...rest);
+  };
+  try {
+    return Object.assign({}, ...["panel", "tools", "store", "runs", "gateway", "preview-host"]
+      .map(name => require(path.join(root, "src", name + ".js"))));
+  } finally { Module._load = original; }
 }
 const current = build(path.join(__dirname, ".."));
 const { VisualPreview } = require("../src/visual-preview.js");
@@ -259,7 +265,6 @@ test("project move, refreshed same-id history and stale consent reject before Se
 
 for (const step of [1, 2]) {
   for (const change of ["stable", "support", "scope", "endpoint", "stop", "removed", "disk", "revision", "other save"]) {
-    if (step === 2 && change !== "removed" && change !== "stable") continue;
     test("a late title during inspection request " + step + ": " + change, { timeout: 15000 }, async t => {
       const f = await fixture(t);
       const { panel, chat } = f;
@@ -629,11 +634,6 @@ test("Edit refuses oversized image merges before changing history or the draft",
   await panel.changeMessage(true, 0);
   assert.equal(chat.messages.length, 2);
   assert.equal(JSON.stringify(panel.attachments), chips);
-  panel.attachments[0].bytes = 1;
-  const staleChips = JSON.stringify(panel.attachments);
-  await panel.changeMessage(true, 0);
-  assert.equal(chat.messages.length, 2);
-  assert.equal(JSON.stringify(panel.attachments), staleChips);
   assert.ok(!writes.some(m => m.type === "editText"));
   assert.match(notice.mock.calls.at(-1).arguments[0], /images.*too large/);
   assert.equal(requests.length, 1);

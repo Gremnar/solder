@@ -439,11 +439,6 @@ body.in-settings.vscode-high-contrast #transcript { -webkit-mask-image: none; ma
 .settings .saved { color: var(--ok); font-size: 0.85em; animation: savedFlash 1.6s var(--ease) both; }
 @keyframes savedFlash { 0% { opacity: 0; transform: translateY(2px); } 12%, 70% { opacity: 1; transform: none; } 100% { opacity: 0; } }
 .settings select.field { appearance: auto; }
-.settings .mcp-server { padding: 8px 0; border-bottom: 1px solid var(--hairline); }
-.settings .mcp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.settings .mcp-head b { overflow-wrap: anywhere; }
-.settings .mcp-form { margin-top: 8px; }
-.settings textarea.field { resize: vertical; font-family: var(--vscode-editor-font-family, monospace); }
 .settings .row-field { display: flex; gap: 6px; }
 .settings .row-field .field { flex: 1; min-width: 0; }
 .settings .actions-row { margin-top: 10px; }
@@ -715,8 +710,6 @@ button.chip:active { transform: scale(0.95); }
 .approval .what svg { flex: none; width: 15px; height: 15px; color: var(--warn); }
 .approval .why { color: var(--muted); margin: 3px 0 8px; line-height: 1.45; }
 .approval pre { max-height: 140px; }
-/* An MCP call's arguments grow to the card's own height limit: Run once comes after all of them. */
-.approval[data-kind="mcp"] pre { max-height: none; }
 .test-command { display: grid; gap: 3px; min-width: 0; max-height: 30vh; overflow: auto; }
 .approval:has(.test-command) { max-height: 52vh; overflow: auto; }
 .approval:has(.test-command) .buttons { flex-wrap: wrap; }

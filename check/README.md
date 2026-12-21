@@ -14,7 +14,7 @@ Run `node check/run.js commands` from standalone Node.js for the general command
 
 ```
 node check/run.js              every check
-node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing, commands, mcp)
+node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing, commands)
 node check/run.js --keep       keep the logs and the throwaway folders
 ```
 
@@ -41,7 +41,5 @@ Two things worth knowing when writing one:
 - **A `NOTE` line says what a check couldn't show here.** It's printed under the check and isn't a failure. `stale` writes
   one when VS Code notices an outside change by itself (1.147 watches every open file, whatever `files.watcherExclude`
   says), so the stale copy that a network drive gives can't be made on a local disk.
-
-`node check/run.js mcp` checks Settings > MCP in a real VS Code: Add and Save write your user settings, plain HTTP stays off until it is turned on, Connect reaches the small loopback test server from `test/mcp-server.js` inside the extension host, `chat.mcp.access` and an applied `AllowMcp` of 0 turn MCP off and disconnect, and Forget removes the server. No registry key is written and nothing outside loopback is contacted.
 
 These aren't part of the extension: `build/vsix.js` doesn't package this folder.

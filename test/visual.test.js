@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { withVscode } = require("./panel-fixture.js");
+const Module = /** @type {any} */ (require("node:module"));
 const { WIDTH, HEIGHT, frameBytes, readVisual, selected, imageSupport, routeKey } = require("../src/visual.js");
 const { GatewayClient } = require("../src/gateway.js");
 const { Engine } = require("../src/engine.js");
@@ -15,8 +15,13 @@ const editor = /** @type {any} */ ({
   workspace: { isTrusted: true, textDocuments: [] }, env: {},
   commands: { executeCommand: async () => {} }, window: { showWarningMessage: async () => undefined },
 });
-const { VisualPreview, destination, visualRequest } = withVscode(editor, () => require("../src/visual-preview.js"));
-const { savedTextHash } = withVscode(editor, () => require("../src/tools.js"));
+const load = Module._load;
+Module._load = function (/** @type {string} */ request, /** @type {any[]} */ ...rest) {
+  return request === "vscode" ? editor : load.call(this, request, ...rest);
+};
+const { VisualPreview, destination, visualRequest } = require("../src/visual-preview.js");
+const { savedTextHash } = require("../src/tools.js");
+Module._load = load;
 
 const endpoint = "https://example.invalid/v1/chat/completions", model = "model-a";
 const route = routeKey(endpoint, model);

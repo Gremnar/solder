@@ -6,10 +6,11 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { panelFixture } = require("./panel-fixture.js");
+const Module = /** @type {any} */ (require("node:module"));
 const { Engine } = require("../src/engine.js");
 const { ChatStore } = require("../src/store.js");
 const { composer } = require("./composer.js");
+const load = Module._load;
 let endpoint = "";
 const api = /** @type {any} */ ({
   window: { showInformationMessage() {}, showWarningMessage() {} },
@@ -17,7 +18,9 @@ const api = /** @type {any} */ ({
     getConfiguration: () => ({ inspect() {}, get: (/** @type {string} */ k, /** @type {any} */ fallback) =>
       k === "endpoint" ? endpoint : k === "readOnly" ? false : fallback }) },
 });
-const makePanel = panelFixture(api);
+Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { SolderPanel } = require("../src/panel.js");
+Module._load = load;
 
 /** @param {import("node:test").TestContext} t */
 async function open(t) {
@@ -32,7 +35,7 @@ async function open(t) {
   const settings = { model: "model-a", allowDelegate: true, compactAt: 100000 };
   const posted = /** @type {any[]} */ ([]);
   const ask = t.mock.fn();
-  const panel = makePanel({
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
     store, chat, runs: new Map(), drafts: new Map(), errors: new Map(), lastAnswers: new Map(),
     view: { visible: true, webview: { postMessage(/** @type {any} */ m) { posted.push(m); return true; } } },
     draftReceipts: new Map(), submitting: new Set(), draftReplies: new Map(), editing: new Set(),
@@ -54,7 +57,7 @@ async function open(t) {
   return { panel, peer, chat, root, posted, ask, last, request, submit, settings };
 }
 
-for (const name of ["", "plan", "direct", "coordinate"]) for (const focused of !name ? [false, true] : [false]) {
+for (const name of ["", "plan", "direct", "coordinate"]) for (const focused of [false, true]) {
   test((name || "Send") + " refuses a peer recipient change, earlier focus refresh " + focused, async t => {
     const { panel, peer, chat, root, ask, last, request, submit } = await open(t);
     const first = request(name);
@@ -449,7 +452,7 @@ for (const [name, moves, kept, sent] of /** @type {[string, Function, boolean, R
   ["other columns on the same lines", (/** @type {any} */ s) => s.active(0, 4, 9), false, /```javascript\nsum =\n```/],
   ["another selection, then the first again", (/** @type {any} */ s) => { s.active(1, 4, 9); s.active(0, 0, 12); }, false, /let sum = 2;/],
   ["only a caret, then the first again", (/** @type {any} */ s) => { s.active(0, 3, 3); s.active(0, 0, 12); }, true, null],
-])) for (const reload of kept ? [false, true] : [false]) test(`turned off, then ${name}: the selection chip is ${kept ? "still off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
+])) for (const reload of [false, true]) test(`turned off, then ${name}: the selection chip is ${kept ? "still off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
   const { panel, root, ask, submit } = await open(t);
   panel.attachments = [];
   panel.tools.shown = (/** @type {string} */ full) => path.basename(full);
@@ -520,7 +523,7 @@ for (const [name, steps, kept, sent] of /** @type {[string, Function, boolean, R
     async (/** @type {any} */ s) => { const add = s.add(); await s.focus(add); s.ui.toggle("selection"); }, true, null],
   ["Add to chat waits for the panel while another file's selection is made",
     async (/** @type {any} */ s) => { const add = s.add(); s.other(0, 0, 12); await s.focus(add); }, false, /let tax = 7;/],
-])) for (const reload of kept ? [false, true] : [false]) test(`${name}: the selection chip is ${kept ? "off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
+])) for (const reload of [false, true]) test(`${name}: the selection chip is ${kept ? "off" : "on"}${reload ? " after a reload too" : ""}`, async t => {
   const { panel, root, ask, submit, last } = await open(t);
   panel.attachments = [];
   panel.tools.shown = (/** @type {string} */ full) => path.basename(full);

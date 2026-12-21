@@ -6,24 +6,36 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { panelDocument } = require("./composer.js");
 
 /** The panel's script with one Settings state posted to it: the Settings screen's HTML, and its fields as drawn. @param {any} settings */
 function drawSettings(settings) {
+  const elements = new Map();
   /** @type {any[]} */
   const fields = [];
-  const document = panelDocument({
-    addEventListener() {}, setAttribute() {}, removeAttribute() {}, focus() {},
-    querySelectorAll(/** @type {string} */ selector) {
-      if (!/data-s?field/.test(selector)) return [];
-      // The fields in the HTML just drawn, each once.
-      fields.length = 0;
-      for (const match of String(this.innerHTML).matchAll(/data-(s?field)="([^"]*)"/g)) {
-        fields.push({ dataset: { [match[1]]: match[2] }, disabled: false, title: "" });
-      }
-      return fields;
-    },
-  });
+  function element() {
+    return /** @type {any} */ (new Proxy({
+      value: "", textContent: "", innerHTML: "", title: "", dataset: {}, children: [], style: { setProperty() {} },
+      classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+      querySelector: () => null, contains: () => false, closest: () => null, addEventListener() {},
+      setAttribute() {}, removeAttribute() {}, focus() {},
+      querySelectorAll(/** @type {string} */ selector) {
+        if (!/data-s?field/.test(selector)) return [];
+        // The fields in the HTML just drawn, each once.
+        fields.length = 0;
+        for (const match of String(this.innerHTML).matchAll(/data-(s?field)="([^"]*)"/g)) {
+          fields.push({ dataset: { [match[1]]: match[2] }, disabled: false, title: "" });
+        }
+        return fields;
+      },
+    }, { get: (obj, name) => Reflect.get(obj, name) ?? (() => element()) }));
+  }
+  const document = element();
+  document.body = element();
+  document.getElementById = (/** @type {string} */ id) => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  document.createTreeWalker = () => ({ nextNode: () => false });
   const sandbox = /** @type {any} */ ({
     document, NodeFilter: {}, performance: { now: () => 0 }, setInterval() {}, setTimeout() {}, clearTimeout() {},
     requestAnimationFrame() {}, window: {},

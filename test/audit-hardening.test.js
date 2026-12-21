@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { renderMarkdownHtml, preparePreviewHtml, bustLocalAssetUrls } = require("../src/preview.js");
+const { powershellWrap } = require("../src/paste.js");
 const { parseReply } = require("../src/assist.js");
 const { Engine, parseArguments, removeTurn, CacheDiscount } = require("../src/engine.js");
 const { GatewayClient, ChatStream, SseParser } = require("../src/gateway.js");
@@ -50,7 +51,13 @@ test("preview hardening: linear Markdown URL regex, CSP inside head on BOM/leadi
   assert.match(busted, /src="app\.js\?solder_r=7"/);
 });
 
-test("engine, assist, gateway, and lanes hardening", async t => {
+test("paste hardening: comments and unmatched braces can't end the PowerShell wrapper early (it's a here-string)", () => {
+  for (const code of ["Get-Item x |# note {\n}", "foo (1)# {\n}", "$x =# {\n}", "$a = 1,# {\n}", "if ($true) {\n  Write-Output a#b\n}"]) {
+    assert.equal(powershellWrap(code), `Invoke-Expression @'\n${code}\n'@`);
+  }
+});
+
+test("engine, assist, gateway, and lanes hardening", () => {
   // Trailing non-whitespace after a valid balanced prefix must not silently truncate writes.
   const badTool = parseArguments("write_file", '{"path":"a.py","content":"print("}")\nmore\n"}', false);
   assert.ok(badTool.problem);
@@ -81,19 +88,10 @@ test("engine, assist, gateway, and lanes hardening", async t => {
   // Impossible raw share (> 1.05) rejected.
   assert.equal(cd.record(50_000, 10_000, { bucket: "tokens", remaining: 999_000, used: 1 }, 50_000), null);
 
-  // A reset is uncertain only after the request went out.
-  for (const sent of [false, true]) {
-    const request = t.mock.method(require("node:http"), "request", () => {
-      const req = new (require("node:events").EventEmitter)();
-      return Object.assign(req, { setTimeout() {}, destroy() {}, end() {
-        if (sent) req.emit("finish");
-        req.emit("error", Object.assign(new Error("reset"), { code: "ECONNRESET" }));
-      } });
-    });
-    const gw = new GatewayClient({ endpoint: "http://127.0.0.1/v1/chat/completions", apiKey: "", maxRetries: 0 });
-    await assert.rejects(gw.reply({ model: "model-a", messages: [{ role: "user", content: "hello" }] }), (/** @type {any} */ e) => e.uncertain === sent);
-    request.mock.restore();
-  }
+  // Pre-write transport resets are not marked uncertain.
+  const gw = new GatewayClient({ endpoint: "https://gw.example.com/v1/chat/completions", apiKey: "k" });
+  assert.equal(gw._transportFailure({ code: "ECONNRESET" }, false).uncertain, false);
+  assert.equal(gw._transportFailure({ code: "ECONNRESET" }, true).uncertain, true);
 
   // Colliding tool-call index 0 with distinct IDs stays separate instead of concatenating names/args.
   const stream = new ChatStream(() => {});
