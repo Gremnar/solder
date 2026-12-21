@@ -6,7 +6,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
-const os = require("node:os");
+const tempFolder = require("./temp-folder.js");
 const path = require("node:path");
 const docs = require("../src/docs.js");
 const { GatewayClient } = require("../src/gateway.js");
@@ -65,7 +65,7 @@ test("gateway: vectors given back out of order by their index are put in order",
 
 /** A docs folder with two files, and an index over it. */
 function setup() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-vectors-"));
+  const base = tempFolder("solder-vectors-");
   const folder = path.join(base, "docs");
   fs.mkdirSync(folder);
   fs.writeFileSync(path.join(folder, "a.md"), "# Alpha\nsome words about alpha");

@@ -5,7 +5,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
+const tempFolder = require("./temp-folder.js");
 const path = require("node:path");
 const Module = /** @type {any} */ (require("node:module"));
 
@@ -33,7 +33,7 @@ const make = () => ({ id: "a1", title: "test", created: 1, updated: 1, compactio
 
 /** Two windows' stores over one folder, with the chat saved by the first and open in both. */
 async function twoWindows() {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const top = tempFolder("solder-delete-");
   const a = new ChatStore(top), b = new ChatStore(top);
   await a.save(make());
   return { a, b, mine: a.load("a1"), theirs: b.load("a1") };
@@ -71,7 +71,7 @@ test("store: a new title alone (an automatic one arriving) doesn't stop the dele
 });
 
 test("store: a chat whose last batch was interrupted is deleted without asking again (its recovered results match)", async () => {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const top = tempFolder("solder-delete-");
   const chat = { ...make(), messages: [{ role: "user", content: "go" },
     { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } }] }],
     batchOwner: { pid: process.pid, id: "0".repeat(32), guard: "lock" } };
@@ -286,7 +286,7 @@ test("store: a same-stamp edit elsewhere is seen when the delete is confirmed ag
 });
 
 test("store: a same-stamp edit elsewhere is seen when the chat's interrupted batch is filled in on confirming", { timeout: 5000 }, async () => {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const top = tempFolder("solder-delete-");
   const id = "1".repeat(32);
   const chat = { ...make(), messages: [{ role: "user", content: "first" },
     { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } }] }],
@@ -315,7 +315,7 @@ test("store: a same-stamp edit elsewhere is seen when the chat's interrupted bat
 });
 
 test("store: a forced refresh that fills in an interrupted batch says the chat changed, with its file as it was", { timeout: 5000 }, () => {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-delete-"));
+  const top = tempFolder("solder-delete-");
   const id = "2".repeat(32);
   const chat = { ...make(), messages: [{ role: "user", content: "first" },
     { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } }] }],

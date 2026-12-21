@@ -697,7 +697,7 @@ test("an instruction file is read only when it's the workspace's own: a link out
     assert.equal(ownFile(path.join(ws, "linked", "AGENTS.md"), ws), false, "through a link out of the workspace");
     let fileLink = false;
     try { fs.symlinkSync(path.join(outside, "AGENTS.md"), path.join(ws, "lib", "deep", "AGENTS.md"), "file"); fileLink = true; }
-    catch { t.diagnostic("file links can't be made here: that case isn't tried"); }
+    catch { t.skip("file links can't be made here: that case isn't tried"); }
     if (fileLink) assert.equal(ownFile(path.join(ws, "lib", "deep", "AGENTS.md"), ws), false, "a file link out of the workspace");
     const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
     tools.roots = () => [ws];

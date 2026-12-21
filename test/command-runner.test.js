@@ -204,7 +204,7 @@ test("A path below the run folder starts a project binary, and a full path exact
   assert.equal(plan(build)?.program, build);
   assert.equal(plan(path.join(tools, exe("missing"))), null);
   // A link out of the working folder is not a project binary. Windows may not let this account make one.
-  try { fs.symlinkSync(outside, path.join(root, "tools", exe("linked"))); } catch { return; }
+  try { fs.symlinkSync(outside, path.join(root, "tools", exe("linked"))); } catch { t.skip("Cannot create a file symlink here"); return; }
   assert.equal(plan("./tools/linked"), null);
 });
 
