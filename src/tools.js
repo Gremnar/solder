@@ -3847,22 +3847,9 @@ function emptyDocument(file) {
   return previewDocument(file, "");
 }
 
-/** Where a change can make programs run: git's settings, hooks and filters, VS Code's tasks and settings, and the
- * toolchain settings that name programs to start (Cargo's wrappers and runners, a dev container's commands, npm's and
- * Yarn's script shells, direnv, MSBuild's targets for every project below). Also the tool settings a remembered command
- * watches that are no everyday project file: rustup's toolchain file and global.json pick the compiler or SDK that
- * runs; MSBuild reads its response files as more of its command line and imports the solution files, the central
- * package versions and a project's .user file; NuGet's settings, a solution filter and go.work decide which packages
- * and projects build; pytest reads its own settings files and tox.ini. The everyday ones (package.json, Cargo.toml,
- * build.rs, go.mod, project and solution files, pyproject.toml, setup.cfg, conftest.py) stay free: the next run of a
- * remembered command asks again after a change to any of them. Lower case. */
-const PROGRAM_FOLDERS = [".git", ".vscode", ".cargo", ".devcontainer"];
-const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig", ".npmrc", ".yarnrc", ".yarnrc.yml", ".envrc",
-  "directory.build.props", "directory.build.targets", ".devcontainer.json", "rust-toolchain", "rust-toolchain.toml",
-  "global.json", "msbuild.rsp", "directory.build.rsp", "directory.packages.props", "directory.solution.props",
-  "directory.solution.targets", "nuget.config", "go.work", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini"];
-/** The same by shape: a project's .user file, a solution filter, a solution's before and after targets. Lower case. */
-const PROGRAM_NAMES = /\.[^.]*proj\.user$|\.slnf$|^(?:before|after)\..+\.slnx?\.targets$/;
+/** High-value checkpoints where an edit can run hooks/tasks or alter Git/VS Code configuration directly. Lower case. */
+const PROGRAM_FOLDERS = [".git", ".vscode"];
+const PROGRAM_FILES = [".gitattributes", ".gitmodules", ".gitconfig"];
 const WORKSPACE_FILE = ".code-workspace";
 const RUNS_PROGRAMS = (/** @type {string} */ what) =>
   `It changes ${what}, where a change can make programs run (git's hooks and filters, VS Code's tasks and settings).`;
@@ -3886,7 +3873,7 @@ function runsPrograms(full) {
   if (folder) return folder;
   const last = parts[parts.length - 1];
   // A workspace file (name.code-workspace) holds the same settings and tasks as .vscode does.
-  return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || PROGRAM_NAMES.test(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
+  return PROGRAM_FOLDERS.includes(last) || PROGRAM_FILES.includes(last) || last.endsWith(WORKSPACE_FILE) ? last : "";
 }
 
 /** A path's parts, lower-cased, each without a stream suffix or the dots and spaces Windows drops from a name's end.
@@ -4464,7 +4451,6 @@ function notFound(/** @type {string} */ shown, /** @type {string} */ text, /** @
       const to = Math.min(lines.length, Math.max(maxAt, 0) + want.length + 3, from + MISS_LINES);
       return new ToolError(RESULTS.notFound(shown, from + 1, to, mergedCount, counted), numbered(lines, from, to));
     }
-    return new ToolError(RESULTS.notFound(shown, 0, 0, 0, 0));
   }
   // Zero exact-line hits: strict unambiguous token-overlap fallback for slight 1–2 line mismatches (e.g. an added inline comment).
   const tokenize = (/** @type {string} */ s) => [...new Set((s.toLowerCase().match(/[a-z0-9_$]+/g) || []))];
@@ -4486,6 +4472,24 @@ function notFound(/** @type {string} */ shown, /** @type {string} */ text, /** @
       const at = bestIdx - anchor.idx;
       const from = Math.max(0, at - 2);
       const to = Math.min(lines.length, Math.max(at, 0) + want.length + 3, from + MISS_LINES);
+      return new ToolError(RESULTS.notFound(shown, from + 1, to, 1, counted), numbered(lines, from, to));
+    }
+  }
+  // Unambiguous nearby anchor fallback for shorter or signature-changed misses so the model can self-correct without an extra read_file.
+  const firstLine = want.find((l) => l.length >= 4) || anchor.line;
+  const distinctTok = tokenize(firstLine).filter((tok) => tok.length >= 6).sort((a, b) => b.length - a.length)[0];
+  if (firstLine.length >= 6 || distinctTok) {
+    const firstIdx = want.indexOf(firstLine);
+    const subHits = firstLine.length >= 6
+      ? lines.map((raw, idx) => squash(raw).includes(firstLine) ? idx : -1).filter((idx) => idx >= 0)
+      : [];
+    const tokHits = subHits.length === 1 ? subHits
+      : distinctTok ? lines.map((raw, idx) => tokenize(raw).includes(distinctTok) ? idx : -1).filter((idx) => idx >= 0)
+      : [];
+    if (tokHits.length === 1) {
+      const at = tokHits[0] - Math.max(0, firstIdx);
+      const from = Math.max(0, at - 4);
+      const to = Math.min(lines.length, Math.max(at, 0) + Math.max(want.length, 10) + 4, from + 20);
       return new ToolError(RESULTS.notFound(shown, from + 1, to, 1, counted), numbered(lines, from, to));
     }
   }

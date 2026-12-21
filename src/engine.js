@@ -45,9 +45,9 @@ const TRIM_SLACK_TOKENS = 2_000;
 /** Default auto-compaction thresholds: 225k when prompt caching is active (append-only prefix), 100k when uncached. */
 const DEFAULT_COMPACT_AT_TOKENS = 100_000;
 const CACHED_COMPACT_AT_TOKENS = 225_000;
-/** Default max tool-call rounds per message: 50 when prompt caching is active (multi-file refactors stay cheap), 30 when uncached. */
-const DEFAULT_MAX_ROUNDS = 30;
-const CACHED_MAX_ROUNDS = 50;
+/** Tool chats are uncapped by default (0 = unlimited); Assist chats and subagents keep their own limits. */
+const DEFAULT_MAX_ROUNDS = 0;
+const CACHED_MAX_ROUNDS = 0;
 /** Live cache-discount detector thresholds: single complete reply vs multi-request stretch. */
 const CHECK_CACHED = 10_000;
 const CHECK_CACHED_SHARE = 0.2;
@@ -532,13 +532,16 @@ class Engine {
   }
 
   /**
-   * The most replies with tool calls for one message, for the lane the chat's model is on. The limit is there mostly to
-   * cap what a task can spend; an Assist model's tokens aren't billed, so that lane has its own, higher one.
+   * Tool-lane parent chats are uncapped by default (0 / unset → Infinity) so capable models can finish multi-step
+   * tasks without artificial turn cutoffs. Assist chats and subagents keep their own round limits, and explicit
+   * positive `maxRounds` values (e.g. from org policy or user override) are honored.
    * @param {Chat} chat @param {any} [settings]
    */
   _roundLimit(chat, settings = this.settings()) {
     const assist = laneOf(modelOf(chat, settings), settings) === "assist";
-    return assist && Number(settings.assistMaxRounds) >= 1 ? Number(settings.assistMaxRounds) : settings.maxRounds;
+    if (assist) return Number(settings.assistMaxRounds) >= 1 ? Number(settings.assistMaxRounds) : (Number(settings.maxRounds) >= 1 ? Number(settings.maxRounds) : 60);
+    if (settings.isSubagent) return Number(settings.maxRounds) >= 1 ? Number(settings.maxRounds) : 18;
+    return Number(settings.maxRounds) >= 1 ? Number(settings.maxRounds) : Infinity;
   }
 
   /** @param {Chat} chat @param {AbortSignal} signal */

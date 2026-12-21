@@ -545,9 +545,9 @@ test("a name ending in a dot or a space (.vscode./tasks.json, AGENTS.md.) is sti
   }
 });
 
-test("asked first: toolchain settings that start programs (.cargo, .devcontainer, .npmrc, .envrc, Directory.Build.props)", () => {
+test("trimmed approval gates: git, VS Code, workspace, rules, and .solder still ask; routine project/build config files stay free", () => {
   const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-toolchain-"));
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-gates-"));
   try {
     const ws = path.join(top, "ws");
     fs.mkdirSync(path.join(ws, "src"), { recursive: true });
@@ -556,54 +556,23 @@ test("asked first: toolchain settings that start programs (.cargo, .devcontainer
     tools.roots = () => [ws];
     tools.docsFolders = () => [];
     const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
-    for (const given of [".cargo/config.toml", "crate/.cargo/config", ".devcontainer/devcontainer.json", ".devcontainer.json", ".npmrc", "sub/.yarnrc",
-      ".yarnrc.yml", ".envrc", "Directory.Build.props", "src/directory.build.targets"]) {
+    // High-value checkpoints stay gated.
+    for (const given of [".git/config", ".git/hooks/pre-commit", ".gitattributes", ".gitmodules", ".vscode/tasks.json", "app.code-workspace"]) {
       for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
     }
-    assert.match(String(ask("move_item", { from: "src/a.txt", to: ".npmrc" })), /\.npmrc, where/);
-    assert.match(String(ask("move_item", { from: "src", to: ".devcontainer" })), /\.devcontainer, where/);
-    // Everyday build files stay free: Run's own approval rechecks them.
-    for (const given of ["package.json", "Makefile", "pyproject.toml", "build.rs", ".github/workflows/ci.yml", "src/npmrc.md", "cargo/config.toml",
-      "devcontainer.json"]) {
+    // Routine project/build/toolchain config files stay free.
+    for (const given of [
+      "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "go.work", "global.json",
+      "nuget.config", "Directory.Packages.props", "Directory.Build.props", "Directory.Build.targets",
+      ".npmrc", ".yarnrc", ".yarnrc.yml", ".envrc", "rust-toolchain", "rust-toolchain.toml",
+      "app/App.csproj.user", "App.slnf", "MSBuild.rsp", ".cargo/config.toml", ".devcontainer/devcontainer.json",
+      ".devcontainer.json", "package.json", "Cargo.toml", "pyproject.toml",
+    ]) {
       assert.equal(ask("write_file", { path: given }), null, given);
+      assert.equal(ask("edit_file", { path: given }), null, given);
     }
-    assert.equal(runsPrograms(path.join(ws, ".Cargo", "config.toml")), ".cargo");
-  } finally {
-    fs.rmSync(top, { recursive: true, force: true });
-  }
-});
-
-test("asked first: the tool settings a remembered command watches (toolchain, MSBuild and NuGet files, pytest's own settings); everyday project files stay free", () => {
-  const { WorkspaceTools, runsPrograms } = require("../src/tools.js");
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-watched-"));
-  try {
-    const ws = path.join(top, "ws");
-    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
-    fs.writeFileSync(path.join(ws, "src", "a.txt"), "a");
-    const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
-    tools.roots = () => [ws];
-    tools.docsFolders = () => [];
-    const ask = (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args);
-    // rustup's toolchain file picks the cargo and compiler that run; MSBuild reads its response files as more of its
-    // command line and imports the solution files, the central package versions and a project's .user file; NuGet's
-    // settings and global.json decide which packages and SDK run; a solution filter and go.work which projects build;
-    // pytest reads its own settings files and tox.ini.
-    for (const given of ["rust-toolchain", "crate/rust-toolchain.toml", "MSBuild.rsp", "app/msbuild.rsp", "Directory.Build.rsp",
-      "Directory.Packages.props", "Directory.Solution.props", "sln/Directory.Solution.targets", "before.App.sln.targets",
-      "sln/after.App.slnx.targets", "nuget.config", "app/NuGet.Config", "global.json", "App.slnf", "app/App.csproj.user",
-      "dirs.proj.user", "go.work", "gomod/go.work", "pytest.ini", ".pytest.ini", "tests/pytest.toml", ".pytest.toml", "tox.ini",
-      "app/MSBUILD.RSP", "App.SLNF"]) {
-      for (const name of ["write_file", "edit_file"]) assert.match(String(ask(name, { path: given })), /where a change can make programs run/, name + " " + given);
-    }
-    assert.match(String(ask("move_item", { from: "src/a.txt", to: "Directory.Packages.props" })), /Directory\.Packages\.props, where/i);
-    assert.equal(runsPrograms(path.join(ws, "app", "App.csproj.user")), "app.csproj.user");
-    assert.equal(runsPrograms(path.join(ws, "global.json:x")), "global.json");
-    // Files edited in ordinary work stay free: a remembered command watches them too, and asks again after a change.
-    for (const given of ["package.json", "Cargo.toml", "build.rs", "go.mod", "App.csproj", "app/Lib.fsproj", "dirs.proj", "App.sln",
-      "App.slnx", "pyproject.toml", "setup.cfg", "conftest.py", "tests/conftest.py", "App.csproj.bak", "user", "notes.user",
-      "before.App.txt", "after.sln.targets", "pytest.txt", "nuget.config.md", "global.json.bak", "go.work.sum", "rust-toolchain.md"]) {
-      assert.equal(ask("write_file", { path: given }), null, given);
-    }
+    assert.equal(runsPrograms(path.join(ws, ".vscode", "settings.json")), ".vscode");
+    assert.equal(runsPrograms(path.join(ws, "pytest.ini")), "");
   } finally {
     fs.rmSync(top, { recursive: true, force: true });
   }
@@ -823,6 +792,19 @@ test("edit_file recovery: IDF weighting beats boilerplate ties, nearby same-regi
   const ambigFile = "const a = computeDelay(x, y, z); // 1\nconst b = computeDelay(x, y, z); // 2\n";
   const ambigErr = notFound("a.js", ambigFile, "const c = computeDelay(x, y, z);", "\n");
   assert.equal(ambigErr.detail, "", "ambiguous token overlap refuses to guess");
+
+  // Unique anchor fallback: signature change with < 0.6 token overlap still returns numbered nearby lines.
+  const sigFile = [
+    ...Array.from({ length: 10 }, (_, i) => `const pad${i} = ${i};`),
+    "export function computeInvoiceTotal(items, taxRate, discount) {",
+    "  return items.reduce((s, x) => s + x, 0) * (1 + taxRate) - discount;",
+    "}",
+    ...Array.from({ length: 10 }, (_, i) => `const tail${i} = ${i};`),
+  ].join("\n");
+  const sigErr = notFound("invoice.js", sigFile, "function computeInvoiceTotal(items) {\n  return 0;\n}", "\n");
+  assert.match(sigErr.message, /Closest lines \(\d+-\d+/);
+  assert.match(sigErr.detail, /11\texport function computeInvoiceTotal\(items, taxRate, discount\) \{/);
+  assert.ok(sigErr.detail.split("\n").length <= 20, "bounded numbered excerpt");
 
   // withoutLineNumbers accepts bare digit lines for blank lines when other lines have number+tab, but rejects bare digits alone.
   assert.equal(withoutLineNumbers("12\tfoo();\n13\n14\tbar();", "\n"), "foo();\n\nbar();");

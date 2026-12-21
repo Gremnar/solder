@@ -111,9 +111,9 @@ class SettingsScreen {
     const compactAtDefault = cacheActive ? CACHED_COMPACT_AT_TOKENS : DEFAULT_COMPACT_AT_TOKENS;
     const compactAtConfigured = isConfigured("compactAtTokens");
     const compactAt = compactAtConfigured ? Number(config.get("compactAtTokens", compactAtDefault)) : compactAtDefault;
-    const maxRoundsDefault = cacheActive ? CACHED_MAX_ROUNDS : DEFAULT_MAX_ROUNDS;
+    const maxRoundsDefault = 0;
     const maxRoundsConfigured = isConfigured("maxRounds");
-    const maxRounds = maxRoundsConfigured ? Number(config.get("maxRounds", maxRoundsDefault)) : maxRoundsDefault;
+    const maxRounds = maxRoundsConfigured ? Number(config.get("maxRounds", 0)) : 0;
     return {
       endpoint: String(config.get("endpoint", "")),
       // A key for this gateway: one saved for another gateway isn't sent here, and this one needs its own.
@@ -269,7 +269,7 @@ class SettingsScreen {
             return;
           }
           const n = Math.round(Number(value));
-          if (!Number.isFinite(n) || n < 1 || n > 100) { note("Max rounds needs to be between 1 and 100.", "bad"); return; }
+          if (!Number.isFinite(n) || n < 0 || n > 1000) { note("Max rounds needs to be 0 (unlimited) or between 1 and 1000.", "bad"); return; }
           await save("maxRounds", n, field);
         } else if (field === "assistMaxRounds") {
           const n = Math.round(Number(value));

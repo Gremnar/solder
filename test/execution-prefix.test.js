@@ -8,7 +8,7 @@ const assert = require("node:assert/strict");
 const { Engine } = require("../src/engine.js");
 const { RUN, TESTS, TEXTS, systemPrompt, runSystem } = require("../src/prompt.js");
 
-const runCall = (/** @type {string} */ id) => ({ id, name: "run", arguments: JSON.stringify({ program: "npm", args: ["test"] }) });
+const runCall = (/** @type {string} */ id) => ({ id, name: "run", arguments: JSON.stringify({ command: "npm test" }) });
 const testCall = (/** @type {string} */ id) => ({ id, name: "run_tests", arguments: JSON.stringify({ files: ["unit.test.cjs"] }) });
 
 function cachedChat() {
@@ -31,7 +31,7 @@ function cachedChat() {
       systemPrompt: async () => systemPrompt({ workspace: "C:\\work\\app" }),
       save: async () => {}, needsApproval: () => null,
       runTool: async () => ({ output: "ok", summary: "ok" }),
-      prepareCommand: () => ({ command: "npm test", cwd: "C:\\work\\app", repeatable: false,
+      prepareCommand: () => ({ command: "npm test", cwd: "C:\\work\\app", allowed: false, repeatable: true,
         execute: async () => { launches.push("run"); return { output: "Command · exit 0\nNo output.", summary: "ran" }; } }),
       prepareTests: () => ({ command: "node --test ./unit.test.cjs", cwd: "C:\\work\\app", allowed: false,
         execute: async () => { launches.push("tests"); return { output: "1 passed", summary: "1 passed" }; } }),
@@ -74,13 +74,13 @@ test("system prompt and tools are byte-identical across normal, /plan, decline, 
     assert.equal(JSON.stringify(req.tools), tools, `request ${i}: the tools changed`);
   });
 
-  // Refused at run time, each with its task's own words; never "changed", and nothing started or asked about.
+  // Refused at run time, each with its task's own words; never "changed", and nothing started.
   assert.deepEqual(refusals.plan, [TEXTS.readOnlyTurn, TEXTS.readOnlyTurn]);
-  assert.deepEqual(refusals.declined, [RUN.declined, RUN.declined, TESTS.declined]);
+  assert.deepEqual(refusals.declined, [RUN.declined(), RUN.declined(), TESTS.declined]);
   assert.deepEqual(refusals.note, [RUN.unavailable]);
   assert.deepEqual(refusals.inspection, [TESTS.unavailable]);
   assert.deepEqual(refusals.coordinated, [RUN.unavailable]);
-  assert.deepEqual(c.cards, ["run"], "only the request on a task that may run was asked about");
+  assert.deepEqual(c.cards, ["run", "run", "run_tests"], "declining one run does not block subsequent approval cards");
   assert.deepEqual(c.launches, []);
 });
 

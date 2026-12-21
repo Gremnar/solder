@@ -701,12 +701,12 @@
               ? (s.cacheDetected.value === "on" ? "detected: on — preserving prompt cache" : "detected: off — trimming for uncached prompts")
               : "not measured yet — trimming until detected") + ")."}</div>` +
         `<div class="pair"><div>${label("Compact at tokens", "compactAt", saved("compactAt"))}<input class="field" id="sf-compactAt" data-field="compactAt" type="number" min="30000" step="10000" value="${s.compactAt}"></div>` +
-        `<div>${label("Max rounds", "maxRounds", saved("maxRounds"))}<input class="field" id="sf-maxRounds" data-field="maxRounds" type="number" min="1" max="100" value="${s.maxRounds}"></div></div>` +
+        `<div>${label("Max rounds", "maxRounds", saved("maxRounds"))}<input class="field" id="sf-maxRounds" data-field="maxRounds" type="number" min="0" max="1000" value="${s.maxRounds}"></div></div>` +
         `<div class="hint">${s.compactAtCustom && !s.locked?.compactAt
           ? `Compact at: custom. <button class="link" data-sact="resetCompactAt">Reset to auto (${Number(s.compactAtDefault || 100000).toLocaleString("en-US")})</button>. `
           : `Compact at auto: 225,000 with prompt caching on, 100,000 when off. `}${s.maxRoundsCustom && !s.locked?.maxRounds
-          ? `Max rounds: custom. <button class="link" data-sact="resetMaxRounds">Reset to auto (${Number(s.maxRoundsDefault || 30)})</button>.`
-          : `Max rounds auto: 50 with prompt caching on, 30 when off.`}</div>` +
+          ? `Max rounds: custom. <button class="link" data-sact="resetMaxRounds">Reset to unlimited (0)</button>.`
+          : `Max rounds: 0 = unlimited (default).`}</div>` +
         // The Assist lane's own limits, where there are Assist models: their tokens aren't billed, so they're looser.
         ((s.kinds || []).some((/** @type {any} */ k) => k.assist)
           ? `<div class="pair"><div>${label("Assist max rounds", "assistMaxRounds", saved("assistMaxRounds"))}<input class="field" id="sf-assistMaxRounds" data-field="assistMaxRounds" type="number" min="1" max="200" value="${s.assistMaxRounds}"></div>` +

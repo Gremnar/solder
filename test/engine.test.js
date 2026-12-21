@@ -1907,8 +1907,8 @@ test("CacheDiscount records discount share, Engine detects consecutive cache dro
 
 test("turn-scoped read-only (/plan, /review) and one-turn effort boost keep prompt cache warm across plan -> implement and Resume", async () => {
   const { higherEffort, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS } = require("../src/engine.js");
-  assert.equal(DEFAULT_MAX_ROUNDS, 30);
-  assert.equal(CACHED_MAX_ROUNDS, 50);
+  assert.equal(DEFAULT_MAX_ROUNDS, 0);
+  assert.equal(CACHED_MAX_ROUNDS, 0);
   assert.equal(higherEffort("low", "medium"), "medium");
   assert.equal(higherEffort("high", "medium"), "high", "workflow boost never downgrades high effort");
   assert.equal(higherEffort("xhigh", "medium"), "xhigh", "workflow boost never downgrades xhigh effort");
@@ -2144,4 +2144,22 @@ test("Phase 1 & 3 hardening: cached IN_TASK_CEILING trim, per-epoch cache pinnin
   msgs[1].tool_calls[0].function.arguments = '{"path":"b.js"}';
   const h2Mut = prefixHash(msgs, 3);
   assert.notEqual(h2Mut, h2Inc, "incremental prefixHash detects deep in-place argument mutation");
+});
+
+test("Tool chats run past 50 rounds with default maxRounds: 0 without hitting a cap or wrap-up cutoff", async () => {
+  const replies = [
+    ...Array.from({ length: 55 }, (_, i) => ({ calls: [call(`c${i}`, "read_file", { path: `file_${i}.js` })] })),
+    { content: "All 55 steps finished." },
+  ];
+  const client = fakeClient(replies);
+  const events = [];
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  await engine(client, fakeHost(), events, { maxRounds: 0 }).ask(chat, "Finish 55 steps");
+  const results = chat.messages.filter((m) => m.role === "tool");
+  assert.equal(results.length, 55);
+  assert.equal(chat.limitHit, undefined);
+  assert.ok(!results.some((m) => /replies? with tool calls left|last reply with tool calls allowed/i.test(m.content)));
+  const done = events.find((e) => e.type === "done");
+  assert.ok(done && done.limit === undefined);
 });

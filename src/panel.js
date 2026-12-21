@@ -2952,12 +2952,11 @@ class SolderPanel {
     const cacheDiscount = effectiveCacheDiscount(promptCaching, this.cacheDiscount?.state?.value ?? null);
     const compactAtDefault = cacheDiscount === "on" ? CACHED_COMPACT_AT_TOKENS : DEFAULT_COMPACT_AT_TOKENS;
     const compactAtRaw = isConfigured("compactAtTokens") ? config.get("compactAtTokens", compactAtDefault) : compactAtDefault;
-    const maxRoundsDefault = cacheDiscount === "on" ? CACHED_MAX_ROUNDS : DEFAULT_MAX_ROUNDS;
-    const maxRoundsRaw = isConfigured("maxRounds") ? config.get("maxRounds", maxRoundsDefault) : maxRoundsDefault;
+    const maxRoundsDefault = 0;
+    const maxRoundsRaw = isConfigured("maxRounds") ? Number(config.get("maxRounds", 0)) : 0;
+    const maxRounds = Number.isFinite(maxRoundsRaw) && maxRoundsRaw > 0 ? Math.round(clamp(maxRoundsRaw, 1, 1000, 0)) : 0;
     return { model: config.get("model", ""), effort: effortOf(config.get("effort", "low")), modelLocked: policy.locked("model"), effortLocked: policy.locked("effort"),
-      // Held to their ranges here too, not only in the Settings form: a value from anywhere else can't make one task
-      // run without end, or stop a chat ever being summarised.
-      compactAt: clamp(compactAtRaw, 30_000, 2_000_000, compactAtDefault), maxRounds: Math.round(clamp(maxRoundsRaw, 1, 100, maxRoundsDefault)),
+      compactAt: clamp(compactAtRaw, 30_000, 2_000_000, compactAtDefault), maxRounds,
       // The Assist lane's own: more steps a message (its tokens aren't billed), and how much a carry-over holds.
       assistMaxRounds: Math.round(clamp(config.get("assistMaxRounds", 60), 1, 200, 60)), assistCarryTokens: Math.round(clamp(config.get("assistCarryTokens", 200_000), 20_000, 900_000, 200_000)),
       toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String), assistSessionBlock: String(config.get("assistSessionBlock", "") || ""),
@@ -4945,7 +4944,7 @@ class SolderPanel {
         (policy.problems.length ? ` · not used: ${policy.problems.join("; ")}` : ""),
       `Endpoint set: ${config.get("endpoint", "") ? "yes" : "no"} · key saved: ${this._key ? "yes" : "no"} · models listed: ${this.models.length}` +
         (this.modelsProblem ? ` · models problem: ${this.modelsProblem === "setup" ? "not set up" : this.modelsProblem}` : ""),
-      `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${effortOf(this.chat.effort || config.get("effort", "low"))} · compact at: ${settings.compactAt} · max rounds: ${settings.maxRounds}`,
+      `Model: ${this.chat.model || config.get("model", "") || "(none)"} · effort: ${effortOf(this.chat.effort || config.get("effort", "low"))} · compact at: ${settings.compactAt} · max rounds: ${settings.maxRounds || "unlimited"}`,
       `Prompt caching: ${settings.promptCaching} (active: ${settings.cacheDiscount ?? "off"}${effective.pinned ? " · prefix pinned" : ""}${discountShare ? ` · ~${Math.round(discountShare * 100)}% off` : ""} · detected: ${detected})`,
       `Terminal: ${term.open} open (${term.withIntegration} with shell integration) · last capture: ${lastTerm}`,
       `Problems checks after saves: ${this.tools.diagnosticsTimes()}`,

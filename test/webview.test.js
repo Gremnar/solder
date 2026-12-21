@@ -391,22 +391,21 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     }
   }
 
-  // A general command card: the exact folder and command, its own grant strip and Forget, Allow again only where offered,
-  // and a one-time approval notice where it isn't. Nothing in a command or folder becomes markup.
+  // A general command card: working folder, scrollable command block, Remember checkbox, optional Decline reason,
+  // Copy button, and HTML escaping.
   onMessage({ data: baseState({ runGrants: 2, approvals: [
     { id: "r1", name: "run", label: "Run · npm test", command: "& 'C:\\Program Files\\nodejs\\npm.cmd' test <x>", reason: "Ask", cwd: "pkg & tools", chatId: "c1", repeatable: true },
-    { id: "r2", name: "run", label: "Run · python tool.py", command: "python tool.py", reason: "Ask", cwd: "pkg", chatId: "c1", repeatable: false }] }) });
+    { id: "r2", name: "run", label: "Run · python tool.py", command: "python tool.py", reason: "Ask", cwd: "pkg", chatId: "c1", repeatable: true }] }) });
   const runBox = elements.get("approvals").innerHTML;
   assert.match(runBox, /2 commands allowed in this chat/);
   assert.match(runBox, /data-forget-runs="c1"/);
-  assert.doesNotMatch(runBox, /data-forget-tests|data-repeat-test|Note for the model|<x>/);
-  assert.equal(runBox.match(/data-repeat-run>/g)?.length, 1, "only the repeatable card offers Allow again");
-  assert.match(runBox, /data-repeat-run>Allow this exact command again in this chat\. Reload clears permission\./);
-  assert.match(runBox, /npm\.cmd' test &lt;x&gt;/);
+  assert.doesNotMatch(runBox, /data-forget-tests|data-repeat-test|<x>/);
+  assert.equal(runBox.match(/data-repeat-run>/g)?.length, 2, "every run card offers Remember");
+  assert.match(runBox, /data-repeat-run>Remember this command in this chat/);
+  assert.equal(runBox.match(/data-run-note/g)?.length, 2, "every run card offers an optional decline reason input");
+  assert.match(runBox, /<pre class="run-cmd"><code dir="ltr" data-test-command>.*npm\.cmd' test &lt;x&gt;/);
   assert.match(runBox, /pkg &amp; tools/);
-  assert.match(runBox, /<div class="run-once" id="ap-once-r2">This command needs approval every time\./);
-  assert.match(runBox, /aria-describedby="ap-what-r2 ap-why-r2 ap-test-r2 ap-once-r2">Run command</);
-  assert.match(runBox, /aria-describedby="ap-what-r1 ap-why-r1 ap-test-r1">Run command</);
+  assert.match(runBox, /aria-describedby="ap-what-r1 ap-why-r1 ap-test-r1">Run</);
   assert.equal(runBox.match(/data-kind="run"/g)?.length, 2);
   assert.equal(runBox.match(/data-copy-test/g)?.length, 2);
   /** @param {any} dataset @param {string} selector @param {any} card */
@@ -418,9 +417,11 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     return posted.at(-1);
   };
   assert.deepEqual({ ...click({ forgetRuns: "c1" }, "[data-forget-runs]", null) }, { type: "forgetRuns", chatId: "c1" });
-  // No box on the card: never a request to remember, and no note from some other input.
-  const once = click({ decide: "allow" }, "[data-decide]", { dataset: { id: "r2", chat: "c1", kind: "run" }, querySelector: () => null });
-  assert.deepEqual({ ...once }, { type: "decide", id: "r2", chatId: "c1", decision: "allow", remember: false });
+  const declinedWithNote = click({ decide: "decline" }, "[data-decide]", {
+    dataset: { id: "r2", chat: "c1", kind: "run" },
+    querySelector: (/** @type {string} */ s) => s.includes("input[type='text']") ? { value: "use pytest -k auth" } : null,
+  });
+  assert.deepEqual({ ...declinedWithNote }, { type: "decide", id: "r2", chatId: "c1", decision: "decline", remember: false, note: "use pytest -k auth" });
   const unticked = click({ decide: "allow" }, "[data-decide]", { dataset: { id: "r1", chat: "c1", kind: "run" },
     querySelector: (/** @type {string} */ s) => s.includes("[data-repeat-run]") ? { checked: false } : null });
   assert.equal(unticked.remember, false);

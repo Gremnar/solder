@@ -50,7 +50,7 @@ test("The tests' and the release check's standalone Node.js are one pinned 24.x,
   const failOn = /^if grep -E '([^']+)' tap\.txt > \/dev\/null; then$/m.exec(run)?.[1] ?? "";
   const skipLine = new RegExp(failOn); // the ERE is the same in JavaScript
   const skip = /skip: !\w+ && "(Needs a standalone Node\.js[^"]*)"/;
-  for (const file of ["test-runner.test.js", "run-scope.test.js", "command-runner.test.js"]) {
+  for (const file of ["test-runner.test.js", "run-scope.test.js"]) {
     const reason = skip.exec(fs.readFileSync(path.join(__dirname, "..", "test", file), "utf8"))?.[1] ?? "";
     assert.ok(reason.startsWith("Needs a standalone Node.js"), file);
     assert.match(`ok 12 - runs a named test # SKIP ${reason}`, skipLine, file);
