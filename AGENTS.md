@@ -1,48 +1,53 @@
 # Working on Solder
 
-Solder is a lean coding agent in a VS Code side panel. It talks to any OpenAI-compatible Chat Completions endpoint that supports tool calling. Start by reading `docs/DESIGN.md` (the plan and its decisions) and `docs/HARNESS_LOG.md` (the Self-Improvement Memory log of harness experiments, rationales, and measured outcomes).
+Solder is a lean, Windows-first **developer coding agent** in a VS Code side panel, built for trusted local workspaces and designed to work **with** capable modern tool-calling models (and Assist models without tool calling) over any OpenAI-compatible Chat Completions endpoint.
 
-## Hard rules
+Read `docs/DESIGN.md` for architecture decisions and `docs/HARNESS_LOG.md` for harness experiments and measured outcomes.
 
-- **No npm packages**, not even dev dependencies. Use plain JavaScript (CommonJS) with `// @ts-check` and JSDoc types, Node built-ins and the `vscode` API only. Don't add a `node_modules`, a bundler or a TypeScript compiler.
-- **This repo is public.** Nothing deployment-specific goes in it: no company or gateway names, addresses, model names, rate-limit header names, keys, logs or share paths. Use generic placeholders in tests (`model-a`, `x-ratelimit-*-tokens`). Grep for leaks before every commit.
-- **Contact only the configured endpoint.** No telemetry, no CDNs and no other network calls; the webview loads nothing remote.
-- **Use native tools first.** The `run` tool starts one approved program with separate arguments for work the native tools cannot do. No implicit shell or terminal submission. It needs no user setting: an eligible writable Tool chat in a trusted local workspace is offered it unless policy turns it off. Being offered is never permission: every new command needs approval on its card, apart from an exact repeat the user allowed in that chat. Preserve workspace trust, local-only, read-only, policy, lane and parent-only limits, per-chat consent and Stop. The separate Node.js test runner stays off until the user sets its program, and remains limited to named tests.
-- **Every model-facing text** lives in `src/prompt.js` and is pinned by `test/prompt.test.js`. Change it deliberately, and record the hypothesis and what was measured (scripted offline sessions, a live run, or neither; including reverts) in `docs/HARNESS_LOG.md`. A live test is worth recommending when a change alters what the model is asked to do; it isn't required.
-- **Reliability over breadth.** If something can't be made extremely reliable, leave it out.
-- **Release packaging & GitHub release assets.** Package builds as `gremnar.solder-<version>.vsix` (keep `package.json` `"publisher": "gremnar"` and `"name": "solder"`). Every GitHub release MUST attach all three assets: `gremnar.solder-<version>.vsix`, `policy/Solder.admx`, and `policy/en-US/Solder.adml`.
+## Philosophy & Threat Model
 
-## Layout
+- **Developer checkpoints, not an adversarial sandbox.** Approvals are UX checkpoints so the developer stays in control of side effects—never a security boundary against a hostile model. When the developer already trusts the workspace and lets the model edit code, do not add static-inspection arms-race checks for hypothetical shell or toolchain bypasses (`PATHEXT`, `obj/`, `node_modules/.bin`, Python import shadowing, etc.).
+- **Work with the model.** Prefer low-friction loops. Avoid artificial turn caps, unnecessary solo-call serialization, opaque scolding refusals, or repetitive prompt/schema nagging. Return clear, actionable errors so the model can recover on the next step.
+- **Keep the real boundaries:**
+  - **Workspace Trust** (never run in Restricted Mode) and **local-only** command execution.
+  - **Read-Only mode** (no edits or commands until enabled).
+  - **Optional Group Policy kill switches** (Group Policy may only restrict; never lock normal user setup behind Group Policy).
+  - **Clear approval cards** for meaningful side effects, plus per-chat **Stop**, **Review**, and **Undo**.
+  - **Secrets hygiene:** keep API keys in VS Code secret storage bound to their gateway origin, and keep credentials/secrets out of chats, logs, and diagnostics.
+- **Windows-first.** Solder targets Windows. Do not propose or add Linux/macOS workarounds or non-Windows CI jobs unless asked.
+- **Reliability over breadth.** If a feature cannot be kept simple and rock-solid, leave it out.
 
-| Path | What it is |
+## Engineering Rules
+
+- **No npm packages**, not even dev dependencies. Use plain CommonJS JavaScript with `// @ts-check` and JSDoc types, Node.js built-ins, and the `vscode` API only. Do not add `node_modules`, a bundler, or a TypeScript compiler.
+- **Public repository.** Never commit deployment-specific details: no company or gateway names, internal URLs, specific or internal model names, rate-limit header names, API keys, logs, or share paths. Use generic placeholders (`model-a`, `x-ratelimit-*-tokens`) in tests, and check for leaks before committing.
+- **Contact only the configured endpoint.** No telemetry, no CDNs, and no extra network calls; the webview loads local assets only.
+- **Model-facing text** lives in `src/prompt.js` and is pinned by `test/prompt.test.js`. Change it deliberately and record the hypothesis and measured outcome (offline tests, live run, or neither) in `docs/HARNESS_LOG.md`.
+- **Lean testing.** Write the fewest tests that protect real user behaviour. Avoid mutation-testing arms races and tests that cement internal helper details. Recommend a live run against a capable frontier tool-calling model when changing prompts, tool schemas, or harness loops.
+- **Release packaging.** Keep `package.json` `"publisher": "gremnar"` and `"name": "solder"`. Package builds as `gremnar.solder-<version>.vsix`. Version numbers change only when cutting a release. Every GitHub release must attach `gremnar.solder-<version>.vsix`, `policy/Solder.admx`, and `policy/en-US/Solder.adml`.
+
+## Architecture Pointers
+
+| Path | Role |
 |---|---|
-| `src/gateway.js` | HTTP client: SSE streaming, tool calls, retries (never resend what may have been billed), rate-limit headers |
-| `src/engine.js` | The tool loop. No `vscode` import, so it is tested under plain Node through a `Host` interface |
-| `src/prompt.js` | The system prompt, tool definitions and fixed notes |
-| `src/command-runner.js` and `src/test-runner.js` | Project command planning and execution, and the separate restricted Node.js test runner |
-| `src/tools.js` | The tools on VS Code's APIs: read_file, symbols, search (VS Code's bundled ripgrep, or the docs index), find_files, changes (git), edit_file, write_file, move_item, remove_item, problems. Holds the backups behind Review and Undo. |
-| `src/panel.js` | The webview view provider and controller: chats, models, working folder, status bar |
-| `src/store.js` | Chats as JSON files in Solder's storage, shared by every window: a window looks at a chat's file again before using or saving its own copy (no `vscode`, tested under node) |
-| `src/key.js` | Your key, kept with the gateway it was saved for, so it goes nowhere else (no `vscode`, tested under node) |
-| `src/projects.js` | Projects: a folder with `.solder\project.json` (its name) and `.solder\skills`, its rules being the instruction files at its root; and the list of project folders you use (no `vscode`, tested under node) |
-| `src/outline.js` | An outline made from a file's text, for kinds VS Code has none for: PowerShell, Structured Text and SCL, TwinCAT and other XML exports, batch labels, Python, SQL (no `vscode`, tested under node) |
-| `src/paste.js` | Paste in terminal's check that PowerShell code's braces balance before it's sent as one `. { … }` command (no `vscode`, tested under node) |
-| `src/images.js` | Images for Tool models: PNG and JPEG told by their bytes, kept once by their content in Solder's storage, and read back as data URLs by a name Solder gave (no `vscode`, tested under node) |
-| `src/zip.js` | Writes a plain zip straight to disk, one file at a time: a project's Export (no `vscode`, tested under node) |
-| `src/skills.js` | Skills: one `.md` file each in the skills folders, with a "When to use:" line (or front matter's description); read whole by read_file (no `vscode`, tested under node) |
-| `src/docs.js` | The docs index: node:sqlite FTS5 over the user's docs folders, plain text and Office files; embeddings for search by meaning, the daily embedding budget, and the shared embeddings folder (no `vscode`, tested under node) |
-| `src/setup.js` | The guided setup in the side bar: endpoint, key (checked by listing models), model, docs folders, rules |
-| `src/settings.js` | Settings inside the side bar (the sliders button in the bar): the same user settings, the key, and the docs index's live status |
-| `media/` | The panel's HTML, CSS and JS: plain DOM, strict CSP, VS Code theme variables, Alloy-style word fade-in. `pet.js` is the pet (`/pet`): pixel drawings as text grids on one small canvas, told the panel's state (tested under node; the extension reads its list of names) |
-| `build/vsix.js` | Packages `gremnar.solder-<version>.vsix` with no tools (a hand-written zip) |
+| `src/gateway.js` | OpenAI-compatible HTTP/SSE client, tool-call streaming, safe retries, rate-limit headers |
+| `src/engine.js` | Core tool loop (no `vscode` import; tested directly under Node through a `Host` interface) |
+| `src/prompt.js` | System prompt, tool definitions, and fixed model-facing notes |
+| `src/tools.js` | Workspace tools (`read_file`, `symbols`, `search`, `find_files`, `changes`, `edit_file`, `write_file`, `move_item`, `remove_item`, `problems`) and Review/Undo backups |
+| `src/command-runner.js`, `src/test-runner.js` | Project command execution and optional Node.js test runner |
+| `src/panel.js`, `src/setup.js`, `src/settings.js` | Side-panel webview controller, guided setup, and in-panel Settings |
+| `src/store.js`, `src/key.js`, `src/policy.js` | Cross-window JSON chat storage, gateway-bound secret key storage, and Windows Group Policy reader (no `vscode` in `store`/`key`) |
+| `src/docs.js`, `src/skills.js`, `src/projects.js` | Local SQLite FTS5/hybrid docs index, Markdown skills, and `.solder` projects (no `vscode`) |
+| `src/preview.js`, `src/preview-host.js`, `src/terminal.js` | Live Preview / static inspection and terminal bridge |
+| `src/subagents.js`, `src/worker-threads.js`, `src/coordination.js` | Delegated workers and `/coordinate` flows |
+| `media/` | Panel HTML/CSS/JS (plain DOM, strict CSP, VS Code theme variables) and `pet.js` |
+| `build/vsix.js` | Dependency-free VSIX packager |
 
-## Checking your work
+## Commands
 
-- **Tests:** `node --test`. With no Node installed, use VS Code's own: `$env:ELECTRON_RUN_AS_NODE=1; & "<VS Code>\Code.exe" --test`.
-- **Syntax:** `node --check` every changed `src/*.js`, `media/panel.js` and `media/pet.js`.
-- **In a real VS Code:** `node check/run.js` (see `check/README.md`) for anything that touches commands, the Settings screen's actions, editors, the language services or the policy. Add to it when you add such a thing.
-- **Install locally:** `node build/vsix.js`, then `code --install-extension gremnar.solder-<version>.vsix --force`. The user reloads the VS Code window.
-- **Looking at the panel without VS Code:** serve `media/panel.css` and `media/panel.js` next to a small `index.html` that mocks `acquireVsCodeApi` and the `--vscode-*` CSS variables, and post it `state` / `live` / `editor` messages.
-- **Live model tests:** recommended, not required, when a change alters what the model is asked to do. Run them against real models through a local OpenAI-compatible proxy on a spare port, with a throwaway folder. Never touch the user's own running proxy or their data.
-- **Version numbers** change only when the user says to cut a release.
-- **GitHub release command:** `gh release create v<version> gremnar.solder-<version>.vsix policy/Solder.admx policy/en-US/Solder.adml --title "Solder <version>" --notes-file <utf8-notes.md>` (enforced by `.github/workflows/marketplace.yml`).
+- **Unit tests:** `npm test` (runs `node --test`).
+- **Syntax check:** `node --check <file>` on every changed JS file (`src/*.js`, `media/panel.js`, `media/pet.js`).
+- **VS Code integration check:** `node check/run.js` (see `check/README.md`) when changing VS Code commands, Settings actions, editors, language services, or policy handling.
+- **Package & install locally:** `npm run package` (runs `node build/vsix.js`), then `code --install-extension gremnar.solder-<version>.vsix --force` and reload VS Code.
+- **Live model tests:** Run against a local OpenAI-compatible proxy on a spare port in a throwaway folder—never touch the user's running proxy or personal data.
+- **GitHub release:** `gh release create v<version> gremnar.solder-<version>.vsix policy/Solder.admx policy/en-US/Solder.adml --title "Solder <version>" --notes-file <utf8-notes.md>` (verified by `.github/workflows/marketplace.yml`).
