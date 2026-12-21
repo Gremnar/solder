@@ -4,6 +4,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { decodeText } = require("./docs.js");
 const { ProjectList, isProject, projectKey } = require("./projects.js");
 
 const MAX_NOTES = 100;
@@ -121,8 +122,9 @@ function validSource(source) {
 }
 
 /** A relative link and a fingerprint only. Recheck on open, refresh, attachment and send.
- * @param {Scope} scope @param {string} full @param {number} line @param {string[]} [dirty] @returns {Source} */
-function snapshot(scope, full, line, dirty = []) {
+ * @param {Scope} scope @param {string} full @param {number} line @param {string[]} [dirty]
+ * @param {string} [observed] Full document text seen by read_file. @returns {Source} */
+function snapshot(scope, full, line, dirty = [], observed) {
   try {
     if (!candidate(scope.folder, local(full)) || canonical(scope.folder) !== scope.root) throw new KnowledgeError(UNSAFE);
     const resolved = canonical(full);
@@ -148,6 +150,13 @@ function snapshot(scope, full, line, dirty = []) {
       const content = bytes.subarray(0, n);
       if (n !== Number(stat.size) || content.includes(0) || stat.mtimeNs !== fs.fstatSync(fd, { bigint: true }).mtimeNs)
         throw new KnowledgeError(UNSAFE);
+      if (observed !== undefined) {
+        // Compare the same bytes we fingerprint. Editors strip the BOM and
+        // can normalize line endings, but any later byte change still matters.
+        const disk = decodeText(content);
+        if (disk === null || disk.includes("\uFFFD") ||
+            disk.replace(/\r\n?/g, "\n") !== observed.replace(/\r\n?/g, "\n")) throw new KnowledgeError(UNSAFE);
+      }
       return { file, line, hash: digest(content) };
     } finally { fs.closeSync(fd); }
   } catch { throw new KnowledgeError(UNSAFE); }

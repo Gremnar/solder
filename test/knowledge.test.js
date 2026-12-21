@@ -116,6 +116,11 @@ test("fingerprints catch same-size edits, dirty files, deletion and changed link
   fs.writeFileSync(file, "first\nedited\n");
   fs.utimesSync(file, mtime, mtime);
   assert.equal(freshness(scope, linked), "Changed");
+  fs.writeFileSync(file, Buffer.from("# café\r\n# end\n", "latin1"));
+  const decoded = snapshot(scope, file, 1, [], "# café\n# end\n");
+  assert.throws(() => snapshot(scope, file, 1, [], "# stale\n# end\n"));
+  fs.writeFileSync(file, "# café\r\n# end\n", "utf8");
+  assert.equal(freshness(scope, decoded), "Changed");
   fs.unlinkSync(file);
   assert.equal(freshness(scope, linked), "Unavailable");
   fs.writeFileSync(path.join(b, "readme.md"), "first\nsecond\n");

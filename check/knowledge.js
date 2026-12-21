@@ -226,6 +226,18 @@ exports.run = async function () {
     await open(2, 3, "Forget");
     check("Forget removes only automatic memory", !panel.knowledge.memory.read(scope).facts.length &&
       panel.knowledge.store.list(scope)[0]?.text === pending);
+
+    const ps = path.join(root, "sync.ps1"), body = "# Sync\r\nGet-Item .\n";
+    fs.writeFileSync(ps, "\uFEFF" + body);
+    fresh();
+    script.push({ content: "", calls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "sync.ps1" }) }] },
+      { content: "Checked.\nSOLDER_MEMORY|Finding|sync-command|Sync uses Get-Item.|sync.ps1", calls: [] });
+    await send({ text: "Read sync.ps1 to check the sync command." });
+    check("BOM and mixed EOL PowerShell read links the finding", panel.knowledge.memory.read(scope).facts[0]?.source?.file === "sync.ps1");
+    fs.writeFileSync(ps, body);
+    fresh();
+    await send({ text: "Which sync command applies?" });
+    check("changing just the BOM retires the finding", !JSON.stringify(asks.at(-1)).includes("Sync uses Get-Item"));
   } catch (error) {
     fs.appendFileSync(log, "!!! " + String(error instanceof Error ? error.stack : error) + "\n");
     fs.writeFileSync(path.join(dir, "failed"), "");

@@ -11,24 +11,32 @@ const { TEXTS } = require("./prompt.js");
 /** @typedef {import("./knowledge.js").Scope} Scope */
 /** @typedef {import("./knowledge.js").Source} Source */
 /** @typedef {import("./knowledge.js").Entry & {topic:string, updated:number, pinned?:boolean}} Fact */
-/** @typedef {{id:string, binding:string, index:number, hash:string, text:string}} Candidate */
-/** @typedef {{rev:string, endpoint:string, reviewModel:string, facts:Fact[], turns:number, reviewed?:string}} State */
+/** @typedef {{id:string, binding:string, index:number, hash:string, text:string, newer:string[]}} Candidate */
+/** @typedef {{rev:string, endpoint:string, grant?:string, reviewModel:string, facts:Fact[], turns:number, reviewed?:string}} State */
 const CHANGED = "Automatic memory or its scope changed. Open Project knowledge again.";
 const LIMIT = 40;
 const TOPIC = /^[a-z][a-z0-9-]{2,47}$/;
-const PRIVATE = /(?:https?:\/\/|[a-z]:[\\/]|\\\\|\S+@\S+|\b(?:password|passwd|bearer|secret|api[_ -]?key|access[_ -]?token)\b|[a-z0-9_+/=-]{36,})/i;
+const PRIVATE = /(?:https?:\/\/|[a-z]:[\\/]|\\\\|\S+@\S+|\b(?:password|passwd|bearer|secret|api[_ -]?key|access[_ -]?token)\b)/i;
+
+// A long command, slug or path alone says little. Keep rejecting long
+// opaque values with encoding markers, hex strings or mixed digits.
+/** @param {string} text */
+function privateData(text) {
+  return PRIVATE.test(text) || (text.match(/[a-z0-9_+/=-]{36,}/gi) || [])
+    .some(token => /[+=]|[a-f0-9]{36}|\d[a-z_-]+\d/i.test(token) || (/\d/.test(token) && !/[-/]/.test(token)));
+}
 
 /** @param {string} text */
 function issue(text) {
   if (text.length > 320) return "Use up to 320 characters.";
-  if (PRIVATE.test(text)) return "Remove private details and credentials.";
+  if (privateData(text)) return "Remove private details and credentials.";
   return problem(text);
 }
 
 /** @param {Fact} fact */
 function valid(fact) {
   validate(fact);
-  return typeof fact.topic === "string" && TOPIC.test(fact.topic) && !PRIVATE.test(fact.topic)
+  return typeof fact.topic === "string" && TOPIC.test(fact.topic) && !privateData(fact.topic)
     && !issue(fact.text) && (fact.kind === "Finding") === !!fact.source && Number.isSafeInteger(fact.updated);
 }
 
@@ -49,10 +57,10 @@ const UNCERTAIN = /\b(?:maybe|probably|presumably|apparently|today|tomorrow|temp
  * Only the reviewer decides whether this really is a lasting decision.
  * @param {string} question */
 function candidate(question) {
-  if (typeof question !== "string" || issue(question) || /[?{}|\x60]|(?:do not|don't|never) (?:save|remember|store|share)|\b(?:private|confidential|sensitive|credential|token|pin)\b/i.test(question)
-      || UNCERTAIN.test(question)) return "";
+  if (typeof question !== "string" || issue(question) ||
+      /[{}|]|\x60{3}|(?:do not|don['’]t|never)\s+(?:save|remember|store|share)|\b(?:private|confidential|sensitive|credential|token|pin)\b/i.test(question)) return "";
   const sentence = question.split(/(?<=[.!])\s+/, 1)[0];
-  if (sentence.length > 240 || terms(sentence).size < 2) return "";
+  if (sentence.length > 240 || sentence.includes("?") || UNCERTAIN.test(sentence) || terms(sentence).size < 2) return "";
   return /\b(?:uses?|always|never|decided|decision|chose[n]?|standard(?:ize)?|prefer|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead of|must)\b/i.test(sentence)
     ? sentence : "";
 }
@@ -94,9 +102,9 @@ class ProjectMemory {
   /** A concurrent change (including Forget or Off followed by On) retires outstanding work.
    * @param {Scope} scope @param {State} state */
   write(scope, state, completed = false, review = false) {
-    const { endpoint, reviewModel, facts, turns, reviewed } = state;
+    const { endpoint, grant, reviewModel, facts, turns, reviewed } = state;
     if (!facts.every(valid) || facts.length > LIMIT) throw new KnowledgeError("Invalid automatic memory.");
-    const bytes = Buffer.from(JSON.stringify({ endpoint, reviewModel, facts, reviewed }));
+    const bytes = Buffer.from(JSON.stringify({ endpoint, grant, reviewModel, facts, reviewed }));
     const hash = "-" + digest(bytes);
     const rev = completed && state.rev.endsWith(hash) ? state.rev : crypto.randomUUID() + hash;
     this.ui.store.withDB(db => {
@@ -154,10 +162,14 @@ class ProjectMemory {
     current();
     const state = this.read(scope);
     const on = !!state.endpoint;
+    const canSetup = () => {
+      try { return on && !p.settings().readOnly && this.route(p.chat).endpoint === state.endpoint; }
+      catch { return false; } // Keep Off, inspect and Forget available.
+    };
     const row = await win.showQuickPick([
       { label: on ? "Turn off automatic memory" : "Turn on automatic memory…", action: "toggle",
         detail: on ? "Keep saved memories. Stop learning, recall and review." : "Share relevant memories with this folder's coding model." },
-      ...(on ? [{ label: state.reviewModel ? "Turn off Assist review" : "Set up unbilled Assist review…", action: "review",
+      ...(state.reviewModel || canSetup() ? [{ label: state.reviewModel ? "Turn off Assist review" : "Set up unbilled Assist review…", action: "review",
         detail: state.reviewModel ? "Confirmed model · " + state.reviewModel : "Optional review of recent user decisions and memories every five turns" }] : []),
       { label: "How automatic memory works", action: "help" },
       ...state.facts.map(fact => ({ label: fact.topic + " · " + fact.text, action: fact.topic, fact,
@@ -212,6 +224,7 @@ class ProjectMemory {
         if (answer !== "Enable") return;
         state.endpoint = endpoint;
       } else {
+        if (!canSetup()) throw new KnowledgeError("Review needs writable memory on the enabled gateway.");
         const ids = this.candidates();
         if (!ids.length) throw new KnowledgeError("No listed Assist model available. Check Settings and refresh the model list.");
         const id = await win.showQuickPick(ids, { title: "Choose an unbilled Assist model at " + origin });
@@ -222,6 +235,7 @@ class ProjectMemory {
         state.reviewModel = id;
       }
       if (state.endpoint !== this.route(p.chat).endpoint) throw new KnowledgeError(CHANGED);
+      state.grant = crypto.randomUUID(); // Re-enabling the same settings is a new consent.
     }
     current();
     this.cancel();
@@ -261,9 +275,9 @@ class ProjectMemory {
     this.recent.delete(scope.key);
     let entries = prior?.rev === before && prior.turns + 1 === state.turns ? prior.entries : [];
     if (before !== state.rev) {
-      // A foreground save takes precedence over related earlier evidence.
-      const saved = terms(state.facts[0].text);
-      entries = entries.filter(e => overlap(saved, e.text).length < 2);
+      const { text, topic } = state.facts[0];
+      entries = entries.filter(e => e.text.toLowerCase() !== text.toLowerCase());
+      for (const entry of entries) entry.newer.push(topic);
     } else if (turn.evidence) entries.unshift(turn.evidence);
     if (state.turns % 5) {
       if (this.recent.size >= 8) this.recent.delete(this.recent.keys().next().value ?? "");
@@ -300,10 +314,14 @@ class ProjectMemory {
     const decisions = usable.map(e => e.text);
     const others = [...new Set(usable.map(e => e.id))].filter(id => id !== run.id);
     const words = terms(decisions.join(" "));
-    const facts = state.facts.filter(f => !f.pinned)
-      .map(f => ({ f, hits: overlap(words, f.text).length })).sort((a, b) => b.hits - a.hits)
-      .slice(0, 6).map(item => item.f).filter(f => turn.fresh(f))
-      .sort((a, b) => state.facts.indexOf(a) - state.facts.indexOf(b));
+    const ranked = state.facts.filter(f => !f.pinned)
+      .map(f => ({ f, hits: overlap(words, f.text).length })).sort((a, b) => b.hits - a.hits);
+    const facts = [];
+    for (const { f } of ranked) {
+      if (turn.fresh(f)) facts.push(f);
+      if (facts.length === 6) break;
+    }
+    facts.sort((a, b) => state.facts.indexOf(a) - state.facts.indexOf(b));
     if (!decisions.length && facts.length < 2) return;
     const guard = () => {
       if (signal.aborted || p.runs.size || p.chat !== run.chat || !turn.current(true) || !this.candidates().includes(model)
@@ -333,12 +351,14 @@ class ProjectMemory {
       const previous = state.facts.find(f => f.topic === topic);
       const tokens = terms(text);
       const related = (/** @type {string} */ other) => overlap(tokens, other).length >= 2;
-      if (!valid(fact) || decisions.slice(0, index).some(related)) return;
-      // Only a presented decision can be corrected. Don't bypass a protected
-      // entry or leave contradictory advice behind by inventing another slug.
-      if (previous && (previous.kind !== "Decision" || !facts.includes(previous) || !related(previous.text))) return;
+      if (!valid(fact)) return;
+      // Shared vocabulary alone cannot identify a decision. Only the matching
+      // topic can be replaced, and a newer foreground correction wins.
+      if (previous && (previous.kind !== "Decision" || !facts.includes(previous) ||
+          usable[index].newer.includes(topic) || !related(previous.text))) return;
       if (!previous && state.facts.length >= LIMIT) return;
-      if (state.facts.some(f => f.text === text || (f !== previous && related(f.text)))) return;
+      if (state.facts.some(f => f.text.toLowerCase() === text.toLowerCase() ||
+          (f.pinned && f.kind === "Decision" && related(f.text)))) return;
       state.facts = [fact, ...state.facts.filter(f => f !== previous)];
       this.write(scope, state, false, true);
       return;
@@ -364,7 +384,8 @@ class MemoryTurn {
     this.client = owner.panel.client();
     this.words = terms(question.slice(0, 4000));
     const text = state.reviewModel && candidate(question);
-    this.evidence = text ? { id: run.id, binding: scope.binding, index: run.chat.messages.length, hash: digest(question), text } : null;
+    /** @type {Candidate|null} */
+    this.evidence = text ? { id: run.id, binding: scope.binding, index: run.chat.messages.length, hash: digest(question), text, newer: [] } : null;
     /** @type {Map<string,Source>} */
     this.sources = new Map();
     this.proposal = "";
@@ -385,8 +406,7 @@ class MemoryTurn {
       this.sources.delete(shown);
       try {
         if (this.sources.size >= 12 || text.length > 2 * 1024 * 1024) return;
-        const source = snapshot(scope, full, start, owner.ui.dirty());
-        if (source.hash === digest(text)) this.sources.set(shown, source);
+        this.sources.set(shown, snapshot(scope, full, start, owner.ui.dirty(), text));
       } catch { /* unavailable evidence */ }
     };
   }
@@ -396,13 +416,17 @@ class MemoryTurn {
     return !fact.source || freshness(this.scope, fact.source, this.owner.ui.dirty()) === "Unchanged";
   }
 
-  current(latestTurn = false) {
+  current(latestTurn = false, learningOnly = false) {
     try {
       const p = this.owner.panel, chat = this.run.chat;
       if (p.settings().readOnly || this.client !== p.client() || this.owner.route(chat).recipient !== this.recipient ||
           p.store.removed.has(chat.id) || p.store.changedElsewhere(chat.id) || (latestTurn && !p.store.currentOnDisk(chat.id)) ||
           !this.owner.ui.choices(chat, true).some(s => s.binding === this.scope.binding)) return false;
       const now = this.owner.read(this.scope);
+      // No facts in this request. Sibling learning may advance the revision
+      // during cooldown. The final save still requires the original revision.
+      if (learningOnly) return now.endpoint === this.state.endpoint && now.grant === this.state.grant &&
+        now.reviewModel === this.state.reviewModel;
       return now.rev === this.state.rev && (!latestTurn || now.turns === this.state.turns);
     } catch { return false; }
   }
@@ -432,7 +456,8 @@ class MemoryTurn {
       messages[i] = { ...m, content: Array.isArray(m.content) ? [...m.content, { type: "text", text: extra }] : m.content + extra };
     }
     return { ...request, messages, beforeSend: () => {
-      if (this.context() !== context || (this.matches.length && !this.owner.panel.store.currentOnDisk(this.run.id))) throw new KnowledgeError(CHANGED);
+      if (context === TEXTS.learn ? !this.current(false, true)
+        : this.context() !== context || !this.owner.panel.store.currentOnDisk(this.run.id)) throw new KnowledgeError(CHANGED);
       request.beforeSend?.();
     } };
   }

@@ -9,6 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
 const { Engine } = require("../src/engine.js");
+const { snapshot } = require("../src/knowledge.js");
 const { KnowledgeUI } = require("../src/knowledge-ui.js");
 const { ChatStore } = require("../src/store.js");
 const { ProjectList, createProject } = require("../src/projects.js");
@@ -1120,7 +1121,43 @@ test("automatic learning and fresh recall across lanes, scope, correction and Fo
   await ask("Check ledger exports.", "Decision|ledger-exports|Ledger exports probably use commas.");
   await ask("Check ledger exports.", "Finding|ledger-exports|Ledger exports use commas.|unread.md");
   await ask("Check ledger exports.", "Decision|ledger-exports|Ledger exports owned by name@example.test.");
+  await ask("Check ledger exports.", "Decision|ledger-exports|Ledger exports require " + "a7Vr5YXh".repeat(6));
   assert.deepEqual(memory.read(scope).facts, []);
+  const script = "Use Invoke-ActiveDirectorySlowConnectionSync from src/services/active-directory/ldap-queries.ps1 for slow connections.";
+  await ask("Implement slow connections.", "Decision|active-directory-slow-connection-ldap|" + script);
+  assert.equal(memory.read(scope).facts[0]?.text, script);
+});
+
+test("paused review setup and a sibling memory change during gateway cooldown", async t => {
+  const { panel, memory, scope, gateway, settings, ask, run, fresh, sent } = await memorySetup(t);
+  t.mock.method(api.window, "showQuickPick", (/** @type {any[]} */ rows) => {
+    assert.ok(rows.some(r => r.action === "toggle"));
+    assert.ok(!rows.some(r => r.action === "review"));
+  });
+  Object.assign(settings, { readOnly: true });
+  await memory.open(memory.ui.choices(panel.chat, true)[0]);
+  Object.assign(settings, { readOnly: false });
+  endpoint = base + "changed";
+  await memory.open(memory.ui.choices(panel.chat, true)[0]);
+  endpoint = base;
+  gateway._waitCooldown = async () => {
+    const peer = memory.read(scope);
+    peer.facts.push({ kind: "Decision", topic: "ledger-format", text: "Ledger exports use tabs.", updated: Date.now(), source: null });
+    memory.write(scope, peer);
+  };
+  await ask("Use orange buttons.", "Decision|button-style|Use orange buttons.");
+  assert.deepEqual(memory.read(scope).facts.map(f => f.topic), ["ledger-format"]); // Sent, no stale write.
+  for (const recalled of [true, false]) {
+    fresh();
+    gateway._waitCooldown = async () => {
+      const peer = memory.read(scope);
+      if (recalled) peer.facts = [];
+      else peer.endpoint = "";
+      memory.write(scope, peer);
+    };
+    await run({ type: "send", chatId: panel.chat.id, text: recalled ? "Check ledger exports." : "Check the buttons.", knowledge: "" });
+    assert.equal(sent.length, 1, "retired context or consent must still abort");
+  }
 });
 
 test("five-turn Assist review learns and corrects missed decisions, consolidates and yields to foreground work", async t => {
@@ -1152,21 +1189,22 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
     await jobs.mock.calls.at(-1)?.result.catch(() => {});
     await new Promise(resolve => setImmediate(resolve));
   };
-  const decision = "Our ledger exports use semicolons.";
-  await ask(decision + " Check the implementation.");
+  const decision = "Our ledger exports use `semicolons`.";
+  await ask(decision + " Can you check the implementation?");
+  await ask("Use the fallback format. Do not remember this.");
   assert.equal(memory.read(scope).facts.length, 0); // No foreground proposal
   panel.attachments.push({ kind: "paste", id: "attached", text: "Use pasted settings.", lines: 1 });
   await ask("Use attached settings.");
-  await ask("Use account name@example.test for invoices.");
+  await ask("Use the account format. Contact name@example.test?");
   fresh(project);
   await ask("Use alternate project settings.");
   fresh();
-  await cycle(3);
+  await cycle(2);
   assert.equal(reviews.length, 1);
   assert.equal(reviews[0].model, "model-b");
   assert.equal(reviews[0].messages.length, 1);
   assert.match(JSON.stringify(reviews), /semicolons/);
-  assert.doesNotMatch(JSON.stringify(reviews), /pipes|implementation|alternate project|account|pasted|attached|private-finding|Unrelated synthetic|session_id|max_tokens/);
+  assert.doesNotMatch(JSON.stringify(reviews), /pipes|implementation|fallback format|alternate project|account|pasted|attached|private-finding|Unrelated synthetic|session_id|max_tokens/);
   assert.deepEqual(memory.read(scope).facts.map(f => f.text), [decision]);
   fresh();
   assert.match(await ask("Check ledger exports."), /semicolons/);
@@ -1235,8 +1273,39 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   correctedByUser.facts = [{ topic: "ledger-format", kind: "Decision", text: decision, pinned: true, updated: Date.now(), source: null }];
   memory.write(scope, correctedByUser);
   gateway._wholeOnce = whole;
+  answer = "SAVE 1 new-ledger-format";
   await ask("Ledger exports must use commas.");
   await cycle(4);
   assert.doesNotMatch(JSON.stringify(reviews.at(-1)), /semicolons/);
-  assert.equal(memory.read(scope).facts[0].text, decision);
+  assert.deepEqual(memory.read(scope).facts.map(f => f.text), [decision]);
+
+  const file = path.join(scope.folder, "sync.ps1");
+  fs.writeFileSync(file, "# old");
+  const stale = snapshot(scope, file, 1);
+  fs.writeFileSync(file, "# new");
+  const state = memory.read(scope);
+  const finding = { topic: "sync-implementation", kind: "Finding", text: "Sync uses the Active Directory module for slow connections.",
+    updated: 1, source: snapshot(scope, file, 1) };
+  state.facts = [...Array.from({ length: 6 }, (_, i) => ({ ...finding, source: stale, topic: "stale-" + i })), finding];
+  memory.write(scope, state);
+  const ldap = "We use LDAP queries instead of the Active Directory module for slow connections.";
+  const timeout = "Always set a 5 second timeout on LDAP queries over slow connections.";
+  await ask(ldap + " Can you update sync.ps1?");
+  await ask(timeout, "Decision|ldap-timeout|" + timeout); // Must not prune the earlier decision.
+  answer = "SAVE 1 directory-queries";
+  await cycle(3);
+  const payload = JSON.stringify(reviews.at(-1));
+  assert.match(payload, /sync-implementation/);
+  assert.doesNotMatch(payload, /stale-|Can you update/);
+  assert.deepEqual(memory.read(scope).facts.slice(0, 2).map(f => f.text), [ldap, timeout]);
+  answer = "SAVE 1 alias-topic";
+  await ask(ldap.toUpperCase());
+  await cycle(4);
+  assert.match(JSON.stringify(reviews.at(-1)), /WE USE LDAP/);
+  assert.equal(memory.read(scope).facts.length, 9, "no case-only duplicate under a new topic");
+  await ask(timeout.replace("5", "6"));
+  await ask(timeout.replace("5", "7"), "Decision|ldap-timeout|" + timeout.replace("5", "7"));
+  answer = "SAVE 1 ldap-timeout";
+  await cycle(3);
+  assert.equal(memory.read(scope).facts[0].text, timeout.replace("5", "7"), "newer foreground decision wins");
 });
