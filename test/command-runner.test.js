@@ -323,6 +323,47 @@ test("resolveWorkspaceCwd supports mapped network drives and direct UNC workspac
   }
 });
 
+test("resolveWorkspaceCwd rejects a local symlink root pointing to a network share before statSync while allowing real mapped drives", { skip: !win && "Windows symlink and mapped drive paths" }, t => {
+  const dirStat = /** @type {any} */ ({ isDirectory: () => true, isSymbolicLink: () => false });
+  const linkStat = /** @type {any} */ ({ isDirectory: () => false, isSymbolicLink: () => true });
+  const linkedRoot = "C:\\repo\\a";
+  const mappedRoot = "U:\\project";
+  const norm = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
+
+  t.mock.method(fs, "lstatSync", (/** @type {any} */ p) => {
+    const k = norm(p);
+    if (k === linkedRoot.toLowerCase()) return linkStat;
+    if (k === "c:\\repo" || k === mappedRoot.toLowerCase()) return dirStat;
+    return undefined;
+  });
+  t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
+    if (norm(p) === linkedRoot.toLowerCase()) return "\\\\other\\share\\a";
+    throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+  });
+  t.mock.method(fs, "statSync", (/** @type {any} */ p) => {
+    const k = norm(p);
+    assert.ok(k !== linkedRoot.toLowerCase() && !/^(?:\\\\|\/\/)/.test(String(p)), "must not stat network-linked root: " + p);
+    if (k === mappedRoot.toLowerCase()) return dirStat;
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    const k = norm(p);
+    assert.ok(k !== linkedRoot.toLowerCase() && !/^(?:\\\\|\/\/)/.test(String(p)), "must not realpath network-linked root: " + p);
+    if (k === mappedRoot.toLowerCase()) return "\\\\fileserver\\share\\project";
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  });
+
+  assert.equal(resolveWorkspaceCwd(linkedRoot), null);
+  assert.equal(resolveWorkspaceCwd(linkedRoot, "."), null);
+  assert.equal(resolveWorkspaceCwd(linkedRoot, ".."), null);
+  assert.deepEqual(resolveWorkspaceCwd(mappedRoot), {
+    cwd: mappedRoot,
+    launchCwd: mappedRoot,
+    realRoot: "\\\\fileserver\\share\\project",
+    realCwd: "\\\\fileserver\\share\\project",
+  });
+});
+
 test("Stop while a detached background child holds stdout open after shell exit flags detached=true", async t => {
   const { root } = fixture(t, {
     "spawn-detached.cjs": [

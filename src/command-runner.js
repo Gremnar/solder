@@ -97,20 +97,21 @@ function linkTarget(from, text) {
 /**
  * Walk path components via lstat/readlink only to detect any link leading to an external UNC/network path
  * before statSync/realpathSync can block on an unreachable server.
- * Components at or above `baseRoot` belong to the user's trusted workspace root and are not walked.
- * @param {string} full @param {string} baseRoot @param {string} [allowedShare]
+ * Walks from the drive or UNC share root so a symlink selected as the workspace folder itself is still caught,
+ * while normal directories on a mapped network drive (`U:\project`) or inside an allowed UNC workspace pass.
+ * @param {string} full @param {string} [allowedShare]
  */
-function hasNetworkLink(full, baseRoot, allowedShare = "") {
+function hasNetworkLink(full, allowedShare = "") {
   const allowed = (/** @type {string} */ target) => !!allowedShare && under(target, allowedShare);
   for (let at = path.resolve(full), hops = 0; ;) {
     if (isNetworkPath(at) && !allowed(at)) return true;
-    const start = under(at, baseRoot) ? baseRoot : path.parse(at).root;
+    const start = path.parse(at).root;
     const parts = at.slice(start.length).split(/[\\/]/).filter(Boolean);
     let dir = start, next = "";
     for (let i = 0; i < parts.length && !next; i++) {
       dir = path.join(dir, parts[i]);
       let st;
-      try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { return false; }
+      try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { continue; }
       if (!st || !st.isSymbolicLink()) continue;
       let target;
       try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
@@ -148,7 +149,7 @@ function resolveWorkspaceCwd(root, rawCwd = "") {
   if (isNetworkPath(candidate) && (!rootIsNetwork || !under(candidate, resolvedRoot))) return null;
 
   const allowedShare = rootIsNetwork ? resolvedRoot : "";
-  if (hasNetworkLink(candidate, resolvedRoot, allowedShare)) return null;
+  if (hasNetworkLink(resolvedRoot, allowedShare) || (candidate !== resolvedRoot && hasNetworkLink(candidate, allowedShare))) return null;
   try {
     if (!fs.statSync(resolvedRoot).isDirectory()) return null;
     const realRoot = normalizeRealPath(fs.realpathSync.native(resolvedRoot));
