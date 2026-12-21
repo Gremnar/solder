@@ -258,23 +258,35 @@ test("Mapped network drive workspace keeps mapped-drive cwd across prepareComman
   const dirStat = /** @type {any} */ ({ isDirectory: () => true, isSymbolicLink: () => false, dev: 9n, ino: 42n, birthtimeNs: 1n });
   const realStat = fs.statSync, realLstat = fs.lstatSync, realRealpath = fs.realpathSync.native;
   const norm = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
+  const isU = (/** @type {any} */ p) => /^u:[\\/]/i.test(String(p));
+  const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
 
   t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
-    const k = norm(p);
-    if (k === mappedRoot.toLowerCase() || k === mappedSub.toLowerCase()) return dirStat;
+    if (isU(p)) {
+      const k = norm(p);
+      if (k === mappedRoot.toLowerCase() || k === mappedSub.toLowerCase()) return dirStat;
+      if (opts?.throwIfNoEntry === false) return undefined;
+      throw enoent();
+    }
     return realLstat(p, opts);
   });
   t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
     assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)), "must not stat UNC path: " + p);
-    const k = norm(p);
-    if (k === mappedRoot.toLowerCase() || k === mappedSub.toLowerCase()) return dirStat;
+    if (isU(p)) {
+      const k = norm(p);
+      if (k === mappedRoot.toLowerCase() || k === mappedSub.toLowerCase()) return dirStat;
+      throw enoent();
+    }
     return realStat(p, opts);
   });
   t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
     assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)), "must not realpath UNC path: " + p);
-    const k = norm(p);
-    if (k === mappedRoot.toLowerCase()) return realRootUnc;
-    if (k === mappedSub.toLowerCase()) return realSubUnc;
+    if (isU(p)) {
+      const k = norm(p);
+      if (k === mappedRoot.toLowerCase()) return realRootUnc;
+      if (k === mappedSub.toLowerCase()) return realSubUnc;
+      throw enoent();
+    }
     return realRealpath(p);
   });
 
@@ -312,17 +324,27 @@ test("Mapped network drive workspace keeps mapped-drive cwd across prepareComman
   const subNorm = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
   const subKnown = new Set([mappedRoot, subChatRoot].map(subNorm));
   t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
-    if (subNorm(p) === subNorm(mappedRoot)) return /** @type {any} */ ({ isDirectory: () => false, isSymbolicLink: () => true });
-    if (subKnown.has(subNorm(p))) return dirStat;
+    if (isU(p)) {
+      if (subNorm(p) === subNorm(mappedRoot)) return /** @type {any} */ ({ isDirectory: () => false, isSymbolicLink: () => true });
+      if (subKnown.has(subNorm(p))) return dirStat;
+      if (opts?.throwIfNoEntry === false) return undefined;
+      throw enoent();
+    }
     return realLstat(p, opts);
   });
   t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
     assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)), "must not stat external UNC: " + p);
-    if (subKnown.has(subNorm(p))) return dirStat;
+    if (isU(p)) {
+      if (subKnown.has(subNorm(p))) return dirStat;
+      throw enoent();
+    }
     return realStat(p, opts);
   });
   t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
-    if (subKnown.has(subNorm(p))) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    if (isU(p)) {
+      if (subKnown.has(subNorm(p))) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+      throw enoent();
+    }
     return realRealpath(p);
   });
   panel.chat = subChat;

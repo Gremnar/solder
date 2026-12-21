@@ -126,10 +126,9 @@ function hasNetworkLink(full, stopRoot, allowedShares = []) {
       try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { continue; }
       if (!st || !st.isSymbolicLink()) continue;
       let target;
-      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { continue; }
-      if (target === "" || target === null) continue;
-      if (isNetworkPath(target) && !allowed(target)) return true;
-      if (++hops > 40) return true;
+      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
+      if (target === "") return false;
+      if (target === null || (isNetworkPath(target) && !allowed(target)) || ++hops > 40) return true;
       next = path.join(target, ...parts.slice(i + 1));
     }
     if (!next) return false;
@@ -235,7 +234,7 @@ function resolveWorkspaceCwd(root, rawCwd = "", options = {}) {
   const cwdReal = tryRealPath(candidate);
   if (rootReal.resolved && cwdReal.resolved) {
     if (!under(cwdReal.path, rootReal.path)) {
-      return fail(`resolves outside the working folder ${resolvedRoot}: ${cwdReal.path}`);
+      return fail(`resolves outside the working folder ${resolvedRoot}: ${trimmed}`);
     }
     return finish(rootReal.path, cwdReal.path, candidate);
   }

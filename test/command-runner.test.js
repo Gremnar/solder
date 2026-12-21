@@ -81,8 +81,21 @@ test("commandPlan resolves cwd inside workspace, rejects escapes, clamps timeout
   assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "missing" }, (c, d = "") => problems.push([c, d])), null);
   assert.deepEqual(problems.map(([c]) => c), ["folder", "folder", "folder"]);
   assert.match(problems[0][1], /outside/i);
-  assert.match(problems[1][1], /outside/i);
+  assert.match(problems[1][1], /outside the working folder/i);
+  assert.match(problems[1][1], /escape/);
+  assert.ok(!problems[1][1].toLowerCase().includes(outside.toLowerCase()), "must not echo external junction destination");
   assert.match(problems[2][1], /does not exist/i);
+
+  // Confirm a junction pointing to a distinctly named external target never leaks that external target name in detail.
+  const secretTarget = path.join(path.dirname(outside), "external-target-name");
+  fs.mkdirSync(secretTarget, { recursive: true });
+  const secretLink = path.join(root, "secret-link");
+  fs.symlinkSync(secretTarget, secretLink, win ? "junction" : "dir");
+  let secretDetail = "";
+  assert.equal(commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "secret-link" }, (_c, d = "") => { secretDetail = d; }), null);
+  assert.match(secretDetail, /outside the working folder/i);
+  assert.match(secretDetail, /secret-link/);
+  assert.ok(!secretDetail.toLowerCase().includes("external-target-name"), "external junction destination leaked: " + secretDetail);
 });
 
 test("PowerShell execution reports accurate exit codes, UTF-8 output without CLIXML, pipelines, chaining, and .cmd shims", { skip: !win && "Windows PowerShell check" }, async t => {
@@ -224,6 +237,30 @@ test("resolveWorkspaceCwd rejects UNC paths and network-pointing links before st
     assert.equal(commandPlan({ cwd: root, binding: "b" }, { command: "echo hi", cwd: bad }, c => problems.push(c)), null, bad);
     assert.deepEqual(problems, ["folder"], bad);
   }
+
+  // An unreadable child symlink (readlinkSync throws EPERM) strictly below root must also be rejected
+  // before touching statSync or realpathSync.native on the link.
+  t.mock.restoreAll();
+  const unreadableLink = path.join(root, "unreadable-link");
+  fs.symlinkSync(path.join(root, "sub"), unreadableLink, win ? "junction" : "dir");
+  let linkStatCalls = 0, linkRealpathCalls = 0;
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    if (String(p).toLowerCase().includes("unreadable-link")) linkStatCalls++;
+    return realStat(p, opts);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    if (String(p).toLowerCase().includes("unreadable-link")) linkRealpathCalls++;
+    return realRealpath(p);
+  });
+  t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
+    if (path.resolve(String(p)).toLowerCase() === unreadableLink.toLowerCase()) {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    }
+    return realReadlink(p);
+  });
+  assert.equal(resolveWorkspaceCwd(root, "unreadable-link"), null);
+  assert.equal(linkStatCalls, 0, "must not call statSync on unreadable child symlink");
+  assert.equal(linkRealpathCalls, 0, "must not call realpathSync.native on unreadable child symlink");
 });
 
 test("resolveWorkspaceCwd supports mapped network drives and direct UNC workspaces while blocking external shares before statSync", { skip: !win && "Windows mapped drive and UNC paths" }, t => {
