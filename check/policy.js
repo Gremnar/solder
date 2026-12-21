@@ -52,10 +52,10 @@ async function main() {
     await user.update("maxRounds", undefined, vscode.ConfigurationTarget.Global);
     policy.apply(new Map([["promptcaching", "on"]]), "");
     const onSettings = panel.settings();
-    check("PromptCaching=on locks promptCaching and defaults compactAt to 225,000 and maxRounds to 50 when unset",
+    check("PromptCaching=on locks promptCaching and defaults compactAt to 225,000 and maxRounds to 0 (unlimited) when unset",
       policy.locked("promptCaching") && onSettings.promptCaching === "on" && onSettings.cacheDiscount === "on"
         && onSettings.compactAt === 225_000 && !isConfigured("compactAtTokens")
-        && onSettings.maxRounds === 50 && !isConfigured("maxRounds"),
+        && onSettings.maxRounds === 0 && !isConfigured("maxRounds"),
       JSON.stringify({ locked: policy.locked("promptCaching"), promptCaching: onSettings.promptCaching, cacheDiscount: onSettings.cacheDiscount, compactAt: onSettings.compactAt, maxRounds: onSettings.maxRounds }));
     await panel.settingsScreen.open();
     await panel.settingsScreen.handle({ action: "set", field: "promptCaching", value: "off" });
@@ -70,8 +70,8 @@ async function main() {
     panel.cacheDiscount.state = { value: "on", asOf: "2026-12-04T00:00:00.000Z", how: "test" };
     policy.apply(new Map([["promptcaching", "off"]]), "");
     const offSettings = panel.settings();
-    check("PromptCaching=off overrides live detected cache discount and defaults compactAt to 100,000 and maxRounds to 30",
-      offSettings.cacheDiscount === "off" && offSettings.compactAt === 100_000 && offSettings.maxRounds === 30,
+    check("PromptCaching=off overrides live detected cache discount and defaults compactAt to 100,000 and maxRounds to 0 (unlimited)",
+      offSettings.cacheDiscount === "off" && offSettings.compactAt === 100_000 && offSettings.maxRounds === 0,
       JSON.stringify({ cacheDiscount: offSettings.cacheDiscount, compactAt: offSettings.compactAt, maxRounds: offSettings.maxRounds }));
 
     policy.apply(new Map(), "");
@@ -90,18 +90,18 @@ async function main() {
       !isConfigured("compactAtTokens") && resetSettings.compactAt === 225_000 && valsAfter.compactAtCustom === false,
       JSON.stringify({ compactAt: resetSettings.compactAt, custom: valsAfter.compactAtCustom }));
 
-    // Phase 2 maxRounds custom override + resetMaxRounds back to automatic 50
+    // maxRounds custom override + resetMaxRounds back to unlimited (0)
     await panel.settingsScreen.handle({ action: "set", field: "maxRounds", value: "25" });
     const customRounds = panel.settings();
     const roundsVals = await panel.settingsScreen.values();
-    check("user custom maxRounds overrides 50 and Settings exposes Reset to auto",
-      customRounds.maxRounds === 25 && roundsVals.maxRoundsCustom === true && roundsVals.maxRoundsDefault === 50,
+    check("user custom maxRounds overrides unlimited default and Settings exposes Reset",
+      customRounds.maxRounds === 25 && roundsVals.maxRoundsCustom === true && roundsVals.maxRoundsDefault === 0,
       JSON.stringify({ maxRounds: customRounds.maxRounds, custom: roundsVals.maxRoundsCustom, def: roundsVals.maxRoundsDefault }));
     await panel.settingsScreen.handle({ action: "resetMaxRounds" });
     const resetRounds = panel.settings();
     const resetRoundsVals = await panel.settingsScreen.values();
-    check("resetMaxRounds clears custom override back to automatic 50",
-      !isConfigured("maxRounds") && resetRounds.maxRounds === 50 && resetRoundsVals.maxRoundsCustom === false,
+    check("resetMaxRounds clears custom override back to unlimited (0)",
+      !isConfigured("maxRounds") && resetRounds.maxRounds === 0 && resetRoundsVals.maxRoundsCustom === false,
       JSON.stringify({ maxRounds: resetRounds.maxRounds, custom: resetRoundsVals.maxRoundsCustom }));
 
     // Phase 2 parseReviewArg helper

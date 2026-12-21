@@ -526,7 +526,7 @@ async function main() {
 
     // ---- settings held to their ranges where they're used
     const ranges = panel.settings();
-    check("the step limit and Compact at are within their ranges, whatever the setting says", ranges.maxRounds >= 1 && ranges.maxRounds <= 100 && ranges.compactAt >= 30_000 && ranges.compactAt <= 2_000_000, [ranges.maxRounds, ranges.compactAt]);
+    check("the step limit and Compact at are within their ranges, whatever the setting says", ranges.maxRounds >= 0 && ranges.maxRounds <= 1000 && ranges.compactAt >= 30_000 && ranges.compactAt <= 2_000_000, [ranges.maxRounds, ranges.compactAt]);
     check("no Solder setting can be set by a workspace", Object.entries(ext.packageJSON.contributes.configuration.properties).every(([, value]) => ["application", "machine"].includes(value.scope)));
   } finally {
     for (const back of undo) back?.();

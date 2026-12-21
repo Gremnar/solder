@@ -34,18 +34,19 @@ Built-in file tools ask for approval before:
 - deleting files or folders (`remove_item`);
 - reading or searching outside the workspace and configured docs/skills folders;
 - writing, editing, or moving files outside the workspace (other than the chat's scratch folder), or editing a file with unsaved editor changes;
-- changing Git or VS Code configuration (`.git`, `.vscode`, `.gitattributes`, `.gitmodules`, `.code-workspace`), instruction files (`AGENTS.md`, etc.), project `.solder/` files, or workspace toolchain config files that can automatically execute code or affect remembered checks;
+- changing Git or VS Code configuration (`.git`, `.vscode`, `.gitattributes`, `.gitmodules`, `.gitconfig`, `.code-workspace`), instruction files (`AGENTS.md`, etc.), or project `.solder/` files;
 - running Git outside the workspace.
 
 Links and junctions are resolved before workspace checks, and network paths (`\\server\share`) are opened only when explicitly inside the workspace or configured docs/skills folders.
 
 ## Project commands (`run`) and optional Node.js tests (`run_tests`)
 
-- **Project commands (`run`).** In a trusted local workspace with changes enabled, a writable Tool chat can ask to run a program with separate arguments in the working folder unless policy disables commands (`AllowRun=0` or `AllowTestRuns=0`).
-  - Nothing runs until you approve its card (showing the program, arguments, and working folder), unless you opted into exact in-chat repeats for a recognized check.
-  - Repeat permissions apply only to that chat until the window reloads or you select **Forget**. Solder re-checks the command, folder, explicitly named files, and watched project config files before repeating, but imported source files and dependencies can change between runs.
-  - Up to 6,000 characters of command output (including successful output) are returned to the model—avoid printing secrets.
-  - **Stop** requests termination, but cannot undo side effects or guarantee that detached child processes exit.
+- **Project commands (`run`).** In a trusted local workspace with changes enabled, a writable Tool chat can ask to run a workspace command (via PowerShell on Windows, preferring `pwsh.exe` and falling back to `powershell.exe`) unless policy disables commands (`AllowRun=0` or `AllowTestRuns=0`).
+  - Nothing runs until you approve its card (showing the exact command and working folder), unless you checked **Remember this command in this chat**.
+  - Remembered commands are keyed by normalized command and resolved working folder within that chat until the window reloads, Workspace Trust/Read-Only/policy changes, or you select **Forget**.
+  - Declining a command declines only that command and returns your optional reason to the model; it does not block later adjusted commands.
+  - Commands inherit your environment and return up to 24,000 characters of output (bounded at 2 MiB in memory) to the model—avoid printing secrets.
+  - **Stop** or timeout terminates the command's process tree, but cannot undo side effects already made on disk or over the network.
 - **Optional Node.js tests (`run_tests`).** Off by default until you set `solder.nodeTestRunner` to a trusted Node.js 24+ executable outside your projects. Runs named saved test files with per-invocation approval (or optional in-chat repeats until reload or **Forget**). Node's permission model helps catch accidental writes or subprocesses in trusted code, but is not a sandbox for hostile code. Failed or incomplete runs can send up to 4,800 characters of output to the model.
 
 ## Docs, embeddings, and projects

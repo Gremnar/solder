@@ -66,7 +66,8 @@ exports.run = async function () {
       assert.equal(names.includes("run"), enabled);
       assert.ok(!names.includes("run_tests"));
       const fix = edit && last.role !== "tool";
-      const args = fix ? { path: "first job/price.cjs", old_text: "a-b", new_text: "a+b" } : { program, args: [file], cwd };
+      const cmd = process.platform === "win32" ? `& '${program}' ${file}` : `"${program}" ${file}`;
+      const args = fix ? { path: "first job/price.cjs", old_text: "a-b", new_text: "a+b" } : { command: cmd, cwd };
       return { content: "", finishReason: "tool_calls", calls: [{
         name: fix ? "edit_file" : "run", id: "same", arguments: JSON.stringify(args),
       }] };
@@ -149,20 +150,15 @@ exports.run = async function () {
     }
     log("PASS command approval, saved native fix, exact repeat and separate history for reused call IDs");
     log("PASS commands need no setting, and the retired one, off or changed in user and workspace settings, resets nothing");
-    fs.appendFileSync(entry, "// revised\n");
-    const change = await begin(), revised = await approval();
-    fs.appendFileSync(entry, "// changed again while waiting\n");
-    await allow(revised, true);
-    const stale = await finish(change);
-    assert.ok(stale.meta.failed && !stale.content.includes("total="));
-    assert.equal(state().runGrants, 0);
-    log("PASS changing the script invalidates a remembered command and a pending approval");
-    const eligible = await begin();
-    await allow(await approval(), true);
-    assert.match((await finish(eligible)).content, /total=10/);
-    assert.equal(state().runGrants, 1);
+    // Declining a command passes the optional reason to the model and does not block subsequent commands.
     file = "again.cjs";
     fs.copyFileSync(entry, path.join(first, file));
+    const declinedWithReason = await begin(), declineCard = await approval();
+    await send({ type: "decide", chatId: declineCard.chatId, id: declineCard.id, decision: "decline", note: "run verify.cjs instead" });
+    const declineReceipt = await finish(declinedWithReason);
+    assert.ok(declineReceipt.meta.failed);
+    assert.match(declineReceipt.content, /Reason: run verify\.cjs instead/);
+    log("PASS declining a command returns the optional reason without blocking later commands");
     const queued = await begin(), next = await approval();
     await panel.pathLock.withPaths([first], async () => {
       await allow(next, true);
@@ -187,7 +183,7 @@ exports.run = async function () {
       await wait(() => panel.runs.get(a.id)?.status.includes("Waiting for the command folder"), "missing second wait");
       await send({ type: "send", chatId: a.id, text: "Skip that run", composer: state().composer, draftId: "cmd" + ++sends });
       const skipped = await finish(delayed);
-      assert.match(skipped.content, /did not run because the user sent a message/);
+      assert.match(skipped.content, /did not run because the user sent a new message/);
       assert.ok(skipped.meta.failed && !skipped.content.includes("total="));
     });
     assert.equal(state().runGrants, 0);
@@ -198,7 +194,7 @@ exports.run = async function () {
     await allow(old);
     const withdrawn = await finish(redirected);
     assert.ok(withdrawn.meta.failed && !withdrawn.content.includes("total="));
-    assert.match(withdrawn.content, /did not run because the user sent a message/);
+    assert.match(withdrawn.content, /did not run because the user sent a new message/);
     assert.equal(state().runGrants, 0);
     log("PASS a new instruction withdraws the command without waiting for an answer");
     file = "wait.cjs";

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0 (2026-12-20)
+
+A developer-first simplification built on `v0.9.3`'s reliability, speed, and prompt-cache foundation.
+
+- **General `run` tool.** Replaces the static-allowlist `program`/`args` runner with a general PowerShell command runner (`{ command, cwd?, timeout_seconds? }`) that prefers `pwsh.exe` when available and falls back to Windows PowerShell (`powershell.exe`). Supports pipelines, redirects, `.cmd`/`.bat` shims, chained commands, and any CLI tool while preserving your real environment variables (`HTTP_PROXY`, `VIRTUAL_ENV`, `PATH`, etc.), UTF-8 output, accurate exit codes, full process-tree termination on Stop/timeout, and 24,000-character output excerpts.
+- **Simpler command approvals.** Every `run` card shows the exact command in a bounded scrollable block, lets you **Remember this command in this chat** (by command and working folder, revocable with **Forget**), and adds an optional **Decline** reason input passed directly to the model without banning further commands on that task. `run` can also batch sequentially alongside native tools such as `edit_file` in one reply.
+- **Removed experimental 0.10.0 MCP client.** Drops the experimental MCP client and the `approval-hardening` wave to keep Solder lean and reliable while revisiting MCP separately later.
+- **Trimmed noisy file-edit prompts.** Removed routine project and build configuration files (`pytest.ini`, `tox.ini`, `go.work`, `global.json`, `nuget.config`, `Directory.Build.props`, `.npmrc`, `.cargo`, `.devcontainer`, etc.) from file-edit approval prompts while keeping high-value checkpoints (`.git`, `.vscode`, `*.code-workspace`, `AGENTS.md`, `.solder`, outside-workspace access, unsaved buffers, and deletes).
+- **Uncapped Tool-lane rounds & better edit-miss recovery.** Tool chats are no longer artificially halted at 30/50 rounds (`solder.maxRounds` now defaults to `0` = unlimited, while Assist chats, subagents, and explicit user/policy caps still apply). Failed `edit_file` matches now include an unambiguous nearby-anchor fallback returning bounded numbered lines so the model can self-correct without an extra read.
+
 ## 0.9.3 (2026-12-20)
 
 A small release after 0.9.2. The fixed prompts and tool definitions are unchanged, so existing cached chats don't miss on them.
