@@ -244,3 +244,61 @@ test("SolderPanel.items() preserves readable labels for pre-0.11.0 legacy { prog
   assert.equal(step.label, "Run npm test · in pkg");
   assert.equal(step.summary, "Run npm test · in pkg · Command · exit 0");
 });
+
+test("Mapped network drive workspace keeps mapped-drive cwd across prepareCommand and under-lock recheck", { skip: process.platform !== "win32" && "Windows mapped drive path" }, async t => {
+  const { panel, first, fake, live } = await fixture(t);
+  const mappedRoot = "U:\\project";
+  const mappedSub = "U:\\project\\sub";
+  const realRootUnc = "\\\\?\\UNC\\fileserver\\share\\project";
+  const realSubUnc = "\\\\?\\UNC\\fileserver\\share\\project\\sub";
+  const dirStat = /** @type {any} */ ({ isDirectory: () => true, isSymbolicLink: () => false, dev: 9n, ino: 42n, birthtimeNs: 1n });
+  const realStat = fs.statSync, realLstat = fs.lstatSync, realRealpath = fs.realpathSync.native;
+  const norm = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
+
+  t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    const k = norm(p);
+    if (k === mappedRoot.toLowerCase() || k === mappedSub.toLowerCase()) return dirStat;
+    return realLstat(p, opts);
+  });
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)), "must not stat UNC path: " + p);
+    const k = norm(p);
+    if (k === mappedRoot.toLowerCase() || k === mappedSub.toLowerCase()) return dirStat;
+    return realStat(p, opts);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    assert.ok(!/^(?:\\\\|\/\/)/.test(String(p)), "must not realpath UNC path: " + p);
+    const k = norm(p);
+    if (k === mappedRoot.toLowerCase()) return realRootUnc;
+    if (k === mappedSub.toLowerCase()) return realSubUnc;
+    return realRealpath(p);
+  });
+
+  api.workspace.workspaceFolders = [{ uri: uri(mappedRoot) }];
+  const chat = { ...Engine.newChat(), folder: "", model: "model-a", titleSource: "user" };
+  panel.chat = chat;
+  const mappedRun = { id: chat.id, chat, tools: panel.toolsFor(chat), counted: true, interactive: true, approvals: [], route: panel._client, decided: [] };
+  panel.runs.set(chat.id, mappedRun);
+  await panel.store.save(chat, { strict: true });
+  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
+
+  const cardRoot = panel.prepareCommand(mappedRun, chat, { command: "get-date" });
+  assert.ok(cardRoot);
+  assert.equal(cardRoot.cwd, mappedRoot);
+  assert.equal((await cardRoot.execute(true, live(), always, { approved: true, started() {} })).failed, false);
+  assert.equal(fake.started.at(-1)?.plan.cwd, mappedRoot);
+
+  const cardDot = panel.prepareCommand(mappedRun, chat, { command: "get-date", cwd: "." });
+  assert.ok(cardDot);
+  assert.equal(cardDot.allowed, true, "remember key matches across default cwd and '.'");
+  assert.equal(cardDot.cwd, mappedRoot);
+
+  const cardSub = panel.prepareCommand(mappedRun, chat, { command: "get-date", cwd: "sub" });
+  assert.ok(cardSub);
+  assert.equal(cardSub.cwd, mappedSub);
+  assert.equal((await cardSub.execute(false, live(), always, { approved: true, started() {} })).failed, false);
+  assert.equal(fake.started.at(-1)?.plan.cwd, mappedSub);
+
+  assert.equal(panel.prepareCommand(mappedRun, chat, { command: "get-date", cwd: "\\\\other\\share" }), null);
+  panel.chat = first;
+});

@@ -1026,7 +1026,7 @@ class SolderPanel {
       if (!workerRoutes.has(run.route)) workerRoutes.set(run.route, crypto.randomUUID());
       const binding = JSON.stringify([this.runEpoch, run.id, model, workerRoutes.get(run.route), tools.location.binding, chat.project || ""]);
       const plan = commandRunner.commandPlan({ cwd: root, binding }, args, reportProblem);
-      return plan && typeof plan.cwd === "string" && within(realPath(plan.cwd), realPath(root)) && typeof plan.command === "string"
+      return plan && typeof plan.cwd === "string" && within(plan.realCwd || realPath(plan.cwd), plan.realRoot || realPath(root)) && typeof plan.command === "string"
         && typeof plan.key === "string" && typeof plan.stamp === "string" ? { plan, root } : null;
     };
     const first = describe();
@@ -1060,7 +1060,7 @@ class SolderPanel {
           try {
             delivery?.started();
             started = true;
-            const result = await commandRunner.executeCommand({ ...plan, cwd: rechecked.realCwd }, AbortSignal.any([signal, stop.signal]));
+            const result = await commandRunner.executeCommand({ ...plan, cwd: rechecked.launchCwd || rechecked.realCwd }, AbortSignal.any([signal, stop.signal]));
             return RUN.report(result);
           } finally {
             if (this.runningCommands.get(run.id) === stop) this.runningCommands.delete(run.id);

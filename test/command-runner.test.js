@@ -11,7 +11,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const {
-  validCommand, commandPlan, executeCommand, trustedProgram,
+  validCommand, commandPlan, executeCommand, resolveWorkspaceCwd, trustedProgram,
   DEFAULT_TIMEOUT_S, MIN_TIMEOUT_S, MAX_TIMEOUT_S, MAX_EXCERPT,
 } = require("../src/command-runner.js");
 
@@ -220,6 +220,106 @@ test("resolveWorkspaceCwd rejects UNC paths and network-pointing links before st
     const problems = /** @type {string[]} */ ([]);
     assert.equal(commandPlan({ cwd: root, binding: "b" }, { command: "echo hi", cwd: bad }, c => problems.push(c)), null, bad);
     assert.deepEqual(problems, ["folder"], bad);
+  }
+});
+
+test("resolveWorkspaceCwd supports mapped network drives and direct UNC workspaces while blocking external shares before statSync", { skip: !win && "Windows mapped drive and UNC paths" }, t => {
+  const dirStat = /** @type {any} */ ({ isDirectory: () => true, isSymbolicLink: () => false });
+  const linkStat = /** @type {any} */ ({ isDirectory: () => false, isSymbolicLink: () => true });
+
+  for (const uncPrefix of ["\\\\fileserver\\share", "\\\\?\\UNC\\fileserver\\share"]) {
+    t.mock.restoreAll();
+    const mappedRoot = "U:\\project";
+    const mappedSub = "U:\\project\\sub";
+    const mappedLink = "U:\\project\\netlink";
+    const mappedOutside = "U:\\outside";
+    const realRootUnc = uncPrefix + "\\project";
+    const realSubUnc = uncPrefix + "\\project\\sub";
+    const realOutsideUnc = uncPrefix + "\\outside";
+    const norm = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
+
+    t.mock.method(fs, "lstatSync", (/** @type {any} */ p) => {
+      const k = norm(p);
+      if (k === mappedLink.toLowerCase()) return linkStat;
+      if (k === mappedRoot.toLowerCase() || k === mappedSub.toLowerCase() || k === mappedOutside.toLowerCase()) return dirStat;
+      return undefined;
+    });
+    t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
+      if (norm(p) === mappedLink.toLowerCase()) return "\\\\other\\share\\dir";
+      throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    });
+    t.mock.method(fs, "statSync", (/** @type {any} */ p) => {
+      const s = String(p);
+      assert.ok(!/^(?:\\\\|\/\/)/.test(s) && !s.toLowerCase().includes("netlink"), "must not stat external UNC or network link: " + s);
+      const k = norm(s);
+      if (k === mappedRoot.toLowerCase() || k === mappedSub.toLowerCase() || k === mappedOutside.toLowerCase()) return dirStat;
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+      const s = String(p);
+      assert.ok(!/^(?:\\\\|\/\/)/.test(s) && !s.toLowerCase().includes("netlink"), "must not realpath external UNC or network link: " + s);
+      const k = norm(s);
+      if (k === mappedRoot.toLowerCase()) return realRootUnc;
+      if (k === mappedSub.toLowerCase()) return realSubUnc;
+      if (k === mappedOutside.toLowerCase()) return realOutsideUnc;
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+
+    const def = resolveWorkspaceCwd(mappedRoot, "");
+    const dot = resolveWorkspaceCwd(mappedRoot, ".");
+    const sub = resolveWorkspaceCwd(mappedRoot, "sub");
+    assert.deepEqual(def, { cwd: mappedRoot, launchCwd: mappedRoot, realRoot: "\\\\fileserver\\share\\project", realCwd: "\\\\fileserver\\share\\project" });
+    assert.deepEqual(dot, def);
+    assert.deepEqual(sub, { cwd: mappedSub, launchCwd: mappedSub, realRoot: "\\\\fileserver\\share\\project", realCwd: "\\\\fileserver\\share\\project\\sub" });
+
+    const pDef = commandPlan({ cwd: mappedRoot, binding: "b" }, { command: "get-date" });
+    const pDot = commandPlan({ cwd: mappedRoot, binding: "b" }, { command: "get-date", cwd: "." });
+    const pSub = commandPlan({ cwd: mappedRoot, binding: "b" }, { command: "get-date", cwd: "sub" });
+    assert.ok(pDef && pDot && pSub);
+    assert.equal(pDef.cwd, mappedRoot);
+    assert.equal(pSub.cwd, mappedSub);
+    assert.equal(pDef.key, pDot.key);
+    assert.notEqual(pDef.key, pSub.key);
+
+    for (const bad of ["\\\\other\\share", "\\\\fileserver\\other", "\\\\?\\UNC\\fileserver\\other", "netlink", "../outside"]) {
+      assert.equal(resolveWorkspaceCwd(mappedRoot, bad), null, uncPrefix + " -> " + bad);
+    }
+  }
+
+  // Direct UNC workspace: inside succeeds, external UNC or escaping link fails before statSync/realpathSync.
+  t.mock.restoreAll();
+  const uncRoot = "\\\\fileserver\\share\\project";
+  const uncSub = "\\\\fileserver\\share\\project\\sub";
+  const uncLink = "\\\\fileserver\\share\\project\\netlink";
+  const normUnc = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
+
+  t.mock.method(fs, "lstatSync", (/** @type {any} */ p) => {
+    const k = normUnc(p);
+    assert.ok(k === uncRoot.toLowerCase() || k.startsWith(uncRoot.toLowerCase() + "\\"), "must not lstat outside UNC root: " + p);
+    if (k === uncLink.toLowerCase()) return linkStat;
+    if (k === uncRoot.toLowerCase() || k === uncSub.toLowerCase()) return dirStat;
+    return undefined;
+  });
+  t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
+    if (normUnc(p) === uncLink.toLowerCase()) return "\\\\other\\share\\dir";
+    throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+  });
+  t.mock.method(fs, "statSync", (/** @type {any} */ p) => {
+    const k = normUnc(p);
+    assert.ok((k === uncRoot.toLowerCase() || k === uncSub.toLowerCase()), "must not stat external share: " + p);
+    return dirStat;
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    const k = normUnc(p);
+    assert.ok((k === uncRoot.toLowerCase() || k === uncSub.toLowerCase()), "must not realpath external share: " + p);
+    return k === uncRoot.toLowerCase() ? uncRoot : uncSub;
+  });
+
+  assert.deepEqual(resolveWorkspaceCwd(uncRoot, ""), { cwd: uncRoot, launchCwd: uncRoot, realRoot: uncRoot, realCwd: uncRoot });
+  assert.deepEqual(resolveWorkspaceCwd(uncRoot, "sub"), { cwd: uncSub, launchCwd: uncSub, realRoot: uncRoot, realCwd: uncSub });
+  assert.deepEqual(resolveWorkspaceCwd(uncRoot, uncSub), { cwd: uncSub, launchCwd: uncSub, realRoot: uncRoot, realCwd: uncSub });
+  for (const bad of ["\\\\fileserver\\other", "\\\\other\\share", "../other", "netlink"]) {
+    assert.equal(resolveWorkspaceCwd(uncRoot, bad), null, "direct UNC -> " + bad);
   }
 });
 
