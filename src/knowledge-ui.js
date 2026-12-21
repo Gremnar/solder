@@ -172,19 +172,21 @@ class KnowledgeUI {
       const target = automatic.length === 1 ? automatic[0] : undefined;
       const rows = [
         ...["Decision", "Finding"].map((kind) => ({ label: "Save a " + kind.toLowerCase() + "…", kind, note: undefined })),
-        { label: "Automatic memory…", kind: "memory", note: undefined,
+        { label: "Project memory…", kind: "memory", note: undefined,
           detail: target ? this.memory.status(target) : "Set a working folder to use automatic memory." },
+        { label: "Personal memory…", kind: "personal", note: undefined,
+          detail: target ? this.memory.status(target, true) : "Set a working folder to use automatic memory." },
         ...(damaged.length ? [{ label: "Forget unreadable notes… (" + damaged.length + ")", kind: "", note: undefined }] : []),
         ...notes.map((note) => ({ label: note.kind + " · " + note.text, description: new Date(note.updated).toLocaleDateString(),
           detail: location(note.source), kind: note.kind, note })),
       ];
       const row = await win.showQuickPick(rows, { title: "Project knowledge · " + scope.root,
-        placeHolder: "Personal notes stay private until Send · Search " + notes.length + " notes by text or source", matchOnDetail: true });
+        placeHolder: "Manual notes stay private until Send · Search " + notes.length + " notes by text or source", matchOnDetail: true });
       if (!row) return;
       this.current(scope.binding);
-      if (row.kind === "memory") {
-        if (!target) throw new KnowledgeError("Set a working folder first so automatic memory stays in one folder.");
-        return await this.memory.open(target);
+      if (row.kind === "memory" || row.kind === "personal") {
+        if (!target) throw new KnowledgeError("Set a working folder to use automatic memory in this chat.");
+        return await this.memory.open(target, row.kind === "personal");
       }
       if (!row.kind) {
         if (await win.showWarningMessage("Forget " + damaged.length + " unreadable notes?", { modal: true, detail: scope.root }, "Forget") !== "Forget") return;

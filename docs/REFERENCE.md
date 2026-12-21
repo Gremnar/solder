@@ -134,13 +134,27 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 
 #### Automatic memory
 
-Use **Project knowledge… → Automatic memory…** to opt in for the current trusted local project or standalone working folder. Choose a working folder if several roots apply. **Turn off** stops automatic access while keeping the entries. The setting and up to 40 short observations reside separately from personal notes in the same profile database. The endpoint must match the one you enabled. To share saved memories at another endpoint, turn off and enable again there.
+Open **⋯ → Project knowledge…** in a trusted local workspace. Both switches start off. Choose a working folder in an unfocused multi-root chat.
 
-Ordinary writable Tool and Assist sends can include at most three keyword matches. The **Memory matches** chip names the selected topics. A completed answer can propose one decision or one discovery linked to a file read this turn. Open the picker to check the facts, correct or forget them. User corrections are protected. A dirty, unavailable or changed file suppresses its finding. Correcting a changed finding lets you confirm the updated file. Source paths and hashes stay local, although a fact's wording can itself mention a file.
+| Control | Where it applies | What can be saved |
+|---|---|---|
+| **Project memory…** | The listed project, otherwise the working folder or sole root | A durable decision or verified finding linked to a saved file read that turn |
+| **Personal memory…** | Trusted projects and folders in this VS Code profile, including new ones | A short user statement about a reusable preference, lesson or environment constraint |
+| **Personal memory… → Pause personal memory here** | This project or working folder | Stops personal learning, recall and review here until allowed again |
 
-Optional **Set up unbilled Assist review…** requires confirmation for a specific listed Assist model. Every fifth eligible completion can trigger one idle request with up to six current automatic observations and **up to five short sentences from your new messages** in this scope. Only the first sentence of a short, single-line user message with a decision cue is eligible (240 characters per sentence, 320 per message). No archived conversations, attachments, model answers, raw tool output, personal notes or user-corrected memories go into the review. Candidate sentences are held in window memory for that batch. Closing the window or changing scope can lose candidates.
+Each level has its own gateway consent. Turning one off retains its entries and stops review at that level. An earlier explicit folder opt-out also pauses personal sharing there. Use **Allow personal memory here** to resume. A gateway change pauses access at the affected level. To switch, turn it off and enable it at the new gateway. Only enable this for projects whose chat models may see the preferences.
 
-A review can save one explicit decision verbatim, replace a related automatic decision with a newer one, remove a redundant entry or make no change. It cannot rewrite a file-backed finding. Filtering and word matching can miss decisions, including paraphrases and decisions without familiar English cues. Foreground chat, Stop, policy changes or an unavailable model can skip review. There is no retry or substitute model. Pricing depends on your gateway. Keep sensitive details out of all chats. Credential checks are limited.
+Ordinary writable Tool and Assist chats get up to three matching memories total. A chip names their scopes and topics. The coding model can propose one save or correction after answering. Personal memory saves only an eligible first sentence you typed, verbatim, such as “I prefer compact interfaces.” Local details, ambiguous choices and discoveries belong in the project or are omitted. Nothing automatically promotes a saved project entry or manual note. The text you write in **Settings → Rules → Your rules** is always included as instructions. Written rules take priority, followed by applicable project decisions and then personal preferences.
+
+Inspect either list to **Correct** or **Forget** an entry. A correction is protected from automatic changes. Source links stay local, although the wording can mention a file. A missing, changed or unsaved source suppresses its finding. Review the file before refreshing the link. Each list holds up to 40 plain-text entries in profile storage. A project fact or manual correction can use up to 320 characters. Forget cannot retract earlier requests, topic chips or quotes in history.
+
+#### Optional Assist review
+
+Choose **Set up unbilled Assist review…** and confirm the listed model separately for each level. Project approval alone never authorizes personal review. Every fifth eligible completion in this project or working folder can start **one** idle review. The same confirmed model can consider both levels in that request. If the choices differ, only project review runs. A personal-only reviewer can see only eligible personal sentences and preferences. It never receives other folders’ project evidence.
+
+The request contains up to six current, unedited memories and up to five first sentences from new messages here. Solder screens short, single-line messages with English decision cues (240 characters per sentence, 320 per message). It keeps candidates for the batch in window memory only. No history scan, model answers, raw tool results, attachments or manual notes. A review can save a selected sentence verbatim, correct a related entry, remove a duplicate at the same level or leave everything alone. It cannot rewrite a file finding.
+
+Models and word matching may miss decisions or misjudge relevance. Keep sensitive details out. Closing the window, a foreground request, Stop, a policy change, a competing update or an unavailable model can skip review. No retry or paid fallback. Solder cannot verify pricing. Automatic learning and recall work with review off.
 
 ## Skills
 

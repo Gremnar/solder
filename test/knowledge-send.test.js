@@ -1078,9 +1078,10 @@ async function memorySetup(t) {
   };
   fresh();
   const stream = gateway._streamOnce;
-  const ask = async (/** @type {string} */ text, line = "") => {
+  const ask = async (/** @type {string} */ text, line = "", /** @type {(() => Promise<void>) | undefined} */ after = undefined) => {
     gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
       const result = await stream(...args);
+      await after?.();
       const content = "Done." + (line ? "\nSOLDER_MEMORY|" + line : "");
       args[1](content.slice(0, 12));
       args[1](content.slice(12));
@@ -1126,6 +1127,175 @@ test("automatic learning and fresh recall across lanes, scope, correction and Fo
   const script = "Use Invoke-ActiveDirectorySlowConnectionSync from src/services/active-directory/ldap-queries.ps1 for slow connections.";
   await ask("Implement slow connections.", "Decision|active-directory-slow-connection-ldap|" + script);
   assert.equal(memory.read(scope).facts[0]?.text, script);
+});
+
+/** Drive the same native controls as Project knowledge, using synthetic picker answers.
+ * @param {KnowledgeUI} ui */
+function memoryControls(ui) {
+  const { memory, panel } = ui;
+  const steps = /** @type {any[]} */ ([]);
+  ui.api = { ...api, window: {
+    showQuickPick(/** @type {any[]} */ items) {
+      const choice = steps.shift();
+      return items.find((/** @type {any} */ item) => (item.action || item) === choice);
+    },
+    showWarningMessage: () => steps.shift(), showInformationMessage: () => steps.shift(), showInputBox: () => steps.shift(),
+  } };
+  return async (/** @type {boolean} */ personal, /** @type {string[]} */ ...actions) => {
+    steps.push(...actions);
+    await memory.open(ui.choices(panel.chat, true)[0], personal);
+    assert.deepEqual(steps, []);
+  };
+}
+
+test("profile preferences travel to a new project, yield to written and local rules, and retire from existing sessions", async t => {
+  const { panel, scope, memory, settings, ask, fresh, project } = await memorySetup(t);
+  const pick = memoryControls(panel.knowledge);
+  const shell = "Across my work I use Windows PowerShell 5.1.";
+  const query = "Which PowerShell version should run the utility?";
+  await ask(shell, "Personal|powershell");
+  fresh(project);
+  assert.doesNotMatch(await ask(query), /PowerShell 5\.1/);
+  fresh();
+  await pick(true, "toggle", "Enable");
+  await ask(shell, "Personal|powershell");
+  await ask("I prefer compact interfaces.", "Personal|private-project-label");
+  await ask("I prefer short replies.", "Personal|replies");
+  await ask("I now prefer concise replies.", "Personal|replies");
+  await ask("I prefer two spaces for this project.", "Personal|spaces");
+  await ask("I prefer minimal menus. Only in this project.", "Personal|menus");
+  await ask("We use LDAP for slow connections.", "Personal|ldap");
+  await ask("Use src/local.ps1 in this project.", "Personal|local");
+  await ask("I prefer concise examples. Do not remember this.", "Personal|examples");
+  await ask("Use PowerShell 7.4 in this utility.", "Decision|shell-runtime|This tool needs PowerShell 7.4.");
+  await ask("We use LDAP for slow connections.", "Decision|ldap-queries|Use LDAP for slow connections.");
+  fresh();
+  const here = await ask("Which PowerShell version?");
+  assert.match(here, /needs PowerShell 7\.4/);
+  assert.doesNotMatch(here, /PowerShell 5\.1/);
+  const combined = await ask("Check the utility PowerShell runtime, LDAP queries, UI layout and short replies.");
+  assert.equal((combined.match(/\\"kind\\":\\"(?:Preference|Decision)\\"/g) || []).length, 3);
+  assert.equal(memory.read(scope).facts.length, 2);
+
+  const b = fresh(project);
+  const there = await ask("Check the utility PowerShell runtime, LDAP queries, UI layout and short replies.");
+  assert.match(there, /PowerShell 5\.1/);
+  assert.match(there, /compact interfaces/);
+  assert.match(there, /concise replies/);
+  assert.doesNotMatch(there, /prefer short replies/);
+  assert.doesNotMatch(there, /PowerShell 7\.4|slow connections|private-project-label|private-finding/);
+  assert.doesNotMatch(await ask("LDAP queries, minimal menus, two spaces, local scripts and concise examples"), /minimal menus\.|two spaces for|local\.ps1|slow connections|prefer concise examples/);
+  endpoint = base + "different";
+  assert.doesNotMatch(await ask(query), /PowerShell 5\.1/);
+  endpoint = base;
+  const normal = panel.promptContext;
+  panel.promptContext = () => ({ workspace: "synthetic", rules: "About Me: use PowerShell 7.3." });
+  const written = await ask(query);
+  assert.match(written, /PowerShell 7\.3/);
+  assert.doesNotMatch(written, /PowerShell 5\.1/);
+  panel.promptContext = normal;
+  settings.assistModels = ["model-a"];
+  Object.assign(settings, { assistSessionBlock: "session" });
+  assert.match(await ask(query), /PowerShell 5\.1/);
+  assert.match(await ask(query), /session_id/);
+  await pick(true, "powershell", "Correct", "I use Windows PowerShell 7.2.");
+  assert.equal(panel.chat.id, b.id);
+  const corrected = await ask(query);
+  assert.match(corrected, /PowerShell 7\.2/);
+  assert.doesNotMatch(corrected, /session_id|PowerShell 5\.1/);
+  await ask("I now use Windows PowerShell 7.6.", "Personal|powershell");
+  fresh(project);
+  assert.match(await ask(query), /PowerShell 7\.2/); // Correct protects the entry.
+  await pick(true, "pause");
+  assert.doesNotMatch(await ask(query), /session_id|PowerShell 7\.2/);
+  await pick(true, "pause");
+  assert.match(await ask(query), /PowerShell 7\.2/);
+  const peer = memoryControls(new KnowledgeUI(api, panel, () => {}));
+  await ask("I now prefer detailed replies.", "Personal|replies", () => peer(true, "replies", "Forget"));
+  fresh(project);
+  assert.doesNotMatch(await ask("How should I format replies?"), /prefer (?:short|concise|detailed) replies/);
+  assert.match(await ask(query), /PowerShell 7\.2/);
+  await peer(true, "powershell", "Forget");
+  assert.doesNotMatch(await ask(query), /session_id|PowerShell 7\.2/);
+  await pick(true, "toggle");
+  fresh();
+  assert.doesNotMatch(await ask("Which UI layout?"), /compact interfaces/);
+  assert.match(await ask("Which PowerShell runtime?"), /needs PowerShell 7\.4/);
+});
+
+test("one scoped review can recover and correct personal preferences only with separate consent", async t => {
+  const { panel, memory, settings, gateway, ask, fresh, project } = await memorySetup(t);
+  const pick = memoryControls(panel.knowledge);
+  const peer = memoryControls(new KnowledgeUI(api, panel, () => {}));
+  settings.assistModels = ["model-b"];
+  panel.models = [{ id: "model-b" }];
+  panel.listedClient = gateway;
+  const approve = ["review", "model-b", "Confirm unbilled"];
+  await pick(false, ...approve);
+  await pick(true, "toggle", "Enable");
+  const reviews = /** @type {string[]} */ ([]);
+  let answer = "PERSONAL 1 interface";
+  gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
+    const request = JSON.parse(String(body));
+    assert.equal(request.model, "model-b");
+    reviews.push(request.messages[0].content);
+    return { content: answer, finishReason: "stop", calls: [] };
+  };
+  const jobs = t.mock.method(memory, "review");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cycle = async (/** @type {number} */ remaining) => {
+    for (let i = 0; i < remaining; i++) await ask("Unrelated task.");
+    t.mock.timers.tick(2000);
+    await jobs.mock.calls.at(-1)?.result.catch(() => {});
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await ask("I prefer compact interfaces.");
+  await ask("We use LDAP in our utility.");
+  await cycle(3);
+  assert.equal(reviews.length, 1);
+  assert.doesNotMatch(reviews[0], /compact interfaces/);
+  await ask("I prefer short answers."); // Three turns under the previous grant
+  await ask("Unrelated task.");
+  await ask("Unrelated task.");
+  await pick(true, ...approve);
+  await ask("I prefer compact interfaces. Can you adjust this layout?");
+  await ask("We use LDAP in our utility.");
+  assert.equal(memory.pending, undefined);
+  answer = "PERSONAL 2 interface";
+  await cycle(3);
+  assert.equal(reviews.length, 2);
+  assert.match(reviews[1], /compact interfaces/);
+  assert.doesNotMatch(reviews[1], /short answers|adjust this layout/);
+  fresh(project);
+  const question = "Which UI layout should we use?";
+  const recalled = await ask(question);
+  assert.match(recalled, /compact interfaces/);
+  assert.doesNotMatch(recalled, /LDAP/);
+  await ask("I prefer spacious interfaces.");
+  await ask("We use a local asset pipeline.");
+  answer = "PERSONAL 1 interface";
+  await cycle(2);
+  assert.equal(reviews.length, 3);
+  assert.doesNotMatch(reviews[2], /LDAP|asset pipeline|private-finding/);
+  fresh(project);
+  const corrected = await ask(question);
+  assert.match(corrected, /spacious interfaces/);
+  assert.doesNotMatch(corrected, /compact interfaces/);
+  panel.models = [];
+  await ask("I prefer minimal interfaces.");
+  await cycle(3);
+  assert.equal(reviews.length, 3);
+  panel.models = [{ id: "model-b" }];
+  await ask("I prefer minimal interfaces.");
+  const reply = gateway._wholeOnce;
+  gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
+    await peer(true, "interface", "Forget");
+    return reply(body);
+  };
+  await cycle(4);
+  assert.equal(reviews.length, 4);
+  fresh();
+  assert.doesNotMatch(await ask(question), /prefer (?:spacious|minimal) interfaces/);
 });
 
 test("paused review setup and a sibling memory change during gateway cooldown", async t => {

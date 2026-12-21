@@ -240,6 +240,8 @@ function picker(t) {
   return { ...ws, ui, api, panel, responses, warnings, posted };
 }
 
+const firstNote = (/** @type {any[]} */ rows) => rows.find(row => row.note);
+
 test("local picker saves, previews, cancels, edits and forgets across chats without putting a body in webview state", async (t) => {
   const { ui, panel, responses, scope, store, posted } = picker(t);
   responses.push(0, entry.text, 1, undefined);
@@ -250,7 +252,7 @@ test("local picker saves, previews, cancels, edits and forgets across chats with
   assert.equal(store.list(scope)[0].source?.line, 2);
   assert.equal(ui.pending.size, 0);
   panel.chat = { id: "other" };
-  responses.push(3, 1, "Attach");
+  responses.push(firstNote, 1, "Attach");
   await ui.open();
   const ref = ui.pending.get("other");
   assert.ok(ref);
@@ -259,12 +261,12 @@ test("local picker saves, previews, cancels, edits and forgets across chats with
   assert.equal(ui.forSend("other", ref.chip.id).text, entry.text);
   panel.chat = { id: "a" };
   assert.throws(() => ui.forSend("other", ref.chip.id));
-  responses.push(3, 3, "Revised", 1, "Save");
+  responses.push(firstNote, 3, "Revised", 1, "Save");
   await ui.open();
   assert.equal(store.list(scope)[0].text, "Revised");
   assert.equal(store.list(scope)[0].source, null);
   assert.equal(ui.pending.size, 0);
-  responses.push(3, 3, "Forget");
+  responses.push(firstNote, 3, "Forget");
   await ui.open();
   assert.deepEqual(store.list(scope), []);
 });
@@ -272,7 +274,7 @@ test("local picker saves, previews, cancels, edits and forgets across chats with
 test("Send rechecks consent, trust, policy, dirty editors, workspace, source bytes and another window's forget", async (t) => {
   const { ui, store, api, panel, responses, scope, file, env, b } = picker(t);
   const saved = store.save(scope, { ...entry, source: snapshot(scope, file, 2) });
-  responses.push(3, 1, "Attach");
+  responses.push(firstNote, 1, "Attach");
   await ui.open();
   const ref = ui.pending.get("a");
   assert.ok(ref);
@@ -337,7 +339,7 @@ test("multi-root picker requires a choice and isolates notes even when both root
   await ui.open();
   assert.equal(store.list(bScope)[0].kind, "Finding");
   assert.deepEqual(store.list(aScope), []);
-  responses.push(1, 3, 1, "Attach");
+  responses.push(1, firstNote, 1, "Attach");
   await ui.open();
   const ref = ui.pending.get("a");
   assert.ok(ref);

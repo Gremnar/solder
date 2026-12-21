@@ -707,3 +707,13 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Limits.** No live model or billing test. These checks establish the request and storage behavior only. Before release, try a capable tool-calling model and an Assist model on synthetic projects to measure proposal quality, recall relevance, formatting compliance, session carry-over cost and false consolidation.
 
 **Follow-up — recovering a decision the parent missed.** The first review prompt could only select a duplicate. The revised prompt asks Assist to select a numbered recent user sentence for a new or corrected decision, select a duplicate or explicitly do nothing. The hypothesis is that selecting the exact sentence can recover a missed decision without asking the reviewer to invent a summary. The opt-in explains this additional sharing. In the scripted gateway test the parent sent no proposal. After five completions the reviewer saved a semicolon decision, a fresh chat recalled it, a later review replaced it with tabs and the next fresh chat received only the new advice. Pre-consent, attached, credential-like and other-project text stayed out of the review. A late save after Forget was discarded. This does not measure live decision selection or the precision of the sentence filter.
+
+### SIM-049 — Separate personal preferences from project evidence (2026-12-21)
+
+**Hypothesis.** Letting a model select a screened, user-written preference can support new projects while keeping code and project discoveries local. A single shared recall limit and a scope-aware review should avoid a second background request.
+
+**Change.** In `src/prompt.js`, offer the parent a personal topic proposal only when the new message has an eligible first sentence. The host supplies the sentence verbatim. Mark eligible candidates for the same five-turn review and require a separate personal selection. Treat all recalled observations as secondary to explicit instructions and project exceptions.
+
+**Measured offline.** Scripted Tool and Assist chats carried a PowerShell preference to a fresh project while honoring a local exception and a written rule. Three total matches fit in one request. The existing project reviewer received no personal candidate before separate approval. One combined review selected a missed UI preference and a later personal-only review corrected it. Peer Forget won over late foreground and background saves. An isolated VS Code check recalled a preference in a second folder while keeping a file finding and manual note in the first.
+
+**Limits.** No live model or pricing test. Revisit the sentence filter, topic reuse and prompt length if ordinary preferences are missed, unrelated preferences travel or corrections produce duplicates.

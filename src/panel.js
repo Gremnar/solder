@@ -4844,8 +4844,7 @@ class SolderPanel {
     const visualFrame = inspection ? visual?.start(run) : undefined;
     if (message.type === "send" && !knowledge && !coordinate && !inspection && !kept.length && !picked && !route) {
       run.memory = this.knowledge.memory?.start(run, text);
-      if (run.memory) chips.push(run.memory.matches.length
-        ? "Memory matches: " + run.memory.matches.map((/** @type {any} */ f) => f.topic).join(", ") : "Memory on");
+      if (run.memory) chips.push(run.memory.label);
     }
     if (knowledge) run.note = new KnowledgeSend(this, run, message, knowledge);
     else this.attachments = [];

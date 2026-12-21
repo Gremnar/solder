@@ -115,9 +115,9 @@ exports.run = async function () {
     check("workspace note stays out of the second root", !panel.knowledge.store.list(second).length);
     check("saved only the relative source and line with a fingerprint", saved.source.file === "notes.md" && saved.source.line === 2);
     editor.selection = new vscode.Selection(0, 0, 0, 0);
-    await open(3, 2);
+    await open(4, 2);
     check("source opens on the original line without selecting its text", vscode.window.activeTextEditor?.selection.active.line === 1 && editor.selection.isEmpty);
-    await open(3, 1, "Attach");
+    await open(4, 1, "Attach");
     const [chip] = state().attachments;
     check("chip is removable and private before Send", chip.knowledge && !JSON.stringify(posted).includes(note) && !asks.length);
     const original = panel.chat;
@@ -129,7 +129,7 @@ exports.run = async function () {
     panel.chat = original;
     await panel.onMessage({ type: "removeAttachment", id: chip.id });
     check("chip remove is reversible without forgetting", !state().attachments.length && panel.knowledge.store.list(scope).length === 1);
-    await open(3, 1, "Attach");
+    await open(4, 1, "Attach");
     const handle = state().attachments[0].id;
     await panel.send({ text: "Command action" });
     await completed;
@@ -146,14 +146,14 @@ exports.run = async function () {
     const context = asks[2].at(-1).content;
     check("only the approved text goes with Send", context.includes(note) && !context.includes("notes.md") && !context.includes("plain Markdown"));
     check("no sticky attachment or path grant", !state().attachments.length && !panel.tools.attached.size);
-    await open(3, 1, "Attach");
+    await open(4, 1, "Attach");
     const changed = state().attachments[0].id;
     const bytes = fs.readFileSync(file.fsPath);
     fs.appendFileSync(file.fsPath, "changed");
     await send({ chatId: original.id, knowledge: changed, text: "Stale" });
     check("source changed after attachment cancels and clears the chip", asks.length === 3 && !state().attachments.length);
     fs.writeFileSync(file.fsPath, bytes);
-    await open(3, 1, "Attach");
+    await open(4, 1, "Attach");
     const forgotten = state().attachments[0].id;
     signal("forget", String(process.pid));
     await wait("forgotten");
@@ -186,7 +186,7 @@ exports.run = async function () {
     await open(1, "Project finding", 0, "Save");
     const [owned] = panel.knowledge.choices();
     check("listed project is distinct from workspace notes", owned.key !== first.key && panel.knowledge.store.list(owned).length === 1);
-    await open(3, 1, "Attach");
+    await open(4, 1, "Attach");
     const deleted = state().attachments[0].id;
     signal("delete", original.id);
     await wait("deleted");
@@ -194,8 +194,8 @@ exports.run = async function () {
     check("delete recovers the draft to a new chat without sending", panel.chat.id !== original.id &&
       panel.noteReceipts.get(deleted).target === panel.chat.id && asks.length === 4);
 
-    const fresh = () => {
-      panel.chat = { ...Engine.newChat(), folder: ".", titleSource: "user" };
+    const fresh = (folder = ".") => {
+      panel.chat = { ...Engine.newChat(), folder, titleSource: "user" };
       panel.useChat(panel.chat);
     };
     panel.settings = () => ({ ...settings(), model: "model-a", assistModels: [], toolModels: "", readOnly: false });
@@ -227,6 +227,7 @@ exports.run = async function () {
     check("Forget removes only automatic memory", !panel.knowledge.memory.read(scope).facts.length &&
       panel.knowledge.store.list(scope)[0]?.text === pending);
 
+    await open(3, 0, "Enable");
     const ps = path.join(root, "sync.ps1"), body = "# Sync\r\nGet-Item .\n";
     fs.writeFileSync(ps, "\uFEFF" + body);
     fresh();
@@ -234,6 +235,21 @@ exports.run = async function () {
       { content: "Checked.\nSOLDER_MEMORY|Finding|sync-command|Sync uses Get-Item.|sync.ps1", calls: [] });
     await send({ text: "Read sync.ps1 to check the sync command." });
     check("BOM and mixed EOL PowerShell read links the finding", panel.knowledge.memory.read(scope).facts[0]?.source?.file === "sync.ps1");
+    const pref = "I prefer compact interfaces.";
+    script.push({ content: "Understood.\nSOLDER_MEMORY|Personal|interface", calls: [] });
+    await send({ text: pref });
+    const both = "Which UI layout and sync command should I use?";
+    fresh();
+    await send({ text: both });
+    check("this folder recalls the preference alongside its linked finding", JSON.stringify(asks.at(-1)).includes(pref) &&
+      JSON.stringify(asks.at(-1)).includes("Sync uses Get-Item"));
+    fresh(second.folder);
+    await send({ text: both });
+    check("untouched folder gets personal memory without the file finding or notes", JSON.stringify(asks.at(-1)).includes(pref) &&
+      !JSON.stringify(asks.at(-1)).includes("Sync uses Get-Item") && !JSON.stringify(asks.at(-1)).includes(pending));
+    await open(3, 3);
+    await send({ text: both });
+    check("Pause here excludes personal memory from this folder", !JSON.stringify(asks.at(-1)).includes(pref));
     fs.writeFileSync(ps, body);
     fresh();
     await send({ text: "Which sync command applies?" });

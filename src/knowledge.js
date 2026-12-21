@@ -190,8 +190,8 @@ function validate(entry) {
   if (why) throw new KnowledgeError(why);
 }
 
-/** SQLite serializes writers across windows. Each mutation is a single guarded
- * statement. Never keep a transaction or handle open while waiting for a person. */
+/** SQLite serializes writers across windows. Manual notes use one guarded statement.
+ * Never keep a transaction or handle open while waiting for a person. */
 class Knowledge {
   /** @param {string} storage */
   constructor(storage) { this.file = path.join(storage, "knowledge.sqlite"); }

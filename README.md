@@ -269,18 +269,21 @@ A project is a folder you work in, with its own rules, skills and chats. Everyth
 
 ### Project knowledge
 
-Open **⋯ → Project knowledge…** in a trusted local workspace. Personal notes and automatic memory are separate.
+Open **⋯ → Project knowledge…** in a trusted local workspace. Pick a working folder first if more than one root applies. **Project memory** and **Personal memory** are independent and both start off. Your manual notes stay private until you attach one and press Send.
 
-#### Automatic memory (off by default)
+#### Try automatic memory
 
-1. Choose **Automatic memory… → Turn on automatic memory…**. Check the folder and gateway before enabling. A listed project has its own memory. Outside projects it follows the working folder, or the sole workspace root. In a multi-root chat, set a working folder first. Read-only mode pauses automatic memory.
-2. In an ordinary Tool or Assist chat, try “Our ledger exports use semicolons. Apply that decision to the exporter.” The model can save one new decision or file discovery as it answers, or correct an earlier one. Check **Automatic memory…** to see what it kept.
-3. Start a fresh chat in that project and ask “How should I parse ledger exports?” Look for **Memory matches** above the question. Up to three matching observations go to the coding model automatically. No attachment is needed. Current instructions and project rules still come first.
-4. Pick a memory to see its text and source status, **Correct** it or **Forget** it. Your corrections are protected from automatic changes. A finding needs a saved text file the model read. Changes anywhere in the file, a missing file or unsaved edits in this window keep it out of recall. Check the file before refreshing a link.
-5. Optionally choose **Set up unbilled Assist review…**. Confirm a listed Assist model only if you know it is unbilled. Every five eligible completions, Solder can send that model **up to five short sentences from your new messages in this project or folder** and six automatic memories. It considers only a decision-like first sentence (up to 240 characters) from a short, single-line message. It excludes attachments, personal notes, model replies and tool output. Keep sensitive details out.
-6. For example, if the main model missed “Our ledger exports use semicolons.” the reviewer can save that sentence verbatim. A later “Our ledger exports now use tabs.” can replace the old decision. A review can also remove one duplicate or leave everything alone. Unreviewed sentences are held in this window only for the current batch. A skipped review does not retry. There is no paid fallback. Learning and recall work without review.
+1. Choose **Project memory… → Turn on project memory…** to remember decisions and file discoveries in this project. Outside a listed project, this follows the working folder or sole workspace root. Leave personal memory off to keep everything here.
+2. To carry preferences across projects, choose **Personal memory… → Turn on personal memory…**. Check the gateway. This applies to trusted local projects and folders in this VS Code profile, including new ones. Try “Across my work I use Windows PowerShell 5.1. Can you check this script?” in a regular Tool or Assist chat.
+3. Open **Personal memory…** to see whether the model saved the preference. In a new project, ask “Which PowerShell version should I target?” Up to three matching observations in total go to your gateway. The chat chip shows the topics and their scope.
+4. Back in the first project, try “This utility uses PowerShell 7.4.” A project decision takes precedence there. Written instructions always come first. Put About Me preferences you want in every chat in **Settings → Rules → Your rules**.
+5. Select a memory to **Correct** or **Forget** it. Corrections are protected. **Pause personal memory here** excludes this project or working folder. Turning either level off keeps the entries. A changed, missing or unsaved source hides its finding until reviewed.
 
-**Limits and sharing.** Local word matching can miss paraphrases. Models can miss or misstate facts. The limit is 40 memories of 320 characters each. Forget one to make space. Solder stores them unencrypted in your profile. Keep private details out. Matching topics and text go to your configured endpoint and count toward chat context. Changing endpoints pauses sharing. Turning memory off keeps the entries. Forget cannot retract requests, topic labels or quoted chat history, or prevent a future question teaching the same fact again. No chat archive is scanned. Attachments, selections, slash commands, Resume and chats containing a sent personal note skip automatic memory.
+The model can propose one save as it answers. Personal saves use your first sentence verbatim. Solder screens for clear, reusable preferences and environment constraints. Ambiguous choices can stay local or be skipped. No existing note, project fact or chat archive becomes personal memory.
+
+**Optional review.** At either level choose **Set up unbilled Assist review…** only if you know the listed model is unbilled. Every five eligible turns in a folder, one review can send up to five recent user sentences and six memories to recover, correct or consolidate. Enable it separately at each level. The same model can review both together. Different choices run project review only. There is no paid fallback. Learning and recall work without review.
+
+**Limits and sharing.** Matching and privacy filters can miss things. Keep sensitive details out. Solder stores up to 40 entries per level as plain text. Relevant topics and text go to the enabled gateway and count toward context. Changing gateways or using read-only mode pauses sharing. Forget cannot retract earlier requests, topic chips or quoted replies, or prevent learning the same fact again. Attachments, selections, slash commands, Resume and chats containing a sent manual note skip automatic memory.
 
 #### Personal notes
 

@@ -684,6 +684,7 @@
       skills: section("", skillsHtml(s)),
       rules: section("",
         label("Your rules", "rules", saved("rules")) + `<textarea class="field area" id="sf-rules" data-field="rules" rows="4" placeholder="We target Python 3.10 and Node 18.&#10;Never edit files under generated/.">${escape(s.rules)}</textarea>` +
+        `<div class="hint">Write About Me preferences here to apply them in every chat. Your rules take priority over learned preferences in Project knowledge.</div>` +
         (s.orgRules ? `<div class="field-label"><span>Added by your organization</span></div><div class="org-rules">${escape(s.orgRules)}</div>` : "") +
         label("Instruction files", "instructionFiles", saved("instructionFiles")) + `<input class="field" id="sf-instructionFiles" data-field="instructionFiles" spellcheck="false" value="${escape(s.instructionFiles)}">` +
         `<div class="hint">The names Solder looks for, separated by commas, such as AGENTS.md, CLAUDE.md.</div>` +
