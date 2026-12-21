@@ -46,7 +46,7 @@ Links and junctions are resolved before workspace checks, and network paths (`\\
   - Remembered commands are keyed by normalized command and resolved working folder within that chat until the window reloads, Workspace Trust/Read-Only/policy changes, or you select **Forget**.
   - Declining a command declines only that command and returns your optional reason to the model; it does not block later adjusted commands.
   - Commands inherit your environment and return up to 24,000 characters of output (bounded at 2 MiB in memory) to the model—avoid printing secrets.
-  - **Stop** or timeout terminates the command's process tree, but cannot undo side effects already made on disk or over the network.
+  - **Stop** or timeout requests termination of the command's process tree, though detached background processes may outlive the shell and side effects already made on disk or over the network cannot be undone.
 - **Optional Node.js tests (`run_tests`).** Off by default until you set `solder.nodeTestRunner` to a trusted Node.js 24+ executable outside your projects. Runs named saved test files with per-invocation approval (or optional in-chat repeats until reload or **Forget**). Node's permission model helps catch accidental writes or subprocesses in trusted code, but is not a sandbox for hostile code. Failed or incomplete runs can send up to 4,800 characters of output to the model.
 
 ## Docs, embeddings, and projects

@@ -174,7 +174,7 @@ Try asking **“Reproduce the invoice bug with `python verify.py`, fix the calcu
 
 On Windows, Solder runs commands via PowerShell (preferring `pwsh.exe` if on `PATH`, else `powershell.exe`), preserving your real environment variables (`PATH`, `HTTP_PROXY`, `VIRTUAL_ENV`, etc.) and supporting pipelines, redirects, `.cmd`/`.bat` shims, and CLI tools. See the [command reference](docs/REFERENCE.md#project-commands) for details.
 
-**Only approve code you trust.** Commands run with your account's permissions. They can change files outside the working folder, contact other systems, and print private information that reaches the model. **Stop** terminates the process tree. Review and Undo cover Solder's own edits; they cannot undo a command's side effects. See [Security](SECURITY.md) and [organization policy](docs/POLICY.md).
+**Only approve code you trust.** Commands run with your account's permissions. They can change files outside the working folder, contact other systems, and print private information that reaches the model. **Stop** or timeout requests termination of the command's process tree, though detached background processes may outlive the shell. Review and Undo cover Solder's own edits; they cannot undo a command's side effects. See [Security](SECURITY.md) and [organization policy](docs/POLICY.md).
 
 **Upgrading from 0.8.0 or 0.8.1.** The **Solder › Enable Run** setting (`solder.enableRun`) is retired and ignored at every scope. To keep commands off, stay in read-only mode or have your administrator set `AllowRun` to `0`.
 

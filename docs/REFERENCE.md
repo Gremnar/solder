@@ -75,7 +75,7 @@ Solder runs approved workspace commands in the chat's working folder (or a subdi
 
 - **Shell & environment.** On Windows, Solder runs commands via PowerShell (preferring `pwsh.exe` on `PATH`, falling back to `powershell.exe`) with UTF-8 output and accurate exit-code propagation for both native executables and PowerShell cmdlets/errors. Your real environment variables (`PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `VIRTUAL_ENV`, etc.) are preserved, and `.cmd`/`.bat` shims, pipelines, redirects, globs, and chained commands all work.
 - **Permissions.** Every `run` command can be remembered per chat by normalized `(command, resolved cwd)` until window reload, policy/trust/mode change, or **Forget**. Declining a card declines only that command and passes your optional reason back to the model; remaining calls in the same reply are skipped cleanly.
-- **Switching chats & concurrency.** You can switch chats after clicking **Run**. Commands in separate folders run concurrently while overlapping edits and commands in the same folder serialize cleanly. Use **Stop** to terminate the command's process tree.
+- **Switching chats & concurrency.** You can switch chats after clicking **Run**. Commands in separate folders run concurrently while overlapping edits and commands in the same folder serialize cleanly. **Stop** or timeout requests termination of the command's process tree, though detached background processes may outlive the shell.
 - **Limits & results.** Default timeout is 120 seconds (clamped to 5–600s) and raw output capture is bounded at 2 MiB in memory. Solder returns up to 24,000 characters to the model, preserving the start, first recognizable failure line (on non-zero exit), and tail when truncated.
 
 ## Delegated work

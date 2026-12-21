@@ -106,7 +106,7 @@ Off: trims earlier tool results aggressively and defaults auto-compact to 100,00
       <string id="MaxRounds">Max rounds</string>
       <string id="MaxRounds_Help">The most steps with tool calls for one message (1 to 100).</string>
       <string id="AssistMaxRounds">Assist max rounds</string>
-      <string id="AssistMaxRounds_Help">The most steps with tool calls for one message when the chat's model is an Assist model (1 to 200). Absent: 60. Higher than Max rounds by default, as an Assist model's tokens aren't billed.</string>
+      <string id="AssistMaxRounds_Help">The most steps with tool calls for one message when the chat's model is an Assist model (1 to 200). Absent: 60.</string>
       <string id="AssistCarryTokens">Assist carry-over tokens</string>
       <string id="AssistCarryTokens_Help">How much of a conversation is carried over to an Assist model in one request, in tokens at about four characters each (20,000 to 900,000). It applies when a chat switches to an Assist model, when the gateway's session has ended, and on every request if the gateway keeps no session. Absent: 200,000. Keep it well inside what your Assist models can hold, and inside the largest request your gateway accepts.</string>
       <string id="StorageLimitGB">Storage limit (GB)</string>
