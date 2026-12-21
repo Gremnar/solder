@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1 (2026-12-21)
+
+- **Mapped network drives & UNC workspaces in `run`.** Fixed `run` working-directory validation so workspaces opened on Windows mapped network drives (such as `U:\...`) and direct UNC paths (`\\server\share\...`) work as expected. Mapped-drive workspaces launch commands with the mapped drive letter rather than the resolved UNC path so `.cmd`/`.bat` shims (`npm`, `yarn`, `tsc`, etc.) run cleanly, while external network paths and network-pointing symlinks or junctions are still rejected before touching the filesystem.
+
 ## 0.11.0 (2026-12-20)
 
 A developer-first simplification built on `v0.9.3`'s reliability, speed, and prompt-cache foundation.
