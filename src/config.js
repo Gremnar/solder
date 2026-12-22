@@ -22,6 +22,15 @@ function readOnly() {
   return typeof value === "number" ? value !== 0 : value !== false;
 }
 
+/** Only an explicit user value or enforced policy can open the master switch.
+ * Even a workspace override or a changed contribution default cannot opt in. */
+function automaticMemory() {
+  if (policy.error) return false;
+  const settings = config();
+  return policy.locked("automaticMemory") ? settings.get("automaticMemory", 0) === 1
+    : settings.inspect("automaticMemory")?.globalValue === true;
+}
+
 /** Whether Solder shows a VS Code notification when a reply finishes, fails, or needs approval while you're away. */
 function notifyWhenAway() {
   const value = config().get("notifyWhenAway", true);
@@ -73,4 +82,4 @@ function isConfigured(name) {
   return !!(inspected && (inspected.globalValue !== undefined || inspected.workspaceValue !== undefined || inspected.workspaceFolderValue !== undefined));
 }
 
-module.exports = { config, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, embeddingAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD };
+module.exports = { config, policy, readOnly, automaticMemory, notifyWhenAway, autoPreview, allowChanges, modelAllowed, embeddingAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD };

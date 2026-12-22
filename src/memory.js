@@ -220,6 +220,7 @@ class ProjectMemory {
     this.ui = ui;
     this.panel = ui.panel;
     this.search = new MemorySearch(ui);
+    this.control = new AbortController();
     /** @type {AbortController|undefined} */
     this.pending = undefined;
     // Per window, not chat history or SQLite. Forget, corrections and consent
@@ -228,6 +229,18 @@ class ProjectMemory {
     this.recent = new Map();
     /** A new connection cannot vouch for an old held session. @type {WeakMap<object,string>} */
     this.connections = new WeakMap();
+  }
+
+  get enabled() { return this.panel.settings?.().automaticMemory === true; }
+
+  // A fresh activation cannot resume earlier work, even with the same
+  // user grants, client, model, chat, rows and Assist session.
+  reset() {
+    this.cancel();
+    this.recent.clear();
+    this.connections = new WeakMap();
+    this.control.abort();
+    this.control = new AbortController();
   }
 
   /** @param {{key:string}} scope @param {import("node:sqlite").DatabaseSync} [db] @param {string} [endpoint] @returns {State} */
@@ -279,6 +292,7 @@ class ProjectMemory {
 
   /** @param {Scope} scope */
   status(scope, personal = false) {
+    if (!this.enabled) return "Automatic memory is off · Settings → Rules. Open to inspect or forget saved entries.";
     try {
       const state = this.read(personal ? PROFILE : scope);
       const mode = !state.endpoint ? "Off" : personal && this.read(scope).exclude ? "Paused here" : this.panel.settings().readOnly ? "Paused (read-only)"
@@ -292,8 +306,9 @@ class ProjectMemory {
     const target = personal ? PROFILE : scope;
     const title = personal ? "Personal memory · This VS Code profile" : "Project memory · " + scope.root;
     const win = this.ui.api.window, p = this.panel;
+    const { enabled, control } = this;
     const current = () => {
-      if (p.syncChat() === "gone" || !this.ui.choices(p.chat, true).some(s => s.binding === scope.binding))
+      if (control.signal.aborted || enabled !== this.enabled || p.syncChat() === "gone" || !this.ui.choices(p.chat, true).some(s => s.binding === scope.binding))
         throw new KnowledgeError(CHANGED);
     };
     current();
@@ -301,7 +316,7 @@ class ProjectMemory {
     const local = personal ? this.read(scope) : state;
     const on = !!state.endpoint;
     const canSetup = () => {
-      try { return on && !p.settings().readOnly && this.route(p.chat).endpoint === state.endpoint; }
+      try { return enabled && on && !p.settings().readOnly && this.route(p.chat).endpoint === state.endpoint; }
       catch { return false; } // Keep Off, inspect and Forget available.
     };
     const pausedByProject = personal && !local.exclude && local.reviewModel && local.reviewModel !== state.reviewModel &&
@@ -312,15 +327,17 @@ class ProjectMemory {
     const approved = !!state.meaning && embedding?.grant === state.meaning;
     let probes = 32;
     const row = await win.showQuickPick([
-      { label: (on ? "Turn off " : "Turn on ") + (personal ? "personal memory" : "project memory") + (on ? "" : "…"), action: "toggle",
+      ...(!enabled ? [{ label: "Automatic memory is off · Open Settings → Rules…", action: "settings",
+        detail: "Saved entries and approvals are kept. You can still inspect, forget or revoke approvals here." }] : []),
+      ...(enabled || on ? [{ label: (on ? "Turn off " : "Turn on ") + (personal ? "personal memory" : "project memory") + (on ? "" : "…"), action: "toggle",
         detail: on ? "Keep entries. Stop learning, recall and review at this level." :
-          personal ? "Use preferences across trusted projects and folders in this profile." : "Share relevant memories with this folder's coding model." },
+          personal ? "Use preferences across trusted projects and folders in this profile." : "Share relevant memories with this folder's coding model." }] : []),
       ...(state.reviewModel || canSetup() ? [{ label: state.reviewModel ? "Turn off Assist review" : "Set up unbilled Assist review…", action: "review",
         detail: state.reviewModel ? "Confirmed model · " + state.reviewModel +
           (pausedByProject ? " · Paused here because project review uses " + local.reviewModel : "") :
           "Optional review of recent user decisions and memories every five turns" }] : []),
       { label: "How automatic memory works", action: "help" },
-      ...(personal && on ? [{ label: local.exclude ? "Allow personal memory here" : "Pause personal memory here",
+      ...(personal && on && (enabled || !local.exclude) ? [{ label: local.exclude ? "Allow personal memory here" : "Pause personal memory here",
         action: "pause", detail: scope.root }] : []),
       ...(setup || state.meaning ? [{ action: "meaning", label: state.meaning ? "Turn off meaning search" : "Set up meaning search…",
         detail: approved ? embedding?.model + " · Up to 32 new or changed entries per question. Turn off and on to rebuild." :
@@ -334,9 +351,10 @@ class ProjectMemory {
           detail: (personal ? "Personal preference" : fact.kind) + (fact.pinned ? " · edited by you" : "") +
             " · " + new Date(fact.updated).toLocaleDateString() + (fact.source ? " · " + status + " · " + fact.source.file : "") };
       }),
-    ], { title, placeHolder: "Search memories to inspect, correct or forget (" + state.facts.length + ")", matchOnDetail: true });
+    ], { title, placeHolder: "Search memories to inspect, " + (enabled ? "correct " : "") + "or forget (" + state.facts.length + ")", matchOnDetail: true });
     if (!row) return;
     current();
+    if (!("fact" in row) && row.action === "settings") return p.settingsScreen.open("rules");
     if (!("fact" in row) && row.action === "pause") {
       local.exclude = !local.exclude;
       local.grant = crypto.randomUUID();
@@ -357,7 +375,7 @@ class ProjectMemory {
       const details = [title, fact.text, new Date(fact.updated).toLocaleString()];
       if (fact.source) details.push(fact.source.file + ":" + fact.source.line + " · " + freshness(scope, fact.source, this.ui.dirty()));
       const action = await win.showInformationMessage(fact.topic, { modal: true, detail: details.join("\n\n") },
-        "Correct", ...(fact.source ? ["Open source"] : []), "Forget");
+        ...(enabled ? ["Correct"] : []), ...(fact.source ? ["Open source"] : []), "Forget");
       current();
       if (action === "Open source" && fact.source) {
         const source = fact.source;
@@ -366,7 +384,7 @@ class ProjectMemory {
         return void await win.showTextDocument(this.ui.api.Uri.file(path.join(scope.folder, source.file)),
           { selection: new this.ui.api.Range(line, 0, line, 0) });
       }
-      if (action === "Correct") {
+      if (enabled && action === "Correct") {
         const text = await win.showInputBox({ value: fact.text, title: "Correct " + fact.topic,
           prompt: title + " · Protected from automatic changes. Keep private details out.",
           validateInput: value => issue(value) || (personal && /[\\/]/.test(value) ? "Keep local paths out of personal memory." : null) });
@@ -400,6 +418,7 @@ class ProjectMemory {
             (personal ? " across trusted projects and folders in this profile" : " here") +
             " and up to 32 missing or changed memory texts total per question as the index builds over multiple turns. Each batch can cost tokens. Both levels may share one request if separately enabled. No manual notes, attachments or history.\n\nEmbeddings can cost tokens even with an unbilled Assist model. They share the docs budget. Local gateways normally bypass it. Vectors stay local. Turn off to clear them and keep keyword matching." },
           "Enable meaning") !== "Enable meaning") return;
+        current();
         if (!canSetup() || this.search.config(state.endpoint)?.grant !== embedding.grant ||
             (personal && this.read(scope).rev !== local.rev)) throw new KnowledgeError(CHANGED);
         state.meaning = embedding.grant;
@@ -409,6 +428,7 @@ class ProjectMemory {
       state.reviewModel = "";
     } else {
       const { endpoint, origin } = this.route(p.chat);
+      if (!enabled) throw new KnowledgeError(CHANGED);
       if (!on) {
         const answer = await win.showWarningMessage(personal ? "Enable personal memory across projects?" : "Enable project memory here?", { modal: true,
           detail: (personal ? "In this VS Code profile, the coding model can automatically save or correct a preference using your first sentence verbatim. An explicit cross-project reversal can remove a preference. Relevant preferences travel to other trusted local projects and folders, including new ones. You can pause sharing in individual folders." :
@@ -422,7 +442,9 @@ class ProjectMemory {
         const ids = this.candidates();
         if (!ids.length) throw new KnowledgeError("No listed Assist model available. Check Settings and refresh the model list.");
         const id = await win.showQuickPick(ids, { title: "Choose an unbilled Assist model at " + origin });
-        if (!id || await win.showWarningMessage("Confirm this model is unbilled", { modal: true,
+        if (!id) return;
+        current();
+        if (await win.showWarningMessage("Confirm this model is unbilled", { modal: true,
           detail: title + "\n\nEvery five eligible turns per folder, " + id + " at " + origin +
             " can receive up to five new first sentences (240 characters each) and six memories. " +
             (personal ? "Review covers personal preferences across trusted projects and folders. " : "Review covers decisions and findings here. ") +
@@ -442,7 +464,7 @@ class ProjectMemory {
   /** @param {number} index */
   async inspect(index) {
     const p = this.panel;
-    if (!Number.isInteger(index) || p.syncChat() === "gone") return;
+    if (!this.enabled || !Number.isInteger(index) || p.syncChat() === "gone") return;
     const receipt = p.chat.messages[index]?.meta?.recall;
     if (!receipt || !Array.isArray(receipt.matches)) return;
     const details = [receipt.mode, receipt.change].filter(Boolean);
@@ -469,6 +491,7 @@ class ProjectMemory {
   /** @param {any} run @param {string} question */
   start(run, question) {
     try {
+      if (!this.enabled) return;
       if (/\b(?:do not|don['’]t|never)\s+(?:use|recall|access|consult|search)\s+(?:(?:any|my|your|the|saved|automatic)\s+)*memor(?:y|ies)\b/i.test(question) ||
           !fs.existsSync(this.ui.store.file) || run.readOnly || this.panel.settings().readOnly ||
           run.chat.messages.some((/** @type {any} */ m) => m.meta?.personalNote)) return;
@@ -618,6 +641,7 @@ class MemoryTurn {
    * @param {boolean} project @param {State} [profile] */
   constructor(owner, run, scope, state, recipient, question, project = true, profile) {
     this.owner = owner;
+    this.control = owner.control.signal;
     this.run = run;
     this.scope = scope;
     this.state = state;
@@ -697,6 +721,7 @@ class MemoryTurn {
     // Link only what the parent actually read, including a check against a
     // stale editor buffer. Never fingerprint a later version at answer time.
     run.tools.observeRead = (/** @type {string} */ full, /** @type {string} */ shown, /** @type {number} */ start, /** @type {string} */ text, /** @type {string} */ output) => {
+      if (this.control.aborted) return;
       this.sources.delete(shown);
       this.outputs.delete(shown);
       if (this.stale?.shown === shown) this.stale = undefined;
@@ -727,6 +752,7 @@ class MemoryTurn {
 
   /** @param {AbortSignal} signal */
   async recall(signal) {
+    if (this.control.aborted || !this.owner.enabled) return;
     const { profile, owner, state, question, project } = this;
     let mode = "Keywords";
     let scores;
@@ -744,7 +770,7 @@ class MemoryTurn {
           if (!facts.length) mode += " · nothing to index";
           else {
             const entries = facts.map(f => ({ scope: this.isPersonal(f) ? PROFILE.key : this.scope.key, fact: f }));
-            const result = await owner.search.match(question, entries, config, signal, (batch, db) =>
+            const result = await owner.search.match(question, entries, config, AbortSignal.any([signal, this.control]), (batch, db) =>
               db ? !!this.check(db, batch) :
                 this.current(false, batch) && owner.panel.store.currentOnDisk(this.run.id) && owner.search.config(endpoint)?.grant === config.grant,
               this.checkSources());
@@ -763,6 +789,7 @@ class MemoryTurn {
     try {
       if (!signal.aborted && this.current()) this.rank(scores);
     } catch { this.matches = []; }
+    if (this.control.aborted || !this.owner.enabled) return;
     // Resolve exact versions on demand. No question, excerpt or vector in the receipt.
     const matches = this.matches.map(f => ({ personal: this.isPersonal(f), version: f.rev, reason: this.reasons.get(f) }));
     this.receipt = { binding: this.scope.binding, route: digest(this.recipient), grants: this.grants(), mode, matches, change: "", saved: /** @type {typeof matches[number]|undefined} */ (undefined) };
@@ -846,6 +873,7 @@ class MemoryTurn {
 
   /** @param {import("node:sqlite").DatabaseSync} db @param {Fact[]} used */
   check(db, used) {
+    if (this.control.aborted) throw new KnowledgeError(CHANGED);
     const { scope, state, profile } = this;
     const local = rows.head(db, scope.key);
     const personal = profile && rows.head(db, PROFILE.key);
@@ -863,8 +891,10 @@ class MemoryTurn {
   current(review = false, extra = []) {
     try {
       const p = this.owner.panel, chat = this.run.chat;
+      const settings = p.settings();
+      if (this.control.aborted || settings.automaticMemory !== true || settings.readOnly) return false;
       if (this.meaning && this.owner.search.config(this.project ? this.state.endpoint : this.profile?.endpoint || "")?.grant !== this.meaning) return false;
-      if (this.steered() || p.settings().readOnly || this.client !== p.client() || this.owner.route(chat).recipient !== this.recipient ||
+      if (this.steered() || this.client !== p.client() || this.owner.route(chat).recipient !== this.recipient ||
           p.store.removed.has(chat.id) || p.store.changedElsewhere(chat.id) || (review && !p.store.currentOnDisk(chat.id)) ||
           !this.owner.ui.choices(chat, true).some(s => s.binding === this.scope.binding)) return false;
       const used = [...(review ? this.reviewing || [] : []), ...extra];
@@ -935,6 +965,7 @@ class MemoryTurn {
 
   // Upper bound for the private portion of the Tool request before choosing a cut.
   estimateChars() {
+    if (this.control.aborted) return 0;
     const facts = [...new Set([...this.matches, ...(this.stale ? [this.stale.fact] : []), ...this.requested])];
     return this.render(facts).length + TEXTS.memory.length + (this.learning ? JSON.stringify(MEMORY_TOOLS).length : 0)
       + (this.response ? JSON.stringify(this.response).length : 0);
@@ -958,6 +989,7 @@ class MemoryTurn {
   // Re-evaluate each visible row on every step. An edit to one source
   // must not disable operations or remove unrelated decisions.
   view() {
+    if (this.control.aborted) return null;
     const pool = [...new Set([...this.matches, ...(this.stale ? [this.stale.fact] : []), ...this.requested])];
     const current = pool.filter(f => this.verified(f));
     if (this.current(false, current)) return current;
@@ -1024,12 +1056,10 @@ class MemoryTurn {
     } };
   }
 
-  stream() { return protocol.stream(); }
-
   /** @param {any} reply @param {boolean} offered @param {boolean} native */
   extract(reply, offered, native) {
     this.continued = true;
-    const clean = protocol.extract(reply, offered && !!this.learning, native);
+    const clean = protocol.extract(reply, offered && !this.control.aborted && !!this.learning, native);
     this.interrupted = /^(?:length|max_tokens|max_output_tokens|truncated)$/i.test(reply.finishReason);
     if (this.interrupted && clean !== reply) this.status = MEMORY.invalid;
     this.proposal = clean.proposal;
@@ -1191,7 +1221,7 @@ class MemoryTurn {
   }
 
   finish(interruption = "") {
-    if (!this.receipt || this.optOut || this.finished) return;
+    if (!this.receipt || this.optOut || this.finished || this.control.aborted) return;
     this.finished = true;
     const proposed = this.proposal !== undefined || this.edit || this.status;
     if (!interruption && this.steered()) interruption = "message changed";

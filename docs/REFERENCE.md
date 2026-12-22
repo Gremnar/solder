@@ -134,7 +134,11 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 
 #### Automatic memory
 
-Open **⋯ → Project knowledge…** in a trusted local workspace. Both switches start off. Choose a working folder in an unfocused multi-root chat.
+Turn on **Settings → Rules → Automatic memory**. This application setting (`solder.automaticMemory`) defaults to off, including on upgrade. A workspace cannot enable it. Windows policy `AutomaticMemory` can lock the switch on or off. Turning it on resumes existing approvals, including any optional meaning search or Assist review. It grants no new access.
+
+Open **⋯ → Project knowledge…** in a trusted local workspace to approve each level separately. Both levels start off. Choose a working folder in an unfocused multi-root chat.
+
+Turning the master off stops automatic recall, model lookups, learning, memory embeddings and review. It hides Memory chips, discards pending changes and review candidates, and pauses the five-turn count. It keeps saved entries and approvals. You can still inspect or forget entries and revoke approvals. Reopen any picker after switching. Requests already sent cannot be withdrawn. Existing chat text, manual notes, written rules and Docs search are independent.
 
 | Control | Where it applies | What can be saved |
 |---|---|---|
@@ -227,4 +231,4 @@ Models and word matching may miss decisions or misjudge relevance. Keep sensitiv
 
 - Administrators enforce settings under `HKLM\SOFTWARE\Policies\Gremnar\Solder` (computer policy wins) or `HKCU\SOFTWARE\Policies\Gremnar\Solder` using the ADMX/ADML templates shipped with releases.
 - Enforced values appear locked in Settings ("Set by your organization"). If policy cannot be read, Solder fails closed and refuses to connect.
-- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `AllowTestRuns`, `AllowRun`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.
+- Keys include `Endpoint`, `Model`, `ModelFilter`, `AssistModels`, `ToolModels`, `AssistSessionBlock`, `ModelNames`, `Effort`, `ReadOnly`, `AutomaticMemory`, `AllowTestRuns`, `AllowRun`, `NotifyWhenAway`, `AutoPreview`, `PromptCaching`, `CompactAtTokens`, `MaxRounds`, `AssistMaxRounds`, `AssistCarryTokens`, `DocsFolders`, `AllowUserDocsFolders`, `DocsSearch`, `EmbeddingModel`, `EmbeddingsCache`, `EmbedDailyBudget`, `EmbedTokensPerMinute`, `SkillsFolders`, `AllowUserSkills`, `Rules`, `OrgRules`, `InstructionFiles`, `StorageLimitGB`, `ScratchFolder`, and `FeedbackAddress`.

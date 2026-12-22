@@ -747,3 +747,13 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Measured offline.** On loopback Tool, stateless Assist and held Assist, a quoted option previously replaced an explicit read with a placeholder. All three now return the full row. A steer previously appeared zero times in the next request and now appears once. Both kiosk restrictions stayed out of personal memory. A peer correction returned a terminal conflict and won over the stale write. The isolated editor check retained a vanished finding on a routine read and removed it after an explicit withdrawal and fresh read.
 
 **Limits.** Scripts verify requests and resulting state, with no live model evaluation. A quoted phrase can occur again in the authoritative row. Check real model behavior and request costs before release.
+
+### SIM-053 — Pause automatic memory across both chat lanes (2026-12-22)
+
+**Hypothesis.** Checking one application switch before opening a memory turn and again before dispatch and save should let users pause learning and recall without erasing prior approvals. A held session that saw a memory must lose that authority across a pause.
+
+**Change.** Invalidate pending turns, review candidates and held memory sessions on switch changes. Keep all automatic memory tools and prompts out of disabled requests. Strip unsolicited native memory calls and reserved final control lines before storing model replies.
+
+**Measured offline.** A scripted gateway could previously put an unoffered memory command in history on both lanes. Across 60 loopback requests split evenly between Tool, stateless Assist and held Assist, no such command survived or triggered an extra call. A fenced example and the typed question survived. With two approved entries, default-off sent zero, enabling sent both, a matching held session repeated neither and an off/on cycle supplied both afresh. A staged write did not survive the cycle.
+
+**Limits.** No live model run. Recheck if session handling, reply framing or policy refresh changes.

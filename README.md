@@ -273,6 +273,8 @@ Open **⋯ → Project knowledge…** in a trusted local workspace. Pick a worki
 
 #### Try automatic memory
 
+Turn on **Settings → Rules → Automatic memory**, then reopen **⋯ → Project knowledge…**. The master switch starts off, even after an upgrade with saved entries. Turning it on resumes any previous approvals. Turning it off pauses both levels, including meaning search and Assist review. You can still inspect or forget entries and revoke approvals. Your organization can [manage the switch](docs/POLICY.md) without granting access to either level.
+
 1. Choose **Project memory… → Turn on project memory…** to remember decisions and file discoveries in this project. Outside a listed project, this follows the working folder or sole workspace root. Leave personal memory off to keep everything here.
 2. To carry preferences across projects, choose **Personal memory… → Turn on personal memory…**. Check the gateway. This applies to trusted local projects and folders in this VS Code profile, including new ones. Try “Across my work I use Windows PowerShell 5.1. Can you check this script?” in a regular Tool or Assist chat.
 3. Open **Personal memory…** to see whether the model saved the preference. In a new project, ask “Which PowerShell version should I target?” Up to three matching observations in total go to your gateway. Select the **Memory** chip under your question to inspect each match, its scope and why it matched.

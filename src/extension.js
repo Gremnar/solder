@@ -117,7 +117,7 @@ async function activate(context) {
     vscode.commands.registerCommand("solder.feedback", async () => {
       // Your own email app, through the system: Solder itself sends nothing. Versions only, nothing from your chats.
       // To your organisation's own address when its policy sets one (read afresh, so a new one applies at once).
-      await policy.refresh().catch(() => false);
+      if (await policy.refresh().catch(() => false)) panel.memoryChanged();
       const where = policy.feedbackTo(FEEDBACK_TO);
       if ("problem" in where) { vscode.window.showWarningMessage(`Solder: ${where.problem}`); return; }
       const version = context.extension?.packageJSON?.version ?? "";

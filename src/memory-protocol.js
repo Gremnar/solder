@@ -15,11 +15,22 @@ function visible(text) {
   return tail && MARK.startsWith(tail) ? text.slice(0, -tail.length).trimEnd() : text;
 }
 
+// A gateway can return an operation even when none was offered. Only a
+// final reserved line is control here. Leave ordinary prose and code alone.
+/** @param {string} text */
+function withoutControl(text) {
+  const at = text.lastIndexOf(MARK);
+  if (at < 0 || (at && text[at - 1] !== "\n")) return text;
+  const line = text.slice(at + MARK.length).trimEnd();
+  return /^[ \t]*\{[^\n]*$/.test(line) ? text.slice(0, at).trimEnd() : text;
+}
+
 /** Hold just a possible marker across streaming chunk boundaries. */
 function stream() {
   let pending = "", hidden = false;
   return (/** @type {string} */ chunk) => {
     if (hidden) return "";
+    if (!pending && !chunk.includes("S") && !chunk.endsWith("\n")) return chunk;
     const text = pending + chunk;
     if (text.includes(MARK)) { hidden = true; return visible(text); }
     let n = Math.min(text.length, MARK.length - 1);
@@ -37,9 +48,14 @@ function extract(reply, offered, nativeAllowed) {
   const native = calls.some((/** @type {any} */ c) => MEMORY_TOOLS.some(t => t.function.name === c.name));
   const at = raw.indexOf(MARK);
   if (!native && at < 0) return reply;
+  if (!offered) {
+    const content = withoutControl(raw);
+    if (!native && content === raw) return reply;
+    return { ...reply, content, calls: [], unoffered: true };
+  }
   const content = visible(raw);
   const clean = { ...reply, content, calls: native ? [] : calls };
-  if (!offered || !/^(?:stop|end_turn|stop_sequence|eos_token|eos|completed|complete|end_of_sequence|tool_calls?|function_call|tool_use)$/i.test(reply.finishReason || "stop")) return clean;
+  if (!/^(?:stop|end_turn|stop_sequence|eos_token|eos|completed|complete|end_of_sequence|tool_calls?|function_call|tool_use)$/i.test(reply.finishReason || "stop")) return clean;
   const single = native && nativeAllowed && calls.length === 1 && at < 0;
   if (!native && calls.length) return clean;
   let operation;
@@ -78,4 +94,4 @@ function exchange(messages, call, result) {
   { role: "tool", tool_call_id: id, content: result });
 }
 
-module.exports = { extract, stream, visible, exchange };
+module.exports = { extract, stream, visible, withoutControl, exchange };

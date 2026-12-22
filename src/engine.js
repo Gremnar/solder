@@ -905,7 +905,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (parsed.calls.length) assistant.tool_calls = assistCalls(chat, parsed.calls);
     chat.messages.push(assistant);
     const note = holdSession(chat, model, plan, reply, sessionId);
-    if (key && chat.assist?.fields) {
+    if (reply.unoffered) chat.assist = { lost: true, why: "memory", since: Date.now() };
+    else if (key && chat.assist?.fields) {
       const replaced = plan.session && sessionId(plan.session.fields) !== sessionId(chat.assist.fields);
       chat.assist.memory = replaced || memory?.proposal !== undefined || memory?.operated ? "retired" : key;
     }
@@ -1688,7 +1689,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let heldBack = "";
       let recentTail = "";
       let cutFound = false;
-      const visible = memory?.stream();
+      const visible = side ? undefined : memoryProtocol.stream();
       try {
         const reply = await this.client.reply({ ...request, ...(side ? { sideRequest: true } : this.host.inspectChanges ? { visualTurn: true } : {}), onText: (/** @type {string} */ text) => {
           if (visible) text = visible(text);
@@ -1738,14 +1739,19 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const why = status === 429 ? "rate-limit" : status === 503 ? "busy" : `HTTP ${status}`;
           this.emit({ type: "retrying", chat: chat.id, why, waitMs });
         } });
+        const clean = side ? reply : memory ? memory.extract(reply, !!suffix, !request.assist) : memoryProtocol.extract(reply, false, false);
+        if (clean.unoffered && !clean.content.trim()) {
+          if (request.assist) chat.assist = { lost: true, why: "memory", since: Date.now() };
+          throw Object.assign(new Error("The model requested unavailable memory. Solder skipped the request."), { usage: reply.usage, credits: reply.credits });
+        }
         reconcileUsage(reply.usage);
-        return memory ? memory.extract(reply, !!suffix, !request.assist) : reply;
+        return clean;
       } catch (error) {
         const e = /** @type {any} */ (error);
         reconcileUsage(e.usage);
         if (e.usage) this._spend(chat, e.usage, e.credits, !!request.assist, !!side); // an empty reply was still billed (an Assist one is free, as ever)
         const stopped = error instanceof Cancelled || request.signal.aborted;
-        const partial = visible && e.partial ? memoryProtocol.visible(e.partial) : e.partial || getShown();
+        const partial = visible && e.partial ? (memory ? memoryProtocol.visible(e.partial) : memoryProtocol.withoutControl(e.partial)) : e.partial || getShown();
         if (partial && !side) {
           chat.messages.push(request.assist ? { role: "assistant", content: visibleText(partial), meta: { incomplete: true, lane: "assist", raw: partial } }
             : { role: "assistant", content: partial, meta: { incomplete: true } });

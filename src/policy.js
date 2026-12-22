@@ -54,6 +54,7 @@ const SETTINGS = {
   readOnly: { value: "ReadOnly", kind: "number", failClosed: 1, range: [0, 1] },
   allowTestRuns: { value: "AllowTestRuns", kind: "number", failClosed: 0, range: [0, 1] },
   allowRun: { value: "AllowRun", kind: "number", failClosed: 0, range: [0, 1] },
+  automaticMemory: { value: "AutomaticMemory", kind: "number", failClosed: 0, range: [0, 1] },
   notifyWhenAway: { value: "NotifyWhenAway", kind: "number" },
   autoPreview: { value: "AutoPreview", kind: "number" },
 };

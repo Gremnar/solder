@@ -15,7 +15,7 @@ Solder reads two registry keys, both writable only by administrators:
 - **A value that's there is enforced.** Solder uses it, ignores the user's own setting, and shows the field locked
   in its settings, marked "Set by your organization". A value that isn't there leaves that setting to the user.
 - **Computer policy wins over user policy,** value by value.
-- **When it's read:** when VS Code starts Solder, when Solder's settings are opened, and every 30 minutes.
+- **When it's read:** when VS Code starts Solder, on opening Solder's Settings or Send feedback, and every 30 minutes.
 - **If the keys can't be read** (`reg.exe` is blocked, say), Solder doesn't connect until they can be, and stays
   in read-only mode meanwhile, whatever the user's setting: its access switch in Settings is locked, and Settings,
   Enable tools and the setup say that your organization's settings couldn't be read. It fails closed, so an
@@ -28,6 +28,7 @@ Solder reads two registry keys, both writable only by administrators:
 | `ReadOnly` | REG_DWORD | `1`: Solder is always in read-only mode (it reads, searches and explains, but the tools that change files or run programs are neither offered to the model nor run), and users can't turn changes on. `0`: changes are always on. Absent: Solder starts in read-only mode and each user can turn changes on once. With changes on, a Tool chat in a trusted local workspace can also ask to run project commands, each after the user's approval, unless `AllowRun` or `AllowTestRuns` is `0`. To keep changes on without commands, set `AllowRun=0` too. |
 | `AllowTestRuns` | REG_DWORD | `0` blocks both approved Node.js tests and general project commands. With `1` or no policy the user can opt in to the test runner by selecting a trusted local Node.js 24+ program in `solder.nodeTestRunner`, and `AllowRun` decides project commands. Use `AllowRun=0` to permit only the Node.js runner. |
 | `AllowRun` | REG_DWORD | `0` disables project commands. With `1` or no policy, project commands are available without user setup in a writable Tool chat in a trusted local workspace with changes enabled. Neither value grants approval or lifts another limit: each new command still needs the user's approval on its card, unless the user remembers that command in that chat until reload or **Forget**. Read-only mode, `AllowTestRuns=0`, any other `AllowRun` value, malformed execution policies or policy read errors block commands. Commands can run arbitrary code, make network requests and write files outside Undo. Up to 24,000 characters of output per command can reach the model. **Changed after 0.8.1:** Solder 0.8.0 and 0.8.1 also required the user setting `solder.enableRun`. Later versions ignore it at every scope, so set `AllowRun` to `0` before deploying a later version if commands must stay off. |
+| `AutomaticMemory` | REG_DWORD | **Disabled** (`0`) locks automatic memory off. **Enabled** (`1`) locks the master switch on and resumes existing approvals. **Not Configured** follows **Settings → Rules → Automatic memory** (`solder.automaticMemory`), off by default even on upgrade. Workspace settings cannot enable it. |
 | `NotifyWhenAway` | REG_DWORD | `1`: always show VS Code notifications when a reply finishes, fails, or needs approval while away. `0`: notifications are always off. Absent: on by default and each user can turn them off in Settings. |
 | `AutoPreview` | REG_DWORD | `1`: always auto-open Solder's offline Live Preview tab in the active editor group when Solder writes or edits renderable HTML, SVG, or Markdown files. `0`: auto-open is always off (users can still open previews manually). Absent: on by default and each user can turn it off in Settings. |
 | `Endpoint` | REG_SZ | The gateway's Chat Completions URL, ending in `/chat/completions`. If it isn't valid, Solder won't connect (it doesn't fall back to the user's). |
@@ -60,11 +61,13 @@ Solder reads two registry keys, both writable only by administrators:
 | `FeedbackAddress` | REG_SZ | The email address **Send feedback** goes to, such as `solder-feedback@example.com`, instead of Solder's own support address, so feedback that may mention your code stays inside your organization. If it isn't a usable email address, or the policy can't be read, Send feedback opens nothing: it never falls back to Solder's address. |
 
 A value of the wrong kind (a word where a number belongs, an unknown effort) isn't used, and Solder's
-**⋯ → Copy diagnostics** names it, along with which settings are enforced. For the five security settings, a value
+**⋯ → Copy diagnostics** names it, along with which settings are enforced. For the following settings, a value
 of the wrong kind, or outside what the template allows, enforces and locks the safe value instead: `ReadOnly`
-anything but `0` or `1` (the word `false`, `2`) keeps read-only mode on, `AllowRun` or `AllowTestRuns` anything but
+anything but `0` or `1` (the word `false`, `2`) keeps read-only mode on, `AutomaticMemory`, `AllowRun` or `AllowTestRuns` anything but
 `0` or `1` turns them off, `DocsSearch` anything but `keyword` or `hybrid` means `keyword`, and `EmbedDailyBudget`
 that isn't a whole number from 0 to 100,000,000 means `0` (no embedding).
+
+**Automatic memory.** Deploy both updated templates. The master applies to Tool and Assist. It never approves a project, personal memory, gateway, meaning search or unbilled Assist review. Users manage these separately in **⋯ → Project knowledge…** and can still opt out per folder. Read-only mode pauses automatic memory. When Disabled takes effect, Solder stops recall, model memory tools, saves, memory embeddings and review, and discards pending work. It keeps local entries available for inspection and deletion. It cannot retract prior transmissions. Written rules, private notes and Docs search remain independent. Open Solder's Settings to refresh policy without waiting for the periodic check.
 
 **Folders on a share.** Solder opens network paths (`\\server\share`) only inside the workspace and inside the docs
 and skills folders you or the user set up, compared as written, so a path the model makes up can't send the user's

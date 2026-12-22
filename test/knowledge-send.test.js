@@ -37,6 +37,7 @@ const api = /** @type {any} */ ({
   return request === "vscode" ? api : load.call(this, request, ...rest);
 };
 const { SolderPanel } = require("../src/panel.js");
+const { automaticMemory, policy } = require("../src/config.js");
 const { VisualPreview } = require("../src/visual-preview.js");
 /** @type {any} */ (Module)._load = load;
 
@@ -148,7 +149,7 @@ async function setup(t, assist, inProject = false, profile = "store") {
     sent.push(JSON.parse(String(body)));
     return { content: "Done.", calls: [] };
   };
-  const settings = { model: "model-a", modelAllowed: (/** @type {string} */ _id) => true, maxRounds: 2,
+  const settings = { automaticMemory: false, model: "model-a", modelAllowed: (/** @type {string} */ _id) => true, maxRounds: 2,
     compactAt: 100000, cacheDiscount: "on", assistModels: assist ? ["model-a", "model-b"] : [] };
   const panel = Object.assign(Object.create(SolderPanel.prototype), {
     store, projects, chat, context: { globalStorageUri: { scheme: "file", fsPath: storage } },
@@ -1066,6 +1067,7 @@ test("offscreen deletion requires a known file and a confirmed peer removal", as
 /** @param {import("node:test").TestContext} t */
 async function memorySetup(t) {
   const s = await setup(t, false, true);
+  s.settings.automaticMemory = true;
   const { panel, ui, scope, chat, gateway, sent, run } = s;
   ui.pending.clear();
   const memory = ui.memory;
@@ -1096,6 +1098,118 @@ async function memorySetup(t) {
   return { ...s, ask, fresh, memory };
 }
 
+test("automatic memory ignores workspace values and obeys the effective policy", t => {
+  let globalValue;
+  t.mock.method(api.workspace, "getConfiguration", () => ({
+    get: () => true, inspect: () => ({ globalValue, workspaceValue: true, workspaceFolderValue: true }),
+  }));
+  t.after(() => policy.apply(new Map(), ""));
+  assert.equal(automaticMemory(), false);
+  globalValue = true;
+  assert.equal(automaticMemory(), true);
+  for (const value of [0, 2, "bad"]) {
+    policy.apply(new Map([["automaticmemory", value]]), "");
+    assert.equal(automaticMemory(), false);
+    assert.ok(policy.locked("automaticMemory"));
+  }
+  policy.apply(new Map(), "unreadable");
+  assert.equal(automaticMemory(), false);
+  globalValue = false;
+  policy.apply(new Map([["automaticmemory", 1]]), "");
+  assert.equal(automaticMemory(), true);
+  policy.apply(new Map(), "");
+  assert.equal(automaticMemory(), false);
+});
+
+test("the master switch pauses both approved levels, expires open actions and preserves local control", async t => {
+  const { panel, ui, memory, settings, scope, ask, fresh, pick, requests } = await meaningSetup(t);
+  const master = (/** @type {boolean} */ on) => { settings.automaticMemory = on; panel.memoryChanged(); };
+  await pick(true, "toggle", "Enable");
+  await ask("I prefer compact interfaces.", "Personal|interface");
+  await ask("Use LDAP for domain accounts.", "Decision|ldap-queries|Use LDAP for domain accounts.");
+  await pick(false, "meaning", "Enable meaning");
+  const q = "Check interfaces and domain accounts.";
+  const off = /memory_(?:search|read|commit)|SOLDER_MEMORY|compact interfaces|Use LDAP/;
+  const read = t.mock.method(memory, "read");
+  for (const assist of [false, true]) {
+    Object.assign(settings, { assistModels: assist ? ["model-a"] : [], assistSessionBlock: "block" });
+    fresh();
+    master(false);
+    const count = read.mock.callCount(), n = requests.length;
+    assert.doesNotMatch(await ask(q), off);
+    assert.equal(read.mock.callCount(), count);
+    assert.equal(requests.length, n);
+    assert.equal(panel.chat.messages[0].meta.recall, undefined);
+    master(true);
+    const on = await ask(q);
+    assert.match(on, /compact interfaces/);
+    assert.match(on, /Use LDAP/);
+    assert.equal((await ask(q)).includes("session_id"), assist);
+    master(false);
+    assert.ok(panel.items().items.every((/** @type {any} */ item) => !item.recall));
+    assert.doesNotMatch(await ask(q), /session_id|SOLDER_MEMORY|memory_read|compact interfaces|Use LDAP/);
+    master(true);
+    assert.match(await ask(q), /Use LDAP/);
+    assert.equal(panel.chat.messages[0].meta.typed, q);
+  }
+  fresh();
+  await ask("Use groups for domain accounts.", "Decision|ldap-queries|Use groups for domain accounts.", async () => {
+    master(false); master(true);
+  });
+  assert.match(memory.read(scope).facts[0].text, /LDAP/);
+  const choose = ui.api.window.showInformationMessage;
+  ui.api.window.showInformationMessage = () => { master(false); master(true); return "Forget"; };
+  await assert.rejects(pick(false, "ldap-queries"), /changed/);
+  ui.api.window.showInformationMessage = choose;
+  master(false);
+  await pick(true, "interface", "Forget");
+  assert.equal(memory.read({ key: "personal" }).facts.length, 0);
+  await pick(true, "toggle");
+  await pick(false, "toggle");
+  master(true);
+  fresh();
+  assert.doesNotMatch(await ask(q), off);
+  assert.match(memory.read(scope).facts[0].text, /LDAP/);
+});
+
+test("turning memory off aborts meaning search, freezes review and invalidates an earlier request", async t => {
+  const { panel, memory, settings, scope, ask, pick, gateway, run, sent, fresh } = await meaningSetup(t);
+  settings.assistModels = ["model-b"];
+  panel.models = [{ id: "model-b" }];
+  panel.listedClient = gateway;
+  const master = (/** @type {boolean} */ on) => { settings.automaticMemory = on; panel.memoryChanged(); };
+  await ask("Use LDAP for domain accounts.", "Decision|ldap-queries|Use LDAP for domain accounts.");
+  await pick(false, "review", "model-b", "Confirm unbilled");
+  await pick(false, "meaning", "Enable meaning");
+  let aborted = false;
+  panel.tools.embedder = async (/** @type {string} */ _m, /** @type {string[]} */ input, /** @type {AbortSignal} */ signal) => {
+    master(false); master(true);
+    aborted = signal.aborted;
+    return { vectors: input.map(() => [1, 0]), tokens: 1 };
+  };
+  fresh();
+  assert.doesNotMatch(await ask("Check domain accounts."), /LDAP|memory_read/);
+  assert.ok(aborted);
+  assert.equal(memory.read(scope).turns, 0);
+  await pick(false, "meaning");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const review = t.mock.method(memory, "review");
+  await ask("Use tabs for exports.");
+  for (let i = 0; i < 4; i++) await ask("Check the build.");
+  assert.ok(memory.pending);
+  master(false);
+  await ask("Use commas for exports.");
+  assert.equal(memory.read(scope).turns, 5);
+  master(true);
+  t.mock.timers.tick(2000);
+  assert.equal(review.mock.callCount(), 0);
+  const count = sent.length;
+  gateway._waitCooldown = async () => { master(false); master(true); };
+  await run({ type: "send", chatId: panel.chat.id, text: "Check domain accounts." });
+  assert.equal(sent.length, count, "never send prepared context after off and back on");
+  assert.equal(memory.read(scope).turns, 5);
+});
+
 // Real serialized requests, native and text operations. No socket or VS Code.
 for (const assist of [false, true]) test("memory operations and revocable recall on " + (assist ? "Assist" : "Tool"), async t => {
   const { panel, memory, settings, gateway, run, fresh, scope, project, sent, store, events } = await memorySetup(t);
@@ -1113,7 +1227,7 @@ for (const assist of [false, true]) test("memory operations and revocable recall
       await serialize(...args);
       const p = sent.at(-1);
       if (assist) assert.ok(!p.tools && p.messages.length === 1 && p.messages[0].role === "user");
-      else if (panel.chat.messages.some((/** @type {any} */ m) => m.meta?.steer)) assert.ok(!p.tools.some((/** @type {any} */ d) => d.function.name.startsWith("memory_")));
+      else if (!settings.automaticMemory || panel.chat.messages.some((/** @type {any} */ m) => m.meta?.steer)) assert.ok(!p.tools.some((/** @type {any} */ d) => d.function.name.startsWith("memory_")));
       else assert.deepEqual(p.tools.slice(-3).map((/** @type {any} */ d) => d.function.name), ["memory_search", "memory_read", "memory_commit"]);
       const reply = script.shift()?.();
       const session = assist ? { fields: { session_id: "held" } } : null;
@@ -1128,7 +1242,12 @@ for (const assist of [false, true]) test("memory operations and revocable recall
       return { content: "", calls: [{ id: "same", name: tool, arguments: JSON.stringify(input), extra: { signature: "opaque-test" } }], finishReason: "tool_calls" };
     };
     await run({ type: "send", chatId: panel.chat.id, text: question });
-    assert.deepEqual(events.slice(firstEvent).filter(e => e.type === "error"), []);
+    const errors = events.slice(firstEvent).filter(e => e.type === "error");
+    if (settings.automaticMemory) assert.deepEqual(errors, []);
+    else {
+      assert.match(errors[0]?.message, /unavailable memory/);
+      assert.equal(sent.length, before + 1);
+    }
     assert.equal(script.length, 0);
     assert.ok(sent.length > before);
     assert.doesNotMatch(store.text(panel.chat.id) || "", /SOLDER_MEMORY|memory_(?:search|read|commit)|opaque-test|private-finding/);
@@ -1144,6 +1263,11 @@ for (const assist of [false, true]) test("memory operations and revocable recall
     ref = JSON.parse(row)[0].ref;
     assert.ok(ref);
   };
+  settings.automaticMemory = false; panel.memoryChanged();
+  await step(local, [() => create("project", local)]);
+  assert.equal(memory.read(scope).facts.length, 0, "an unsolicited operation never runs or enters history");
+  settings.automaticMemory = true; panel.memoryChanged();
+  fresh();
   await step(personal, [() => create("personal")]);
   assert.match(wire(), /Staged/);
   await step(local, [() => create("project", local)]);
@@ -1222,6 +1346,13 @@ for (const assist of [false, true]) test("memory operations and revocable recall
   assert.equal(events.filter(e => e.type === "steer-sent").length, 1);
   assert.equal(panel.chat.messages[1].meta.typed, steer);
   assert.equal(memory.read(scope).facts.length, 0, "a queued steer invalidates the staged change");
+  fresh();
+  await step(local, [() => create("project", local), () => {
+    assert.match(wire(), /Staged/);
+    settings.automaticMemory = false; panel.memoryChanged();
+    settings.automaticMemory = true; panel.memoryChanged();
+  }]);
+  assert.equal(memory.read(scope).facts.length, 0, "reactivation cannot complete a prior staged change");
   fresh();
   await step(local, [() => create("project", local), () => {
     engine().steer(steer);

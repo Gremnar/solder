@@ -93,6 +93,19 @@ async function main() {
   const origRefresh = policy.refresh;
   policy.refresh = async () => false;
   try {
+    const screen = panel.settingsScreen;
+    for (const [value, expected] of [[1, "on"], [0, "off"], [2, "off"]]) {
+      const own = expected !== "on";
+      await user.update("automaticMemory", own, vscode.ConfigurationTarget.Global);
+      policy.apply(new Map([["automaticmemory", value]]), "");
+      await screen.open("rules");
+      await screen.handle({ action: "set", field: "automaticMemory", value: expected === "on" ? "off" : "on" });
+      check("AutomaticMemory " + value + " overrides and locks the master only", screen.view.locked.automaticMemory &&
+        screen.view.automaticMemory === expected && panel.settings().automaticMemory === (expected === "on") &&
+        config().inspect("automaticMemory")?.globalValue === own && !screen.view.locked.rules);
+    }
+    screen.close();
+    await user.update("automaticMemory", undefined, vscode.ConfigurationTarget.Global);
     policy.apply(new Map([["embeddingmodel", "embed-a"], ["docssearch", "keyword"]]), "");
     check("enforced keyword search blocks memory embeddings", !panel.memoryModel());
     policy.apply(new Map([["embeddingmodel", "embed-a"], ["modelfilter", "^model-"]]), "");

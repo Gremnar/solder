@@ -684,6 +684,10 @@
           : `<div class="hint">Keyword docs search keeps the index on this PC. Only passages the model reads are sent.</div>`)),
       skills: section("", skillsHtml(s)),
       rules: section("",
+        `<div class="field-label" id="sf-automaticMemory-label"><span>Automatic memory</span>${orgMark("automaticMemory")}${saved("automaticMemory")}</div>` +
+        `<div class="segs" role="group" aria-labelledby="sf-automaticMemory-label">` +
+        [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.automaticMemory === value ? " on" : ""}" data-sfield="automaticMemory" data-value="${value}" aria-pressed="${s.automaticMemory === value}">${text}</button>`).join("") + `</div>` +
+        `<div class="hint">Off by default. On resumes saved approvals for learning, recall, meaning search and Assist review. Choose project or personal memory and approve the gateway in Project knowledge. Off keeps saved entries. Private notes and written rules stay separate.</div>` +
         label("Your rules", "rules", saved("rules")) + `<textarea class="field area" id="sf-rules" data-field="rules" rows="4" placeholder="We target Python 3.10 and Node 18.&#10;Never edit files under generated/.">${escape(s.rules)}</textarea>` +
         `<div class="hint">Write About Me preferences here to apply them in every chat. Your rules take priority over learned preferences in Project knowledge.</div>` +
         (s.orgRules ? `<div class="field-label"><span>Added by your organization</span></div><div class="org-rules">${escape(s.orgRules)}</div>` : "") +
@@ -852,10 +856,9 @@
     return state?.settings?.locked?.[field] ? `<span class="org">${unreadLock(field) ? "Your organization's settings couldn't be read" : "Set by your organization"}</span>` : "";
   }
 
-  /** Whether a locked field is locked because the organization's settings couldn't be read: the access switch then
-   * stays on read-only, though nothing the organization set says so. @param {string} field */
+  /** While policy cannot be read, stay read-only with automatic memory off. @param {string} field */
   function unreadLock(field) {
-    return field === "access" && !!state?.settings?.policyError;
+    return (field === "access" || field === "automaticMemory") && !!state?.settings?.policyError;
   }
 
   /**

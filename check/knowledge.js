@@ -204,6 +204,16 @@ exports.run = async function () {
     };
     panel.settings = () => ({ ...settings(), model: "model-a", assistModels: [], toolModels: "", readOnly: false });
     fresh();
+    check("automatic memory starts off", !panel.settings().automaticMemory);
+    const master = async (/** @type {string} */ value) => {
+      await panel.settingsScreen.open("rules");
+      await panel.settingsScreen.handle({ action: "set", field: "automaticMemory", value });
+      check("Settings stores the master at user scope · " + value,
+        vscode.workspace.getConfiguration("solder").inspect("automaticMemory")?.globalValue === (value === "on") &&
+        panel.settingsScreen.view.automaticMemory === value && panel.settings().automaticMemory === (value === "on"));
+      panel.settingsScreen.close();
+    };
+    await master("on");
     await open(2, 0, "Enable");
     script.push({ content: "", calls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "notes.md" }) }] },
       { choice: "Finding|checkpoint-format|Checkpoint records use plain Markdown.|notes.md", calls: [] });
@@ -215,6 +225,15 @@ exports.run = async function () {
     await send({ text: ask });
     check("fresh chat recalls without attachment or private text", JSON.stringify(asks.at(-1)).includes("Checkpoint records") &&
       !JSON.stringify(asks.at(-1)).includes(pending) && !state().attachments.length);
+    await master("off");
+    check("turning off hides the old memory chip", panel.items().items.every((/** @type {any} */ item) => !item.recall));
+    fresh();
+    await send({ text: ask });
+    check("the old grant stays dormant with the master off", !JSON.stringify(asks.at(-1)).includes("Checkpoint records") &&
+      !panel.chat.messages[0].meta.recall && panel.knowledge.memory.read(scope).facts[0].rev === memory.facts[0].rev);
+    await master("on");
+    await send({ text: ask });
+    check("turning on restores an approved level", JSON.stringify(asks.at(-1)).includes("Checkpoint records"));
     await editor.edit(edit => edit.insert(new vscode.Position(0, 0), "unsaved"));
     fresh();
     await send({ text: ask });
@@ -316,6 +335,7 @@ exports.run = async function () {
     fresh();
     await send({ text: "Which sync command applies?" });
     check("changing just the BOM retires the finding", !JSON.stringify(asks.at(-1)).includes("Sync uses Get-Item"));
+    await vscode.workspace.getConfiguration("solder").update("automaticMemory", undefined, vscode.ConfigurationTarget.Global);
   } catch (error) {
     fs.appendFileSync(log, "!!! " + String(error instanceof Error ? error.stack : error) + "\n");
     fs.writeFileSync(path.join(dir, "failed"), "");
