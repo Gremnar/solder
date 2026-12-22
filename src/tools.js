@@ -6,7 +6,7 @@
  * Every change keeps a backup, so each step can be reviewed (VS Code's diff) and undone.
  */
 const vscode = require("vscode");
-const { config: solderSettings } = require("./config.js");
+const { config: solderSettings, policy } = require("./config.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
@@ -1695,8 +1695,13 @@ class WorkspaceTools {
   docsState() {
     const list = this.docsFolders();
     const folders = list.length;
+    // The daily budget also covers memory in a profile with no docs index.
+    const budget = this.embedBudget(), limit = this.embedBudgetSetting();
+    const locked = policy.locked("embedDailyBudget");
+    const raised = locked ? undefined : budget.raisedToday();
+    const embedUsage = { free: this.embedFree() && !locked, today: budget.used(), budget: raised ?? limit, raised: raised !== undefined };
     const index = folders ? this.docsIndex() : null;
-    if (!index) return { available: folders === 0 || this.docsIndex() !== null, folders, indexed: 0, active: false };
+    if (!index) return { available: folders === 0, folders, indexed: 0, active: false, embedUsage };
     index.setRoots(list.map((f) => f.path));
     let indexed = 0;
     try { indexed = index.active ? Math.max(index.progress.indexed, index.count()) : index.count(); } catch { indexed = 0; }
@@ -1704,14 +1709,13 @@ class WorkspaceTools {
     let meaning = null;
     if (model) {
       try {
-        const budget = this.embedBudget();
         meaning = { model, ...index.vectorCount(model), tokens: index.embedding.tokens, error: index.embedding.error, waiting: index.embedding.waiting ?? null,
           held: this.embedState().held, pacing: !!index.embedding.pacing,
           paused: !!index.embedding.paused, free: this.embedFree(), shared: this.embedCache()?.folder || "", reused: index.embedding.reused, given: index.embedding.given,
-          sharedProblem: index.embedding.sharedProblem, today: budget.used(), budget: budget.allowed(this.embedBudgetSetting()), raised: budget.raisedToday() !== undefined };
+          sharedProblem: index.embedding.sharedProblem };
       } catch { meaning = null; }
     }
-    return { available: true, folders, indexed, active: !!index.active, meaning };
+    return { available: true, folders, indexed, active: !!index.active, meaning, embedUsage };
   }
 
   /** Release the docs index SQLite connection and background resources on extension deactivation. */
@@ -1778,7 +1782,7 @@ class WorkspaceTools {
   raiseEmbedBudget() {
     const budget = this.embedBudget();
     budget.raiseToday(budget.allowed(this.embedBudgetSetting()) + Math.max(this.embedBudgetSetting(), 50_000));
-    this.refreshDocs();
+    if (this.semantic() && this.docsFolders().length) this.refreshDocs();
   }
 
   /**

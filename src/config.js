@@ -59,6 +59,13 @@ function modelAllowed() {
   try { const pattern = new RegExp(filter, "i"); return (id) => pattern.test(id); } catch { return () => false; }
 }
 
+/** Docs may stay on Keywords for memory. An enforced keyword-only policy also rules out a model test.
+ * @param {string} model */
+function embeddingAllowed(model) {
+  return !policy.error && (!policy.locked("docsSearch") || config().get("docsSearch", "") === "hybrid") &&
+    (!model || modelAllowed()?.(model) !== false);
+}
+
 /** Whether a setting has an explicit value from policy or the user (vs falling back to package.json's default). @param {string} name */
 function isConfigured(name) {
   if (policy.locked(name)) return true;
@@ -66,4 +73,4 @@ function isConfigured(name) {
   return !!(inspected && (inspected.globalValue !== undefined || inspected.workspaceValue !== undefined || inspected.workspaceFolderValue !== undefined));
 }
 
-module.exports = { config, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD };
+module.exports = { config, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, embeddingAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD };

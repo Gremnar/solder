@@ -277,7 +277,7 @@ test("itemHtml renders an expandable compaction divider with escaped Markdown su
   assert.match(plain, /^<div class="note"/);
 });
 
-test("model button keeps Assist in a separate non-truncating tag, and urgent approvals/errors flush word fade-in immediately", () => {
+function panelSession() {
   const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
   /** @type {Map<string, any>} */
   const elements = new Map();
@@ -351,6 +351,44 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     model: "model-a", defaultModel: "model-a-tools", assist: true, effort: "low", locks: {},
     busy: true, status: "", live: "", approvals: [], error: null, ...extra,
   });
+  return { elements, makeEl, posted, doc, sandbox, source, revealTimers, baseState, onMessage,
+    clickDocument: (/** @type {any} */ e) => clickDocument(e), clickSend: () => clickSend(), get savedDraft() { return savedDraft; } };
+}
+
+test("Docs settings keep the model test and usage independent of document indexing", () => {
+  const { onMessage, baseState, elements, makeEl, clickDocument, posted } = panelSession();
+  const render = (/** @type {number} */ folders, free = false, locked = false, hybrid = false) => {
+    const docs = folders ? [{ path: "docs", about: "" }] : [];
+    onMessage({ data: baseState({ busy: false, settings: {
+      tab: "docs", endpoint: "http://localhost/", docs, docsSearch: hybrid ? "hybrid" : "keyword",
+      docsStatus: { available: true, folders, indexed: folders, embedUsage: { today: 444, budget: 444, free },
+        meaning: hybrid ? { passages: 2, embedded: 2 } : null },
+      embeddingModel: "embed-a", canTestEmbedding: true, locked: { embedBudget: locked }, embedBudget: 444, embedRate: 1000,
+      models: [], model: "", kinds: [], skills: [], skillsFolders: [], skillsHome: "", instructionFiles: "", rules: "", modelFilter: "", toolModels: "", assistSessionBlock: "",
+    } }) });
+    return elements.get("transcript").innerHTML;
+  };
+  for (const n of [0, 1]) {
+    const html = render(n);
+    assert.match(html, /444 of 444 embedding tokens/);
+    assert.doesNotMatch(html, /data-sact="(?:start|stop)Embedding"/);
+    for (const sact of ["testEmbedding", "raiseEmbedBudget"]) {
+      assert.ok(html.includes('data-sact="' + sact + '"'));
+      const target = /** @type {any} */ (Object.assign(makeEl(), { dataset: { sact }, hasAttribute: () => false }));
+      target.closest = (/** @type {string} */ selector) => selector.split(",").includes("[data-sact]") ? target : null;
+      clickDocument({ target });
+      assert.equal(posted.at(-1).type, "settingsScreen");
+      assert.equal(posted.at(-1).action, sact);
+    }
+  }
+  assert.doesNotMatch(render(0, true), /raiseEmbedBudget|444 of 444/);
+  assert.doesNotMatch(render(0, false, true), /raiseEmbedBudget/);
+  assert.match(render(1, false, false, true), /data-sact="stopEmbedding"/);
+});
+
+test("model button keeps Assist in a separate non-truncating tag, and urgent approvals/errors flush word fade-in immediately", () => {
+  const session = panelSession();
+  const { elements, makeEl, posted, doc, sandbox, source, revealTimers, baseState, onMessage, clickDocument, clickSend } = session;
   onMessage({ data: baseState() });
   assert.equal(elements.get("model-name").textContent, "Long Model Name");
   assert.equal(elements.get("model-tag").textContent, "Assist");
@@ -538,7 +576,7 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     onMessage({ data: move });
     onMessage({ data: receipt });
     assert.equal(elements.get("input").value, accepted ? "new typing" : "  submitted  \n\nnew typing");
-    assert.ok(!savedDraft.drafts[sourceId]);
+    assert.ok(!session.savedDraft.drafts[sourceId]);
     assert.equal(posted.filter(m => m.type === "send").length, count);
   }
   onMessage({ data: baseState({ busy: false }) });
@@ -573,7 +611,7 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   onMessage({ data: baseState({ busy: true, noteRun: 1, attachments: [{ id: "opaque", label: "Decision", knowledge: true }] }) });
   clickSend();
   assert.equal(posted.filter((m) => m.type === "send").length, 1, "no duplicate during admission");
-  assert.equal(savedDraft.draft, "Typed meanwhile");
+  assert.equal(session.savedDraft.draft, "Typed meanwhile");
   const receipt = { chatId: "c1", handle: "opaque", sent: false, target: "c1" };
   onMessage({ data: baseState({ busy: false, chat: { ...baseState().chat, id: "other" } }) });
   assert.equal(elements.get("input").value, "");
@@ -629,7 +667,7 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   onMessage({ data: redirected });
   onMessage({ data: redirected });
   assert.equal(elements.get("input").value, "/coordinate align\n\ntyping");
-  assert.ok(!savedDraft.drafts.c1);
+  assert.ok(!session.savedDraft.drafts.c1);
   for (const accepted of [false, true]) {
     elements.get("input").value = "  inspect  ";
     clickSend();

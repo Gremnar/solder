@@ -5,7 +5,7 @@
  * no truth: it renders the state posted here (rebuilt from the saved chat) plus streamed text.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD } = require("./config.js");
+const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, embeddingAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD } = require("./config.js");
 const { laneOf, assistTwin, toolTwin, bestModel } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW, MAX_IMAGE_BYTES, fromDataUrl, keepImage, imageUrl, pruneImages, imageLabel } = require("./images.js");
 const fs = require("node:fs");
@@ -366,8 +366,22 @@ class SolderPanel {
       deleteSkill: (/** @type {string} */ name) => this.deleteSkill(name), orgSkillsFolders: () => this.tools.skillsFolders(policy.orgSkills()),
       policyChanged: () => { this.policyChanged(); },
       testEmbedding: async (/** @type {string} */ model) => {
-        const { vectors, tokens } = await this.client().embed({ model, input: ["A test passage from Solder's settings."], signal: AbortSignal.timeout(30_000) });
-        return { dims: vectors[0].length, tokens };
+        const text = "A test passage from Solder's settings.";
+        const locked = policy.locked("embedDailyBudget");
+        const budget = this.tools.embedFree() && !locked ? null : this.tools.embedBudget();
+        const estimate = Math.ceil(text.length / 4);
+        const settle = budget?.reserveSearch(this.tools.embedBudgetSetting(), estimate, locked);
+        if (budget && !settle) throw new Error("Not enough embedding budget for a test. Check Daily budget.");
+        let used = 0;
+        try {
+          const { vectors, tokens } = await this.tools.embedder(model, [text], AbortSignal.timeout(8000), true);
+          used = Number.isSafeInteger(tokens) && tokens > 0 ? tokens : estimate;
+          return { dims: vectors[0].length, tokens };
+        } catch (error) {
+          const billed = /** @type {any} */ (error)?.tokens;
+          if (Number.isSafeInteger(billed) && billed > 0) used = billed;
+          throw error;
+        } finally { settle?.(used); }
       },
       refreshDocs: () => this.tools.refreshDocs(),
       startEmbedding: () => this.tools.startEmbedding(), stopEmbedding: () => this.tools.stopEmbedding(),
@@ -4641,12 +4655,10 @@ class SolderPanel {
     this.post();
   }
 
-  // The docs switch doesn't opt memory in. An enforced keyword-only policy still applies.
   memoryModel() {
     const config = solderSettings();
     const model = String(config.get("embeddingModel", "") || "").trim();
-    if (!model || (policy.locked("docsSearch") && config.get("docsSearch", "") !== "hybrid") ||
-        modelAllowed()?.(model) === false) return;
+    if (!model || !embeddingAllowed(model)) return;
     return { model, floor: meaningFloor(config.get("meaningFloor", 0)), locked: policy.locked("embedDailyBudget") };
   }
 

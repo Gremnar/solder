@@ -1150,8 +1150,8 @@ function memoryControls(ui) {
 
 /** A synthetic vector space with one axis per related group and an orthogonal distractor.
  * Assert on serialized gateway requests. This tests ranking and routing, not a particular model's quality.
- * @param {import("node:test").TestContext} t */
-async function meaningSetup(t) {
+ * @param {import("node:test").TestContext} t @param {(text:string)=>number[]} [embed] */
+async function meaningSetup(t, embed) {
   const s = await memorySetup(t);
   const { panel, gateway } = s;
   const requests = /** @type {string[][]} */ ([]);
@@ -1169,7 +1169,7 @@ async function meaningSetup(t) {
     assert.equal(model, "embed-a");
     requests.push(input);
     const data = input.map((/** @type {string} */ text, /** @type {number} */ index) => ({
-      index, embedding: [...axes.map(pattern => Number(pattern.test(text))), 0.1],
+      index, embedding: embed ? embed(text) : [...axes.map(pattern => Number(pattern.test(text))), 0.1],
     }));
     return { status: 200, headers: {}, text: JSON.stringify({ data: data.reverse(), usage: { prompt_tokens: 31 } }) };
   };
@@ -1237,6 +1237,41 @@ test("meaning has separate grants, scoped inputs, reusable vectors, fresh paraph
   const capped = await ask("E099 " + vpn);
   assert.match(capped, /E099 indicates overload/);
   assert.equal(panel.chat.messages[0].meta.recall.matches.length, 3);
+});
+
+test("a comparable project decision precedes higher cosine preferences on the wire and in the chip", async t => {
+  const question = "How much breathing room and detail should we give the screen?";
+  const local = "Keep dashboard cards airy with generous padding.", weak = "Keep exports zipped.";
+  const prefs = ["I prefer compact interfaces.", "I prefer brief replies.", "I prefer short inline examples."];
+  const weights = new Map([[local, 0.80], [weak, 0.15], [prefs[0], 0.95], [prefs[1], 0.90], [prefs[2], 0.85]]);
+  const { panel, settings, ask, fresh, pick, ui } = await meaningSetup(t, text => {
+    const score = weights.get(text) ?? 1;
+    return [score, Math.sqrt(1 - score * score)];
+  });
+  await pick(true, "toggle", "Enable");
+  await ask(local, "Decision|dashboard-padding|" + local);
+  await ask(weak, "Decision|exports|" + weak);
+  await ask(prefs[0], "Personal|interface");
+  await pick(false, "meaning", "Enable meaning");
+  await pick(true, "meaning", "Enable meaning");
+  const modal = t.mock.method(ui.api.window, "showInformationMessage");
+  for (const count of [1, 3]) {
+    if (count === 3) {
+      await ask(prefs[1], "Personal|replies");
+      await ask(prefs[2], "Personal|examples");
+      settings.assistModels = ["model-a"];
+    }
+    fresh();
+    const wire = await ask(question);
+    await panel.onMessage({ type: "memoryMatches", chatId: panel.chat.id, index: 0 });
+    for (const output of [wire, JSON.stringify(modal.mock.calls.at(-1)?.arguments)]) {
+      const selected = [...weights.keys()].filter(text => output.includes(text));
+      assert.deepEqual(selected.sort((a, b) => output.indexOf(a) - output.indexOf(b)), [local, ...prefs.slice(0, Math.min(count, 2))]);
+    }
+  }
+  fresh();
+  const lexical = await ask("Which compact interfaces suit us?");
+  assert.ok(lexical.includes(prefs[0]) && lexical.indexOf(prefs[0]) < lexical.indexOf(local));
 });
 
 test("meaning falls back to keywords on budget, model change, malformed or late responses and yields to Stop", async t => {

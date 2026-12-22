@@ -19,6 +19,52 @@ exports.run = async function () {
   log("=== end");
 };
 
+async function embeddingControls(panel, policy, folder) {
+  const { tools, settingsScreen: screen } = panel;
+  const budget = tools.embedBudget(), calls = [];
+  const click = action => panel.onMessage({ type: "settingsScreen", action });
+  let refreshes = 0;
+  panel.client = () => ({ embed: async request => { calls.push(request); return { vectors: [[1, 0]], tokens: 7 }; } });
+  tools.refreshDocs = () => { refreshes++; };
+  tools.embedFree = () => false;
+  try {
+    budget.spend(444);
+    for (const folders of [[], [{ path: folder }]]) {
+      tools.docsFolders = () => folders;
+      const before = calls.length;
+      await screen.open("docs");
+      const { docsStatus, canTestEmbedding } = screen.view;
+      check("keyword budget without indexing, folders " + folders.length, !docsStatus.meaning && canTestEmbedding &&
+        docsStatus.embedUsage.today === 444 + before * 7 && calls.length === before);
+      await click("raiseEmbedBudget");
+      await click("testEmbedding");
+      check("Raise and Test work without starting docs, folders " + folders.length, !refreshes && screen.view.docsStatus.embedUsage.raised &&
+        calls.length === before + 1 && calls[before].input.length === 1 && calls[before].model === "embed-a" &&
+        screen.view.docsStatus.embedUsage.today === 444 + calls.length * 7);
+    }
+    delete tools.embedFree;
+    const local = [["embeddingmodel", "embed-a"], ["endpoint", "http://localhost/v1/chat/completions"]];
+    policy.apply(new Map(local), "");
+    check("loopback is normally unmetered", tools.docsState().embedUsage.free);
+    policy.apply(new Map([...local, ["embeddailybudget", 444]]), "");
+    await screen.open("docs");
+    await click("raiseEmbedBudget");
+    await click("testEmbedding");
+    const usage = screen.view.docsStatus.embedUsage;
+    check("locked loopback ignores earlier raises and refuses an over-budget test", !usage.free && !usage.raised &&
+      usage.budget === 444 && calls.length === 2 && screen.view.noticeKind === "bad");
+    policy.apply(new Map([...local, ["docssearch", "keyword"]]), "");
+    await click("testEmbedding");
+    check("locked keyword policy blocks stale Test actions", !(await screen.values()).canTestEmbedding && calls.length === 2);
+  } finally {
+    screen.close();
+    delete panel.client;
+    delete tools.embedFree;
+    delete tools.docsFolders;
+    delete tools.refreshDocs;
+  }
+}
+
 async function main() {
   const ext = vscode.extensions.getExtension("gremnar.solder");
   const began = Date.now();
@@ -53,6 +99,7 @@ async function main() {
     check("model filter also applies to memory embeddings", !panel.memoryModel());
     policy.apply(new Map([["embeddingmodel", "embed-a"]]), "");
     check("memory can use an allowed model while docs remain on keywords", panel.memoryModel()?.model === "embed-a");
+    await embeddingControls(panel, policy, gs);
     await user.update("promptCaching", undefined, vscode.ConfigurationTarget.Global);
     await user.update("compactAtTokens", undefined, vscode.ConfigurationTarget.Global);
     await user.update("maxRounds", undefined, vscode.ConfigurationTarget.Global);
@@ -220,6 +267,7 @@ async function main() {
     await user.update("maxRounds", undefined, vscode.ConfigurationTarget.Global);
     await user.update("effort", undefined, vscode.ConfigurationTarget.Global);
     policy.apply(new Map(), "");
+    panel.tools.dispose();
     fs.rmSync(gs, { recursive: true, force: true });
   }
 }

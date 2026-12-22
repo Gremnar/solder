@@ -577,7 +577,7 @@
       if (s.tabSeq) settingsTabSeq = s.tabSeq;
     }
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
-    const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch,
+    const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch, canTestEmbedding: s.canTestEmbedding,
       promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
       maxRoundsCustom: !!s.maxRoundsCustom, maxRoundsDefault: s.maxRoundsDefault,
       locked: s.locked, orgDocs: s.orgDocs, docsLocked: s.docsLocked, orgRules: s.orgRules, policyError: s.policyError,
@@ -670,7 +670,7 @@
         [["keyword", "Keywords"], ["hybrid", "Keywords + meaning"]].map(([value, text]) => `<button class="seg${s.docsSearch === value ? " on" : ""}" data-sfield="docsSearch" data-value="${value}" aria-pressed="${s.docsSearch === value}">${text}</button>`).join("") + `</div>` +
         `<div class="hint">The model and budget also serve optional memory search. Enable it separately in Project knowledge, even with docs on Keywords.</div>` +
         label("Embeddings model", "embeddingModel", saved("embeddingModel")) + `<div class="row-field"><input class="field" id="sf-embeddingModel" data-field="embeddingModel" spellcheck="false" placeholder="The gateway's embeddings model id" value="${escape(s.embeddingModel)}">` +
-            (s.docsSearch === "hybrid" ? `<button class="link-button" data-sact="testEmbedding">Test</button>` : "") + "</div>" +
+            (s.canTestEmbedding ? `<button class="link-button" data-sact="testEmbedding" title="Send a short test sentence to the embeddings model">Test</button>` : "") + "</div>" +
             label("Daily budget", "embedBudget", saved("embedBudget")) + `<div class="row-field"><input class="field" id="sf-embedBudget" data-field="embedBudget" inputmode="numeric" spellcheck="false" value="${escape(String(s.embedBudget))}"><span class="grey">tokens a day</span></div>` +
             `<div class="hint" id="embed-today">${embedTodayHtml(s)}</div>` +
             label("Pace", "embedRate", saved("embedRate")) + `<div class="row-field"><input class="field" id="sf-embedRate" data-field="embedRate" inputmode="numeric" spellcheck="false" value="${escape(String(s.embedRate))}"><span class="grey">tokens a minute</span></div>` +
@@ -941,14 +941,14 @@
       `<div class="hint">${status}</div>${button}</div>`;
   }
 
-  /** Today's embedding against the daily budget, for the Docs tab (with Raise for today once it's reached). @param {any} s */
+  /** The daily budget applies even without a docs index. @param {any} s */
   function embedTodayHtml(s) {
-    const m = s.docsStatus?.meaning;
+    const m = s.docsStatus?.embedUsage;
     if (!m) return "";
-    if (m.free) return "A gateway on this PC: embedding isn't counted.";
-    const reached = Number(m.today) >= Number(m.budget);
-    return `Embedded today: ${compact(Number(m.today) || 0)} of ${compact(Number(m.budget) || 0)} tokens${m.raised ? " (raised for today)" : ""}.` +
-      (reached || m.paused ? (s.locked?.embedBudget ? " It waits for tomorrow (midnight UTC)." : ` It waits for tomorrow (midnight UTC), or <button class="link" data-sact="raiseEmbedBudget">raise it for today</button>.`) : "");
+    if (m.free) return "Solder excludes this local gateway from the daily embedding budget.";
+    return `Used today: ${m.today.toLocaleString("en-US")} of ${m.budget.toLocaleString("en-US")} embedding tokens${m.raised ? " (raised for today)" : ""}. ` +
+      (s.locked?.embedBudget ? "Set by your organization. Resets at midnight UTC." : !s.canTestEmbedding ? "" :
+        `<button class="link" data-sact="raiseEmbedBudget">Raise for today</button> (until midnight UTC).`);
   }
 
   /**

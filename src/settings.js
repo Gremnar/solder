@@ -5,7 +5,7 @@
  * API key (secret storage) and the docs index's state, so the everyday ones are a click away.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, isConfigured, READ_ONLY_UNREAD } = require("./config.js");
+const { config: solderSettings, policy, embeddingAllowed, readOnly, notifyWhenAway, autoPreview, isConfigured, READ_ONLY_UNREAD } = require("./config.js");
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
@@ -109,6 +109,7 @@ class SettingsScreen {
     const cacheDetected = this.hooks.cacheDiscount?.() ?? null;
     const cacheActive = effectiveCacheDiscount(promptCaching, cacheDetected?.value ?? null) === "on";
     const compactAtDefault = cacheActive ? CACHED_COMPACT_AT_TOKENS : DEFAULT_COMPACT_AT_TOKENS;
+    const embeddingModel = String(config.get("embeddingModel", "")).trim();
     const compactAtConfigured = isConfigured("compactAtTokens");
     const compactAt = compactAtConfigured ? Number(config.get("compactAtTokens", compactAtDefault)) : compactAtDefault;
     const maxRoundsDefault = 0;
@@ -130,7 +131,7 @@ class SettingsScreen {
         : { path: String(item?.path ?? ""), about: String(item?.about ?? "") }).filter((d) => d.path),
       docsStatus: this.hooks.docs(),
       docsSearch: String(config.get("docsSearch", "keyword")) === "hybrid" ? "hybrid" : "keyword",
-      embeddingModel: String(config.get("embeddingModel", "")),
+      embeddingModel, canTestEmbedding: embeddingAllowed(embeddingModel),
       embedBudget: Number(config.get("embedDailyBudget", 250_000)),
       embedRate: Number(config.get("embedTokensPerMinute", 250_000)),
       embeddingsCache: String(config.get("embeddingsCache", "") || ""),
@@ -510,7 +511,7 @@ class SettingsScreen {
         if (policy.locked("embedDailyBudget")) { note("Your organization sets the daily embedding budget.", "bad"); return; }
         this.hooks.raiseEmbedBudget();
         Object.assign(view, { docsStatus: this.hooks.docs() });
-        note("Raised for today (until midnight UTC). Embedding carries on in the background.", "ok");
+        note("Raised for today (until midnight UTC).", "ok");
         return;
       case "resetCompactAt":
         if (view.locked?.compactAt) { note("Your organization sets this.", "bad"); return; }
@@ -523,9 +524,11 @@ class SettingsScreen {
       case "testEmbedding": {
         const model = String(solderSettings().get("embeddingModel", "")).trim();
         if (!model) { note("Type the embeddings model's id first.", "bad"); return; }
+        if (!embeddingAllowed(model)) { note("Your organization does not allow this embeddings model.", "bad"); return; }
         note("Testing the embeddings model…");
         try {
           const { dims, tokens } = await this.hooks.testEmbedding(model);
+          if (current()) view.docsStatus = this.hooks.docs();
           note(`It works: ${dims.toLocaleString("en-US")} numbers for each passage${tokens ? `, ${tokens} tokens for that test` : ""}.`, "ok");
         } catch (error) {
           note(messageOf(error), "bad");

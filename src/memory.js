@@ -621,24 +621,29 @@ class MemoryTurn {
       const similarity = scores?.get(fact) || 0;
       const named = exact.size && identifiers(fact.topic + " " + fact.text).some(t => exact.has(t));
       this.reasons.set(fact, [named ? "exact identifier" : lexical ? "keywords" : "", similarity ? "meaning " + similarity.toFixed(2) : ""].filter(Boolean).join(" + "));
-      return (named ? 100 : 0) + lexical + similarity;
+      return { fact, lexical: (named ? 100 : 0) + lexical, similarity,
+        decision: fact.kind === "Decision" && !this.isPersonal(fact) };
     };
+    // A perfect cosine is still a meaning match. Compare keyword strength
+    // separately so a preference cannot crowd out a comparable project decision.
+    /** @param {ReturnType<typeof score>} a @param {ReturnType<typeof score>} b */
+    const compare = (a, b) => b.lexical - a.lexical || Number(b.decision) - Number(a.decision) || b.similarity - a.similarity;
     const preferences = (profile?.facts || []).map(fact => {
       const words = subjects(fact.text);
       if (words.has("powershell")) words.delete("windows");
       const hits = [...words].filter(t => lookup.has(t));
-      const weight = score(fact, hits.length >= 2 || hits.some(t => t.length >= 4) ? hits.length : 0);
+      const match = score(fact, hits.length >= 2 || hits.some(t => t.length >= 4) ? hits.length : 0);
       // For a paraphrase, compare the recalled subject itself against instructions and local decisions.
-      return { fact, hits: scores?.get(fact) ? [...words] : hits, score: weight };
-    }).filter(m => m.score);
+      return { ...match, hits: match.similarity ? [...words] : hits };
+    }).filter(m => m.lexical || m.similarity);
     const shared = new Set(preferences.flatMap(m => m.hits));
     const ranked = (this.project ? this.state.facts : []).map(fact => {
       const words = fact.topic + " " + fact.text;
       const hits = overlap(this.words, words);
       const named = hits.some(t => lookup.has(t) && t.length >= 5 && fact.topic.split("-").includes(t));
       const exception = fact.kind === "Decision" && (overlap(shared, words).length || preferences.some(p => p.fact.topic === fact.topic));
-      return { fact, score: score(fact, hits.length >= 2 || named ? hits.length : exception ? 1 : 0) };
-    }).filter(m => m.score).sort((a, b) => b.score - a.score);
+      return score(fact, hits.length >= 2 || named ? hits.length : exception ? 1 : 0);
+    }).filter(m => m.lexical || m.similarity).sort(compare);
     this.relevant = ranked.slice(0, 5).map(m => m.fact);
     if (preferences.length) {
       const chat = this.run.chat;
@@ -649,7 +654,7 @@ class MemoryTurn {
       for (const pref of preferences) {
         if (!pref.hits.some(t => rules.has(t) || local.has(t)) && !decisions.some(m => m.topic === pref.fact.topic)) ranked.push(pref);
       }
-      ranked.sort((a, b) => b.score - a.score);
+      ranked.sort(compare);
     }
     const seen = (question + "\n" + this.recent).toLowerCase();
     this.matches = [];
