@@ -520,7 +520,8 @@ class Engine {
       const hadBatch = !!chat.batchOwner;
       endBatch(chat);
       if (loop) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
-      if (!failed && !stopped && !controller.signal.aborted && !this.steers.length) this.host.memory?.finish();
+      if (!failed && !stopped && !controller.signal.aborted && !this.steers.length && this.host.memory?.finish())
+        await this._save(chat).catch(() => {});
       this.busy = false;
       this.controller = null;
       this.approvals.clear();

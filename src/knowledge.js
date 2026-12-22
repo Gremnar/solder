@@ -206,7 +206,7 @@ class Knowledge {
       try {
         // An ordinary SQLite preview (including read_file) samples text columns.
         // Keep the body and source together in a BLOB. This is not encryption.
-        db.exec("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS notes (" +
+        db.exec("PRAGMA busy_timeout=150; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS notes (" +
           "scope TEXT, id TEXT, rev TEXT, updated INTEGER, data BLOB CHECK(length(data)<=24000), PRIMARY KEY(scope,id)) STRICT");
         return fn(db);
       } finally { db.close(); }
@@ -281,4 +281,4 @@ class Knowledge {
   }
 }
 
-module.exports = { digest, validate, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem };
+module.exports = { MAX_NOTES, digest, validate, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem };

@@ -220,6 +220,27 @@ exports.run = async function () {
     fresh();
     await send({ text: ask });
     check("changed saved file stays out of recall", !JSON.stringify(asks.at(-1)).includes("Checkpoint records"));
+    const verify = async (/** @type {string} */ line) => {
+      fresh();
+      script.push({ content: "", calls: [{ id: "verify", name: "read_file", arguments: JSON.stringify({ path: "notes.md" }) }] },
+        { content: "Checked.\nSOLDER_MEMORY|" + line, calls: [] });
+      await send({ text: "Recheck checkpoint format in notes.md." });
+    };
+    await verify("Remove|checkpoint-format|Checkpoint format retired.");
+    check("stale finding only goes to a reader and invented evidence cannot retire it",
+      !JSON.stringify(asks.at(-2)).includes("Checkpoint records") && JSON.stringify(asks.at(-1)).includes("Outdated finding") &&
+      panel.knowledge.memory.read(scope).facts[0]?.rev === memory.facts[0].rev);
+    await verify("Finding|rechecked-format|Checkpoint records use plain Markdown.|notes.md");
+    const refreshed = panel.knowledge.memory.read(scope).facts;
+    check("verified same-text refresh keeps identity and advances revision", refreshed.length === 1 &&
+      refreshed[0].id === memory.facts[0].id && refreshed[0].rev !== memory.facts[0].rev);
+    await editor.edit(edit => edit.insert(new vscode.Position(0, 0), "Checkpoint format retired.\n"));
+    await editor.document.save();
+    await verify("Remove|checkpoint-format|Checkpoint format retired.");
+    check("literal current evidence retires one obsolete finding", !panel.knowledge.memory.read(scope).facts.length);
+    await verify("Finding|checkpoint-format|Checkpoint formats are retired.|notes.md");
+    await editor.edit(edit => edit.insert(new vscode.Position(0, 0), "New Markdown checkpoint documents.\n"));
+    await editor.document.save();
     await open(2, 4, "Correct", "Checkpoint documents are Markdown.", "Refresh link");
     fresh();
     await send({ text: ask });

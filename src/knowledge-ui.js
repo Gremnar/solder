@@ -5,7 +5,7 @@
 const { ProjectMemory } = require("./memory.js");
 const crypto = require("node:crypto");
 const path = require("node:path");
-const { Knowledge, KnowledgeError, scopes, snapshot, freshness, problem } = require("./knowledge.js");
+const { MAX_NOTES, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem } = require("./knowledge.js");
 
 /** @typedef {import("./knowledge.js").Scope} Scope */
 /** @typedef {import("./knowledge.js").Note} Note */
@@ -72,6 +72,10 @@ class KnowledgeUI {
   /** @param {Scope} scope @param {string} kind @param {Note} [previous] */
   async edit(scope, kind, previous) {
     const win = this.api.window;
+    if (!previous) {
+      const { notes, damaged } = this.store.inspect(scope);
+      if (notes.length + damaged.length >= MAX_NOTES) throw new KnowledgeError("This folder has 100 notes. Forget one to make room.");
+    }
     const text = await win.showInputBox({ title: kind + " · " + scope.root, value: previous?.text,
       prompt: "One line, up to 2,000 characters. Keep credentials and sensitive details out.", validateInput: (value) => problem(value) || null });
     if (!text?.trim()) return;

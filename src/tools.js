@@ -650,7 +650,7 @@ class WorkspaceTools {
     }
   }
 
-  /** Only set on a parent run's private tools view. @type {((full:string, shown:string, start:number, text:string)=>void)|undefined} */
+  /** Only set on a parent run's private tools view. @type {((full:string, shown:string, start:number, text:string, output:string)=>void)|undefined} */
   observeRead;
 
   // ------------------------------------------------------------------ read_file --
@@ -804,7 +804,7 @@ class WorkspaceTools {
     if (!document.getText().length) output = RESULTS.readEmpty;
     // A folder's AGENTS.md rides along as `keep`, so it stays when this result is later cut (skip if Stop already fired).
     const agents = signal?.aborted ? "" : this.nestedAgents(file, chat);
-    if (!isOffice(file.full) && !isSqlite(file.full)) this.observeRead?.(file.full, file.shown, start, document.getText());
+    if (!isOffice(file.full) && !isSqlite(file.full)) this.observeRead?.(file.full, file.shown, start, document.getText(), output);
     return { output, observed: { path: file.shown, start, end, total, partial, clipped,
       extracted: isOffice(file.full) || isSqlite(file.full) }, summary: `Read ${file.shown}` + (partial ? ` · lines ${start}–${end} of ${total}` : ` · ${total} lines`),
       ...(agents ? { keep: agents } : {}) };

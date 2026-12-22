@@ -9,7 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
 const { Engine } = require("../src/engine.js");
-const { snapshot } = require("../src/knowledge.js");
+const { snapshot, digest } = require("../src/knowledge.js");
 const { KnowledgeUI } = require("../src/knowledge-ui.js");
 const { ChatStore } = require("../src/store.js");
 const { ProjectList, createProject } = require("../src/projects.js");
@@ -1115,8 +1115,7 @@ test("automatic learning and fresh recall across lanes, scope, correction and Fo
   assert.doesNotMatch(store.text(b.id) || "", /semicolons|SOLDER_MEMORY/);
   assert.match(await ask("Check ledger exports."), /Ledger exports use commas/);
   const forgotten = memory.read(scope);
-  forgotten.facts = [];
-  memory.write(scope, forgotten);
+  memory.write(scope, forgotten, { old: forgotten.facts[0] });
   assert.doesNotMatch(await ask("Check ledger exports."), /session_id|Ledger exports use commas/);
   assert.equal(ui.store.list(scope)[0].text, marker);
   await ask("Check ledger exports.", "Decision|ledger-exports|Ledger exports probably use commas.");
@@ -1176,6 +1175,86 @@ async function meaningSetup(t, embed) {
   return { ...s, pick: memoryControls(panel.knowledge), requests, usage };
 }
 
+test("upgrade, reopen, repair and index both memory levels beyond 40 without losing early or late observations", async t => {
+  const { panel, ui, scope, memory, fresh, ask, requests, pick } = await meaningSetup(t, () => [0, 1]);
+  const personal = { key: "personal" };
+  const endpoint = memory.route(panel.chat).endpoint;
+  const meaning = memory.search.config(endpoint)?.grant;
+  ui.store.withDB(db => {
+    db.exec("DELETE FROM memory_settings; CREATE TABLE automatic(scope TEXT PRIMARY KEY,rev TEXT,turns INTEGER,data BLOB) STRICT");
+    for (const key of [scope.key, personal.key]) {
+      const prefix = key === scope.key ? "local" : "profile";
+      const facts = Array.from({ length: 40 }, (_, i) => ({ topic: prefix + i, kind: "Decision", source: null,
+        text: "Use " + prefix + i + " for samples.", updated: 1 + i, pinned: !i }));
+      const data = Buffer.from(JSON.stringify({ endpoint, meaning, grant: prefix, facts }));
+      db.prepare("INSERT INTO automatic VALUES (?,?,?,?)").run(key, "old-" + digest(data), 3, data);
+    }
+  });
+  const reopened = new KnowledgeUI(api, panel, () => {}).memory;
+  assert.equal(reopened.read(scope).turns, 3);
+  assert.ok(reopened.read(personal).facts.at(-1)?.pinned);
+  await ask("Use TSV for invoicing.", "Decision|invoicing|Invoices use TSV.");
+  await ask("I prefer explanations with short examples.", "Personal|examples");
+  assert.equal(memory.read(scope).facts.length, 41);
+  assert.equal(memory.read(personal).facts.length, 41);
+  fresh();
+  assert.match(await ask("Check local0 and profile0."), /local0 for samples/);
+  assert.match(await ask("Check invoicing and examples."), /Invoices use TSV/);
+  assert.deepEqual(requests.map(a => a.length), [33, 33, 19, 1]);
+  assert.equal(new Set(requests.flatMap(a => a.slice(1))).size, 82);
+  await pick(true, "profile0", "Correct", "I prefer compact interfaces with short comments.");
+  await ask("I prefer concise explanations with short examples.", "Personal|examples");
+  assert.match(reopened.read(personal).facts[0].text, /concise explanations/);
+  await ask("I prefer short replies.", "Personal|replies");
+  await ask("Use CRLF for scripts.", "Decision|scripts|Scripts require CRLF.");
+  assert.equal(reopened.read(personal).facts.length, 42);
+  assert.equal(reopened.read(scope).facts.length, 42);
+  const damaged = memory.read(scope).facts[2];
+  ui.store.withDB(db => db.prepare("UPDATE memory_items SET data=x'00' WHERE scope=? AND id=?").run(scope.key, damaged.id || ""));
+  assert.equal(memory.read(scope).damaged.length, 1);
+  fresh();
+  assert.match(await ask("Check the invoicing choice."), /Invoices use TSV/);
+  await pick(false, "damaged", "Forget");
+  await pick(false, "toggle");
+  assert.equal(memory.read(scope).damaged.length, 0);
+  assert.equal(memory.read(scope).endpoint, "");
+  assert.equal(ui.store.list(scope)[0].text, marker);
+});
+
+test("active maintenance needs a specific reversal and honors user edits, scope and late Forget", async t => {
+  const { ask, scope, fresh, panel, memory, pick, project } = await meaningSetup(t);
+  await pick(true, "toggle", "Enable");
+  await ask("I prefer compact interfaces.", "Personal|interface");
+  await ask("Ledger exports use tabs.", "Decision|ledger-exports|Ledger exports use tabs.");
+  const initial = memory.read(scope).facts[0];
+  fresh();
+  await ask("Check ledger exports.", "Remove|ledger-exports");
+  assert.match(panel.chat.messages[0].meta.recall.change, /Skipped/);
+  await ask("Ledger exports now use commas.", "Decision|ledger-exports|Ledger exports use commas.");
+  const corrected = memory.read(scope).facts[0];
+  assert.equal(corrected.id, initial.id);
+  assert.notEqual(corrected.rev, initial.rev);
+  await ask("We no longer use compact interfaces here.", "RemovePersonal|interface");
+  fresh(project);
+  assert.match(await ask("Which interfaces?"), /compact interfaces/);
+  await ask("Across my work I no longer prefer compact interfaces.", "RemovePersonal|interface");
+  assert.equal(memory.read({ key: "personal" }).facts.length, 0);
+  fresh();
+  await ask("We have not retired ledger exports.", "Remove|ledger-exports");
+  assert.equal(memory.read(scope).facts.length, 1);
+  fresh();
+  await ask("We no longer use ledger exports.", "Remove|ledger-exports");
+  assert.equal(panel.chat.messages[0].meta.recall.change, "Project removed");
+  fresh();
+  assert.doesNotMatch(await ask("Check ledger exports."), /Ledger exports use/);
+  await ask("Ledger exports use tabs.", "Decision|ledger-exports|Ledger exports use tabs.");
+  await ask("We retired ledger exports.", "Remove|ledger-exports", () => pick(false, "ledger-exports", "Correct", "Ledger exports use spaces."));
+  await ask("We retired ledger exports.", "Remove|ledger-exports");
+  assert.equal(memory.read(scope).facts[0].text, "Ledger exports use spaces.");
+  await ask("Use tabs again for ledger exports.", "Decision|ledger-exports|Ledger exports use tabs.", () => pick(false, "ledger-exports", "Forget"));
+  assert.equal(memory.read(scope).facts.length, 0);
+});
+
 test("meaning has separate grants, scoped inputs, reusable vectors, fresh paraphrases and inspectable reasons", async t => {
   const { pick, panel, fresh, project, ask, requests, usage, settings, scope, memory, store } = await meaningSetup(t);
   const ldap = "Use LDAP queries over slow connections.", pref = "I prefer compact interfaces.";
@@ -1188,7 +1267,7 @@ test("meaning has separate grants, scoped inputs, reusable vectors, fresh paraph
   const local = memory.read(scope);
   local.facts.push({ topic: "repair-guide", kind: "Finding", text: "The repair routine uses a saved journal.",
     updated: Date.now(), source: snapshot(scope, file, 1) });
-  memory.write(scope, local);
+  memory.write(scope, local, { next: local.facts.at(-1) });
   fs.writeFileSync(file, "changed");
   fresh();
   assert.doesNotMatch(await ask(vpn + " " + layout), /LDAP|compact interfaces/);
@@ -1233,7 +1312,7 @@ test("meaning has separate grants, scoped inputs, reusable vectors, fresh paraph
     topic, text: "LDAP uses format " + topic, kind: "Decision", updated: Date.now(), source: null,
   });
   many.facts.push({ topic: "status", text: "E099 indicates overload.", kind: "Decision", updated: Date.now(), source: null });
-  memory.write(scope, many);
+  for (const next of many.facts.filter(f => !f.id)) memory.write(scope, many, { next });
   const capped = await ask("E099 " + vpn);
   assert.match(capped, /E099 indicates overload/);
   assert.equal(panel.chat.messages[0].meta.recall.matches.length, 3);
@@ -1408,7 +1487,7 @@ test("subsystem mentions preserve decisions, file findings and the specific pers
   const state = memory.read(scope);
   state.facts.push({ topic: "preview-helper", kind: "Finding", text: "The preview helper uses a deferred queue.",
     updated: Date.now(), source: snapshot(scope, file, 1) });
-  memory.write(scope, state);
+  memory.write(scope, state, { next: state.facts.at(-1) });
   const mention = "This Windows repository contains Active Directory scripts and a preview helper.";
   for (const context of [{ instructions: [{ path: "AGENTS.md", text: mention }] }, { rules: mention }]) {
     panel.promptContext = () => ({ workspace: "synthetic", ...context });
@@ -1520,23 +1599,24 @@ test("paused review setup and a sibling memory change during gateway cooldown", 
   endpoint = base + "changed";
   await memory.open(memory.ui.choices(panel.chat, true)[0]);
   endpoint = base;
+  await ask("Use tabs for ledger exports.", "Decision|ledger-format|Ledger exports use tabs.");
+  fresh();
   gateway._waitCooldown = async () => {
     const peer = memory.read(scope);
-    peer.facts.push({ kind: "Decision", topic: "ledger-format", text: "Ledger exports use tabs.", updated: Date.now(), source: null });
-    memory.write(scope, peer);
+    memory.write(scope, peer, { next: { kind: "Decision", topic: "dates", text: "Show dates in UTC.", updated: Date.now(), source: null } });
   };
-  await ask("Use orange buttons.", "Decision|button-style|Use orange buttons.");
-  assert.deepEqual(memory.read(scope).facts.map(f => f.topic), ["ledger-format"]); // Sent, no stale write.
+  const wire = await ask("Use orange buttons for ledger exports.", "Decision|button-style|Use orange buttons.");
+  assert.match(wire, /Ledger exports use tabs/);
+  assert.deepEqual(memory.read(scope).facts.map(f => f.topic).sort(), ["button-style", "dates", "ledger-format"]);
   for (const recalled of [true, false]) {
     fresh();
     gateway._waitCooldown = async () => {
       const peer = memory.read(scope);
-      if (recalled) peer.facts = [];
-      else peer.endpoint = "";
-      memory.write(scope, peer);
+      if (recalled) memory.write(scope, peer, { old: peer.facts.find(f => f.topic === "ledger-format") });
+      else { peer.endpoint = ""; memory.write(scope, peer); }
     };
     await run({ type: "send", chatId: panel.chat.id, text: recalled ? "Check ledger exports." : "Check the buttons.", knowledge: "" });
-    assert.equal(sent.length, 1, "retired context or consent must still abort");
+    assert.equal(sent.length, 2, "retired context or consent must still abort");
   }
 });
 
@@ -1558,6 +1638,9 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   let answer = "SAVE 1 ledger-exports";
   gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
     reviews.push(JSON.parse(String(body)));
+    if (reviews.length === 1 && answer === "SAVE 1 ledger-exports") memory.write(scope, memory.read(scope), {
+      next: { kind: "Decision", topic: "dates", text: "Show dates in UTC.", updated: Date.now(), source: null },
+    });
     return { content: answer, finishReason: "stop", calls: [] };
   };
   const cycle = async (n = 5) => {
@@ -1585,7 +1668,9 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   assert.equal(reviews[0].messages.length, 1);
   assert.match(JSON.stringify(reviews), /semicolons/);
   assert.doesNotMatch(JSON.stringify(reviews), /pipes|implementation|fallback format|alternate project|account|pasted|attached|private-finding|Unrelated synthetic|session_id|max_tokens/);
-  assert.deepEqual(memory.read(scope).facts.map(f => f.text), [decision]);
+  const concurrent = memory.read(scope);
+  assert.deepEqual(concurrent.facts.map(f => f.text), [decision, "Show dates in UTC."]);
+  memory.write(scope, concurrent, { old: concurrent.facts[1] });
   fresh();
   assert.match(await ask("Check ledger exports."), /semicolons/);
   await ask("Our ledger exports now use tabs.");
@@ -1628,8 +1713,7 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   assert.equal(memory.read(scope).facts.length, 2);
   gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
     const peer = memory.read(scope);
-    peer.facts[1].text = "Ledger exports use spaces.";
-    memory.write(scope, peer);
+    memory.write(scope, peer, { old: peer.facts[1], next: { ...peer.facts[1], text: "Ledger exports use spaces." } });
     return whole(body);
   };
   await cycle();
@@ -1642,8 +1726,7 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   await ask("Ledger exports must use commas.");
   gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
     const peer = memory.read(scope);
-    peer.facts = [];
-    memory.write(scope, peer);
+    memory.write(scope, peer, { old: peer.facts[0] });
     return whole(body);
   };
   await cycle(4);
@@ -1651,7 +1734,7 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   assert.deepEqual(memory.read(scope).facts, []); // Forget won while SAVE was in flight.
   const correctedByUser = memory.read(scope);
   correctedByUser.facts = [{ topic: "ledger-format", kind: "Decision", text: decision, pinned: true, updated: Date.now(), source: null }];
-  memory.write(scope, correctedByUser);
+  memory.write(scope, correctedByUser, { next: correctedByUser.facts[0] });
   gateway._wholeOnce = whole;
   answer = "SAVE 1 new-ledger-format";
   await ask("Ledger exports must use commas.");
@@ -1666,8 +1749,9 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   const state = memory.read(scope);
   const finding = { topic: "sync-implementation", kind: "Finding", text: "Sync uses the Active Directory module for slow connections.",
     updated: 1, source: snapshot(scope, file, 1) };
-  state.facts = [...Array.from({ length: 6 }, (_, i) => ({ ...finding, source: stale, topic: "stale-" + i })), finding];
-  memory.write(scope, state);
+  memory.write(scope, state, { old: state.facts[0] });
+  memory.write(scope, state, { next: finding });
+  for (let i = 0; i < 6; i++) memory.write(scope, state, { next: { ...finding, source: stale, topic: "stale-" + i, text: finding.text + i } });
   const ldap = "We use LDAP queries instead of the Active Directory module for slow connections.";
   const timeout = "Always set a 5 second timeout on LDAP queries over slow connections.";
   await ask(ldap + " Can you update sync.ps1?");

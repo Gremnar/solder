@@ -717,3 +717,13 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Measured offline.** Scripted Tool and Assist chats carried a PowerShell preference to a fresh project while honoring a local exception and a written rule. Three total matches fit in one request. The existing project reviewer received no personal candidate before separate approval. One combined review selected a missed UI preference and a later personal-only review corrected it. Peer Forget won over late foreground and background saves. An isolated VS Code check recalled a preference in a second folder while keeping a file finding and manual note in the first.
 
 **Limits.** No live model or pricing test. Revisit the sentence filter, topic reuse and prompt length if ordinary preferences are missed, unrelated preferences travel or corrections produce duplicates.
+
+### SIM-050 — Maintain a specific automatic memory while coding (2026-12-21)
+
+**Hypothesis.** Showing update dates and asking the active model to check observations against current evidence should help it correct outdated advice during ordinary work. A changed file or an old date alone cannot justify removal.
+
+**Change.** The Tool and Assist suffix allows one proposal per successful answer. A current user reversal can retire a matching observation. Personal reversals require explicit general scope. A parent read can bring one outdated finding into a free slot for verification. The model can refresh it or quote direct retirement evidence from that read. The host checks the target revision, current consent, protected edits and supporting evidence. No extra chat request runs.
+
+**Measured offline.** Scripted chats retained independent saves during cooldown, corrected a recalled decision, rejected a negated reversal and honored a local exception without deleting a personal preference. A correction and Forget each beat a late reply. In isolated VS Code, a changed source stayed out of normal recall. After reading it, a fabricated passage failed, a same-text refresh kept the original identity and a literal retirement statement allowed removal. A separate synthetic index built 82 entries in batches of 32, 32 and 18, followed by a question alone.
+
+**Limits.** Scripted responses test delivery and checks. They do not measure live model judgment, semantic accuracy or compliance with the final-line format. A model can misinterpret a statement or miss a change. Inspect the memory chip and use Correct or Forget when needed.

@@ -4,30 +4,15 @@
 const { normalised, vectorProblem, packShared, unpackShared, MAX_DIMS } = require("./docs.js");
 const { digest } = require("./knowledge.js");
 
-/** @typedef {import("node:sqlite").DatabaseSync} DB */
-/** @typedef {{scope:string, text:string}} Entry */
-/** @param {DB} db */
-function ensure(db) {
-  db.exec("CREATE TABLE IF NOT EXISTS memory_vectors(scope TEXT, id TEXT, data BLOB CHECK(length(data)<66000), PRIMARY KEY(scope,id)) STRICT");
-}
-
-/** @param {string} grant @param {string} text */
-function id(grant, text) { return digest(grant + text); }
-
-/** Same transaction as the edit, Forget or revocation. @param {DB} db @param {string} scope
- * @param {{meaning?:string, facts:{text:string}[]}} state */
-function prune(db, scope, state) {
-  ensure(db);
-  const keys = state.meaning ? state.facts.map(f => id(state.meaning || "", f.text)) : [];
-  db.prepare("DELETE FROM memory_vectors WHERE scope=? AND id NOT IN (" + keys.map(() => "?").join(",") + ")").run(scope, ...keys);
-}
-
+/** @typedef {import("./memory-store.js").Fact} Fact */
+/** @typedef {{scope:string, fact:Fact}} Entry */
 class MemorySearch {
   /** @param {import("./knowledge-ui.js").KnowledgeUI} ui */
   constructor(ui) {
     this.ui = ui;
     this.busy = false;
     this.next = 0;
+    this.cursor = 0;
     this.retry = { grant: "", at: 0 };
   }
 
@@ -46,8 +31,8 @@ class MemorySearch {
 
   /** One bounded foreground call. Never retry, queue behind another question or persist a query vector.
    * @param {string} question @param {Entry[]} entries @param {{grant:string,model:string,floor:number,locked?:boolean}} config
-   * @param {AbortSignal} stop @param {(checkSources?:boolean)=>boolean} current */
-  async match(question, entries, config, stop, current) {
+   * @param {AbortSignal} stop @param {(facts:Fact[], db?:import("node:sqlite").DatabaseSync)=>boolean} current @param {(fact:Fact)=>boolean} fresh */
+  async match(question, entries, config, stop, current, fresh) {
     const { store, panel } = this.ui;
     const { grant, model, floor } = config;
     if (this.busy) return "another search is running";
@@ -56,17 +41,38 @@ class MemorySearch {
     /** @type {Map<string, number>} */
     const missing = new Map();
     const rows = store.withDB(db => {
-      ensure(db);
-      const read = db.prepare("SELECT data FROM memory_vectors WHERE scope=? AND id=?");
-      return entries.map(({ scope, text }) => {
-        const key = id(grant, text);
-        const row = read.get(scope, key);
-        const bytes = row && unpackShared(Buffer.from(/** @type {Uint8Array} */ (row.data)), 1)?.[0];
-        const vector = bytes && new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
-        if (!vector && !missing.has(text)) missing.set(text, input.push(text) - 1);
-        return { scope, key, text, vector };
-      });
+      const read = db.prepare("SELECT id,data FROM memory_vectors WHERE scope=?");
+      const cached = new Map();
+      for (const key of new Set(entries.map(e => e.scope))) {
+        for (const row of read.iterate(key)) {
+          const bytes = unpackShared(Buffer.from(/** @type {Uint8Array} */ (row.data)), 1)?.[0];
+          if (bytes) cached.set(key + row.id, new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4));
+        }
+      }
+      return entries.map(({ scope, fact }) => ({ scope, fact, vector: cached.get(scope + fact.id) }));
     });
+    // Skip unavailable sources without letting a long stale prefix starve later
+    // batches. Only vectors persist, the scan position is a per-window hint.
+    const batch = [];
+    let checks = 32, eligible = false, pending = false;
+    const start = this.cursor % rows.length;
+    this.cursor = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const pos = (start + i) % rows.length;
+      const { fact, vector } = rows[pos];
+      if (vector && eligible) continue;
+      if (batch.length >= 32 || (fact.source && checks-- <= 0)) {
+        if (!pending) this.cursor = pos;
+        pending = true;
+        continue;
+      }
+      if (!fresh(fact)) continue;
+      eligible = true;
+      if (vector) continue;
+      batch.push(fact);
+      if (!missing.has(fact.text)) missing.set(fact.text, input.push(fact.text) - 1);
+    }
+    if (!eligible) return "nothing current to index";
     const tools = panel.tools;
     const budget = tools.embedFree() && !config.locked ? null : tools.embedBudget();
     const estimate = input.reduce((n, s) => n + Math.ceil(s.length / 4), 0);
@@ -79,19 +85,20 @@ class MemorySearch {
     this.busy = true;
     let tokens = 0;
     try {
-      if (signal.aborted || !current()) return "memory changed";
+      if (signal.aborted || !current(batch)) return "memory changed";
       tokens = estimate;
       const timeout = new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
       const result = await Promise.race([tools.embedder(model, input, signal, true), timeout]);
       if (Number.isSafeInteger(result.tokens) && result.tokens > 0) tokens = result.tokens;
-      if (signal.aborted || !current(true)) return "memory changed";
+      if (signal.aborted || !current(batch)) return "memory changed";
       if (vectorProblem(result.vectors, input.length, 0) || result.vectors[0].length > MAX_DIMS) return "invalid embeddings";
       const vectors = result.vectors.map(normalised);
       if (vectors.some((/** @type {Float32Array} */ v) => !v.some(Boolean))) return "invalid embeddings";
       const query = vectors[0];
       /** @type {Map<string, number>} */
       const scores = new Map();
-      for (const { text, vector } of rows) {
+      for (const { fact: { text }, vector } of rows) {
+        if (!vector && !missing.has(text)) continue;
         if (vector && vector.length !== query.length) return "model resized · turn meaning off and on";
         const v = vector || vectors[/** @type {number} */ (missing.get(text))];
         let score = 0;
@@ -101,14 +108,14 @@ class MemorySearch {
       if (missing.size) store.withDB(db => {
         db.exec("BEGIN IMMEDIATE");
         // Another window may have revoked, edited or forgotten an entry in flight.
-        if (!current()) throw new Error("Memory changed");
+        if (signal.aborted || !current(batch, db)) throw new Error("Memory changed");
         const save = db.prepare("INSERT OR REPLACE INTO memory_vectors VALUES (?,?,?)");
-        for (const { scope, key, vector, text } of rows) {
-          if (!vector) save.run(scope, key, packShared([Buffer.from(vectors[/** @type {number} */ (missing.get(text))].buffer)]));
+        for (const { scope, fact, vector } of rows) {
+          if (!vector && batch.includes(fact)) save.run(scope, fact.id || "", packShared([Buffer.from(vectors[/** @type {number} */ (missing.get(fact.text))].buffer)]));
         }
         db.exec("COMMIT");
       });
-      return { scores, indexed: missing.size, tokens, estimated: !(result.tokens > 0) };
+      return { scores, pending, indexed: missing.size, tokens, estimated: !(result.tokens > 0) };
     } catch (error) {
       const billed = /** @type {any} */ (error)?.tokens;
       if (Number.isSafeInteger(billed) && billed > 0) tokens = billed;
@@ -125,4 +132,4 @@ class MemorySearch {
   }
 }
 
-module.exports = { MemorySearch, prune };
+module.exports = { MemorySearch };

@@ -5677,7 +5677,7 @@ class SolderPanel {
       }
       if (message.role === "user") {
         flat.push({ kind: "user", key: "u" + index, text: message.meta?.typed ?? message.content, chips: message.meta?.chips || [],
-          recall: Array.isArray(message.meta?.recall?.matches) && ("Memory · " + message.meta.recall.matches.length + " · " + String(message.meta.recall.mode).split(" (")[0]), resume: !!message.meta?.resume, turn,
+          recall: Array.isArray(message.meta?.recall?.matches) && ("Memory · " + message.meta.recall.matches.length + " · " + (message.meta.recall.change?.split(" · ")[0] || String(message.meta.recall.mode).split(" (")[0])), resume: !!message.meta?.resume, turn,
           index, changeable: !message.meta?.resume && !(this.chat.compaction && index < this.chat.compaction.through) });
       } else if (message.role === "assistant") {
         if (message.content?.trim()) flat.push({ kind: "answer", text: message.content, incomplete: !!message.meta?.incomplete, turn });
