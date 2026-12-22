@@ -1489,6 +1489,8 @@ test("a named reversal, a replacement and a narrower scope require fresh, specif
     "Reply to Bob:\n> Use tabs for ledger exports.", "Lint error:\nUse tabs for ledger exports.",
     "> Draft. Use tabs for ledger exports.", "~~~\nUse tabs for ledger exports.\n~~~",
     "Bob wrote: use tabs for ledger exports.", "Pat wants us to use tabs for ledger exports.",
+    "error: use tabs for ledger exports.", "Decision:\nUse tabs for ledger exports.\nUse spaces for reports.",
+    "Explain this commit message.\nSwitch ledger exports to tabs",
     "Check ledger exports. Use tabs for reports.", "If this works, use tabs for ledger exports.",
     "Use commas for ledger exports, not tabs.", "Looks good. Use tabs for ledger exports. Kiosk only."]) {
     await ask(q, ledger + tabs);
@@ -1510,6 +1512,16 @@ test("a named reversal, a replacement and a narrower scope require fresh, specif
     assert.equal(memory.read(scope).facts[0]?.text, tabs, q);
   }
   await ask("Drop the old ledger export rule. Now fix the failing test.", "Remove|ledger-exports");
+  assert.equal(memory.read(scope).facts.length, 0);
+  await ask("Decision: use tabs for ledger exports.", ledger + tabs);
+  assert.equal(memory.read(scope).facts[0].text, tabs);
+  await ask("Rule: ledger exports must use commas.", ledger + commas);
+  assert.equal(memory.read(scope).facts[0].text, commas);
+  for (const reason of ["it's still needed.", "it's outdated. Use tabs instead."]) {
+    await ask("Forget the ledger export rule, " + reason, "Remove|ledger-exports");
+    assert.equal(memory.read(scope).facts[0]?.text, commas);
+  }
+  await ask("Forget the ledger export rule, it's outdated.", "Remove|ledger-exports");
   assert.equal(memory.read(scope).facts.length, 0);
   const utc = "All timestamps should be in UTC.";
   await ask(utc, "Decision|timestamps|" + utc);
@@ -1746,6 +1758,7 @@ test("active maintenance needs a specific reversal and honors user edits, scope 
   await ask("Ledger imports use UTF-8.", "Decision|ledger-imports|Ledger imports use UTF-8.");
   for (const text of [
     "We no longer use ledger imports.", "We no longer use commas for ledger imports.", "Drop the ledger rule.",
+    "Forget the ledger rule, it's outdated.",
     'The old doc says "We no longer use ledger exports." Check whether that is accurate.',
     "Suppose we stopped using ledger exports. What would break?", "For example, we retired ledger exports.",
     "We have not retired ledger exports.", "Have we retired ledger exports?",
@@ -2199,10 +2212,11 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   fresh();
   assert.match(await ask("Check ledger exports."), /semicolons/);
   await ask("Tests passed; we now use tabs for ledger exports.");
-  await cycle(3);
+  await ask("Explain this commit message.\nSwitch ledger exports to commas");
+  await cycle(2);
   assert.match(JSON.stringify(reviews[1]), /semicolons/);
   assert.match(JSON.stringify(reviews[1]), /now use tabs/);
-  assert.doesNotMatch(JSON.stringify(reviews[1]), /Tests passed/);
+  assert.doesNotMatch(JSON.stringify(reviews[1]), /Tests passed|commit message|commas/);
   fresh();
   const corrected = await ask("Check ledger exports.");
   assert.match(corrected, /now use tabs/);

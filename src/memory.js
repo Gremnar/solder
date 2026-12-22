@@ -137,6 +137,7 @@ const CHOICE = /\b(?:use[sd]?|always|never|decide[ds]?|chose[n]?|standard(?:ize)
 // Check the original block before a line break or sentence split can
 // detach a quote, indented code or a paste from its heading.
 const BLOCK = /^(?:[ \t]*(?:>|[\p{L}\p{N}_.-]+:[ \t])| {4}|\t)|:[ \t]*\r?\n|\x60{3}|~{3}/mu;
+const ANALYSIS = /(?:^|[.!?][ \t]+)(?:(?:can|could|would) you )?(?:please )?(?:check|explain|read|review|show|list|describe|verify|investigate|summari[sz]e|translate)\b/i;
 
 /** @param {string} text @param {boolean} [project] */
 function assertion(text, project = false) {
@@ -155,6 +156,12 @@ function assertion(text, project = false) {
 // must not turn into an instruction when its introductory words are removed.
 /** @param {string} question */
 function statements(question) {
+  // Strip only an affirmative inline label. A heading before a list, a
+  // speaker label or a quote still has to pass the original block checks.
+  question = question.replace(/(^|[.!?][ \t]+)(?:(?:my|our) )?(?:decision|rule|convention|correction|remember):[ \t]+(?=\p{L})/gimu, "$1");
+  // A following line may be the text to analyze. Never give the reviewer
+  // that line without its introduction as a decision in the user's voice.
+  if (question.split(/\r?\n/).slice(0, -1).some(line => ANALYSIS.test(line.trim()))) return [];
   if (BLOCK.test(question) || /["“”]|\b(?:example|suppose|hypothetical|suggestion|quote|said|says?|wrote|asked|thinks?|propose|suggest|consider|pretend)\s*[:.]\s/i.test(question)) return [];
   return question.split(/(?<=[.!?])\s+/).filter(s => assertion(s.replace(/[\r\n]/g, " "), true))
     .flatMap(s => s.split(/\r?\n+/)).map(s => s.trim()).filter(Boolean).flatMap(s => {
@@ -188,12 +195,15 @@ function withdraws(input, old, project) {
   if (!withdrawal(input)) return false;
   const words = (/** @type {string} */ s) => subjects(s.replace(/\blayouts?\b/gi, "interface")
     .replace(/\b(import|export)s\b/gi, "$1"));
-  const named = words(input.replace(GENERAL, "").replace(WITHDRAW, ""));
   const direct = /\b(?:drop(?:ped)?|remove[ds]?)\b/i.test(input);
   const rule = /\b(?:rule|requirement|preference|decision|memory|convention)\b/i;
   const namedRule = project && rule.test(input);
   // Dropping a project object is not a request to erase a memory.
   if (project && direct && !namedRule) return false;
+  // Validate the whole withdrawal above. Only a trailing explanation of
+  // obsolescence can be left out of the exact subject match.
+  const subject = namedRule ? input.replace(/,\s+it(?:['’]s| is) (?:outdated|out of date|obsolete)[.!]?$/i, "") : input;
+  const named = words(subject.replace(GENERAL, "").replace(WITHDRAW, ""));
   if (namedRule) named.delete("old");
   for (const word of named) if (rule.test(word) || /^(?:local|please|anymore|using)$/.test(word)) named.delete(word);
   if (!named.size) return false;
@@ -247,7 +257,7 @@ function grounded(input, text, old) {
   const replacement = old && /\b(?:instead|switch(?:ed)? to|replace[ds]? .+ with|moved? to)\b/i.test(input);
   if (!(CHOICE.test(input) || declaration || replacement) || (WITHDRAW.test(input) && !replacement) ||
       /\b(?:as (?:before|usual)|previous(?:ly)?|what we discussed|old (?:choice|way|format)|remembered|from (?:our|the) (?:chat|history))\b/i.test(input) ||
-      negative.test(input) !== negative.test(text) || /^(?:check|explain|read|review|show|list|describe|verify|investigate)\b/i.test(input)) return false;
+      negative.test(input) !== negative.test(text) || ANALYSIS.test(input)) return false;
   const values = (/** @type {string} */ s) => new Set(s.toLowerCase().match(/[\p{L}\p{N}_]+(?:[.][\p{L}\p{N}_]+)*|[,;|]/gu) || []);
   const before = values(old ? old.text + " " + old.topic.replaceAll("-", " ") : ""), after = values(text);
   const value = input.replace(LIMIT, "").replace(/^.*?\bshould\b/i, "");

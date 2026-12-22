@@ -777,3 +777,11 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Measured offline.** The SIM-054 development set was narrower than the independent reviewer’s unseen wording. In 35 additional scripted cases per lane, Tool, stateless Assist and held Assist each improved from 22 to 34 expected outcomes. In each five-turn review, the only candidate was the timestamp standard. Previously four pasted or attributed statements reached review and the standard was missed.
 
 **Limits.** These scripts supply the model’s proposal. No live model ran. A message mixing a pasted block with a real decision can be skipped. The composer trims leading whitespace, so indentation alone on the first line cannot identify code. Revisit with new examples of ambiguous evidence or unintended saves.
+
+### SIM-056 — Distinguish project labels from requests to analyze text (2026-12-22)
+
+**Hypothesis.** An inline “Decision” or “Rule” can introduce a user instruction. An analysis request before a line break can instead introduce borrowed text. A short reason that a named rule is obsolete need not change the subject of the withdrawal.
+
+**Measured offline.** In 30 targeted scripted cases per mode, Tool, stateless Assist and held Assist each missed five intended changes and accepted four unintended ones before the change. All 30 matched expectations afterwards. Each five-turn review received only the labelled decision where it previously received two borrowed lines. The original message still controls scope, consent and withdrawal checks.
+
+**Limits.** No live model ran. Unmarked pastes without an introduction may be indistinguishable from user instructions. An analysis request can also cause a real decision on a later line to be skipped. Revisit with observed examples before broadening the checks.
