@@ -2175,7 +2175,13 @@ test("Tool chats run past 50 rounds with default maxRounds: 0 without hitting a 
   assert.doesNotMatch(resumePrompt, /Infinity/);
 });
 
-test("panel responsiveness: ask emits user message before disk save and finishes a clean turn in one final checkpoint", async () => {
+test("panel responsiveness: prompt publish, two-window batch ownership through final save, and single Worked accounting on failed saves", async () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const os = require("node:os");
+  const { ChatStore } = require("../src/store.js");
+
+  // 1. Plain turn: user message publishes before save, finishing fires before the single combined final checkpoint.
   const order = [];
   let saveCount = 0;
   const host = {
@@ -2189,7 +2195,7 @@ test("panel responsiveness: ask emits user message before disk save and finishes
   };
   const chat = Engine.newChat();
   chat.titleSource = "user";
-  const eng = new Engine({
+  await new Engine({
     client: fakeClient([{ content: "Fast clean answer." }]),
     host,
     settings: () => ({ model: "model-a", effort: "low", maxRounds: 0, compactAt: 100_000 }),
@@ -2198,11 +2204,94 @@ test("panel responsiveness: ask emits user message before disk save and finishes
         order.push(e.type === "busy" ? `busy:${e.busy}` : e.type);
       }
     },
-  });
-  await eng.ask(chat, "Ping");
-  // User message event fires before the first save finishes; finishing fires before the single final save.
+  }).ask(chat, "Ping");
   assert.ok(order.indexOf("message") < order.indexOf("save-end:1"), `expected user message before save-end:1, got ${order.join(", ")}`);
   assert.ok(order.indexOf("finishing") !== -1 && order.indexOf("finishing") < order.indexOf("save-start:2"), `expected finishing before final save, got ${order.join(", ")}`);
   assert.equal(saveCount, 2, "clean single-turn reply uses 2 saves total (user + combined final answer/worked)");
   assert.ok(typeof chat.messages[0]?.meta?.worked === "number" && chat.messages[0].meta.worked > 0);
+
+  // 2. Two-window tool-batch race: final answer save keeps batchOwner intact, blocking a second window until release in finally.
+  const raceDir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-race-"));
+  try {
+    const owner = new ChatStore(raceDir), peer = new ChatStore(raceDir);
+    const c = Engine.newChat();
+    c.titleSource = "user";
+    let n = 0, attempted = false, peerCalls = 0, peerErr = "";
+    const read = () => ({ content: "", calls: [call("r1", "read_file", { path: "a" })] });
+    const settings = () => ({ model: "model-a", maxRounds: 5, compactAt: 100_000 });
+    const eng2 = new Engine({
+      settings,
+      client: { reply: async () => (peerCalls++, { content: "peer done", calls: [] }) },
+      host: { ...fakeHost(), save: (ch) => peer.save(ch) },
+      onEvent: () => {},
+    });
+    const events = [];
+    const eng1 = new Engine({
+      settings,
+      client: { reply: async () => n++ ? { content: "owner final", calls: [] } : read() },
+      host: {
+        ...fakeHost(),
+        save: async (ch) => {
+          if (!attempted && ch.messages.at(-1)?.content === "owner final") {
+            attempted = true;
+            assert.ok(ch.batchOwner, "batchOwner must stay set through the final answer checkpoint");
+            const loaded = peer.load(c.id);
+            try { await eng2.ask(loaded, "peer message"); }
+            catch (e) { peerErr = e instanceof Error ? e.message : String(e); }
+          }
+          await owner.save(ch);
+        },
+      },
+      onEvent: (e) => { if (e.type === "error" || e.type === "done") events.push(e.type); },
+    });
+    await eng1.ask(c, "owner request");
+    const disk = new ChatStore(raceDir).load(c.id);
+    assert.equal(peerCalls, 0, "second window must be blocked while owner holds batch through final save");
+    assert.match(peerErr, /Another window is still working on this batch/);
+    assert.deepEqual(events, ["done"]);
+    assert.equal(disk.messages.at(-1)?.content, "owner final");
+    assert.equal(disk.batchOwner, undefined, "batchOwner must be released on disk in finally");
+  } finally {
+    fs.rmSync(raceDir, { recursive: true, force: true });
+  }
+
+  // 3. Rejected final checkpoint never doubles meta.worked (both tool-batch and plain turns) and always releases batchOwner.
+  for (const kind of ["batch", "plain"]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `solder-fail-${kind}-`));
+    try {
+      const store = new ChatStore(dir);
+      const c = Engine.newChat();
+      c.titleSource = "user";
+      let n = 0, failedOnce = false;
+      const start = Date.now();
+      const eng = new Engine({
+        settings: () => ({ model: "model-a", maxRounds: 5, compactAt: 100_000 }),
+        client: {
+          reply: async () => {
+            await new Promise((r) => setTimeout(r, 90));
+            return (kind === "plain" || n++) ? { content: "final", calls: [] } : { content: "", calls: [call("r1", "read_file", { path: "a" })] };
+          },
+        },
+        host: {
+          ...fakeHost(),
+          save: async (ch) => {
+            if (!failedOnce && ch.messages.at(-1)?.content === "final") {
+              failedOnce = true;
+              throw new Error("final checkpoint failed");
+            }
+            await store.save(ch);
+          },
+        },
+        onEvent: () => {},
+      });
+      await eng.ask(c, "try");
+      const elapsed = Date.now() - start;
+      const disk = new ChatStore(dir).load(c.id);
+      const worked = Number(disk.messages[0]?.meta?.worked || 0);
+      assert.ok(worked > 0 && worked <= elapsed + 60, `${kind}: worked (${worked}ms) must not exceed wall time (${elapsed}ms)`);
+      assert.equal(disk.batchOwner, undefined, `${kind}: batchOwner released after failed final checkpoint`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

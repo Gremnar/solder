@@ -414,23 +414,26 @@ class Engine {
       chips: this.steers.flatMap((s) => s.chips), restore: this.steers.flatMap((s) => s.restore || []) };
   }
 
-  /** Record elapsed working time on the current turn's initiating user message in memory. @param {Chat} chat @param {number} ms */
+  /** Record elapsed working time on the current turn's initiating user message once per run. @param {Chat} chat @param {number} ms */
   _recordWorked(chat, ms) {
+    if (this._workedRecorded) return false;
     const at = taskStart(chat);
     const first = chat.messages[at];
     if (!first || first.role !== "user" || !(ms > 0)) return false;
     first.meta = { ...first.meta, worked: (Number(first.meta?.worked) || 0) + ms };
+    this._workedRecorded = true;
     return true;
   }
 
   /**
    * Time a turn worked, added to its first message (`meta.worked`, in ms): a Resume or a carry-on is the same turn, so
    * its time adds to the same total. The panel shows it on the turn's row ("Worked for 10m 15s").
-   * @param {Chat} chat @param {number} ms
+   * @param {Chat} chat @param {number} ms @param {boolean} [forceSave]
    */
-  async _worked(chat, ms) {
-    if (!this._recordWorked(chat, ms)) return;
-    await this._save(chat).catch(() => {});
+  async _worked(chat, ms, forceSave = false) {
+    const recorded = this._recordWorked(chat, ms);
+    if (!recorded && !forceSave && (!this._workedRecorded || this._workedSaved)) return;
+    await this._save(chat).then(() => { this._workedSaved = true; }).catch(() => {});
   }
 
   /**
@@ -500,6 +503,7 @@ class Engine {
     this.refusedGroups = 0;
     const began = Date.now();
     this._runBegan = began;
+    this._workedRecorded = false;
     this._workedSaved = false;
     this.waited = 0;
     let stopped = false;
@@ -512,7 +516,9 @@ class Engine {
       stopped = error instanceof Cancelled || controller.signal.aborted;
       failed = !stopped;
       this._settle(chat, stopped ? TEXTS.notRunStopped : TEXTS.notRunFailed);
-      await this._save(chat).catch(() => {});
+      let savedInCatch = false;
+      await this._save(chat).then(() => { savedInCatch = true; }).catch(() => {});
+      if (savedInCatch && this._workedRecorded && !chat.batchOwner) this._workedSaved = true;
       if (stopped) {
         this.emit({ type: "stopped", chat: chat.id });
       } else {
@@ -527,7 +533,9 @@ class Engine {
       this.planChips = null;
       const hadBatch = !!chat.batchOwner;
       endBatch(chat);
-      if (loop && !this._workedSaved) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
+      if (loop || hadBatch) {
+        await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited), hadBatch);
+      }
       if (!failed && !stopped && !controller.signal.aborted && !this.steers.length && this.host.memory?.finish())
         await this._save(chat).catch(() => {});
       this.busy = false;
@@ -741,18 +749,20 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           this.emit({ type: "message", chat: chat.id });
           continue;
         }
-        // Foreground reply is complete with no further tool calls: clear "Thinking…" immediately and persist the final
-        // answer, coordination chips, limit flag and working duration in one checkpoint instead of serializing saves.
+        // Foreground reply is complete with no further tool calls: clear "Thinking…" and live preview immediately.
+        // Owned batches keep batchOwner intact through the final checkpoint and release in finally; non-batch turns
+        // record Worked once before the single final checkpoint so disk persistence doesn't require a second save.
         this.emit({ type: "finishing", chat: chat.id });
-        this.coordinationGrant = null;
-        if (this.planChips) this.planChips[0] = "Direct · no coordinated batch";
-        this.planChips = null;
-        const hadBatch = !!chat.batchOwner;
-        endBatch(chat);
-        this._recordWorked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - this._runBegan - (this.waited || 0)));
         if (atLimit) chat.limitHit = true;
+        const owned = !!chat.batchOwner;
+        if (!owned) {
+          this.coordinationGrant = null;
+          if (this.planChips) this.planChips[0] = "Direct · no coordinated batch";
+          this.planChips = null;
+          this._recordWorked(chat, Math.max(1, Date.now() - this._runBegan - (this.waited || 0)));
+        }
         await this._save(chat);
-        this._workedSaved = true;
+        if (!owned) this._workedSaved = true;
         this.emit({ type: "message", chat: chat.id });
         if (!atLimit && this.host.memory) this.host.memory.done = true;
         this.emit({ type: "done", chat: chat.id, ...(atLimit ? { limit: maxRounds } : {}) });

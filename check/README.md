@@ -12,9 +12,11 @@ Run `node check/run.js commands` from standalone Node.js for the general command
 
 `node --test test/visual-turn.test.js` checks authorization, retries and chat storage offline. To repeat the reopen, Edit and Resume cases with a previous build, point `SOLDER_VISUAL_BASE` at a trusted local archive containing that build's `src`, `media` and `package.json`. The test loads code from that folder. It uses temporary synthetic chats.
 
+`node check/run.js responsiveness` exercises the real panel webview with a scripted local provider: immediate honest local Sending feedback, per-turn timer accuracy across preflight/chat switch/webview recreation, single streamed answers through gated saves (Tool and Assist), steer/Stop recovery, rejected draft recovery, and gated active tool clocks. Set `SOLDER_BENCH=1` (and optionally `SOLDER_BENCH_OUT=<path>` / `SOLDER_BENCH_TARGET=<dir>`) to emit DOM/rAF timing benchmarks including an 18-second idle check.
+
 ```
 node check/run.js              every check
-node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing, commands)
+node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing, commands, responsiveness)
 node check/run.js --keep       keep the logs and the throwaway folders
 ```
 

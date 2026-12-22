@@ -3233,12 +3233,22 @@ class SolderPanel {
         active.compactProblem = event.message || "";
         break;
       case "finishing":
+        this._resetRunLive(active);
         active.finishing = true;
+        active.publishedCount = active.chat.messages.length;
         active.running = "";
         clearWait();
         if (!noticeUp) setStatus("");
+        if (isViewed) this._itemsGen++;
         break;
-      case "message": this._resetRunLive(active); active.running = ""; setStatus(""); clearWait(); if (isViewed) this._itemsGen++; break;
+      case "message":
+        this._resetRunLive(active);
+        active.running = "";
+        setStatus("");
+        clearWait();
+        if (active.finishing && active.chat.messages.length === active.publishedCount) return;
+        if (isViewed) this._itemsGen++;
+        break;
       case "command-queued": active.finishing = false; active.running = ""; setStatus("Waiting for the command folder…"); clearWait(); if (isViewed) this._itemsGen++; break;
       case "running": active.finishing = false; active.running = event.id; active.runningSince = Date.now(); setStatus(""); clearWait(); if (isViewed) this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
@@ -5629,6 +5639,7 @@ class SolderPanel {
     this._dirtyLive = false;
     const chatId = this.chat.id;
     const run = this.runs.get(chatId);
+    if (run?.finishing) return;
     const text = run ? run.live : "";
     if (reset || this._livePostedChatId !== chatId || this._livePostedLen > text.length) {
       this._clearLiveTimer();

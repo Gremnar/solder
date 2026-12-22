@@ -1384,13 +1384,11 @@
           parts.push(`<div class="answer" id="live" aria-busy="true">${liveHtml()}</div>`);
         }
         parts.push(`<div class="status fail" id="status" data-enter="s:fail"><span class="fail-dot"></span><span class="what">${escape(failFlash.active)}</span></div>`);
-      } else if (reveal.shown) {
+      } else if (reveal.shown && !finishing) {
         parts.push(`<div class="answer" id="live" aria-busy="true">${liveHtml()}</div>`);
-        if (!finishing) {
-          const quietSec = (Date.now() - liveMovedAt) / 1000;
-          const showAfter = !!statusText || (!reveal.buffer && quietSec >= 2);
-          parts.push(`<div class="status after-live${showAfter ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(statusText || quietLabel(quietSec))}</span><span class="clock">${clockText}</span></div>`);
-        }
+        const quietSec = (Date.now() - liveMovedAt) / 1000;
+        const showAfter = !!statusText || (!reveal.buffer && quietSec >= 2);
+        parts.push(`<div class="status after-live${showAfter ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(statusText || quietLabel(quietSec))}</span><span class="clock">${clockText}</span></div>`);
       }
       else if (!finishing && !(pending && !pending.queued && !statusText) && (!stepRunning || statusText)) {
         // own top-level node so 400 ms drafting ticks never rebuild the trailing steps list
@@ -3122,9 +3120,14 @@
       // another screen opens/closes, an approval card / error / new turn arrives, or the buffer is already empty on completion.
       const screen = (/** @type {any} */ s) => !!(s.setup || s.settings || s.projects);
       const finished = !message.busy || !!message.finishing;
-      const oldUsers = Array.isArray(state?.chat?.items) ? state.chat.items.filter((/** @type {any} */ i) => i.kind === "user").length : 0;
-      const newUsers = Array.isArray(message.chat?.items) ? message.chat.items.filter((/** @type {any} */ i) => i.kind === "user").length : oldUsers;
-      const urgent = (message.approvals && message.approvals.length > 0) || !!message.error || newUsers > oldUsers || (finished && !reveal.buffer);
+      const lastUserKey = (/** @type {any} */ list) => {
+        if (!Array.isArray(list)) return "";
+        for (let i = list.length - 1; i >= 0; i--) if (list[i]?.kind === "user") return String(list[i].key || "");
+        return "";
+      };
+      const oldLastUser = lastUserKey(state?.chat?.items);
+      const newLastUser = Array.isArray(message.chat?.items) ? lastUserKey(message.chat.items) : oldLastUser;
+      const urgent = (message.approvals && message.approvals.length > 0) || !!message.error || (!!newLastUser && newLastUser !== oldLastUser) || (finished && !reveal.buffer);
       if (reveal.timer && state && message.chat.id === state.chat.id && !screen(message) && !screen(state)) {
         if (!urgent) {
           reveal.pending = message;
@@ -3154,6 +3157,7 @@
         if (!$("chat-menu").classList.contains("hidden")) renderChatMenuList();
       }
     } else if (message.type === "live" && state) {
+      if (state.finishing || reveal.pending?.finishing) return;
       if (typeof message.chatId === "string" && message.chatId && message.chatId !== state.chat.id) return;
       if (typeof message.append === "string" && typeof message.at === "number" && message.at <= reveal.received.length) {
         const tail = message.append.slice(reveal.received.length - message.at);

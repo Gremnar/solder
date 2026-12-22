@@ -1314,12 +1314,14 @@ test("panel responsiveness: formatClock starts at 1s, pending send is honest and
   } });
   assert.match(elements.get("transcript").innerHTML, /class="clock">0:0[23]</);
 
-  // 5. Finishing state suppresses status row immediately even before busy: false arrives.
+  // 5. Streaming live -> finishing state clears #live and status immediately (single answer, ignores late live delta).
+  onMessage({ data: { type: "live", chatId: "c1", text: "Done." } });
   onMessage({ data: {
     ...baseState,
     busy: true,
     finishing: true,
     status: "",
+    live: "",
     turnStartedAt: committedAt,
     statusStartedAt: committedAt,
     chat: { ...baseState.chat, itemsKey: "k2", items: [
@@ -1327,5 +1329,8 @@ test("panel responsiveness: formatClock starts at 1s, pending send is honest and
       { kind: "answer", key: "a1", text: "Done.", chips: [] },
     ] },
   } });
-  assert.doesNotMatch(elements.get("transcript").innerHTML, /id="status"|id="after-live"/);
+  onMessage({ data: { type: "live", chatId: "c1", append: " late", at: 5 } });
+  const finHtml = elements.get("transcript").innerHTML;
+  assert.doesNotMatch(finHtml, /id="status"|id="after-live"|id="live"/);
+  assert.equal((finHtml.match(/class="answer"/g) || []).length, 1, "finishing renders exactly one authoritative answer");
 });
