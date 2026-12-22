@@ -757,3 +757,13 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Measured offline.** A scripted gateway could previously put an unoffered memory command in history on both lanes. Across 60 loopback requests split evenly between Tool, stateless Assist and held Assist, no such command survived or triggered an extra call. A fenced example and the typed question survived. With two approved entries, default-off sent zero, enabling sent both, a matching held session repeated neither and an off/on cycle supplied both afresh. A staged write did not survive the cycle.
 
 **Limits.** No live model run. Recheck if session handling, reply framing or policy refresh changes.
+
+### SIM-054 — Keep memory current across later decisions and steers (2026-12-22)
+
+**Hypothesis.** Project choices can occur after the opening sentence. An ordinary steer changes the task but can still use authorized memories. Attaching transient context to the latest Tool result should preserve earlier reads on the next request.
+
+**Change.** Screen project statements before extracting a clause. Keep personal screening on the first sentence. On a delivered steer, discard pending changes and retain current lookups unless explicitly opted out. Place transient Tool context after the latest result on the outbound copy. Preserve inline marker mentions and explain rejected mixed calls, stale waits and the general scope needed for personal retirement.
+
+**Measured offline.** On a synthetic set of 72 scripted proposals, accepted valid changes went from 20/35 to 35/35. Incorrect acceptances fell from 10/37 to 0/37. Tool, stateless Assist and held Assist kept recall across a steer and discarded pending changes. A five-turn review received both later project statements without the unrelated text. After six large reads with three automatic matches, the common byte prefix of the Tool request and the next turn grew from 4,007 to 366,053 bytes. Moving the suffix also gives up a small amount of shared text between ordinary reads.
+
+**Limits.** This is a development set, with no live model or billing measurement. Recheck with actual model behavior and cache metrics before drawing cost conclusions.

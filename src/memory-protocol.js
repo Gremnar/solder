@@ -6,38 +6,39 @@
 const { MEMORY, MEMORY_TOOLS } = require("./prompt.js");
 const MARK = "SOLDER_MEMORY|";
 
+/** Only a final, standalone control line can be private. Mentions of
+ * the marker in prose or a fenced example belong to the answer.
+ * @param {string} text */
+function controlAt(text) {
+  if (!text.includes(MARK)) return -1;
+  const end = text.trimEnd();
+  const at = end.lastIndexOf("\n") + 1;
+  if (!end.startsWith(MARK, at) || !/^[ \t]*\{/.test(end.slice(at + MARK.length))) return -1;
+  // Treat multiple controls as one invalid operation. Never persist a
+  // preceding operation as prose or apply the last one independently.
+  return end.search(/^SOLDER_MEMORY\|[ \t]*\{/m);
+}
+
 /** @param {string} text */
 function visible(text) {
-  const at = text.indexOf(MARK);
+  const at = controlAt(text);
   if (at >= 0) return text.slice(0, at).trimEnd();
-  // An interrupted stream may end in the middle of the marker.
   const tail = text.slice(text.lastIndexOf("\n") + 1);
   return tail && MARK.startsWith(tail) ? text.slice(0, -tail.length).trimEnd() : text;
 }
 
-// A gateway can return an operation even when none was offered. Only a
-// final reserved line is control here. Leave ordinary prose and code alone.
-/** @param {string} text */
-function withoutControl(text) {
-  const at = text.lastIndexOf(MARK);
-  if (at < 0 || (at && text[at - 1] !== "\n")) return text;
-  const line = text.slice(at + MARK.length).trimEnd();
-  return /^[ \t]*\{[^\n]*$/.test(line) ? text.slice(0, at).trimEnd() : text;
-}
-
-/** Hold just a possible marker across streaming chunk boundaries. */
+/** Hold just a possible line-start marker across chunk boundaries. */
 function stream() {
-  let pending = "", hidden = false;
+  let pending = "", hidden = false, start = true;
   return (/** @type {string} */ chunk) => {
     if (hidden) return "";
-    if (!pending && !chunk.includes("S") && !chunk.endsWith("\n")) return chunk;
     const text = pending + chunk;
-    if (text.includes(MARK)) { hidden = true; return visible(text); }
-    let n = Math.min(text.length, MARK.length - 1);
-    while (n && !MARK.startsWith(text.slice(-n))) n--;
-    if (text[text.length - n - 1] === "\n") n++;
-    pending = n ? text.slice(-n) : "";
-    return text.slice(0, text.length - n);
+    const at = start && text.startsWith(MARK) ? 0 : text.indexOf("\n" + MARK);
+    if (at >= 0) { hidden = true; return text.slice(0, at); }
+    const line = text.lastIndexOf("\n") + 1;
+    pending = (line || start) && MARK.startsWith(text.slice(line)) ? text.slice(line ? line - 1 : 0) : "";
+    start = !!pending || text.endsWith("\n");
+    return text.slice(0, text.length - pending.length);
   };
 }
 
@@ -46,18 +47,14 @@ function stream() {
 function extract(reply, offered, nativeAllowed) {
   const raw = String(reply.content || ""), calls = reply.calls || [];
   const native = calls.some((/** @type {any} */ c) => MEMORY_TOOLS.some(t => t.function.name === c.name));
-  const at = raw.indexOf(MARK);
+  const at = controlAt(raw);
   if (!native && at < 0) return reply;
-  if (!offered) {
-    const content = withoutControl(raw);
-    if (!native && content === raw) return reply;
-    return { ...reply, content, calls: [], unoffered: true };
-  }
-  const content = visible(raw);
-  const clean = { ...reply, content, calls: native ? [] : calls };
+  const content = at < 0 ? raw : raw.slice(0, at).trimEnd();
+  const clean = { ...reply, content, calls: [] };
+  if (!offered) return { ...clean, unoffered: true };
   if (!/^(?:stop|end_turn|stop_sequence|eos_token|eos|completed|complete|end_of_sequence|tool_calls?|function_call|tool_use)$/i.test(reply.finishReason || "stop")) return clean;
   const single = native && nativeAllowed && calls.length === 1 && at < 0;
-  if (!native && calls.length) return clean;
+  if (calls.length && !single) return { ...clean, content: "", memoryStep: { problem: MEMORY.mixed } };
   let operation;
   try {
     const line = single ? calls[0].arguments : raw.slice(at + MARK.length).trimEnd();
@@ -94,4 +91,4 @@ function exchange(messages, call, result) {
   { role: "tool", tool_call_id: id, content: result });
 }
 
-module.exports = { extract, stream, visible, withoutControl, exchange };
+module.exports = { extract, stream, visible, exchange };

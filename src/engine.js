@@ -420,6 +420,7 @@ class Engine {
     this.previousScouts.clear();
     const { text, context, chips } = this._queued();
     this.steers = [];
+    this.host.memory?.steer(text);
     return { text, chips, content: TEXTS.steer(context ? `${text}\n\n${context}` : text) };
   }
 
@@ -1751,7 +1752,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         reconcileUsage(e.usage);
         if (e.usage) this._spend(chat, e.usage, e.credits, !!request.assist, !!side); // an empty reply was still billed (an Assist one is free, as ever)
         const stopped = error instanceof Cancelled || request.signal.aborted;
-        const partial = visible && e.partial ? (memory ? memoryProtocol.visible(e.partial) : memoryProtocol.withoutControl(e.partial)) : e.partial || getShown();
+        const partial = visible && e.partial ? memoryProtocol.visible(e.partial) : e.partial || getShown();
         if (partial && !side) {
           chat.messages.push(request.assist ? { role: "assistant", content: visibleText(partial), meta: { incomplete: true, lane: "assist", raw: partial } }
             : { role: "assistant", content: partial, meta: { incomplete: true } });

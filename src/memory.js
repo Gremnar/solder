@@ -55,19 +55,20 @@ function overlap(words, text) {
   return [...terms(text)].filter(t => words.has(t));
 }
 
+const NO_RECALL = /\b(?:do not|don['’]t|never)\s+(?:use|recall|access|consult|search)\s+(?:(?:any|my|your|the|saved|automatic)\s+)*memor(?:y|ies)\b/i;
 const NO_SAVE = /(?:do not|don['’]t|never)\s+(?:save|remember|store|share|learn)|\b(?:keep (?:it|this) private|off the record)\b/i;
 const UNCERTAIN = /\b(?:maybe|probably|presumably|apparently|today|tomorrow|temporarily|temporary|todo|might|guess|perhaps|experiment|for now|this time)\b/i;
 
-/** Take at most one standalone user sentence, never the composed message.
+/** Take at most one standalone user decision, never the composed message.
  * Only the reviewer decides whether this really is a lasting decision.
  * @param {string} question */
 function candidate(question) {
-  if (typeof question !== "string" || issue(question) || NO_SAVE.test(question) ||
+  if (typeof question !== "string" || issue(question.replace(/[\r\n]/g, " ")) || NO_SAVE.test(question) ||
       /[{}|]|\x60{3}|\b(?:private|confidential|sensitive|credential|token|pin)\b/i.test(question)) return "";
   const sentence = question.split(/(?<=[.!])\s+/, 1)[0];
-  if (sentence.length > 240 || !assertion(sentence) || WITHDRAW.test(sentence) ||
-      RESTRICTED.test(question.slice(sentence.length))) return "";
   if (preference(sentence)) {
+    if (sentence.length > 240 || !assertion(sentence) || WITHDRAW.test(sentence) ||
+        /[\r\n]/.test(question) || RESTRICTED.test(question.slice(sentence.length))) return "";
     // Never detach a preference from a later scope restriction. A project
     // proposal can still stay local, but no reviewer gets the stripped sentence.
     const rest = question.slice(sentence.length).trim();
@@ -80,9 +81,11 @@ function candidate(question) {
     }
     return sentence;
   }
-  if (terms(sentence).size < 2 && !/^i (?:use|need|require) /i.test(sentence)) return "";
-  return /\b(?:uses?|always|never|decided|decision|chose[n]?|standard(?:ize)?|prefers?|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead of|must)\b/i.test(sentence)
-    ? sentence : "";
+  // Review saves a single verbatim statement. Leave withdrawals and
+  // changes that need a separate subject or qualifier to the live turn.
+  return statements(question).find(s => s.length <= 240 && !WITHDRAW.test(s) && !preference(s) && subjects(s).size >= 2 &&
+    !RESTRICTED.test(question.replace(s, "")) &&
+    /\b(?:uses?|always|never|decided|decision|chose[n]?|standard(?:ize)?|prefers?|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead of|must)\b/i.test(s)) || "";
 }
 
 // Personal memory is extractive. A model can select a screened statement,
@@ -128,6 +131,7 @@ function protects(fact, text) {
 // Model selects the exact version and interprets the subject. Validate
 // current evidence independently of the words used to rank the old row.
 const WITHDRAW = /\b(?:no longer|withdraw(?:n)?|discontinue|cancel(?:led)?|drop|dropped|retire[ds]?|retiring|stop(?:ped)? (?:using|requiring|enforcing)|obsolete|discontinued|remove[ds]?|abandon(?:ed)?|forget|revoke[ds]?|revert(?:ed)?|doesn['’]t apply|isn['’]t required|lift(?:ed)?|scrap(?:ped)?|end(?:ed)? the requirement)\b/i;
+const TENTATIVE = /\b(?:propos(?:e[ds]?|al|ing)|suggest(?:s|ed|ing|ion)?|consider(?:ing)?|pretend|just once|thinks?|believes?|should|according to)\b/i;
 const CHOICE = /\b(?:use[sd]?|always|never|decide[ds]?|chose[n]?|standard(?:ize)?|prefer[s]?|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead|must|keep|make|change[ds]?|replace[ds]?|want|move[ds]? to|now|should|go with|going with|set|pick|choose|stick with)\b/i;
 
 /** @param {string} text */
@@ -136,7 +140,22 @@ function assertion(text) {
   // and code blocks still fail the assertion check.
   text = text.replace(/\x60([\w][\w.:/-]*)\x60/g, "$1");
   return !issue(text) && !UNCERTAIN.test(text) && !NO_SAVE.test(text) &&
+    !/^\s*>/.test(text) && !TENTATIVE.test(text) &&
     !/[?"“”‘\x60{}|]|(?:^|\s)'|\b(?:if|unless|suppose|example|hypothetical|imagine|quote[ds]?|says?|said|asks?|could|would|might|whether|reportedly|private|confidential|sensitive|credential|token|pin)\b/i.test(text);
+}
+
+// Screen before splitting a clause. A condition, quotation or attribution
+// must not turn into an instruction when its introductory words are removed.
+/** @param {string} question */
+function statements(question) {
+  if (/\x60{3}|["“”]|\b(?:example|suppose|hypothetical|suggestion|quote|said|says?|thinks?|propose|suggest|consider|pretend)\s*[:.]\s/i.test(question)) return [];
+  return question.split(/(?<=[.!?])\s+/).filter(s => assertion(s.replace(/[\r\n]/g, " ")))
+    .flatMap(s => s.split(/\r?\n+/)).map(s => s.trim()).filter(Boolean).flatMap(s => {
+      const parts = s.split(/[,;:]\s+(?=(?:then |please )?(?:(?:we|i) (?:now )?)?(?:use|switch|change|replace|drop|retire|stop|no longer|adopt|require|prefer|make|keep)\b)/i);
+      // Keep the scope and polarity with the instruction.
+      if (/^(?:for|in|on|at|within)\b/i.test(s) || /\b(?:not|never|don['’]t|only|except)\b/i.test(parts[0])) return [s];
+      return parts;
+    });
 }
 
 /** Prefer a more specific named sibling, e.g. imports vs exports.
@@ -152,7 +171,6 @@ function sibling(old, facts, text) {
 /** @param {string} text */
 function withdrawal(text) {
   return assertion(text) && WITHDRAW.test(text) &&
-    !/\b(?:should|consider(?:ing)?|propos(?:e[ds]?|al|ing)|suggest(?:s|ed|ing|ion)?)\b/i.test(text) &&
     !/\b(?:not|never|still|don['’]t|didn['’]t|hasn['’]t|haven['’]t|wasn['’]t|won['’]t|shouldn['’]t)\b/i.test(text);
 }
 
@@ -167,6 +185,7 @@ function withdraws(input, old) {
   const target = words(old.topic + " " + old.text);
   for (const word of ["local", "rule", "requirement", "preference", "decision", "memory", "please", "anymore", "using"]) named.delete(word);
   const hits = [...named].filter(t => target.has(t));
+  if (/\b(?:drop|remove)\b/i.test(input) && hits.length !== named.size) return false;
   return hits.length >= 2 || (named.size === 1 && hits.length === 1);
 }
 
@@ -193,9 +212,22 @@ function grounded(input, text, old) {
         .match(/[\p{L}\p{N}_]+/gu) || []).filter(w => !/^(?:a|the|use|uses|is|are|i|prefer|we|for|this|project)$/.test(w)).join(" ");
       return !!subject(old.text) && subject(old.text) === subject(text.replace(LIMIT, ""));
     }
-    // "Only for X, not Y" can be stated as "only for X".
-    if (!negative.test(text)) input = input.replace(/,\s+not\s+[^,]+$/i, "");
   }
+  // A contrast names the rejected value too. It cannot support choosing it.
+  const contrast = /,\s+not\s+|\s+instead of\s+/i;
+  const [positive, excluded] = input.split(contrast);
+  if (excluded) {
+    text = text.split(contrast)[0];
+    const chosen = terms(positive);
+    if (overlap(terms(excluded.split(/\s+for\s+/i)[0]), text).some(w => !chosen.has(w))) return false;
+    input = positive;
+  }
+  // Sharing a value alone cannot move a choice between named subjects.
+  const purpose = /\bfor (?:the )?([^,;.!?]+)/i;
+  const subject = purpose.exec(input)?.[1], proposed = purpose.exec(text)?.[1];
+  if (subject && proposed && terms(subject).size && !overlap(terms(subject), proposed).length) return false;
+  const scope = /^(?:for|in|on|at|within) (?:the )?([^,;:]+)[,;:]/i.exec(input)?.[1];
+  if (scope && terms(scope).size && !overlap(terms(scope), text).length) return false;
   const declaration = /\b(?:is|are|will be|shall be|has to be|going with)\b/i.test(input);
   const replacement = old && /\b(?:instead|switch(?:ed)? to|replace[ds]? .+ with|moved? to)\b/i.test(input);
   if (!(CHOICE.test(input) || declaration || replacement) || (WITHDRAW.test(input) && !replacement) ||
@@ -446,8 +478,8 @@ class ProjectMemory {
         current();
         if (await win.showWarningMessage("Confirm this model is unbilled", { modal: true,
           detail: title + "\n\nEvery five eligible turns per folder, " + id + " at " + origin +
-            " can receive up to five new first sentences (240 characters each) and six memories. " +
-            (personal ? "Review covers personal preferences across trusted projects and folders. " : "Review covers decisions and findings here. ") +
+            " can receive up to five new statements (240 characters each) and six memories. " +
+            (personal ? "Review covers first-sentence preferences across trusted projects and folders. " : "Review covers decisions and findings here. A project choice can occur later in a message. ") +
             "It may save a sentence verbatim, correct or consolidate. The same reviewer combines both levels if separately enabled. Different choices run project review only. No attachments, manual notes or tools. Keep sensitive details out. Solder cannot verify pricing. No fallback." }, "Confirm unbilled") !== "Confirm unbilled") return;
         if (!this.candidates().includes(id)) throw new KnowledgeError(CHANGED);
         state.reviewModel = id;
@@ -492,7 +524,7 @@ class ProjectMemory {
   start(run, question) {
     try {
       if (!this.enabled) return;
-      if (/\b(?:do not|don['’]t|never)\s+(?:use|recall|access|consult|search)\s+(?:(?:any|my|your|the|saved|automatic)\s+)*memor(?:y|ies)\b/i.test(question) ||
+      if (NO_RECALL.test(question) ||
           !fs.existsSync(this.ui.store.file) || run.readOnly || this.panel.settings().readOnly ||
           run.chat.messages.some((/** @type {any} */ m) => m.meta?.personalNote)) return;
       const scopes = this.ui.choices(run.chat, true);
@@ -613,7 +645,8 @@ class ProjectMemory {
       // Shared vocabulary alone cannot identify a decision. Only the matching
       // topic can be replaced, and a newer foreground correction wins.
       if (previous && (previous.kind !== "Decision" || !facts.includes(previous) ||
-          usable[index].newer.includes(topic) || previous.updated > usable[index].started || !related(previous.text))) return;
+          usable[index].newer.includes(topic) || previous.updated > usable[index].started ||
+          sibling(previous, state.facts, text) || !related(previous.text))) return;
       if (state.facts.some(f => f.text.toLowerCase() === text.toLowerCase() ||
           (f.pinned && f.kind === "Decision" && protects(f, text)))) return;
       turn.stage(false, previous, fact);
@@ -670,6 +703,8 @@ class MemoryTurn {
     const text = profile || this.reviewer ? candidate(question) : "";
     const personal = !!profile && !!text && preference(text);
     this.optOut = NO_SAVE.test(question);
+    this.steered = false;
+    this.noRecall = false;
     const previous = run.chat.messages.slice(run.chat.compaction?.through || 0).findLast((/** @type {any} */ m) => m.role === "user" && !m.meta?.resume)?.meta?.recall;
     this.outcome = !this.optOut && previous?.route === digest(recipient) && previous.binding === scope.binding &&
       previous.grants === this.grants() && typeof previous.change === "string" ? previous.change : "";
@@ -721,7 +756,7 @@ class MemoryTurn {
     // Link only what the parent actually read, including a check against a
     // stale editor buffer. Never fingerprint a later version at answer time.
     run.tools.observeRead = (/** @type {string} */ full, /** @type {string} */ shown, /** @type {number} */ start, /** @type {string} */ text, /** @type {string} */ output) => {
-      if (this.control.aborted) return;
+      if (this.control.aborted || this.steered) return;
       this.sources.delete(shown);
       this.outputs.delete(shown);
       if (this.stale?.shown === shown) this.stale = undefined;
@@ -883,8 +918,19 @@ class MemoryTurn {
     return { local, personal };
   }
 
-  steered() {
-    return this.run.chat.messages.slice(this.index).some((/** @type {any} */ m) => m.meta?.steer);
+  /** Delivery changes the task. No part of a steer or later tool output
+   * is evidence for a save. Keep checking existing rows for read access.
+   * @param {string} text */
+  steer(text) {
+    this.steered = true;
+    this.noRecall ||= NO_RECALL.test(text);
+    this.edit = undefined;
+    this.stale = undefined;
+    this.proposal = undefined;
+    this.evidence = null;
+    this.sources.clear();
+    this.outputs.clear();
+    this.status = MEMORY.steer;
   }
 
   /** @param {Fact[]} [extra] */
@@ -894,7 +940,7 @@ class MemoryTurn {
       const settings = p.settings();
       if (this.control.aborted || settings.automaticMemory !== true || settings.readOnly) return false;
       if (this.meaning && this.owner.search.config(this.project ? this.state.endpoint : this.profile?.endpoint || "")?.grant !== this.meaning) return false;
-      if (this.steered() || this.client !== p.client() || this.owner.route(chat).recipient !== this.recipient ||
+      if (this.noRecall || this.client !== p.client() || this.owner.route(chat).recipient !== this.recipient ||
           p.store.removed.has(chat.id) || p.store.changedElsewhere(chat.id) || (review && !p.store.currentOnDisk(chat.id)) ||
           !this.owner.ui.choices(chat, true).some(s => s.binding === this.scope.binding)) return false;
       const used = [...(review ? this.reviewing || [] : []), ...extra];
@@ -965,9 +1011,9 @@ class MemoryTurn {
 
   // Upper bound for the private portion of the Tool request before choosing a cut.
   estimateChars() {
-    if (this.control.aborted) return 0;
+    if (this.control.aborted || this.noRecall) return 0;
     const facts = [...new Set([...this.matches, ...(this.stale ? [this.stale.fact] : []), ...this.requested])];
-    return this.render(facts).length + TEXTS.memory.length + (this.learning ? JSON.stringify(MEMORY_TOOLS).length : 0)
+    return this.render(facts).length + TEXTS.memory.length + MEMORY.afterTool.length + 4 + (this.learning ? JSON.stringify(MEMORY_TOOLS).length : 0)
       + (this.response ? JSON.stringify(this.response).length : 0);
   }
 
@@ -989,7 +1035,7 @@ class MemoryTurn {
   // Re-evaluate each visible row on every step. An edit to one source
   // must not disable operations or remove unrelated decisions.
   view() {
-    if (this.control.aborted) return null;
+    if (this.control.aborted || this.noRecall) return null;
     const pool = [...new Set([...this.matches, ...(this.stale ? [this.stale.fact] : []), ...this.requested])];
     const current = pool.filter(f => this.verified(f));
     if (this.current(false, current)) return current;
@@ -1031,24 +1077,32 @@ class MemoryTurn {
     if (this.stale && facts.includes(this.stale.fact) && this.receipt && !this.receipt.mode.includes("outdated finding"))
       this.receipt.mode += " · outdated finding supplied for verification after reading its source";
     const messages = request.messages.slice();
-    const i = messages.findLastIndex((/** @type {any} */ m) => m.role === "user");
-    const m = messages[i];
     let suffix = request.session ? (this.continued ? "" : this.learning) : context;
+    // Keep the held-session identity tied to its actual rows. A steer
+    // changes allowed operations without evicting that identical context.
+    if (this.steered && this.learning) suffix = (request.session ? "" : context.slice(0, -this.learning.length))
+      + MEMORY.steer + (request.assist ? "\n" + MEMORY.lookup : "");
     if (this.outcome && (!request.session || !this.continued)) suffix += "\n" + MEMORY.saved + " · " + this.outcome;
     const native = !request.assist && !!this.learning;
+    const tools = this.steered ? MEMORY_TOOLS.slice(0, 2) : MEMORY_TOOLS;
     if (response) {
       if (native && response.call) protocol.exchange(messages, response.call, response.result);
       else suffix += "\n" + MEMORY.result + " · " + response.result;
     }
     if (suffix) {
-      const extra = "\n\n" + suffix;
+      // Append only on the outbound copy, after any transient native pair.
+      // Earlier reads and signed calls can remain byte-for-byte reusable.
+      const i = messages.findLastIndex((/** @type {any} */ m) => m.role === "user" || m.role === "tool");
+      const m = messages[i];
+      const extra = "\n\n" + (m.role === "tool" ? MEMORY.afterTool + "\n" : "") + suffix;
+      this.sentChars = extra.length;
       messages[i] = { ...m, content: Array.isArray(m.content) ? [...m.content, { type: "text", text: extra }] : m.content + extra };
     }
-    this.sentChars = suffix.length + (response ? JSON.stringify(response).length : 0);
-    this.schemaChars = native ? JSON.stringify(MEMORY_TOOLS).length : 0;
-    return { ...request, messages, ...(native ? { tools: [...request.tools, ...MEMORY_TOOLS] } : {}), beforeSend: () => {
+    if (native && response?.call) this.sentChars += JSON.stringify(response).length;
+    this.schemaChars = native ? JSON.stringify(tools).length : 0;
+    return { ...request, messages, ...(native ? { tools: [...request.tools, ...tools] } : {}), beforeSend: () => {
       if (!this.current(false, facts) || !facts.every(f => this.verified(f)) ||
-          !this.owner.panel.store.currentOnDisk(this.run.id)) throw new KnowledgeError(CHANGED);
+          !this.owner.panel.store.currentOnDisk(this.run.id)) throw new KnowledgeError("Automatic memory or its source changed before sending. Choose Resume to continue without memory.");
       request.beforeSend?.();
     }, onDispatch: () => {
       for (const f of facts) this.issued.set(this.ref(f), f);
@@ -1108,6 +1162,7 @@ class MemoryTurn {
         if (!(scope === "personal" && this.input?.personal && GENERAL.test(this.input.text))) continue;
       }
       if (!this.verified(f)) {
+        if (this.steered) { result.push(MEMORY.unavailable); continue; }
         // Explicit requests can verify a finding even with all three auto slots full.
         const read = [...this.sources].find(([, source]) => !f.pinned && source.file === f.source?.file &&
           freshness(this.scope, source, this.owner.ui.dirty()) === "Unchanged");
@@ -1123,7 +1178,7 @@ class MemoryTurn {
   /** @param {any} step */
   operate(step) {
     this.operated = true;
-    let result = MEMORY.invalid;
+    let result = step.problem || MEMORY.invalid;
     try {
       if (!this.current() || !this.owner.panel.store.currentOnDisk(this.run.id)) result = MEMORY.unavailable;
       else if (!step.problem) result = step.name === "memory_commit" ? this.learn(step.input) : this.lookupRows(step.name, step.input);
@@ -1155,6 +1210,7 @@ class MemoryTurn {
   /** Both the final-answer shortcut and explicit calls stage through here.
    * @param {any} input */
   learn(input) {
+    if (this.steered) return MEMORY.steer;
     if (this.optOut || !input) return MEMORY.invalid;
     const { action, scope, ref, path: file, text, evidence } = input;
     const personal = scope === "personal";
@@ -1174,11 +1230,13 @@ class MemoryTurn {
     if (!this.current(false, old ? [old] : [])) return MEMORY.conflict;
     if (old?.pinned) return MEMORY.protected;
     const existing = state.facts.find(f => f.topic === topic);
-    const [sentence, following = ""] = this.question.split(/(?<=[.!])\s+/, 2);
+    const sentence = this.question.split(/(?<=[.!])\s+/, 1)[0];
     const message = this.run.chat.messages[this.index];
     if (message?.role !== "user" || message.meta?.typed !== this.question ||
         message.meta?.personalNote || message.meta?.attachments?.length || privateData(this.question)) return MEMORY.evidence;
-    if (old && (!file || (remove && !evidence)) && sibling(old, state.facts, sentence)) return MEMORY.evidence;
+    const parts = !personal && (!file || (remove && !evidence)) ? statements(this.question) : [];
+    const limit = restriction(this.question);
+    if (old && (personal ? sibling(old, state.facts, sentence) : parts.some(s => sibling(old, state.facts, s)))) return MEMORY.evidence;
     const source = file ? this.sources.get(file) : null;
     if (file && (!source || freshness(this.scope, source, this.owner.ui.dirty()) !== "Unchanged" ||
         (old && old.source?.file !== source.file))) return MEMORY.evidence;
@@ -1187,11 +1245,11 @@ class MemoryTurn {
       if (evidence) {
         if (!file || !withdraws(evidence, old) ||
             !this.outputs.get(file)?.split("\n").some(line => line.replace(/^\d+\t\s*(?:(?:\/\/|#)\s*)?/, "").trim() === evidence)) return MEMORY.evidence;
-      } else {
-        // A follow-up question about cleanup does not specify a replacement.
-        if (!withdraws(sentence, old) || (CHOICE.test(following) && !following.trimEnd().endsWith("?"))) return MEMORY.evidence;
-        if (personal && (!GENERAL.test(sentence) || !this.input?.personal || !this.owner.eligible(this.input))) return MEMORY.evidence;
-      }
+      } else if (personal) {
+        if (!GENERAL.test(sentence) || !this.input?.personal || !this.owner.eligible(this.input) ||
+            !withdraws(sentence, old)) return MEMORY.personalRetire;
+      } else if ((limit && restriction(old.text) !== limit) || !parts.some(s => withdraws(s, old)) ||
+          parts.some(s => !WITHDRAW.test(s) && CHOICE.test(s))) return MEMORY.evidence;
       this.retirementSource = source || (this.stale?.fact === old ? this.stale.source : old.source) || undefined;
       this.stage(personal, old);
     } else if (personal) {
@@ -1210,9 +1268,8 @@ class MemoryTurn {
       if (source) {
         if (!overlap(terms(this.outputs.get(file) || ""), text).length) return MEMORY.evidence;
       } else {
-        const decision = old && withdraws(sentence, old) && /\binstead\b/i.test(following) ? following : sentence;
-        const limit = restriction(following);
-        if ((limit && restriction(text) !== limit) || !grounded(decision, text, old)) return MEMORY.evidence;
+        if ((limit && restriction(text) !== limit) ||
+            !parts.some(s => grounded(s, text, old))) return MEMORY.evidence;
       }
       this.stage(false, old, fact);
     }
@@ -1224,7 +1281,7 @@ class MemoryTurn {
     if (!this.receipt || this.optOut || this.finished || this.control.aborted) return;
     this.finished = true;
     const proposed = this.proposal !== undefined || this.edit || this.status;
-    if (!interruption && this.steered()) interruption = "message changed";
+    if (!interruption && this.steered) interruption = "message changed";
     if (interruption || this.interrupted || !this.done) {
       if (!proposed) return;
       const reason = this.interrupted ? "cut off" : interruption || "step limit";
