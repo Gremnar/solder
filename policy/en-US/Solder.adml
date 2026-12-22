@@ -122,6 +122,8 @@ Send feedback only opens the user's own email app with the address filled in; So
 Enabled: feedback goes to this address. If it isn't a usable email address, Send feedback says so and opens nothing: it never falls back to Solder's own address. The same happens while your policy can't be read.
 Not configured: feedback goes to Solder's support address.</string>
 
+      <string id="AutomaticMemory">Automatic memory</string>
+      <string id="AutomaticMemory_Help">Disabled locks automatic memory off, including project and personal recall, model lookups, learning, meaning search and Assist review. Enabled locks the master switch on and resumes existing user approvals. Users still choose each level and gateway in Project knowledge and separately approve meaning search and Assist review. Not Configured follows the user's Automatic memory switch in Settings under Rules, off by default. Turning off retains entries for inspection and deletion. Private notes, written rules and Docs search are independent.</string>
       <string id="NotifyWhenAway">Notify when away</string>
       <string id="NotifyWhenAway_Help">Show a VS Code notification when a reply finishes, fails, or waits for approval while VS Code isn't focused or Solder's side bar is hidden.
 

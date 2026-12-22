@@ -19,6 +19,7 @@ const { testFiles } = require("./test-runner.js");
 const { validCommand } = require("./command-runner.js");
 const { TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
+const memoryProtocol = require("./memory-protocol.js");
 const { normalizeLockPath } = require("./runs.js");
 const { automaticWorkers, scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
 
@@ -29,7 +30,7 @@ function isReadOnlyCall(name, args) {
 const { beginBatch, endBatch, batchAlive } = require("./store.js");
 const { laneOf } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW } = require("./images.js");
-const { sessionPlan, holdSession, heldThroughCut, stoppedInSession, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten,
+const { sessionPlan, holdSession, heldThroughCut, stoppedInSession, parseReply, promisesAction, visibleText, draftingRequests, decode, ALIASES, carryEstimate, wouldLeaveOut, pathsAsWritten, carryBudget,
   requestBlock } = require("./assist.js");
 
 /** An Assist reply whose tool request can't be read is asked for again this many times, then the turn stops. */
@@ -414,6 +415,15 @@ class Engine {
       chips: this.steers.flatMap((s) => s.chips), restore: this.steers.flatMap((s) => s.restore || []) };
   }
 
+  _takeSteer() {
+    this.coordinationGrant = null; // the original plan no longer covers the whole request
+    this.previousScouts.clear();
+    const { text, context, chips } = this._queued();
+    this.steers = [];
+    this.host.memory?.steer(text);
+    return { text, chips, content: TEXTS.steer(context ? `${text}\n\n${context}` : text) };
+  }
+
   /** Record elapsed working time on the current turn's initiating user message once per run. @param {Chat} chat @param {number} ms */
   _recordWorked(chat, ms) {
     if (this._workedRecorded) return false;
@@ -536,8 +546,8 @@ class Engine {
       if (loop || hadBatch) {
         await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited), hadBatch);
       }
-      if (!failed && !stopped && !controller.signal.aborted && !this.steers.length && this.host.memory?.finish())
-        await this._save(chat).catch(() => {});
+      const interrupted = stopped || controller.signal.aborted ? "stopped" : failed ? "interrupted" : this.steers.length ? "message queued" : "";
+      if (this.host.memory?.finish(interrupted)) await this._save(chat).catch(() => {});
       this.busy = false;
       this.controller = null;
       this.approvals.clear();
@@ -573,6 +583,20 @@ class Engine {
     const initialSettings = this.settings();
     const maxRounds = this._roundLimit(chat, initialSettings);
     let rounds = 0;
+    // Only ordinary foreground requests have this service. A memory
+    // exchange counts as a step, but its private data never enters chat.
+    const memory = this.host.memory;
+    const handleMemory = async (/** @type {any} */ step) => {
+      if (signal.aborted) throw new Cancelled();
+      if (++rounds > maxRounds) throw new Error(TEXTS.notRunLimit);
+      if (!this.steers.length) return memory?.operate(step);
+      // No durable tool result to carry this steer. Keep it in the same
+      // turn so Stop/Resume retains the text and invalidates earlier evidence.
+      const { text, content, chips } = this._takeSteer();
+      chat.messages.push({ role: "user", content, meta: { typed: text, chips, resume: true, steer: text } });
+      await this._save(chat);
+      this.emit({ type: "steer-sent", chat: chat.id, text });
+    };
     let repairs = 0;
     let refusedWorkers = 0;
     // Lists are ephemeral. The host can replay an earlier one on a cached
@@ -623,6 +647,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             continue;
           }
         }
+        if ("memoryStep" in step) { await handleMemory(step.memoryStep); continue; }
         if (step.repair) { repairs++; continue; }
         repairs = 0; // the allowance of asking again is for each request, not the whole turn
         ({ reply, assistant } = step);
@@ -661,8 +686,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         }
         let workerTokens = roster ? estimate("\n\n" + roster) : 0;
         for (const text of prior.values()) workerTokens += estimate("\n\n" + text);
+        const memoryTokens = memory ? Math.ceil(memory.estimateChars() / CHARS_PER_TOKEN) : 0;
         const compactStatus = await this._compactIfDue(chat, signal, taskStart(chat), {
-          ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse, workerTokens,
+          ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse, workerTokens: workerTokens + memoryTokens,
         });
         const ec = epochCacheSettings(chat, settings);
         const cacheOpts = { cacheDiscount: ec.cacheDiscount, lockFold: true };
@@ -701,7 +727,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         reply = await this._patient(chat, { model, messages, tools,
           effort: this._turnEffort(chat, settings), signal });
         // The server's count over our estimate, so compaction triggers on real tokens (code runs about 30% over).
-        const sentEstimate = estimateMessages(messages) + estimate(JSON.stringify(tools));
+        made.kept += memory?.sentChars || 0;
+        made.tools += memory?.schemaChars || 0;
+        const sentEstimate = estimateMessages(messages) + estimate(JSON.stringify(tools))
+          + Math.ceil(((memory?.sentChars || 0) + (memory?.schemaChars || 0)) / CHARS_PER_TOKEN);
         if (reply.usage?.prompt_tokens > 0 && sentEstimate > 0) {
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
@@ -711,6 +740,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
           finish: reply.finishReason || "", calls: reply.calls.length });
+        if (reply.memoryStep) { await handleMemory(reply.memoryStep); continue; }
         const reason = replyEnd(reply.finishReason);
         if (reason === "length") reply = { ...reply, finishReason: "length" };
         interrupted = !!reason;
@@ -824,7 +854,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * ordinary tool calls (stored as the Tool lane stores them), and the session it came back with. A session that
    * answers 502 has ended: the conversation is carried over once. A request that can't be read is asked for again.
    * @param {Chat} chat @param {string} model @param {any} settings @param {AbortSignal} signal @param {number} repairs
-   * @returns {Promise<{repair: true} | {repair?: false, reply: any, assistant: Stored, unread?: string}>}
+   * @returns {Promise<{memoryStep:any} | {repair: true} | {repair?: false, reply: any, assistant: Stored, unread?: string}>}
    */
   async _assistStep(chat, model, settings, signal, repairs) {
     // Nothing is trimmed on this lane: its tokens aren't billed, so there's nothing to save by cutting what the model
@@ -834,7 +864,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const memory = this.host.memory;
     const suffix = memory?.context() || "";
     const key = memory && suffix ? memory.key(suffix) : "";
-    let plan = sessionPlan(chat, model, settings, context, resultText, key);
+    const fit = suffix ? { ...settings,
+      assistCarryTokens: Math.max(1, Math.floor((carryBudget(settings) - suffix.length - (memory?.response?.result.length || 0)) / CHARS_PER_TOKEN)) } : settings;
+    let plan = sessionPlan(chat, model, fit, context, resultText, key);
     // An idle (>12h) or small (<15k tok) Assist session that answers 502 is carried over immediately without a 6-12s retry.
     const fastFail = (/** @type {any} */ p) => p.kind === "stateful"
       && (Date.now() - (chat.assist?.usedAt || 0) >= 12 * 3600_000 || estimateMessages(chat.messages) < 15_000);
@@ -873,7 +905,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       this.emit({ type: "assist", chat: chat.id, kind: "ended", chars: 0,
         note: err?.status === 502 ? "the session ended (HTTP 502): carrying the conversation over" : "the session connection reset before reply: carrying the conversation over" });
       chat.assist = { lost: true, why, since: Date.now() };
-      plan = sessionPlan(chat, model, settings, context, resultText);
+      plan = sessionPlan(chat, model, fit, context, resultText);
       try { reply = await send(plan); } catch (again) { cut(again); throw again; }
     }
     // What actually went out, kept beside what's shown: the history renders as it was sent.
@@ -885,7 +917,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // Solder's own estimate is used when it's the larger: the session's size before (usage.assistContext, from the last
     // request) and what went now. A fresh start or a carry-over holds only what went.
     const u = /** @type {any} */ (chat.usage);
-    const sent = plan.messages.reduce((sum, m) => sum + estimate(m.content), 0);
+    const sent = plan.messages.reduce((sum, m) => sum + estimate(m.content), Math.ceil((memory?.sentChars || 0) / CHARS_PER_TOKEN));
     const held = plan.kind === "stateful" ? (Number.isFinite(u.assistContext) ? u.assistContext : estimateMessages(chat.messages)) : 0;
     const prompt = Math.max(reply.usage?.prompt_tokens || 0, held + sent);
     const completion = Math.max(reply.usage?.completion_tokens || 0, estimate(reply.content));
@@ -894,6 +926,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const reason = replyEnd(reply.finishReason);
     if (reason === "length") reply = { ...reply, finishReason: "length" };
     if (reason && reason !== "length") throw new Error(settings.isSubagent && reason === "content_filter" ? SUBAGENT.filtered : TEXTS.interrupted);
+    if (reply.memoryStep) {
+      chat.assist = { lost: true, why: "memory", since: Date.now() };
+      return { memoryStep: reply.memoryStep };
+    }
     const parsed = parseReply(reply.content, { cutOff: reply.finishReason === "length" });
     this.emit({ type: "reply", chat: chat.id, model, ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
       completion: reply.usage?.completion_tokens || 0, finish: reply.finishReason || "", calls: parsed.calls.length });
@@ -902,7 +938,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (parsed.calls.length) assistant.tool_calls = assistCalls(chat, parsed.calls);
     chat.messages.push(assistant);
     const note = holdSession(chat, model, plan, reply, sessionId);
-    if (key && chat.assist?.fields) chat.assist.memory = memory?.proposal ? "retired" : key;
+    if (reply.unoffered) chat.assist = { lost: true, why: "memory", since: Date.now() };
+    else if (key && chat.assist?.fields) {
+      const replaced = plan.session && sessionId(plan.session.fields) !== sessionId(chat.assist.fields);
+      chat.assist.memory = replaced || memory?.proposal !== undefined || memory?.operated ? "retired" : key;
+    }
     this.emit({ type: "assist", chat: chat.id, kind: plan.kind, chars: plan.messages[0].content.length, note });
     if (!parsed.calls.length && parsed.found) {
       // A request it meant but that can't be used: asked for again (a couple of times), in the user's words.
@@ -1376,14 +1416,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (!signal.aborted && this._groupCue(chat, calls, added, parsedAll)) { notes.push(TEXTS.groupChanges); last.meta.groupCue = true; }
       if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) notes.push(TEXTS.wrapUp(roundsLeft)); // not on a step you stopped
       if (this.steers.length && !signal.aborted) {
-        this.coordinationGrant = null; // the original plan no longer covers the whole request
-        this.previousScouts.clear();
-        const queued = this._queued();
-        const text = queued.text;
-        this.steers = [];
-        notes.push(TEXTS.steer(queued.context ? `${text}\n\n${queued.context}` : text));
+        const { text, content } = this._takeSteer();
+        notes.push(content);
         last.meta.steer = text;
-        last.meta.keep = [last.meta.keep, TEXTS.steer(queued.context ? `${text}\n\n${queued.context}` : text)].filter(Boolean).join("\n\n");
+        last.meta.keep = [last.meta.keep, content].filter(Boolean).join("\n\n");
         this.emit({ type: "steer-sent", chat: chat.id, text });
       }
       if (notes.length) {
@@ -1686,7 +1722,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let heldBack = "";
       let recentTail = "";
       let cutFound = false;
-      const visible = suffix && memory?.stream();
+      const visible = side ? undefined : memoryProtocol.stream();
       try {
         const reply = await this.client.reply({ ...request, ...(side ? { sideRequest: true } : this.host.inspectChanges ? { visualTurn: true } : {}), onText: (/** @type {string} */ text) => {
           if (visible) text = visible(text);
@@ -1736,14 +1772,19 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const why = status === 429 ? "rate-limit" : status === 503 ? "busy" : `HTTP ${status}`;
           this.emit({ type: "retrying", chat: chat.id, why, waitMs });
         } });
+        const clean = side ? reply : memory ? memory.extract(reply, !!suffix, !request.assist) : memoryProtocol.extract(reply, false, false);
+        if (clean.unoffered && !clean.content.trim()) {
+          if (request.assist) chat.assist = { lost: true, why: "memory", since: Date.now() };
+          throw Object.assign(new Error("The model requested unavailable memory. Solder skipped the request."), { usage: reply.usage, credits: reply.credits });
+        }
         reconcileUsage(reply.usage);
-        return memory && suffix ? memory.extract(reply) : reply;
+        return clean;
       } catch (error) {
         const e = /** @type {any} */ (error);
         reconcileUsage(e.usage);
         if (e.usage) this._spend(chat, e.usage, e.credits, !!request.assist, !!side); // an empty reply was still billed (an Assist one is free, as ever)
         const stopped = error instanceof Cancelled || request.signal.aborted;
-        const partial = visible && e.partial ? e.partial.split("\nSOLDER_MEMORY|")[0] : e.partial || getShown();
+        const partial = visible && e.partial ? memoryProtocol.visible(e.partial) : e.partial || getShown();
         if (partial && !side) {
           chat.messages.push(request.assist ? { role: "assistant", content: visibleText(partial), meta: { incomplete: true, lane: "assist", raw: partial } }
             : { role: "assistant", content: partial, meta: { incomplete: true } });

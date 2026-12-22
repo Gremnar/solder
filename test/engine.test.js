@@ -2294,4 +2294,58 @@ test("panel responsiveness: prompt publish, two-window batch ownership through f
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  // 4. Combined memory step + steering + finishing + Stop: steer passes through memory.steer(), finishing clears
+  //    before save, and memory.finish receives "" on clean finish vs "stopped" on Stop and "message queued" on unsent steer.
+  for (const mode of ["clean", "stop", "queued"]) {
+    const finishReasons = [];
+    const steered = [];
+    let step = 0;
+    const chatM = Engine.newChat();
+    chatM.titleSource = "user";
+    let engM;
+    const mem = {
+      recall: async () => ({ binding: "b", mode: "Keywords", matches: [], change: "" }),
+      estimateChars: () => 0,
+      context: () => "",
+      prepare: (req) => req,
+      stream: () => (c) => c,
+      extract: (r) => r,
+      operate: () => {},
+      steer: (t) => steered.push(t),
+      finish: (reason) => { finishReasons.push(reason); return false; },
+      done: false,
+    };
+    const saveGate = mode === "clean" ? null : (() => { let r; const p = new Promise((x) => { r = x; }); return { p, r }; })();
+    let hitFinalSave = false;
+    engM = new Engine({
+      settings: () => ({ model: "model-a", maxRounds: 6, compactAt: 100_000 }),
+      host: {
+        ...fakeHost(),
+        memory: mem,
+        save: async (ch) => {
+          if (saveGate && !hitFinalSave && ch.messages.at(-1)?.role === "assistant") {
+            hitFinalSave = true;
+            if (mode === "stop") engM.stop();
+            if (mode === "queued") engM.steer("follow up during save");
+            saveGate.r();
+          }
+        },
+      },
+      client: {
+        reply: async () => {
+          step++;
+          if (step === 1 && mode === "clean") {
+            engM.steer("steer during memory step");
+            return { content: "", calls: [], memoryStep: { kind: "search" }, finishReason: "stop", usage: { total_tokens: 10 } };
+          }
+          return { content: "Final memory answer.", calls: [], finishReason: "stop", usage: { total_tokens: 10 } };
+        },
+      },
+      onEvent: () => {},
+    });
+    await engM.ask(chatM, "Use tabs for ledger exports.");
+    assert.deepEqual(finishReasons, [mode === "clean" ? "" : mode === "stop" ? "stopped" : "message queued"]);
+    if (mode === "clean") assert.deepEqual(steered, ["steer during memory step"]);
+  }
 });

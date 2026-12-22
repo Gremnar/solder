@@ -5,6 +5,7 @@ const vscode = require("vscode");
 const fs = require("node:fs");
 const path = require("node:path");
 const { SolderPanel } = require("../src/panel.js");
+const { commitLine } = require("../test/memory-input.js");
 const { Engine } = require("../src/engine.js");
 const { Knowledge, scopes } = require("../src/knowledge.js");
 const { createProject } = require("../src/projects.js");
@@ -65,7 +66,9 @@ exports.run = async function () {
       request.beforeAttempt?.();
       request.onDispatch?.();
       asks.push(request.messages);
-      return script.shift() || { content: "Done.", calls: [] };
+      const reply = script.shift() || { content: "Done.", calls: [] };
+      if (reply.choice) reply.content = "Checked." + commitLine(request.messages, reply.choice);
+      return reply;
     } };
     panel.client = () => client1;
     const execute = panel.executeRun.bind(panel);
@@ -201,9 +204,19 @@ exports.run = async function () {
     };
     panel.settings = () => ({ ...settings(), model: "model-a", assistModels: [], toolModels: "", readOnly: false });
     fresh();
+    check("automatic memory starts off", !panel.settings().automaticMemory);
+    const master = async (/** @type {string} */ value) => {
+      await panel.settingsScreen.open("rules");
+      await panel.settingsScreen.handle({ action: "set", field: "automaticMemory", value });
+      check("Settings stores the master at user scope · " + value,
+        vscode.workspace.getConfiguration("solder").inspect("automaticMemory")?.globalValue === (value === "on") &&
+        panel.settingsScreen.view.automaticMemory === value && panel.settings().automaticMemory === (value === "on"));
+      panel.settingsScreen.close();
+    };
+    await master("on");
     await open(2, 0, "Enable");
     script.push({ content: "", calls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "notes.md" }) }] },
-      { content: "Checked.\nSOLDER_MEMORY|Finding|checkpoint-format|Checkpoint records use plain Markdown.|notes.md", calls: [] });
+      { choice: "Finding|checkpoint-format|Checkpoint records use plain Markdown.|notes.md", calls: [] });
     await send({ text: "Read notes.md to check checkpoint format." });
     const memory = panel.knowledge.memory.read(scope);
     check("automatic finding links the file read by the parent", memory.facts[0]?.source?.file === "notes.md");
@@ -212,6 +225,15 @@ exports.run = async function () {
     await send({ text: ask });
     check("fresh chat recalls without attachment or private text", JSON.stringify(asks.at(-1)).includes("Checkpoint records") &&
       !JSON.stringify(asks.at(-1)).includes(pending) && !state().attachments.length);
+    await master("off");
+    check("turning off hides the old memory chip", panel.items().items.every((/** @type {any} */ item) => !item.recall));
+    fresh();
+    await send({ text: ask });
+    check("the old grant stays dormant with the master off", !JSON.stringify(asks.at(-1)).includes("Checkpoint records") &&
+      !panel.chat.messages[0].meta.recall && panel.knowledge.memory.read(scope).facts[0].rev === memory.facts[0].rev);
+    await master("on");
+    await send({ text: ask });
+    check("turning on restores an approved level", JSON.stringify(asks.at(-1)).includes("Checkpoint records"));
     await editor.edit(edit => edit.insert(new vscode.Position(0, 0), "unsaved"));
     fresh();
     await send({ text: ask });
@@ -220,11 +242,11 @@ exports.run = async function () {
     fresh();
     await send({ text: ask });
     check("changed saved file stays out of recall", !JSON.stringify(asks.at(-1)).includes("Checkpoint records"));
-    const verify = async (/** @type {string} */ line) => {
+    const verify = async (/** @type {string} */ line, text = "Recheck checkpoint format in notes.md.") => {
       fresh();
       script.push({ content: "", calls: [{ id: "verify", name: "read_file", arguments: JSON.stringify({ path: "notes.md" }) }] },
-        { content: "Checked.\nSOLDER_MEMORY|" + line, calls: [] });
-      await send({ text: "Recheck checkpoint format in notes.md." });
+        { choice: line, calls: [] });
+      await send({ text });
     };
     await verify("Remove|checkpoint-format|Checkpoint format retired.");
     check("stale finding only goes to a reader and invented evidence cannot retire it",
@@ -253,16 +275,25 @@ exports.run = async function () {
     check("Forget removes only automatic memory", !panel.knowledge.memory.read(scope).facts.length &&
       panel.knowledge.store.list(scope)[0]?.text === pending);
 
+    await verify("Finding|checkpoint-format|Checkpoint documents are Markdown.|notes.md");
+    const doc = editor.document;
+    await editor.edit(edit => edit.replace(new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), "Other notes.\n"));
+    await doc.save();
+    await verify("Remove|checkpoint-format");
+    check("a vanished finding needs evidence beyond the changed file", panel.knowledge.memory.read(scope).facts.length === 1);
+    await verify("Remove|checkpoint-format", "We no longer use checkpoint format. Check notes.md and retire that memory.");
+    check("an explicit withdrawal after a fresh read can retire a vanished finding", !panel.knowledge.memory.read(scope).facts.length);
+
     await open(3, 0, "Enable");
     const ps = path.join(root, "sync.ps1"), body = "# Sync\r\nGet-Item .\n";
     fs.writeFileSync(ps, "\uFEFF" + body);
     fresh();
     script.push({ content: "", calls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "sync.ps1" }) }] },
-      { content: "Checked.\nSOLDER_MEMORY|Finding|sync-command|Sync uses Get-Item.|sync.ps1", calls: [] });
+      { choice: "Finding|sync-command|Sync uses Get-Item.|sync.ps1", calls: [] });
     await send({ text: "Read sync.ps1 to check the sync command." });
     check("BOM and mixed EOL PowerShell read links the finding", panel.knowledge.memory.read(scope).facts[0]?.source?.file === "sync.ps1");
     const pref = "I prefer compact interfaces.";
-    script.push({ content: "Understood.\nSOLDER_MEMORY|Personal|interface", calls: [] });
+    script.push({ choice: "Personal|interface", calls: [] });
     await send({ text: pref });
     const both = "Which UI layout and sync command should I use?";
     fresh();
@@ -304,6 +335,7 @@ exports.run = async function () {
     fresh();
     await send({ text: "Which sync command applies?" });
     check("changing just the BOM retires the finding", !JSON.stringify(asks.at(-1)).includes("Sync uses Get-Item"));
+    await vscode.workspace.getConfiguration("solder").update("automaticMemory", undefined, vscode.ConfigurationTarget.Global);
   } catch (error) {
     fs.appendFileSync(log, "!!! " + String(error instanceof Error ? error.stack : error) + "\n");
     fs.writeFileSync(path.join(dir, "failed"), "");

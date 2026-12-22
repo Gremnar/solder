@@ -388,6 +388,7 @@ async function main() {
   const prevReadOnly = cfg.inspect("readOnly")?.globalValue;
   const prevModel = cfg.inspect("model")?.globalValue;
   const prevEndpoint = cfg.inspect("endpoint")?.globalValue;
+  const prevAutoMemory = cfg.inspect("automaticMemory")?.globalValue;
   await cfg.update("readOnly", false, own.ConfigurationTarget.Global);
   await cfg.update("endpoint", "http://127.0.0.1:9/v1/chat/completions", own.ConfigurationTarget.Global);
   await cfg.update("model", "model-a", own.ConfigurationTarget.Global);
@@ -889,6 +890,67 @@ async function main() {
         && !snapStop.busyBody && snapStop.inputValue.includes("Steer on A"),
         { A1: snapA1?.status, B: snapB.status, A2: snapA2.status, reopen: snapReopen.status, stopInput: snapStop.inputValue });
     }
+
+    // 8. Combined synthetic chat: automatic memory enabled + delayed preflight send + gated final save with real commit.
+    if (panel.knowledge?.memory) {
+      const { commitLine } = require(path.join(REPO, "test", "memory-input.js"));
+      await cfg.update("automaticMemory", true, own.ConfigurationTarget.Global);
+      const chatM = Engine.newChat();
+      chatM.model = "model-a"; chatM.title = "Combined memory"; chatM.titleSource = "user";
+      panel.chat = chatM;
+      panel.useChat(chatM);
+      const [scope] = panel.knowledge.choices(chatM, true);
+      if (scope) {
+        const curMem = panel.knowledge.memory.read(scope);
+        curMem.endpoint = panel.knowledge.memory.route(chatM).endpoint;
+        curMem.grant = "resp-mem-grant";
+        panel.knowledge.memory.write(scope, curMem);
+        panel.post(); await sleep(60);
+
+        const hit = gate(), release = gate();
+        finalSaveGate = { hit, release };
+        injectedPreflightDelayMs = 250;
+        const ansVisible = "Noted: ledger exports use tabs.";
+        hostTrace = {};
+        replyPlan = async (req) => {
+          req.beforeSend?.();
+          req.onText?.(ansVisible);
+          await sleep(20);
+          hostTrace.streamReturnedAt = Date.now();
+          setImmediate(() => void probe("markStreamReturned", { at: hostTrace.streamReturnedAt }).catch(() => {}));
+          return {
+            content: ansVisible + commitLine(req.messages, "Decision|ledger-exports|Use tabs for ledger exports."),
+            calls: [], finishReason: "stop", usage: { prompt_tokens: 90, completion_tokens: 20 }, credits: null, ms: 30,
+          };
+        };
+        await probe("setInput", { text: "Use tabs for ledger exports." });
+        await sleep(40);
+        await probe("startTrace", { userNeedle: "Use tabs for ledger exports.", answerNeedle: ansVisible });
+        await probe("triggerSend", { via: "enter" });
+        await sleep(30);
+        const pendingSnap = await probe("snapshot");
+        await hit.promise;
+        const midMem = await until(async () => {
+          const s = await probe("snapshot", { doubleRaf: true, answerNeedle: ansVisible });
+          return !s.hasLive && s.answers.length === 1 ? s : null;
+        }, 4000, 40) || await probe("snapshot", { doubleRaf: true, answerNeedle: ansVisible });
+        release.resolve();
+        await until(() => !panel.isChatBusy(chatM.id), 10000);
+        await until(async () => !(await probe("snapshot")).busyBody, 5000, 30);
+        injectedPreflightDelayMs = 0;
+        const endMem = await probe("snapshot", { doubleRaf: true, answerNeedle: ansVisible });
+        const savedFacts = panel.knowledge.memory.read(scope).facts;
+        const diskText = panel.store.text(chatM.id);
+        check("R9 combined automatic memory + delayed preflight + gated completion commits cleanly with single answer and no protocol leak",
+          pendingSnap.users.some(u => u.text.includes("Use tabs for ledger exports.") && u.pending)
+          && midMem.answers.length === 1 && !midMem.hasLive && !midMem.status
+          && endMem.answers.length === 1 && !endMem.busyBody && !endMem.trace.sawDuplicateLiveAndAnswer
+          && savedFacts.some(f => f.topic === "ledger-exports")
+          && !diskText.includes("MEMORY_COMMIT"),
+          { mid: { ans: midMem.answers.length, live: midMem.hasLive, st: midMem.status }, facts: savedFacts.map(f => f.topic) });
+      }
+      await cfg.update("automaticMemory", false, own.ConfigurationTarget.Global);
+    }
   } finally {
     if (tab) tab.dispose();
     own.window.showInformationMessage = quietInfo;
@@ -896,6 +958,7 @@ async function main() {
     await cfg.update("readOnly", prevReadOnly, own.ConfigurationTarget.Global);
     await cfg.update("model", prevModel, own.ConfigurationTarget.Global);
     await cfg.update("endpoint", prevEndpoint, own.ConfigurationTarget.Global);
+    await cfg.update("automaticMemory", prevAutoMemory, own.ConfigurationTarget.Global);
     await cfg.update("assistModels", undefined, own.ConfigurationTarget.Global);
   }
 }

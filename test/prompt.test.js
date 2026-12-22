@@ -7,9 +7,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { MEMORY, MEMORY_TOOLS, TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "cbb88d3cd93cdee0";
+const PINNED = "73b8ff87593af6cb";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -82,7 +82,7 @@ function everything() {
     noSkillsYet: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills" }),
     withScratch: systemPrompt({ workspace: "C:\\work", scratchFolder: "C:\\Scratch\\c1" }),
     readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
-    tools: toolDefinitions(),
+    tools: toolDefinitions(), memory: [MEMORY, MEMORY_TOOLS],
     testTool: TESTS, testSystem: testSystem(systemPrompt({ workspace: "fixture" })),
     command: { ...RUN, declined: [RUN.declined(), RUN.declined("use pytest -k auth")] },
     commandTools: [false, true].map(tests => ({

@@ -727,3 +727,61 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Measured offline.** Scripted chats retained independent saves during cooldown, corrected a recalled decision, rejected a negated reversal and honored a local exception without deleting a personal preference. A correction and Forget each beat a late reply. In isolated VS Code, a changed source stayed out of normal recall. After reading it, a fabricated passage failed, a same-text refresh kept the original identity and a literal retirement statement allowed removal. A separate synthetic index built 82 entries in batches of 32, 32 and 18, followed by a question alone.
 
 **Limits.** Scripted responses test delivery and checks. They do not measure live model judgment, semantic accuracy or compliance with the final-line format. A model can misinterpret a statement or miss a change. Inspect the memory chip and use Correct or Forget when needed.
+
+### SIM-051 — Targeted memory operations during a coding turn (2026-12-22)
+
+**Hypothesis.** An explicit lookup and a versioned replacement can recover a changed decision when a short follow-up misses the original topic. Restricting writes to current evidence and returning validation feedback should reduce accidental relearning. Checking the fitted request or held session should keep a needed entry available across compaction.
+
+**Change.** Offer Tool three native operations and Assist a reserved JSON line. A final-answer shortcut shares the commit validator. Hold one accepted change until the answer completes. Keep automatic selection at three total, screen review candidates and require closer content agreement for consolidation.
+
+**Measured offline.** Scripted panel sends on both lanes replaced an exception through search and read when the old wording did not match, then removed it and recalled the personal default in both folders. Repeated and conflicting calls, stale references, Stop, a failed dispatch, an omitted quote after compaction and a file change during another decision were exercised. A temporary loopback Chat Completions stream carried three native schemas on Tool and none on Assist. A repeated question contained one exact copy on stateless requests and zero extra copies on held Assist. A simulated 502 restored one on cold carry. The isolated editor knowledge check exercised dirty and changed sources and explicit correction.
+
+**Limits.** Scripted results measure delivery and validation only. No live model ran. Lookups consume steps, Assist restarts after an operation and ephemeral suffixes may cost prefix reuse. Measure model adoption, grounding errors, extra steps and cache impact on synthetic projects before release.
+
+### SIM-052 — Distinguish a current memory from a quote (2026-12-22)
+
+**Hypothesis.** A versioned row should resolve an ambiguous quote. A terminal conflict response should avoid sending the model back to an obsolete snapshot. A new message during a memory operation should take precedence, and a named withdrawal should work even after a file loses the relevant line.
+
+**Change.** Combine lookup and recall by row identity. Reuse matching held Assist context. Keep the private operation out of chat and deliver a queued message in the current turn. Check restrictions before extracting preferences, require a named withdrawal and tell the model when a source line is needed.
+
+**Measured offline.** On loopback Tool, stateless Assist and held Assist, a quoted option previously replaced an explicit read with a placeholder. All three now return the full row. A steer previously appeared zero times in the next request and now appears once. Both kiosk restrictions stayed out of personal memory. A peer correction returned a terminal conflict and won over the stale write. The isolated editor check retained a vanished finding on a routine read and removed it after an explicit withdrawal and fresh read.
+
+**Limits.** Scripts verify requests and resulting state, with no live model evaluation. A quoted phrase can occur again in the authoritative row. Check real model behavior and request costs before release.
+
+### SIM-053 — Pause automatic memory across both chat lanes (2026-12-22)
+
+**Hypothesis.** Checking one application switch before opening a memory turn and again before dispatch and save should let users pause learning and recall without erasing prior approvals. A held session that saw a memory must lose that authority across a pause.
+
+**Change.** Invalidate pending turns, review candidates and held memory sessions on switch changes. Keep all automatic memory tools and prompts out of disabled requests. Strip unsolicited native memory calls and reserved final control lines before storing model replies.
+
+**Measured offline.** A scripted gateway could previously put an unoffered memory command in history on both lanes. Across 60 loopback requests split evenly between Tool, stateless Assist and held Assist, no such command survived or triggered an extra call. A fenced example and the typed question survived. With two approved entries, default-off sent zero, enabling sent both, a matching held session repeated neither and an off/on cycle supplied both afresh. A staged write did not survive the cycle.
+
+**Limits.** No live model run. Recheck if session handling, reply framing or policy refresh changes.
+
+### SIM-054 — Keep memory current across later decisions and steers (2026-12-22)
+
+**Hypothesis.** Project choices can occur after the opening sentence. An ordinary steer changes the task but can still use authorized memories. Attaching transient context to the latest Tool result should preserve earlier reads on the next request.
+
+**Change.** Screen project statements before extracting a clause. Keep personal screening on the first sentence. On a delivered steer, discard pending changes and retain current lookups unless explicitly opted out. Place transient Tool context after the latest result on the outbound copy. Preserve inline marker mentions and explain rejected mixed calls, stale waits and the general scope needed for personal retirement.
+
+**Measured offline.** On a synthetic set of 72 scripted proposals, accepted valid changes went from 20/35 to 35/35. Incorrect acceptances fell from 10/37 to 0/37. Tool, stateless Assist and held Assist kept recall across a steer and discarded pending changes. A five-turn review received both later project statements without the unrelated text. After six large reads with three automatic matches, the common byte prefix of the Tool request and the next turn grew from 4,007 to 366,053 bytes. Moving the suffix also gives up a small amount of shared text between ordinary reads.
+
+**Limits.** This is a development set, with no live model or billing measurement. Recheck with actual model behavior and cache metrics before drawing cost conclusions.
+
+### SIM-055 — Keep the source of a memory decision intact (2026-12-22)
+
+**Hypothesis.** Screening the original message before splitting it should keep pasted or attributed instructions out of both foreground saves and optional review. A subject followed by “should” can express a project standard. A named withdrawal should still work alongside a cleanup task.
+
+**Change.** Check for quotation, code and paste markers before extracting project statements. Keep tentative withdrawals and personal preferences under stricter checks. For “drop” and “remove”, require a named rule with a unique matching project subject. Ignore an introductory “now” when checking the next sentence for a replacement.
+
+**Measured offline.** The SIM-054 development set was narrower than the independent reviewer’s unseen wording. In 35 additional scripted cases per lane, Tool, stateless Assist and held Assist each improved from 22 to 34 expected outcomes. In each five-turn review, the only candidate was the timestamp standard. Previously four pasted or attributed statements reached review and the standard was missed.
+
+**Limits.** These scripts supply the model’s proposal. No live model ran. A message mixing a pasted block with a real decision can be skipped. The composer trims leading whitespace, so indentation alone on the first line cannot identify code. Revisit with new examples of ambiguous evidence or unintended saves.
+
+### SIM-056 — Distinguish project labels from requests to analyze text (2026-12-22)
+
+**Hypothesis.** An inline “Decision” or “Rule” can introduce a user instruction. An analysis request before a line break can instead introduce borrowed text. A short reason that a named rule is obsolete need not change the subject of the withdrawal.
+
+**Measured offline.** In 30 targeted scripted cases per mode, Tool, stateless Assist and held Assist each missed five intended changes and accepted four unintended ones before the change. All 30 matched expectations afterwards. Each five-turn review received only the labelled decision where it previously received two borrowed lines. The original message still controls scope, consent and withdrawal checks.
+
+**Limits.** No live model ran. Unmarked pastes without an introduction may be indistinguishable from user instructions. An analysis request can also cause a real decision on a later line to be skipped. Revisit with observed examples before broadening the checks.

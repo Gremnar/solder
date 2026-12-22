@@ -5,7 +5,7 @@
  * no truth: it renders the state posted here (rebuilt from the saved chat) plus streamed text.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, readOnly, notifyWhenAway, autoPreview, allowChanges, modelAllowed, embeddingAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD } = require("./config.js");
+const { config: solderSettings, policy, readOnly, automaticMemory, notifyWhenAway, autoPreview, allowChanges, modelAllowed, embeddingAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD } = require("./config.js");
 const { laneOf, assistTwin, toolTwin, bestModel } = require("./lanes.js");
 const { IMAGE_TOKENS, IMAGE_TOKENS_LOW, MAX_IMAGE_BYTES, fromDataUrl, keepImage, imageUrl, pruneImages, imageLabel } = require("./images.js");
 const fs = require("node:fs");
@@ -433,6 +433,7 @@ class SolderPanel {
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration("solder")) return;
         this.knowledge.memory.cancel();
+        if (event.affectsConfiguration("solder.automaticMemory")) this.memoryChanged();
         if (["nodeTestRunner", "readOnly", "model", "toolModels", "assistModels", "modelFilter", "scratchFolder"]
           .some(k => event.affectsConfiguration("solder." + k))) this.resetTests();
         // Commands need no setting of their own: a leftover solder.enableRun, at any scope, changes nothing.
@@ -3003,7 +3004,7 @@ class SolderPanel {
       // The Assist lane's own: more steps a message (its tokens aren't billed), and how much a carry-over holds.
       assistMaxRounds: Math.round(clamp(config.get("assistMaxRounds", 60), 1, 200, 60)), assistCarryTokens: Math.round(clamp(config.get("assistCarryTokens", 200_000), 20_000, 900_000, 200_000)),
       toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String), assistSessionBlock: String(config.get("assistSessionBlock", "") || ""),
-      modelAllowed: modelAllowed(), readOnly: readOnly(),
+      modelAllowed: modelAllowed(), readOnly: readOnly(), automaticMemory: automaticMemory(),
       // search's docs argument goes with the tools only when there are docs folders to search; changes only in a git repo.
       hasDocs: this.tools.docsFolders().length > 0, hasGit: this.tools.hasGit(),
       // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
@@ -3047,8 +3048,22 @@ class SolderPanel {
     return twin ? { model: twin, name: this.models.find((m) => m.id === twin)?.name || twin } : null;
   }
 
+  /** Invalidate outstanding work and redraw historical chips without rewriting chat. */
+  memoryChanged() {
+    this.knowledge?.memory?.reset();
+    this._itemsGen++;
+    const view = this.settingsScreen?.view;
+    if (view) {
+      view.policyError = policy.error;
+      view.automaticMemory = automaticMemory() ? "on" : "off";
+      view.locked.automaticMemory = !!policy.error || policy.locked("automaticMemory");
+    }
+    this.post();
+  }
+
   /** The organisation's policy changed: the client, the models, the docs folders and what's shown follow it. */
   async policyChanged() {
+    this.memoryChanged();
     this.preview.visual?.revoke();
     this.resetClient();
     this.tools.refreshDocs();
@@ -3188,6 +3203,7 @@ class SolderPanel {
         if (isViewed) this.postLive();
         return;
       case "thinking":
+        this._resetRunLive(active);
         clearWait();
         active.finishing = false;
         active.running = "";
@@ -5556,7 +5572,7 @@ class SolderPanel {
     const sendItems = !this._postedItems || this._postedItems.view !== this.view || this._postedItems.key !== key;
     let itemsPayload = null;
     if (sendItems) {
-      if (this._itemsCache.key !== key) this._itemsCache = { key, items: this.items().items };
+      if (this._itemsCache.key !== key) this._itemsCache = { key, items: this.items(settings.automaticMemory).items };
       itemsPayload = visibleItemsSlice(this._itemsCache.items, this._itemsExtra);
       this._postedItems = { view: this.view, key, hidden: itemsPayload.hidden };
     }
@@ -5695,7 +5711,7 @@ class SolderPanel {
    * its steps into one row (with Undo all), then its answer. The turn that's running shows every step as it happens.
    * @returns {{items: any[]}}
    */
-  items() {
+  items(showMemory = this.knowledge?.memory?.enabled) {
     /** @type {any[]} */
     const flat = [];
     /** @type {Map<string, any>} */
@@ -5710,7 +5726,7 @@ class SolderPanel {
       }
       if (message.role === "user") {
         flat.push({ kind: "user", key: "u" + index, text: message.meta?.typed ?? message.content, chips: message.meta?.chips || [],
-          recall: Array.isArray(message.meta?.recall?.matches) && ("Memory · " + message.meta.recall.matches.length + " · " + (message.meta.recall.change?.split(" · ")[0] || String(message.meta.recall.mode).split(" (")[0])), resume: !!message.meta?.resume, turn,
+          recall: !!showMemory && Array.isArray(message.meta?.recall?.matches) && ("Memory · " + message.meta.recall.matches.length + " · " + (message.meta.recall.change?.split(" · ")[0] || String(message.meta.recall.mode).split(" (")[0])), resume: !!message.meta?.resume, turn,
           index, changeable: !message.meta?.resume && !(this.chat.compaction && index < this.chat.compaction.through) });
       } else if (message.role === "assistant") {
         if (message.content?.trim()) flat.push({ kind: "answer", text: message.content, incomplete: !!message.meta?.incomplete, turn });

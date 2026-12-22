@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.1 (2026-12-22)
+
+Panel responsiveness fixes and automatic memory controls and lookups.
+
+- **Immediate local send feedback.** Pressing **Enter** or clicking **Send** now renders an honest local **Sending…** indicator right away instead of waiting for disk I/O or a prior answer's fade-out. Rejected sends clear the pending bubble and restore your draft and attachments ahead of type-ahead without showing the message as accepted or creating duplicates.
+- **Per-turn elapsed timer from 1 second.** The turn clock now appears at `0:01` instead of waiting eight seconds, stays scoped to each chat and turn without carrying over idle gaps from earlier turns, and preserves real elapsed time across slow preflight waits, chat switches, and panel reloads.
+- **Prompt `Thinking…` clearing on reply finish.** Stale pre-stream status (`Thinking…` and Assist session notices) clears as soon as text streams or the reply finishes, including while typing a follow-up, without duplicating the streamed answer during slow saves or hiding genuinely active tools. Disk persistence can still keep **Stop** active briefly until saving completes.
+- **Automatic memory master switch (off by default) and Group Policy.** Automatic memory now starts **Off**—including after upgrading with saved entries—under **Solder Settings → Rules → Automatic memory**. Turning it **On** resumes existing per-level and gateway approvals from **⋯ → Project knowledge…**; turning it **Off** pauses recall, model memory tools, saves, meaning search, and Assist review while keeping saved entries available to inspect or forget. Administrators can manage the master switch with Windows Group Policy (`AutomaticMemory`, requiring both updated `Solder.admx` and `Solder.adml` templates) without granting access to project or personal levels. Written rules, private notes, and Docs search remain separate.
+- **Versioned memory search, read, and commit across Tool and Assist.** Ordinary chats still send up to three relevant automatic matches sharing one budget across enabled levels. When enabled, both Tool and Assist models can also search and read current entries locally (`memory_search` and `memory_read`, costing an extra chat step when results are returned) and propose one change per answer (`memory_commit`), saved only after a clean completion and discarded on **Stop** or steering. Later project decisions in a message and named withdrawals are recognized while screening out quoted or pasted text.
+
+Turning memory off or forgetting an entry cannot retract earlier requests or replies. The updated memory protocol and panel paths were verified with offline scripted suites; live-model behavior and gateway latency still depend on your configured provider.
+
 ## 0.12.0 (2026-12-22)
 
 Solder can now remember project decisions and personal preferences between chats. **Both start off.** Open **⋯ → Project knowledge…** in a trusted workspace to choose either or both.

@@ -59,6 +59,14 @@ const settingsState = (more) => ({ tab: "connection", endpoint: "https://gateway
   assistSessionBlock: "", storageLimit: "", embedBudget: "", embedRate: "", docsSearch: "keyword", notifyWhenAway: "off",
   autoPreview: "off", version: "", access: "read", ...more });
 
+test("Rules shows the managed automatic memory switch and keeps written rules editable", () => {
+  const { html, fields } = drawSettings(settingsState({ tab: "rules", automaticMemory: "off", locked: { automaticMemory: true } }));
+  assert.match(html, /id="sf-automaticMemory-label">.*Set by your organization/);
+  assert.match(html, /data-sfield="automaticMemory" data-value="off" aria-pressed="true"/);
+  assert.deepEqual(fields.filter(f => f.dataset.sfield === "automaticMemory").map(f => f.disabled), [true, true]);
+  assert.equal(fields.find(f => f.dataset.field === "rules")?.disabled, false);
+});
+
 test("Settings' locked access switch says the organization's settings couldn't be read while they can't, and who set it otherwise", () => {
   const unread = drawSettings(settingsState({ locked: { access: true }, policyError: "Your organization's settings for Solder couldn't be read (EACCES), so Solder won't connect, and stays read-only, until they can be. Ask your IT team." }));
   const accessLabel = /id="sf-access-label">([\s\S]*?)<\/div>/.exec(unread.html)?.[1] || "";
