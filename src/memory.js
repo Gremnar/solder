@@ -87,13 +87,15 @@ function candidate(question) {
 // never send its own prose, file evidence or a project-specific slug elsewhere.
 const LOCAL = /[\\/:;]|[a-z0-9_]\.[a-z_]|(?:^|\s)[.~]\w|\b(?:here|this|these|that|those|our|we|local|locally|except|unless|when|because|but|while|if|repo(?:sitory)?|workspace|folder|utility|module|package|service|server|client|app|application|architecture|schema|database|path|bug|issue|error|fix|troubleshoot|file|script|project)\b/i;
 
+// "Across my workspace" stays local. "Across my workspaces" and "in every workspace" can travel.
+const GENERAL = /\b(?:(?:across (?:all (?:of )?)?|(?:in|for|on) all (?:of )?)(?:my )?(?:work|projects|repos|workspaces)|(?:in|for|on) every (?:project|repo|workspace))\b/i;
+
 /** @param {string} text Screened first sentence of the current typed message. */
 function preference(text) {
-  const general = /\b(?:across (?:all (?:of )?)?(?:my )?|(?:in|for|on) (?:all (?:of )?(?:my )?|every ))(?:work|projects?|repos?|workspaces?)\b/i;
-  const body = text.replace(general, "").replace(/^[ ,]+|[ ,.!\s]+$/g, "");
+  const body = text.replace(GENERAL, "").replace(/^[ ,]+|[ ,.!\s]+$/g, "");
   const rest = body.replace(/^i(?: (?:work in|develop in|am on|am limited to)|['’]m (?:on|limited to))\s+/i, "I use ");
   if (!rest || LOCAL.test(rest)) return false;
-  if (general.test(text)) return /^(?:i |my |always |never |use |prefer )/i.test(rest);
+  if (GENERAL.test(text)) return /^(?:i |my |always |never |use |prefer )/i.test(rest);
   // Without explicit general scope, a preposition may introduce a local name.
   const style = rest.replace(/\s+with (?:short|brief|concise|detailed|inline) (?:comments?|examples?|explanations?)$/i, "");
   if (/\b(?:in|on|for|at|with|under|using|from)\s+/i.test(style)) return false;
@@ -124,11 +126,22 @@ function protects(fact, text) {
  * @param {Fact} fact @param {string} evidence */
 function reversal(fact, evidence) {
   if (issue(evidence) || evidence.includes("?") || UNCERTAIN.test(evidence) ||
-      /\b(?:if|unless|not|never|still|could|would|should|don['’]t|didn['’]t|hasn['’]t|haven['’]t|isn['’]t)\b/i.test(evidence) ||
-      !/\b(?:no longer|stop(?:ped)? using|obsolete|retired|discontinued|removed|replaced|abandoned)\b/i.test(evidence)) return false;
-  const words = subjects(evidence);
-  const hits = overlap(words, fact.text + " " + fact.topic);
-  return hits.length >= 2 || hits.some(t => t.length >= 4 && fact.topic.split("-").includes(t));
+      /\b(?:if|unless|not|never|still|could|would|should|don['’]t|didn['’]t|hasn['’]t|haven['’]t|isn['’]t)\b/i.test(evidence)) return false;
+  // Require a direct assertion. A retirement verb anywhere in a quotation,
+  // hypothetical or example is not evidence about the named item.
+  const claim = evidence.replace(GENERAL, "").replace(/^[ ,]+|[ .!]+$/g, "");
+  const action = /\b(?:no longer (?:used?|using|prefer|need|support)|stop(?:ped)? using|obsolete|retired|discontinued|removed|replaced|abandoned)\b/i.exec(claim);
+  if (!action) return false;
+  const before = claim.slice(0, action.index).trim(), after = claim.slice(action.index + action[0].length).trim();
+  const direct = /^(?:we|i)(?: have|['’]ve| are| am)?$/i.test(before) || (!before && /^stop using$/i.test(action[0]));
+  const target = direct ? after : !after && before.replace(/ (?:is|are|was|were|has been|have been)$/i, "");
+  if (!target) return false;
+  // Unlike recall, keep short identifiers and require the complete topic.
+  // Also reject extra subjects such as imports in a statement about exports.
+  const names = (/** @type {string} */ s) => s.toLowerCase().replace(/\b(?:uis?|interfaces?)\b/g, "interface").match(/[\p{L}\p{N}]+/gu) || [];
+  const words = names(target), topic = names(fact.topic);
+  const known = new Set([...topic, ...names(fact.text), "the", "for", "in"]);
+  return topic.every(t => words.includes(t)) && words.every(t => known.has(t));
 }
 
 /** @param {Fact} fact @param {boolean} personal */
@@ -899,17 +912,18 @@ class MemoryTurn {
     const [, kind, topic, text, file] = fields;
     if (kind === "Remove" || kind === "RemovePersonal") {
       const personal = kind === "RemovePersonal";
-      if (personal ? !this.input?.personal || !this.owner.eligible(this.input) ||
-          !/\b(?:across (?:all )?(?:my )?(?:work|projects|repos)|(?:in|for|on) (?:all (?:my )?|every )(?:projects?|repos?|workspaces?))\b/i.test(this.input.text)
-          : !this.project) return;
+      if (personal ? !this.input?.personal || !GENERAL.test(this.input.text) || !this.owner.eligible(this.input) : !this.project) return;
       const old = this.matches.find(f => f.topic === topic && this.isPersonal(f) === personal) ||
         (!personal && this.stale?.fact.topic === topic ? this.stale.fact : undefined);
       if (!old || old.pinned) return;
       if (fields.length === 3) {
-        if (!reversal(old, this.question.split(/(?<=[.!])\s+/, 1)[0]) || issue(this.question)) return;
+        if (/["“”‘\x60]|(?:^|\s)'/.test(this.question) || !reversal(old, this.question)) return;
       } else {
-        // Remove|topic|literal excerpt from this turn's displayed read_file result
-        if (fields.length !== 4 || this.stale?.fact !== old || !this.stale.output.includes(text) || !reversal(old, text)) return;
+        // Also check the containing read_file line. A literal substring
+        // can omit a negation, an attribution or a question mark.
+        if (fields.length !== 4 || this.stale?.fact !== old || !reversal(old, text) ||
+            !this.stale.output.split("\n").some(line => line.includes(text) &&
+              reversal(old, line.replace(/^\d+\t\s*(?:(?:\/\/|#)\s*)?/, "")))) return;
       }
       return this.stage(personal, old);
     }

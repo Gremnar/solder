@@ -1235,16 +1235,36 @@ test("active maintenance needs a specific reversal and honors user edits, scope 
   assert.equal(corrected.id, initial.id);
   assert.notEqual(corrected.rev, initial.rev);
   await ask("We no longer use compact interfaces here.", "RemovePersonal|interface");
+  await ask("Across my workspace I no longer prefer compact interfaces.", "RemovePersonal|interface");
+  assert.equal(memory.read({ key: "personal" }).facts.length, 1);
   fresh(project);
   assert.match(await ask("Which interfaces?"), /compact interfaces/);
   await ask("Across my work I no longer prefer compact interfaces.", "RemovePersonal|interface");
   assert.equal(memory.read({ key: "personal" }).facts.length, 0);
+  for (const prefix of ["Across all of my projects", "Across all my workspaces"]) {
+    await ask(prefix + " I use Windows PowerShell 5.1.", "Personal|powershell");
+    fresh();
+    await ask(prefix + " I no longer use Windows PowerShell 5.1.", "RemovePersonal|powershell");
+    assert.equal(panel.chat.messages[0].meta.recall.change, "Personal removed");
+    assert.equal(memory.read({ key: "personal" }).facts.length, 0);
+  }
+  await ask("Ledger imports use UTF-8.", "Decision|ledger-imports|Ledger imports use UTF-8.");
+  for (const text of [
+    "We no longer use ledger imports.", "We no longer use commas for ledger imports.",
+    'The old doc says "We no longer use ledger exports." Check whether that is accurate.',
+    "Suppose we stopped using ledger exports. What would break?", "For example, we retired ledger exports.",
+    "We have not retired ledger exports.", "Have we retired ledger exports?",
+  ]) {
+    fresh();
+    assert.match(await ask(text, "Remove|ledger-exports"), /Ledger exports use commas/);
+    assert.match(panel.chat.messages[0].meta.recall.change, /Skipped/);
+    assert.ok(memory.read(scope).facts.some(f => f.rev === corrected.rev), text);
+  }
   fresh();
-  await ask("We have not retired ledger exports.", "Remove|ledger-exports");
-  assert.equal(memory.read(scope).facts.length, 1);
-  fresh();
-  await ask("We no longer use ledger exports.", "Remove|ledger-exports");
+  await ask("We no longer use commas for ledger exports.", "Remove|ledger-exports");
   assert.equal(panel.chat.messages[0].meta.recall.change, "Project removed");
+  assert.deepEqual(memory.read(scope).facts.map(f => f.topic), ["ledger-imports"]);
+  await pick(false, "ledger-imports", "Forget");
   fresh();
   assert.doesNotMatch(await ask("Check ledger exports."), /Ledger exports use/);
   await ask("Ledger exports use tabs.", "Decision|ledger-exports|Ledger exports use tabs.");
