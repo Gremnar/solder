@@ -2174,3 +2174,35 @@ test("Tool chats run past 50 rounds with default maxRounds: 0 without hitting a 
   assert.match(resumePrompt, /round limit has been lifted/i);
   assert.doesNotMatch(resumePrompt, /Infinity/);
 });
+
+test("panel responsiveness: ask emits user message before disk save and finishes a clean turn in one final checkpoint", async () => {
+  const order = [];
+  let saveCount = 0;
+  const host = {
+    ...fakeHost(),
+    async save() {
+      const n = ++saveCount;
+      order.push(`save-start:${n}`);
+      await new Promise((r) => setTimeout(r, 15));
+      order.push(`save-end:${n}`);
+    },
+  };
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  const eng = new Engine({
+    client: fakeClient([{ content: "Fast clean answer." }]),
+    host,
+    settings: () => ({ model: "model-a", effort: "low", maxRounds: 0, compactAt: 100_000 }),
+    onEvent: (e) => {
+      if (["busy", "message", "finishing", "done"].includes(e.type)) {
+        order.push(e.type === "busy" ? `busy:${e.busy}` : e.type);
+      }
+    },
+  });
+  await eng.ask(chat, "Ping");
+  // User message event fires before the first save finishes; finishing fires before the single final save.
+  assert.ok(order.indexOf("message") < order.indexOf("save-end:1"), `expected user message before save-end:1, got ${order.join(", ")}`);
+  assert.ok(order.indexOf("finishing") !== -1 && order.indexOf("finishing") < order.indexOf("save-start:2"), `expected finishing before final save, got ${order.join(", ")}`);
+  assert.equal(saveCount, 2, "clean single-turn reply uses 2 saves total (user + combined final answer/worked)");
+  assert.ok(typeof chat.messages[0]?.meta?.worked === "number" && chat.messages[0].meta.worked > 0);
+});

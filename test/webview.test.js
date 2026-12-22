@@ -936,6 +936,18 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
         if (i >= 0) bag.children[i] = fresh;
         if (id === "transcript") { html = bag.children.map((/** @type {any} */ c) => c?.html || "").join(""); transcriptWrites++; }
       },
+      get lastElementChild() {
+        const last = bag.children[bag.children.length - 1];
+        if (!last) return null;
+        return {
+          ...last,
+          remove() {
+            const i = bag.children.lastIndexOf(last);
+            if (i >= 0) bag.children.splice(i, 1);
+            if (id === "transcript") { html = bag.children.map((/** @type {any} */ c) => c?.html || "").join(""); transcriptWrites++; }
+          },
+        };
+      },
       classList: {
         toggle(/** @type {string} */ c, /** @type {boolean} */ force) { if (force === undefined ? !classes.has(c) : force) classes.add(c); else classes.delete(c); },
         add(/** @type {string} */ c) { classes.add(c); },
@@ -1167,4 +1179,153 @@ test("Phase 1 webview perf: stepped visibleWindow prevents per-step DOM churn an
   const idxClosed = panel.splitCompletedBlocks(sClosed);
   assert.equal(sClosed.slice(0, idxClosed), "Intro.\n\n```js\nconst x = 1;\n```\n\n");
   assert.equal(sClosed.slice(idxClosed), "After");
+});
+
+test("panel responsiveness: formatClock starts at 1s, pending send is honest and non-persistent, timer is per-turn, and finishing clears status", () => {
+  assert.equal(panel.formatClock(0), "");
+  assert.equal(panel.formatClock(999), "");
+  assert.equal(panel.formatClock(1000), "0:01");
+  assert.equal(panel.formatClock(65_000), "1:05");
+
+  const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
+  /** @type {Map<string, any>} */
+  const elements = new Map();
+  /** @type {any[]} */
+  const posted = [];
+  let savedState = null;
+  let submitFn = null;
+  let onMessage = null;
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    let html = "";
+    const bag = {
+      id, textContent: "", value: "", disabled: false, title: "", children: [], style: { setProperty() {} }, dataset: {},
+      scrollHeight: 200, scrollTop: 0, clientHeight: 200,
+      get innerHTML() { return html; },
+      set innerHTML(v) { html = String(v); bag.children = html ? [{ html }] : []; },
+      appendChild(/** @type {any} */ node) { bag.children.push(node); if (id === "transcript") html += node?.html || ""; },
+      replaceChild(/** @type {any} */ fresh, /** @type {any} */ old) {
+        const i = bag.children.indexOf(old);
+        if (i >= 0) bag.children[i] = fresh;
+        if (id === "transcript") html = bag.children.map((/** @type {any} */ c) => c?.html || "").join("");
+      },
+      get lastElementChild() {
+        const last = bag.children[bag.children.length - 1];
+        if (!last) return null;
+        return {
+          ...last,
+          remove() {
+            const i = bag.children.lastIndexOf(last);
+            if (i >= 0) bag.children.splice(i, 1);
+            if (id === "transcript") html = bag.children.map((/** @type {any} */ c) => c?.html || "").join("");
+          },
+        };
+      },
+      classList: {
+        toggle(/** @type {string} */ c, /** @type {boolean} */ force) { if (force === undefined ? !classes.has(c) : force) classes.add(c); else classes.delete(c); },
+        add(/** @type {string} */ c) { classes.add(c); },
+        remove(/** @type {string} */ c) { classes.delete(c); },
+        contains(/** @type {string} */ c) { return classes.has(c); },
+      },
+      setAttribute() {}, removeAttribute() {}, focus() {},
+      addEventListener(/** @type {string} */ name, /** @type {Function} */ fn) { if (id === "send" && name === "click") submitFn = fn; },
+      querySelectorAll: () => [], querySelector: () => null, closest: () => null, contains: () => false,
+    };
+    return new Proxy(bag, {
+      get(target, key) {
+        if (key in target) return target[/** @type {string} */ (key)];
+        if (key === Symbol.iterator) return function* () {};
+        return (/** @type {any} */ target)[/** @type {string} */ (key)] = () => makeEl();
+      },
+    });
+  };
+  const doc = makeEl("doc");
+  doc.getElementById = (/** @type {string} */ id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+  doc.body = makeEl("body");
+  doc.createElement = (/** @type {string} */ tag) => {
+    const el = makeEl(tag);
+    el.content = { get firstElementChild() { return { html: el.innerHTML }; } };
+    return el;
+  };
+  doc.createTreeWalker = () => ({ nextNode: () => false });
+  const sandbox = /** @type {any} */ ({
+    document: doc,
+    acquireVsCodeApi: () => ({ postMessage: (/** @type {any} */ m) => posted.push(m), getState: () => null, setState: (/** @type {any} */ s) => { savedState = s; } }),
+    NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+    setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
+    console, performance: { now: () => 0 },
+  });
+  sandbox.window = sandbox;
+  sandbox.window.addEventListener = (/** @type {string} */ name, /** @type {any} */ fn) => { if (name === "message") onMessage = fn; };
+  sandbox.window.matchMedia = () => ({ matches: false });
+  sandbox.window.innerHeight = 800;
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+  assert.ok(onMessage && submitFn);
+
+  const baseState = {
+    type: "state",
+    chat: { id: "c1", title: "Chat 1", items: [], itemsKey: "k0", tokens: 0, freeTokens: 0, context: 0, assistContext: 0, compactAt: 100_000 },
+    chats: [], project: null, projectList: [], projects: null, starters: [], attachments: [], steers: [],
+    models: [{ id: "model-a", name: "Model A", assist: false }],
+    model: "model-a", defaultModel: "model-a", assist: false, effort: "low", locks: {},
+    busy: false, finishing: false, turnStartedAt: 0, statusStartedAt: 0,
+    workspace: true, status: "", live: "", approvals: [], error: null,
+  };
+  onMessage({ data: baseState });
+
+  // 1. Honest local Sending… renders immediately and is never persisted in webview state.
+  const box = elements.get("input");
+  box.value = "First message";
+  submitFn();
+  assert.match(elements.get("transcript").innerHTML, /class="user sending"/);
+  assert.match(elements.get("transcript").innerHTML, /Sending…/);
+  assert.equal(savedState?.pendingSends, undefined);
+
+  // 2. Rejected send removes local Sending… and restores draft.
+  const req = posted.findLast((m) => m.type === "send");
+  onMessage({ data: { type: "draftResult", chatId: "c1", draftId: req.draftId, accepted: false } });
+  assert.doesNotMatch(elements.get("transcript").innerHTML, /class="user sending"/);
+  assert.equal(box.value, "First message");
+
+  // 3. Re-submit -> committed user item reconciles pending bubble cleanly; host turnStartedAt shows real elapsed time immediately.
+  submitFn();
+  const committedAt = Date.now() - 2500;
+  onMessage({ data: {
+    ...baseState,
+    busy: true,
+    status: "Thinking…",
+    turnStartedAt: committedAt,
+    statusStartedAt: committedAt,
+    chat: { ...baseState.chat, itemsKey: "k1", items: [{ kind: "user", key: "u0", text: "First message", chips: [] }] },
+  } });
+  assert.doesNotMatch(elements.get("transcript").innerHTML, /class="user sending"/);
+  assert.match(elements.get("transcript").innerHTML, /class="clock">0:0[23]</);
+
+  // 4. Switching to an idle chat clears timer; switching back restores the real elapsed time.
+  onMessage({ data: { ...baseState, chat: { ...baseState.chat, id: "c2", title: "Chat 2", items: [], itemsKey: "k0" } } });
+  assert.doesNotMatch(elements.get("transcript").innerHTML, /id="status"/);
+  onMessage({ data: {
+    ...baseState,
+    busy: true,
+    status: "Thinking…",
+    turnStartedAt: committedAt,
+    statusStartedAt: committedAt,
+    chat: { ...baseState.chat, itemsKey: "k1", items: [{ kind: "user", key: "u0", text: "First message", chips: [] }] },
+  } });
+  assert.match(elements.get("transcript").innerHTML, /class="clock">0:0[23]</);
+
+  // 5. Finishing state suppresses status row immediately even before busy: false arrives.
+  onMessage({ data: {
+    ...baseState,
+    busy: true,
+    finishing: true,
+    status: "",
+    turnStartedAt: committedAt,
+    statusStartedAt: committedAt,
+    chat: { ...baseState.chat, itemsKey: "k2", items: [
+      { kind: "user", key: "u0", text: "First message", chips: [] },
+      { kind: "answer", key: "a1", text: "Done.", chips: [] },
+    ] },
+  } });
+  assert.doesNotMatch(elements.get("transcript").innerHTML, /id="status"|id="after-live"/);
 });

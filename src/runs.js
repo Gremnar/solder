@@ -161,10 +161,13 @@ class RunRegistry {
     if (!this.canStart(run.id, counted)) {
       throw new Error(this._runs.has(run.id) ? `Run already active for ${run.id}.` : `At most ${this.maxRuns} Tool-lane chats may run at once.`);
     }
+    const startedAt = Date.now();
     const entry = {
       live: "",
       status: "",
       statusUntil: 0,
+      statusStartedAt: startedAt,
+      finishing: false,
       running: "",
       runningSince: 0,
       approvals: [],
@@ -175,7 +178,7 @@ class RunRegistry {
       readOnly: false,
       ...run,
       counted,
-      startedAt: Date.now(),
+      startedAt,
     };
     this._runs.set(entry.id, entry);
     if (counted && this.countedSize() > 1) {

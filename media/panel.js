@@ -14,7 +14,13 @@
   const chipsOn = { file: true, selection: true };
   /** @type {Set<string>} */
   const open = new Set(); // steps whose output is shown
-  let thinkingSince = 0;
+  /** Per-chat active turn clock anchors (never carried across idle gaps or other chats).
+   * @type {Map<string, {turnStartedAt: number, hostStartedAt: number, statusStartedAt: number}>} */
+  const turnClocks = new Map();
+  /** In-flight local sends shown honestly as "Sending…" until the host commits or rejects them (never persisted in setState).
+   * @type {Map<string, {id: string, text: string, queued: boolean, note: boolean, startedAt: number, baseItemsKey: string, baseItemCount: number, baseSteerCount: number}>} */
+  const pendingSends = new Map();
+  let inApplyState = false;
   let stickToBottom = true;
 
   const saved = vscode.getState() || {};
@@ -59,6 +65,7 @@
     waiting.delete(result.handle);
     recover.delete(result.handle);
     if (!result.sent) {
+      clearPendingSend(result.chatId, result.handle);
       const target = result.target || draft.chatId;
       const here = state?.chat.id === target;
       let text = draft.text;
@@ -128,21 +135,85 @@
   function moveDraft(chatId, target) {
     const pending = pendingDrafts.get(chatId);
     if (pending) pending.target = target;
+    clearPendingSend(chatId);
     const text = takeDraft(chatId);
     if (text) restoreDraft(target, text);
     saveDraft();
+  }
+  /** @param {string} chatId @param {string} id @param {string} text @param {boolean} queued @param {boolean} [note] */
+  function beginPendingSend(chatId, id, text, queued, note = false) {
+    if (!state || !chatId || !text) return;
+    if (reveal.timer && reveal.pending && (!reveal.pending.busy || reveal.pending.finishing)) flushReveal();
+    const now = Date.now();
+    const curItems = Array.isArray(state.chat?.items) ? state.chat.items : [];
+    let baseLastUserKey = "";
+    for (let i = curItems.length - 1; i >= 0; i--) {
+      if (curItems[i]?.kind === "user") { baseLastUserKey = String(curItems[i].key || ""); break; }
+    }
+    pendingSends.set(chatId, {
+      id, text, queued, note, startedAt: now,
+      baseItemsKey: String(state.chat?.itemsKey || ""),
+      baseItemCount: curItems.length,
+      baseLastUserKey,
+      baseSteerCount: Array.isArray(state.steers) ? state.steers.length : 0,
+    });
+    if (!queued) turnClocks.set(chatId, { turnStartedAt: now, hostStartedAt: 0, statusStartedAt: now });
+    if (state.chat.id === chatId && !state.setup && !state.settings && !state.projects) {
+      stickToBottom = true;
+      transcriptVer++;
+      renderTranscript();
+    }
+  }
+  /** @param {string} chatId @param {string} [id] */
+  function clearPendingSend(chatId, id = "") {
+    const cur = pendingSends.get(chatId);
+    if (!cur || (id && cur.id !== id)) return;
+    pendingSends.delete(chatId);
+    if (!state?.busy || state.chat?.id !== chatId) turnClocks.delete(chatId);
+    if (!inApplyState && state?.chat?.id === chatId && !state.setup && !state.settings && !state.projects) {
+      transcriptVer++;
+      renderTranscript();
+    }
+  }
+  /** @param {any} message */
+  function reconcilePendingSend(message) {
+    const chatId = message?.chat?.id;
+    const pending = chatId ? pendingSends.get(chatId) : null;
+    if (!pending) return;
+    const items = Array.isArray(message.chat.items) ? message.chat.items : [];
+    if (pending.queued) {
+      const steers = Array.isArray(message.steers) ? message.steers : [];
+      if (steers.length > pending.baseSteerCount || !message.busy
+        || (!pendingDrafts.has(chatId) && (steers.includes(pending.text) || (pending.baseItemsKey && message.chat.itemsKey && message.chat.itemsKey !== pending.baseItemsKey)))) {
+        pendingSends.delete(chatId);
+      }
+      return;
+    }
+    let lastUserKey = "";
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i]?.kind === "user") { lastUserKey = String(items[i].key || ""); break; }
+    }
+    const committedUser = (!!lastUserKey && lastUserKey !== pending.baseLastUserKey)
+      || (items.length > pending.baseItemCount && items.slice(pending.baseItemCount).some((/** @type {any} */ i) => i.kind === "user"));
+    if (committedUser || (!message.busy && !pendingDrafts.has(chatId) && !(pending.note && waiting.has(pending.id))) || message.setup || message.settings || message.projects) {
+      pendingSends.delete(chatId);
+    }
   }
   /** @param {string} chatId */
   function submitting(chatId) {
     return pendingDrafts.has(chatId) || [...pendingDrafts.values()].some(item => item.target === chatId);
   }
-  /** @param {any} fields */
-  function submitDraft(fields) {
+  /** @param {any} fields @param {{showPending?: boolean, displayText?: string}} [ui] */
+  function submitDraft(fields, ui = {}) {
     const chatId = state.chat.id;
     if (submitting(chatId)) return;
     const draftId = Date.now().toString(36) + "-" + (++draftSequence);
-    pendingDrafts.set(chatId, { id: draftId, text: input.value });
+    const raw = input.value;
+    pendingDrafts.set(chatId, { id: draftId, text: raw });
     clearBox();
+    if (ui.showPending) {
+      beginPendingSend(chatId, draftId, ui.displayText || raw.trim() || "(See what I've attached.)", !!state.busy, false);
+    }
     vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, draftId, chatId, visualIds: state.visualIds || [] });
   }
   /** @param {any} result */
@@ -152,6 +223,7 @@
     pendingDrafts.delete(result.chatId);
     inherited.delete(result.chatId);
     if (!result.accepted) {
+      clearPendingSend(result.chatId, result.draftId);
       const target = pending.target || result.target || result.chatId;
       restoreDraft(target, target === result.chatId ? pending.text : joinDraft(pending.text, takeDraft(result.chatId)));
     }
@@ -1241,24 +1313,27 @@
   function renderTranscript() {
     const items = state.chat.items;
     const busy = !!state.busy;
+    const pending = pendingSends.get(state.chat.id) || null;
+    const finishing = !!state.finishing || !!reveal.pending?.finishing || reveal.pending?.busy === false;
+    const pendingKey = pending ? `${pending.id}|${pending.queued ? 1 : 0}` : "";
     const steersKey = busy && state.steers?.length ? state.steers.join("\0") : "";
-    const welcomeKey = !items.length && !busy
+    const welcomeKey = !items.length && !busy && !pending
       ? `${state.modelsProblem || ""}|${state.locks?.endpoint ? 1 : 0}|${state.project?.path || ""}|${state.starters?.length || 0}`
       : "";
     const hasServerHidden = typeof state.chat.itemsHidden === "number";
     const serverHidden = hasServerHidden ? Math.max(0, state.chat.itemsHidden) : 0;
-    const coreSig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${serverHidden}|${busy ? 1 : 0}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${welcomeKey}|${transcriptExtra}`;
-    const statusText = busy ? formatLiveStatus(state) : "";
+    const coreSig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${serverHidden}|${busy ? 1 : 0}|${finishing ? 1 : 0}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${pendingKey}|${welcomeKey}|${transcriptExtra}`;
+    const statusText = busy && !finishing ? formatLiveStatus(state) : "";
     const sig = `${coreSig}|${statusText}|${busy ? state.statusUntil || 0 : 0}`;
     if (items === lastTranscriptItems && sig === transcriptCache) return;
     // Fast path: when only the working status text changed (e.g. 400 ms drafting ticks), update `#status .what` in place
     // instead of rebuilding or patching the transcript.
-    if (items === lastTranscriptItems && coreSig === transcriptCoreCache && busy && !failFlash.active) {
+    if (items === lastTranscriptItems && coreSig === transcriptCoreCache && busy && !finishing && !failFlash.active) {
       const target = document.querySelector(reveal.shown ? "#after-live .what" : "#status .what");
       if (target) {
         target.textContent = statusText || (reveal.shown ? quietLabel() : "Working…");
         const clock = document.querySelector(reveal.shown ? "#after-live .clock" : "#status .clock");
-        if (clock && state.statusUntil) clock.textContent = "";
+        if (clock) clock.textContent = state.statusUntil ? "" : currentTurnClockText();
         transcriptCache = sig;
         return;
       }
@@ -1272,7 +1347,7 @@
     shownChat = state.chat.id;
     /** @type {string[]} one top-level element each, so only the ones that changed are redrawn */
     const parts = [];
-    if (!items.length && !busy) parts.push(welcome());
+    if (!items.length && !busy && !pending) parts.push(welcome());
     const win = hasServerHidden ? { start: 0, hidden: serverHidden, slice: items } : visibleWindow(items, transcriptExtra);
     if (win.hidden > 0) {
       const more = Math.min(TRANSCRIPT_STEP, win.hidden);
@@ -1297,8 +1372,13 @@
       parts.push(itemHtml(item));
     });
     endSteps();
+    if (pending && !pending.queued) {
+      const pClock = formatClock(Date.now() - pending.startedAt);
+      parts.push(`<div class="user sending" data-pending-send="${escape(pending.id)}">${escape(pending.text)}<div class="sending-note"><span class="spinner" aria-hidden="true"></span><span>Sending…</span><span class="clock">${pClock}</span></div></div>`);
+    }
     if (busy) {
       const stepRunning = win.slice.some((/** @type {any} */ i) => i.kind === "step" && i.running);
+      const clockText = state.statusUntil ? "" : currentTurnClockText();
       if (failFlash.active) {
         if (reveal.shown) {
           parts.push(`<div class="answer" id="live" aria-busy="true">${liveHtml()}</div>`);
@@ -1306,17 +1386,24 @@
         parts.push(`<div class="status fail" id="status" data-enter="s:fail"><span class="fail-dot"></span><span class="what">${escape(failFlash.active)}</span></div>`);
       } else if (reveal.shown) {
         parts.push(`<div class="answer" id="live" aria-busy="true">${liveHtml()}</div>`);
-        parts.push(`<div class="status after-live${statusText ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(statusText || quietLabel())}</span><span class="clock"></span></div>`);
+        if (!finishing) {
+          const quietSec = (Date.now() - liveMovedAt) / 1000;
+          const showAfter = !!statusText || (!reveal.buffer && quietSec >= 2);
+          parts.push(`<div class="status after-live${showAfter ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(statusText || quietLabel(quietSec))}</span><span class="clock">${clockText}</span></div>`);
+        }
       }
-      else if (!stepRunning || statusText) {
+      else if (!finishing && !(pending && !pending.queued && !statusText) && (!stepRunning || statusText)) {
         // own top-level node so 400 ms drafting ticks never rebuild the trailing steps list
-        parts.push(`<div class="status" id="status" data-enter="s:status"><span class="spinner"></span><span class="what">${escape(statusText || "Working…")}</span><span class="clock"></span></div>`);
+        parts.push(`<div class="status" id="status" data-enter="s:status"><span class="spinner"></span><span class="what">${escape(statusText || "Working…")}</span><span class="clock">${clockText}</span></div>`);
       }
     }
     // 2. What you typed meanwhile, waiting to go with the next step (✕ takes it back into the box).
     for (const [index, text] of (busy ? state.steers || [] : []).entries()) {
       parts.push(`<div class="user queued" data-enter="q:${escape(text)}">${escape(text)}<div class="queued-note">${ICONS.clock}<span>Goes with the next step</span>` +
         `<button data-unsteer="${index}" title="Take it back (into the box)" aria-label="Take it back">✕</button></div></div>`);
+    }
+    if (pending && pending.queued) {
+      parts.push(`<div class="user queued sending" data-pending-send="${escape(pending.id)}">${escape(pending.text)}<div class="queued-note"><span class="spinner" aria-hidden="true"></span><span>Sending…</span></div></div>`);
     }
     const atBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 40;
     if (quiet) { transcript.innerHTML = ""; shownParts = []; }
@@ -2572,45 +2659,132 @@
     return left > 0 ? base.replace(/\(\d+s\)/, `(${left}s)`) : base.replace(/\s*\(\d+s\)/, " now");
   }
 
+  /** Format elapsed turn duration starting at 1 second ("0:01", "1:05"). @param {number} ms */
+  function formatClock(ms) {
+    const s = Math.floor(Math.max(0, ms) / 1000);
+    return s < 1 ? "" : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  /** Effective turn clock anchor for the currently displayed chat. */
+  function activeClock() {
+    const chatId = state?.chat?.id;
+    if (!chatId) return null;
+    const entry = turnClocks.get(chatId);
+    if (entry) return entry;
+    const pending = pendingSends.get(chatId);
+    if (pending && !pending.queued) return { turnStartedAt: pending.startedAt, hostStartedAt: 0, statusStartedAt: pending.startedAt };
+    return null;
+  }
+
+  /** Formatted elapsed time for the current turn, or "" under 1 second. */
+  function currentTurnClockText() {
+    const clock = activeClock();
+    return clock ? formatClock(Date.now() - clock.turnStartedAt) : "";
+  }
+
+  /** Keep each chat's turn timer anchored to its real start time without resetting on late paints or carrying across idle gaps.
+   * @param {any} was @param {any} message */
+  function syncTurnClock(was, message) {
+    const chatId = message?.chat?.id;
+    if (!chatId) return;
+    if (!message.busy) {
+      if (!pendingSends.has(chatId)) turnClocks.delete(chatId);
+      return;
+    }
+    const now = Date.now();
+    const hostTurn = Number(message.turnStartedAt) || 0;
+    const hostStatus = Number(message.statusStartedAt) || 0;
+    const prev = turnClocks.get(chatId);
+    let turnStartedAt = hostTurn > 0 ? hostTurn : now;
+    let hostStartedAt = hostTurn;
+    if (prev) {
+      if (hostTurn > 0) {
+        if (prev.hostStartedAt === hostTurn) turnStartedAt = prev.turnStartedAt;
+        else if (prev.hostStartedAt === 0 && hostTurn >= prev.turnStartedAt && hostTurn - prev.turnStartedAt < 30_000) {
+          turnStartedAt = Math.min(prev.turnStartedAt, hostTurn);
+        }
+      } else if (was && was.chat?.id === chatId && was.busy) {
+        turnStartedAt = prev.turnStartedAt;
+        hostStartedAt = prev.hostStartedAt;
+      } else if (prev.hostStartedAt === 0 && now - prev.turnStartedAt < 30_000) {
+        turnStartedAt = prev.turnStartedAt;
+      }
+    }
+    const drafting = (/** @type {string} */ s) => String(s || "").endsWith(" so far");
+    let statusStartedAt = hostStatus > 0 ? hostStatus : (hostTurn > 0 ? hostTurn : now);
+    if (!(hostStatus > 0)) {
+      if (prev && was && was.chat?.id === chatId && was.busy && (was.status === message.status || (drafting(was.status) && drafting(message.status)))) {
+        statusStartedAt = prev.statusStartedAt;
+      }
+    }
+    turnClocks.set(chatId, { turnStartedAt, hostStartedAt, statusStartedAt });
+  }
+
+  /** Clear pre-stream thinking/session status locally when live text arrives (matching host delta handling). */
+  function clearPreStreamStatus() {
+    if (!state?.status || state.statusUntil) return;
+    if (state.status === "Couldn't summarise the older part of this chat; sending it as it is.") return;
+    if (String(state.status).endsWith(" so far")) return;
+    state.status = "";
+  }
+
   /** Whether Solder's side bar view is currently visible (pauses idle/pet timers when collapsed). */
   let panelVisible = true;
 
-  // the "Thinking…" clock: after 8 s of quiet, show how long it's been
+  /** Update textContent only when changed to avoid unnecessary DOM mutations on 250 ms clock ticks.
+   * @param {Element | null} el @param {string} next */
+  function setTextIfChanged(el, next) {
+    if (el && el.textContent !== next) el.textContent = next;
+  }
+
+  // Turn and step clocks: tick every 250 ms while active so 0:01 appears promptly at 1 s without phase lag.
   setInterval(() => {
-    if (!panelVisible || !state?.busy) return;
+    const chatId = state?.chat?.id;
+    const pending = chatId ? pendingSends.get(chatId) : null;
+    if (!panelVisible || (!state?.busy && !pending)) return;
+    if (pending && !pending.queued) {
+      const pClock = document.querySelector(".user.sending .clock");
+      setTextIfChanged(pClock, formatClock(Date.now() - pending.startedAt));
+    }
+    if (!state?.busy) return;
+    const finishing = !!state.finishing || !!reveal.pending?.finishing || reveal.pending?.busy === false;
+    for (const time of document.querySelectorAll(".step .time[data-since]")) {
+      setTextIfChanged(time, elapsed(Date.now() - Number(/** @type {HTMLElement} */ (time).dataset.since)));
+    }
+    if (finishing) return;
     const countingDown = !!(state.status && Number(state.statusUntil) > 0);
     const liveStatus = countingDown ? formatLiveStatus(state) : "";
+    const clockText = countingDown ? "" : currentTurnClockText();
     const after = document.getElementById("after-live");
     if (after) {
       const quiet = (Date.now() - liveMovedAt) / 1000;
-      after.classList.toggle("waiting", !state?.status && (quiet < 2 || !!reveal.buffer));
+      const waitingNow = !state?.status && (quiet < 2 || !!reveal.buffer);
+      after.classList.toggle("waiting", waitingNow);
       const what = after.querySelector(".what");
       if (what) {
-        if (countingDown) what.textContent = liveStatus;
-        else if (!state?.status) what.textContent = quietLabel(quiet);
+        if (countingDown) setTextIfChanged(what, liveStatus);
+        else if (!state?.status) setTextIfChanged(what, quietLabel(quiet));
       }
-      const clock = after.querySelector(".clock");
-      if (clock) clock.textContent = !countingDown && quiet >= 8 ? `${Math.floor(quiet / 60)}:${String(Math.floor(quiet % 60)).padStart(2, "0")}` : "";
-    }
-    for (const time of document.querySelectorAll(".step .time[data-since]")) {
-      time.textContent = elapsed(Date.now() - Number(/** @type {HTMLElement} */ (time).dataset.since));
+      setTextIfChanged(after.querySelector(".clock"), waitingNow ? "" : clockText);
     }
     const clock = document.querySelector("#status .clock");
     if (!clock) return;
     const label = document.querySelector("#status .what");
     if (countingDown) {
-      clock.textContent = "";
-      if (label) label.textContent = liveStatus;
+      setTextIfChanged(clock, "");
+      if (label) setTextIfChanged(label, liveStatus);
       return;
     }
-    const seconds = Math.floor((Date.now() - thinkingSince) / 1000);
-    clock.textContent = seconds >= 8 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : "";
+    setTextIfChanged(clock, clockText);
+    const phaseAnchor = activeClock()?.statusStartedAt || Date.now();
+    const phaseSeconds = Math.floor(Math.max(0, Date.now() - phaseAnchor) / 1000);
     const isThinking = !state?.status || state.status === "Thinking…";
-    if (label && seconds >= 15 && !state?.assist && (state?.effort === "high" || state?.effort === "xhigh") && isThinking) {
-      label.textContent = state.effort === "xhigh" ? "Thinking hard on XHigh effort…" : "Thinking hard on High effort…";
+    if (label && phaseSeconds >= 15 && !state?.assist && (state?.effort === "high" || state?.effort === "xhigh") && isThinking) {
+      setTextIfChanged(label, state.effort === "xhigh" ? "Thinking hard on XHigh effort…" : "Thinking hard on High effort…");
+    } else if (label && phaseSeconds >= 20 && isThinking) {
+      setTextIfChanged(label, STILL_WORKING);
     }
-    else if (label && seconds >= 20 && isThinking) label.textContent = STILL_WORKING;
-  }, 1000);
+  }, 250);
 
   // ------------------------------------------------- the fade-in (as Alloy) --
   // One word per tick, each fading in where it lands in the formatted text. Only a backlog (a burst from
@@ -2679,6 +2853,19 @@
   function resetReveal() {
     if (reveal.timer) clearTimeout(reveal.timer);
     Object.assign(reveal, { received: "", shown: "", buffer: "", headLen: 0, headHtml: "", spans: [], timer: null, pending: null });
+    liveMovedAt = Date.now();
+  }
+
+  /** Immediately finish any pending reveal animation and apply the queued (or supplied) state. @param {any} [nextState] */
+  function flushReveal(nextState = null) {
+    if (reveal.timer) { clearTimeout(reveal.timer); reveal.timer = null; }
+    const target = nextState || reveal.pending;
+    reveal.pending = null;
+    reveal.spans = [];
+    if (target) {
+      if (target.live) { reveal.received = target.live; reveal.shown = target.live; reveal.buffer = ""; reveal.headLen = 0; reveal.headHtml = ""; }
+      applyState(target);
+    }
   }
 
   /** Plain-English wording for a failed mid-turn step flash. @param {any} item */
@@ -2760,51 +2947,56 @@
 
   /** @param {any} message */
   function applyState(message) {
-    const was = state;
-    // When `post()` omitted unchanged `items` over IPC, keep the cached array reference for this chat.
-    if (message.chat && !Array.isArray(message.chat.items)) {
-      const same = was && was.chat?.id === message.chat.id && was.chat.itemsKey === message.chat.itemsKey && Array.isArray(was.chat.items);
-      message.chat.items = same ? was.chat.items : [];
-      // A lost full update must never give an older button a new address.
-      if (!same && message.chat.itemsKey) vscode.postMessage({ type: "refreshTranscript" });
-      if (same && typeof message.chat.itemsHidden !== "number" && typeof was.chat.itemsHidden === "number") {
-        message.chat.itemsHidden = was.chat.itemsHidden;
+    inApplyState = true;
+    try {
+      const was = state;
+      // When `post()` omitted unchanged `items` over IPC, keep the cached array reference for this chat.
+      if (message.chat && !Array.isArray(message.chat.items)) {
+        const same = was && was.chat?.id === message.chat.id && was.chat.itemsKey === message.chat.itemsKey && Array.isArray(was.chat.items);
+        message.chat.items = same ? was.chat.items : [];
+        // A lost full update must never give an older button a new address.
+        if (!same && message.chat.itemsKey) vscode.postMessage({ type: "refreshTranscript" });
+        if (same && typeof message.chat.itemsHidden !== "number" && typeof was.chat.itemsHidden === "number") {
+          message.chat.itemsHidden = was.chat.itemsHidden;
+        }
       }
-    }
-    const drafting = (/** @type {string} */ s) => String(s || "").endsWith(" so far");
-    if (!was || !message.busy || (was.status !== message.status && !(drafting(was.status) && drafting(message.status)))) thinkingSince = Date.now();
-    if (!was || was.chat.id !== message.chat.id) { open.clear(); stepOutputs.clear(); transcriptExtra = 0; stickToBottom = true; resetReveal(); }
-    if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
-    announceChanges(was, message);
-    trackStepFailures(message);
-    if (was?.chat.id !== message.chat.id) {
-      if (was) saveDraft();
-      input.value = drafts.get(message.chat.id) ?? (was ? "" : input.value);
-      hideSlash();
-    }
-    state = message;
-    for (const receipt of message.draftReceipts || []) settleDraft(receipt);
-    for (const key of inherited) {
-      if ((pendingDrafts.get(key)?.target || key) !== state.chat.id) continue;
-      const draftId = pendingDrafts.get(key)?.id;
-      if (!message.submitting?.includes(JSON.stringify([key, draftId]))) {
-        settleDraft({ chatId: key, draftId, accepted: false });
-        announce("Draft recovered. Check chat history before sending again.");
+      if (!was || was.chat.id !== message.chat.id) { open.clear(); stepOutputs.clear(); transcriptExtra = 0; stickToBottom = true; resetReveal(); }
+      if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
+      announceChanges(was, message);
+      trackStepFailures(message);
+      if (was?.chat.id !== message.chat.id) {
+        if (was) saveDraft();
+        input.value = drafts.get(message.chat.id) ?? (was ? "" : input.value);
+        hideSlash();
       }
-    }
-    for (const receipt of message.noteReceipts || []) noteResult(receipt);
-    // A replacement extension host may have no outcome for a prior attempt.
-    // Recover only drafts inherited at startup, when their own chat is idle.
-    if (!state.busy) for (const handle of recover) {
-      const draft = waiting.get(handle);
-      if (draft?.chatId === state.chat.id) {
-        noteResult({ handle, chatId: draft.chatId, target: draft.chatId, sent: false });
-        announce("Draft recovered. Check chat history before sending again.");
+      state = message;
+      for (const receipt of message.draftReceipts || []) settleDraft(receipt);
+      for (const key of inherited) {
+        if ((pendingDrafts.get(key)?.target || key) !== state.chat.id) continue;
+        const draftId = pendingDrafts.get(key)?.id;
+        if (!message.submitting?.includes(JSON.stringify([key, draftId]))) {
+          settleDraft({ chatId: key, draftId, accepted: false });
+          announce("Draft recovered. Check chat history before sending again.");
+        }
       }
+      for (const receipt of message.noteReceipts || []) noteResult(receipt);
+      // A replacement extension host may have no outcome for a prior attempt.
+      // Recover only drafts inherited at startup, when their own chat is idle.
+      if (!state.busy) for (const handle of recover) {
+        const draft = waiting.get(handle);
+        if (draft?.chatId === state.chat.id) {
+          noteResult({ handle, chatId: draft.chatId, target: draft.chatId, sent: false });
+          announce("Draft recovered. Check chat history before sending again.");
+        }
+      }
+      reconcilePendingSend(message);
+      syncTurnClock(was, message);
+      if (waiting.size || was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
+      render();
+      if (pet) pet.update(state);
+    } finally {
+      inApplyState = false;
     }
-    if (waiting.size || was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
-    render();
-    if (pet) pet.update(state);
   }
 
   function stepReveal() {
@@ -2823,7 +3015,7 @@
     }
     reveal.spans = reveal.spans.filter((span) => now - span.born < FADE_MS);
     paintLive(now);
-    if (reveal.buffer || (reveal.pending && reveal.spans.length)) {
+    if (reveal.buffer) {
       reveal.timer = setTimeout(stepReveal, TICK_MS);
     } else if (reveal.pending) {
       const next = reveal.pending;
@@ -2921,21 +3113,26 @@
       // Adopt any unsent live text carried by `state` so mid-stream state posts never leave reveal.received behind host deltas.
       if (state && message.chat?.id === state.chat.id && typeof message.live === "string"
         && message.live.length > reveal.received.length && message.live.startsWith(reveal.received)) {
+        clearPreStreamStatus();
         reveal.buffer += message.live.slice(reveal.received.length);
         reveal.received = message.live;
         if (!reveal.timer) stepReveal();
       }
       // While words are still appearing, the next state (the finished answer, the next step) waits — except when
-      // another screen opens/closes, or an approval card / error needs attention right away.
+      // another screen opens/closes, an approval card / error / new turn arrives, or the buffer is already empty on completion.
       const screen = (/** @type {any} */ s) => !!(s.setup || s.settings || s.projects);
-      const urgent = (message.approvals && message.approvals.length > 0) || !!message.error;
+      const finished = !message.busy || !!message.finishing;
+      const oldUsers = Array.isArray(state?.chat?.items) ? state.chat.items.filter((/** @type {any} */ i) => i.kind === "user").length : 0;
+      const newUsers = Array.isArray(message.chat?.items) ? message.chat.items.filter((/** @type {any} */ i) => i.kind === "user").length : oldUsers;
+      const urgent = (message.approvals && message.approvals.length > 0) || !!message.error || newUsers > oldUsers || (finished && !reveal.buffer);
       if (reveal.timer && state && message.chat.id === state.chat.id && !screen(message) && !screen(state)) {
-        if (!urgent) { reveal.pending = message; return; }
-        clearTimeout(reveal.timer);
-        reveal.timer = null;
-        reveal.pending = null;
-        reveal.spans = [];
-        if (message.live) { reveal.received = message.live; reveal.shown = message.live; reveal.buffer = ""; reveal.headLen = 0; reveal.headHtml = ""; }
+        if (!urgent) {
+          reveal.pending = message;
+          if (finished) document.getElementById("after-live")?.classList.add("waiting");
+          return;
+        }
+        flushReveal(message);
+        return;
       } else {
         // A newer state is applied directly (e.g. opening Settings/Projects/setup or switching chats): drop any stale deferred state.
         reveal.pending = null;
@@ -2961,6 +3158,7 @@
       if (typeof message.append === "string" && typeof message.at === "number" && message.at <= reveal.received.length) {
         const tail = message.append.slice(reveal.received.length - message.at);
         if (tail) {
+          clearPreStreamStatus();
           reveal.buffer += tail;
           reveal.received += tail;
           if (!reveal.timer) stepReveal();
@@ -2974,6 +3172,7 @@
           resetReveal();
           if (waiting) applyState(waiting);
         }
+        if (nextText.length > reveal.received.length) clearPreStreamStatus();
         reveal.buffer += nextText.slice(reveal.received.length);
         reveal.received = nextText;
         if (!reveal.timer) stepReveal();
@@ -3115,8 +3314,13 @@
   function runCommand(name, arg) {
     if (name === "help") { clearBox(); vscode.postMessage({ type: "guide" }); return; }
     if (name === "model" && !arg) { clearBox(); if (!state?.locks?.model) toggle("model-menu"); return; }
-    if (["plan", "review", "skill", "direct", "coordinate", "new", "fork"].includes(name)) stickToBottom = true;
-    submitDraft({ type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file });
+    const sendsTurn = ["plan", "review", "direct", "coordinate", "skill"].includes(name);
+    if (sendsTurn || name === "new" || name === "fork") stickToBottom = true;
+    const displayText = arg ? `/${name} ${arg}` : `/${name}`;
+    submitDraft(
+      { type: "command", name, arg, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file },
+      { showPending: sendsTurn && !state?.busy, displayText },
+    );
   }
   function clearBox() {
     input.value = "";
@@ -3211,10 +3415,12 @@
     const fields = { type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file };
     if (note && !state.busy) {
       if (submitting(state.chat.id)) return;
-      waiting.set(note.id, { chatId: state.chat.id, text: input.value });
+      const raw = input.value;
+      waiting.set(note.id, { chatId: state.chat.id, text: raw });
       clearBox();
+      beginPendingSend(state.chat.id, note.id, text || "(See what I've attached.)", false, true);
       vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, chatId: state.chat.id, knowledge: note.id, visualIds: state.visualIds || [] });
-    } else submitDraft({ ...fields, ...(note ? { noteSteer: state.noteRun } : {}) });
+    } else submitDraft({ ...fields, ...(note ? { noteSteer: state.noteRun } : {}) }, { showPending: true, displayText: text || "(See what I've attached.)" });
     replay($("send"), "launch");
     stickToBottom = true;
   }
@@ -3226,7 +3432,12 @@
     $("send").classList.toggle("idle", !input.value.trim());
   }
 
-  input.addEventListener("input", () => { autosize(); saveDraft(); renderSlash(); });
+  input.addEventListener("input", () => {
+    if (reveal.pending && (!reveal.pending.busy || reveal.pending.finishing)) flushReveal();
+    autosize();
+    saveDraft();
+    renderSlash();
+  });
   input.addEventListener("keydown", (event) => {
     const open = !slash.classList.contains("hidden");
     if (open && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); hideSlash(); return; } // not Stop
@@ -3512,7 +3723,7 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, modelMenuHtml, footerHtml, itemHtml, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
+  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, formatClock, modelMenuHtml, footerHtml, itemHtml, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
     tableToTsv, failedStepLabel, isRealStepFailure, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

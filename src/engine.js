@@ -328,8 +328,8 @@ class Engine {
       delete chat.limitHit;
       if (chat.title === "New chat") chat.title = titleFrom(extra.typed ?? text);
       const meta = chat.messages[chat.messages.length - 1].meta;
-      await this._save(chat);
       this.emit({ type: "message", chat: chat.id });
+      await this._save(chat);
       if (this.host.memory) {
         meta.recall = await this.host.memory.recall(signal);
         this.emit({ type: "message", chat: chat.id });
@@ -414,16 +414,22 @@ class Engine {
       chips: this.steers.flatMap((s) => s.chips), restore: this.steers.flatMap((s) => s.restore || []) };
   }
 
+  /** Record elapsed working time on the current turn's initiating user message in memory. @param {Chat} chat @param {number} ms */
+  _recordWorked(chat, ms) {
+    const at = taskStart(chat);
+    const first = chat.messages[at];
+    if (!first || first.role !== "user" || !(ms > 0)) return false;
+    first.meta = { ...first.meta, worked: (Number(first.meta?.worked) || 0) + ms };
+    return true;
+  }
+
   /**
    * Time a turn worked, added to its first message (`meta.worked`, in ms): a Resume or a carry-on is the same turn, so
    * its time adds to the same total. The panel shows it on the turn's row ("Worked for 10m 15s").
    * @param {Chat} chat @param {number} ms
    */
   async _worked(chat, ms) {
-    const at = taskStart(chat);
-    const first = chat.messages[at];
-    if (!first || first.role !== "user" || !(ms > 0)) return;
-    first.meta = { ...first.meta, worked: (Number(first.meta?.worked) || 0) + ms };
+    if (!this._recordWorked(chat, ms)) return;
     await this._save(chat).catch(() => {});
   }
 
@@ -493,6 +499,8 @@ class Engine {
     // How long this run works for, less the time it waits on you (an approval card): added to the turn's own record.
     this.refusedGroups = 0;
     const began = Date.now();
+    this._runBegan = began;
+    this._workedSaved = false;
     this.waited = 0;
     let stopped = false;
     let failed = false;
@@ -519,7 +527,7 @@ class Engine {
       this.planChips = null;
       const hadBatch = !!chat.batchOwner;
       endBatch(chat);
-      if (loop) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
+      if (loop && !this._workedSaved) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
       if (!failed && !stopped && !controller.signal.aborted && !this.steers.length && this.host.memory?.finish())
         await this._save(chat).catch(() => {});
       this.busy = false;
@@ -710,11 +718,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         }
         chat.messages.push(assistant);
       }
-      // Persist ownership before dispatch, including the gap between a provider
-      // changing the file and its first checkpoint.
-      if (reply.calls.length) beginBatch(chat);
-      await this._save(chat);
-      this.emit({ type: "message", chat: chat.id });
       if (!reply.calls.length) {
         // Its answer after the last reply with calls allowed: the turn ends here, paused (you choose whether to go on).
         const atLimit = rounds >= maxRounds;
@@ -731,17 +734,36 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // request: nothing ran, and the turn would end as if done. Asked once a turn to send it. Not at the step limit,
         // and not when a message of yours is waiting (it goes next anyway).
         if (assistLane && !atLimit && !signal.aborted && !this.steers.length && promisesAction(reply.content) && !nudged(chat)) {
+          await this._save(chat);
+          this.emit({ type: "message", chat: chat.id });
           chat.messages.push({ role: "user", content: ASSIST.promised, meta: { typed: "Asked for the request it described", resume: true, auto: true, nudge: true } });
           await this._save(chat);
           this.emit({ type: "message", chat: chat.id });
           continue;
         }
-        if (atLimit) { chat.limitHit = true; await this._save(chat); }
+        // Foreground reply is complete with no further tool calls: clear "Thinking…" immediately and persist the final
+        // answer, coordination chips, limit flag and working duration in one checkpoint instead of serializing saves.
+        this.emit({ type: "finishing", chat: chat.id });
+        this.coordinationGrant = null;
+        if (this.planChips) this.planChips[0] = "Direct · no coordinated batch";
+        this.planChips = null;
+        const hadBatch = !!chat.batchOwner;
+        endBatch(chat);
+        this._recordWorked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - this._runBegan - (this.waited || 0)));
+        if (atLimit) chat.limitHit = true;
+        await this._save(chat);
+        this._workedSaved = true;
+        this.emit({ type: "message", chat: chat.id });
         if (!atLimit && this.host.memory) this.host.memory.done = true;
         this.emit({ type: "done", chat: chat.id, ...(atLimit ? { limit: maxRounds } : {}) });
         this._title(chat);
         return;
       }
+      // Persist ownership before dispatch, including the gap between a provider
+      // changing the file and its first checkpoint.
+      beginBatch(chat);
+      await this._save(chat);
+      this.emit({ type: "message", chat: chat.id });
       rounds += 1;
       if (rounds > maxRounds) {
         this._settle(chat, TEXTS.notRunLimit);

@@ -3172,59 +3172,75 @@ class SolderPanel {
     const interactive = active.interactive !== false;
     const title = active.chat?.title || (isViewed ? this.chat.title : "another chat");
     const clearWait = () => { active.statusUntil = 0; active.statusKind = ""; };
+    const drafting = (/** @type {string} */ s) => String(s || "").endsWith(" so far");
+    const setStatus = (/** @type {string} */ text) => {
+      if (active.status !== text && !(drafting(active.status) && drafting(text))) active.statusStartedAt = Date.now();
+      active.status = text;
+    };
     // A failed automatic summary's notice isn't replaced at once by the thinking that follows it, or the first words.
     const noticeUp = active.status === COMPACT_FAILED_STATUS && Date.now() < (active.noticeUntil || 0);
     switch (event.type) {
       case "delta":
         active.live += event.text;
-        if (!noticeUp) active.status = "";
+        active.finishing = false;
+        if (!noticeUp) setStatus("");
         clearWait();
         if (isViewed) this.postLive();
         return;
       case "thinking":
         clearWait();
+        active.finishing = false;
         active.running = "";
         if (noticeUp) break;
-        active.status = event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
-          : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…";
+        setStatus(event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
+          : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…");
         break;
       case "assist":
-        if (event.kind === "ended") { clearWait(); active.status = "Assist session expired; carrying chat over…"; break; }
+        if (event.kind === "ended") { clearWait(); active.finishing = false; setStatus("Assist session expired; carrying chat over…"); break; }
         return;
       case "reply": case "ran": return;
       case "drafting":
         clearWait();
-        active.status = draftingLabel(event.calls);
+        active.finishing = false;
+        setStatus(draftingLabel(event.calls));
         break;
       case "retrying": {
         this._resetRunLive(active);
+        active.finishing = false;
         const waitMs = Number(event.waitMs) > 0 ? Number(event.waitMs) : 0;
         const secs = waitMs >= 1000 ? Math.ceil(waitMs / 1000) : 0;
         const wait = secs ? ` (${secs}s)` : "";
         active.statusUntil = waitMs >= 1000 ? Date.now() + waitMs : 0;
         active.statusKind = event.why === "rate-limit" ? "rate-limit" : event.why === "busy" ? "busy" : "";
-        active.status = event.why === "empty" ? "The reply came back empty; asking again…"
+        setStatus(event.why === "empty" ? "The reply came back empty; asking again…"
           : event.carriedOn ? "The reply was cut off partway; carrying on…"
           : event.why === "rate-limit" ? (secs ? `Rate limit hit — waiting to replenish${wait}…` : "Rate limit hit — retrying…")
           : event.why === "busy" ? `Gateway busy; retrying${wait}…`
-          : `Connection trouble; trying again${wait}…`;
+          : `Connection trouble; trying again${wait}…`);
         break;
       }
-      case "reviewing": clearWait(); active.status = "Reviewing combined edits · one Tool request…"; break;
+      case "reviewing": clearWait(); active.finishing = false; setStatus("Reviewing combined edits · one Tool request…"); break;
       case "combined":
         // An expanded result may already cache the sibling or pending report.
         if (isViewed) this.sendStepOutput(event.id);
         return;
-      case "compacting": clearWait(); active.status = "Summarising the older part of this chat to save tokens…"; break;
+      case "compacting": clearWait(); active.finishing = false; setStatus("Summarising the older part of this chat to save tokens…"); break;
       case "compaction-failed":
         clearWait();
-        active.status = COMPACT_FAILED_STATUS;
+        active.finishing = false;
+        setStatus(COMPACT_FAILED_STATUS);
         active.noticeUntil = Date.now() + COMPACT_NOTICE_MS;
         active.compactProblem = event.message || "";
         break;
-      case "message": this._resetRunLive(active); active.running = ""; active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
-      case "command-queued": active.running = ""; active.status = "Waiting for the command folder…"; clearWait(); if (isViewed) this._itemsGen++; break;
-      case "running": active.running = event.id; active.runningSince = Date.now(); active.status = ""; clearWait(); if (isViewed) this._itemsGen++; break;
+      case "finishing":
+        active.finishing = true;
+        active.running = "";
+        clearWait();
+        if (!noticeUp) setStatus("");
+        break;
+      case "message": this._resetRunLive(active); active.running = ""; setStatus(""); clearWait(); if (isViewed) this._itemsGen++; break;
+      case "command-queued": active.finishing = false; active.running = ""; setStatus("Waiting for the command folder…"); clearWait(); if (isViewed) this._itemsGen++; break;
+      case "running": active.finishing = false; active.running = event.id; active.runningSince = Date.now(); setStatus(""); clearWait(); if (isViewed) this._itemsGen++; break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
         active.approvals.push(event);
@@ -3276,11 +3292,14 @@ class SolderPanel {
         if (isViewed) this._itemsGen++;
         if (event.busy) {
           this.errors.delete(active.id);
+          active.finishing = false;
+          active.statusStartedAt = active.startedAt || Date.now();
           active.answerTokens = 0;
           this._removeAwayDone(active.id);
           this.unreadChats.delete(active.id);
         } else {
-          active.status = "";
+          active.finishing = false;
+          setStatus("");
           clearWait();
           this._resetRunLive(active);
           active.running = "";
@@ -5555,6 +5574,9 @@ class SolderPanel {
       effort: effortOf(settings.effortLocked ? settings.effort : chat.effort || settings.effort),
       locks: { model: settings.modelLocked, effort: settings.effortLocked, endpoint: policy.locked("endpoint") },
       busy: !!run,
+      finishing: !!(run && run.finishing),
+      turnStartedAt: run ? (run.startedAt || 0) : 0,
+      statusStartedAt: run ? (run.statusStartedAt || run.startedAt || 0) : 0,
       noteRun: noteChip && run ? run.noteSteerId : "",
       noteReceipts: [...this.noteReceipts.values()],
       draftReceipts: [...this.draftReceipts.values()],
