@@ -401,7 +401,10 @@ test("the daily embedding budget: counted on the gateway's day, raised for today
     const file = path.join(base, "embed-budget.json");
     const budget = new docs.EmbedBudget(file, () => now);
     assert.equal(budget.left(250_000), 250_000);
-    budget.spend(200_000);
+    const settle = budget.reserveSearch(250_000, 220_000, false);
+    assert.ok(settle);
+    assert.equal(new docs.EmbedBudget(file, () => now).reserveSearch(250_000, 40_000, false), null);
+    settle(200_000);
     assert.equal(budget.left(250_000), 50_000);
     budget.raiseToday(500_000);
     assert.equal(budget.allowed(250_000), 500_000, "raised for today");

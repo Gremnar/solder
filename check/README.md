@@ -26,6 +26,7 @@ node check/run.js --keep       keep the logs and the throwaway folders
 - **No gateway:** nothing here connects anywhere. What the model would be sent is checked, not sent.
 - **Project knowledge** opens two isolated VS Code windows on the same two-root workspace. They share a
   synthetic Solder store so the second window can forget a pending decision and delete a chat before Send.
+  Scripted replies and embeddings exercise automatic recall, scope controls and inspection of a question’s matches.
 - **How a check works:** VS Code loads the extension from this repo (`--extensionDevelopmentPath`) and runs the
   check's file in its extension host (`--extensionTestsPath`). The file writes `PASS` and `FAIL` lines to a log, and
   `run.js` reads it. Prompts VS Code would show (input boxes, confirmations) are answered by the check.

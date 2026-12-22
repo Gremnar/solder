@@ -15,7 +15,7 @@ const { ChatStore } = require("../src/store.js");
 const { ProjectList, createProject } = require("../src/projects.js");
 const { GatewayClient, GatewayError } = require("../src/gateway.js");
 const { RunRegistry } = require("../src/runs.js");
-const { unzip } = require("../src/docs.js");
+const { unzip, EmbedBudget } = require("../src/docs.js");
 const { png } = require("./png.js");
 const { routeKey } = require("../src/visual.js");
 
@@ -1147,6 +1147,138 @@ function memoryControls(ui) {
     assert.deepEqual(steps, []);
   };
 }
+
+/** A synthetic vector space with one axis per related group and an orthogonal distractor.
+ * Assert on serialized gateway requests. This tests ranking and routing, not a particular model's quality.
+ * @param {import("node:test").TestContext} t */
+async function meaningSetup(t) {
+  const s = await memorySetup(t);
+  const { panel, gateway } = s;
+  const requests = /** @type {string[][]} */ ([]);
+  const usage = new EmbedBudget(path.join(panel.context.globalStorageUri.fsPath, "budget.json"));
+  panel.memoryModel = () => ({ model: "embed-a", floor: 0.6 });
+  gateway.embeddingsEndpoint = base + "embeddings";
+  Object.assign(panel.tools, {
+    embedFree: () => false, embedBudget: () => usage, embedBudgetSetting: () => 250000, embedRateSetting: () => 0,
+    embedder: (/** @type {string} */ model, /** @type {string[]} */ input, /** @type {AbortSignal} */ signal, /** @type {boolean} */ once) => gateway.embed({ model, input, signal, once }),
+  });
+  const axes = [/ldap|domain accounts/i, /interfaces|screen density/i, /repair|broken/i];
+  gateway._request = async (/** @type {string} */ url, /** @type {Buffer} */ body) => {
+    const { model, input } = JSON.parse(String(body));
+    assert.equal(url, base + "embeddings");
+    assert.equal(model, "embed-a");
+    requests.push(input);
+    const data = input.map((/** @type {string} */ text, /** @type {number} */ index) => ({
+      index, embedding: [...axes.map(pattern => Number(pattern.test(text))), 0.1],
+    }));
+    return { status: 200, headers: {}, text: JSON.stringify({ data: data.reverse(), usage: { prompt_tokens: 31 } }) };
+  };
+  return { ...s, pick: memoryControls(panel.knowledge), requests, usage };
+}
+
+test("meaning has separate grants, scoped inputs, reusable vectors, fresh paraphrases and inspectable reasons", async t => {
+  const { pick, panel, fresh, project, ask, requests, usage, settings, scope, memory, store } = await meaningSetup(t);
+  const ldap = "Use LDAP queries over slow connections.", pref = "I prefer compact interfaces.";
+  const vpn = "How do we fetch domain accounts on a sluggish VPN?", layout = "What screen density suits me?";
+  await pick(true, "toggle", "Enable");
+  await ask(pref, "Personal|interface");
+  await ask(ldap, "Decision|directory-lookup|" + ldap);
+  const file = path.join(scope.folder, "fixture.js");
+  fs.writeFileSync(file, "before");
+  const local = memory.read(scope);
+  local.facts.push({ topic: "repair-guide", kind: "Finding", text: "The repair routine uses a saved journal.",
+    updated: Date.now(), source: snapshot(scope, file, 1) });
+  memory.write(scope, local);
+  fs.writeFileSync(file, "changed");
+  fresh();
+  assert.doesNotMatch(await ask(vpn + " " + layout), /LDAP|compact interfaces/);
+  assert.deepEqual(requests, []);
+  await pick(false, "meaning", "Enable meaning");
+  const b = fresh();
+  const wire = await ask(vpn);
+  assert.match(wire, /LDAP queries/);
+  assert.deepEqual(requests, [[vpn, ldap]]);
+  assert.equal(usage.used(), 31);
+  assert.doesNotMatch(store.text(b.id) || "", /LDAP queries/);
+  const detail = t.mock.method(memory.ui.api.window, "showInformationMessage");
+  await panel.onMessage({ type: "memoryMatches", chatId: b.id, index: 0 });
+  assert.match(JSON.stringify(detail.mock.calls[0].arguments), /Project.*meaning 1\.00.*LDAP queries/);
+  assert.doesNotMatch(await ask("Should we rotate a bitmap?"), /LDAP queries|compact interfaces/);
+  assert.deepEqual(requests[1], ["Should we rotate a bitmap?"]);
+  await pick(true, "meaning", "Enable meaning");
+  settings.assistModels = ["model-a"];
+  Object.assign(settings, { assistSessionBlock: "session" });
+  fresh(project);
+  assert.match(await ask(layout), /compact interfaces/);
+  assert.deepEqual(requests.at(-1), [layout, pref]);
+  assert.doesNotMatch(await ask(vpn), /LDAP queries|session_id/);
+  assert.deepEqual(requests.at(-1), [vpn]);
+  await pick(true, "pause");
+  assert.doesNotMatch(await ask(layout), /compact interfaces/);
+  assert.equal(requests.length, 4);
+  fresh();
+  await pick(false, "directory-lookup", "Correct", "LDAP queries use paging.");
+  const long = vpn + " additional context".repeat(150);
+  assert.match(await ask(long), /LDAP queries use paging/);
+  assert.deepEqual(requests.at(-1), [long.slice(0, 2000), "LDAP queries use paging."]);
+  await pick(false, "directory-lookup", "Forget");
+  assert.doesNotMatch(await ask(vpn), /LDAP queries|session_id/);
+  assert.deepEqual(requests.at(-1), [vpn]);
+  panel.chat = b;
+  await panel.onMessage({ type: "memoryMatches", chatId: b.id, index: 0 });
+  assert.match(JSON.stringify(detail.mock.calls.at(-1)?.arguments), /Changed or unavailable/);
+  fresh();
+  const many = memory.read(scope);
+  for (const topic of ["one", "two", "three", "four"]) many.facts.push({
+    topic, text: "LDAP uses format " + topic, kind: "Decision", updated: Date.now(), source: null,
+  });
+  many.facts.push({ topic: "status", text: "E099 indicates overload.", kind: "Decision", updated: Date.now(), source: null });
+  memory.write(scope, many);
+  const capped = await ask("E099 " + vpn);
+  assert.match(capped, /E099 indicates overload/);
+  assert.equal(panel.chat.messages[0].meta.recall.matches.length, 3);
+});
+
+test("meaning falls back to keywords on budget, model change, malformed or late responses and yields to Stop", async t => {
+  const { ask, panel, pick, fresh, gateway, requests, run, sent, memory, ui } = await meaningSetup(t);
+  const question = "Where is ERR_920?", answer = /ERR_920 uses retry/;
+  await ask("ERR_920 uses retry.", "Decision|recovery|ERR_920 uses retry.");
+  await pick(false, "meaning", "Enable meaning");
+  fresh();
+  panel.tools.embedBudgetSetting = () => 0;
+  assert.match(await ask(question), answer);
+  panel.tools.embedBudgetSetting = () => 3000;
+  const normal = panel.memoryModel;
+  for (const model of ["", "embed-b"]) {
+    panel.memoryModel = () => model && { model, floor: 0.6 };
+    assert.match(await ask(question), answer);
+  }
+  panel.memoryModel = normal;
+  await ask("Do not share this. " + question);
+  await ask("My password is synthetic.");
+  assert.deepEqual(requests, []);
+  gateway._request = async () => ({ status: 200, headers: {}, text: '{"data":[]}' });
+  assert.match(await ask(question), answer);
+  const stalled = Promise.withResolvers();
+  const active = Promise.withResolvers();
+  gateway._request = async (/** @type {string} */ _url, /** @type {Buffer} */ _body, /** @type {AbortSignal} */ signal) => { active.resolve(signal); return stalled.promise; };
+  const before = sent.length;
+  const pending = run({ type: "send", chatId: panel.chat.id, text: question });
+  const signal = await active.promise;
+  panel.runs.get(panel.chat.id).engine.stop();
+  await pending;
+  assert.ok(signal.aborted);
+  assert.equal(sent.length, before);
+  const peer = memoryControls(new KnowledgeUI(api, panel, () => {}));
+  gateway._request = async () => {
+    await peer(false, "meaning");
+    return { status: 200, headers: {}, text: '{"data":[{"embedding":[1]},{"embedding":[1]}]}' };
+  };
+  fresh();
+  assert.doesNotMatch(await ask("Why did it fail?"), answer);
+  assert.equal(ui.store.withDB(db => db.prepare("SELECT count(*) AS n FROM memory_vectors").get()?.n), 0);
+  assert.equal(memory.pending, undefined);
+});
 
 test("profile preferences travel to a new project, yield to written and local rules, and retire from existing sessions", async t => {
   const { panel, scope, memory, settings, ask, fresh, project } = await memorySetup(t);

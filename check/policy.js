@@ -47,6 +47,12 @@ async function main() {
   const origRefresh = policy.refresh;
   policy.refresh = async () => false;
   try {
+    policy.apply(new Map([["embeddingmodel", "embed-a"], ["docssearch", "keyword"]]), "");
+    check("enforced keyword search blocks memory embeddings", !panel.memoryModel());
+    policy.apply(new Map([["embeddingmodel", "embed-a"], ["modelfilter", "^model-"]]), "");
+    check("model filter also applies to memory embeddings", !panel.memoryModel());
+    policy.apply(new Map([["embeddingmodel", "embed-a"]]), "");
+    check("memory can use an allowed model while docs remain on keywords", panel.memoryModel()?.model === "embed-a");
     await user.update("promptCaching", undefined, vscode.ConfigurationTarget.Global);
     await user.update("compactAtTokens", undefined, vscode.ConfigurationTarget.Global);
     await user.update("maxRounds", undefined, vscode.ConfigurationTarget.Global);

@@ -271,6 +271,8 @@ test("itemHtml renders an expandable compaction divider with escaped Markdown su
   assert.match(compact, /<summary class="note"[^>]*><span class="note-label">Older messages were summarised here to save tokens\.<\/span>/);
   assert.match(compact, /<code class="path">src\/app\.js<\/code>/);
   assert.doesNotMatch(compact, /<script>/);
+  const receipt = panel.itemHtml({ kind: "user", index: 0, chips: [], text: "Question", recall: "Memory · 1 · Keywords + meaning" });
+  assert.match(receipt, /<button [^>]*data-memory="0"[^>]*>Memory · 1 · Keywords \+ meaning<\/button>/);
   const plain = panel.itemHtml({ kind: "note", key: "fork", text: "A copy of \"chat\"." });
   assert.match(plain, /^<div class="note"/);
 });

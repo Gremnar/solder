@@ -1921,7 +1921,7 @@ class EmbedBudget {
   constructor(file, now = () => new Date()) {
     this.file = file;
     this.now = now;
-    /** @type {{day: string, used: number, today?: number}} */
+    /** @type {{day: string, used: number, today?: number, pending?: {id:string, tokens:number, until:number}[]}} */
     this.state = this._load();
   }
 
@@ -1943,6 +1943,8 @@ class EmbedBudget {
       if (String(data?.day) === today) {
         const diskUsed = Math.max(0, Math.floor(Number(data.used) || 0));
         if (diskUsed > this.state.used) this.state.used = diskUsed;
+        this.state.pending = Array.isArray(data.pending) ? data.pending.filter((/** @type {any} */ r) =>
+          Number.isSafeInteger(r?.tokens) && r.tokens > 0 && r.until > Date.now()) : undefined;
         if (Number.isInteger(data.today) && data.today >= 0) this.state.today = data.today;
         else if (data.today === undefined) delete this.state.today;
       }
@@ -1960,8 +1962,10 @@ class EmbedBudget {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       fs.writeFileSync(temp, JSON.stringify(this.state));
       fs.renameSync(temp, this.file);
+      return true;
     } catch {
       try { fs.rmSync(temp, { force: true }); } catch { /* left */ }
+      return false;
     }
   }
 
@@ -1972,13 +1976,31 @@ class EmbedBudget {
   allowed(setting) { const today = this._current().today; return today !== undefined ? today : Math.max(0, Math.floor(setting)); }
 
   /** What's left of today's. @param {number} setting */
-  left(setting) { return Math.max(0, this.allowed(setting) - this.used()); }
+  left(setting, locked = false) {
+    const used = this.used();
+    const allowed = locked ? setting : this.state.today ?? setting;
+    return Math.max(0, Math.floor(allowed) - used - (this.state.pending || []).reduce((n, r) => n + r.tokens, 0));
+  }
+
+  /** Hold an estimate across concurrent windows until the search reports usage. A crashed window expires quickly.
+   * @param {number} setting @param {number} estimate @param {boolean} locked */
+  reserveSearch(setting, estimate, locked) {
+    const id = crypto.randomUUID();
+    let held = false;
+    this._withLock(() => {
+      if (this.left(setting, locked) < estimate) return;
+      (this.state.pending ??= []).push({ id, tokens: estimate, until: Date.now() + 10000 });
+      held = this._save();
+      if (!held) this.state.pending.pop();
+    }, true);
+    return held ? (/** @type {number} */ actual) => this.spend(actual, id) : null;
+  }
 
   /** Today's raise, if there is one. */
   raisedToday() { return this._current().today; }
 
   /** Serialize concurrent cross-window updates to embed-budget.json with a short recoverable lockfile. */
-  _withLock(/** @type {() => void} */ fn) {
+  _withLock(/** @type {() => void} */ fn, immediate = false) {
     const lock = `${this.file}.lock`;
     const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     let locked = false;
@@ -2018,9 +2040,11 @@ class EmbedBudget {
           try { if (!prevRaw || fs.readFileSync(lock, "utf8") === prevRaw) fs.rmSync(lock, { force: true }); } catch { /* ignore */ }
           continue;
         }
+        if (immediate) break;
         if (waitBuf) Atomics.wait(waitBuf, 0, 0, 20);
       }
     }
+    if (immediate && !locked) return;
     try { fn(); } finally {
       if (locked) {
         try {
@@ -2031,10 +2055,11 @@ class EmbedBudget {
     }
   }
 
-  /** @param {number} tokens */
-  spend(tokens) {
+  /** @param {number} tokens @param {string} [reservation] */
+  spend(tokens, reservation) {
     this._withLock(() => {
       const state = this._sync();
+      if (reservation) state.pending = state.pending?.filter(r => r.id !== reservation);
       state.used += Math.max(0, Math.floor(Number(tokens) || 0));
       this._save();
     });
@@ -2051,4 +2076,4 @@ class EmbedBudget {
 }
 
 module.exports = { DocsIndex, available, documentText, extractOfficeBytes, isOffice, isSqlite, sqliteOverview, decodeText, isWindows1252, encodeWindows1252, SIGNED, signatureBlocks, withoutSignatures, unzip, officeText, sections, queryTerms,
-  matchQuery, loose, SECTION_CHARS, MAX_FOLDER_FILES, EmbedBudget, utcDay, EmbedCache, PassagesHash, packShared, unpackShared, meaningFloor, MEANING_FLOOR };
+  matchQuery, loose, SECTION_CHARS, MAX_FOLDER_FILES, EmbedBudget, utcDay, EmbedCache, PassagesHash, packShared, unpackShared, meaningFloor, MEANING_FLOOR, normalised, vectorProblem, MAX_DIMS };

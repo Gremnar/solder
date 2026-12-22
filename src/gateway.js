@@ -401,10 +401,10 @@ class GatewayClient {
   /**
    * One vector per text, in order, from the gateway's /embeddings (next to /chat/completions). Busy answers are
    * retried like replies; a failure the gateway may have worked on (and billed) isn't, as with replies.
-   * @param {{model: string, input: string[], signal?: AbortSignal}} request
+   * @param {{model: string, input: string[], signal?: AbortSignal, once?: boolean}} request
    * @returns {Promise<{vectors: number[][], tokens: number, credits: Credits | null}>}
    */
-  async embed({ model, input, signal }) {
+  async embed({ model, input, signal, once }) {
     if (typeof model !== "string" || !model.trim()) throw new GatewayError("Choose an embeddings model in Settings, under Your docs.");
     const endpoint = this.embeddingsEndpoint || this.sibling("embeddings", "an embeddings endpoint");
     const body = Buffer.from(JSON.stringify({ model, input }), "utf8");
@@ -420,6 +420,7 @@ class GatewayClient {
           const tokens = Number(usage.prompt_tokens ?? usage.total_tokens ?? 0) || 0;
           // What came back can't be used, but was worked on (and billed): the refusal carries what it cost.
           const refuse = (/** @type {string} */ message) => Object.assign(new GatewayError(message), { tokens });
+          if (once && value.model != null && value.model !== model) throw refuse("The gateway returned a different embeddings model.");
           const data = Array.isArray(value.data) ? value.data : null;
           if (!data || data.length !== input.length) throw refuse("The embeddings didn't come back one for each text.");
           // Each vector in its text's place: by its index (in range, once each, every place filled), else in order.
@@ -427,6 +428,7 @@ class GatewayClient {
           const vectors = new Array(input.length).fill(null);
           let placed = true;
           data.forEach((/** @type {any} */ item, /** @type {number} */ position) => {
+            if (once && item?.index !== undefined && !Number.isInteger(item.index)) placed = false;
             const slot = Number.isInteger(item?.index) ? item.index : position;
             if (slot < 0 || slot >= input.length || vectors[slot] !== null) placed = false;
             else vectors[slot] = item?.embedding;
@@ -446,7 +448,7 @@ class GatewayClient {
       }
       const e = /** @type {any} */ (failure);
       // Never resent when the gateway may have worked on it (and billed it): only busy refusals and requests that never went out.
-      if (!(failure instanceof GatewayError) || !e.transient || e.uncertain || e.exhausted || attempt >= this.maxRetries) throw failure;
+      if (once || !(failure instanceof GatewayError) || !e.transient || e.uncertain || e.exhausted || attempt >= this.maxRetries) throw failure;
       await sleep(e.retryAfterMs ?? BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)], signal);
     }
   }

@@ -254,6 +254,8 @@ body.in-setup #pet { display: none; }
 .user .msg-acts button:hover { background: var(--hover); color: var(--fg); }
 .user .msg-acts svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .user .chips { margin-top: 7px; }
+.user .chips button.chip { cursor: pointer; color: var(--vscode-textLink-foreground); white-space: normal; text-align: left; }
+.user .chips button.chip:hover { text-decoration: underline; }
 .user .chips .chip { background: color-mix(in srgb, var(--fg) 6%, transparent); border-color: transparent; }
 .user.resume { background: none; border-color: transparent; color: var(--muted); padding: 2px 12px; font-style: italic; }
 .user.enter, .note.enter, .steered.enter { animation: rise var(--t-slow) var(--ease) both; animation-delay: var(--age, 0ms); }

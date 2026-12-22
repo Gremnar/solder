@@ -42,7 +42,7 @@ const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
 const { MAX_SKILLS, offered, offNames, switchedOn } = require("./skills.js");
 const { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
-const { documentText, isOffice, decodeText, withoutSignatures } = require("./docs.js");
+const { documentText, isOffice, decodeText, withoutSignatures, meaningFloor } = require("./docs.js");
 const os = require("node:os");
 /** The pets' names (the panel's own script, media/pet.js, has the pets), and where your choice of one is kept. */
 const PET_NAMES = /** @type {string[]} */ (require("../media/pet.js").NAMES);
@@ -337,14 +337,15 @@ class SolderPanel {
         try { fs.mkdirSync(DEFAULT_SKILLS(), { recursive: true }); await this.addSkillsFolder(DEFAULT_SKILLS()); } catch { /* made later, when it's needed */ }
       } });
     // Docs search by meaning: embeddings from the same gateway, and what they cost in the log (credits flow back to the status bar).
-    this.tools.embedder = async (/** @type {string} */ model, /** @type {string[]} */ input, /** @type {AbortSignal | undefined} */ signal) => {
+    this.tools.embedder = async (/** @type {string} */ model, /** @type {string[]} */ input, /** @type {AbortSignal | undefined} */ signal, once = false) => {
+      const client = this.client();
       try {
-        const result = await this.client().embed({ model, input, signal });
-        if (result.credits) { this.credits = result.credits; this.updateStatusBar(); }
+        const result = await client.embed({ model, input, signal, once });
+        if (client === this._client && result.credits) { this.credits = result.credits; this.updateStatusBar(); }
         return result;
       } catch (error) {
         const e = /** @type {any} */ (error);
-        if (e?.exhausted) {
+        if (client === this._client && e?.exhausted) {
           this.credits = e.credits || (this.credits ? { ...this.credits, remaining: 0 } : null);
           this.updateStatusBar();
         }
@@ -3735,6 +3736,7 @@ class SolderPanel {
         if (this.chat.title === "New chat" && !this.chat.messages.length) return;
         return this.renameChat(this.chat.id, this.chat.title);
       }
+      case "memoryMatches": if (message.chatId === this.chat.id) return this.knowledge.memory.inspect(message.index); return;
       case "knowledge": if (message.chatId === this.chat.id) return this.knowledge.open(); return;
       case "projects": return this.openProjects(String(message.path || ""));
       case "projectsClose": return this.closeProjects();
@@ -4639,6 +4641,15 @@ class SolderPanel {
     this.post();
   }
 
+  // The docs switch doesn't opt memory in. An enforced keyword-only policy still applies.
+  memoryModel() {
+    const config = solderSettings();
+    const model = String(config.get("embeddingModel", "") || "").trim();
+    if (!model || (policy.locked("docsSearch") && config.get("docsSearch", "") !== "hybrid") ||
+        modelAllowed()?.(model) === false) return;
+    return { model, floor: meaningFloor(config.get("meaningFloor", 0)), locked: policy.locked("embedDailyBudget") };
+  }
+
   /** @param {any} chat */
   knowledgeRecipient(chat) {
     const settings = this.settings();
@@ -4844,7 +4855,6 @@ class SolderPanel {
     const visualFrame = inspection ? visual?.start(run) : undefined;
     if (message.type === "send" && !knowledge && !coordinate && !inspection && !kept.length && !picked && !route) {
       run.memory = this.knowledge.memory?.start(run, text);
-      if (run.memory) chips.push(run.memory.label);
     }
     if (knowledge) run.note = new KnowledgeSend(this, run, message, knowledge);
     else this.attachments = [];
@@ -5654,7 +5664,8 @@ class SolderPanel {
         flat.push({ kind: "note", key: "n" + index, text: "Older messages were summarised here to save tokens.", summary: this.chat.compaction.summary || "", turn });
       }
       if (message.role === "user") {
-        flat.push({ kind: "user", key: "u" + index, text: message.meta?.typed ?? message.content, chips: message.meta?.chips || [], resume: !!message.meta?.resume, turn,
+        flat.push({ kind: "user", key: "u" + index, text: message.meta?.typed ?? message.content, chips: message.meta?.chips || [],
+          recall: Array.isArray(message.meta?.recall?.matches) && ("Memory · " + message.meta.recall.matches.length + " · " + String(message.meta.recall.mode).split(" (")[0]), resume: !!message.meta?.resume, turn,
           index, changeable: !message.meta?.resume && !(this.chat.compaction && index < this.chat.compaction.through) });
       } else if (message.role === "assistant") {
         if (message.content?.trim()) flat.push({ kind: "answer", text: message.content, incomplete: !!message.meta?.incomplete, turn });

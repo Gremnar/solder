@@ -668,19 +668,20 @@
         `<div class="hint">Plain text of any kind, and Word, Excel and PowerPoint files; not PDFs or scans. Up to 20,000 files a folder, indexed on this PC.</div>` +
         `<div class="field-label" id="sf-docsSearch-label"><span>Search by</span>${orgMark("docsSearch")}${saved("docsSearch")}</div><div class="segs" role="group" aria-labelledby="sf-docsSearch-label">` +
         [["keyword", "Keywords"], ["hybrid", "Keywords + meaning"]].map(([value, text]) => `<button class="seg${s.docsSearch === value ? " on" : ""}" data-sfield="docsSearch" data-value="${value}" aria-pressed="${s.docsSearch === value}">${text}</button>`).join("") + `</div>` +
-        (s.docsSearch === "hybrid"
-          ? label("Embeddings model", "embeddingModel", saved("embeddingModel")) + `<div class="row-field"><input class="field" id="sf-embeddingModel" data-field="embeddingModel" spellcheck="false" placeholder="The gateway's embeddings model id" value="${escape(s.embeddingModel)}">` +
-            `<button class="link-button" data-sact="testEmbedding">Test</button></div>` +
+        `<div class="hint">The model and budget also serve optional memory search. Enable it separately in Project knowledge, even with docs on Keywords.</div>` +
+        label("Embeddings model", "embeddingModel", saved("embeddingModel")) + `<div class="row-field"><input class="field" id="sf-embeddingModel" data-field="embeddingModel" spellcheck="false" placeholder="The gateway's embeddings model id" value="${escape(s.embeddingModel)}">` +
+            (s.docsSearch === "hybrid" ? `<button class="link-button" data-sact="testEmbedding">Test</button>` : "") + "</div>" +
             label("Daily budget", "embedBudget", saved("embedBudget")) + `<div class="row-field"><input class="field" id="sf-embedBudget" data-field="embedBudget" inputmode="numeric" spellcheck="false" value="${escape(String(s.embedBudget))}"><span class="grey">tokens a day</span></div>` +
-            `<div class="embed-control" id="embed-control">${embedControlHtml(s)}</div>` +
             `<div class="hint" id="embed-today">${embedTodayHtml(s)}</div>` +
             label("Pace", "embedRate", saved("embedRate")) + `<div class="row-field"><input class="field" id="sf-embedRate" data-field="embedRate" inputmode="numeric" spellcheck="false" value="${escape(String(s.embedRate))}"><span class="grey">tokens a minute</span></div>` +
             `<div class="hint">The most sent to the embeddings model in a minute, so a big folder goes at a steady pace under what your gateway allows. 0: no limit.</div>` +
+        (s.docsSearch === "hybrid"
+          ? `<div class="embed-control" id="embed-control">${embedControlHtml(s)}</div>` +
             label("Shared embeddings folder (optional)", "embeddingsCache", saved("embeddingsCache")) + `<input class="field" id="sf-embeddingsCache" data-field="embeddingsCache" spellcheck="false" placeholder="A folder your team shares, such as a network share" value="${escape(s.embeddingsCache || "")}">` +
             `<div class="hint">What one PC has embedded, the others take from this folder: no tokens, and nothing against the daily budget. It holds numbers only (no text, no file names), but they come from your docs, so share it only with people who may read them.</div>` +
             `<div class="hint" id="embed-shared">${embedSharedHtml(s)}</div>` +
             `<div class="hint">Meaning search finds passages that say the same thing in other words. It sends every passage of your docs folders to the gateway once to be turned into numbers, then only changed files, and each search's words. The log (Copy diagnostics) shows the tokens each run used.</div>`
-          : `<div class="hint">Keywords: the index stays on this PC, and only the passages the model reads are sent.</div>`)),
+          : `<div class="hint">Keyword docs search keeps the index on this PC. Only passages the model reads are sent.</div>`)),
       skills: section("", skillsHtml(s)),
       rules: section("",
         label("Your rules", "rules", saved("rules")) + `<textarea class="field area" id="sf-rules" data-field="rules" rows="4" placeholder="We target Python 3.10 and Node 18.&#10;Never edit files under generated/.">${escape(s.rules)}</textarea>` +
@@ -1347,7 +1348,8 @@
       const acts = item.changeable && !state.busy ? `<div class="msg-acts"><button data-edit-msg="${item.index}" title="Edit: take this message and everything after it back to the box" aria-label="Edit this message">${ICONS.pencil}</button>` +
         `<button data-delete-msg="${item.index}" title="Delete this message and its reply" aria-label="Delete this message">${ICONS.bin}</button></div>` : "";
       return `<div class="user${item.resume ? " resume" : ""}" data-enter="${key}">${escape(item.text)}` +
-        (item.chips.length ? `<div class="chips">${item.chips.map((/** @type {string} */ c) => `<span class="chip">${escape(c).replace(/^✂/, `<span aria-hidden="true">✂</span>`)}</span>`).join("")}</div>` : "") + acts + "</div>";
+        (item.chips.length || item.recall ? `<div class="chips">${item.chips.map((/** @type {string} */ c) => `<span class="chip">${escape(c).replace(/^✂/, `<span aria-hidden="true">✂</span>`)}</span>`).join("")}` +
+          (item.recall ? `<button class="chip" data-memory="${item.index}" title="Inspect memory matches and reasons">${escape(item.recall)}</button>` : "") + `</div>` : "") + acts + "</div>";
     }
     // no entrance: an answer arrives word by word, through the fade-in
     if (item.kind === "answer") return `<div class="answer${item.incomplete ? " incomplete" : ""}">${renderedOnce(item.text)}</div>`;
@@ -3341,7 +3343,7 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-forget-runs],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-memory],[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-forget-runs],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
@@ -3389,6 +3391,7 @@
         chatId: state.chat.id, itemsKey: state.chat.itemsKey });
       return;
     }
+    if (d.memory !== undefined) { vscode.postMessage({ type: "memoryMatches", chatId: state?.chat.id, index: Number(d.memory) }); return; }
     if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "knowledge" ? { chatId: state?.chat.id } : {}) }); }
     else if (d.switch) { closeMenus(); vscode.postMessage({ type: "switch-and-resume", model: d.switch }); }
     else if (d.starter) { stickToBottom = true; vscode.postMessage({ type: "starter", id: d.starter }); }

@@ -327,8 +327,13 @@ class Engine {
         ...(extra.effort ? { effort: effortOf(extra.effort) } : {}) } });
       delete chat.limitHit;
       if (chat.title === "New chat") chat.title = titleFrom(extra.typed ?? text);
+      const meta = chat.messages[chat.messages.length - 1].meta;
       await this._save(chat);
       this.emit({ type: "message", chat: chat.id });
+      if (this.host.memory) {
+        meta.recall = await this.host.memory.recall(signal);
+        this.emit({ type: "message", chat: chat.id });
+      }
     });
   }
 

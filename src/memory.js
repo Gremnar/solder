@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { KnowledgeError, digest, validate, freshness, snapshot, problem } = require("./knowledge.js");
+const { MemorySearch, prune } = require("./memory-search.js");
 const { laneOf } = require("./lanes.js");
 const { TEXTS } = require("./prompt.js");
 
@@ -12,7 +13,7 @@ const { TEXTS } = require("./prompt.js");
 /** @typedef {import("./knowledge.js").Source} Source */
 /** @typedef {import("./knowledge.js").Entry & {topic:string, updated:number, pinned?:boolean}} Fact */
 /** @typedef {{id:string, binding:string, index:number, hash:string, text:string, personal:boolean, newer:string[]}} Candidate */
-/** @typedef {{rev:string, endpoint:string, grant?:string, exclude?:boolean, cycle?:string, reviewModel:string, facts:Fact[], turns:number, reviewed?:string}} State */
+/** @typedef {{rev:string, endpoint:string, meaning?:string, grant?:string, exclude?:boolean, cycle?:string, reviewModel:string, facts:Fact[], turns:number, reviewed?:string}} State */
 const CHANGED = "Automatic memory or its scope changed. Open Project knowledge again.";
 const LIMIT = 40;
 // Folder keys are SHA-256 digests. This row is local to the VS Code profile.
@@ -118,6 +119,7 @@ class ProjectMemory {
   constructor(ui) {
     this.ui = ui;
     this.panel = ui.panel;
+    this.search = new MemorySearch(ui);
     /** @type {AbortController|undefined} */
     this.pending = undefined;
     // Per window, not chat history or SQLite. Forget, corrections and consent
@@ -145,10 +147,14 @@ class ProjectMemory {
   /** A concurrent change (including Forget or Off followed by On) retires outstanding work.
    * @param {{key:string}} scope @param {State} state @param {import("node:sqlite").DatabaseSync} [db] @returns {void} */
   write(scope, state, db, counting = false) {
-    if (!db) return this.ui.store.withDB(client => this.write(scope, state, client));
-    const { endpoint, grant, exclude = false, reviewModel, cycle, facts, turns, reviewed } = state;
+    if (!db) return this.ui.store.withDB(client => {
+      client.exec("BEGIN IMMEDIATE");
+      this.write(scope, state, client);
+      client.exec("COMMIT");
+    });
+    const { endpoint, meaning, grant, exclude = false, reviewModel, cycle, facts, turns, reviewed } = state;
     if (!facts.every(valid) || facts.length > LIMIT) throw new KnowledgeError("Invalid automatic memory.");
-    const bytes = Buffer.from(JSON.stringify({ endpoint, grant, exclude, reviewModel, cycle, facts, reviewed }));
+    const bytes = Buffer.from(JSON.stringify({ endpoint, meaning, grant, exclude, reviewModel, cycle, facts, reviewed }));
     const hash = "-" + digest(bytes);
     // Counting alone leaves a parallel answer or picker valid.
     const rev = counting && state.rev.endsWith(hash) ? state.rev : crypto.randomUUID() + hash;
@@ -158,6 +164,7 @@ class ProjectMemory {
         ? db.prepare("UPDATE automatic SET rev=?,turns=?,data=? WHERE scope=? AND rev=?").run(rev, turns, bytes, scope.key, state.rev)
         : db.prepare("INSERT OR IGNORE INTO automatic VALUES (?,?,?,?)").run(scope.key, rev, turns, bytes);
     if (!result.changes) throw new KnowledgeError(CHANGED);
+    if (rev !== state.rev) prune(db, scope.key, state);
     state.rev = rev;
   }
 
@@ -206,6 +213,10 @@ class ProjectMemory {
     };
     const pausedByProject = personal && !local.exclude && local.reviewModel && local.reviewModel !== state.reviewModel &&
       local.endpoint === state.endpoint && canSetup();
+    const setup = canSetup() && !(personal && local.exclude);
+    let embedding;
+    try { if (setup) embedding = this.search.config(state.endpoint); } catch { /* keyword only */ }
+    const approved = !!state.meaning && embedding?.grant === state.meaning;
     const row = await win.showQuickPick([
       { label: (on ? "Turn off " : "Turn on ") + (personal ? "personal memory" : "project memory") + (on ? "" : "…"), action: "toggle",
         detail: on ? "Keep entries. Stop learning, recall and review at this level." :
@@ -217,6 +228,11 @@ class ProjectMemory {
       { label: "How automatic memory works", action: "help" },
       ...(personal && on ? [{ label: local.exclude ? "Allow personal memory here" : "Pause personal memory here",
         action: "pause", detail: scope.root }] : []),
+      ...(setup || state.meaning ? [{ action: "meaning", label: state.meaning ? "Turn off meaning search" : "Set up meaning search…",
+        detail: approved ? embedding?.model + " · Updates on the next question. Turn off and on to rebuild." :
+          state.meaning ? "Paused · Check the gateway, model and memory settings. Turn off and on to change model." :
+          embedding ? "Optional · Send questions and this list’s text to " + embedding.model + " at " + embedding.origin :
+            "Keywords only · Check Settings → Docs / RAG → Embeddings model and organization policy." }] : []),
       ...state.facts.map(fact => ({ label: fact.topic + " · " + fact.text, action: fact.topic, fact,
         detail: (personal ? "Personal preference" : fact.kind) + (fact.pinned ? " · edited by you" : "") + (fact.source ? " · " + fact.source.file : "") })),
     ], { title, placeHolder: "Search memories to inspect, correct or forget (" + state.facts.length + "/" + LIMIT + ")", matchOnDetail: true });
@@ -266,9 +282,25 @@ class ProjectMemory {
       else return;
     } else if (row.action === "help") {
       return void await win.showInformationMessage("Automatic memory", { modal: true, detail:
-        "Project memory keeps decisions and saved-file findings here. Personal memory can save a short preference you type and share it across trusted projects in your profile. Pause it for this folder or turn it off everywhere. Up to three matches go to your gateway. Written rules come first, then project exceptions. Private notes still require Attach and Send.\n\nAssist review is optional at each level. Every five eligible turns here, one confirmed model can receive up to five user sentences and six memories. Choose the same reviewer to combine levels. Different choices run project review only.\n\nForget removes the local memory. It cannot retract earlier requests, quoted replies or history. A future turn can learn the fact again. See Guide for limits." });
+        "Project memory keeps decisions and saved-file findings here. Personal memory can save a short preference you type and share it across trusted projects in your profile. Pause it for this folder or turn it off everywhere. Up to three matches go to your gateway. Written rules come first, then project exceptions. Private notes still require Attach and Send.\n\nKeywords work locally. Meaning search is a separate choice per level and can cost tokens. Select the memory chip on a question for matches and reasons.\n\nAssist review is optional at each level. Every five eligible turns here, one confirmed model can receive up to five user sentences and six memories. Choose the same reviewer to combine levels. Different choices run project review only.\n\nForget removes the local memory. It cannot retract earlier requests, quoted replies or history. A future turn can learn the fact again. See Guide for limits." });
     } else if (row.action === "toggle" && on) {
       state.endpoint = state.reviewModel = "";
+      delete state.meaning;
+    } else if (row.action === "meaning") {
+      if (state.meaning) delete state.meaning;
+      else {
+        if (!embedding) throw new KnowledgeError("Check the gateway, Embeddings model in Settings → Docs / RAG and organization policy.");
+        if (await win.showWarningMessage("Search this memory by meaning?", { modal: true,
+          detail: title + "\n\n" + embedding.model + " at " + embedding.origin +
+            " will receive up to 2,000 characters of each eligible question" +
+            (personal ? " across trusted projects and folders in this profile" : " here") +
+            " and the text of current memories at this level on the next question, then new or changed entries. Both levels may share one request if separately enabled. No manual notes, attachments or history.\n\nEmbeddings can cost tokens even with an unbilled Assist model. They share the docs budget. Local gateways normally bypass it. Vectors stay local. Turn off to clear them and keep keyword matching." },
+          "Enable meaning") !== "Enable meaning") return;
+        if (!canSetup() || this.search.config(state.endpoint)?.grant !== embedding.grant ||
+            (personal && this.read(scope).rev !== local.rev)) throw new KnowledgeError(CHANGED);
+        state.meaning = embedding.grant;
+        this.search.retry.at = 0;
+      }
     } else if (row.action === "review" && state.reviewModel) {
       state.reviewModel = "";
     } else {
@@ -278,7 +310,7 @@ class ProjectMemory {
           detail: (personal ? "In this VS Code profile, the coding model can automatically save or correct a preference using your first sentence verbatim. Relevant preferences travel to other trusted local projects and folders, including new ones. You can pause sharing in individual folders." :
             scope.root + "\n\nThe coding model can save or correct project decisions and file findings here.") +
             "\n\nStored locally in plain text. Relevant memories at this level, including existing ones, go automatically to chat models at " + origin +
-            ". Replies can quote them. Keep sensitive information out. Manual notes stay separate. Read-only mode pauses memory. Assist review at this level starts off." }, "Enable");
+            ". Replies can quote them. Keep sensitive information out. Manual notes stay separate. Read-only mode pauses memory. Assist review and meaning search at this level start off." }, "Enable");
         if (answer !== "Enable") return;
         state.endpoint = endpoint;
       } else {
@@ -300,9 +332,35 @@ class ProjectMemory {
     current();
     this.cancel();
     this.recent.delete(scope.key);
-    state.turns = 0;
-    delete state.reviewed;
+    if (row.action !== "meaning" || "fact" in row) {
+      state.turns = 0;
+      delete state.reviewed;
+    }
     this.write(target, state);
+  }
+
+  /** @param {number} index */
+  async inspect(index) {
+    const p = this.panel;
+    if (!Number.isInteger(index) || p.syncChat() === "gone") return;
+    const receipt = p.chat.messages[index]?.meta?.recall;
+    if (!receipt || !Array.isArray(receipt.matches)) return;
+    const details = [receipt.mode];
+    try {
+      const scope = this.ui.choices(p.chat, true).find(s => s.binding === receipt.binding);
+      if (!scope || p.settings().readOnly) throw new KnowledgeError(CHANGED);
+      const { endpoint } = this.route(p.chat);
+      const local = this.read(scope);
+      for (const match of receipt.matches.slice(0, 3)) {
+        const state = match.personal ? (local.exclude ? undefined : this.read(PROFILE)) : local;
+        const fact = state?.endpoint === endpoint && state.facts.find(f => digest(JSON.stringify(f)) === match.version);
+        const text = fact && (!fact.source || freshness(scope, fact.source, this.ui.dirty()) === "Unchanged")
+          ? fact.topic + "\n" + fact.text : "Changed or unavailable";
+        details.push((match.personal ? "Personal" : "Project") + " · " + match.reason + "\n" + text);
+      }
+      if (!receipt.matches.length) details.push("No memories selected.");
+    } catch { details.push("Memory unavailable in this scope."); }
+    await this.ui.api.window.showInformationMessage("Memory matches for this question", { modal: true, detail: details.join("\n\n") });
   }
 
   /** @param {any} run @param {string} question */
@@ -479,24 +537,16 @@ class MemoryTurn {
     this.proposal = "";
     this.done = false;
     this.continued = false;
-    // Avoid repeating verbatim context from recent answers in this chat.
-    const recent = run.chat.messages.slice(-6).filter((/** @type {any} */ m) => m.role === "assistant")
+    this.question = question;
+    this.lookup = lookup;
+    this.recent = run.chat.messages.slice(-6).filter((/** @type {any} */ m) => m.role === "assistant")
       .map((/** @type {any} */ m) => m.content.slice(-4000)).join("\n");
-    const preferences = (profile?.facts || []).map(fact => {
-      const hits = [...subjects(fact.text)].filter(t => lookup.has(t));
-      return { fact, hits, score: hits.length >= 2 || hits.some(t => t.length >= 4) ? hits.length : 0 };
-    }).filter(m => m.score).sort((a, b) => b.score - a.score);
-    const shared = new Set(preferences.flatMap(m => m.hits));
-    this.relevant = (project ? state.facts : []).map(fact => {
-      const hits = overlap(this.words, fact.topic + " " + fact.text);
-      const named = hits.some(t => lookup.has(t) && t.length >= 5 && fact.topic.split("-").includes(t));
-      const exception = fact.kind === "Decision" && hits.some(t => shared.has(t));
-      return { fact, score: hits.length >= 2 || named || exception ? hits.length : 0 };
-    }).filter(m => m.score).sort((a, b) => b.score - a.score).slice(0, 5).map(m => m.fact);
-    this.matches = this.select(preferences, question, recent);
-    this.label = this.matches.length ? "Memory matches: " + this.matches.map(f =>
-      (this.isPersonal(f) ? "personal · " : "project · ") + f.topic).join(", ") :
-      project && profile ? "Project and personal memory on" : project ? "Project memory on" : "Personal memory on";
+    /** @type {Fact[]} */
+    this.relevant = [];
+    /** @type {Fact[]} */
+    this.matches = [];
+    this.meaning = "";
+    this.reasons = new Map();
     if (!project) return;
     // Link only what the parent actually read, including a check against a
     // stale editor buffer. Never fingerprint a later version at answer time.
@@ -518,31 +568,97 @@ class MemoryTurn {
     return [...(this.reviewProject ? this.state.facts : []), ...(this.reviewPersonal && this.profile ? this.profile.facts : [])];
   }
 
-  /** Written instructions retain priority in the prompt. A mention in them
-   * can displace a preference on the queried subject, never a project fact.
-   * @param {{fact:Fact,hits:string[]}[]} preferences @param {string} question @param {string} recent */
-  select(preferences, question, recent) {
-    const ranked = [...this.relevant];
+  /** @param {AbortSignal} signal */
+  async recall(signal) {
+    const { profile, owner, state, question, project } = this;
+    let mode = "Keywords";
+    let scores;
+    try {
+      if ((project && state.meaning) || profile?.meaning) {
+        const endpoint = project ? state.endpoint : profile?.endpoint || "";
+        const config = owner.search.config(endpoint);
+        const useProject = config && project && state.meaning === config.grant;
+        const useProfile = config && profile?.meaning === config.grant;
+        if (!config || (!useProject && !useProfile)) mode += " · check model and consent";
+        else if (this.optOut || privateData(question) || /\b(?:private|confidential|sensitive|credential|token|pin)\b/i.test(question) ||
+            !this.words.size || /^(?:yes|thanks|okay|continue|go ahead)[.! ]*$/i.test(question)) mode += " · question skipped for meaning";
+        else {
+          const facts = [...(useProject ? state.facts : []), ...(useProfile && profile ? profile.facts : [])].filter(f => this.fresh(f));
+          if (!facts.length) mode += " · nothing to index";
+          else {
+            const entries = facts.map(f => ({ scope: this.isPersonal(f) ? PROFILE.key : this.scope.key, text: f.text }));
+            const result = await owner.search.match(question, entries, config, signal, (checkSources) =>
+              this.current() && owner.panel.store.currentOnDisk(this.run.id) && owner.search.config(endpoint)?.grant === config.grant &&
+              (!checkSources || facts.every(f => this.fresh(f))));
+            if (typeof result === "string") mode += " · " + result;
+            else {
+              scores = new Map(facts.map(f => [f, result.scores.get(f.text) || 0]));
+              this.meaning = config.grant;
+              mode += " + meaning (" + [useProject && "project", useProfile && "personal"].filter(Boolean).join(", ") + ") · " +
+                (result.indexed ? result.indexed + " indexed" : "index reused") +
+                " · " + (result.estimated ? "~" : "") + result.tokens + " embedding tokens";
+            }
+          }
+        }
+      }
+    } catch { mode += " · embeddings unavailable"; }
+    try {
+      if (!signal.aborted && this.current()) this.rank(scores);
+    } catch { this.matches = []; }
+    // Resolve exact versions on demand. No question, excerpt or vector in the receipt.
+    const matches = this.matches.map(f => ({ personal: this.isPersonal(f), version: digest(JSON.stringify(f)), reason: this.reasons.get(f) }));
+    return { binding: this.scope.binding, mode, matches };
+  }
+
+  /** Lexical anchors outrank meaning alone. Use the latter only above the model's floor.
+   * @param {Map<Fact, number>} [scores] */
+  rank(scores) {
+    const { profile, lookup, question } = this;
+    const identifiers = (/** @type {string} */ s) => (s.match(/[a-z0-9_]+(?:[-.][a-z0-9_]+)*/gi) || [])
+      .filter(t => t.length >= 3 && (/\d|_|[a-z][A-Z]/.test(t) || /^[A-Z]{3,}$/.test(t))).map(t => t.toLowerCase());
+    const exact = new Set(identifiers(question.slice(0, 4000)));
+    const score = (/** @type {Fact} */ fact, /** @type {number} */ lexical) => {
+      const similarity = scores?.get(fact) || 0;
+      const named = exact.size && identifiers(fact.topic + " " + fact.text).some(t => exact.has(t));
+      this.reasons.set(fact, [named ? "exact identifier" : lexical ? "keywords" : "", similarity ? "meaning " + similarity.toFixed(2) : ""].filter(Boolean).join(" + "));
+      return (named ? 100 : 0) + lexical + similarity;
+    };
+    const preferences = (profile?.facts || []).map(fact => {
+      const words = subjects(fact.text);
+      if (words.has("powershell")) words.delete("windows");
+      const hits = [...words].filter(t => lookup.has(t));
+      const weight = score(fact, hits.length >= 2 || hits.some(t => t.length >= 4) ? hits.length : 0);
+      // For a paraphrase, compare the recalled subject itself against instructions and local decisions.
+      return { fact, hits: scores?.get(fact) ? [...words] : hits, score: weight };
+    }).filter(m => m.score);
+    const shared = new Set(preferences.flatMap(m => m.hits));
+    const ranked = (this.project ? this.state.facts : []).map(fact => {
+      const words = fact.topic + " " + fact.text;
+      const hits = overlap(this.words, words);
+      const named = hits.some(t => lookup.has(t) && t.length >= 5 && fact.topic.split("-").includes(t));
+      const exception = fact.kind === "Decision" && (overlap(shared, words).length || preferences.some(p => p.fact.topic === fact.topic));
+      return { fact, score: score(fact, hits.length >= 2 || named ? hits.length : exception ? 1 : 0) };
+    }).filter(m => m.score).sort((a, b) => b.score - a.score);
+    this.relevant = ranked.slice(0, 5).map(m => m.fact);
     if (preferences.length) {
       const chat = this.run.chat;
       const explicit = this.owner.panel.promptContext({ ...chat, agentsSeen: [...(chat.agentsSeen || [])] }, true);
       const rules = subjects([explicit.rules, ...(explicit.instructions || []).map(i => i.text)].join("\n"));
-      const decisions = this.relevant.filter(m => m.kind === "Decision");
+      const decisions = ranked.map(m => m.fact).filter(m => m.kind === "Decision");
       const local = terms(decisions.map(m => m.topic + " " + m.text).join(" "));
-      for (const { fact, hits } of preferences) {
-        if (!hits.some(t => rules.has(t) || local.has(t)) && !decisions.some(m => m.topic === fact.topic)) ranked.push(fact);
+      for (const pref of preferences) {
+        if (!pref.hits.some(t => rules.has(t) || local.has(t)) && !decisions.some(m => m.topic === pref.fact.topic)) ranked.push(pref);
       }
+      ranked.sort((a, b) => b.score - a.score);
     }
-    /** @type {Fact[]} */
-    const matches = [];
-    const seen = (question + "\n" + recent).toLowerCase();
-    for (const f of ranked) {
+    const seen = (question + "\n" + this.recent).toLowerCase();
+    this.matches = [];
+    for (const { fact: f } of ranked) {
       if (seen.includes(f.text.toLowerCase()) || !this.fresh(f)) continue;
-      if (matches.some(m => m.topic === f.topic || m.text.toLowerCase() === f.text.toLowerCase())) continue;
-      matches.push(f);
-      if (matches.length === 3) break;
+      if (this.matches.some(m => m.topic === f.topic || m.text.toLowerCase() === f.text.toLowerCase())) continue;
+      this.matches.push(f);
+      if (this.matches.length === 3) break;
     }
-    return matches;
   }
 
   /** @param {Fact} fact */
@@ -553,13 +669,14 @@ class MemoryTurn {
   current(latestTurn = false, learningOnly = false) {
     try {
       const p = this.owner.panel, chat = this.run.chat;
+      if (this.meaning && this.owner.search.config(this.project ? this.state.endpoint : this.profile?.endpoint || "")?.grant !== this.meaning) return false;
       if (p.settings().readOnly || this.client !== p.client() || this.owner.route(chat).recipient !== this.recipient ||
           p.store.removed.has(chat.id) || p.store.changedElsewhere(chat.id) || (latestTurn && !p.store.currentOnDisk(chat.id)) ||
           !this.owner.ui.choices(chat, true).some(s => s.binding === this.scope.binding)) return false;
       // With no recalled facts a sibling save can advance the revision
       // during cooldown. A final write still requires both original revisions.
       const same = (/** @type {State} */ now, /** @type {State} */ prior) => learningOnly ?
-        now.endpoint === prior.endpoint && now.grant === prior.grant && !!now.exclude === !!prior.exclude && now.reviewModel === prior.reviewModel :
+        now.endpoint === prior.endpoint && now.meaning === prior.meaning && now.grant === prior.grant && !!now.exclude === !!prior.exclude && now.reviewModel === prior.reviewModel :
         now.rev === prior.rev && (!latestTurn || now.turns === prior.turns);
       return this.owner.ui.store.withDB(db => same(this.owner.read(this.scope, db), this.state) &&
         (!this.profile || same(this.owner.read(PROFILE, db), this.profile)));

@@ -91,16 +91,17 @@ exports.run = async function () {
     const file = vscode.Uri.file(path.join(dir, "ws", "notes.md"));
     const editor = await vscode.window.showTextDocument(file);
     editor.selection = new vscode.Selection(1, 0, 1, 0);
+    let modal = "";
     panel.knowledge.api = { env: vscode.env, workspace: vscode.workspace, Uri: vscode.Uri, Range: vscode.Range,
       window: {
         get activeTextEditor() { return vscode.window.activeTextEditor; },
         showInputBox: async () => answers.shift(),
         showQuickPick: async (/** @type {any[]} */ rows) => rows[answers.shift()],
         showWarningMessage: async (/** @type {string} */ msg, /** @type {any} */ options) => {
-          if (options?.modal) return answers.shift();
+          if (options?.modal) { modal = options.detail; return answers.shift(); }
           throw new Error(msg);
         },
-        showInformationMessage(/** @type {string} */ _message, /** @type {any} */ options) { if (options?.modal) return answers.shift(); },
+        showInformationMessage(/** @type {string} */ _message, /** @type {any} */ options) { if (options?.modal) { modal = options.detail; return answers.shift(); } },
         showTextDocument: vscode.window.showTextDocument,
       } };
     const open = async (/** @type {any[]} */ ...steps) => {
@@ -219,11 +220,11 @@ exports.run = async function () {
     fresh();
     await send({ text: ask });
     check("changed saved file stays out of recall", !JSON.stringify(asks.at(-1)).includes("Checkpoint records"));
-    await open(2, 3, "Correct", "Checkpoint documents are Markdown.", "Refresh link");
+    await open(2, 4, "Correct", "Checkpoint documents are Markdown.", "Refresh link");
     fresh();
     await send({ text: ask });
     check("reviewed correction with refreshed link is recalled", JSON.stringify(asks.at(-1)).includes("Checkpoint documents"));
-    await open(2, 3, "Forget");
+    await open(2, 4, "Forget");
     check("Forget removes only automatic memory", !panel.knowledge.memory.read(scope).facts.length &&
       panel.knowledge.store.list(scope)[0]?.text === pending);
 
@@ -250,6 +251,30 @@ exports.run = async function () {
     await open(3, 3);
     await send({ text: both });
     check("Pause here excludes personal memory from this folder", !JSON.stringify(asks.at(-1)).includes(pref));
+    fresh();
+    const inputs = /** @type {string[][]} */ ([]);
+    const askLayout = "How much space should controls occupy?";
+    panel.memoryModel = () => ({ model: "embed-a", floor: 0.6 });
+    panel.tools.embedFree = () => true;
+    Object.assign(client1, { embeddingsEndpoint: "http://localhost/embeddings", embed: async (/** @type {any} */ request) => {
+      inputs.push(request.input);
+      return { vectors: request.input.map(() => [1, 2]), tokens: 10 };
+    } });
+    await send({ text: askLayout });
+    check("keyword-only question skips embeddings", !inputs.length && !JSON.stringify(asks.at(-1)).includes(pref));
+    await open(3, 4, "Enable meaning");
+    check("separate consent names model and question limit", modal.includes("embed-a") && modal.includes("2,000"));
+    fresh();
+    await send({ text: askLayout });
+    const item = panel.items().items.find((/** @type {any} */ i) => i.kind === "user");
+    check("meaning chip and only approved input", item.recall.includes("meaning") &&
+      JSON.stringify(inputs) === JSON.stringify([[askLayout, pref]]) && JSON.stringify(asks.at(-1)).includes(pref));
+    await panel.onMessage({ type: "memoryMatches", chatId: panel.chat.id, index: item.index });
+    check("inspect the question's scope, reason and excerpt", modal.includes("Personal") && modal.includes("meaning 1.00") && modal.includes(pref));
+    await open(3, 4);
+    fresh();
+    await send({ text: askLayout });
+    check("turning off meaning returns to keywords", inputs.length === 1 && !JSON.stringify(asks.at(-1)).includes(pref));
     fs.writeFileSync(ps, body);
     fresh();
     await send({ text: "Which sync command applies?" });
