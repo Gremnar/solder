@@ -1311,7 +1311,15 @@ test("a named reversal, a replacement and a narrower scope require fresh, specif
     assert.equal(memory.read(scope).facts[0].rev, old.rev);
   }
   await ask("We no longer use Vitest. Use node:test instead.", runner + "Use node:test for unit tests.");
-  assert.equal(memory.read(scope).facts[0].text, "Use node:test for unit tests.");
+  const current = memory.read(scope).facts[0];
+  assert.equal(current.text, "Use node:test for unit tests.");
+  for (const q of ["Should we stop using node:test?", "I propose we drop node:test.", "We should stop using node:test.",
+    "Consider retiring node:test.", "We no longer use node:test. Use Vitest instead. Should we delete the test config?"]) {
+    await ask(q, "Remove|vitest-runner");
+    assert.equal(memory.read(scope).facts[0]?.rev, current.rev, q);
+  }
+  await ask("We no longer use node:test. Should we delete the test config?", "Remove|vitest-runner");
+  assert.equal(memory.read(scope).facts.length, 0);
   const local = "Use compact interfaces only for the kiosk.";
   await ask("Use compact interfaces only for the kiosk, not the desktop app.", "Decision|ui-density|" + local);
   assert.equal(memory.read(scope).facts[0].text, local);

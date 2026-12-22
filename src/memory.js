@@ -152,6 +152,7 @@ function sibling(old, facts, text) {
 /** @param {string} text */
 function withdrawal(text) {
   return assertion(text) && WITHDRAW.test(text) &&
+    !/\b(?:should|consider(?:ing)?|propos(?:e[ds]?|al|ing)|suggest(?:s|ed|ing|ion)?)\b/i.test(text) &&
     !/\b(?:not|never|still|don['’]t|didn['’]t|hasn['’]t|haven['’]t|wasn['’]t|won['’]t|shouldn['’]t)\b/i.test(text);
 }
 
@@ -1156,8 +1157,11 @@ class MemoryTurn {
       if (evidence) {
         if (!file || !withdraws(evidence, old) ||
             !this.outputs.get(file)?.split("\n").some(line => line.replace(/^\d+\t\s*(?:(?:\/\/|#)\s*)?/, "").trim() === evidence)) return MEMORY.evidence;
-      } else if (!withdraws(sentence, old) || CHOICE.test(following) || (personal &&
-          (!GENERAL.test(sentence) || !this.input?.personal || !this.owner.eligible(this.input)))) return MEMORY.evidence;
+      } else {
+        // A follow-up question about cleanup does not specify a replacement.
+        if (!withdraws(sentence, old) || (CHOICE.test(following) && !following.trimEnd().endsWith("?"))) return MEMORY.evidence;
+        if (personal && (!GENERAL.test(sentence) || !this.input?.personal || !this.owner.eligible(this.input))) return MEMORY.evidence;
+      }
       this.retirementSource = source || (this.stale?.fact === old ? this.stale.source : old.source) || undefined;
       this.stage(personal, old);
     } else if (personal) {
