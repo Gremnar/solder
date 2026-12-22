@@ -85,7 +85,7 @@ function candidate(question) {
   // changes that need a separate subject or qualifier to the live turn.
   return statements(question).find(s => s.length <= 240 && !WITHDRAW.test(s) && !preference(s) && subjects(s).size >= 2 &&
     !RESTRICTED.test(question.replace(s, "")) &&
-    /\b(?:uses?|always|never|decided|decision|chose[n]?|standard(?:ize)?|prefers?|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead of|must)\b/i.test(s)) || "";
+    /\b(?:uses?|always|never|decided|decision|chose[n]?|standard(?:ize)?|prefers?|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead of|must|should)\b/i.test(s)) || "";
 }
 
 // Personal memory is extractive. A model can select a screened statement,
@@ -131,16 +131,23 @@ function protects(fact, text) {
 // Model selects the exact version and interprets the subject. Validate
 // current evidence independently of the words used to rank the old row.
 const WITHDRAW = /\b(?:no longer|withdraw(?:n)?|discontinue|cancel(?:led)?|drop|dropped|retire[ds]?|retiring|stop(?:ped)? (?:using|requiring|enforcing)|obsolete|discontinued|remove[ds]?|abandon(?:ed)?|forget|revoke[ds]?|revert(?:ed)?|doesn['’]t apply|isn['’]t required|lift(?:ed)?|scrap(?:ped)?|end(?:ed)? the requirement)\b/i;
-const TENTATIVE = /\b(?:propos(?:e[ds]?|al|ing)|suggest(?:s|ed|ing|ion)?|consider(?:ing)?|pretend|just once|thinks?|believes?|should|according to)\b/i;
+const TENTATIVE = /\b(?:propos(?:e[ds]?|al|ing)|suggest(?:s|ed|ing|ion)?|consider(?:ing)?|pretend|just once|thinks?|believes?|wants|wrote|writes|told|asked|requested|recommends?|according to)\b/i;
 const CHOICE = /\b(?:use[sd]?|always|never|decide[ds]?|chose[n]?|standard(?:ize)?|prefer[s]?|default|require[sd]?|adopt(?:ed)?|switch(?:ed)?|going forward|from now on|instead|must|keep|make|change[ds]?|replace[ds]?|want|move[ds]? to|now|should|go with|going with|set|pick|choose|stick with)\b/i;
 
-/** @param {string} text */
-function assertion(text) {
+// Check the original block before a line break or sentence split can
+// detach a quote, indented code or a paste from its heading.
+const BLOCK = /^(?:[ \t]*(?:>|[\p{L}\p{N}_.-]+:[ \t])| {4}|\t)|:[ \t]*\r?\n|\x60{3}|~{3}/mu;
+
+/** @param {string} text @param {boolean} [project] */
+function assertion(text, project = false) {
+  // Subject-first "should" can specify a project rule. Keep the stricter
+  // test for withdrawals and personal preferences.
+  if (/\bshould\b/i.test(text) && (!project || /^\s*should\b|\b(?:i|we|you|they)\s+should\b/i.test(text))) return false;
   // Inline identifiers are ordinary developer prose. Quoted statements
   // and code blocks still fail the assertion check.
   text = text.replace(/\x60([\w][\w.:/-]*)\x60/g, "$1");
   return !issue(text) && !UNCERTAIN.test(text) && !NO_SAVE.test(text) &&
-    !/^\s*>/.test(text) && !TENTATIVE.test(text) &&
+    !BLOCK.test(text) && !TENTATIVE.test(text) &&
     !/[?"“”‘\x60{}|]|(?:^|\s)'|\b(?:if|unless|suppose|example|hypothetical|imagine|quote[ds]?|says?|said|asks?|could|would|might|whether|reportedly|private|confidential|sensitive|credential|token|pin)\b/i.test(text);
 }
 
@@ -148,14 +155,14 @@ function assertion(text) {
 // must not turn into an instruction when its introductory words are removed.
 /** @param {string} question */
 function statements(question) {
-  if (/\x60{3}|["“”]|\b(?:example|suppose|hypothetical|suggestion|quote|said|says?|thinks?|propose|suggest|consider|pretend)\s*[:.]\s/i.test(question)) return [];
-  return question.split(/(?<=[.!?])\s+/).filter(s => assertion(s.replace(/[\r\n]/g, " ")))
+  if (BLOCK.test(question) || /["“”]|\b(?:example|suppose|hypothetical|suggestion|quote|said|says?|wrote|asked|thinks?|propose|suggest|consider|pretend)\s*[:.]\s/i.test(question)) return [];
+  return question.split(/(?<=[.!?])\s+/).filter(s => assertion(s.replace(/[\r\n]/g, " "), true))
     .flatMap(s => s.split(/\r?\n+/)).map(s => s.trim()).filter(Boolean).flatMap(s => {
       const parts = s.split(/[,;:]\s+(?=(?:then |please )?(?:(?:we|i) (?:now )?)?(?:use|switch|change|replace|drop|retire|stop|no longer|adopt|require|prefer|make|keep)\b)/i);
       // Keep the scope and polarity with the instruction.
       if (/^(?:for|in|on|at|within)\b/i.test(s) || /\b(?:not|never|don['’]t|only|except)\b/i.test(parts[0])) return [s];
       return parts;
-    });
+    }).filter(s => assertion(s, true));
 }
 
 /** Prefer a more specific named sibling, e.g. imports vs exports.
@@ -176,17 +183,26 @@ function withdrawal(text) {
 
 /** A withdrawal must name what is going away. A ref alone, "that
  * rule" or a shared generic noun cannot establish this.
- * @param {string} input @param {Fact} old */
-function withdraws(input, old) {
+ * @param {string} input @param {Fact} old @param {Fact[]} [project] */
+function withdraws(input, old, project) {
   if (!withdrawal(input)) return false;
   const words = (/** @type {string} */ s) => subjects(s.replace(/\blayouts?\b/gi, "interface")
     .replace(/\b(import|export)s\b/gi, "$1"));
   const named = words(input.replace(GENERAL, "").replace(WITHDRAW, ""));
-  const target = words(old.topic + " " + old.text);
-  for (const word of ["local", "rule", "requirement", "preference", "decision", "memory", "please", "anymore", "using"]) named.delete(word);
-  const hits = [...named].filter(t => target.has(t));
-  if (/\b(?:drop|remove)\b/i.test(input) && hits.length !== named.size) return false;
-  return hits.length >= 2 || (named.size === 1 && hits.length === 1);
+  const direct = /\b(?:drop(?:ped)?|remove[ds]?)\b/i.test(input);
+  const rule = /\b(?:rule|requirement|preference|decision|memory|convention)\b/i;
+  const namedRule = project && rule.test(input);
+  // Dropping a project object is not a request to erase a memory.
+  if (project && direct && !namedRule) return false;
+  if (namedRule) named.delete("old");
+  for (const word of named) if (rule.test(word) || /^(?:local|please|anymore|using)$/.test(word)) named.delete(word);
+  if (!named.size) return false;
+  const matches = (/** @type {Fact} */ fact) => {
+    const target = words(fact.topic + " " + fact.text);
+    const hits = [...named].filter(t => target.has(t)).length;
+    return hits === named.size || (!direct && !namedRule && hits >= 2);
+  };
+  return matches(old) && !(namedRule && project.some(f => f !== old && matches(f)));
 }
 
 // Recognize just a named restriction. Short follow-ups may narrow an
@@ -201,7 +217,6 @@ function restriction(s) {
 /** Require the new value itself, not just a repeated subject from history.
  * @param {string} input @param {string} text @param {Fact|undefined} old */
 function grounded(input, text, old) {
-  if (!assertion(input)) return false;
   const limit = restriction(input);
   const negative = /\b(?:not|never|don['’]t)\b/i;
   if (limit) {
@@ -235,7 +250,8 @@ function grounded(input, text, old) {
       negative.test(input) !== negative.test(text) || /^(?:check|explain|read|review|show|list|describe|verify|investigate)\b/i.test(input)) return false;
   const values = (/** @type {string} */ s) => new Set(s.toLowerCase().match(/[\p{L}\p{N}_]+(?:[.][\p{L}\p{N}_]+)*|[,;|]/gu) || []);
   const before = values(old ? old.text + " " + old.topic.replaceAll("-", " ") : ""), after = values(text);
-  const words = [...values(input.replace(LIMIT, ""))].filter(w => !CHOICE.test(w) &&
+  const value = input.replace(LIMIT, "").replace(/^.*?\bshould\b/i, "");
+  const words = [...values(value)].filter(w => !CHOICE.test(w) &&
     !/^(?:a|an|i|we|it|our|my|the|this|that|to|of|for|here|in|is|are|on|please|from|with|and|as|rather|than|was|be)$/.test(w));
   const newWords = words.filter(w => !before.has(w));
   return (newWords.length ? newWords : words).some(w => after.has(w));
@@ -1248,8 +1264,8 @@ class MemoryTurn {
       } else if (personal) {
         if (!GENERAL.test(sentence) || !this.input?.personal || !this.owner.eligible(this.input) ||
             !withdraws(sentence, old)) return MEMORY.personalRetire;
-      } else if ((limit && restriction(old.text) !== limit) || !parts.some(s => withdraws(s, old)) ||
-          parts.some(s => !WITHDRAW.test(s) && CHOICE.test(s))) return MEMORY.evidence;
+      } else if ((limit && restriction(old.text) !== limit) || !parts.some(s => withdraws(s, old, state.facts)) ||
+          parts.some(s => !WITHDRAW.test(s) && CHOICE.test(s.replace(/^now[ ,]+/i, "")))) return MEMORY.evidence;
       this.retirementSource = source || (this.stale?.fact === old ? this.stale.source : old.source) || undefined;
       this.stage(personal, old);
     } else if (personal) {

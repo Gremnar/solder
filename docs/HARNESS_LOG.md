@@ -767,3 +767,13 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Measured offline.** On a synthetic set of 72 scripted proposals, accepted valid changes went from 20/35 to 35/35. Incorrect acceptances fell from 10/37 to 0/37. Tool, stateless Assist and held Assist kept recall across a steer and discarded pending changes. A five-turn review received both later project statements without the unrelated text. After six large reads with three automatic matches, the common byte prefix of the Tool request and the next turn grew from 4,007 to 366,053 bytes. Moving the suffix also gives up a small amount of shared text between ordinary reads.
 
 **Limits.** This is a development set, with no live model or billing measurement. Recheck with actual model behavior and cache metrics before drawing cost conclusions.
+
+### SIM-055 — Keep the source of a memory decision intact (2026-12-22)
+
+**Hypothesis.** Screening the original message before splitting it should keep pasted or attributed instructions out of both foreground saves and optional review. A subject followed by “should” can express a project standard. A named withdrawal should still work alongside a cleanup task.
+
+**Change.** Check for quotation, code and paste markers before extracting project statements. Keep tentative withdrawals and personal preferences under stricter checks. For “drop” and “remove”, require a named rule with a unique matching project subject. Ignore an introductory “now” when checking the next sentence for a replacement.
+
+**Measured offline.** The SIM-054 development set was narrower than the independent reviewer’s unseen wording. In 35 additional scripted cases per lane, Tool, stateless Assist and held Assist each improved from 22 to 34 expected outcomes. In each five-turn review, the only candidate was the timestamp standard. Previously four pasted or attributed statements reached review and the standard was missed.
+
+**Limits.** These scripts supply the model’s proposal. No live model ran. A message mixing a pasted block with a real decision can be skipped. The composer trims leading whitespace, so indentation alone on the first line cannot identify code. Revisit with new examples of ambiguous evidence or unintended saves.

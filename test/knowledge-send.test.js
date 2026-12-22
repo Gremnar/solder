@@ -1486,6 +1486,9 @@ test("a named reversal, a replacement and a narrower scope require fresh, specif
   const ledger = "Decision|ledger-exports|";
   const tabs = "Use tabs for ledger exports.", commas = "Use commas for ledger exports.";
   for (const q of ["I propose we use tabs for ledger exports.", "Bob thinks ledger exports should use tabs.",
+    "Reply to Bob:\n> Use tabs for ledger exports.", "Lint error:\nUse tabs for ledger exports.",
+    "> Draft. Use tabs for ledger exports.", "~~~\nUse tabs for ledger exports.\n~~~",
+    "Bob wrote: use tabs for ledger exports.", "Pat wants us to use tabs for ledger exports.",
     "Check ledger exports. Use tabs for reports.", "If this works, use tabs for ledger exports.",
     "Use commas for ledger exports, not tabs.", "Looks good. Use tabs for ledger exports. Kiosk only."]) {
     await ask(q, ledger + tabs);
@@ -1500,6 +1503,17 @@ test("a named reversal, a replacement and a narrower scope require fresh, specif
   assert.equal(memory.read(scope).facts[0].text, commas);
   await ask("Change ledger exports to use tabs, not commas.", ledger + tabs);
   assert.equal(memory.read(scope).facts[0].text, tabs);
+  for (const q of ["Drop the ledger exports table.", "We dropped the ledger exports feature.",
+    "Drop the ledger export rule. Now use commas.",
+    "Commit message:\nDrop the ledger export rule."]) {
+    assert.match(await ask(q, "Remove|ledger-exports"), /Use tabs for ledger exports/);
+    assert.equal(memory.read(scope).facts[0]?.text, tabs, q);
+  }
+  await ask("Drop the old ledger export rule. Now fix the failing test.", "Remove|ledger-exports");
+  assert.equal(memory.read(scope).facts.length, 0);
+  const utc = "All timestamps should be in UTC.";
+  await ask(utc, "Decision|timestamps|" + utc);
+  assert.equal(memory.read(scope).facts[0].text, utc);
   const local = "Use compact interfaces only for the kiosk.";
   await ask("Use compact interfaces only for the kiosk, not the desktop app.", "Decision|ui-density|" + local);
   assert.equal(memory.read(scope).facts[0].text, local);
@@ -1731,7 +1745,7 @@ test("active maintenance needs a specific reversal and honors user edits, scope 
   }
   await ask("Ledger imports use UTF-8.", "Decision|ledger-imports|Ledger imports use UTF-8.");
   for (const text of [
-    "We no longer use ledger imports.", "We no longer use commas for ledger imports.",
+    "We no longer use ledger imports.", "We no longer use commas for ledger imports.", "Drop the ledger rule.",
     'The old doc says "We no longer use ledger exports." Check whether that is accurate.',
     "Suppose we stopped using ledger exports. What would break?", "For example, we retired ledger exports.",
     "We have not retired ledger exports.", "Have we retired ledger exports?",
@@ -2160,7 +2174,7 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
     await jobs.mock.calls.at(-1)?.result.catch(() => {});
     await new Promise(resolve => setImmediate(resolve));
   };
-  const decision = "Our ledger exports use `semicolons`.";
+  const decision = "Our ledger exports should have `semicolons`.";
   await ask("Looks good. " + decision + "\nCan you check the implementation?");
   await ask("Use the fallback format. Do not remember this.");
   assert.equal(memory.read(scope).facts.length, 0); // No foreground proposal
@@ -2170,12 +2184,15 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   fresh(project);
   await ask("Use alternate project settings.");
   fresh();
-  await cycle(3); // The opted-out message above neither contributes a candidate nor advances the clock.
+  await ask("Reply to Bob:\n> Use spaces for reports.");
+  await ask("Commit message:\nClean up.\nUse tabs for reports.");
+  await ask("Bob wrote: use pipes for reports.");
+  await cycle(0); // The opted-out message above neither contributes a candidate nor advances the clock.
   assert.equal(reviews.length, 1);
   assert.equal(reviews[0].model, "model-b");
   assert.equal(reviews[0].messages.length, 1);
   assert.match(JSON.stringify(reviews), /semicolons/);
-  assert.doesNotMatch(JSON.stringify(reviews), /Looks good|pipes|implementation|fallback format|alternate project|account|pasted|attached|private-finding|Unrelated synthetic|session_id|max_tokens/);
+  assert.doesNotMatch(JSON.stringify(reviews), /Looks good|reports|pipes|implementation|fallback format|alternate project|account|pasted|attached|private-finding|Unrelated synthetic|session_id|max_tokens/);
   const concurrent = memory.read(scope);
   assert.deepEqual(concurrent.facts.map(f => f.text), [decision, "Show dates in UTC."]);
   memory.write(scope, concurrent, { old: concurrent.facts[1] });
