@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.0 (2026-12-22)
+
+Solder can now remember project decisions and personal preferences between chats. **Both start off.** Open **⋯ → Project knowledge…** in a trusted workspace to choose either or both.
+
+- **Project memory** keeps decisions and file findings in the current project or working folder. For example, tell Solder how this project formats exports, then ask about exports in a fresh chat.
+- **Personal memory** can save a preference from your first sentence verbatim and reuse it across trusted projects in this VS Code profile, including new ones. Choose **Pause personal memory here** to exclude a folder. Written instructions take priority, followed by project decisions and then personal preferences.
+- **Keyword matching runs locally.** Ordinary Tool and Assist chats can send up to three relevant memories in total to your configured chat provider. These count toward chat context. Select **Memory** under a question to inspect what matched, why it matched and what changed.
+- **Meaning search is a separate opt-in at each level.** To find paraphrases, Solder can send the embeddings provider up to 2,000 characters of each eligible question and up to 32 new or changed memory texts across enabled levels per request. Larger lists build over several questions. Vectors stay local. Embeddings can cost tokens even with unbilled chat. Check usage under **Settings → Docs / RAG**.
+- **The coding model can propose one change per answer.** It can correct a decision, verify a finding after reading its changed source, or retire a specific obsolete entry with supporting evidence. Changed, missing or unsaved sources keep findings out of normal recall. Use **Correct** to protect an edit or **Forget** to remove an entry.
+- **Optional Assist review** can recover missed decisions, correct or consolidate memories, or leave them alone. Enable it separately at each level only for a model you know is unbilled. Every five eligible turns in a folder, one review can send up to five recent user sentences and six memories. Solder cannot verify pricing and has no paid fallback.
+
+Manual notes still require **Attach** and **Send**. Solder does not scan old chats to populate memory. Entries are stored locally in plain text. Matching and privacy filters can miss things, so keep sensitive details out. Turning memory off keeps entries. Forget cannot retract earlier requests or replies.
+
 ## 0.11.2 (2026-12-21)
 
 - **Mapped drives with DFS/SMB reparse points and native realpath fallbacks in `run`.** Trusts the workspace and chat working folder directly instead of running network-link checks against ancestor segments, and falls back cleanly when Windows SMB/DFS/offline-files drivers throw from native realpath or return kernel/volume prefixes (`\Device\Mup\...`, `\\?\Volume{...}\...`), while still rejecting external UNC paths and unreadable or external-network child symlinks before touching `statSync`.
