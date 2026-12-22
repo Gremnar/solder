@@ -737,3 +737,13 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Measured offline.** Scripted panel sends on both lanes replaced an exception through search and read when the old wording did not match, then removed it and recalled the personal default in both folders. Repeated and conflicting calls, stale references, Stop, a failed dispatch, an omitted quote after compaction and a file change during another decision were exercised. A temporary loopback Chat Completions stream carried three native schemas on Tool and none on Assist. A repeated question contained one exact copy on stateless requests and zero extra copies on held Assist. A simulated 502 restored one on cold carry. The isolated editor knowledge check exercised dirty and changed sources and explicit correction.
 
 **Limits.** Scripted results measure delivery and validation only. No live model ran. Lookups consume steps, Assist restarts after an operation and ephemeral suffixes may cost prefix reuse. Measure model adoption, grounding errors, extra steps and cache impact on synthetic projects before release.
+
+### SIM-052 — Distinguish a current memory from a quote (2026-12-22)
+
+**Hypothesis.** A versioned row should resolve an ambiguous quote. A terminal conflict response should avoid sending the model back to an obsolete snapshot. A new message during a memory operation should take precedence, and a named withdrawal should work even after a file loses the relevant line.
+
+**Change.** Combine lookup and recall by row identity. Reuse matching held Assist context. Keep the private operation out of chat and deliver a queued message in the current turn. Check restrictions before extracting preferences, require a named withdrawal and tell the model when a source line is needed.
+
+**Measured offline.** On loopback Tool, stateless Assist and held Assist, a quoted option previously replaced an explicit read with a placeholder. All three now return the full row. A steer previously appeared zero times in the next request and now appears once. Both kiosk restrictions stayed out of personal memory. A peer correction returned a terminal conflict and won over the stale write. The isolated editor check retained a vanished finding on a routine read and removed it after an explicit withdrawal and fresh read.
+
+**Limits.** Scripts verify requests and resulting state, with no live model evaluation. A quoted phrase can occur again in the authoritative row. Check real model behavior and request costs before release.

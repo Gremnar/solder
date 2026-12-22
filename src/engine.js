@@ -415,6 +415,14 @@ class Engine {
       chips: this.steers.flatMap((s) => s.chips), restore: this.steers.flatMap((s) => s.restore || []) };
   }
 
+  _takeSteer() {
+    this.coordinationGrant = null; // the original plan no longer covers the whole request
+    this.previousScouts.clear();
+    const { text, context, chips } = this._queued();
+    this.steers = [];
+    return { text, chips, content: TEXTS.steer(context ? `${text}\n\n${context}` : text) };
+  }
+
   /**
    * Time a turn worked, added to its first message (`meta.worked`, in ms): a Resume or a carry-on is the same turn, so
    * its time adds to the same total. The panel shows it on the turn's row ("Worked for 10m 15s").
@@ -521,8 +529,8 @@ class Engine {
       const hadBatch = !!chat.batchOwner;
       endBatch(chat);
       if (loop) await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited));
-      if (!failed && !stopped && !controller.signal.aborted && !this.steers.length && this.host.memory?.finish())
-        await this._save(chat).catch(() => {});
+      const interrupted = stopped || controller.signal.aborted ? "stopped" : failed ? "interrupted" : this.steers.length ? "message queued" : "";
+      if (this.host.memory?.finish(interrupted)) await this._save(chat).catch(() => {});
       this.busy = false;
       this.controller = null;
       this.approvals.clear();
@@ -561,10 +569,16 @@ class Engine {
     // Only ordinary foreground requests have this service. A memory
     // exchange counts as a step, but its private data never enters chat.
     const memory = this.host.memory;
-    const handleMemory = (/** @type {any} */ step) => {
+    const handleMemory = async (/** @type {any} */ step) => {
       if (signal.aborted) throw new Cancelled();
       if (++rounds > maxRounds) throw new Error(TEXTS.notRunLimit);
-      if (!this.steers.length) memory?.operate(step);
+      if (!this.steers.length) return memory?.operate(step);
+      // No durable tool result to carry this steer. Keep it in the same
+      // turn so Stop/Resume retains the text and invalidates earlier evidence.
+      const { text, content, chips } = this._takeSteer();
+      chat.messages.push({ role: "user", content, meta: { typed: text, chips, resume: true, steer: text } });
+      await this._save(chat);
+      this.emit({ type: "steer-sent", chat: chat.id, text });
     };
     let repairs = 0;
     let refusedWorkers = 0;
@@ -616,7 +630,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             continue;
           }
         }
-        if ("memoryStep" in step) { handleMemory(step.memoryStep); continue; }
+        if ("memoryStep" in step) { await handleMemory(step.memoryStep); continue; }
         if (step.repair) { repairs++; continue; }
         repairs = 0; // the allowance of asking again is for each request, not the whole turn
         ({ reply, assistant } = step);
@@ -709,7 +723,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
           finish: reply.finishReason || "", calls: reply.calls.length });
-        if (reply.memoryStep) { handleMemory(reply.memoryStep); continue; }
+        if (reply.memoryStep) { await handleMemory(reply.memoryStep); continue; }
         const reason = replyEnd(reply.finishReason);
         if (reason === "length") reply = { ...reply, finishReason: "length" };
         interrupted = !!reason;
@@ -1368,14 +1382,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (!signal.aborted && this._groupCue(chat, calls, added, parsedAll)) { notes.push(TEXTS.groupChanges); last.meta.groupCue = true; }
       if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) notes.push(TEXTS.wrapUp(roundsLeft)); // not on a step you stopped
       if (this.steers.length && !signal.aborted) {
-        this.coordinationGrant = null; // the original plan no longer covers the whole request
-        this.previousScouts.clear();
-        const queued = this._queued();
-        const text = queued.text;
-        this.steers = [];
-        notes.push(TEXTS.steer(queued.context ? `${text}\n\n${queued.context}` : text));
+        const { text, content } = this._takeSteer();
+        notes.push(content);
         last.meta.steer = text;
-        last.meta.keep = [last.meta.keep, TEXTS.steer(queued.context ? `${text}\n\n${queued.context}` : text)].filter(Boolean).join("\n\n");
+        last.meta.keep = [last.meta.keep, content].filter(Boolean).join("\n\n");
         this.emit({ type: "steer-sent", chat: chat.id, text });
       }
       if (notes.length) {

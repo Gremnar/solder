@@ -223,11 +223,11 @@ exports.run = async function () {
     fresh();
     await send({ text: ask });
     check("changed saved file stays out of recall", !JSON.stringify(asks.at(-1)).includes("Checkpoint records"));
-    const verify = async (/** @type {string} */ line) => {
+    const verify = async (/** @type {string} */ line, text = "Recheck checkpoint format in notes.md.") => {
       fresh();
       script.push({ content: "", calls: [{ id: "verify", name: "read_file", arguments: JSON.stringify({ path: "notes.md" }) }] },
         { choice: line, calls: [] });
-      await send({ text: "Recheck checkpoint format in notes.md." });
+      await send({ text });
     };
     await verify("Remove|checkpoint-format|Checkpoint format retired.");
     check("stale finding only goes to a reader and invented evidence cannot retire it",
@@ -255,6 +255,15 @@ exports.run = async function () {
     await open(2, 4, "Forget");
     check("Forget removes only automatic memory", !panel.knowledge.memory.read(scope).facts.length &&
       panel.knowledge.store.list(scope)[0]?.text === pending);
+
+    await verify("Finding|checkpoint-format|Checkpoint documents are Markdown.|notes.md");
+    const doc = editor.document;
+    await editor.edit(edit => edit.replace(new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), "Other notes.\n"));
+    await doc.save();
+    await verify("Remove|checkpoint-format");
+    check("a vanished finding needs evidence beyond the changed file", panel.knowledge.memory.read(scope).facts.length === 1);
+    await verify("Remove|checkpoint-format", "We no longer use checkpoint format. Check notes.md and retire that memory.");
+    check("an explicit withdrawal after a fresh read can retire a vanished finding", !panel.knowledge.memory.read(scope).facts.length);
 
     await open(3, 0, "Enable");
     const ps = path.join(root, "sync.ps1"), body = "# Sync\r\nGet-Item .\n";

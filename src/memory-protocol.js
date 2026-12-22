@@ -54,8 +54,10 @@ function extract(reply, offered, nativeAllowed) {
     const schema = MEMORY_TOOLS.find(t => t.function.name === name)?.function.parameters;
     if (!schema || schema.required.some(k => !Object.hasOwn(input, k))) throw new Error();
     for (const [k, v] of Object.entries(input)) {
-      if (!Object.hasOwn(schema.properties, k) || (k === "offset" ? !Number.isSafeInteger(v) || Number(v) < 0 :
-        typeof v !== "string" || !v.trim() || v.length > 320 || /[\r\n]/.test(v))) throw new Error();
+      if (!Object.hasOwn(schema.properties, k)) throw new Error();
+      if ((v === null || v === "") && k !== "scope" && !schema.required.includes(k)) { delete input[k]; continue; }
+      if (k === "offset" ? !Number.isSafeInteger(v) || Number(v) < 0 :
+        typeof v !== "string" || !v.trim() || v.length > 320 || /[\r\n]/.test(v)) throw new Error();
     }
     if (input.scope !== undefined && !["project", "personal"].includes(input.scope)) throw new Error();
     operation = { name, input, call: single ? calls[0] : null };

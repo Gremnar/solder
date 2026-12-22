@@ -65,7 +65,8 @@ function candidate(question) {
   if (typeof question !== "string" || issue(question) || NO_SAVE.test(question) ||
       /[{}|]|\x60{3}|\b(?:private|confidential|sensitive|credential|token|pin)\b/i.test(question)) return "";
   const sentence = question.split(/(?<=[.!])\s+/, 1)[0];
-  if (sentence.length > 240 || !assertion(sentence.replace(/\x60[^\x60]+\x60/g, "identifier")) || WITHDRAW.test(sentence)) return "";
+  if (sentence.length > 240 || !assertion(sentence) || WITHDRAW.test(sentence) ||
+      RESTRICTED.test(question.slice(sentence.length))) return "";
   if (preference(sentence)) {
     // Never detach a preference from a later scope restriction. A project
     // proposal can still stay local, but no reviewer gets the stripped sentence.
@@ -88,6 +89,8 @@ function candidate(question) {
 // never send its own prose, file evidence or a project-specific slug elsewhere.
 const LOCAL = /[\\/:;]|[a-z0-9_]\.[a-z_]|(?:^|\s)[.~]\w|\b(?:here|this|these|that|those|our|we|local|locally|except|unless|when|because|but|while|if|repo(?:sitory)?|workspace|folder|utility|module|package|service|server|client|app|application|architecture|schema|database|path|bug|issue|error|fix|troubleshoot|file|script|project)\b/i;
 
+const RESTRICTED = /\b(?:only|solely|just|exclusively|alone)\b/i;
+
 // "Across my workspace" stays local. "Across my workspaces" and "in every workspace" can travel.
 const GENERAL = /\b(?:(?:across (?:all (?:of )?)?|(?:in|for|on) all (?:of )?)(?:my )?(?:work|projects|repos|workspaces)|(?:in|for|on) every (?:project|repo|workspace))\b/i;
 
@@ -95,13 +98,13 @@ const GENERAL = /\b(?:(?:across (?:all (?:of )?)?|(?:in|for|on) all (?:of )?)(?:
 function preference(text) {
   const body = text.replace(GENERAL, "").replace(/^[ ,]+|[ ,.!\s]+$/g, "");
   const rest = body.replace(/^i(?: (?:work in|develop in|am on|am limited to)|['’]m (?:on|limited to))\s+/i, "I use ");
-  if (!rest || LOCAL.test(rest)) return false;
+  const environment = /^i (?:now )?(?:only )?(?:use|have|need|run) (?:only )?(?:windows|powershell|linux|macos)\b/i;
+  if (!rest || LOCAL.test(rest) || RESTRICTED.test(rest.replace(environment, ""))) return false;
   if (GENERAL.test(text)) return /^(?:i |my |always |never |use |prefer )/i.test(rest);
   // Without explicit general scope, a preposition may introduce a local name.
   const style = rest.replace(/\s+with (?:short|brief|concise|detailed|inline) (?:comments?|examples?|explanations?)$/i, "");
   if (/\b(?:in|on|for|at|with|under|using|from)\s+/i.test(style)) return false;
-  const environment = /^i (?:now )?(?:only )?(?:use|have|need|run) (?:windows|powershell|linux|macos)\b/i.test(rest);
-  return environment || /^(?:i (?:now )?(?:always|never|prefer|like)|my (?:default|preference))\b/i.test(body)
+  return environment.test(rest) || /^(?:i (?:now )?(?:always|never|prefer|like)|my (?:default|preference))\b/i.test(body)
     && /\b(?:powershell|windows|terminals?|shell|editor|uis?|interfaces?|layouts?|menus?|themes?|fonts?|responses?|answers?|replies|explanations?|indentation|spaces|tabs|comments?|examples?|tests?|diffs?|commits?|formatting|naming|types?|tools?)\b/i.test(body);
 }
 
@@ -129,6 +132,9 @@ const CHOICE = /\b(?:use[sd]?|always|never|decide[ds]?|chose[n]?|standard(?:ize)
 
 /** @param {string} text */
 function assertion(text) {
+  // Inline identifiers are ordinary developer prose. Quoted statements
+  // and code blocks still fail the assertion check.
+  text = text.replace(/\x60([\w][\w.:/-]*)\x60/g, "$1");
   return !issue(text) && !UNCERTAIN.test(text) && !NO_SAVE.test(text) &&
     !/[?"“”‘\x60{}|]|(?:^|\s)'|\b(?:if|unless|suppose|example|hypothetical|imagine|quote[ds]?|says?|said|asks?|could|would|might|whether|reportedly|private|confidential|sensitive|credential|token|pin)\b/i.test(text);
 }
@@ -149,17 +155,54 @@ function withdrawal(text) {
     !/\b(?:not|never|still|don['’]t|didn['’]t|hasn['’]t|haven['’]t|wasn['’]t|won['’]t|shouldn['’]t)\b/i.test(text);
 }
 
+/** A withdrawal must name what is going away. A ref alone, "that
+ * rule" or a shared generic noun cannot establish this.
+ * @param {string} input @param {Fact} old */
+function withdraws(input, old) {
+  if (!withdrawal(input)) return false;
+  const words = (/** @type {string} */ s) => subjects(s.replace(/\blayouts?\b/gi, "interface")
+    .replace(/\b(import|export)s\b/gi, "$1"));
+  const named = words(input.replace(GENERAL, "").replace(WITHDRAW, ""));
+  const target = words(old.topic + " " + old.text);
+  for (const word of ["local", "rule", "requirement", "preference", "decision", "memory", "please", "anymore", "using"]) named.delete(word);
+  const hits = [...named].filter(t => target.has(t));
+  return hits.length >= 2 || (named.size === 1 && hits.length === 1);
+}
+
+// Recognize just a named restriction. Short follow-ups may narrow an
+// existing choice, never introduce a different value or change polarity.
+const LIMIT = /\bonly (?:for|in|on) (?:the )?([\w-]+)|\b([\w-]+)(?:-only\b| only(?=[.!?,]|$))/i;
+/** @param {string} s */
+function restriction(s) {
+  const match = LIMIT.exec(s);
+  return (match?.[1] || match?.[2] || "").toLowerCase();
+}
+
 /** Require the new value itself, not just a repeated subject from history.
  * @param {string} input @param {string} text @param {Fact|undefined} old */
 function grounded(input, text, old) {
+  if (!assertion(input)) return false;
+  const limit = restriction(input);
+  const negative = /\b(?:not|never|don['’]t)\b/i;
+  if (limit) {
+    if (restriction(text) !== limit) return false;
+    if (/^only (?:for|in|on) (?:the )?[\w-]+[.!]?$/i.test(input)) {
+      if (!old || /^(?:it|this|that|them|those|these|us|me|one|here|there)$/.test(limit)) return false;
+      const subject = (/** @type {string} */ s) => (s.toLowerCase().replace(/\b(?:uis?|interfaces?)\b/g, "interface")
+        .match(/[\p{L}\p{N}_]+/gu) || []).filter(w => !/^(?:a|the|use|uses|is|are|i|prefer|we|for|this|project)$/.test(w)).join(" ");
+      return !!subject(old.text) && subject(old.text) === subject(text.replace(LIMIT, ""));
+    }
+    // "Only for X, not Y" can be stated as "only for X".
+    if (!negative.test(text)) input = input.replace(/,\s+not\s+[^,]+$/i, "");
+  }
   const declaration = /\b(?:is|are|will be|shall be|has to be|going with)\b/i.test(input);
   const replacement = old && /\b(?:instead|switch(?:ed)? to|replace[ds]? .+ with|moved? to)\b/i.test(input);
-  if (!assertion(input) || !(CHOICE.test(input) || declaration || replacement) || (WITHDRAW.test(input) && !replacement) ||
+  if (!(CHOICE.test(input) || declaration || replacement) || (WITHDRAW.test(input) && !replacement) ||
       /\b(?:as (?:before|usual)|previous(?:ly)?|what we discussed|old (?:choice|way|format)|remembered|from (?:our|the) (?:chat|history))\b/i.test(input) ||
-      /\b(?:not|never|don['’]t)\b/i.test(input) !== /\b(?:not|never|don['’]t)\b/i.test(text) || /^(?:check|explain|read|review|show|list|describe|verify|investigate)\b/i.test(input)) return false;
+      negative.test(input) !== negative.test(text) || /^(?:check|explain|read|review|show|list|describe|verify|investigate)\b/i.test(input)) return false;
   const values = (/** @type {string} */ s) => new Set(s.toLowerCase().match(/[\p{L}\p{N}_]+(?:[.][\p{L}\p{N}_]+)*|[,;|]/gu) || []);
   const before = values(old ? old.text + " " + old.topic.replaceAll("-", " ") : ""), after = values(text);
-  const words = [...values(input)].filter(w => !CHOICE.test(w) &&
+  const words = [...values(input.replace(LIMIT, ""))].filter(w => !CHOICE.test(w) &&
     !/^(?:a|an|i|we|it|our|my|the|this|that|to|of|for|here|in|is|are|on|please|from|with|and|as|rather|than|was|be)$/.test(w));
   const newWords = words.filter(w => !before.has(w));
   return (newWords.length ? newWords : words).some(w => after.has(w));
@@ -608,7 +651,11 @@ class MemoryTurn {
     const assist = JSON.parse(recipient).assist;
     this.learning = this.optOut ? "" : [MEMORY.instructions, project && TEXTS.learn, profile && TEXTS.learnPersonal,
       assist && MEMORY.assist, assist && MEMORY.commit, MEMORY.shortcut].filter(Boolean).join("\n");
-    const screened = text || (profile && GENERAL.test(question) && preference(question) && withdrawal(question) ? question : "");
+    const global = question.replace(GENERAL, "").replace(/^[ ,]+/, "");
+    const screened = text || (profile && GENERAL.test(question) && withdrawal(question) &&
+      !LOCAL.test(global) && !RESTRICTED.test(global) && !/[.!]\s/.test(global) &&
+      (preference(question) || (/^(?:drop|retire|remove|forget|stop)\b/i.test(global) &&
+        !/\b(?:in|for|at|on|within)\b/i.test(global))) ? question : "");
     /** @type {Candidate|null} */
     this.input = screened ? { id: run.id, binding: scope.binding, index: run.chat.messages.length, hash: digest(question), text: screened, personal: personal || !text, started: Date.now(), newer: [] } : null;
     this.evidence = text && (personal ? this.reviewPersonal : this.reviewProject) ? this.input : null;
@@ -807,13 +854,16 @@ class MemoryTurn {
     return { local, personal };
   }
 
+  steered() {
+    return this.run.chat.messages.slice(this.index).some((/** @type {any} */ m) => m.meta?.steer);
+  }
+
   /** @param {Fact[]} [extra] */
   current(review = false, extra = []) {
     try {
       const p = this.owner.panel, chat = this.run.chat;
       if (this.meaning && this.owner.search.config(this.project ? this.state.endpoint : this.profile?.endpoint || "")?.grant !== this.meaning) return false;
-      if (chat.messages.slice(this.index).some((/** @type {any} */ m) => m.meta?.steer) ||
-          p.settings().readOnly || this.client !== p.client() || this.owner.route(chat).recipient !== this.recipient ||
+      if (this.steered() || p.settings().readOnly || this.client !== p.client() || this.owner.route(chat).recipient !== this.recipient ||
           p.store.removed.has(chat.id) || p.store.changedElsewhere(chat.id) || (review && !p.store.currentOnDisk(chat.id)) ||
           !this.owner.ui.choices(chat, true).some(s => s.binding === this.scope.binding)) return false;
       const used = [...(review ? this.reviewing || [] : []), ...extra];
@@ -916,12 +966,11 @@ class MemoryTurn {
     return current.filter(f => this.current(false, [f]));
   }
 
-  /** @param {Fact[]} facts @param {string[]} [rendered] */
-  render(facts, rendered = []) {
+  /** @param {Fact[]} facts */
+  render(facts) {
     const context = facts.map(f => {
       const row = { ...describe(f, this.isPersonal(f)), ref: this.ref(f), scope: this.isPersonal(f) ? "personal" : "project" };
       if (this.stale?.fact === f) return { ...row, kind: "Outdated finding", path: this.stale.shown };
-      if (rendered.some(t => t.includes(f.text))) row.text = MEMORY.present;
       return row;
     });
     return [context.length && JSON.stringify(context), this.learning].filter(Boolean).join("\n");
@@ -935,8 +984,9 @@ class MemoryTurn {
     return body ? TEXTS.memory + "\n" + body : "";
   }
 
-  /** Wire-only. The actual fitted history can contain a quote, even when
-   * another render of the same chat (e.g. after compaction) doesn't.
+  /** Only a matching held session can cover a row. Prose (even an
+   * exact quote) carries neither scope nor version. view() merges reads
+   * with automatic matches by identity before rendering the wire copy.
    * @param {any} request @param {string} context */
   prepare(request, context) {
     this.proposal = undefined;
@@ -948,11 +998,9 @@ class MemoryTurn {
     if (this.stale && facts.includes(this.stale.fact) && this.receipt && !this.receipt.mode.includes("outdated finding"))
       this.receipt.mode += " · outdated finding supplied for verification after reading its source";
     const messages = request.messages.slice();
-    const rendered = messages.flatMap((/** @type {any} */ m) => typeof m.content === "string" ? [m.content] :
-      Array.isArray(m.content) ? m.content.map((/** @type {any} */ p) => p.text || "") : []);
     const i = messages.findLastIndex((/** @type {any} */ m) => m.role === "user");
     const m = messages[i];
-    let suffix = request.session ? (this.continued ? "" : this.learning) : TEXTS.memory + "\n" + this.render(facts, rendered);
+    let suffix = request.session ? (this.continued ? "" : this.learning) : context;
     if (this.outcome && (!request.session || !this.continued)) suffix += "\n" + MEMORY.saved + " · " + this.outcome;
     const native = !request.assist && !!this.learning;
     if (response) {
@@ -981,7 +1029,8 @@ class MemoryTurn {
   extract(reply, offered, native) {
     this.continued = true;
     const clean = protocol.extract(reply, offered && !!this.learning, native);
-    if (/^(?:length|max_tokens|max_output_tokens|truncated)$/i.test(reply.finishReason)) this.interrupted = true;
+    this.interrupted = /^(?:length|max_tokens|max_output_tokens|truncated)$/i.test(reply.finishReason);
+    if (this.interrupted && clean !== reply) this.status = MEMORY.invalid;
     this.proposal = clean.proposal;
     return clean;
   }
@@ -1008,9 +1057,12 @@ class MemoryTurn {
     const pool = [...(this.project && scope !== "personal" ? this.state.facts : []),
       ...(scope !== "project" && this.profile ? this.profile.facts : [])];
     const words = terms(query || "");
+    // Include short identifiers in explicit lookup without widening auto recall.
+    const short = !read && /^[a-z0-9]{2}$/i.test(query) && new RegExp("\\b" + query + "\\b", "i");
     const matches = pool.map(f => {
+      const haystack = f.topic + " " + f.text + " " + (f.source?.file || "");
       const score = read ? Number(ref ? ref === this.ref(f) : topic === f.topic) :
-        f.topic === query.toLowerCase() ? 1000 : overlap(words, f.topic + " " + f.text + " " + (f.source?.file || "")).length;
+        f.topic === query.toLowerCase() ? 1000 : short ? Number(short.test(haystack)) : overlap(words, haystack).length;
       return { f, score };
     }).filter(x => x.score).sort((a, b) => b.score - a.score ||
       Number(this.isPersonal(a.f)) - Number(this.isPersonal(b.f)) || b.f.updated - a.f.updated);
@@ -1091,22 +1143,22 @@ class MemoryTurn {
     if (!this.current(false, old ? [old] : [])) return MEMORY.conflict;
     if (old?.pinned) return MEMORY.protected;
     const existing = state.facts.find(f => f.topic === topic);
-    const sentence = this.question.split(/(?<=[.!])\s+/, 1)[0];
+    const [sentence, following = ""] = this.question.split(/(?<=[.!])\s+/, 2);
     const message = this.run.chat.messages[this.index];
     if (message?.role !== "user" || message.meta?.typed !== this.question ||
         message.meta?.personalNote || message.meta?.attachments?.length || privateData(this.question)) return MEMORY.evidence;
-    if (old && !file && sibling(old, state.facts, sentence)) return MEMORY.evidence;
+    if (old && (!file || (remove && !evidence)) && sibling(old, state.facts, sentence)) return MEMORY.evidence;
     const source = file ? this.sources.get(file) : null;
     if (file && (!source || freshness(this.scope, source, this.owner.ui.dirty()) !== "Unchanged" ||
         (old && old.source?.file !== source.file))) return MEMORY.evidence;
-    if (old && !file && !this.fresh(old)) return MEMORY.stale;
+    if (old && !file && !(remove ? this.verified(old) : this.fresh(old))) return MEMORY.stale;
     if (remove) {
-      if (file) {
-        if (!evidence || !withdrawal(evidence) || !overlap(terms(evidence), old.topic + " " + old.text).length ||
+      if (evidence) {
+        if (!file || !withdraws(evidence, old) ||
             !this.outputs.get(file)?.split("\n").some(line => line.replace(/^\d+\t\s*(?:(?:\/\/|#)\s*)?/, "").trim() === evidence)) return MEMORY.evidence;
-      } else if (evidence || !withdrawal(sentence) || (personal &&
+      } else if (!withdraws(sentence, old) || CHOICE.test(following) || (personal &&
           (!GENERAL.test(sentence) || !this.input?.personal || !this.owner.eligible(this.input)))) return MEMORY.evidence;
-      this.retirementSource = source || old.source || undefined;
+      this.retirementSource = source || (this.stale?.fact === old ? this.stale.source : old.source) || undefined;
       this.stage(personal, old);
     } else if (personal) {
       if (!this.input?.personal || !this.owner.eligible(this.input) || !assertion(sentence) || WITHDRAW.test(sentence)) return MEMORY.evidence;
@@ -1121,17 +1173,30 @@ class MemoryTurn {
       if (create && existing) return MEMORY.conflict;
       if (state.facts.some(f => f.pinned && protects(f, fact.text))) return MEMORY.protected;
       if (state.facts.some(f => f !== old && f.text.toLowerCase() === fact.text.toLowerCase())) return MEMORY.unchanged;
-      if (source ? !overlap(terms(this.outputs.get(file) || ""), text).length : !grounded(sentence, text, old)) return MEMORY.evidence;
+      if (source) {
+        if (!overlap(terms(this.outputs.get(file) || ""), text).length) return MEMORY.evidence;
+      } else {
+        const decision = old && withdraws(sentence, old) && /\binstead\b/i.test(following) ? following : sentence;
+        const limit = restriction(following);
+        if ((limit && restriction(text) !== limit) || !grounded(decision, text, old)) return MEMORY.evidence;
+      }
       this.stage(false, old, fact);
     }
     this.staged = key;
     return MEMORY.staged;
   }
 
-  finish() {
-    if (!this.done || !this.receipt || this.optOut || this.interrupted || this.finished) return;
+  finish(interruption = "") {
+    if (!this.receipt || this.optOut || this.finished) return;
     this.finished = true;
     const proposed = this.proposal !== undefined || this.edit || this.status;
+    if (!interruption && this.steered()) interruption = "message changed";
+    if (interruption || this.interrupted || !this.done) {
+      if (!proposed) return;
+      const reason = this.interrupted ? "cut off" : interruption || "step limit";
+      this.receipt.change = "Not saved · " + reason;
+      return true;
+    }
     try {
       if (!this.current() || !this.owner.panel.store.currentOnDisk(this.run.id)) throw new KnowledgeError(CHANGED);
       if (this.proposal !== undefined) {

@@ -1113,6 +1113,7 @@ for (const assist of [false, true]) test("memory operations and revocable recall
       await serialize(...args);
       const p = sent.at(-1);
       if (assist) assert.ok(!p.tools && p.messages.length === 1 && p.messages[0].role === "user");
+      else if (panel.chat.messages.some((/** @type {any} */ m) => m.meta?.steer)) assert.ok(!p.tools.some((/** @type {any} */ d) => d.function.name.startsWith("memory_")));
       else assert.deepEqual(p.tools.slice(-3).map((/** @type {any} */ d) => d.function.name), ["memory_search", "memory_read", "memory_commit"]);
       const reply = script.shift()?.();
       const session = assist ? { fields: { session_id: "held" } } : null;
@@ -1158,6 +1159,11 @@ for (const assist of [false, true]) test("memory operations and revocable recall
   await step(question);
   assert.equal(count(local), assist ? 0 : 1);
   assert.equal(!!sent.at(-1).session_id, assist);
+  fresh();
+  await step("One suggestion was " + local + " Is that the saved interface style?", [read]);
+  assert.equal(count(local), 2, "one quote and one complete row shared by automatic recall and explicit read");
+  assert.equal(count('"topic":"interface-style"'), 1);
+  fresh();
   const before = memory.read(scope).facts[0];
   await step("Switch to roomy spacing instead.", [
     () => {
@@ -1202,7 +1208,28 @@ for (const assist of [false, true]) test("memory operations and revocable recall
   await step(question, [() => create("project", local)]);
   assert.match(wire(), /Skipped/);
   assert.equal(memory.read(scope).facts.length, 0, "a neutral question cannot restore a retired rule");
-  await step(local, [() => create("project", local), () => { panel.runs.get(panel.chat.id).engine.stop(); }]);
+  fresh();
+  const steer = "Wait, check the manifest instead.";
+  const engine = () => panel.runs.get(panel.chat.id).engine;
+  const start = sent.length;
+  await step(local, [() => create("project", local), () => {
+    engine().steer(steer, { context: "From the selection", chips: ["selection"] });
+    return read();
+  }]);
+  assert.equal(sent.length, start + 3);
+  assert.equal(count(steer), 1);
+  assert.equal(count("From the selection"), 1);
+  assert.equal(events.filter(e => e.type === "steer-sent").length, 1);
+  assert.equal(panel.chat.messages[1].meta.typed, steer);
+  assert.equal(memory.read(scope).facts.length, 0, "a queued steer invalidates the staged change");
+  fresh();
+  await step(local, [() => create("project", local), () => {
+    engine().steer(steer);
+    engine().stop();
+    return read();
+  }]);
+  assert.ok(events.some(e => e.type === "steer-unsent" && !e.send && e.text === steer));
+  assert.match(panel.chat.messages[0].meta.recall.change, /stopped/);
   assert.equal(memory.read(scope).facts.length, 0, "Stop discards a pending edit");
   fresh();
   gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
@@ -1215,6 +1242,79 @@ for (const assist of [false, true]) test("memory operations and revocable recall
   await run({ type: "send", text: local, chatId: panel.chat.id });
   assert.doesNotMatch(store.text(panel.chat.id) || "", /SOLDER_MEMORY|memory_commit/);
   assert.equal(memory.read(scope).facts.length, 0, "cut replies cannot authorize a commit");
+  assert.match(panel.chat.messages[0].meta.recall.change, /cut off/);
+
+  fresh();
+  await step(local, [() => ({ ...create("project", local), path: null, ref: null })]);
+  const qualified = "This project uses spacious interfaces only for the kiosk.";
+  const narrow = () => { getRef(); return { ...replace(), text: qualified }; };
+  await step("Only for it.", [read, narrow]);
+  assert.match(wire(), /Skipped/);
+  await step("Only for the kiosk.", [read, narrow]);
+  const peer = memory.read(scope);
+  const old = peer.facts[0];
+  assert.equal(old.text, qualified);
+  fresh();
+  await step("Switch to roomy spacing for interfaces.", [read, () => {
+    getRef();
+    memory.write(scope, peer, { old, next: { ...old, text: "Use small interfaces.", pinned: true } });
+    return replace();
+  }, () => {
+    assert.match(wire(), /Conflict.*Continue without updating/);
+    return read();
+  }]);
+  assert.match(wire(), /Conflict.*Continue without updating/);
+  assert.equal(count(local), 0);
+  assert.equal(memory.read(scope).facts[0].text, "Use small interfaces.");
+  fresh();
+  const ci = "CI uses Go for checks.";
+  await step(ci, [() => ({ ...create("project", ci), topic: "build-checks" })]);
+  fresh();
+  const search = (/** @type {string} */ query, scope = "project") => ({ tool: "memory_search", query, scope });
+  await step("Investigate.", [() => search("CI", "personal"), () => {
+    assert.equal(count(ci), 0);
+    return search("CI");
+  }, () => {
+    assert.equal(count(ci), 1);
+    return search("Go");
+  }]);
+  assert.equal(count(ci), 1);
+});
+
+test("a named reversal, a replacement and a narrower scope require fresh, specific evidence", async t => {
+  const { panel, memory, scope, ask, fresh } = await memorySetup(t);
+  await memoryControls(panel.knowledge)(true, "toggle", "Enable");
+  const personal = { key: "personal" };
+  for (const q of ["I prefer compact interfaces. Kiosk only.", "I prefer kiosk-only compact interfaces."]) {
+    await ask(q, "Personal|interface");
+    assert.equal(memory.read(personal).facts.length, 0);
+  }
+  await ask("I only use Windows PowerShell 5.1.", "Personal|powershell");
+  await ask("I prefer compact interfaces.", "Personal|interface");
+  assert.equal(memory.read(personal).facts.length, 2);
+  for (const q of ["Drop the compact interfaces preference.", "Across all my projects, drop that preference."]) {
+    await ask(q, "RemovePersonal|interface");
+    assert.equal(memory.read(personal).facts.length, 2);
+  }
+  await ask("Across all my projects, drop the compact interfaces preference.", "RemovePersonal|interface");
+  assert.deepEqual(memory.read(personal).facts.map(f => f.topic), ["powershell"]);
+
+  const vitest = "Use Vitest for unit tests.";
+  const runner = "Decision|vitest-runner|";
+  await ask("Use `Vitest` for unit tests.", runner + vitest);
+  const old = memory.read(scope).facts[0];
+  assert.equal(old.text, vitest);
+  for (const q of ["`We no longer use Vitest.`", "Drop the deployment runner. Check unit tests.",
+    "Drop that rule. Check the unit runner.", "We no longer use Vitest. Use node:test instead."]) {
+    fresh();
+    await ask(q, "Remove|vitest-runner");
+    assert.equal(memory.read(scope).facts[0].rev, old.rev);
+  }
+  await ask("We no longer use Vitest. Use node:test instead.", runner + "Use node:test for unit tests.");
+  assert.equal(memory.read(scope).facts[0].text, "Use node:test for unit tests.");
+  const local = "Use compact interfaces only for the kiosk.";
+  await ask("Use compact interfaces only for the kiosk, not the desktop app.", "Decision|ui-density|" + local);
+  assert.equal(memory.read(scope).facts[0].text, local);
 });
 
 test("receipt, summary and stale source are independent from exact outbound context", async t => {
@@ -1241,7 +1341,7 @@ test("receipt, summary and stale source are independent from exact outbound cont
     assert.equal(count(fact), 1);
     gateway._streamOnce = stream;
     await send();
-    assert.equal(count(fact), 1, "a retained quote already supplied the exact text");
+    assert.equal(count(fact), 2, "one quote and one authoritative row with scope and version");
     gateway._streamOnce = gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
       sent.push(JSON.parse(String(body)));
       return { content: "Short recap.", calls: [], finishReason: "stop" };
@@ -1773,9 +1873,11 @@ test("one scoped review can recover and correct personal preferences only with s
   await ask("I prefer spacious interfaces.");
   await ask("We use a local asset pipeline.");
   answer = "PERSONAL 1 interface";
-  await cycle(2);
+  await ask("I prefer slim menus. Kiosk only.");
+  await ask("I prefer kiosk-only compact interfaces.");
+  await cycle(0);
   assert.equal(reviews.length, 3);
-  assert.doesNotMatch(reviews[2], /LDAP|asset pipeline|private-finding/);
+  assert.doesNotMatch(reviews[2], /LDAP|asset pipeline|private-finding|slim menus|kiosk/);
   fresh(project);
   const corrected = await ask(question);
   assert.match(corrected, /spacious interfaces/);
