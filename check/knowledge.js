@@ -5,6 +5,7 @@ const vscode = require("vscode");
 const fs = require("node:fs");
 const path = require("node:path");
 const { SolderPanel } = require("../src/panel.js");
+const { commitLine } = require("../test/memory-input.js");
 const { Engine } = require("../src/engine.js");
 const { Knowledge, scopes } = require("../src/knowledge.js");
 const { createProject } = require("../src/projects.js");
@@ -65,7 +66,9 @@ exports.run = async function () {
       request.beforeAttempt?.();
       request.onDispatch?.();
       asks.push(request.messages);
-      return script.shift() || { content: "Done.", calls: [] };
+      const reply = script.shift() || { content: "Done.", calls: [] };
+      if (reply.choice) reply.content = "Checked." + commitLine(request.messages, reply.choice);
+      return reply;
     } };
     panel.client = () => client1;
     const execute = panel.executeRun.bind(panel);
@@ -203,7 +206,7 @@ exports.run = async function () {
     fresh();
     await open(2, 0, "Enable");
     script.push({ content: "", calls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "notes.md" }) }] },
-      { content: "Checked.\nSOLDER_MEMORY|Finding|checkpoint-format|Checkpoint records use plain Markdown.|notes.md", calls: [] });
+      { choice: "Finding|checkpoint-format|Checkpoint records use plain Markdown.|notes.md", calls: [] });
     await send({ text: "Read notes.md to check checkpoint format." });
     const memory = panel.knowledge.memory.read(scope);
     check("automatic finding links the file read by the parent", memory.facts[0]?.source?.file === "notes.md");
@@ -223,7 +226,7 @@ exports.run = async function () {
     const verify = async (/** @type {string} */ line) => {
       fresh();
       script.push({ content: "", calls: [{ id: "verify", name: "read_file", arguments: JSON.stringify({ path: "notes.md" }) }] },
-        { content: "Checked.\nSOLDER_MEMORY|" + line, calls: [] });
+        { choice: line, calls: [] });
       await send({ text: "Recheck checkpoint format in notes.md." });
     };
     await verify("Remove|checkpoint-format|Checkpoint format retired.");
@@ -258,11 +261,11 @@ exports.run = async function () {
     fs.writeFileSync(ps, "\uFEFF" + body);
     fresh();
     script.push({ content: "", calls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "sync.ps1" }) }] },
-      { content: "Checked.\nSOLDER_MEMORY|Finding|sync-command|Sync uses Get-Item.|sync.ps1", calls: [] });
+      { choice: "Finding|sync-command|Sync uses Get-Item.|sync.ps1", calls: [] });
     await send({ text: "Read sync.ps1 to check the sync command." });
     check("BOM and mixed EOL PowerShell read links the finding", panel.knowledge.memory.read(scope).facts[0]?.source?.file === "sync.ps1");
     const pref = "I prefer compact interfaces.";
-    script.push({ content: "Understood.\nSOLDER_MEMORY|Personal|interface", calls: [] });
+    script.push({ choice: "Personal|interface", calls: [] });
     await send({ text: pref });
     const both = "Which UI layout and sync command should I use?";
     fresh();

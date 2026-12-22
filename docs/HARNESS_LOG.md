@@ -727,3 +727,13 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Measured offline.** Scripted chats retained independent saves during cooldown, corrected a recalled decision, rejected a negated reversal and honored a local exception without deleting a personal preference. A correction and Forget each beat a late reply. In isolated VS Code, a changed source stayed out of normal recall. After reading it, a fabricated passage failed, a same-text refresh kept the original identity and a literal retirement statement allowed removal. A separate synthetic index built 82 entries in batches of 32, 32 and 18, followed by a question alone.
 
 **Limits.** Scripted responses test delivery and checks. They do not measure live model judgment, semantic accuracy or compliance with the final-line format. A model can misinterpret a statement or miss a change. Inspect the memory chip and use Correct or Forget when needed.
+
+### SIM-051 — Targeted memory operations during a coding turn (2026-12-22)
+
+**Hypothesis.** An explicit lookup and a versioned replacement can recover a changed decision when a short follow-up misses the original topic. Restricting writes to current evidence and returning validation feedback should reduce accidental relearning. Checking the fitted request or held session should keep a needed entry available across compaction.
+
+**Change.** Offer Tool three native operations and Assist a reserved JSON line. A final-answer shortcut shares the commit validator. Hold one accepted change until the answer completes. Keep automatic selection at three total, screen review candidates and require closer content agreement for consolidation.
+
+**Measured offline.** Scripted panel sends on both lanes replaced an exception through search and read when the old wording did not match, then removed it and recalled the personal default in both folders. Repeated and conflicting calls, stale references, Stop, a failed dispatch, an omitted quote after compaction and a file change during another decision were exercised. A temporary loopback Chat Completions stream carried three native schemas on Tool and none on Assist. A repeated question contained one exact copy on stateless requests and zero extra copies on held Assist. A simulated 502 restored one on cold carry. The isolated editor knowledge check exercised dirty and changed sources and explicit correction.
+
+**Limits.** Scripted results measure delivery and validation only. No live model ran. Lookups consume steps, Assist restarts after an operation and ephemeral suffixes may cost prefix reuse. Measure model adoption, grounding errors, extra steps and cache impact on synthetic projects before release.

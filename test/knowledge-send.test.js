@@ -8,6 +8,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
+const { commitLine } = require("./memory-input.js");
 const { Engine } = require("../src/engine.js");
 const { snapshot, digest } = require("../src/knowledge.js");
 const { KnowledgeUI } = require("../src/knowledge-ui.js");
@@ -1082,7 +1083,7 @@ async function memorySetup(t) {
     gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
       const result = await stream(...args);
       await after?.();
-      const content = "Done." + (line ? "\nSOLDER_MEMORY|" + line : "");
+      const content = "Done." + (line ? commitLine(sent.at(-1).messages, line) : "");
       args[1](content.slice(0, 12));
       args[1](content.slice(12));
       return { ...result, finishReason: "stop", content, session: { fields: { session_id: "synthetic" } } };
@@ -1094,6 +1095,191 @@ async function memorySetup(t) {
   };
   return { ...s, ask, fresh, memory };
 }
+
+// Real serialized requests, native and text operations. No socket or VS Code.
+for (const assist of [false, true]) test("memory operations and revocable recall on " + (assist ? "Assist" : "Tool"), async t => {
+  const { panel, memory, settings, gateway, run, fresh, scope, project, sent, store, events } = await memorySetup(t);
+  const pick = memoryControls(panel.knowledge);
+  await pick(true, "toggle", "Enable");
+  Object.assign(settings, { maxRounds: 10, assistModels: assist ? ["model-a"] : [], assistSessionBlock: "session" });
+  const serialize = gateway._streamOnce;
+  const wire = () => sent.at(-1).messages.map((/** @type {any} */ m) => m.content).join("\n");
+  const count = (/** @type {string} */ text) => wire().split(text).length - 1;
+  let ref = "";
+  const step = async (/** @type {string} */ question, /** @type {any[]} */ script = []) => {
+    const before = sent.length;
+    const firstEvent = events.length;
+    gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+      await serialize(...args);
+      const p = sent.at(-1);
+      if (assist) assert.ok(!p.tools && p.messages.length === 1 && p.messages[0].role === "user");
+      else assert.deepEqual(p.tools.slice(-3).map((/** @type {any} */ d) => d.function.name), ["memory_search", "memory_read", "memory_commit"]);
+      const reply = script.shift()?.();
+      const session = assist ? { fields: { session_id: "held" } } : null;
+      if (!reply || typeof reply === "string") return { content: reply || "Done.", calls: [], finishReason: "stop", session };
+      if (assist) {
+        const content = "SOLDER_MEMORY|" + JSON.stringify(reply);
+        args[1](content.slice(0, 6));
+        args[1](content.slice(6));
+        return { content, calls: [], finishReason: "stop", session };
+      }
+      const { tool, ...input } = reply;
+      return { content: "", calls: [{ id: "same", name: tool, arguments: JSON.stringify(input), extra: { signature: "opaque-test" } }], finishReason: "tool_calls" };
+    };
+    await run({ type: "send", chatId: panel.chat.id, text: question });
+    assert.deepEqual(events.slice(firstEvent).filter(e => e.type === "error"), []);
+    assert.equal(script.length, 0);
+    assert.ok(sent.length > before);
+    assert.doesNotMatch(store.text(panel.chat.id) || "", /SOLDER_MEMORY|memory_(?:search|read|commit)|opaque-test|private-finding/);
+    assert.doesNotMatch(events.filter(e => e.type === "delta").map(e => e.text).join(""), /SOLDER_MEMORY/);
+  };
+  const personal = "I prefer compact interfaces.", local = "This project uses spacious interfaces.";
+  const changed = "Use roomy spacing for interfaces.", topic = "interface-style", question = "Which interface style applies?";
+  const create = (/** @type {string} */ level, /** @type {string|undefined} */ text = undefined) => ({ tool: "memory_commit", scope: level, action: "create", topic, text });
+  const read = () => ({ tool: "memory_read", topic, scope: "project" });
+  const replace = () => ({ tool: "memory_commit", scope: "project", action: "replace", ref, text: changed });
+  const getRef = () => {
+    const row = wire().split("\n").find((/** @type {string} */ l) => l.startsWith('[{"topic":'));
+    ref = JSON.parse(row)[0].ref;
+    assert.ok(ref);
+  };
+  await step(personal, [() => create("personal")]);
+  assert.match(wire(), /Staged/);
+  await step(local, [() => create("project", local)]);
+  assert.match(wire(), /Personal saved/);
+  fresh(project);
+  await step(question);
+  assert.equal(count(personal), 1);
+  fresh();
+  await step(question);
+  assert.equal(count(local), 1);
+  assert.equal(count(personal), 0);
+  assert.doesNotMatch(store.text(panel.chat.id) || "", /spacious interfaces/);
+  await step(question);
+  assert.equal(count(local), assist ? 0 : 1);
+  assert.equal(!!sent.at(-1).session_id, assist);
+  const before = memory.read(scope).facts[0];
+  await step("Switch to roomy spacing instead.", [
+    () => {
+      assert.equal(count(local), 0);
+      return { tool: "memory_search", scope: "project", query: "interface-style" };
+    },
+    () => {
+      assert.equal(count(local), 1);
+      if (!assist) assert.equal(sent.at(-1).messages.at(-2).tool_calls[0].extra_content.signature, "opaque-test");
+      getRef();
+      return { tool: "memory_read", scope: "project", ref };
+    },
+    () => { assert.equal(count(local), 1); return replace(); },
+    () => { assert.match(wire(), /Staged/); return replace(); },
+    () => { assert.match(wire(), /Staged/); return { ...replace(), action: "retire", text: undefined }; },
+    () => { assert.match(wire(), /already staged/); },
+  ]);
+  const after = memory.read(scope).facts[0];
+  assert.equal(after.id, before.id);
+  assert.notEqual(after.rev, before.rev);
+  assert.equal(after.text, changed);
+  await step(question, [replace]);
+  assert.match(wire(), /Conflict/);
+  assert.equal(count(changed), 1);
+  assert.equal(count(local), 0);
+  await step(changed, [() => create("project", changed)]);
+  assert.match(wire(), /No change/);
+  assert.equal(memory.read(scope).facts[0].rev, after.rev);
+  await step("Drop the local layout requirement.", [read, () => {
+    getRef();
+    return { tool: "memory_commit", scope: "project", action: "retire", ref };
+  }]);
+  assert.match(wire(), /Staged/);
+  assert.equal(memory.read(scope).facts.length, 0);
+  for (const folder of [scope.folder, project]) {
+    fresh(folder);
+    await step(question);
+    assert.equal(count(personal), 1);
+    assert.equal(count(changed), 0);
+  }
+  fresh();
+  await step(question, [() => create("project", local)]);
+  assert.match(wire(), /Skipped/);
+  assert.equal(memory.read(scope).facts.length, 0, "a neutral question cannot restore a retired rule");
+  await step(local, [() => create("project", local), () => { panel.runs.get(panel.chat.id).engine.stop(); }]);
+  assert.equal(memory.read(scope).facts.length, 0, "Stop discards a pending edit");
+  fresh();
+  gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+    await serialize(...args);
+    const content = "Cut." + commitLine(sent.at(-1).messages, "Decision|interface-style|" + local);
+    args[1](content.slice(0, 8));
+    args[1](content.slice(8));
+    return { content, calls: [], finishReason: "length" };
+  };
+  await run({ type: "send", text: local, chatId: panel.chat.id });
+  assert.doesNotMatch(store.text(panel.chat.id) || "", /SOLDER_MEMORY|memory_commit/);
+  assert.equal(memory.read(scope).facts.length, 0, "cut replies cannot authorize a commit");
+});
+
+test("receipt, summary and stale source are independent from exact outbound context", async t => {
+  const { panel, memory, settings, gateway, run, sent, fresh, scope, store, events } = await memorySetup(t);
+  const file = path.join(scope.folder, "rows.txt");
+  fs.writeFileSync(file, "notes");
+  const fact = "Ledger exports use semicolons.", finding = "Ledger exports include timestamps.";
+  memory.write(scope, memory.read(scope), { next: { topic: "ledger-format", kind: "Decision", text: fact, source: null, updated: 1 } });
+  memory.write(scope, memory.read(scope), { next: { topic: "ledger-notes", kind: "Finding", text: finding, source: snapshot(scope, file, 1), updated: 2 } });
+  const send = () => run({ type: "send", text: "Check ledger exports.", chatId: panel.chat.id });
+  const count = (/** @type {string} */ value) => JSON.stringify(sent.at(-1)).split(value).length - 1;
+  const stream = gateway._streamOnce;
+  for (const assist of [false, true]) {
+    settings.assistModels = assist ? ["model-a"] : [];
+    fresh();
+    gateway.checkRoute = () => { throw new Error("cancel before transport"); };
+    const start = sent.length;
+    await send();
+    assert.equal(sent.length, start);
+    assert.equal(panel.chat.messages[0].meta.recall.matches.length, 2);
+    delete gateway.checkRoute;
+    gateway._streamOnce = async (/** @type {any[]} */ ...args) => ({ ...await stream(...args), content: fact, finishReason: "stop" });
+    await send();
+    assert.equal(count(fact), 1);
+    gateway._streamOnce = stream;
+    await send();
+    assert.equal(count(fact), 1, "a retained quote already supplied the exact text");
+    gateway._streamOnce = gateway._wholeOnce = async (/** @type {Buffer} */ body) => {
+      sent.push(JSON.parse(String(body)));
+      return { content: "Short recap.", calls: [], finishReason: "stop" };
+    };
+    const task = panel.beginRun(panel.chat);
+    await panel.executeRun(task, () => task.engine.compactNow(panel.chat));
+    assert.equal(panel.chat.compaction?.summary, "Short recap.");
+    assert.equal(count(finding), 0);
+    assert.equal(count("memory_commit"), 0);
+    gateway._streamOnce = stream;
+    await send();
+    assert.equal(count("Short recap."), 1);
+    assert.equal(count(fact), 1, "pre-cut quote and receipt no longer count");
+    assert.equal(count(finding), 1);
+  }
+  settings.assistModels = [];
+  fresh();
+  panel.toolsFor = () => ({ needsApproval: () => null, approvalStamp: () => null });
+  const host = panel.host.bind(panel);
+  panel.host = (/** @type {any} */ r) => Object.assign(host(r), {
+    runTool: async () => { fs.writeFileSync(file, "changed"); return { output: "other", summary: "Read" }; },
+    settleEdits: async () => [],
+  });
+  const start = sent.length;
+  gateway._streamOnce = async (/** @type {any[]} */ ...args) => {
+    await stream(...args);
+    return sent.length === start + 1 ? { content: "", calls: [{ id: "read", name: "read_file", arguments: '{"path":"other.txt"}' }], finishReason: "tool_calls" } :
+      { content: "Done." + commitLine(sent.at(-1).messages, "Decision|ledger-format|Ledger exports use pipes."), calls: [], finishReason: "stop" };
+  };
+  await run({ type: "send", text: "Use pipes for ledger exports.", chatId: panel.chat.id });
+  assert.equal(sent.length, start + 2);
+  assert.ok(JSON.stringify(sent.at(-2)).includes(finding));
+  assert.equal(count(finding), 0);
+  assert.equal(count(fact), 1);
+  assert.equal(memory.read(scope).facts[0].text, "Ledger exports use pipes.");
+  assert.doesNotMatch(store.text(panel.chat.id) || "", /SOLDER_MEMORY|include timestamps|semicolons/);
+  assert.equal(events.filter(e => e.type === "error").length, 2);
+});
 
 test("automatic learning and fresh recall across lanes, scope, correction and Forget", async t => {
   const { memory, panel, scope, project, ask, fresh, settings, store, ui, events } = await memorySetup(t);
@@ -1124,7 +1310,7 @@ test("automatic learning and fresh recall across lanes, scope, correction and Fo
   await ask("Check ledger exports.", "Decision|ledger-exports|Ledger exports require " + "a7Vr5YXh".repeat(6));
   assert.deepEqual(memory.read(scope).facts, []);
   const script = "Use Invoke-ActiveDirectorySlowConnectionSync from src/services/active-directory/ldap-queries.ps1 for slow connections.";
-  await ask("Implement slow connections.", "Decision|active-directory-slow-connection-ldap|" + script);
+  await ask("Use this script for slow connections.", "Decision|active-directory-slow-connection-ldap|" + script);
   assert.equal(memory.read(scope).facts[0]?.text, script);
 });
 
@@ -1261,7 +1447,11 @@ test("active maintenance needs a specific reversal and honors user edits, scope 
     assert.ok(memory.read(scope).facts.some(f => f.rev === corrected.rev), text);
   }
   fresh();
-  await ask("We no longer use commas for ledger exports.", "Remove|ledger-exports");
+  await ask("We no longer use commas for ledger exports, use pipes instead.",
+    "Decision|ledger-exports|Ledger exports use pipes.");
+  assert.equal(memory.read(scope).facts.find(f => f.id === corrected.id)?.text, "Ledger exports use pipes.");
+  fresh();
+  await ask("We no longer use pipes for ledger exports.", "Remove|ledger-exports");
   assert.equal(panel.chat.messages[0].meta.recall.change, "Project removed");
   assert.deepEqual(memory.read(scope).facts.map(f => f.topic), ["ledger-imports"]);
   await pick(false, "ledger-imports", "Forget");
@@ -1682,7 +1872,7 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   fresh(project);
   await ask("Use alternate project settings.");
   fresh();
-  await cycle(2);
+  await cycle(3); // The opted-out message above neither contributes a candidate nor advances the clock.
   assert.equal(reviews.length, 1);
   assert.equal(reviews[0].model, "model-b");
   assert.equal(reviews[0].messages.length, 1);
@@ -1712,7 +1902,7 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   await cycle(); // No second review of identical evidence.
   assert.equal(reviews.length, 1);
   panel.models = [];
-  await ask("Use tabs in ledger exports.", "Decision|ledger-format|The ledger exports always use tabs.");
+  await ask("Always use tabs for the ledger format.", "Decision|ledger-format|The ledger exports always use tabs.");
   await cycle(4);
   assert.equal(reviews.length, 1);
   panel.models = [{ id: "model-b" }];
@@ -1741,6 +1931,10 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
   assert.equal(memory.read(scope).facts[1].text, "Ledger exports use spaces.");
   gateway._wholeOnce = whole;
   await cycle();
+  const distinct = memory.read(scope);
+  assert.equal(distinct.facts.length, 2, "spaces and tabs are distinct even with a shared subject");
+  memory.write(scope, distinct, { old: distinct.facts[1], next: { ...distinct.facts[1], text: "Ledger exports use tabs." } });
+  await cycle();
   assert.equal(memory.read(scope).facts.length, 1);
   answer = "SAVE 1 ledger-format";
   await ask("Ledger exports must use commas.");
@@ -1750,7 +1944,7 @@ test("five-turn Assist review learns and corrects missed decisions, consolidates
     return whole(body);
   };
   await cycle(4);
-  assert.equal(reviews.length, 5);
+  assert.equal(reviews.length, 6);
   assert.deepEqual(memory.read(scope).facts, []); // Forget won while SAVE was in flight.
   const correctedByUser = memory.read(scope);
   correctedByUser.facts = [{ topic: "ledger-format", kind: "Decision", text: decision, pinned: true, updated: Date.now(), source: null }];
