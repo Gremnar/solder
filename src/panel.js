@@ -95,6 +95,22 @@ function attachmentKey(a) {
   return "";
 }
 
+// Translate stored outcomes for the chip only. Inspection uses the original receipt.
+const MEMORY_OUTCOMES = new Map([
+  ["Project saved", "Saved to project"], ["Personal saved", "Saved to personal memory"],
+  ["Project updated", "Updated project memory"], ["Personal updated", "Updated personal memory"],
+  ["Project removed", "Removed from project"], ["Personal removed", "Removed from personal memory"],
+]);
+
+/** @param {any} receipt */
+function memoryLabel(receipt) {
+  if (!Array.isArray(receipt?.matches)) return false;
+  const count = receipt.matches.length;
+  const change = receipt.change?.split(" · ")[0];
+  const recalled = count ? count + " recalled · " : change ? "" : "No matches · ";
+  return "Memory · " + recalled + (MEMORY_OUTCOMES.get(change) || change || String(receipt.mode).split(" (")[0]);
+}
+
 /** An attachment's chip: "app.log · 320 lines", "Pasted · 132 lines", "Terminal · npm test · exit 1 · 42 lines", "Pasted image · 1920×1080". @param {any} a */
 function attachmentLabel(a) {
   if (a.kind === "image") return imageLabel(a);
@@ -5758,7 +5774,7 @@ class SolderPanel {
       }
       if (message.role === "user") {
         flat.push({ kind: "user", key: "u" + index, text: message.meta?.typed ?? message.content, chips: message.meta?.chips || [],
-          recall: !!showMemory && Array.isArray(message.meta?.recall?.matches) && ("Memory · " + message.meta.recall.matches.length + " · " + (message.meta.recall.change?.split(" · ")[0] || String(message.meta.recall.mode).split(" (")[0])), resume: !!message.meta?.resume, turn,
+          recall: !!showMemory && memoryLabel(message.meta?.recall), resume: !!message.meta?.resume, turn,
           index, changeable: !message.meta?.resume && !(this.chat.compaction && index < this.chat.compaction.through) });
       } else if (message.role === "assistant") {
         if (message.content?.trim()) flat.push({ kind: "answer", text: message.content, incomplete: !!message.meta?.incomplete, turn });

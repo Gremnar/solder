@@ -1163,9 +1163,12 @@ test("the brain signals dispatched reads and committed changes only in the curre
   const actions = () => posted.filter(m => m.type === "memoryActivity").map(m => m.action);
   assert.equal(memory.page.brain(settings).mode, "ready");
   await ask("Use tabs for ledger exports.", "Decision|ledger-format|Ledger exports use tabs.");
+  const chip = () => panel.items().items.findLast((/** @type {any} */ item) => item.kind === "user")?.recall;
   assert.deepEqual(actions(), ["Saved"]);
+  assert.equal(chip(), "Memory · Saved to project");
   await ask("Use commas for ledger exports.", "Decision|ledger-format|Ledger exports use commas.");
   assert.deepEqual(actions(), ["Saved", "Read", "Corrected"]);
+  assert.equal(chip(), "Memory · 1 recalled · Updated project memory");
   await ask("We no longer use commas for ledger exports.", "Remove|ledger-format");
   assert.deepEqual(actions().slice(-2), ["Read", "Removed"]);
   await ask("Use tabs for ledger exports.", "Decision|ledger-format|Ledger exports use tabs.");

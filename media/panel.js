@@ -902,7 +902,7 @@
         `<div class="memory-row"><div class="field-label" id="sf-automaticMemory-label"><span>Automatic memory</span>${orgMark("automaticMemory")}${saved("automaticMemory")}</div>` +
         `<div class="segs" role="group" aria-labelledby="sf-automaticMemory-label">` +
         [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.automaticMemory === value ? " on" : ""}" data-sfield="automaticMemory" data-value="${value}" aria-pressed="${s.automaticMemory === value}">${text}</button>`).join("") + `</div>` +
-        `</div><div class="hint">Learn and recall across chats. On resumes approved levels. Off keeps your entries and approvals.</div>` +
+        `</div><div class="hint">On lets Solder learn and recall across chats. Approve project and personal memory separately. Off keeps your entries and permissions.</div>` +
         (s.memoryMissing ? `<div class="settings-notice bad">Automatic memory isn’t registered. Run <b>Developer: Reload Window</b> from the Command Palette.</div>` : "") +
         `<div id="memory-page"></div>`),
       rules: section("",
