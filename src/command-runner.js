@@ -17,6 +17,8 @@ const DEFAULT_TIMEOUT_S = 120;
 const MIN_TIMEOUT_S = 5;
 const MAX_TIMEOUT_S = 600;
 const MAX_COMMAND_CHARS = 16_000;
+const MAX_EXPLANATION_CHARS = 2_000;
+const MAX_EXPLANATION_DISPLAY = 280;
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_EXCERPT = 24_000;
 const HEAD = 8_000;
@@ -262,6 +264,22 @@ function normalizeCommand(text) {
   return String(text || "").replace(/\r\n/g, "\n").trim();
 }
 
+/**
+ * Normalize a model-supplied command explanation into bounded single-paragraph plain text,
+ * stripping control and BiDi override characters (returning "" when absent or blank).
+ * @param {any} text
+ */
+function normalizeExplanation(text) {
+  if (typeof text !== "string") return "";
+  const cleaned = text
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= MAX_EXPLANATION_DISPLAY) return cleaned;
+  return cleaned.slice(0, MAX_EXPLANATION_DISPLAY - 1).replace(/[\ud800-\udbff]$/, "").trimEnd() + "…";
+}
+
 /** Clamp requested timeout seconds to [MIN_TIMEOUT_S, MAX_TIMEOUT_S]. @param {any} value */
 function clampTimeout(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_TIMEOUT_S;
@@ -269,15 +287,18 @@ function clampTimeout(value) {
 }
 
 /**
- * Validate `run` tool arguments: `{ command: string, cwd?: string, timeout_seconds?: number }`.
+ * Validate `run` tool arguments: `{ command: string, explanation?: string, cwd?: string, timeout_seconds?: number }`.
+ * `explanation` stays optional here so legacy calls and models that omit it still work without an extra retry.
  * @param {any} args @returns {boolean}
  */
 function validCommand(args) {
   if (!args || typeof args !== "object" || Array.isArray(args)) return false;
-  if (Object.keys(args).some(k => k !== "command" && k !== "cwd" && k !== "timeout_seconds")) return false;
-  const { command, cwd, timeout_seconds: timeout } = args;
+  if (Object.keys(args).some(k => k !== "command" && k !== "explanation" && k !== "cwd" && k !== "timeout_seconds")) return false;
+  const { command, explanation, cwd, timeout_seconds: timeout } = args;
   if (typeof command !== "string" || !command.trim() || command.length > MAX_COMMAND_CHARS
     || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(command)) return false;
+  if (explanation !== undefined && (typeof explanation !== "string" || explanation.length > MAX_EXPLANATION_CHARS
+    || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(explanation))) return false;
   if (cwd !== undefined && (typeof cwd !== "string" || cwd.length > 512 || /[\x00-\x1f\x7f]/.test(cwd))) return false;
   if (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0)) return false;
   return true;
@@ -365,7 +386,7 @@ function powerShellScript(command) {
  * @param {{cwd:string, workspaceRoot?:string, binding?:string, env?:NodeJS.ProcessEnv}} context
  * @param {any} args
  * @param {(code:"invalid"|"folder"|"other", detail?:string)=>void} [reportProblem]
- * @returns {{program:string, argv:string[], cwd:string, realRoot:string, realCwd:string, command:string, key:string, stamp:string, repeatable:true,
+ * @returns {{program:string, argv:string[], cwd:string, realRoot:string, realCwd:string, command:string, explanation:string, key:string, stamp:string, repeatable:true,
  *   timeoutMs:number, timeoutSeconds:number, env:NodeJS.ProcessEnv} | null}
  */
 function commandPlan({ cwd: root, workspaceRoot = "", binding = "", env = process.env }, args, reportProblem) {
@@ -382,6 +403,7 @@ function commandPlan({ cwd: root, workspaceRoot = "", binding = "", env = proces
   if (!resolved) return refuse("folder", folderDetail);
   const { cwd: runDir, realRoot, realCwd } = resolved;
   const command = normalizeCommand(args.command);
+  const explanation = normalizeExplanation(args.explanation);
   const timeoutSeconds = clampTimeout(args.timeout_seconds);
   const program = findShell(env);
   const argv = win
@@ -396,6 +418,7 @@ function commandPlan({ cwd: root, workspaceRoot = "", binding = "", env = proces
     realRoot,
     realCwd,
     command,
+    explanation,
     key,
     stamp: key,
     repeatable: true,
@@ -583,10 +606,13 @@ module.exports = {
   resolveWorkspaceCwd,
   trustedProgram,
   normalizeCommand,
+  normalizeExplanation,
   clampTimeout,
   findShell,
   DEFAULT_TIMEOUT_S,
   MIN_TIMEOUT_S,
   MAX_TIMEOUT_S,
+  MAX_EXPLANATION_CHARS,
+  MAX_EXPLANATION_DISPLAY,
   MAX_EXCERPT,
 };

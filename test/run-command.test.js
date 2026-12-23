@@ -65,8 +65,9 @@ function fakeRunner(t) {
     });
     if (!resolved) { reportProblem?.("folder", detail); return null; }
     const command = args.command.trim();
+    const explanation = runner.normalizeExplanation(args.explanation);
     const key = JSON.stringify([context.binding, command, resolved.realCwd.toLowerCase()]);
-    return { program: "powershell.exe", argv: ["-Command", command], cwd: resolved.cwd, realRoot: resolved.realRoot, realCwd: resolved.realCwd, command, key, stamp: key, repeatable: true, timeoutMs: 120_000, timeoutSeconds: 120, env: {} };
+    return { program: "powershell.exe", argv: ["-Command", command], cwd: resolved.cwd, realRoot: resolved.realRoot, realCwd: resolved.realCwd, command, explanation, key, stamp: key, repeatable: true, timeoutMs: 120_000, timeoutSeconds: 120, env: {} };
   };
   runner.executeCommand = (/** @type {any} */ plan, /** @type {AbortSignal} */ signal) => {
     if (fake.result) {
@@ -156,10 +157,15 @@ test("Every run command can be remembered per chat and revoked with Forget indep
   assert.equal(panel.runPermissions.count(first.id), 0);
 });
 
-test("Approval cards stay in their own chat and forward Decline with optional note", async t => {
+test("Approval cards stay in their own chat, carry normalized explanation when present, and forward Decline with optional note", async t => {
   const { panel, run, other, first, second } = await fixture(t);
-  run.approvals.push({ id: "r1", name: "run", repeatable: true, command: "npm test", cwd: "a", args: {} });
-  other.approvals.push({ id: "r2", name: "run", repeatable: true, command: "npm run build", cwd: "b", args: {} });
+  run.approvals.push({ id: "r1", name: "run", repeatable: true, command: "Get-Date", cwd: "a", explanation: "Show your PC's current local date and time.\n", args: {} });
+  other.approvals.push({ id: "r2", name: "run", repeatable: true, command: "npm run build", cwd: "b", explanation: "   ", args: {} });
+  assert.equal(panel.approvalCards(first)[0].explanation, "Show your PC's current local date and time.");
+  assert.equal("explanation" in panel.approvalCards(second)[0], false, "blank explanation omitted from card payload");
+  const prepared = panel.prepareCommand(run, first, { command: "Get-Date", explanation: "Show current date." });
+  assert.equal(prepared?.explanation, "Show current date.");
+  assert.equal("explanation" in (panel.prepareCommand(run, first, { command: "Get-Date" }) || {}), false);
 
   // Wrong chat cannot answer r1 or r2.
   await panel.onMessage({ type: "decide", id: "r1", chatId: second.id, decision: "allow", remember: true });

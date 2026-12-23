@@ -49,6 +49,7 @@ exports.run = async function () {
     policy.apply(new Map([["readonly", 0]]), "");
     panel = /** @type {any} */ (new SolderPanel(/** @type {any} */ ({
       secrets: { get: async () => "" }, subscriptions, extension: vscode.extensions.getExtension("gremnar.solder"),
+      extensionUri: vscode.Uri.file(path.resolve(__dirname, "..")),
       globalStorageUri: vscode.Uri.file(path.join(dir, "gs-commands")),
     })));
     panel.refreshModels = async () => {};
@@ -77,7 +78,7 @@ exports.run = async function () {
     /** @param {() => any} condition @param {string} why */
     const wait = async (condition, why) => {
       for (let i = 0; i < 600; i++) {
-        if (condition()) return;
+        if (await condition()) return;
         await new Promise(r => setTimeout(r, 20));
       }
       throw new Error(why);
@@ -254,6 +255,301 @@ exports.run = async function () {
     assert.equal(fs.readFileSync(userSettings, "utf8"), userText, "user settings untouched");
     assert.equal(fs.readFileSync(workspaceSettings, "utf8"), workspaceText, "workspace settings untouched");
     log("PASS unset and enabled policies still ask, and the retired setting's files are never edited");
+
+    // Real Chromium webview check: normal & narrow approval card layout, Get-Date with "The model says:",
+    // batch association, untrusted plain-text escaping, absent explanation, Remember repeat, and Decline with reason.
+    policy.apply(new Map([["readonly", 0]]), "");
+    const shotDir = process.env.SOLDER_APPROVAL_SHOT_DIR || "";
+    const cssText = fs.readFileSync(path.join(__dirname, "..", "media", "panel.css"), "utf8");
+    const origHtml = panel.html.bind(panel);
+    const origReceive = panel.receiveMessage.bind(panel);
+    let readyCount = 0, probeSeq = 0;
+    const probeWaiters = new Map();
+    const probeScript = () => `
+(function() {
+  const api = window.__probeApi;
+  if (!api) return;
+  const rawCss = ${JSON.stringify(cssText)};
+  function inspectCard(width) {
+    const body = document.body;
+    const prevWidth = body.style.width;
+    if (width) body.style.width = width + "px";
+    try {
+      const card = document.querySelector("#approvals .approval[data-kind='run']");
+      if (!card) return { found: false };
+      const what = card.querySelector(".what");
+      const why = card.querySelector(".why");
+      const says = card.querySelector(".model-says");
+      const saysStrong = says ? says.querySelector("strong") : null;
+      const cmdWrap = card.querySelector(".test-command");
+      const cmdCode = card.querySelector("[data-test-command]");
+      const runBtn = card.querySelector("button[data-decide='allow']");
+      const declineBtn = card.querySelector("button[data-decide='decline']");
+      const copyBtn = card.querySelector("button[data-copy-test]");
+      const repeatBox = card.querySelector("input[data-repeat-run]");
+      const noteInput = card.querySelector("input[data-run-note]");
+      const rect = (el) => {
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width), height: Math.round(r.height) };
+      };
+      const cardR = rect(card);
+      return {
+        found: true,
+        id: card.dataset.id || "",
+        cardRect: cardR,
+        whatText: (what?.textContent || "").trim(),
+        whyText: (why?.textContent || "").trim(),
+        hasSays: !!says,
+        saysText: (says?.textContent || "").trim(),
+        saysStrongText: (saysStrong?.textContent || "").trim(),
+        saysStrongWeight: saysStrong ? getComputedStyle(saysStrong).fontWeight : "",
+        saysChildTags: says ? [...says.children].map(c => c.tagName) : [],
+        saysRect: rect(says),
+        saysScrollHeight: says ? says.scrollHeight : 0,
+        saysClientHeight: says ? says.clientHeight : 0,
+        cmdText: (cmdCode?.textContent || "").trim(),
+        cmdRect: rect(cmdCode),
+        cmdWrapRect: rect(cmdWrap),
+        runBtnRect: rect(runBtn),
+        declineBtnRect: rect(declineBtn),
+        copyBtnRect: rect(copyBtn),
+        hasRepeat: !!repeatBox,
+        hasNote: !!noteInput,
+        ariaDescribedBy: runBtn?.getAttribute("aria-describedby") || "",
+        cardOverflowX: card.scrollWidth > card.clientWidth + 2,
+      };
+    } finally {
+      body.style.width = prevWidth;
+    }
+  }
+  async function captureCardPng(width, sanitizeFrom, sanitizeTo) {
+    const card = document.querySelector("#approvals .approval[data-kind='run']");
+    if (!card) return "";
+    const clone = card.cloneNode(true);
+    clone.classList.remove("enter");
+    if (sanitizeFrom && sanitizeTo) {
+      for (const code of clone.querySelectorAll(".test-command > code")) {
+        if ((code.textContent || "").toLowerCase().includes(sanitizeFrom.toLowerCase())) code.textContent = sanitizeTo;
+      }
+    }
+    const rootStyle = getComputedStyle(document.documentElement);
+    const bodyStyle = getComputedStyle(document.body);
+    const vars = [];
+    for (let i = 0; i < rootStyle.length; i++) {
+      const name = rootStyle[i];
+      if (name.startsWith("--vscode-")) vars.push(name + ":" + rootStyle.getPropertyValue(name) + ";");
+    }
+    const bg = bodyStyle.backgroundColor || "#1e1e1e";
+    const pad = 12;
+    const vhHeight = 800;
+    const measureHost = document.createElement("div");
+    measureHost.style.cssText = "position:fixed;left:-9999px;top:0;width:" + width + "px;padding:" + pad + "px;box-sizing:border-box;background:" + bg + ";";
+    const measureClone = clone.cloneNode(true);
+    measureClone.style.maxHeight = "none";
+    measureHost.appendChild(measureClone);
+    document.body.appendChild(measureHost);
+    const height = Math.ceil(measureHost.getBoundingClientRect().height);
+    measureHost.remove();
+    const xhtml = new XMLSerializer().serializeToString(clone);
+    const safeCss = rawCss.replace(/\]\]>/g, "");
+    const docHtml = '<div xmlns="http://www.w3.org/1999/xhtml" style="margin:0;padding:' + pad + 'px;width:' + width + 'px;box-sizing:border-box;background:' + bg + ';color:var(--fg);font-family:var(--vscode-font-family);font-size:var(--vscode-font-size);">'
+      + '<style><![CDATA[:root{' + vars.join("") + '}' + safeCss + 'body,.approval{animation:none!important;transition:none!important;}.approval{margin-bottom:0!important;}]]></style>'
+      + xhtml + '</div>';
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="' + vhHeight + '">'
+      + '<foreignObject width="100%" height="100%">' + docHtml + '</foreignObject></svg>';
+    const img = new Image();
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    await img.decode();
+    const dpr = 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, vhHeight);
+    return canvas.toDataURL("image/png");
+  }
+  window.addEventListener("message", async (e) => {
+    const m = e.data;
+    if (!m || m.type !== "__cmdProbe") return;
+    const reply = (payload) => api.postMessage({ type: "__cmdProbeRes", id: m.id, ...payload });
+    try {
+      if (m.cmd === "ping") reply({ ok: true });
+      else if (m.cmd === "inspect") reply({ ok: true, info: inspectCard(m.width || 0) });
+      else if (m.cmd === "capture") reply({ ok: true, dataUrl: await captureCardPng(m.width || 560, m.sanitizeFrom || "", m.sanitizeTo || "") });
+      else if (m.cmd === "act") {
+        const card = document.querySelector("#approvals .approval[data-kind='run']");
+        if (!card) { reply({ ok: false, error: "no card" }); return; }
+        if (m.remember) {
+          const cb = card.querySelector("input[data-repeat-run]");
+          if (cb) cb.checked = true;
+        }
+        if (typeof m.note === "string") {
+          const inp = card.querySelector("input[data-run-note]");
+          if (inp) inp.value = m.note;
+        }
+        const btn = card.querySelector("button[data-decide='" + m.decision + "']");
+        if (!btn) { reply({ ok: false, error: "no button" }); return; }
+        btn.click();
+        reply({ ok: true });
+      }
+    } catch (err) {
+      reply({ ok: false, error: String(err && err.message || err) });
+    }
+  });
+})();`;
+    panel.html = (/** @type {any} */ webview, /** @type {any} */ media) => {
+      let html = origHtml(webview, media);
+      const nonce = /script-src 'nonce-([A-Za-z0-9_-]+)'/.exec(html)?.[1] || "";
+      const pre = `<script nonce="${nonce}">(function(){const r=window.acquireVsCodeApi;const a=r();window.__probeApi=a;window.acquireVsCodeApi=()=>({postMessage(m){return a.postMessage(m);},getState(){return a.getState();},setState(s){return a.setState(s);}});})();</script>`;
+      const post = `<script nonce="${nonce}">${probeScript()}</script>`;
+      html = html.replace('<script nonce="' + nonce + '" src="', pre + '<script nonce="' + nonce + '" src="');
+      html = html.replace("</body>", post + "</body>");
+      return html;
+    };
+    panel.receiveMessage = async (/** @type {any} */ view, /** @type {any} */ msg) => {
+      if (msg?.type === "__cmdProbeRes") {
+        const resolve = probeWaiters.get(msg.id);
+        if (resolve) { probeWaiters.delete(msg.id); resolve(msg); }
+        return;
+      }
+      if (msg?.type === "ready") readyCount++;
+      return origReceive(view, msg);
+    };
+    const webviewTab = vscode.window.createWebviewPanel("solder.cmdCheck", "Solder Command Card Check", vscode.ViewColumn.Active, {
+      enableScripts: true, retainContextWhenHidden: true,
+    });
+    subscriptions.push(webviewTab);
+    panel.resolveWebviewView({
+      webview: webviewTab.webview,
+      get visible() { return webviewTab.visible; },
+      onDidChangeVisibility: () => ({ dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+    });
+    await wait(() => readyCount > 0, "real panel webview did not become ready");
+    /** @param {string} cmd @param {any} [extra] */
+    const probe = (cmd, extra = {}) => new Promise((resolve, reject) => {
+      const id = ++probeSeq;
+      const timer = setTimeout(() => { probeWaiters.delete(id); reject(new Error("probe timeout: " + cmd)); }, 15000);
+      probeWaiters.set(id, (/** @type {any} */ res) => { clearTimeout(timer); resolve(res); });
+      webviewTab.webview.postMessage({ type: "__cmdProbe", id, cmd, ...extra });
+    });
+    assert.equal((await probe("ping")).ok, true);
+
+    /** @type {any[][]} */
+    let queuedCalls = [];
+    const seenToolResults = /** @type {string[]} */ ([]);
+    const webClient = { reply: async (/** @type {any} */ req) => {
+      req.beforeSend?.();
+      const last = req.messages.at(-1);
+      if (last?.role === "tool") seenToolResults.push(String(last.content || ""));
+      const next = queuedCalls.shift() || [];
+      return next.length
+        ? { content: "", finishReason: "tool_calls", calls: next }
+        : { content: "Done.", calls: [], finishReason: "stop" };
+    } };
+    panel._client = webClient;
+    panel.client = () => webClient;
+    await panel.receiveMessage(panel.view, { type: "new" });
+    panel.chat.model = "model-a";
+    panel.chat.title = "Command Explanation Check";
+    panel.chat.titleSource = "user";
+    panel.post();
+
+    /** @param {string} promptText @param {any[][]} steps */
+    const startWebTurn = async (promptText, steps) => {
+      queuedCalls = steps.map(s => [...s]);
+      panel.post();
+      const chatId = panel.chat.id;
+      const start = panel.chat.messages.length;
+      await panel.receiveMessage(panel.view, {
+        type: "send", chatId, text: promptText, composer: panel.composerVersion(panel.settings()), draftId: "web" + ++sends,
+      });
+      return { id: chatId, start };
+    };
+    /** @param {string} [expectedCmd] */
+    const waitCard = async (expectedCmd = "") => {
+      let info = null;
+      await wait(async () => {
+        const res = await probe("inspect", { width: 520 });
+        if (res.ok && res.info?.found && (!expectedCmd || res.info.cmdText === expectedCmd)) { info = res.info; return true; }
+        return false;
+      }, "waiting for webview run approval card " + expectedCmd);
+      return info;
+    };
+
+    // 1. Batch of two run calls: Get-Date (matching owner's screenshot) + second command with untrusted HTML/Markdown.
+    const batchTurn = await startWebTurn("Show the current local date and check version", [[
+      { name: "run", id: "web-1", arguments: JSON.stringify({ command: "Get-Date", explanation: "Show your PC's current local date and time." }) },
+      { name: "run", id: "web-2", arguments: JSON.stringify({ command: "Write-Output 'ok'", explanation: "Print **ok** without running <img src=x onerror=alert(1)> markup." }) },
+    ]]);
+    const normalCard = await waitCard("Get-Date");
+    assert.equal(normalCard.hasSays, true);
+    assert.equal(normalCard.saysStrongText, "The model says:");
+    assert.ok(Number(normalCard.saysStrongWeight) >= 600, "The model says: is bold");
+    assert.equal(normalCard.saysText, "The model says: Show your PC's current local date and time.");
+    assert.deepEqual(normalCard.saysChildTags, ["STRONG"]);
+    assert.equal(normalCard.cmdText, "Get-Date");
+    assert.ok(normalCard.saysRect.height > 0 && normalCard.cmdRect.height > 0 && normalCard.cmdRect.top > normalCard.saysRect.top);
+    assert.ok(normalCard.runBtnRect.height > 0 && normalCard.declineBtnRect.height > 0 && normalCard.copyBtnRect.height > 0);
+    assert.ok(normalCard.hasRepeat && normalCard.hasNote && normalCard.ariaDescribedBy.includes("ap-says-"));
+    assert.equal(normalCard.cardOverflowX, false, "normal width has no horizontal card overflow");
+
+    const narrowCard = (await probe("inspect", { width: 280 })).info;
+    assert.equal(narrowCard.found, true);
+    assert.equal(narrowCard.hasSays, true);
+    assert.equal(narrowCard.cmdText, "Get-Date");
+    assert.ok(narrowCard.saysRect.height > 0 && narrowCard.cmdRect.height > 0 && narrowCard.cmdRect.top > narrowCard.saysRect.top);
+    assert.ok(narrowCard.runBtnRect.height > 0 && narrowCard.declineBtnRect.height > 0);
+    assert.equal(narrowCard.cardOverflowX, false, "narrow width (280px) has no horizontal card overflow");
+
+    if (shotDir) {
+      fs.mkdirSync(shotDir, { recursive: true });
+      for (const [label, width] of /** @type {[string, number][]} */ ([["normal", 560], ["narrow", 280]])) {
+        const cap = await probe("capture", { width, sanitizeFrom: root, sanitizeTo: "C:\\workspace\\demo" });
+        assert.ok(cap.ok && typeof cap.dataUrl === "string" && cap.dataUrl.startsWith("data:image/png;base64,"), "screenshot " + label + ": " + JSON.stringify(cap));
+        const png = Buffer.from(cap.dataUrl.slice("data:image/png;base64,".length), "base64");
+        fs.writeFileSync(path.join(shotDir, `solder-run-approval-${label}.png`), png);
+      }
+    }
+
+    // Approve Get-Date with Remember checked -> runs and advances to card 2 in the same batch.
+    assert.equal((await probe("act", { decision: "allow", remember: true })).ok, true);
+    const secondCard = await waitCard("Write-Output 'ok'");
+    assert.equal(secondCard.hasSays, true);
+    assert.equal(secondCard.saysText, "The model says: Print **ok** without running <img src=x onerror=alert(1)> markup.");
+    assert.deepEqual(secondCard.saysChildTags, ["STRONG"], "untrusted HTML/Markdown stays plain text");
+    assert.equal(secondCard.cmdText, "Write-Output 'ok'");
+    // Decline card 2 with an optional reason.
+    assert.equal((await probe("act", { decision: "decline", note: "skip echo check" })).ok, true);
+    await wait(() => !panel.runs.has(batchTurn.id), "batch turn did not finish");
+    assert.ok(seenToolResults.some(t => t.includes("Reason: skip echo check")), "decline reason reached scripted model");
+    log("PASS real Chromium webview renders Get-Date explanation at normal & narrow widths, associates batch cards, escapes untrusted text, and forwards Remember + Decline reason");
+
+    // 2. Remembered repeat of Get-Date with a different explanation runs automatically with zero approval card.
+    const repeatTurn = await startWebTurn("Check date again", [[
+      { name: "run", id: "web-3", arguments: JSON.stringify({ command: "Get-Date", explanation: "Different wording for the same remembered command." }) },
+    ]]);
+    await wait(() => !panel.runs.has(repeatTurn.id), "remembered repeat did not finish");
+    const repeatMsg = panel.chat.messages.slice(repeatTurn.start).find((/** @type {any} */ m) => m.role === "tool" && m.meta?.name === "run");
+    assert.ok(repeatMsg && !repeatMsg.meta.failed && repeatMsg.meta.invocation?.repeat === true, "remembered repeat ran without re-prompting");
+    log("PASS remembered Get-Date repeats cleanly even with different explanation text");
+
+    // 3. Legacy command without explanation omits "The model says:" completely (no empty label or invented text).
+    const legacyTurn = await startWebTurn("Run legacy command", [[
+      { name: "run", id: "web-4", arguments: JSON.stringify({ command: "Write-Output 'legacy'" }) },
+    ]]);
+    const legacyCard = await waitCard("Write-Output 'legacy'");
+    assert.equal(legacyCard.hasSays, false, "no .model-says when explanation is absent");
+    assert.equal(legacyCard.saysText, "");
+    assert.equal(legacyCard.cmdText, "Write-Output 'legacy'");
+    assert.ok(!legacyCard.ariaDescribedBy.includes("ap-says-"));
+    assert.equal((await probe("act", { decision: "decline" })).ok, true);
+    await wait(() => !panel.runs.has(legacyTurn.id), "legacy turn did not finish");
+    log("PASS real Chromium webview omits The model says: when explanation is absent");
   } catch (error) { log("!!! " + String(error instanceof Error ? error.stack : error)); }
   finally {
     own.window.showWarningMessage = warning;

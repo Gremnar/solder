@@ -16,7 +16,7 @@
 const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { testFiles } = require("./test-runner.js");
-const { validCommand } = require("./command-runner.js");
+const { validCommand, normalizeExplanation } = require("./command-runner.js");
 const { TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
 const memoryProtocol = require("./memory-protocol.js");
@@ -145,7 +145,7 @@ function estimate(text) {
  * @typedef {{
  *   systemPrompt(chat: Chat): Promise<string>,
  *   prepareTests?(chat:Chat, args:any): {command:string, cwd:string, allowed:boolean, execute(remember:boolean, signal:AbortSignal, current:()=>boolean):Promise<ToolResult>} | null,
- *   prepareCommand?(chat:Chat, args:any, reportProblem?:(code:string, detail?:string)=>void): {command:string, cwd:string, allowed:boolean, repeatable:boolean,
+ *   prepareCommand?(chat:Chat, args:any, reportProblem?:(code:string, detail?:string)=>void): {command:string, cwd:string, explanation?:string, allowed:boolean, repeatable:boolean,
  *     execute(remember:boolean, signal:AbortSignal, current:()=>boolean, delivery?:{approved:boolean, started:()=>void}):Promise<ToolResult>} | null,
  *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
  *   isRemoved?(id: string): boolean,
@@ -1580,6 +1580,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     const repeatable = plan.repeatable !== false;
     const allowed = plan.allowed === true && repeatable;
+    const explanation = normalizeExplanation(typeof plan.explanation === "string" ? plan.explanation : args?.explanation);
     let remember = false;
     if (!allowed) {
       const id = crypto.randomUUID();
@@ -1588,6 +1589,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.approvals.set(id, resolve);
         this.pendingExecution = { id, name: "run" };
         this.emit({ type: "approval", chat: chat.id, id, name: "run", args, label, command: plan.command, cwd: plan.cwd, repeatable,
+          ...(explanation ? { explanation } : {}),
           reason: "Runs in your workspace with your account's permissions, outside Undo. Up to 24,000 characters of output are sent to the model." });
       });
       this.pendingExecution = undefined;

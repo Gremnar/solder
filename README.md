@@ -167,7 +167,7 @@ In a trusted local workspace, use a Tool chat with changes enabled. There's noth
 
 Try asking **“Reproduce the invoice bug with `python verify.py`, fix the calculation, run the check again and document the result.”**
 
-1. Review the command and working folder on the card. **Run** approves this execution. **Copy** copies the command for manual use in your terminal. **Decline** skips this command (and any remaining calls in the same reply) and passes your optional reason straight back to the model so it can adjust and continue.
+1. Review the model's plain-language explanation (when provided), the exact command, and the working folder on the card. **Run** approves this execution. **Copy** copies the command for manual use in your terminal. **Decline** skips this command (and any remaining calls in the same reply) and passes your optional reason straight back to the model so it can adjust and continue.
 2. Tick **Remember this command in this chat** on any `run` card to let exact repeats of that command in that folder run automatically in this chat until reload or **Forget**.
 3. Once you approve a command, you can switch chats even while it waits for its folder. Its output goes back to the original chat. Commands in separate working folders can run concurrently while Solder serializes overlapping edits and commands within one window.
 4. Expand a step for the command, working folder, exit status, and captured output. Solder returns up to 24,000 characters of output per command (preserving the start, first failure line, and tail on long logs). Default timeout is 120 seconds (configurable 5–600 seconds) and output capture is bounded at 2 MiB. Use your terminal for interactive sessions and long-running servers.

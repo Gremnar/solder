@@ -1035,7 +1035,7 @@ class SolderPanel {
    * Plan one workspace command for approval and execution.
    * Every command can be remembered per chat by normalized `(command, resolved cwd)`.
    * @param {any} run @param {any} chat @param {any} args @param {(code:string, detail?:string)=>void} [reportProblem]
-   * @returns {{command:string, cwd:string, allowed:boolean, repeatable:boolean,
+   * @returns {{command:string, cwd:string, explanation?:string, allowed:boolean, repeatable:boolean,
    *   execute(remember:boolean, signal:AbortSignal, current:()=>boolean, delivery?:{approved:boolean, started:()=>void}):Promise<any>} | null}
    */
   prepareCommand(run, chat, args, reportProblem) {
@@ -1070,7 +1070,7 @@ class SolderPanel {
     const expectedRoot = plan.realRoot || realPath(root);
     const expectedCwd = plan.realCwd || realPath(plan.cwd);
     const held = [...new Set([plan.cwd, expectedCwd])];
-    return { command: plan.command, cwd: plan.cwd, allowed, repeatable: true,
+    return { command: plan.command, cwd: plan.cwd, ...(plan.explanation ? { explanation: plan.explanation } : {}), allowed, repeatable: true,
       execute: (remember, signal, current, delivery) => {
         const confirmed = !allowed && delivery?.approved === true && this.chat?.id === run.id;
         const grantVersion = run.commandGrantVersion;
@@ -5542,7 +5542,8 @@ class SolderPanel {
     const run = this.runs.get(chat.id);
     return (run ? run.approvals : []).map((/** @type {any} */ a) => ({ id: a.id, chatId: chat.id, name: String(a.name || ""), label: a.label, reason: a.reason, content: a.name === "write_file" ? String(a.args.content || "").slice(0, 2000) : "",
       ...(a.name === "run_tests" ? { command: a.command, cwd: a.cwd } : {}),
-      ...(a.name === "run" ? { command: String(a.command || ""), cwd: String(a.cwd || ""), repeatable: true } : {}),
+      ...(a.name === "run" ? { command: String(a.command || ""), cwd: String(a.cwd || ""), repeatable: true,
+        ...(commandRunner.normalizeExplanation(a.explanation) ? { explanation: commandRunner.normalizeExplanation(a.explanation) } : {}) } : {}),
       ...(a.name === "edit_file" ? { removed: String(a.args.old_text ?? "").slice(0, 1200), added: String(a.args.new_text ?? "").slice(0, 1200),
         cut: String(a.args.old_text ?? "").length > 1200 || String(a.args.new_text ?? "").length > 1200 } : {}),
       diff: a.name === "edit_file" || a.name === "write_file" }));

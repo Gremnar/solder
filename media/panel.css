@@ -719,6 +719,8 @@ button.chip:active { transform: scale(0.95); }
 .approval .what { display: flex; align-items: center; gap: 7px; font-weight: 600; word-break: break-all; }
 .approval .what svg { flex: none; width: 15px; height: 15px; color: var(--warn); }
 .approval .why { color: var(--muted); margin: 3px 0 8px; line-height: 1.45; }
+.approval .model-says { margin: 0 0 8px; line-height: 1.4; color: var(--fg); overflow-wrap: anywhere; max-height: 5.8em; overflow-y: auto; }
+.approval .model-says strong { font-weight: 600; }
 .approval pre { max-height: 140px; }
 .test-command { display: grid; gap: 3px; min-width: 0; max-height: 30vh; overflow: auto; }
 .approval:has(.test-command) { max-height: 52vh; overflow: auto; }
@@ -754,6 +756,7 @@ button.chip:active { transform: scale(0.95); }
 .approval[data-kind="run"] .why, .approval[data-kind="run"] .test-repeat { line-height: 1.35; }
 @media (max-width: 330px) {
   .approval[data-kind="run"] { padding: 8px; }
+  .approval[data-kind="run"] .model-says { margin-bottom: 6px; line-height: 1.35; }
   .approval[data-kind="run"] .buttons button { padding-inline: 7px; }
   .approval[data-kind="run"] .test-repeat { margin: 7px 0; }
 }

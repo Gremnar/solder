@@ -431,23 +431,28 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     }
   }
 
-  // A general command card: working folder, scrollable command block, Remember checkbox, optional Decline reason,
-  // Copy button, and HTML escaping.
+  // A general command card: working folder, optional model explanation (plain text, omitted when absent),
+  // scrollable command block, Remember checkbox, optional Decline reason, Copy button, and HTML escaping.
   onMessage({ data: baseState({ runGrants: 2, approvals: [
     { id: "r1", name: "run", label: "Run · npm test", command: "& 'C:\\Program Files\\nodejs\\npm.cmd' test <x>", reason: "Ask", cwd: "pkg & tools", chatId: "c1", repeatable: true },
-    { id: "r2", name: "run", label: "Run · python tool.py", command: "python tool.py", reason: "Ask", cwd: "pkg", chatId: "c1", repeatable: true }] }) });
+    { id: "r2", name: "run", label: "Run Get-Date", command: "Get-Date", explanation: "Show your PC's **local** date & <script>alert(1)</script>.", reason: "Ask", cwd: "pkg", chatId: "c1", repeatable: true },
+    { id: "r3", name: "run", label: "Run blank", command: "echo hi", explanation: "   \n\t ", reason: "Ask", cwd: "pkg", chatId: "c1", repeatable: true }] }) });
   const runBox = elements.get("approvals").innerHTML;
   assert.match(runBox, /2 commands allowed in this chat/);
   assert.match(runBox, /data-forget-runs="c1"/);
-  assert.doesNotMatch(runBox, /data-forget-tests|data-repeat-test|<x>/);
-  assert.equal(runBox.match(/data-repeat-run>/g)?.length, 2, "every run card offers Remember");
+  assert.doesNotMatch(runBox, /data-forget-tests|data-repeat-test|<x>|<script>/);
+  assert.equal(runBox.match(/data-repeat-run>/g)?.length, 3, "every run card offers Remember");
   assert.match(runBox, /data-repeat-run>Remember this command in this chat/);
-  assert.equal(runBox.match(/data-run-note/g)?.length, 2, "every run card offers an optional decline reason input");
+  assert.equal(runBox.match(/data-run-note/g)?.length, 3, "every run card offers an optional decline reason input");
   assert.match(runBox, /<pre class="run-cmd"><code dir="ltr" data-test-command>.*npm\.cmd' test &lt;x&gt;/);
   assert.match(runBox, /pkg &amp; tools/);
   assert.match(runBox, /aria-describedby="ap-what-r1 ap-why-r1 ap-test-r1">Run</);
-  assert.equal(runBox.match(/data-kind="run"/g)?.length, 2);
-  assert.equal(runBox.match(/data-copy-test/g)?.length, 2);
+  assert.match(runBox, /aria-describedby="ap-what-r2 ap-why-r2 ap-says-r2 ap-test-r2">Run</);
+  assert.equal(runBox.match(/class="model-says"/g)?.length, 1, "only non-empty explanation renders The model says");
+  assert.match(runBox, /<div class="model-says" id="ap-says-r2"><strong>The model says:<\/strong> Show your PC's \*\*local\*\* date &amp; &lt;script&gt;alert\(1\)&lt;\/script&gt;\.<\/div>/);
+  assert.doesNotMatch(runBox, /ap-says-r1|ap-says-r3/);
+  assert.equal(runBox.match(/data-kind="run"/g)?.length, 3);
+  assert.equal(runBox.match(/data-copy-test/g)?.length, 3);
   /** @param {any} dataset @param {string} selector @param {any} card */
   const click = (dataset, selector, card) => {
     const target = /** @type {any} */ (makeEl());

@@ -105,10 +105,27 @@ test("run tool schema and system guidance are concise and PowerShell-aware witho
     const fn = RUN.tool(tests).function;
     assert.ok(fn.description.length < 400);
     assert.equal(fn.parameters.additionalProperties, false);
-    assert.deepEqual(fn.parameters.required, ["command"]);
-    assert.deepEqual(Object.keys(fn.parameters.properties), ["command", "cwd", "timeout_seconds"]);
+    assert.deepEqual(fn.parameters.required, ["command", "explanation"]);
+    assert.deepEqual(Object.keys(fn.parameters.properties), ["command", "explanation", "cwd", "timeout_seconds"]);
+    assert.match(fn.parameters.properties.explanation.description, /plain-language.*material changes or external effects/i);
   }
   assert.equal(runSystem("A prompt from another version", true), "");
+});
+
+test("Each run call in a batch carries its own explanation to its approval card, and legacy calls omit it cleanly", async () => {
+  const first = { name: "run", arguments: JSON.stringify({ command: "Get-Date", explanation: "Show your PC's current local date and time." }), id: "c1" };
+  const second = { name: "run", arguments: JSON.stringify({ command: "npm test", explanation: "Run the workspace unit test suite." }), id: "c2" };
+  const legacy = { name: "run", arguments: JSON.stringify({ command: "git status" }), id: "c3" };
+  const f = fixture({ calls: [[first, second, legacy], []], answer: { decision: "allow" } });
+  await f.engine.ask(f.chat, "Check date, tests, and status");
+  const cards = f.cards();
+  assert.equal(cards.length, 3);
+  assert.equal(cards[0].command, "Get-Date");
+  assert.equal(cards[0].explanation, "Show your PC's current local date and time.");
+  assert.equal(cards[1].command, "npm test");
+  assert.equal(cards[1].explanation, "Run the workspace unit test suite.");
+  assert.equal(cards[2].command, "git status");
+  assert.equal("explanation" in cards[2], false, "absent explanation is not invented");
 });
 
 test("run batches sequentially with native tools ([edit_file, run]) and skips tail calls after a decline", async () => {

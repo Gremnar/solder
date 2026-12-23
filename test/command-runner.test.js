@@ -11,8 +11,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const {
-  validCommand, commandPlan, executeCommand, resolveWorkspaceCwd, trustedProgram,
-  DEFAULT_TIMEOUT_S, MIN_TIMEOUT_S, MAX_TIMEOUT_S, MAX_EXCERPT,
+  validCommand, commandPlan, executeCommand, resolveWorkspaceCwd, trustedProgram, normalizeExplanation,
+  DEFAULT_TIMEOUT_S, MIN_TIMEOUT_S, MAX_TIMEOUT_S, MAX_EXPLANATION_CHARS, MAX_EXPLANATION_DISPLAY, MAX_EXCERPT,
 } = require("../src/command-runner.js");
 
 const win = process.platform === "win32";
@@ -34,19 +34,30 @@ function fixture(t, files = {}) {
   return { top, root, outside };
 }
 
-test("validCommand validates command, optional cwd, and optional timeout_seconds", () => {
+test("validCommand validates command, optional explanation, cwd, and timeout_seconds", () => {
   assert.equal(validCommand({ command: "npm test" }), true);
+  assert.equal(validCommand({ command: "Get-Date", explanation: "Show your PC's current local date and time." }), true);
+  assert.equal(validCommand({ command: "Get-Date", explanation: "" }), true);
+  assert.equal(validCommand({ command: "Get-Date", explanation: "Line one\nLine two\twith spaces" }), true);
   assert.equal(validCommand({ command: "echo hi | findstr hi", cwd: "sub", timeout_seconds: 30 }), true);
   assert.equal(validCommand({ command: "Write-Output 'line1'\nWrite-Output 'line2'" }), true);
   for (const bad of [
     null, [], {}, { command: "" }, { command: "   " }, { command: 42 },
     { command: "echo hi", extra: true }, { command: "echo hi", cwd: 123 },
+    { command: "echo hi", explanation: 123 }, { command: "echo hi", explanation: null },
+    { command: "echo hi", explanation: "a\x00b" }, { command: "echo hi", explanation: "x".repeat(MAX_EXPLANATION_CHARS + 1) },
     { command: "echo hi", timeout_seconds: 0 }, { command: "echo hi", timeout_seconds: -5 },
     { command: "echo hi", timeout_seconds: "30" }, { command: "a\x00b" },
     { program: "npm", args: ["test"] },
   ]) {
     assert.equal(validCommand(bad), false, JSON.stringify(bad));
   }
+  assert.equal(normalizeExplanation("  Show   your PC's\n\tcurrent\u202e local date and time.  "), "Show your PC's current local date and time.");
+  assert.equal(normalizeExplanation("   \n\t\u202e  "), "");
+  assert.equal(normalizeExplanation(undefined), "");
+  const capped = normalizeExplanation("a".repeat(MAX_EXPLANATION_DISPLAY + 40));
+  assert.equal(capped.length, MAX_EXPLANATION_DISPLAY);
+  assert.ok(capped.endsWith("…"));
 });
 
 test("commandPlan resolves cwd inside workspace, rejects escapes, clamps timeout, and normalizes remember keys", t => {
@@ -54,16 +65,18 @@ test("commandPlan resolves cwd inside workspace, rejects escapes, clamps timeout
   const link = path.join(root, "escape");
   fs.symlinkSync(outside, link, win ? "junction" : "dir");
 
-  const base = commandPlan({ cwd: root, binding: "chat-1" }, { command: "  echo hi  " });
+  const base = commandPlan({ cwd: root, binding: "chat-1" }, { command: "  echo hi  ", explanation: "Print a short greeting.\n" });
   assert.ok(base);
   assert.equal(base.command, "echo hi");
+  assert.equal(base.explanation, "Print a short greeting.");
   assert.equal(base.cwd, root);
   assert.equal(base.repeatable, true);
   assert.equal(base.timeoutSeconds, DEFAULT_TIMEOUT_S);
 
   const same = commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi\r\n" });
   assert.ok(same);
-  assert.equal(same.key, base.key);
+  assert.equal(same.explanation, "");
+  assert.equal(same.key, base.key, "remember key ignores explanation wording or absence");
   assert.equal(same.stamp, base.stamp);
 
   const sub = commandPlan({ cwd: root, binding: "chat-1" }, { command: "echo hi", cwd: "sub", timeout_seconds: 2 });

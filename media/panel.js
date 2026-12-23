@@ -1678,13 +1678,17 @@
   function approvalHtml(a) {
     const id = escape(a.id);
     const command = a.name === "run" ? "run" : a.command ? "tests" : "";
+    const explanation = command === "run" && typeof a.explanation === "string"
+      ? a.explanation.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim()
+      : "";
     const repeat = command === "tests"
       ? `<label class="test-repeat"><input type="checkbox" data-repeat-test>Allow this command again in this chat until reload. Test changes require approval again. Imported code may change.</label>`
       : command === "run"
         ? `<label class="test-repeat"><input type="checkbox" data-repeat-run>Remember this command in this chat</label>` : "";
-    const described = `ap-what-${id} ap-why-${id}` + (command ? ` ap-test-${id}` : "");
+    const described = `ap-what-${id} ap-why-${id}` + (explanation ? ` ap-says-${id}` : "") + (command ? ` ap-test-${id}` : "");
     return `<div class="approval" data-id="${id}" data-chat="${escape(a.chatId || state.chat.id)}"${command ? ` data-kind="${command}"` : ""} data-enter="a:${id}" role="region" aria-label="${command === "run" ? "Approval needed to run a command" : "Approval needed"}">` +
       `<div class="what" id="ap-what-${id}">${ICONS.shield}<span>${escape(a.label)}</span></div><div class="why" id="ap-why-${id}">${escape(a.reason)}</div>` +
+      (explanation ? `<div class="model-says" id="ap-says-${id}"><strong>The model says:</strong> ${escape(explanation)}</div>` : "") +
       (a.content ? `<pre><code>${escape(a.content)}</code></pre>` : "") +
       (a.removed !== undefined ? `<pre class="change" aria-label="The text taken out, then the text put in"><code>${changeLines(a.removed, a.added)}${a.cut ? `\n<span class="grey">… (the start of each: Show diff has all of it)</span>` : ""}</code></pre>` : "") +
       (command === "run"

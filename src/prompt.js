@@ -249,8 +249,9 @@ const RUN = {
     name: "run",
     description: "Run a shell command in the workspace (PowerShell on Windows: use `;` only for independent statements; for dependent steps, guard with `if ($?) { ... }` or use separate calls so a failure is not masked) with user approval. "
       + `Use for builds, tests, linters, scripts, and CLI tools${tests ? " (use run_tests when running supported Node.js test files)" : ""}. Avoid interactive prompts or indefinite servers.`,
-    parameters: { type: "object", additionalProperties: false, required: ["command"], properties: {
+    parameters: { type: "object", additionalProperties: false, required: ["command", "explanation"], properties: {
       command: { type: "string", description: "Command to execute." },
+      explanation: { type: "string", description: "One short, concrete plain-language sentence saying what this command will actually do, including material changes or external effects when relevant." },
       cwd: { type: "string", description: "Subdirectory relative to the chat's working folder (defaults to the chat's working folder)." },
       timeout_seconds: { type: "number", description: "Optional timeout in seconds (5–600, default 120)." },
     } },
@@ -258,9 +259,9 @@ const RUN = {
   instruction: "prefer your built-in file, search, edit, diagnostics, and Git tools when they fit, and use run for builds, tests, linters, scripts, and other workspace commands. Verify fixes with targeted checks, avoid interactive or indefinite processes, and report failed, skipped, or unrun checks accurately.",
   withTests: "prefer your built-in file, search, edit, diagnostics, and Git tools when they fit, and use run (or run_tests for supported Node.js tests) for builds, tests, linters, scripts, and other workspace commands. Verify fixes with targeted checks, avoid interactive or indefinite processes, and report failed, skipped, or unrun checks accurately.",
   unavailable: "The command did not run because command execution is unavailable in this chat. Continue with your other tools or share the command for the user to run manually.",
-  invalid: "The command did not run. Pass a non-empty command string, optional cwd inside the workspace, and optional timeout_seconds (5–600).",
+  invalid: "The command did not run. Pass a non-empty command string, a short plain-language explanation, optional cwd inside the workspace, and optional timeout_seconds (5–600).",
   problems: {
-    invalid: { summary: "Invalid command request", output: "The command did not run. Pass a non-empty command string, optional cwd inside the workspace, and optional timeout_seconds (5–600)." },
+    invalid: { summary: "Invalid command request", output: "The command did not run. Pass a non-empty command string, a short plain-language explanation, optional cwd inside the workspace, and optional timeout_seconds (5–600)." },
     folder: { summary: "Command folder unavailable", output: "The command did not run because cwd does not exist or resolves outside the workspace. Use an existing directory inside the workspace." },
     other: { summary: "Command unavailable", output: "The command did not run. Check the command and working directory or share the command with the user." },
   },

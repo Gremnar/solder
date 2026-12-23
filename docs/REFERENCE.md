@@ -60,7 +60,7 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 | `remove_item` | Deletes a file or folder (always asks for approval first; keeps a backup for Undo). |
 | `problems` | Reads VS Code diagnostics (errors and warnings) for the workspace or one path. |
 | `run_tests` | Optional. Request one to eight saved Node.js test files with relative paths. Use the chat scratch folder with `scratch: true`. |
-| `run` | Offered in eligible chats. Runs a workspace command (`command`, optional `cwd`, optional `timeout_seconds` 5–600, default 120) via PowerShell on Windows, with approval and optional per-chat Remember. Can batch sequentially with native tools. |
+| `run` | Offered in eligible chats. Runs a workspace command (`command`, `explanation`, optional `cwd`, optional `timeout_seconds` 5–600, default 120) via PowerShell on Windows, with approval (showing the model's plain-language explanation alongside the exact command) and optional per-chat Remember. Can batch sequentially with native tools. |
 
 - **Project commands.** No setting is needed. In a trusted local workspace, a writable Tool chat can request workspace commands unless policy turns commands off (`AllowRun=0` or `AllowTestRuns=0`). Read-only mode keeps them off. Each new command asks first on a card with **Run**, **Remember this command in this chat**, **Decline** (with an optional reason sent back to the model without banning further commands), and **Copy**. Use **Forget** to clear remembered commands in that chat. Code runs with your permissions and environment, outside Undo. Output (up to 24,000 characters) reaches the model. See the [guide](../README.md#run-project-commands).
 
