@@ -527,8 +527,12 @@
     for (const item of flatItems(now.chat.items)) {
       if (item.kind !== "step" || item.pending) continue;
       const old = before.get(item.id);
-      if (!old || old.pending) announce((item.failed ? "Failed: " : "") + (item.summary || item.label));
-      else if (item.undone && !old.undone) announce("Undone: " + (item.summary || item.label));
+      if (!old || old.pending) {
+        if (item.name === "run" && item.runStatus) {
+          const what = item.explanation || item.label;
+          announce(what ? `${item.runStatus}: ${what}` : item.runStatus);
+        } else announce((item.failed ? "Failed: " : "") + (item.summary || item.label));
+      } else if (item.undone && !old.undone) announce("Undone: " + (item.summary || item.label));
     }
     // a whole chat that shifted at once (a summary) isn't read out again
     const fresh = flatItems(now.chat.items).filter((/** @type {any} */ i) => i.kind === "answer" && !answers.has(i.text));
@@ -1472,7 +1476,8 @@
       : "";
     const hasServerHidden = typeof state.chat.itemsHidden === "number";
     const serverHidden = hasServerHidden ? Math.max(0, state.chat.itemsHidden) : 0;
-    const coreSig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${serverHidden}|${busy ? 1 : 0}|${finishing ? 1 : 0}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${pendingKey}|${welcomeKey}|${transcriptExtra}`;
+    const waitingApproval = (state.approvals?.length || 0) > 0;
+    const coreSig = `${state.chat.id}|${transcriptVer}|${state.chat.itemsKey ?? items.length}|${serverHidden}|${busy ? 1 : 0}|${finishing ? 1 : 0}|${waitingApproval ? 1 : 0}|${busy ? reveal.shown.length : 0}|${busy ? failFlash.active : ""}|${steersKey}|${pendingKey}|${welcomeKey}|${transcriptExtra}`;
     const statusText = busy && !finishing ? formatLiveStatus(state) : "";
     const sig = `${coreSig}|${statusText}|${busy ? state.statusUntil || 0 : 0}`;
     if (items === lastTranscriptItems && sig === transcriptCache) return;
@@ -1540,7 +1545,7 @@
         const showAfter = !!statusText || (!reveal.buffer && quietSec >= 2);
         parts.push(`<div class="status after-live${showAfter ? "" : " waiting"}" id="after-live"><span class="spinner"></span><span class="what">${escape(statusText || quietLabel(quietSec))}</span><span class="clock">${clockText}</span></div>`);
       }
-      else if (!finishing && !(pending && !pending.queued && !statusText) && (!stepRunning || statusText)) {
+      else if (!finishing && !(pending && !pending.queued && !statusText) && (!waitingApproval || statusText) && (!stepRunning || statusText)) {
         // own top-level node so 400 ms drafting ticks never rebuild the trailing steps list
         parts.push(`<div class="status" id="status" data-enter="s:status"><span class="spinner"></span><span class="what">${escape(statusText || "Working…")}</span><span class="clock">${clockText}</span></div>`);
       }
@@ -1614,8 +1619,17 @@
     const key = state.chat.id + ":" + item.id;
     const open = openTurns.has(key);
     const time = item.worked >= 1000 ? `Worked for ${workedFor(item.worked)}` : "";
-    const facts = [`${item.steps} step${item.steps === 1 ? "" : "s"}`, item.changes ? `${item.changes} change${item.changes === 1 ? "" : "s"}` : "",
-      item.failed ? `${item.failed} failed` : "", time].filter(Boolean).join(" · ");
+    const countOf = (/** @type {number} */ n, /** @type {string} */ label) =>
+      !n ? "" : item.steps === 1 && n === 1 ? label : `${n} ${label}`;
+    const facts = [
+      `${item.steps} step${item.steps === 1 ? "" : "s"}`,
+      item.changes ? `${item.changes} change${item.changes === 1 ? "" : "s"}` : "",
+      item.failed ? `${item.failed} failed` : "",
+      countOf(item.stopped, "stopped"),
+      countOf(item.declined, "declined"),
+      countOf(item.notRun, "not run"),
+      time,
+    ].filter(Boolean).join(" · ");
     let inner = "";
     if (open) {
       /** @type {string[]} */
@@ -1629,7 +1643,7 @@
       flush();
     }
     return `<div class="turn-fold${open ? " open" : ""}"><div class="fold-row">` +
-      `<button class="fold-head" data-turn="${escape(item.id)}" aria-expanded="${open}">${ICONS.more}<span>${escape(facts)}</span></button>` +
+      `<button class="fold-head" data-turn="${escape(item.id)}" aria-expanded="${open}" title="${escape(facts)}">${ICONS.more}<span>${escape(facts)}</span></button>` +
       (item.reviewAll ? `<button class="fold-undo" data-review-task="${item.reviewAll.at}" title="See everything this turn changed: one diff a file, from before the turn to now">${ICONS.review}Review${item.changes > 1 ? " all" : ""}</button>` : "") +
       (item.undoAll ? `<button class="fold-undo" data-undo-task="${item.undoAll.at}" title="Put back every file this turn changed">${ICONS.undo}Undo all ${item.undoAll.count}</button>` : "") +
       `</div>${open ? `<div class="fold-body">${inner}</div>` : ""}</div>`;
@@ -1740,6 +1754,43 @@
 
   /** @param {any} item */
   function step(item) {
+    const hasOut = !!(item.hasOutput || item.output);
+    const outText = item.output ?? stepOutputs.get(item.id);
+    const shown = open.has(item.id) && hasOut;
+    const body = shown ? `<pre class="out${outText === undefined ? " loading" : ""}" data-enter="o:${escape(item.id)}"><code>${outText === undefined ? "Loading…" : escape(outText)}</code></pre>` : "";
+    const steered = item.steer ? `<div class="steered" data-enter="t:${escape(item.id)}"><span class="who">You, with this step</span>${escape(item.steer)}</div>` : "";
+    if (item.name === "run") {
+      const outcome = item.pending ? "" : (item.runOutcome || (item.failed ? "failed" : "ok"));
+      const neutral = outcome === "stopped" || outcome === "declined" || outcome === "skipped";
+      const cls = item.pending
+        ? (item.running ? "running" : item.runState === "approval" ? "waiting run-approval" : "waiting")
+        : neutral ? "neutral" : item.failed ? "failed" : "ok";
+      const mark = item.pending ? ""
+        : item.undone ? ICONS.undo
+        : outcome === "stopped" ? ICONS.pause
+        : neutral ? ICONS.cross
+        : item.failed ? ICONS.cross : ICONS.check;
+      const explanation = typeof item.explanation === "string" ? item.explanation.trim() : "";
+      const primary = explanation || item.label;
+      const statusText = item.runStatus || (item.pending ? (item.running ? "Running" : "Waiting") : (item.failed ? "Failed" : "Done"));
+      const time = item.running && item.since
+        ? `<span class="time" data-since="${item.since}" data-zero="1">${elapsed(Date.now() - item.since, true)}</span>`
+        : !item.pending && typeof item.ms === "number" && item.ms >= 0
+          ? `<span class="time" title="Command run time">${runDuration(item.ms)}</span>`
+          : "";
+      const cmdHint = explanation && item.commandPreview
+        ? `<span class="step-cmd" dir="ltr">${escape(item.commandPreview)}</span>`
+        : "";
+      const meta = `<span class="step-meta"><span class="step-state">${escape(statusText)}</span>${time}${cmdHint}</span>`;
+      const tip = explanation && item.commandPreview ? `${primary}\n${item.commandPreview}` : primary;
+      const settled = item.pending ? "" : ` data-enter="d:${escape(item.id)}${item.failed ? ":failed" : ""}${item.undone ? ":undone" : ""}"`;
+      const stateAttr = item.pending ? (item.runState || (item.running ? "running" : "waiting")) : outcome;
+      const inner = `<span class="mark">${mark}</span><span class="sr-only">${escape(statusText)}: </span>` +
+        `<span class="step-body"><span class="label" title="${escape(tip)}">${escape(primary)}</span>${meta}</span>${hasOut ? ICONS.more : ""}`;
+      const toggle = hasOut ? `<button class="step-toggle" data-step="${escape(item.id)}" aria-expanded="${shown}">${inner}</button>` : `<span class="step-toggle">${inner}</span>`;
+      return `<div class="step ${cls} run-step${item.undone ? " undone" : ""}${shown ? " open" : ""}" data-run-state="${escape(stateAttr)}" data-enter="i:${escape(item.id)}"><div class="step-head"${settled}>` +
+        `${toggle}</div>${body}${steered}</div>`;
+    }
     const cls = item.pending ? (item.running ? "running" : "waiting") : item.failed ? "failed" : "ok";
     const mark = item.pending ? "" : item.undone ? ICONS.undo : item.failed ? ICONS.cross : ICONS.check;
     const acts = item.change && !item.pending
@@ -1747,13 +1798,8 @@
         `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" data-index="${item.at}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
         `${item.undone ? "" : `<button data-undo="${escape(item.id)}" data-index="${item.at}" aria-label="Undo: ${escape(item.summary || item.label)}">Undo</button>`}</span>` : "";
     const label = item.pending ? item.label : (item.summary || item.label) + (item.undone ? " · undone" : "");
-    const hasOut = !!(item.hasOutput || item.output);
-    const outText = item.output ?? stepOutputs.get(item.id);
-    const shown = open.has(item.id) && hasOut;
-    const body = shown ? `<pre class="out${outText === undefined ? " loading" : ""}" data-enter="o:${escape(item.id)}"><code>${outText === undefined ? "Loading…" : escape(outText)}</code></pre>` : "";
     const time = item.running && item.since ? `<span class="time" data-since="${item.since}">${elapsed(Date.now() - item.since)}</span>`
       : !item.pending && item.ms >= 1000 ? `<span class="time" title="How long this step took">${duration(item.ms)}</span>` : "";
-    const steered = item.steer ? `<div class="steered" data-enter="t:${escape(item.id)}"><span class="who">You, with this step</span>${escape(item.steer)}</div>` : "";
     // the head's key changes as the step finishes (or is undone), so its mark pops and draws once
     const settled = item.pending ? "" : ` data-enter="d:${escape(item.id)}${item.failed ? ":failed" : ""}${item.undone ? ":undone" : ""}"`;
     // only the label part toggles the output (a button, when there's output); Review and Undo sit beside it
@@ -2072,14 +2118,23 @@
   }
 
   function duration(ms) {
-    const s = ms / 1000;
-    return s < 10 ? s.toFixed(1) + "s" : s < 60 ? Math.round(s) + "s" : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+    const safe = Math.max(0, Number(ms) || 0);
+    const s = safe / 1000;
+    if (s < 10) return s.toFixed(1) + "s";
+    const total = Math.round(s);
+    return total < 60 ? total + "s" : `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
   }
 
-  /** A running step's clock, from the first second: "3s", "1:05". @param {number} ms */
-  function elapsed(ms) {
-    const s = Math.floor(ms / 1000);
-    return s < 1 ? "" : s < 60 ? s + "s" : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  /** A finished `run` step's execution time (shows sub-second runs too, e.g. "<0.1s", "0.4s", "12s", "1:05"). @param {number} ms */
+  function runDuration(ms) {
+    const safe = Math.max(0, Number(ms) || 0);
+    return safe < 100 ? "<0.1s" : duration(safe);
+  }
+
+  /** A running step's clock: "3s", "1:05" (starts at "0s" immediately when `showZero` is true). @param {number} ms @param {boolean} [showZero] */
+  function elapsed(ms, showZero = false) {
+    const s = Math.floor(Math.max(0, Number(ms) || 0) / 1000);
+    return s < 1 ? (showZero ? "0s" : "") : s < 60 ? s + "s" : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   }
 
   /** @param {string} file */
@@ -2901,7 +2956,8 @@
     if (!state?.busy) return;
     const finishing = !!state.finishing || !!reveal.pending?.finishing || reveal.pending?.busy === false;
     for (const time of document.querySelectorAll(".step .time[data-since]")) {
-      setTextIfChanged(time, elapsed(Date.now() - Number(/** @type {HTMLElement} */ (time).dataset.since)));
+      const el = /** @type {HTMLElement} */ (time);
+      setTextIfChanged(el, elapsed(Date.now() - Number(el.dataset.since), el.dataset.zero === "1"));
     }
     if (finishing) return;
     const countingDown = !!(state.status && Number(state.statusUntil) > 0);
@@ -3038,6 +3094,7 @@
   /** Whether a step item represents an actual tool failure (not declined, Not run, or stopped). @param {any} item */
   function isRealStepFailure(item) {
     if (!item || item.kind !== "step" || !item.failed || item.pending) return false;
+    if (item.runOutcome === "declined" || item.runOutcome === "stopped" || item.runOutcome === "skipped") return false;
     const summary = String(item.summary || "");
     return !/^(Declined|Not run|Command declined|Tests declined)\b/.test(summary)
       && !/ · (?:stopped|Command declined|Tests declined)$/.test(summary);
@@ -3887,7 +3944,7 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, formatClock, modelMenuHtml, footerHtml, itemHtml, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
+  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, formatClock, duration, runDuration, elapsed, modelMenuHtml, footerHtml, itemHtml, foldHtml, step, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
     tableToTsv, failedStepLabel, isRealStepFailure, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

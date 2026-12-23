@@ -308,3 +308,58 @@ test("Steering while a run approval card is open skips remaining edits and runs 
   assert.ok(steps[2].content.startsWith(RUN.skippedAfterSteer));
   assert.match(steps[2].content, /Stop and check README first/);
 });
+
+test("Command elapsed ms excludes approval and folder-lock waits, carries callId/since/repeat, and omits ms when never started", async () => {
+  const sleep = (/** @type {number} */ ms) => new Promise(r => setTimeout(r, ms));
+  let startedAt = 0;
+  const f = fixture({
+    calls: [[{ name: "run", arguments: JSON.stringify({ command: "echo ok", explanation: "Verify timing." }), id: "call-1" }], []],
+    noAnswer: true,
+    asked: (_s, engine, e) => {
+      assert.equal(e.callId, "call-1");
+      setTimeout(() => engine.decide(e.id, { decision: "allow" }), 120);
+    },
+    wait: async () => {
+      await sleep(120);
+      return ok();
+    },
+  });
+  // Override prepareCommand to simulate a 120ms folder wait before delivery.started() and a 50ms actual run.
+  f.engine.host.prepareCommand = (_c, a) => ({
+    cwd: "fixture", command: a.command, allowed: false, repeatable: true,
+    execute: async (_remember, _signal, _current, delivery) => {
+      await sleep(120);
+      delivery?.started();
+      startedAt = Date.now();
+      await sleep(50);
+      return ok();
+    },
+  });
+  const totalStart = Date.now();
+  await f.engine.ask(f.chat, "Timed run");
+  const totalElapsed = Date.now() - totalStart;
+  const runEv = f.events.find(e => e.type === "running" && e.id === "call-1");
+  assert.ok(runEv && typeof runEv.since === "number" && runEv.since > 0);
+  assert.equal(runEv.repeat, false);
+  assert.ok(Math.abs(runEv.since - startedAt) < 30, "running.since matches actual launch time");
+  const step = f.steps()[0];
+  assert.ok(typeof step.meta.ms === "number" && step.meta.ms >= 30 && step.meta.ms < totalElapsed - 150,
+    `ms (${step.meta.ms}) must exclude ~240ms approval+folder wait (total ${totalElapsed}ms)`);
+
+  // Declined command never started -> no ms recorded.
+  const dec = fixture({
+    calls: [[{ name: "run", arguments: JSON.stringify({ command: "echo no", explanation: "Skip this." }), id: "call-2" }], []],
+    answer: { decision: "decline" },
+  });
+  await dec.engine.ask(dec.chat, "Declined run");
+  assert.equal(dec.steps()[0].meta.ms, undefined, "declined command records no execution ms");
+
+  // Remembered command emits repeat: true on running event.
+  const rem = fixture({
+    remembered: true,
+    calls: [[{ name: "run", arguments: JSON.stringify({ command: "echo fast", explanation: "Repeat." }), id: "call-3" }], []],
+  });
+  await rem.engine.ask(rem.chat, "Remembered run");
+  const remEv = rem.events.find(e => e.type === "running" && e.id === "call-3");
+  assert.equal(remEv?.repeat, true);
+});

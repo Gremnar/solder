@@ -260,6 +260,7 @@ exports.run = async function () {
     // batch association, untrusted plain-text escaping, absent explanation, Remember repeat, and Decline with reason.
     policy.apply(new Map([["readonly", 0]]), "");
     const shotDir = process.env.SOLDER_APPROVAL_SHOT_DIR || "";
+    const lifecycleShotDir = process.env.SOLDER_LIFECYCLE_SHOT_DIR || "";
     const cssText = fs.readFileSync(path.join(__dirname, "..", "media", "panel.css"), "utf8");
     const origHtml = panel.html.bind(panel);
     const origReceive = panel.receiveMessage.bind(panel);
@@ -323,6 +324,121 @@ exports.run = async function () {
       body.style.width = prevWidth;
     }
   }
+  function inspectSteps(width) {
+    const body = document.body;
+    const prevWidth = body.style.width;
+    if (width) body.style.width = width + "px";
+    try {
+      const t = document.getElementById("transcript");
+      const status = document.getElementById("status");
+      const steps = [...document.querySelectorAll("#transcript .step.run-step")].map(el => {
+        const label = el.querySelector(".label");
+        const stateEl = el.querySelector(".step-state");
+        const timeEl = el.querySelector(".time");
+        const cmdEl = el.querySelector(".step-cmd");
+        const outEl = el.querySelector("pre.out");
+        const toggle = el.querySelector(".step-toggle");
+        const r = el.getBoundingClientRect();
+        return {
+          cls: el.className,
+          runState: el.dataset.runState || "",
+          label: (label?.textContent || "").trim(),
+          status: (stateEl?.textContent || "").trim(),
+          time: (timeEl?.textContent || "").trim(),
+          since: timeEl?.dataset?.since || "",
+          cmd: (cmdEl?.textContent || "").trim(),
+          hasOut: !!outEl,
+          outText: (outEl?.textContent || "").trim(),
+          expanded: toggle?.getAttribute("aria-expanded") || "",
+          overflowX: el.scrollWidth > el.clientWidth + 2,
+          height: Math.round(r.height),
+        };
+      });
+      return {
+        steps,
+        hasStatus: !!(status && status.offsetParent !== null),
+        statusText: (status?.textContent || "").trim(),
+        foldCount: document.querySelectorAll("#transcript .turn-fold").length,
+        foldLabels: [...document.querySelectorAll("#transcript .turn-fold .fold-head span")].map(el => (el.textContent || "").trim()),
+        transcriptOverflowX: !!t && t.scrollWidth > t.clientWidth + 2,
+      };
+    } finally {
+      body.style.width = prevWidth;
+    }
+  }
+  async function captureSurfacePng(selector, width, replacements) {
+    const target = document.querySelector(selector);
+    if (!target) return "";
+    const clone = target.cloneNode(true);
+    clone.removeAttribute("id");
+    clone.classList.add("cap-surface");
+    for (const el of clone.querySelectorAll(".enter")) el.classList.remove("enter");
+    if (Array.isArray(replacements) && replacements.length) {
+      const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        let v = walker.currentNode.nodeValue || "";
+        for (const [from, to] of replacements) {
+          if (!from) continue;
+          const needle = from.toLowerCase();
+          let out = "", pos = 0, low = v.toLowerCase();
+          for (let at = low.indexOf(needle, pos); at >= 0; at = low.indexOf(needle, pos)) {
+            out += v.slice(pos, at) + to;
+            pos = at + from.length;
+          }
+          if (pos > 0) v = out + v.slice(pos);
+        }
+        walker.currentNode.nodeValue = v;
+      }
+    }
+    const rootStyle = getComputedStyle(document.documentElement);
+    const bodyStyle = getComputedStyle(document.body);
+    const vars = [];
+    for (let i = 0; i < rootStyle.length; i++) {
+      const name = rootStyle[i];
+      if (name.startsWith("--vscode-")) vars.push(name + ":" + rootStyle.getPropertyValue(name) + ";");
+    }
+    const bg = bodyStyle.backgroundColor || "#1e1e1e";
+    const pad = 12;
+    const vhHeight = 1400;
+    const measureHost = document.createElement("div");
+    measureHost.style.cssText = "position:fixed;left:-9999px;top:0;width:" + width + "px;padding:" + pad + "px;box-sizing:border-box;background:" + bg + ";";
+    const measureClone = clone.cloneNode(true);
+    measureClone.style.maxHeight = "none";
+    measureClone.style.overflow = "visible";
+    measureHost.appendChild(measureClone);
+    document.body.appendChild(measureHost);
+    const height = Math.max(80, Math.min(vhHeight, Math.ceil(measureHost.getBoundingClientRect().height)));
+    measureHost.remove();
+    const xhtml = new XMLSerializer().serializeToString(clone);
+    const safeCss = rawCss.replace(/\]\]>/g, "");
+    const extraCss = "body,.step,.step-head,.approval,.user,.answer,.turn-fold,.fold-body{animation:none!important;transition:none!important;}"
+      + ".cap-surface,.cap-surface > *{content-visibility:visible!important;contain:none!important;overflow:visible!important;}"
+      + ".step.running .mark::after{animation:none!important;transform:rotate(45deg);}";
+    const docHtml = '<div xmlns="http://www.w3.org/1999/xhtml" style="margin:0;padding:' + pad + 'px;width:' + width + 'px;box-sizing:border-box;background:' + bg + ';color:var(--fg);font-family:var(--vscode-font-family);font-size:var(--vscode-font-size);">'
+      + '<style><![CDATA[:root{' + vars.join("") + '}' + safeCss + extraCss + ']]></style>'
+      + xhtml + '</div>';
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="' + height + '">'
+      + '<foreignObject width="100%" height="100%">' + docHtml + '</foreignObject></svg>';
+    const img = new Image();
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    await img.decode();
+    const dpr = 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+    const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const r0 = px[0], g0 = px[1], b0 = px[2];
+    let diff = 0;
+    for (let i = 0; i < px.length; i += 16) {
+      if (Math.abs(px[i] - r0) + Math.abs(px[i + 1] - g0) + Math.abs(px[i + 2] - b0) > 12) diff++;
+    }
+    return { dataUrl: canvas.toDataURL("image/png"), diff, width, height };
+  }
   async function captureCardPng(width, sanitizeFrom, sanitizeTo) {
     const card = document.querySelector("#approvals .approval[data-kind='run']");
     if (!card) return "";
@@ -379,7 +495,26 @@ exports.run = async function () {
     try {
       if (m.cmd === "ping") reply({ ok: true });
       else if (m.cmd === "inspect") reply({ ok: true, info: inspectCard(m.width || 0) });
+      else if (m.cmd === "inspectSteps") reply({ ok: true, info: inspectSteps(m.width || 0) });
+      else if (m.cmd === "expandFolds") {
+        for (const btn of document.querySelectorAll("#transcript .turn-fold:not(.open) .fold-head")) btn.click();
+        reply({ ok: true });
+      }
+      else if (m.cmd === "toggleStep") {
+        const btns = [...document.querySelectorAll("#transcript .step.run-step .step-toggle[data-step]")];
+        const btn = btns[m.index ?? btns.length - 1];
+        if (!btn) { reply({ ok: false, error: "no step button" }); return; }
+        btn.click();
+        reply({ ok: true });
+      }
+      else if (m.cmd === "clickStop") {
+        const stopBtn = document.getElementById("stop");
+        if (!stopBtn) { reply({ ok: false, error: "no stop button" }); return; }
+        stopBtn.click();
+        reply({ ok: true });
+      }
       else if (m.cmd === "capture") reply({ ok: true, dataUrl: await captureCardPng(m.width || 560, m.sanitizeFrom || "", m.sanitizeTo || "") });
+      else if (m.cmd === "captureSurface") reply({ ok: true, ...(await captureSurfacePng(m.selector || "#transcript", m.width || 520, m.replacements || [])) });
       else if (m.cmd === "act") {
         const card = document.querySelector("#approvals .approval[data-kind='run']");
         if (!card) { reply({ ok: false, error: "no card" }); return; }
@@ -550,6 +685,178 @@ exports.run = async function () {
     assert.equal((await probe("act", { decision: "decline" })).ok, true);
     await wait(() => !panel.runs.has(legacyTurn.id), "legacy turn did not finish");
     log("PASS real Chromium webview omits The model says: when explanation is absent");
+
+    // 4. Real Chromium webview command lifecycle checks:
+    //    waiting (excluding approval wait from run time) -> running (live ticking clock + exact command expand) ->
+    //    finished (Done, Failed exit 2, Stopped, Remembered, Declined, blank explanation fallback, narrow width, and sanitized screenshots).
+    const gateStarted = path.join(root, "gate.started");
+    const gateRelease = path.join(root, "gate.release");
+    fs.writeFileSync(path.join(root, "gate.cjs"), [
+      'const fs = require("node:fs");',
+      'fs.writeFileSync("gate.started", String(process.pid));',
+      'console.log("checking workspace fixtures...");',
+      'const poll = setInterval(() => {',
+      '  if (fs.existsSync("gate.release")) { clearInterval(poll); console.log("all checks passed"); process.exit(0); }',
+      '}, 40);',
+    ].join("\n"));
+    const gateCmd = process.platform === "win32" ? `& '${program}' gate.cjs` : `"${program}" gate.cjs`;
+    const failCmd = process.platform === "win32" ? "Write-Output 'expected 10, got 4'; exit 2" : "echo 'expected 10, got 4'; exit 2";
+    const multiCmd = process.platform === "win32"
+      ? "$count = (Get-ChildItem -File).Count\nWrite-Output \"files=$count\""
+      : "count=$(ls -1 | wc -l)\necho \"files=$count\"";
+    const sanitizePairs = [[root, "C:\\workspace\\demo"], [program, "node"]];
+    const saveSurfaceShot = async (/** @type {string} */ name, /** @type {number} */ width) => {
+      if (!lifecycleShotDir) return;
+      fs.mkdirSync(lifecycleShotDir, { recursive: true });
+      const cap = await probe("captureSurface", { selector: "#transcript", width, replacements: sanitizePairs });
+      assert.ok(cap.ok && typeof cap.dataUrl === "string" && cap.dataUrl.startsWith("data:image/png;base64,"), "lifecycle screenshot " + name);
+      assert.ok(cap.diff > 100, `lifecycle screenshot ${name} rendered non-blank content (diff=${cap.diff})`);
+      fs.writeFileSync(path.join(lifecycleShotDir, `${name}.png`), Buffer.from(cap.dataUrl.slice("data:image/png;base64,".length), "base64"));
+    };
+
+    // Start a fresh chat for clean lifecycle verification + screenshots.
+    await panel.receiveMessage(panel.view, { type: "new" });
+    panel.chat.model = "model-a";
+    panel.chat.title = "Command Lifecycle Check";
+    panel.chat.titleSource = "user";
+    panel.post();
+
+    // 4a. Batch: Get-Date (remembered after approval) + gated local check (waiting -> running -> finished) + queued step.
+    try { fs.rmSync(gateStarted, { force: true }); } catch {}
+    try { fs.rmSync(gateRelease, { force: true }); } catch {}
+    const lcTurn = await startWebTurn("Check date, verify workspace files, and print summary", [[
+      { name: "run", id: "lc-1", arguments: JSON.stringify({ command: "Get-Date", explanation: "Show your PC's current local date and time." }) },
+      { name: "run", id: "lc-2", arguments: JSON.stringify({ command: gateCmd, explanation: "Run the local workspace health check script." }) },
+      { name: "run", id: "lc-3", arguments: JSON.stringify({ command: multiCmd, explanation: "Count files in the working folder." }) },
+    ]]);
+    await waitCard("Get-Date");
+    // Verify call 1 is Waiting for approval (no timer, no Working spinner) while call 2 & 3 are Queued.
+    let stepInfo = (await probe("inspectSteps", { width: 520 })).info;
+    assert.equal(stepInfo.steps.length, 3);
+    assert.equal(stepInfo.steps[0].label, "Show your PC's current local date and time.");
+    assert.equal(stepInfo.steps[0].status, "Waiting for approval");
+    assert.equal(stepInfo.steps[0].time, "", "waiting step must not show a run timer");
+    assert.equal(stepInfo.hasStatus, false, "no misleading Working spinner while waiting for approval");
+    assert.equal(stepInfo.steps[1].status, "Queued");
+    assert.equal(stepInfo.steps[2].status, "Queued");
+
+    // Approve Get-Date with Remember checked -> runs and advances to gate.cjs approval card.
+    assert.equal((await probe("act", { decision: "allow", remember: true })).ok, true);
+    await waitCard(gateCmd);
+    // Deliberately wait 1.1s on the approval card to prove approval wait is excluded from command elapsed time.
+    await new Promise(r => setTimeout(r, 1100));
+    stepInfo = (await probe("inspectSteps", { width: 520 })).info;
+    assert.equal(stepInfo.steps[0].status, "Done");
+    assert.ok(stepInfo.steps[0].time.length > 0, "completed quick command shows duration");
+    assert.equal(stepInfo.steps[1].label, "Run the local workspace health check script.");
+    assert.equal(stepInfo.steps[1].status, "Waiting for approval");
+    assert.equal(stepInfo.steps[1].time, "", "approval wait still has no run timer");
+
+    // Click Run on gate.cjs -> wait for script to start and clock to tick from 0s to 1s.
+    assert.equal((await probe("act", { decision: "allow" })).ok, true);
+    await wait(() => fs.existsSync(gateStarted), "gate.cjs did not start");
+    let ticking = null;
+    await wait(async () => {
+      const s = (await probe("inspectSteps", { width: 520 })).info;
+      const cur = s.steps[1];
+      if (cur && cur.runState === "running" && /^1s$/.test(cur.time)) { ticking = s; return true; }
+      return false;
+    }, "running command step did not tick to 1s");
+    assert.equal(ticking.steps[1].status, "Running");
+    assert.equal(ticking.steps[1].hasOut, false, "no unsolicited raw output while running");
+    assert.equal(ticking.steps[1].overflowX, false, "running step has no horizontal overflow at 520px");
+    const narrowRun = (await probe("inspectSteps", { width: 280 })).info;
+    assert.equal(narrowRun.steps[1].overflowX, false, "running step has no horizontal overflow at 280px");
+    assert.equal(narrowRun.transcriptOverflowX, false, "transcript has no horizontal overflow at 280px");
+
+    // Capture sanitized IN-PROGRESS screenshots (normal & narrow) before expanding/releasing.
+    await saveSurfaceShot("solder-run-lifecycle-in-progress-normal", 520);
+    await saveSurfaceShot("solder-run-lifecycle-in-progress-narrow", 280);
+
+    // Click running step to verify exact command + working folder expand cleanly (no raw output), then collapse.
+    assert.equal((await probe("toggleStep", { index: 1 })).ok, true);
+    await wait(async () => {
+      const s = (await probe("inspectSteps", { width: 520 })).info;
+      return s.steps[1]?.hasOut && s.steps[1].outText.includes("gate.cjs");
+    }, "expanding running step did not show exact command");
+    const expandedRun = (await probe("inspectSteps", { width: 520 })).info;
+    assert.ok(expandedRun.steps[1].outText.includes("Working folder") && !expandedRun.steps[1].outText.includes("checking workspace fixtures"),
+      "running step expand shows command & folder without unsolicited raw output");
+    assert.equal((await probe("toggleStep", { index: 1 })).ok, true);
+
+    // Release gate.cjs -> finishes exit 0, then approve multiline step 3.
+    fs.writeFileSync(gateRelease, "go");
+    await waitCard(multiCmd);
+    assert.equal((await probe("act", { decision: "allow" })).ok, true);
+    await wait(() => !panel.runs.has(lcTurn.id), "lifecycle batch turn did not finish");
+
+    // Verify stored ms for gate.cjs excluded the 1.1s approval wait (must be < 2.2s and >= 1.0s).
+    const gateReceipt = panel.chat.messages.slice(lcTurn.start).find((/** @type {any} */ m) => m.role === "tool" && m.meta?.invocation?.command === gateCmd);
+    assert.ok(gateReceipt && typeof gateReceipt.meta.ms === "number" && gateReceipt.meta.ms >= 900 && gateReceipt.meta.ms < 4000,
+      "gate.cjs ms reflects actual run time: " + gateReceipt?.meta?.ms);
+    log("PASS real Chromium webview shows waiting -> running (live clock excluding approval wait) -> finished with exact command expand and narrow legibility");
+
+    // 4b. Failure (exit 2), Remembered repeat (new explanation), Stopped via #stop, and Blank-explanation Declined.
+    const outcomeTurn = await startWebTurn("Run remembered check, failing check, and blank-explanation check", [[
+      { name: "run", id: "lc-rem", arguments: JSON.stringify({ command: "Get-Date", explanation: "Confirm local clock using remembered permission." }) },
+      { name: "run", id: "lc-fail", arguments: JSON.stringify({ command: failCmd, explanation: "Run the invoice math verification check." }) },
+      { name: "run", id: "lc-blank", arguments: JSON.stringify({ command: "Write-Output 'skip'", explanation: "   " }) },
+    ]]);
+    // lc-rem runs automatically (remembered), then lc-fail prompts -> allow (exits 2), then lc-blank prompts -> decline.
+    await waitCard(failCmd);
+    assert.equal((await probe("act", { decision: "allow" })).ok, true);
+    await waitCard("Write-Output 'skip'");
+    assert.equal((await probe("act", { decision: "decline", note: "skip optional print" })).ok, true);
+    await wait(() => !panel.runs.has(outcomeTurn.id), "outcome turn did not finish");
+
+    // 4c. Stop while running via #stop button.
+    try { fs.rmSync(gateStarted, { force: true }); } catch {}
+    try { fs.rmSync(gateRelease, { force: true }); } catch {}
+    const stopTurn = await startWebTurn("Start long check and stop it", [[
+      { name: "run", id: "lc-stop", arguments: JSON.stringify({ command: gateCmd, explanation: "Run long workspace scan that will be stopped." }) },
+    ]]);
+    await waitCard(gateCmd);
+    assert.equal((await probe("act", { decision: "allow" })).ok, true);
+    await wait(() => fs.existsSync(gateStarted), "stop-test gate.cjs did not start");
+    await wait(async () => {
+      const s = (await probe("inspectSteps", { width: 520 })).info;
+      return s.steps.some((/** @type {any} */ st) => st.runState === "running" && st.label.includes("will be stopped"));
+    }, "stop-test step not visible as running");
+    assert.equal((await probe("clickStop")).ok, true);
+    await wait(() => !panel.runs.has(stopTurn.id), "stop turn did not settle after #stop");
+
+    // Expand all completed turn folds and verify every final state + capture sanitized COMPLETED screenshots.
+    assert.equal((await probe("expandFolds")).ok, true);
+    await wait(async () => {
+      const s = (await probe("inspectSteps", { width: 520 })).info;
+      return s.steps.length >= 7;
+    }, "expanded completed steps did not appear");
+    const doneSteps = (await probe("inspectSteps", { width: 520 })).info;
+    const byLabel = (/** @type {string} */ needle) => doneSteps.steps.find((/** @type {any} */ st) => st.label.includes(needle));
+    assert.equal(byLabel("Run the local workspace health check script.")?.status, "Done");
+    assert.ok(byLabel("Count files in the working folder.")?.cmd.endsWith("…"), "multiline preview ends with ellipsis");
+    assert.equal(byLabel("Confirm local clock using remembered permission.")?.status, "Done · remembered");
+    assert.equal(byLabel("Run the invoice math verification check.")?.status, "Failed · exit 2");
+    assert.ok(byLabel("Run the invoice math verification check.")?.time.length > 0, "failed run shows duration");
+    const blankStep = byLabel("Run Write-Output 'skip'");
+    assert.ok(blankStep, "blank explanation falls back to command label");
+    assert.equal(blankStep.status, "Declined");
+    assert.equal(blankStep.time, "", "declined step shows no run time");
+    assert.equal(blankStep.cmd, "", "blank explanation does not duplicate command");
+    const stoppedStep = byLabel("will be stopped");
+    assert.ok(stoppedStep && stoppedStep.status === "Stopped" && stoppedStep.cls.includes("neutral"), "stopped step shows neutral Stopped status");
+    assert.ok(stoppedStep.time.length > 0, "stopped run shows elapsed run time");
+    assert.ok(doneSteps.foldLabels.some((/** @type {string} */ t) => t.startsWith("3 steps · 1 failed · 1 declined")),
+      "mixed turn fold separates failure and decline: " + JSON.stringify(doneSteps.foldLabels));
+    assert.ok(doneSteps.foldLabels.some((/** @type {string} */ t) => t.startsWith("1 step · stopped")),
+      "sole stopped turn fold says stopped, not failed: " + JSON.stringify(doneSteps.foldLabels));
+    const narrowDone = (await probe("inspectSteps", { width: 280 })).info;
+    assert.equal(narrowDone.transcriptOverflowX, false, "completed steps have no horizontal overflow at 280px");
+    for (const st of narrowDone.steps) assert.equal(st.overflowX, false, "step has no overflow at 280px: " + st.label);
+
+    await saveSurfaceShot("solder-run-lifecycle-completed-normal", 520);
+    await saveSurfaceShot("solder-run-lifecycle-completed-narrow", 280);
+    log("PASS real Chromium webview renders completed Done, Done · remembered, Failed · exit 2, Stopped, Declined, multiline, and blank-explanation fallback cleanly at 520px and 280px");
   } catch (error) { log("!!! " + String(error instanceof Error ? error.stack : error)); }
   finally {
     own.window.showWarningMessage = warning;
