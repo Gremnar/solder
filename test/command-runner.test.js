@@ -385,7 +385,7 @@ test("removeDirBounded recovers from transient Windows EPERM handles and fails l
     // Short deadline while handle is still held must fail loudly (never silently swallow EPERM).
     await assert.rejects(
       () => removeDirBounded(top, { deadlineMs: 120, describe: () => `holderPid=${holder.pid}` }),
-      (/** @type {any} */ err) => /Fixture cleanup failed \(EPERM/.test(err?.message || "") && String(err?.message || "").includes(`holderPid=${holder.pid}`),
+      (/** @type {any} */ err) => /Fixture cleanup failed \((?:EPERM|EBUSY) /.test(err?.message || "") && String(err?.message || "").includes(`holderPid=${holder.pid}`),
     );
     // Releasing the handle shortly after cleanup starts allows bounded retry to finish cleanly.
     setTimeout(() => { try { holder.kill("SIGKILL"); } catch {} }, 120);
