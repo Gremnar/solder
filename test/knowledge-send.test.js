@@ -1106,6 +1106,40 @@ async function memorySetup(t) {
   return { ...s, ask, fresh, memory, browse };
 }
 
+test("desktop user-data storage needs matching local host paths and keeps the existing scope", async t => {
+  const id = "gremnar.solder";
+  const { panel, scope, ui } = await setup(t, false, false, path.join("User", "globalStorage", id));
+  const global = ui.storage;
+  const profile = path.dirname(path.dirname(global));
+  const workspace = path.join(profile, "workspaceStorage", "workspace", id);
+  const file = (/** @type {string} */ fsPath) => ({ scheme: "file", fsPath });
+  const ctx = panel.context = {
+    extension: { id }, extensionUri: file(profile), storageUri: file(workspace),
+    globalStorageUri: { scheme: "vscode-userdata", fsPath: global }, globalStoragePath: global,
+  };
+  const desktop = { ...api, env: { appHost: "desktop", uiKind: 1 }, UIKind: { Desktop: 1 },
+    workspace: { ...api.workspace, workspaceFolders: [{ uri: file(scope.root) }] } };
+  const choices = (context = ctx, host = desktop) => new KnowledgeUI(host, { ...panel, context }, () => {}).choices(panel.chat, true);
+  assert.equal(choices()[0].binding, scope.binding);
+  for (const change of [
+    { globalStoragePath: profile }, { storageUri: file(path.join(profile, "other", id)) },
+    { storageUri: undefined }, { extension: { id: "other.extension" } },
+    ...[{ scheme: "virtual" }, { authority: "other" }, { query: "other" }, { fsPath: "relative" }]
+      .map(fields => ({ globalStorageUri: { ...ctx.globalStorageUri, ...fields } })),
+  ]) assert.throws(() => choices({ ...ctx, ...change }), /local/);
+  for (const host of [
+    { ...desktop, env: { ...desktop.env, remoteName: "remote" } },
+    { ...desktop, env: { ...desktop.env, appHost: "web" } },
+    { ...desktop, workspace: { ...desktop.workspace, isTrusted: false } },
+    { ...desktop, workspace: { ...desktop.workspace, workspaceFolders: [{ uri: { scheme: "virtual" } }] } },
+  ]) assert.throws(() => choices(ctx, host), /local/);
+  const redirected = path.join(path.dirname(profile), "linked");
+  fs.symlinkSync(profile, redirected, "junction");
+  const alias = path.join(redirected, "globalStorage", id);
+  assert.throws(() => choices({ ...ctx, storageUri: file(path.join(redirected, "workspaceStorage", "workspace", id)),
+    globalStorageUri: { ...ctx.globalStorageUri, fsPath: alias }, globalStoragePath: alias }), /local/);
+});
+
 test("Personal keeps a folder pause across master and level changes without granting another gateway", async t => {
   const { memory, settings, scope, browse, sent } = await memorySetup(t);
   memory.ui.api = { ...api, window: { ...api.window, showWarningMessage: () => "Enable" } };

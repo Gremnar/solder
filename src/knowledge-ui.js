@@ -4,6 +4,7 @@
 // a one-use handle, never a note body, filesystem location or database id.
 const { ProjectMemory } = require("./memory.js");
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const path = require("node:path");
 const { MAX_NOTES, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem } = require("./knowledge.js");
 
@@ -21,6 +22,32 @@ function location(source) { return source ? source.file + ":" + source.line : "N
 /** @param {unknown} error */
 function warning(error) {
   return error instanceof KnowledgeError ? error.message : "Couldn't access local project knowledge. Check the folder and policy.";
+}
+
+/**
+ * Desktop can expose local global storage through vscode-userdata. Corroborate
+ * its location with the host's file-backed workspace storage. Never derive a
+ * replacement path for the database or follow a redirected profile directory.
+ * @param {typeof import("vscode")} api @param {import("vscode").ExtensionContext} context @param {string} storage
+ */
+function isLocalKnowledgeStorage(api, context, storage) {
+  const uri = context.globalStorageUri;
+  if (uri.fsPath !== storage || uri.authority || uri.query || uri.fragment) return false;
+  if (uri.scheme === "file") return true;
+  const ws = context.storageUri, id = context.extension?.id;
+  if (uri.scheme !== "vscode-userdata" || api.env.appHost !== "desktop" || !api.UIKind || api.env.uiKind !== api.UIKind.Desktop ||
+      !api.workspace.workspaceFolders?.length || context.extensionUri?.scheme !== "file" || context.extensionUri.authority || id !== "gremnar.solder" ||
+      !ws || ws.scheme !== "file" || ws.authority || ws.query || ws.fragment || path.basename(ws.fsPath) !== id ||
+      ws.fsPath !== path.normalize(ws.fsPath) ||
+      context.globalStoragePath !== storage || !/^[a-z]:\\/i.test(storage)) return false;
+  const workspaces = path.dirname(path.dirname(ws.fsPath));
+  if (path.basename(workspaces) !== "workspaceStorage" ||
+      storage !== path.join(path.dirname(workspaces), "globalStorage", id)) return false;
+  try {
+    const dir = fs.lstatSync(storage, { throwIfNoEntry: false }) ? storage : path.dirname(storage);
+    const real = fs.realpathSync.native(dir);
+    return real[0].toLowerCase() === dir[0].toLowerCase() && real.slice(1) === dir.slice(1);
+  } catch { return false; }
 }
 
 class KnowledgeUI {
@@ -42,8 +69,11 @@ class KnowledgeUI {
   choices(chat = this.panel.chat, automatic = false) {
     if (chat.project && !this.panel.projects.has(chat.project)) throw new KnowledgeError(MOVED);
     if (chat.home === undefined && this.panel.store?.homeOf) chat = { ...chat, home: this.panel.store.homeOf(chat) };
-    return scopes({ roots: this.panel.tools.roots(), chat, storage: this.storage,
-      trusted: this.api.workspace.isTrusted, remote: !!this.api.env.remoteName || this.panel.context.globalStorageUri.scheme !== "file" }, automatic);
+    const { workspace, env } = this.api;
+    const remote = !!env.remoteName || !!workspace.workspaceFolders?.some(folder => folder.uri.scheme !== "file" || folder.uri.authority);
+    if (workspace.isTrusted && !remote && !isLocalKnowledgeStorage(this.api, this.panel.context, this.storage))
+      throw new KnowledgeError("Project knowledge needs local Solder storage. Use a local VS Code desktop profile and folder.");
+    return scopes({ roots: this.panel.tools.roots(), chat, storage: this.storage, trusted: workspace.isTrusted, remote }, automatic);
   }
 
   /** Recheck across every user interaction. @param {string} binding */

@@ -232,6 +232,8 @@ The first main request handed to the HTTP transport makes the turn ordinary chat
 
 ## Automatic project and personal memory
 
+Project knowledge uses the same extension storage path as chats. When desktop VS Code reports `vscode-userdata`, the path must match Solder’s global storage in the same profile as the local workspace storage URI. Remote hosts, virtual folders, ambiguous paths and redirected user-data directories remain unsupported.
+
 `automaticMemory()` reads only the application user value or enforced policy. The default is off, independent of stored grants. A change invalidates open actions and outstanding turns through one abort signal, drops review candidates and rotates the in-memory identity used to validate held Assist sessions. The gate is checked before automatic reads and again before dispatch and save. The switch leaves the SQLite rows and chat history intact. Manual inspection, Forget and revocation remain available.
 
 `src/memory-store.js` stores each automatic observation in its own SQLite row with a stable ID, a content-checked revision and creation and update dates. The topic and text indexes use hashes. A settings row holds consent per scope and a separate clock counts completions. No default root in an unfocused multi-root workspace. Each level has its own endpoint consent, revision and optional confirmed reviewer. A folder can exclude personal memory. Old explicit folder opt-outs remain excluded. Previous automatic lists upgrade transactionally in place at first access, including grants, dates, vectors and pinned edits. A damaged row is isolated for explicit Forget. A damaged legacy envelope fails closed. No promotion across scopes and no import of manual notes or chats.
