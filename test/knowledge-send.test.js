@@ -1068,7 +1068,7 @@ test("offscreen deletion requires a known file and a confirmed peer removal", as
 async function memorySetup(t) {
   const s = await setup(t, false, true);
   s.settings.automaticMemory = true;
-  const { panel, ui, scope, chat, gateway, sent, run } = s;
+  const { panel, ui, scope, chat, gateway, sent, run, settings, posted } = s;
   ui.pending.clear();
   const memory = ui.memory;
   t.after(() => memory.cancel());
@@ -1095,23 +1095,95 @@ async function memorySetup(t) {
     assert.equal(sent.length, before + 1);
     return JSON.stringify(sent.at(-1));
   };
-  return { ...s, ask, fresh, memory };
-}
-
-test("Memory browses one scoped page, rechecks prompts and keeps inspection and Forget when off", async t => {
-  const { panel, memory, scope, settings, posted, sent, project, fresh } = await memorySetup(t);
-  panel.setup = {};
-  panel.settingsScreen = { view: {}, _activeTab: "memory" };
-  const state = memory.read(scope);
-  for (let i = 0; i < 14; i++) memory.write(scope, state, { next: {
-    topic: "ledger-" + i, text: "Export format " + i, updated: Date.now() + i, kind: "Decision", source: null,
-  } });
   const browse = async (extra = {}) => {
+    panel.setup ??= {};
+    panel.settingsScreen ??= { view: {}, _activeTab: "memory" };
     const brain = memory.page.brain(settings);
     const before = posted.length;
     await panel.onMessage({ type: "memoryPage", chatId: panel.chat.id, context: brain.context, personal: false, ...extra });
     return posted[before];
   };
+  return { ...s, ask, fresh, memory, browse };
+}
+
+test("Personal keeps a folder pause across master and level changes without granting another gateway", async t => {
+  const { memory, settings, scope, browse, sent } = await memorySetup(t);
+  memory.ui.api = { ...api, window: { ...api.window, showWarningMessage: () => "Enable" } };
+  const profile = { key: "personal" };
+  const personal = async (action = "") => {
+    const page = await browse({ personal: true });
+    return action ? browse({ personal: true, token: page.token, action }) : page;
+  };
+  await personal("toggle");
+  const state = memory.read(profile);
+  memory.write(profile, state, { next: { kind: "Decision", topic: "format", text: "Use short replies.", updated: Date.now(), source: null } });
+  const paused = await personal("pause");
+  assert.equal(paused.blocked, "Paused here");
+  assert.deepEqual(paused.items, []);
+  settings.automaticMemory = false;
+  const off = await personal();
+  assert.ok(off.excluded && !off.ready && !off.blocked && off.items.length === 1);
+  assert.equal(memory.read(profile).grant, state.grant);
+  endpoint = base + "other";
+  try {
+    for (const enabled of [false, true]) {
+      settings.automaticMemory = enabled;
+      const changed = await personal();
+      assert.equal(changed.blocked, "Gateway changed");
+      assert.deepEqual(changed.items, []);
+    }
+  } finally { endpoint = base; }
+  assert.equal((await personal()).blocked, "Paused here");
+  const levelOff = await personal("toggle");
+  assert.ok(!levelOff.levels[1].on && levelOff.excluded && !levelOff.blocked && levelOff.items.length === 1);
+  const resumed = await personal("toggle");
+  assert.ok(resumed.excluded && !resumed.ready && !resumed.items.length && memory.read(scope).exclude);
+  assert.equal(sent.length, 0);
+});
+
+test("a second memory action while Correct is open preserves the committed refresh", async t => {
+  const { memory, scope, browse } = await memorySetup(t);
+  const pending = Promise.withResolvers();
+  const confirm = t.mock.fn();
+  memory.ui.api = { ...api, window: { ...api.window, showInputBox: () => pending.promise, showWarningMessage: confirm } };
+  memory.write(scope, memory.read(scope), { next: { kind: "Decision", topic: "format", text: "Use tabs.", updated: Date.now(), source: null } });
+  const { token } = await browse({ seq: 1 });
+  const first = browse({ seq: 2, action: "correct", token, index: 0 });
+  const second = await browse({ seq: 3, action: "forget", token, index: 0 });
+  pending.resolve("Use commas.");
+  const result = await first;
+  assert.equal(second, undefined);
+  assert.equal(confirm.mock.callCount(), 0);
+  assert.equal(result.seq, 3);
+  assert.equal(result.notice, "Corrected");
+  assert.equal(result.items[0].text, "Use commas.");
+});
+
+test("the brain stays paused until the last sent private note is successfully deleted", async t => {
+  const { panel, memory, settings, store } = await memorySetup(t);
+  panel.setup = panel.settingsScreen = {};
+  const chat = panel.chat;
+  for (const text of ["first", "second"]) chat.messages.push({ role: "user", content: text, meta: { personalNote: true } }, { role: "assistant", content: "OK" });
+  await store.save(chat);
+  t.mock.method(api.window, "showWarningMessage", async () => "Delete");
+  const status = () => memory.page.brain(settings).mode;
+  assert.equal(status(), "paused");
+  await panel.changeMessage(false, 2);
+  assert.equal(status(), "paused");
+  const save = t.mock.method(store, "save", async () => { throw new Error("save failed"); });
+  await assert.rejects(panel.changeMessage(false, 0), /save failed/);
+  assert.equal(status(), "paused");
+  save.mock.restore();
+  await panel.changeMessage(false, 0);
+  assert.equal(status(), "ready");
+});
+
+test("Memory browses one scoped page, rechecks prompts and keeps inspection and Forget when off", async t => {
+  const { memory, scope, settings, sent, project, fresh, browse } = await memorySetup(t);
+  const state = memory.read(scope);
+  for (let i = 0; i < 14; i++) memory.write(scope, state, { next: {
+    topic: "ledger-" + i, text: "Export format " + i, updated: Date.now() + i, kind: "Decision", source: null,
+  } });
   const recent = await browse();
   assert.equal(recent.items.length, 10);
   assert.ok(recent.more);

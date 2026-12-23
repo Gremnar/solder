@@ -134,13 +134,13 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 
 #### Automatic memory
 
-Turn on **Settings → Memory → Automatic memory**. This application setting (`solder.automaticMemory`) defaults to off, including on upgrade. A workspace cannot enable it. Windows policy `AutomaticMemory` can lock the switch on or off. Turning it on resumes existing approvals, including any optional meaning search or Assist review. It grants no new access.
+Turn on **Settings → Memory → Automatic memory**. This application setting (`solder.automaticMemory`) defaults to off. Upgrades keep an explicit choice. A workspace cannot enable it. Windows policy `AutomaticMemory` can lock the switch on or off. Turning it on resumes existing approvals, including any optional meaning search or Assist review. It grants no new access.
 
 Select the brain in chat or use `/settings memory`. If the switch is missing after an upgrade, run **Developer: Reload Window**. Choose **Project** or **Personal** and confirm each gateway approval separately. The same controls are available in **⋯ → Project knowledge…** in a trusted local workspace. Both levels start off. Choose a working folder in an unfocused multi-root chat.
 
 The brain shows readiness for eligible chats. Hover for details. **Read** indicates a dispatched request with memory context. A successful local write briefly shows **Saved**, **Corrected** or **Removed**. Under **Recently modified**, search topics and text, page through older entries or select a topic for details. **Correct** protects your edit and **Forget…** asks before removing the entry. This list shows current versions only. Expand **Meaning search & Assist review** for separate permissions at each level.
 
-Turning the master off stops automatic recall, model lookups, learning, memory embeddings and review. It hides Memory chips, discards pending changes and review candidates, and pauses the five-turn count. It keeps saved entries and approvals. You can still inspect or forget entries and revoke approvals. Reopen any picker after switching. Requests already sent cannot be withdrawn. Existing chat text, manual notes, written rules and Docs search are independent.
+Turning the master off stops automatic recall, model lookups, learning, memory embeddings and review. It hides Memory chips, discards pending changes and review candidates, and pauses the five-turn count. It keeps saved entries and approvals. You can still inspect or forget entries and revoke approvals. A folder pause stays in effect when you resume personal memory. If the gateway changes, return to the approved gateway or turn off the affected level to manage entries locally. Reopen any picker after switching. Requests already sent cannot be withdrawn. Existing chat text, manual notes, written rules and Docs search are independent.
 
 | Control | Where it applies | What can be saved |
 |---|---|---|

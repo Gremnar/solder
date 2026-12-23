@@ -1411,6 +1411,10 @@ test("run lifecycle step rendering: waiting suppresses Working spinner, running 
   assert.match(decStep, />Run echo hi<\/span>/);
   assert.doesNotMatch(decStep, /class="step-cmd"|class="time"/, "blank explanation uses fallback label without duplicating command or showing a run time");
 
+  const skipped = s.step({ kind: "step", name: "edit_file", id: "s5", failed: true, runOutcome: "skipped", summary: "Not run: edit_file app.js" });
+  assert.match(skipped, /class="step neutral"/);
+  assert.doesNotMatch(skipped, /Failed:/);
+
   // Collapsed turn fold labels distinguish genuine failures from stopped, declined, and skipped/not-run steps.
   const summary = (/** @type {any} */ item) => s.foldHtml({ changes: 0, failed: 0, worked: 0, items: [], ...item }).replace(/<[^>]+>/g, "");
   assert.equal(summary({ id: "t1", steps: 3, failed: 1, declined: 1, worked: 5000 }), "3 steps · 1 failed · 1 declined · Worked for 5s");

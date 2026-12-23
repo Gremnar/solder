@@ -241,6 +241,9 @@ function describeRunOutcome(summary, failed, content, invocation) {
   } else if (raw === RUN.timeout || /timed out/i.test(raw)) {
     outcome = "timeout";
     status = "Timed out";
+  } else if (raw.startsWith("Not run:") && text === TEXTS.notRunStopped) {
+    outcome = "skipped";
+    status = "Not run";
   } else if (raw === RUN.stopped || raw === "Command stopped" || / · stopped$/i.test(raw) || text === TEXTS.notRunStopped || /stopped by the user/i.test(raw)) {
     outcome = "stopped";
     status = "Stopped";
@@ -296,6 +299,16 @@ function describeRunOutcome(summary, failed, content, invocation) {
   if (detached) status += " · background process may still be running";
   return { outcome, status, detached };
 }
+
+/** Outcomes of unsuccessful tool steps outside the command runner. Use the
+ * original summary before a test label is prefixed. @param {string} summary @param {string} text */
+function inactiveStep(summary, text) {
+  if (/^(Not run|Tests not run)\b/.test(summary) || text === TEXTS.notRunStopped ||
+      text === RUN.skippedAfterDecline || text.startsWith(RUN.skippedAfterSteer)) return "skipped";
+  if (/^(Declined|Tests declined)\b/.test(summary)) return "declined";
+  if (/ · stopped$/.test(summary) || summary === TESTS.stopped || text === TEXTS.stoppedRunning) return "stopped";
+}
+
 const TRANSCRIPT_WINDOW = 40;
 const TRANSCRIPT_STEP = 40;
 const WINDOW_STRIDE = 20;
@@ -2076,7 +2089,11 @@ class SolderPanel {
     } finally {
       for (const a of back) this.reservedImages?.delete(a);
       this.editing.delete(chat.id);
-      if (this.chat === chat) this.useChat(chat);
+      if (this.chat === chat) {
+        // Re-evaluate sent notes after a turn is removed or restored on save failure.
+        this.knowledge?.memory?.page?.invalidate();
+        this.useChat(chat);
+      }
       if (!saved) this.post();
     }
     this.subagents?.threads?.prune(chat, index);
@@ -5982,6 +5999,7 @@ class SolderPanel {
         if (step.name === "run" && step.label === "Run" && typeof meta.label === "string" && meta.label.trim()) step.label = meta.label;
         const summary = meta.testStep ? step.label + " · " + String(meta.summary || "") : meta.summary;
         const runInfo = step.name === "run" ? describeRunOutcome(meta.summary, !!meta.failed, message.content, meta.invocation) : null;
+        if (!runInfo && meta.failed) step.runOutcome = inactiveStep(meta.summary || "", String(message.content || ""));
         if (step.name === "run" && !step.commandPreview && meta.invocation?.command) {
           step.commandPreview = compactCommandPreview(meta.invocation.command);
         }
@@ -6061,15 +6079,11 @@ class SolderPanel {
         const changes = folded.reduce((sum, item) => sum + (typeof item.changeCount === "number" ? item.changeCount : (item.change && !item.undone ? 1 : 0)), 0);
         let failed = 0, stopped = 0, declined = 0, notRun = 0;
         for (const item of folded) {
-          if (item.name === "run") {
-            if (item.pending) continue;
-            if (item.runOutcome === "stopped") stopped++;
-            else if (item.runOutcome === "declined") declined++;
-            else if (item.runOutcome === "skipped") notRun++;
-            else if (item.failed) failed++;
-          } else if (item.failed) {
-            failed++;
-          }
+          if (item.pending) continue;
+          if (item.runOutcome === "stopped") stopped++;
+          else if (item.runOutcome === "declined") declined++;
+          else if (item.runOutcome === "skipped") notRun++;
+          else if (item.failed) failed++;
         }
         items.push({ kind: "fold", id: "t" + at, items: inner, steps: folded.length, changes,
           failed,

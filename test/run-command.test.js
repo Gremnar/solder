@@ -459,3 +459,22 @@ test("SolderPanel.items() and sendStepOutput() surface run explanation, lifecycl
     if (cases[i].detached) assert.equal(settled[i].detached, true, cases[i].id);
   }
 });
+
+test("a declined command and skipped edits are neutral in a mixed turn", async t => {
+  const { panel, first } = await fixture(t);
+  panel.runs.delete(first.id);
+  const rows = [
+    ["run", "Command declined", "Command declined by the user."],
+    ["edit_file", "Not run: edit_file app.js", RUN.skippedAfterDecline],
+    ["write_file", "Not run: write_file doc.md", RUN.skippedAfterSteer],
+    ["read_file", "Read sample · stopped", "Stopped"],
+    ["edit_file", "Edit app.js failed", "Error"],
+  ];
+  first.messages = [
+    { role: "user", content: "Check and edit" },
+    { role: "assistant", content: "", tool_calls: rows.map(([name], i) => ({ id: String(i), type: "function", function: { name, arguments: "{}" } })) },
+    ...rows.map(([name, summary, content], i) => ({ role: "tool", tool_call_id: String(i), content, meta: { name, summary, failed: true } })),
+  ];
+  const fold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
+  assert.deepEqual([fold.failed, fold.declined, fold.stopped, fold.notRun], [1, 1, 1, 2]);
+});

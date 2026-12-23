@@ -531,7 +531,7 @@
         if (item.name === "run" && item.runStatus) {
           const what = item.explanation || item.label;
           announce(what ? `${item.runStatus}: ${what}` : item.runStatus);
-        } else announce((item.failed ? "Failed: " : "") + (item.summary || item.label));
+        } else announce((isRealStepFailure(item) ? "Failed: " : "") + (item.summary || item.label));
       } else if (item.undone && !old.undone) announce("Undone: " + (item.summary || item.label));
     }
     // a whole chat that shifted at once (a summary) isn't read out again
@@ -729,15 +729,17 @@
     const tabs = data.levels.map((/** @type {any} */ level, /** @type {number} */ i) =>
       `<button data-mem="${i ? "personal" : "project"}" aria-pressed="${personal === !!i}" class="seg${personal === !!i ? " on" : ""}">` +
       `${i ? "Personal" : "Project"}<small>${escape(level.label)}</small></button>`).join("");
-    const guidance = !enabled ? (state.settings.memoryMissing || state.settings.policyError ? "" : state.settings.locked?.automaticMemory ? "Your organization has disabled automatic memory." : "Turn on automatic memory to start.")
+    const mismatch = data.blocked === "Gateway changed";
+    const guidance = mismatch ? "Return to the approved gateway to see entries, or turn off this level to manage them locally."
+      : data.blocked ? "Personal memory is paused in this folder. Choose Allow here to resume it."
+      : !enabled ? (state.settings.memoryMissing || state.settings.policyError ? "" : state.settings.locked?.automaticMemory ? "Your organization has disabled automatic memory." : "Turn on automatic memory to start.")
       : data.connect ? 'Choose a gateway and model in <button class="link" data-stab="connection">Connection</button>.'
       : data.pause === "Read-only" ? 'Read-only mode pauses memory. Check access in <button class="link" data-stab="connection">Connection</button>.'
-      : data.pause ? escape(data.pause) + "." : data.blocked === "Gateway changed" ? "Return to the approved gateway or turn this level off and approve the new one."
-      : data.blocked ? "Personal memory is paused in this folder."
+      : data.pause ? escape(data.pause) + "."
       : !on ? "Approve this level to learn and share relevant entries with your gateway." : "";
     const toggle = on ? button("toggle", "Turn off") : enabled && !data.connect && !data.pause
       ? button("toggle", "Enable " + name.toLowerCase() + "…", "link-button primary") : "";
-    const pause = personal && on && (enabled || !data.excluded) ? button("pause", data.excluded ? "Allow here" : "Pause here") : "";
+    const pause = personal && on && !mismatch && (enabled || !data.excluded) ? button("pause", data.excluded ? "Allow here" : "Pause here") : "";
     const option = (/** @type {string} */ key, /** @type {string} */ label) => {
       const value = data[key];
       if (!data.ready && !value) return "";
@@ -766,6 +768,7 @@
       `<div class="memory-row"><b>${personal ? "Preferences across trusted projects" : "Decisions and findings · " + escape(data.folder)}</b>${toggle}</div>` +
       `<div class="hint">${data.origin ? "Gateway · " + escape(data.origin) : ""} ${pause}</div>` +
       (guidance ? `<div class="hint">${guidance}</div>` : "") +
+      (personal && data.excluded && (!on || !enabled || mismatch) ? '<div class="hint">This folder will stay paused when personal memory resumes.</div>' : "") +
       (options ? `<details${open ? " open" : ""}><summary>Meaning search &amp; Assist review</summary>${options}</details>` : "") +
       `<div class="memory-links">${button("help", "How it works")}<button data-action="knowledge" class="link">Private notes…</button></div>` +
       `<div role="status" class="memory-result">${escape(data.notice || "")}</div>${list}</div>`;
@@ -887,7 +890,7 @@
         `<div class="hint">Plain text of any kind, and Word, Excel and PowerPoint files; not PDFs or scans. Up to 20,000 files a folder, indexed on this PC.</div>` +
         `<div class="field-label" id="sf-docsSearch-label"><span>Search by</span>${orgMark("docsSearch")}${saved("docsSearch")}</div><div class="segs" role="group" aria-labelledby="sf-docsSearch-label">` +
         [["keyword", "Keywords"], ["hybrid", "Keywords + meaning"]].map(([value, text]) => `<button class="seg${s.docsSearch === value ? " on" : ""}" data-sfield="docsSearch" data-value="${value}" aria-pressed="${s.docsSearch === value}">${text}</button>`).join("") + `</div>` +
-        `<div class="hint">The model and budget also serve optional memory search. Enable it separately in Project knowledge, even with docs on Keywords.</div>` +
+        `<div class="hint">The model and budget also serve optional memory search. Enable it separately in <button class="link" data-stab="memory">Memory</button>, even with docs on Keywords.</div>` +
         label("Embeddings model", "embeddingModel", saved("embeddingModel")) + `<div class="row-field"><input class="field" id="sf-embeddingModel" data-field="embeddingModel" spellcheck="false" placeholder="The gateway's embeddings model id" value="${escape(s.embeddingModel)}">` +
             (s.canTestEmbedding ? `<button class="link-button" data-sact="testEmbedding" title="Send a short test sentence to the embeddings model">Test</button>` : "") + "</div>" +
             label("Daily budget", "embedBudget", saved("embedBudget")) + `<div class="row-field"><input class="field" id="sf-embedBudget" data-field="embedBudget" inputmode="numeric" spellcheck="false" value="${escape(String(s.embedBudget))}"><span class="grey">tokens a day</span></div>` +
@@ -911,7 +914,7 @@
         `<div id="memory-page"></div>`),
       rules: section("",
         label("Your rules", "rules", saved("rules")) + `<textarea class="field area" id="sf-rules" data-field="rules" rows="4" placeholder="We target Python 3.10 and Node 18.&#10;Never edit files under generated/.">${escape(s.rules)}</textarea>` +
-        `<div class="hint">Write About Me preferences here to apply them in every chat. Your rules take priority over learned preferences in Project knowledge.</div>` +
+        `<div class="hint">Write About Me preferences here to apply them in every chat. Your rules take priority over preferences learned in <button class="link" data-stab="memory">Memory</button>.</div>` +
         (s.orgRules ? `<div class="field-label"><span>Added by your organization</span></div><div class="org-rules">${escape(s.orgRules)}</div>` : "") +
         label("Instruction files", "instructionFiles", saved("instructionFiles")) + `<input class="field" id="sf-instructionFiles" data-field="instructionFiles" spellcheck="false" value="${escape(s.instructionFiles)}">` +
         `<div class="hint">The names Solder looks for, separated by commas, such as AGENTS.md, CLAUDE.md.</div>` +
@@ -1792,8 +1795,9 @@
       return `<div class="step ${cls} run-step${item.undone ? " undone" : ""}${shown ? " open" : ""}" data-run-state="${escape(stateAttr)}" data-enter="i:${escape(item.id)}"><div class="step-head"${settled}>` +
         `${toggle}</div>${body}${steered}</div>`;
     }
-    const cls = item.pending ? (item.running ? "running" : "waiting") : item.failed ? "failed" : "ok";
-    const mark = item.pending ? "" : item.undone ? ICONS.undo : item.failed ? ICONS.cross : ICONS.check;
+    const failed = isRealStepFailure(item);
+    const cls = item.pending ? (item.running ? "running" : "waiting") : failed ? "failed" : item.failed ? "neutral" : "ok";
+    const mark = item.pending ? "" : item.undone ? ICONS.undo : item.runOutcome === "stopped" ? ICONS.pause : item.failed ? ICONS.cross : ICONS.check;
     const acts = item.change && !item.pending
       ? `<span class="acts">${item.previewable ? `<button data-preview-file="${escape(item.path)}" title="Open in Solder Live Preview" aria-label="Preview: ${escape(item.path)}">Preview</button>` : ""}` +
         `${item.noDiff || item.removed ? "" : `<button data-review="${escape(item.id)}" data-index="${item.at}" aria-label="Review: ${escape(item.summary || item.label)}">Review</button>`}` +
@@ -1804,7 +1808,7 @@
     // the head's key changes as the step finishes (or is undone), so its mark pops and draws once
     const settled = item.pending ? "" : ` data-enter="d:${escape(item.id)}${item.failed ? ":failed" : ""}${item.undone ? ":undone" : ""}"`;
     // only the label part toggles the output (a button, when there's output); Review and Undo sit beside it
-    const said = item.pending ? (item.running ? "Running: " : "Waiting: ") : item.failed ? "Failed: " : "";
+    const said = item.pending ? (item.running ? "Running: " : "Waiting: ") : failed ? "Failed: " : "";
     const inner = `<span class="mark">${mark}</span>${said ? `<span class="sr-only">${said}</span>` : ""}<span class="label" title="${escape(label)}">${stepLabel(item, label)}</span>` +
       `${hasOut ? ICONS.more : ""}${time}`;
     const toggle = hasOut ? `<button class="step-toggle" data-step="${escape(item.id)}" aria-expanded="${shown}">${inner}</button>` : `<span class="step-toggle">${inner}</span>`;

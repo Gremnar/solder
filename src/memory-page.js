@@ -17,7 +17,8 @@ class MemoryPage {
     this.panel = memory.panel;
     this.key = "";
     this.context = "";
-    this.busy = false;
+    /** @type {{token:string, seq:number}|undefined} */
+    this.busy = undefined;
     this.revision = 0;
     this.refreshStatus = false;
     this.status = { mode: "off", label: "Off" };
@@ -59,7 +60,10 @@ class MemoryPage {
       ? "Start a chat without a sent note" : "";
     const levels = [local, profile].map((state, i) => {
       const on = !!state.endpoint;
-      const blocked = i && local.exclude ? "Paused here" : on && state.endpoint !== route?.endpoint ? "Gateway changed" : "";
+      // Turning memory off still permits local management. An active gateway grant
+      // never authorizes showing entries in the context of a different gateway.
+      const blocked = on && state.endpoint !== route?.endpoint ? "Gateway changed"
+        : i && on && enabled && local.exclude ? "Paused here" : "";
       const ready = !!(on && enabled && !pause && !blocked && !connect);
       return { state, on, ready, blocked, label: !on ? "Off" : blocked || (ready ? "Ready" : "Paused") };
     });
@@ -118,15 +122,23 @@ class MemoryPage {
     const current = () => view && view === screen.view && screen._activeTab === "memory" && !p.setup.view &&
       this.key && context === this.context && p.chat.id === message.chatId;
     if (!current() || typeof personal !== "boolean") return;
-    const old = this.selection;
+    const old = this.selection, request = { token: message.token, seq };
     let notice = "";
     const reply = (/** @type {object} */ data) => {
-      if (current() && p.view) void p.tryPost(p.view, { type: "memoryPage", seq, context, notice, ...data });
+      if (current() && p.view) void p.tryPost(p.view, { type: "memoryPage", seq: request.seq, context, notice, ...data });
     };
     try {
       if (p.syncChat() !== "same") { this.invalidate(); p.post(); return; }
       const scope = this.scope();
-      if (action) {
+      if (action && this.busy) {
+        // Two clicks on this page share the first dialog and its final refresh.
+        // A scope change gets a fresh page and invalidates the old selection.
+        if (old && old.token === message.token && old.token === this.busy.token && old.personal === personal && old.binding === scope.binding) {
+          this.busy.seq = seq;
+          return;
+        }
+        notice = "Finish the open memory action first.";
+      } else if (action) {
         const entry = ["inspect", "correct", "forget"].includes(action);
         const ref = old?.refs[message.index];
         if (!old || old.token !== message.token || personal !== old.personal || old.binding !== scope.binding ||
@@ -138,10 +150,9 @@ class MemoryPage {
             if (entry && ref && !ref.damaged && !rows.unchanged(db, personal ? "personal" : scope.key, [ref])) throw changed();
           });
         };
-        if (this.busy) { reply({ error: "Finish the open memory action first." }); return; }
-        this.busy = true;
+        this.busy = request;
         try { notice = await this.memory.open(scope, personal, { action, ref: entry ? ref : undefined, check }) || ""; }
-        finally { this.busy = false; }
+        finally { this.busy = undefined; }
         if (!current() || old !== this.selection) return;
         // Cancelled dialogs can also outlive a folder replacement or chat deletion.
         if (p.syncChat() !== "same" || this.scope().binding !== scope.binding) {
