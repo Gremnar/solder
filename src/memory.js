@@ -1,7 +1,6 @@
 // @ts-check
 "use strict";
 // Automatic memory only. Never enumerate personal notes or chats.
-const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { KnowledgeError, digest, validate, freshness, snapshot, problem } = require("./knowledge.js");
@@ -508,7 +507,7 @@ class ProjectMemory {
       if (!enabled) throw new KnowledgeError(CHANGED);
       if (!on) {
         const answer = await win.showWarningMessage(personal ? "Enable personal memory across projects?" : "Enable project memory here?", { modal: true,
-          detail: (personal ? "In this VS Code profile, the coding model can automatically save or correct a preference using your first sentence verbatim. An explicit cross-project reversal can remove a preference. Relevant preferences travel to other trusted local projects and folders, including new ones. You can pause sharing in individual folders." :
+          detail: (personal ? "In this VS Code profile, the coding model can automatically save or correct a preference using your first sentence verbatim. An explicit cross-project reversal can remove a preference. Relevant preferences travel to other trusted projects and folders, including new ones and Windows shares. You can pause sharing in individual folders." :
             scope.root + "\n\nThe coding model can save, correct or retire project decisions and file findings here.") +
             "\n\nStored locally in plain text. Relevant memories at this level, including existing ones, go automatically to chat models at " + origin +
             ". The model can request additional entries in chat steps that can cost tokens. Replies can quote them. Keep sensitive information out. Manual notes stay separate. Read-only mode pauses memory. Assist review and meaning search at this level start off." }, "Enable");
@@ -573,7 +572,7 @@ class ProjectMemory {
     try {
       if (!this.enabled) return;
       if (NO_RECALL.test(question) ||
-          !fs.existsSync(this.ui.store.file) || run.readOnly || this.panel.settings().readOnly ||
+          !this.ui.store.exists() || run.readOnly || this.panel.settings().readOnly ||
           run.chat.messages.some((/** @type {any} */ m) => m.meta?.personalNote)) return;
       const scopes = this.ui.choices(run.chat, true);
       if (scopes.length !== 1) return;

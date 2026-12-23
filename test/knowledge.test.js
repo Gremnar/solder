@@ -66,6 +66,33 @@ test("only a currently listed project inside the matching workspace owns its not
   assert.throws(() => scopes(project));
 });
 
+test("a nested DFS chat needs a confirmed share and storage must stay local", { skip: process.platform !== "win32" }, t => {
+  const { env, a, b } = workspace(t);
+  const child = path.join(b, "child");
+  fs.mkdirSync(child);
+  let link = "\\\\dfs.invalid\\one\\folder", redirected = false;
+  const native = fs.realpathSync.native, lstat = fs.lstatSync;
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file) => {
+    if (file === b || file === child) throw Object.assign(new Error("unresolved"), { code: "EPERM" });
+    if (redirected && file === env.storage) return link;
+    return native(file);
+  });
+  t.mock.method(fs, "lstatSync", (/** @type {string} */ file, /** @type {any} */ opts) =>
+    file === b ? { isSymbolicLink: () => true } : lstat(file, opts));
+  t.mock.method(fs, "readlinkSync", () => link);
+  const multi = { ...env, shares: true, roots: [a, b], chat: { home: b, folder: "child" } };
+  const first = scopes(multi, true)[0];
+  assert.equal(first.root, path.join(link, "child"));
+  assert.equal(scopes(multi)[0].root, link);
+  link = "\\\\dfs.invalid\\two\\folder";
+  assert.notEqual(scopes(multi, true)[0].key, first.key);
+  redirected = true;
+  assert.throws(() => scopes(multi), /local Solder storage/);
+  redirected = false;
+  link = b;
+  assert.throws(() => scopes(multi, true), /reconnect/);
+});
+
 test("case aliases require the same real workspace, project, home and source", (t) => {
   const { env, scope, a, file } = workspace(t);
   createProject(a);

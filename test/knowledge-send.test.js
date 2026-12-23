@@ -1140,6 +1140,65 @@ test("desktop user-data storage needs matching local host paths and keeps the ex
     globalStorageUri: { ...ctx.globalStorageUri, fsPath: alias }, globalStoragePath: alias }), /local/);
 });
 
+test("desktop shares keep grants, decisions and pending notes bound to the current target", { skip: process.platform !== "win32" }, async t => {
+  const { panel, chat, settings, memory, ui, ask, fresh, browse } = await memorySetup(t);
+  // A disposable folder stands in for a drive. Even the file IDs stay identical on remap.
+  const drive = chat.home, server = "storage.invalid", share = "\\\\" + server + "\\one\\ws";
+  const native = fs.realpathSync.native, stat = fs.statSync;
+  let target = share;
+  t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file) => {
+    if (file === drive || file.startsWith(drive + "\\")) {
+      if (!target) throw new Error("offline");
+      return "\\\\?\\UNC\\" + target.slice(2) + file.slice(drive.length);
+    }
+    if (file.startsWith("\\\\")) return file;
+    return native(file);
+  });
+  t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any} */ options) =>
+    stat(file.startsWith("\\\\") ? drive + file.slice(share.length) : file, options));
+  const desktop = ui.api = { ...api, UIKind: { Desktop: 1 }, env: { appHost: "desktop", uiKind: 1 },
+    workspace: { ...api.workspace }, window: { ...api.window, showWarningMessage: () => "Enable" } };
+  const open = (root = drive, authority = "") => {
+    panel.tools.roots = () => [root];
+    desktop.workspace.workspaceFolders = [{ uri: { scheme: "file", authority, fsPath: root } }];
+    Object.assign(fresh(""), { home: root, folder: "origin" });
+  };
+  open();
+  const page = await browse();
+  assert.ok(!page.ready && page.token);
+  assert.ok((await browse({ token: page.token, action: "toggle" })).ready);
+  await ask("Use tabs for ledger exports.", "Decision|ledger-format|Ledger exports use tabs.");
+  open(share, server);
+  assert.equal(memory.page.brain(settings).mode, "ready");
+  assert.equal((await browse()).items[0].text, "Ledger exports use tabs.");
+  open(share, "other.invalid");
+  assert.match((await browse()).error, /trusted/);
+  open();
+  assert.match(await ask("Check ledger exports."), /Ledger exports use tabs/);
+  const [scope] = ui.choices();
+  const file = path.join(drive, "origin", "notes.md");
+  fs.writeFileSync(file, "example");
+  const note = ui.store.save(scope, { kind: "Finding", text: marker, source: snapshot(scope, file, 1) });
+  desktop.window.showWarningMessage = () => "Attach";
+  await ui.actions(scope, note);
+  const handle = ui.pending.get(panel.chat.id).chip.id;
+  const send = () => ui.forSend(panel.chat.id, handle);
+  assert.equal(send().text, marker);
+  desktop.workspace.textDocuments = [{ isDirty: true, uri: { scheme: "file", fsPath: file } }];
+  assert.throws(send, /source/);
+  desktop.workspace.textDocuments = [];
+  await ask("Use pipes for ledger exports.", "Decision|ledger-format|Ledger exports use pipes.", async () => {
+    target = "\\\\" + server + "\\two\\ws";
+  });
+  assert.throws(send, /changed/);
+  assert.deepEqual(ui.store.list(ui.choices()[0]), []);
+  assert.ok(!(await browse()).levels[0].on);
+  target = "";
+  assert.match((await browse()).error, /reconnect/);
+  target = share;
+  assert.equal((await browse()).items[0].text, "Ledger exports use tabs.");
+});
+
 test("Personal keeps a folder pause across master and level changes without granting another gateway", async t => {
   const { memory, settings, scope, browse, sent } = await memorySetup(t);
   memory.ui.api = { ...api, window: { ...api.window, showWarningMessage: () => "Enable" } };

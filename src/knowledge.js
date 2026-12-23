@@ -13,7 +13,8 @@ const MAX_SOURCE = 2 * 1024 * 1024;
 const CONTROL = /[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
 const SECRET = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+(?:\S{20,}|\S{10,}$)|(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*["']?[^\s'"]{7,}|:\/\/[^/\s]+:[^/\s]+@/i;
 const CHANGED = "This note changed or was forgotten. Open Project knowledge again.";
-const UNSAFE = "Choose a saved local text file inside this folder (up to 2 MiB, no links or credential files).";
+const UNSAFE = "Choose a saved text file inside this folder (up to 2 MiB, no links or credential files).";
+const UNRESOLVED = "Solder couldn't confirm this folder. Check access, reconnect the drive or open the share directly in desktop VS Code.";
 
 /** Only these messages may reach the UI. Raw filesystem errors can contain private paths. */
 class KnowledgeError extends Error {}
@@ -51,62 +52,145 @@ function candidate(folder, full) { return inside(spelling(folder), spelling(full
 
 /** @param {string} full */
 function local(full) {
-  if (!path.isAbsolute(full) || /^[\\/]{2}/.test(full) || CONTROL.test(full))
+  if (!path.isAbsolute(full) || /^[\\/]{2}/.test(full) || CONTROL.test(full) ||
+      (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(full)))
     throw new KnowledgeError("Project knowledge needs a local folder.");
   return path.resolve(full);
 }
 
-/** @param {string} full */
-function canonical(full) { return local(fs.realpathSync.native(local(full))); }
+/** Only ordinary server/share names. Normalize native UNC prefixes and the
+ * server and share, never the case of the path within the share.
+ * @param {string} full */
+function sharePath(full) {
+  if (process.platform !== "win32" || !full || CONTROL.test(full)) return "";
+  const name = full.replaceAll("/", "\\").replace(/^(?:\\\\[?.]|\\\?\?)\\UNC\\/i, "\\\\");
+  const m = /^\\\\([^\\/:?*"<>|@ ]+)\\([^\\/:?*"<>|]+)(\\[^:?*"<>|]*)?$/.exec(name);
+  if (!m || /[. ]$/.test(m[1]) || /[. ]$/.test(m[2])) return "";
+  return path.resolve("\\\\" + m[1].toLowerCase() + "\\" + m[2].toLowerCase() + (m[3] || ""));
+}
+
+/** A mapped DFS folder can fail native resolution below a known share.
+ * Use a confirmed UNC ancestor plus plain directory entries only. Never
+ * invent a target from a drive letter or open a server named by a link.
+ * @param {string} full @param {string} boundary */
+function canonical(full, boundary = "") {
+  if (!boundary) return local(fs.realpathSync.native(local(full)));
+  let current = full;
+  try {
+    for (;;) {
+      let real = "";
+      try { real = fs.realpathSync.native(current); }
+      catch (error) {
+        // Some redirectors cannot produce a final name. Missing files,
+        // disconnected drives and ordinary IO errors must stay unavailable.
+        if (!["EPERM", "EINVAL", "UNKNOWN", "ENOTSUP"].includes(/** @type {any} */ (error).code)) break;
+      }
+      const unc = sharePath(real);
+      if (unc) return path.join(unc, path.relative(current, full));
+      const drive = real.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "");
+      if (/^[a-z]:\\/i.test(drive) && current === full && !sharePath(full)) return local(drive);
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        if (!candidate(current, boundary)) break;
+        const link = sharePath(fs.readlinkSync(current));
+        if (link) return path.join(link, path.relative(current, full));
+        break;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  } catch { /* unavailable */ }
+  throw new KnowledgeError(UNRESOLVED);
+}
+
+/** @param {string} storage */
+function storagePath(storage) {
+  try { return local(fs.realpathSync.native(local(storage))); }
+  catch { throw new KnowledgeError("Project knowledge needs local Solder storage. Use a local VS Code desktop profile and folder."); }
+}
 
 /**
  * An unfocused multi-root chat must choose a root explicitly. Never substitute another
  * root on loss of a project, its trust, a working folder, or the chat's home.
- * @param {{roots:string[], chat:any, storage:string, trusted:boolean, remote:boolean}} env
+ * @param {{roots:string[], chat:any, storage:string, trusted:boolean, remote:boolean, shares?:boolean}} env
  * @returns {Scope[]}
  */
-function scopes({ roots, chat, storage, trusted, remote }, automatic = false) {
-  if (!trusted || remote || !roots.length) throw new KnowledgeError("Open a trusted local workspace to use Project knowledge.");
-  const listed = roots.map(local);
-  const real = listed.map(canonical);
+function scopes({ roots, chat, storage, trusted, remote, shares = false }, automatic = false) {
+  if (!trusted || remote || !roots.length) throw new KnowledgeError("Open a trusted folder in a local VS Code desktop window to use Project knowledge.");
+  const workspacePath = (/** @type {string} */ full) => (shares && sharePath(full)) || local(full);
+  const listed = roots.map(workspacePath);
+  const unavailable = "Open this chat's trusted project or working folder in this workspace first.";
+  // Resolve once per check. A saved home or project is not authority to probe another share.
+  /** @type {Map<string,string>} */
+  const targets = new Map();
+  const resolve = (/** @type {string} */ full) => {
+    const known = targets.get(full);
+    if (known) return known;
+    const boundary = listed.filter(r => candidate(r, full)).sort((a, b) => b.length - a.length)[0];
+    if (!boundary && shares) throw new KnowledgeError(unavailable);
+    const target = canonical(full, shares ? boundary : "");
+    targets.set(full, target);
+    return target;
+  };
+  const real = listed.map(resolve);
   // Do not create the database inside a workspace, even through a junction.
   local(storage);
-  fs.mkdirSync(storage, { recursive: true, mode: 0o700 });
-  const store = canonical(storage);
+  if (!fs.lstatSync(storage, { throwIfNoEntry: false })) {
+    storagePath(path.dirname(storage));
+    fs.mkdirSync(storage, { recursive: true, mode: 0o700 });
+  }
+  const store = storagePath(storage);
   if (real.some((root) => inside(root, store))) throw new KnowledgeError("Solder storage must be outside this workspace.");
-  const project = chat.project ? local(chat.project) : "";
-  const home = chat.home ? local(chat.home) : listed[0];
-  const working = chat.folder ? local(path.resolve(home, chat.folder)) : project;
+  const project = chat.project ? workspacePath(chat.project) : "";
+  const home = chat.home ? workspacePath(chat.home) : listed[0];
+  const working = chat.folder ? workspacePath(path.resolve(home, chat.folder)) : project;
   let added = 0;
-  const unavailable = "Open this chat's trusted project or working folder in this workspace first.";
   // The tools resolve relative paths against the first workspace folder
   // when projectKey matches. Don't bind a note to a different real home.
   if (chat.folder && !path.isAbsolute(chat.folder) && projectKey(home) === projectKey(listed[0]) &&
-      canonical(home) !== real[0]) throw new KnowledgeError(unavailable);
+      resolve(home) !== real[0]) throw new KnowledgeError(unavailable);
+  /** @type {Map<string,string[]>} */
+  const ids = new Map();
+  const identity = (/** @type {string} */ full) => {
+    const known = ids.get(full);
+    if (known) return known;
+    let stat;
+    try { stat = fs.statSync(full, { bigint: true }); }
+    catch { throw new KnowledgeError(UNRESOLVED); }
+    if (!stat.isDirectory()) throw new KnowledgeError(unavailable);
+    const target = resolve(full);
+    const id = [target, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
+    if (sharePath(target)) {
+      if (!stat.ino) throw new KnowledgeError(UNRESOLVED);
+      // Keep distinct DFS namespaces separate even when referred to one backend.
+      if (sharePath(full) && path.parse(full).root !== path.parse(target).root) id.push(full);
+    }
+    ids.set(full, id);
+    return id;
+  };
   const owner = (/** @type {string} */ full) => {
-    const root = listed.filter((r, i) => candidate(r, full) && inside(real[i], canonical(full))).sort((a, b) => b.length - a.length)[0];
-    if (!root || !fs.statSync(full).isDirectory())
-      throw new KnowledgeError(unavailable);
+    const root = listed.filter((r, i) => candidate(r, full) && inside(real[i], resolve(full))).sort((a, b) => b.length - a.length)[0];
+    if (!root) throw new KnowledgeError(unavailable);
+    identity(full);
     return root;
   };
   if (project) {
     // A fresh list fails closed even when another window removed the list or it is unreadable.
     const item = new ProjectList(path.join(storage, "projects.json")).items.find((i) =>
-      spelling(i.path) === spelling(project) && canonical(i.path) === canonical(project));
+      spelling(i.path) === spelling(project) && resolve(workspacePath(i.path)) === resolve(project));
     if (!item || owner(project) !== owner(working) || !candidate(project, working)
-        || !inside(canonical(project), canonical(working)) || !isProject(project)) throw new KnowledgeError(unavailable);
+        || !inside(resolve(project), resolve(working)) || !isProject(project)) throw new KnowledgeError(unavailable);
     added = item.added;
   } else if (!working && chat.home) owner(home);
   const workspace = working && !project ? owner(working) : "";
   const choices = project ? [project] : working ? [automatic ? working : workspace] : listed;
   return choices.map((folder) => {
-    const root = canonical(folder);
-    const stat = fs.statSync(root, { bigint: true });
-    if (!stat.isDirectory()) throw new KnowledgeError(unavailable);
-    const key = digest(JSON.stringify([!!project, root, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)]));
+    const root = resolve(folder);
+    const key = digest(JSON.stringify([!!project, ...identity(folder)]));
     const nested = real.filter((r) => r !== root && inside(root, r));
-    const binding = digest(JSON.stringify([chat.id, key, spelling(folder), listed.map(spelling), real, spelling(home), canonical(home),
-      spelling(working), working && canonical(working), added, store]));
+    const workingTarget = working && resolve(working);
+    const binding = digest(JSON.stringify([chat.id, key, spelling(folder), listed.map(spelling), real, spelling(home), resolve(home),
+      spelling(working), sharePath(workingTarget) ? identity(working) : workingTarget, added, store]));
     return { root, folder, key, binding, nested };
   });
 }
@@ -126,24 +210,25 @@ function validSource(source) {
  * @param {string} [observed] Full document text seen by read_file. @returns {Source} */
 function snapshot(scope, full, line, dirty = [], observed) {
   try {
-    if (!candidate(scope.folder, local(full)) || canonical(scope.folder) !== scope.root) throw new KnowledgeError(UNSAFE);
-    const resolved = canonical(full);
+    const boundary = sharePath(scope.root) ? scope.folder : "";
+    if (!candidate(scope.folder, (boundary && sharePath(full)) || local(full)) || canonical(scope.folder, boundary) !== scope.root) throw new KnowledgeError(UNSAFE);
+    const resolved = canonical(full, boundary);
     const file = path.relative(scope.root, resolved);
     const source = { file, line, hash: "0".repeat(64) };
     if (!validSource(source) || !inside(scope.root, resolved) || spelling(path.relative(scope.folder, full)) !== spelling(file))
       throw new KnowledgeError(UNSAFE);
-    let target = scope.root;
+    let target = scope.folder;
     for (const part of file.split(path.sep)) {
       target = path.join(target, part);
       if (fs.lstatSync(target).isSymbolicLink()) throw new KnowledgeError(UNSAFE);
     }
-    if (scope.nested.some((r) => inside(r, target)) || resolved !== target || unsaved(target, dirty)) throw new KnowledgeError(UNSAFE);
+    if (scope.nested.some((r) => inside(r, resolved)) || resolved !== path.join(scope.root, file) || unsaved(scope, file, dirty)) throw new KnowledgeError(UNSAFE);
     const before = fs.statSync(target, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n || before.size > MAX_SOURCE) throw new KnowledgeError(UNSAFE);
     const fd = fs.openSync(target, "r");
     try {
       const stat = fs.fstatSync(fd, { bigint: true });
-      if (stat.dev !== before.dev || stat.ino !== before.ino || stat.size !== before.size || canonical(full) !== target)
+      if (stat.dev !== before.dev || stat.ino !== before.ino || stat.size !== before.size || canonical(target, boundary) !== resolved)
         throw new KnowledgeError(UNSAFE);
       const bytes = Buffer.alloc(Number(stat.size) + 1);
       const n = fs.readSync(fd, bytes, 0, bytes.length, 0);
@@ -162,10 +247,15 @@ function snapshot(scope, full, line, dirty = [], observed) {
   } catch { throw new KnowledgeError(UNSAFE); }
 }
 
-/** @param {string} target @param {string[]} dirty */
-function unsaved(target, dirty) {
+/** @param {Scope} scope @param {string} file @param {string[]} dirty */
+function unsaved(scope, file, dirty) {
+  const target = path.join(scope.root, file);
   return dirty.some((p) => {
-    try { return canonical(p) === target; } catch { return p === target; }
+    if (sharePath(scope.root)) {
+      if (spelling(sharePath(p)) === spelling(target) || spelling(p) === spelling(path.join(scope.folder, file))) return true;
+      if (sharePath(p) && !candidate(scope.folder, p)) return false;
+    }
+    try { return canonical(p, sharePath(scope.root) ? scope.folder : "") === target; } catch { return p === target; }
   });
 }
 
@@ -175,7 +265,7 @@ function freshness(scope, source, dirty = []) {
   if (validSource(source)) {
     try {
       const now = snapshot(scope, path.join(scope.folder, source.file), source.line);
-      if (unsaved(path.join(scope.root, now.file), dirty)) return "Unsaved edits";
+      if (unsaved(scope, now.file, dirty)) return "Unsaved edits";
       return now.hash === source.hash ? "Unchanged" : "Changed";
     } catch { /* missing, unsaved, unreadable, or outside the scope */ }
   }
@@ -196,9 +286,15 @@ class Knowledge {
   /** @param {string} storage */
   constructor(storage) { this.file = path.join(storage, "knowledge.sqlite"); }
 
+  exists() {
+    storagePath(path.dirname(this.file));
+    return fs.existsSync(this.file);
+  }
+
   /** @template T @param {(db:import("node:sqlite").DatabaseSync)=>T} fn @returns {T} */
   withDB(fn) {
     try {
+      storagePath(path.dirname(this.file));
       const { DatabaseSync } = require("node:sqlite");
       const stat = fs.lstatSync(this.file, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new KnowledgeError("Unsafe project knowledge storage.");
@@ -281,4 +377,4 @@ class Knowledge {
   }
 }
 
-module.exports = { MAX_NOTES, digest, validate, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem };
+module.exports = { MAX_NOTES, digest, validate, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem, sharePath };

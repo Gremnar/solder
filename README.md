@@ -269,7 +269,7 @@ A project is a folder you work in, with its own rules, skills and chats. Everyth
 
 ### Project knowledge
 
-Open **⋯ → Project knowledge…** in a trusted local workspace. Pick a working folder first if more than one root applies. **Project memory** and **Personal memory** are independent and both start off. Your manual notes stay private until you attach one and press Send.
+Open **⋯ → Project knowledge…** in a trusted desktop workspace. On Windows you can open a mapped drive or a UNC share and keep notes, memory and vectors in your local VS Code profile. If Solder cannot confirm the folder, reconnect the drive or open the share directly. Pick a working folder first if more than one root applies. **Project memory** and **Personal memory** are independent and both start off. Your manual notes stay private until you attach one and press Send.
 
 #### Try automatic memory
 

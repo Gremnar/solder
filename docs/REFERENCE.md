@@ -124,7 +124,9 @@ Use `/coordinate --review <task>` to allow **one extra billed Tool request** on 
 
 ### Project knowledge
 
-In a trusted local workspace, open **⋯ → Project knowledge…**. Save up to 100 decisions and findings per scope, each on one line of up to 2,000 characters. A listed project in the workspace has its own notes. Other chats use a workspace folder. Choose one when several apply.
+In a trusted desktop workspace, open **⋯ → Project knowledge…**. Save up to 100 decisions and findings per scope, each on one line of up to 2,000 characters. A listed project in the workspace has its own notes. Other chats use a workspace folder. Choose one when several apply.
+
+On Windows, mapped drives and UNC shares work when Solder can verify the folder. Keep your VS Code profile on this PC. If a drive is unavailable, reconnect it or open the share directly. A different target can have a separate set of notes and project permissions. Personal memory follows its profile approval across trusted folders, including shares, unless paused here. Remote extension hosts and virtual workspaces are unsupported.
 
 Optionally link the cursor line in a saved text file in that folder. The link stays local. If the file changes, review the note and relink it or remove the link before sending.
 
@@ -136,7 +138,7 @@ Notes are stored unencrypted in the local VS Code profile. Keep secrets out. Sol
 
 Turn on **Settings → Memory → Automatic memory**. This application setting (`solder.automaticMemory`) defaults to off. Upgrades keep an explicit choice. A workspace cannot enable it. Windows policy `AutomaticMemory` can lock the switch on or off. Turning it on resumes existing approvals, including any optional meaning search or Assist review. It grants no new access.
 
-Select the brain in chat or use `/settings memory`. If the switch is missing after an upgrade, run **Developer: Reload Window**. Choose **Project** or **Personal** and confirm each gateway approval separately. The same controls are available in **⋯ → Project knowledge…** in a trusted local workspace. Both levels start off. Choose a working folder in an unfocused multi-root chat.
+Select the brain in chat or use `/settings memory`. If the switch is missing after an upgrade, run **Developer: Reload Window**. Choose **Project** or **Personal** and confirm each gateway approval separately. The same controls are available in **⋯ → Project knowledge…**. Both levels start off. Choose a working folder in an unfocused multi-root chat.
 
 The brain shows readiness for eligible chats. Hover for details. **Read** indicates a dispatched request with memory context. A successful local write briefly shows **Saved**, **Corrected** or **Removed**. Under **Recently modified**, search topics and text, page through older entries or select a topic for details. **Correct** protects your edit and **Forget…** asks before removing the entry. This list shows current versions only. Expand **Meaning search & Assist review** for separate permissions at each level.
 

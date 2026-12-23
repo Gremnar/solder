@@ -6,7 +6,7 @@ const { ProjectMemory } = require("./memory.js");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { MAX_NOTES, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem } = require("./knowledge.js");
+const { MAX_NOTES, Knowledge, KnowledgeError, scopes, snapshot, freshness, problem, sharePath } = require("./knowledge.js");
 
 /** @typedef {import("./knowledge.js").Scope} Scope */
 /** @typedef {import("./knowledge.js").Note} Note */
@@ -33,7 +33,7 @@ function warning(error) {
 function isLocalKnowledgeStorage(api, context, storage) {
   const uri = context.globalStorageUri;
   if (uri.fsPath !== storage || uri.authority || uri.query || uri.fragment) return false;
-  if (uri.scheme === "file") return true;
+  if (uri.scheme === "file") return process.platform !== "win32" || /^[a-z]:\\/i.test(storage);
   const ws = context.storageUri, id = context.extension?.id;
   if (uri.scheme !== "vscode-userdata" || api.env.appHost !== "desktop" || !api.UIKind || api.env.uiKind !== api.UIKind.Desktop ||
       !api.workspace.workspaceFolders?.length || context.extensionUri?.scheme !== "file" || context.extensionUri.authority || id !== "gremnar.solder" ||
@@ -70,10 +70,15 @@ class KnowledgeUI {
     if (chat.project && !this.panel.projects.has(chat.project)) throw new KnowledgeError(MOVED);
     if (chat.home === undefined && this.panel.store?.homeOf) chat = { ...chat, home: this.panel.store.homeOf(chat) };
     const { workspace, env } = this.api;
-    const remote = !!env.remoteName || !!workspace.workspaceFolders?.some(folder => folder.uri.scheme !== "file" || folder.uri.authority);
+    const shares = process.platform === "win32" && env.appHost === "desktop" && !!this.api.UIKind && env.uiKind === this.api.UIKind.Desktop;
+    // A file URI's authority can be the server of a share opened by the user.
+    // A remote extension host or a virtual workspace is still ineligible.
+    const remote = !!env.remoteName || env.appHost === "web" || !!workspace.workspaceFolders?.some(({ uri }) =>
+      uri.scheme !== "file" || uri.query || uri.fragment ||
+      (uri.authority && (!shares || sharePath(uri.fsPath).split("\\")[2] !== uri.authority.toLowerCase())));
     if (workspace.isTrusted && !remote && !isLocalKnowledgeStorage(this.api, this.panel.context, this.storage))
       throw new KnowledgeError("Project knowledge needs local Solder storage. Use a local VS Code desktop profile and folder.");
-    return scopes({ roots: this.panel.tools.roots(), chat, storage: this.storage, trusted: workspace.isTrusted, remote }, automatic);
+    return scopes({ roots: this.panel.tools.roots(), chat, storage: this.storage, trusted: workspace.isTrusted, remote, shares }, automatic);
   }
 
   /** Recheck across every user interaction. @param {string} binding */
