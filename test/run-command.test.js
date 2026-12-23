@@ -373,3 +373,84 @@ test("Mapped network drive workspace keeps mapped-drive cwd across prepareComman
 
   panel.chat = first;
 });
+
+test("SolderPanel.items() and sendStepOutput() surface run explanation, lifecycle states, outcomes, and exact command access", async t => {
+  const { panel, run, first, a } = await fixture(t);
+  const posted = /** @type {any[]} */ ([]);
+  panel.view = { webview: { postMessage: (/** @type {any} */ m) => posted.push(m) }, visible: true };
+  const multiline = "$items = Get-ChildItem -File\n$items.Count";
+  first.messages.push(
+    { role: "user", content: "Check files" },
+    { role: "assistant", content: "", tool_calls: [
+      { id: "c-run-1", type: "function", function: { name: "run", arguments: JSON.stringify({ command: multiline, explanation: "Count files in the folder." }) } },
+      { id: "c-run-2", type: "function", function: { name: "run", arguments: JSON.stringify({ command: "Get-Date" }) } },
+    ] },
+  );
+
+  // 1. Waiting for approval on call 1, queued on call 2; no timer on either; key changes when approval changes.
+  const keyQueued = panel.itemsKey(first);
+  run.approvals.push({ id: "ap-1", callId: "c-run-1", name: "run", command: multiline, cwd: a, explanation: "Count files in the folder." });
+  const keyApproval = panel.itemsKey(first);
+  assert.notEqual(keyApproval, keyQueued, "itemsKey updates when run approval opens");
+  let steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+  assert.equal(steps[0].explanation, "Count files in the folder.");
+  assert.equal(steps[0].commandPreview, "$items = Get-ChildItem -File …");
+  assert.equal(steps[0].runState, "approval");
+  assert.equal(steps[0].runStatus, "Waiting for approval");
+  assert.equal(steps[0].running, false);
+  assert.equal(steps[0].since, undefined);
+  assert.equal(steps[1].explanation, undefined);
+  assert.equal(steps[1].runState, "queued");
+  assert.equal(steps[1].runStatus, "Queued");
+
+  // 2. Folder wait (command-queued) -> still no run timer.
+  run.approvals = [];
+  run.queuedCommand = "c-run-1";
+  steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+  assert.equal(steps[0].runState, "folder");
+  assert.equal(steps[0].runStatus, "Waiting for folder");
+  assert.equal(steps[0].running, false);
+  assert.equal(steps[0].since, undefined);
+
+  // 3. Running -> carries exact runningSince and repeat flag; sendStepOutput returns exact command without raw output.
+  run.queuedCommand = "";
+  run.running = "c-run-1";
+  run.runningSince = 123456;
+  run.runningRepeat = true;
+  steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+  assert.equal(steps[0].running, true);
+  assert.equal(steps[0].since, 123456);
+  assert.equal(steps[0].runState, "running");
+  assert.equal(steps[0].runStatus, "Running · remembered");
+  assert.equal(steps[0].hasOutput, true);
+  panel.sendStepOutput("c-run-1");
+  const liveDetail = posted.findLast(m => m.type === "stepOutput" && m.id === "c-run-1")?.output || "";
+  assert.match(liveDetail, /Command request · remembered command/);
+  assert.ok(liveDetail.includes(a) && liveDetail.includes(multiline), "pending step expand exposes exact multiline command and folder");
+
+  // 4. All settled outcomes derive cleanly from existing tool metadata/content without extra stored fields.
+  const cases = [
+    { id: "o-ok", meta: { summary: "Command · exit 0", failed: false, ms: 340, invocation: { command: "Get-Date", cwd: a, repeat: false, kind: "run" } }, content: "Command · exit 0\nNo output.", wantOutcome: "ok", wantStatus: "Done" },
+    { id: "o-rem", meta: { summary: "Command · exit 0", failed: false, ms: 120, invocation: { command: "Get-Date", cwd: a, repeat: true, kind: "run" } }, content: "Command · exit 0\nNo output.", wantOutcome: "ok", wantStatus: "Done · remembered" },
+    { id: "o-fail", meta: { summary: "Command · exit 2", failed: true, ms: 850, invocation: { command: "exit 2", cwd: a, repeat: false, kind: "run" } }, content: "Command · exit 2\nboom", wantOutcome: "failed", wantStatus: "Failed · exit 2" },
+    { id: "o-to", meta: { summary: RUN.timeout, failed: true, ms: 5000, invocation: { command: "sleep", cwd: a, repeat: false, kind: "run" } }, content: RUN.timeout + "\nNote: a detached background process may still be running.", wantOutcome: "timeout", wantStatus: "Timed out · background process may still be running", detached: true },
+    { id: "o-stop", meta: { summary: RUN.stopped, failed: true, ms: 900, invocation: { command: "sleep", cwd: a, repeat: false, kind: "run" } }, content: RUN.stopped, wantOutcome: "stopped", wantStatus: "Stopped" },
+    { id: "o-dec", meta: { summary: "Command declined", failed: true }, content: "Command declined by the user.", wantOutcome: "declined", wantStatus: "Declined" },
+    { id: "o-unk", meta: { summary: "Command result unknown", failed: true, ms: 400 }, content: RUN.unknown, wantOutcome: "unknown", wantStatus: "Result unknown" },
+    { id: "o-skip", meta: { summary: "Not run: Run echo x", failed: true }, content: RUN.skippedAfterDecline, wantOutcome: "skipped", wantStatus: "Skipped · earlier declined" },
+  ];
+  panel.runs.delete(first.id);
+  first.messages = [
+    { role: "user", content: "Outcomes" },
+    { role: "assistant", content: "", tool_calls: cases.map(c => ({ id: c.id, type: "function", function: { name: "run", arguments: JSON.stringify({ command: "echo x", explanation: "Expl " + c.id }) } })) },
+    ...cases.map(c => ({ role: "tool", tool_call_id: c.id, content: c.content, meta: { name: "run", testStep: "ts-" + c.id, ...c.meta } })),
+  ];
+  const fold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
+  assert.ok(fold);
+  const settled = fold.items.filter((/** @type {any} */ i) => i.kind === "step");
+  for (let i = 0; i < cases.length; i++) {
+    assert.equal(settled[i].runOutcome, cases[i].wantOutcome, cases[i].id);
+    assert.equal(settled[i].runStatus, cases[i].wantStatus, cases[i].id);
+    if (cases[i].detached) assert.equal(settled[i].detached, true, cases[i].id);
+  }
+});

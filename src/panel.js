@@ -156,8 +156,130 @@ const CHANGE_ACTION = new Set(["undo", "undoTask", "review", "reviewTask"]);
 const BY_PLACE = new Set(["editMessage", "deleteMessage", ...CHANGE_ACTION]);
 const MAX_SELECTION_CHARS = 12_000;
 const SHOWN_OUTPUT_CHARS = 6_000;
-/** Cached display label/path per immutable tool-call object so rebuilding `items()` skips repeated JSON.parse calls. @type {WeakMap<any, {label: string, path: string}>} */
+/** Cached display metadata per immutable tool-call object so rebuilding `items()` skips repeated JSON.parse calls.
+ * @type {WeakMap<any, {label: string, path: string, explanation?: string, command?: string, commandPreview?: string, cwd?: string}>} */
 const callMetaCache = new WeakMap();
+
+/** Compact single-line preview of a command (first line + ellipsis for multiline) for compact step rows. @param {string} command */
+function compactCommandPreview(command) {
+  const normalized = commandRunner.normalizeCommand(command);
+  if (!normalized) return "";
+  const lines = normalized.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (!lines.length) return "";
+  const first = lines[0].replace(/\s+/g, " ");
+  const max = 88;
+  if (first.length > max) return first.slice(0, max - 1).trimEnd() + "…";
+  return lines.length > 1 ? first + " …" : first;
+}
+
+/** Parse and cache immutable tool-call display metadata (including normalized `run` explanation and command preview). @param {any} call */
+function callMetaOf(call) {
+  let meta = callMetaCache.get(call);
+  if (meta) return meta;
+  let args = parseArguments(call.function.name, call.function.arguments, false).args;
+  // Preserve readable command labels for pre-0.11.0 saved chats ({ program, args, cwd }) or malformed calls without relaxing live validation.
+  if (call.function.name === "run" && !args.command) {
+    try {
+      const legacy = JSON.parse(call.function.arguments);
+      if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) args = legacy;
+    } catch { /* keep empty args */ }
+  }
+  if (call.function.name === "run") {
+    const explanation = commandRunner.normalizeExplanation(args.explanation);
+    const command = typeof args.command === "string" && args.command.trim()
+      ? commandRunner.normalizeCommand(args.command)
+      : [args.program, ...(Array.isArray(args.args) ? args.args : [])].filter((word) => typeof word === "string").join(" ").trim();
+    const cwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
+    meta = {
+      label: labelOf(call.function.name, args),
+      path: "",
+      ...(explanation ? { explanation } : {}),
+      ...(command ? { command, commandPreview: compactCommandPreview(command) } : {}),
+      ...(cwd ? { cwd } : {}),
+    };
+  } else {
+    meta = { label: labelOf(call.function.name, args), path: args.path || "" };
+  }
+  callMetaCache.set(call, meta);
+  return meta;
+}
+
+/**
+ * Derive compact human-readable final status and outcome category for a settled `run` step from existing
+ * message metadata and content (no extra persisted fields).
+ * @param {any} summary @param {boolean} failed @param {any} content @param {any} invocation
+ * @returns {{outcome: "ok"|"failed"|"timeout"|"stopped"|"declined"|"unknown"|"skipped", status: string, detached: boolean}}
+ */
+function describeRunOutcome(summary, failed, content, invocation) {
+  const raw = String(summary || "").trim();
+  const text = String(content || "");
+  const detached = text.includes("detached background process may still be running");
+  const repeat = !!invocation?.repeat;
+  /** @type {"ok"|"failed"|"timeout"|"stopped"|"declined"|"unknown"|"skipped"} */
+  let outcome = failed ? "failed" : "ok";
+  let status = failed ? "Failed" : "Done";
+  const exitMatch = /^Command · exit (-?\d+)\b/.exec(raw);
+  if (raw === "Command declined" || /^Declined\b/i.test(raw)) {
+    outcome = "declined";
+    status = "Declined";
+  } else if (raw === RUN.timeout || /timed out/i.test(raw)) {
+    outcome = "timeout";
+    status = "Timed out";
+  } else if (raw === RUN.stopped || raw === "Command stopped" || / · stopped$/i.test(raw) || text === TEXTS.notRunStopped || /stopped by the user/i.test(raw)) {
+    outcome = "stopped";
+    status = "Stopped";
+  } else if (raw === "Command result unknown" || text === RUN.unknown) {
+    outcome = "unknown";
+    status = "Result unknown";
+  } else if (raw === RUN.limit || /exceeded 2 MiB/i.test(raw)) {
+    outcome = "failed";
+    status = "Stopped · 2 MiB limit";
+  } else if (raw === RUN.start) {
+    outcome = "failed";
+    status = "Couldn't start shell";
+  } else if (raw === RUN.capture) {
+    outcome = "failed";
+    status = "Output capture failed";
+  } else if (raw === RUN.interrupted) {
+    outcome = "failed";
+    status = "Ended without exit code";
+  } else if (raw === "Command not run after your message" || text.startsWith(RUN.skippedAfterSteer)) {
+    outcome = "skipped";
+    status = "Skipped · new message";
+  } else if (text === RUN.skippedAfterDecline) {
+    outcome = "skipped";
+    status = "Skipped · earlier declined";
+  } else if (raw === RUN.problems.folder.summary) {
+    outcome = "failed";
+    status = "Folder unavailable";
+  } else if (raw === RUN.problems.invalid.summary) {
+    outcome = "failed";
+    status = "Invalid request";
+  } else if (/^Not run \(plan\/review\)/i.test(raw)) {
+    outcome = "skipped";
+    status = "Not run · plan/review";
+  } else if (raw === "Command not run" || /^Not run\b/i.test(raw)) {
+    outcome = "skipped";
+    status = "Not run";
+  } else if (exitMatch) {
+    const code = Number(exitMatch[1]);
+    if (code === 0 && !failed) {
+      outcome = "ok";
+      status = "Done";
+    } else {
+      outcome = "failed";
+      status = `Failed · exit ${code}`;
+    }
+  } else if (!failed) {
+    outcome = "ok";
+    status = "Done";
+  } else if (raw) {
+    status = raw.length > 60 ? raw.slice(0, 59).trimEnd() + "…" : raw;
+  }
+  if (repeat && outcome !== "declined" && outcome !== "skipped") status += " · remembered";
+  if (detached) status += " · background process may still be running";
+  return { outcome, status, detached };
+}
 const TRANSCRIPT_WINDOW = 40;
 const TRANSCRIPT_STEP = 40;
 const WINDOW_STRIDE = 20;
@@ -3207,6 +3329,9 @@ class SolderPanel {
         clearWait();
         active.finishing = false;
         active.running = "";
+        active.runningSince = 0;
+        active.runningRepeat = false;
+        active.queuedCommand = "";
         if (noticeUp) break;
         setStatus(event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
           : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…");
@@ -3253,6 +3378,9 @@ class SolderPanel {
         active.finishing = true;
         active.publishedCount = active.chat.messages.length;
         active.running = "";
+        active.runningSince = 0;
+        active.runningRepeat = false;
+        active.queuedCommand = "";
         clearWait();
         if (!noticeUp) setStatus("");
         if (isViewed) this._itemsGen++;
@@ -3260,16 +3388,38 @@ class SolderPanel {
       case "message":
         this._resetRunLive(active);
         active.running = "";
+        active.runningSince = 0;
+        active.runningRepeat = false;
+        active.queuedCommand = "";
         setStatus("");
         clearWait();
         if (active.finishing && active.chat.messages.length === active.publishedCount) return;
         if (isViewed) this._itemsGen++;
         break;
-      case "command-queued": active.finishing = false; active.running = ""; setStatus("Waiting for the command folder…"); clearWait(); if (isViewed) this._itemsGen++; break;
-      case "running": active.finishing = false; active.running = event.id; active.runningSince = Date.now(); setStatus(""); clearWait(); if (isViewed) this._itemsGen++; break;
+      case "command-queued":
+        active.finishing = false;
+        active.running = "";
+        active.runningSince = 0;
+        active.runningRepeat = false;
+        active.queuedCommand = event.id || "";
+        setStatus("Waiting for the command folder…");
+        clearWait();
+        if (isViewed) this._itemsGen++;
+        break;
+      case "running":
+        active.finishing = false;
+        active.running = event.id;
+        active.runningSince = typeof event.since === "number" && event.since > 0 ? event.since : Date.now();
+        active.runningRepeat = !!event.repeat;
+        active.queuedCommand = "";
+        setStatus("");
+        clearWait();
+        if (isViewed) this._itemsGen++;
+        break;
       case "titled": break; // the new title goes out with the state below
       case "approval":
         active.approvals.push(event);
+        if (isViewed) this._itemsGen++;
         if (interactive) {
           if (!isViewed) {
             // You're reading or working in another chat: a banner there, and a notification (the task waits for you).
@@ -3282,7 +3432,10 @@ class SolderPanel {
           }
         }
         break;
-      case "approval-done": active.approvals = active.approvals.filter((/** @type {any} */ a) => a.id !== event.id); break;
+      case "approval-done":
+        active.approvals = active.approvals.filter((/** @type {any} */ a) => a.id !== event.id);
+        if (isViewed) this._itemsGen++;
+        break;
       case "usage":
         active.answerTokens = event.answer;
         this.lastAnswers.set(active.id, event.answer);
@@ -3329,6 +3482,9 @@ class SolderPanel {
           clearWait();
           this._resetRunLive(active);
           active.running = "";
+          active.runningSince = 0;
+          active.runningRepeat = false;
+          active.queuedCommand = "";
           active.approvals = [];
           if (interactive && !isViewed) {
             this.awayDone = [{ id: active.id, title }, ...this.awayDone.filter((entry) => entry.id !== active.id)].slice(0, 16);
@@ -5477,21 +5633,47 @@ class SolderPanel {
     if (!id || !this.view) return;
     const messages = this.chat.messages;
     let output = "";
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      if (m.role === "tool" && (m.meta?.testStep || m.tool_call_id) === id) {
-        const invocation = m.meta?.invocation;
-        // What was asked for, where, and whether a remembered approval stood in for a card. Not proof that it ran.
-        const kind = invocation?.kind === "run" ? "Command request" : "Test request";
-        const detail = invocation ? (invocation.repeat ? kind + " · remembered command" : kind)
-          + "\nWorking folder\n" + invocation.cwd + "\nCommand\n" + invocation.command + "\n\n" : "";
-        const text = detail + String(m.content || "");
-        output = (m.meta?.name === "delegate" || m.meta?.name === "run") ? text
-          : text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
-        break;
+    const activeRun = this.runs.get(this.chat.id);
+    if (activeRun) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        if (m.role === "tool" && (m.meta?.testStep || m.tool_call_id) === id) break;
+        if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
+          const call = m.tool_calls.find((/** @type {any} */ c) => c.id === id && c.function?.name === "run");
+          if (call) {
+            const meta = callMetaOf(call);
+            const card = activeRun.approvals?.find((/** @type {any} */ a) => a.name === "run" && a.callId === id);
+            const baseDir = activeRun.tools?.base?.() || this.tools?.base?.() || "";
+            const cwd = card?.cwd || (meta.cwd && baseDir ? path.resolve(baseDir, meta.cwd) : baseDir || meta.cwd || "");
+            const command = card?.command || meta.command || "";
+            const repeat = activeRun.running === id && activeRun.runningRepeat;
+            if (command) {
+              output = (repeat ? "Command request · remembered command" : "Command request")
+                + (cwd ? "\nWorking folder\n" + cwd : "")
+                + "\nCommand\n" + command;
+            }
+          }
+          break;
+        }
       }
     }
-    if (!output) output = this.runs.get(this.chat.id)?.subagents?.get(id)?.output || "";
+    if (!output) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        if (m.role === "tool" && (m.meta?.testStep || m.tool_call_id) === id) {
+          const invocation = m.meta?.invocation;
+          // What was asked for, where, and whether a remembered approval stood in for a card. Not proof that it ran.
+          const kind = invocation?.kind === "run" ? "Command request" : "Test request";
+          const detail = invocation ? (invocation.repeat ? kind + " · remembered command" : kind)
+            + "\nWorking folder\n" + invocation.cwd + "\nCommand\n" + invocation.command + "\n\n" : "";
+          const text = detail + String(m.content || "");
+          output = (m.meta?.name === "delegate" || m.meta?.name === "run") ? text
+            : text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
+          break;
+        }
+      }
+    }
+    if (!output) output = activeRun?.subagents?.get(id)?.output || "";
     this.view.webview.postMessage({ type: "stepOutput", chatId: this.chat.id, id, output });
   }
 
@@ -5508,7 +5690,8 @@ class SolderPanel {
     const run = this.runs.get(chat.id);
     const lastLen = typeof last?.content === "string" ? last.content.length : 0;
     const lastCalls = Array.isArray(last?.tool_calls) ? last.tool_calls.length : 0;
-    return `${chat.id}|${this._itemsGen}|${this._itemsExtra}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${run ? 1 : 0}|${run ? run.running : ""}|${run ? run.runningSince : 0}|${chat.forkedFrom?.title || ""}`;
+    const runApprovals = run && run.approvals?.length ? run.approvals.map((/** @type {any} */ a) => a.callId || a.id).join(",") : "";
+    return `${chat.id}|${this._itemsGen}|${this._itemsExtra}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${run ? 1 : 0}|${run ? run.running : ""}|${run ? run.runningSince : 0}|${run ? run.queuedCommand || "" : ""}|${runApprovals}|${chat.forkedFrom?.title || ""}`;
   }
 
   /** Cancel any queued webview delta-coalescing timer. */
@@ -5733,20 +5916,11 @@ class SolderPanel {
         if (message.content?.trim()) flat.push({ kind: "answer", text: message.content, incomplete: !!message.meta?.incomplete, turn });
         for (const call of message.tool_calls || []) {
           if (call.function.name === "plan") continue; // from before plans were taken out: not shown
-          let meta = callMetaCache.get(call);
-          if (!meta) {
-            let args = parseArguments(call.function.name, call.function.arguments, false).args;
-            // Preserve readable command labels for pre-0.11.0 saved chats ({ program, args, cwd }) without relaxing live validation.
-            if (call.function.name === "run" && !args.command) {
-              try {
-                const legacy = JSON.parse(call.function.arguments);
-                if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) args = legacy;
-              } catch { /* keep empty args */ }
-            }
-            meta = { label: labelOf(call.function.name, args), path: args.path || "" };
-            callMetaCache.set(call, meta);
-          }
+          const meta = callMetaOf(call);
           const step = { kind: "step", id: call.id, name: call.function.name, label: meta.label,
+            ...(meta.explanation ? { explanation: meta.explanation } : {}),
+            ...(meta.commandPreview ? { commandPreview: meta.commandPreview } : {}),
+            ...(meta.cwd ? { cwd: meta.cwd } : {}),
             pending: true, path: meta.path, turn };
           steps.set(call.id, step);
           flat.push(step);
@@ -5760,7 +5934,12 @@ class SolderPanel {
         if (meta.testStep) step.id = meta.testStep;
         if (step.name === "run" && step.label === "Run" && typeof meta.label === "string" && meta.label.trim()) step.label = meta.label;
         const summary = meta.testStep ? step.label + " · " + String(meta.summary || "") : meta.summary;
+        const runInfo = step.name === "run" ? describeRunOutcome(meta.summary, !!meta.failed, message.content, meta.invocation) : null;
+        if (step.name === "run" && !step.commandPreview && meta.invocation?.command) {
+          step.commandPreview = compactCommandPreview(meta.invocation.command);
+        }
         Object.assign(step, { at: index, pending: false, summary, failed: !!meta.failed,
+          ...(runInfo ? { runOutcome: runInfo.outcome, runStatus: runInfo.status, ...(runInfo.detached ? { detached: true } : {}), ...(meta.invocation?.repeat ? { remembered: true } : {}) } : {}),
           hasOutput: !!message.content,
           change: !!(meta.change || (subChanges && subChanges.length)),
           changeCount: subChanges ? subRemaining : (meta.change && !meta.undone ? 1 : 0),
@@ -5785,6 +5964,26 @@ class SolderPanel {
         step.running = true;
         step.label = sub.label;
         step.since = sub.since;
+      } else if (step.name === "run") {
+        step.hasOutput = !!(step.commandPreview || step.label !== "Run");
+        if (activeRun && step.id === activeRun.running) {
+          step.running = true;
+          step.since = activeRun.runningSince;
+          step.runState = "running";
+          step.runStatus = activeRun.runningRepeat ? "Running · remembered" : "Running";
+        } else if (activeRun && activeRun.approvals?.some((/** @type {any} */ a) => a.name === "run" && a.callId === step.id)) {
+          step.running = false;
+          step.runState = "approval";
+          step.runStatus = "Waiting for approval";
+        } else if (activeRun && activeRun.queuedCommand === step.id) {
+          step.running = false;
+          step.runState = "folder";
+          step.runStatus = "Waiting for folder";
+        } else {
+          step.running = false;
+          step.runState = "queued";
+          step.runStatus = "Queued";
+        }
       } else {
         step.running = !!activeRun && step.id === activeRun.running;
         if (step.running) step.since = activeRun.runningSince; // the panel shows a clock on it

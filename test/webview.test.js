@@ -1339,3 +1339,75 @@ test("panel responsiveness: formatClock starts at 1s, pending send is honest and
   assert.doesNotMatch(finHtml, /id="status"|id="after-live"|id="live"/);
   assert.equal((finHtml.match(/class="answer"/g) || []).length, 1, "finishing renders exactly one authoritative answer");
 });
+
+test("run lifecycle step rendering: waiting suppresses Working spinner, running shows live clock, outcomes and escaping stay clean", () => {
+  const { onMessage, baseState, elements, doc, sandbox } = panelSession();
+  const s = sandbox.window.__solder;
+  const transcript = elements.get("transcript");
+  /** @type {any[]} */
+  const nodes = [];
+  transcript.children = nodes;
+  doc.createElement = () => {
+    const holder = { innerHTML: "", content: { get firstElementChild() { return { html: holder.innerHTML }; } } };
+    return holder;
+  };
+  transcript.appendChild = (/** @type {any} */ node) => { nodes.push(node); return node; };
+  transcript.replaceChild = (/** @type {any} */ fresh, /** @type {any} */ old) => { const idx = nodes.indexOf(old); if (idx >= 0) nodes[idx] = fresh; return old; };
+  const rendered = () => nodes.map((n) => n.html).join("") || transcript.innerHTML;
+
+  // Duration formatting (sub-second runDuration + no 1:60 rollover).
+  assert.equal(s.runDuration(40), "<0.1s");
+  assert.equal(s.runDuration(340), "0.3s");
+  assert.equal(s.runDuration(59_600), "1:00");
+  assert.equal(s.runDuration(119_600), "2:00");
+  assert.equal(s.elapsed(200, false), "");
+  assert.equal(s.elapsed(200, true), "0s");
+  assert.equal(s.elapsed(65_000, true), "1:05");
+
+  // Waiting for approval: step shows explanation + "Waiting for approval" without a timer, and #status spinner is suppressed.
+  onMessage({ data: baseState({
+    busy: true, status: "",
+    approvals: [{ id: "ap1", name: "run", label: "Run Get-Date", command: "Get-Date", explanation: "Show local date.", reason: "Ask", cwd: "pkg", chatId: "c1", repeatable: true }],
+    chat: { id: "c1", title: "Test", itemsKey: "r-wait", tokens: 0, freeTokens: 0, context: 0, assistContext: 0, compactAt: 100_000, items: [
+      { kind: "step", id: "c1", name: "run", label: "Run Get-Date", explanation: "Show **local** date & <script>x</script>.", commandPreview: "Get-Date", pending: true, running: false, hasOutput: true, runState: "approval", runStatus: "Waiting for approval" },
+    ] },
+  }) });
+  const waitHtml = rendered();
+  assert.match(waitHtml, /class="step waiting run-approval run-step"/);
+  assert.match(waitHtml, /Show \*\*local\*\* date &amp; &lt;script&gt;x&lt;\/script&gt;\./);
+  assert.doesNotMatch(waitHtml, /<script>/);
+  assert.match(waitHtml, /Waiting for approval/);
+  assert.doesNotMatch(waitHtml, /class="time"|id="status"/, "no run timer or misleading Working spinner while waiting for approval");
+
+  // Running: live data-since clock starts at 0s, explanation & compact command shown, no unsolicited raw output.
+  const since = Date.now() - 2200;
+  onMessage({ data: baseState({
+    busy: true, status: "", approvals: [],
+    chat: { id: "c1", title: "Test", itemsKey: "r-run", tokens: 0, freeTokens: 0, context: 0, assistContext: 0, compactAt: 100_000, items: [
+      { kind: "step", id: "c1", name: "run", label: "Run Get-Date", explanation: "Show local date.", commandPreview: "Get-Date", pending: true, running: true, since, hasOutput: true, runState: "running", runStatus: "Running · remembered" },
+    ] },
+  }) });
+  const runHtml = rendered();
+  assert.match(runHtml, /class="step running run-step"/);
+  assert.match(runHtml, /Running · remembered/);
+  assert.match(runHtml, /data-since=".*" data-zero="1">2s<\/span>/);
+  assert.match(runHtml, /class="step-cmd" dir="ltr">Get-Date<\/span>/);
+  assert.doesNotMatch(runHtml, /<pre class="out"/);
+
+  // Settled outcomes: ok, failed, stopped (neutral), declined (neutral, no time), detached, and blank-explanation fallback.
+  const okStep = s.step({ kind: "step", id: "s1", name: "run", label: "Run Get-Date", explanation: "Show local date.", commandPreview: "Get-Date", pending: false, failed: false, hasOutput: true, ms: 340, runOutcome: "ok", runStatus: "Done" });
+  assert.match(okStep, /class="step ok run-step"/);
+  assert.match(okStep, />Done<\/span><span class="time" title="Command run time">0\.3s<\/span>/);
+  const failStep = s.step({ kind: "step", id: "s2", name: "run", label: "Run exit 2", explanation: "Verify math.", commandPreview: "exit 2", pending: false, failed: true, hasOutput: true, ms: 1200, runOutcome: "failed", runStatus: "Failed · exit 2" });
+  assert.match(failStep, /class="step failed run-step"/);
+  assert.match(failStep, /Failed · exit 2/);
+  assert.match(failStep, />1\.2s<\/span>/);
+  const stopStep = s.step({ kind: "step", id: "s3", name: "run", label: "Run sleep", explanation: "Wait for server.", commandPreview: "sleep", pending: false, failed: true, hasOutput: true, ms: 4100, runOutcome: "stopped", runStatus: "Stopped · background process may still be running" });
+  assert.match(stopStep, /class="step neutral run-step"/);
+  assert.match(stopStep, /Stopped · background process may still be running/);
+  assert.equal(s.isRealStepFailure({ kind: "step", failed: true, pending: false, runOutcome: "stopped", summary: "Run sleep · The command was stopped by the user." }), false);
+  const decStep = s.step({ kind: "step", id: "s4", name: "run", label: "Run echo hi", pending: false, failed: true, hasOutput: true, ms: null, runOutcome: "declined", runStatus: "Declined" });
+  assert.match(decStep, /class="step neutral run-step"/);
+  assert.match(decStep, />Run echo hi<\/span>/);
+  assert.doesNotMatch(decStep, /class="step-cmd"|class="time"/, "blank explanation uses fallback label without duplicating command or showing a run time");
+});

@@ -170,6 +170,8 @@ class RunRegistry {
       finishing: false,
       running: "",
       runningSince: 0,
+      runningRepeat: false,
+      queuedCommand: "",
       approvals: [],
       answerTokens: 0,
       compactProblem: "",

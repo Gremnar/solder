@@ -1534,7 +1534,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const answer = await new Promise(resolve => {
         this.approvals.set(id, resolve);
         this.pendingExecution = { id, name: "run_tests" };
-        this.emit({ type: "approval", chat: chat.id, id, name: "run_tests", args, label, command: plan.command, cwd: plan.cwd,
+        this.emit({ type: "approval", chat: chat.id, id, callId, name: "run_tests", args, label, command: plan.command, cwd: plan.cwd,
           reason: "Run only trusted tests and imports. Code runs outside Undo. Node grants folder reads only, no writes or child processes. Failed or incomplete runs can send 4,800 characters of output to the model." });
       });
       this.pendingExecution = undefined;
@@ -1548,8 +1548,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       remember = answer.remember === true;
     }
     if (!current()) return stopped();
-    this.emit({ type: "running", chat: chat.id, id: callId, label });
     const began = Date.now();
+    this.emit({ type: "running", chat: chat.id, id: callId, label, since: began });
     let result;
     try { result = await plan.execute(remember, signal, current); }
     catch { result = stopped(); }
@@ -1588,7 +1588,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const answer = await new Promise(resolve => {
         this.approvals.set(id, resolve);
         this.pendingExecution = { id, name: "run" };
-        this.emit({ type: "approval", chat: chat.id, id, name: "run", args, label, command: plan.command, cwd: plan.cwd, repeatable,
+        this.emit({ type: "approval", chat: chat.id, id, callId, name: "run", args, label, command: plan.command, cwd: plan.cwd, repeatable,
           ...(explanation ? { explanation } : {}),
           reason: "Runs in your workspace with your account's permissions, outside Undo. Up to 24,000 characters of output are sent to the model." });
       });
@@ -1603,18 +1603,19 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       remember = repeatable && answer.remember === true;
     }
     if (!current()) return stopped();
-    const began = Date.now();
+    let startedAt = 0;
     /** @type {ToolResult} */
     let result;
     const wait = new AbortController();
     this.commandWait = wait;
     try {
-      this.emit({ type: "command-queued", chat: chat.id, id: callId, label });
+      this.emit({ type: "command-queued", chat: chat.id, id: callId, label, repeat: allowed });
       result = await plan.execute(remember, AbortSignal.any([signal, wait.signal]), current, {
         approved: !allowed,
         started: () => {
           this.commandWait = undefined;
-          this.emit({ type: "running", chat: chat.id, id: callId, label });
+          startedAt = Date.now();
+          this.emit({ type: "running", chat: chat.id, id: callId, label, since: startedAt, repeat: allowed });
         },
       });
     } catch {
@@ -1624,11 +1625,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     } finally {
       this.commandWait = undefined;
     }
-    const ms = Date.now() - began;
+    const ms = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : undefined;
     if (result.output === RUN.changed && !current()) result = stopped();
     else if (signal.aborted && !result.failed) result = { ...result, failed: true, summary: result.summary + " · stopped" };
-    this.emit({ type: "ran", chat: chat.id, name: "run", ms, failed: !!result.failed, chars: result.output.length });
-    return { ...result, ms, invocation: { command: plan.command, cwd: plan.cwd, repeat: allowed, kind: "run" } };
+    this.emit({ type: "ran", chat: chat.id, name: "run", ms: ms ?? 0, failed: !!result.failed, chars: result.output.length });
+    return { ...result, ...(ms !== undefined ? { ms } : {}), invocation: { command: plan.command, cwd: plan.cwd, repeat: allowed, kind: "run" } };
   }
 
   /** One call: asked about first when it must be, then run. @returns {Promise<ToolResult>} */
