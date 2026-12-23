@@ -1202,6 +1202,7 @@ test("Details show the requested command without implying a skipped run took pla
   const posted = /** @type {any[]} */ ([]);
   const panel = Object.create(SolderPanel.prototype);
   const metadata = { testStep: "skip-id", invocation: { command: "node --test ./price.test.cjs", cwd: "project", repeat: false } };
+  panel.runs = new Map();
   panel.chat = { messages: [{ role: "tool", content: "Tests did not run.", meta: metadata }] };
   panel.view = { webview: { postMessage: (/** @type {any} */ message) => posted.push(message) } };
   panel.sendStepOutput("skip-id");
