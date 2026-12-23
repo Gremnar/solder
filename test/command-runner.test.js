@@ -10,6 +10,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
+const { spawn } = require("node:child_process");
 const {
   validCommand, commandPlan, executeCommand, resolveWorkspaceCwd, trustedProgram, normalizeExplanation,
   DEFAULT_TIMEOUT_S, MIN_TIMEOUT_S, MAX_TIMEOUT_S, MAX_EXPLANATION_CHARS, MAX_EXPLANATION_DISPLAY, MAX_EXCERPT,
@@ -17,9 +18,51 @@ const {
 
 const win = process.platform === "win32";
 const nodeExe = process.execPath;
+const TRANSIENT_RM_CODES = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
 
-/** @param {any} t @param {Record<string, string>} [files] */
-function fixture(t, files = {}) {
+/** @param {number | null | undefined} pid */
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || /** @type {number} */ (pid) <= 0) return false;
+  try {
+    process.kill(/** @type {number} */ (pid), 0);
+    return true;
+  } catch (err) {
+    return /** @type {any} */ (err)?.code === "EPERM";
+  }
+}
+
+/**
+ * Bounded async directory removal for transient Windows teardown handles (Node 24 `rmSync` can throw EPERM
+ * in ~1 ms without sleeping). Retries only transient codes up to `deadlineMs`, and fails loudly with
+ * actionable diagnostics if removal still fails at the deadline.
+ * @param {string} target @param {{deadlineMs?: number, describe?: () => string}} [opts]
+ */
+async function removeDirBounded(target, opts = {}) {
+  const deadlineMs = opts.deadlineMs ?? 2500;
+  const startedAt = Date.now();
+  let attempts = 0;
+  let delay = 25;
+  for (;;) {
+    attempts++;
+    try {
+      fs.rmSync(target, { recursive: true, force: true });
+      return { attempts, elapsedMs: Date.now() - startedAt };
+    } catch (/** @type {any} */ err) {
+      const elapsedMs = Date.now() - startedAt;
+      const transient = err && TRANSIENT_RM_CODES.has(err.code);
+      if (!transient || elapsedMs >= deadlineMs) {
+        const extra = typeof opts.describe === "function" ? opts.describe() : "";
+        const msg = `Fixture cleanup failed (${err?.code || "ERR"} ${err?.syscall || "rm"} ${err?.path || target}) after ${attempts} attempt(s) in ${elapsedMs} ms${extra ? " | " + extra : ""}`;
+        throw new Error(msg, { cause: err });
+      }
+      await new Promise(r => setTimeout(r, Math.min(delay, Math.max(10, deadlineMs - elapsedMs))));
+      delay = Math.min(200, delay + 25);
+    }
+  }
+}
+
+/** @param {any} t @param {Record<string, string>} [files] @param {{describe?: () => string}} [opts] */
+function fixture(t, files = {}, opts = {}) {
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-cmd-"));
   const root = path.join(top, "workspace");
   const outside = path.join(top, "outside");
@@ -30,7 +73,7 @@ function fixture(t, files = {}) {
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, content);
   }
-  t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => removeDirBounded(top, { describe: opts.describe }));
   return { top, root, outside };
 }
 
@@ -198,23 +241,165 @@ test("Long failing output keeps up to 24,000 chars including start, first failur
 });
 
 test("Timeout and AbortSignal stop the process tree cleanly without hanging", async t => {
-  const { root } = fixture(t, {
-    "sleep.cjs": 'console.log("started"); setTimeout(() => {}, 60000);\n',
+  const diag = {
+    abort: /** @type {any} */ ({ pid: null, started: false, startupMs: null, elapsedMs: null, issue: "", detached: false, aliveOnReturn: false, aliveAfterWait: false, settleExtraMs: 0 }),
+    timeout: /** @type {any} */ ({ pid: null, started: false, startupMs: null, timeoutMs: null, elapsedMs: null, issue: "", detached: false, aliveOnReturn: false, aliveAfterWait: false, settleExtraMs: 0 }),
+  };
+  const snapshot = () => JSON.stringify({
+    ...diag,
+    abortAliveNow: isPidAlive(diag.abort.pid),
+    timeoutAliveNow: isPidAlive(diag.timeout.pid),
   });
-  const cmd = win ? `& '${nodeExe}' sleep.cjs` : `"${nodeExe}" sleep.cjs`;
-  const plan = commandPlan({ cwd: root, binding: "b" }, { command: cmd });
-  assert.ok(plan);
+  const { root } = fixture(t, {
+    "sleep.cjs": [
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const out = path.join(__dirname, process.argv[2]);',
+      'const tmp = out + ".tmp";',
+      'fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, token: process.argv[3] }));',
+      'fs.renameSync(tmp, out);',
+      'console.log("started:" + process.pid + ":" + process.argv[3]);',
+      'setTimeout(() => {}, 60000);',
+    ].join("\n"),
+  }, { describe: snapshot });
 
-  const timedOut = await executeCommand(plan, new AbortController().signal, 600);
-  assert.equal(timedOut.code, null);
-  assert.equal(timedOut.issue, "timeout");
+  /** @param {string} pidFile @param {string} token */
+  const readPidRecord = (pidFile, token) => {
+    try {
+      const rec = JSON.parse(fs.readFileSync(pidFile, "utf8"));
+      return rec && rec.token === token && Number.isInteger(rec.pid) && rec.pid > 0 ? rec.pid : null;
+    } catch { return null; }
+  };
+  /** @param {number | null} pid @param {any} leg */
+  const checkExit = async (pid, leg) => {
+    leg.aliveOnReturn = isPidAlive(pid);
+    if (!leg.aliveOnReturn) {
+      leg.aliveAfterWait = false;
+      leg.settleExtraMs = 0;
+      return;
+    }
+    const waitStart = Date.now();
+    while (isPidAlive(pid) && Date.now() - waitStart < 400) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    leg.settleExtraMs = Date.now() - waitStart;
+    leg.aliveAfterWait = isPidAlive(pid);
+  };
+  /** @param {string} name @param {string} token */
+  const planFor = (name, token) => {
+    const cmd = win ? `& '${nodeExe}' sleep.cjs ${name} ${token}` : `"${nodeExe}" sleep.cjs ${name} ${token}`;
+    const p = commandPlan({ cwd: root, binding: "b" }, { command: cmd });
+    assert.ok(p);
+    return p;
+  };
 
-  const controller = new AbortController();
-  const pending = executeCommand(plan, controller.signal, 15_000);
-  setTimeout(() => controller.abort(), 300);
-  const stopped = await pending;
-  assert.equal(stopped.code, null);
-  assert.equal(stopped.issue, "stopped");
+  /** @type {number[]} */
+  const trackedPids = [];
+  try {
+    // 1. AbortSignal leg: wait until the child sleeper proves startup, then abort and verify tree termination.
+    const abortFile = path.join(root, "abort.pid");
+    const abortToken = "abort-leg";
+    const abortPlan = planFor("abort.pid", abortToken);
+    const controller = new AbortController();
+    const abortStart = Date.now();
+    const abortPending = executeCommand(abortPlan, controller.signal, 15_000);
+    while (Date.now() - abortStart < 8000) {
+      const pid = readPidRecord(abortFile, abortToken);
+      if (pid) {
+        diag.abort.pid = pid;
+        diag.abort.started = true;
+        diag.abort.startupMs = Date.now() - abortStart;
+        trackedPids.push(pid);
+        break;
+      }
+      await new Promise(r => setTimeout(r, 15));
+    }
+    controller.abort();
+    const stopped = await abortPending;
+    diag.abort.elapsedMs = Date.now() - abortStart;
+    diag.abort.issue = stopped.issue;
+    diag.abort.detached = Boolean(/** @type {any} */ (stopped).detached);
+    await checkExit(diag.abort.pid, diag.abort);
+
+    // 2. Timeout leg: choose a bounded timeout scaled to observed startup so the sleeper starts before timeout fires.
+    const timeoutFile = path.join(root, "timeout.pid");
+    const timeoutToken = "timeout-leg";
+    const timeoutPlan = planFor("timeout.pid", timeoutToken);
+    const timeoutMs = Math.max(800, Math.min(4000, Math.ceil((diag.abort.startupMs || 350) * 3 + 500)));
+    diag.timeout.timeoutMs = timeoutMs;
+    const timeoutStart = Date.now();
+    let timeoutDone = false;
+    const timeoutPending = executeCommand(timeoutPlan, new AbortController().signal, timeoutMs).finally(() => { timeoutDone = true; });
+    while (!timeoutDone && Date.now() - timeoutStart < timeoutMs + 2000) {
+      const pid = readPidRecord(timeoutFile, timeoutToken);
+      if (pid) {
+        diag.timeout.pid = pid;
+        diag.timeout.started = true;
+        diag.timeout.startupMs = Date.now() - timeoutStart;
+        trackedPids.push(pid);
+        break;
+      }
+      await new Promise(r => setTimeout(r, 15));
+    }
+    const timedOut = await timeoutPending;
+    diag.timeout.elapsedMs = Date.now() - timeoutStart;
+    diag.timeout.issue = timedOut.issue;
+    diag.timeout.detached = Boolean(/** @type {any} */ (timedOut).detached);
+    if (!diag.timeout.pid) {
+      const latePid = readPidRecord(timeoutFile, timeoutToken);
+      if (latePid) { diag.timeout.pid = latePid; diag.timeout.started = true; trackedPids.push(latePid); }
+    }
+    await checkExit(diag.timeout.pid, diag.timeout);
+
+    // Assert both legs started distinct children and terminated them cleanly without detached survivors.
+    assert.equal(stopped.code, null, snapshot());
+    assert.equal(stopped.issue, "stopped", snapshot());
+    assert.equal(diag.abort.detached, false, snapshot());
+    assert.ok(diag.abort.started && diag.abort.pid && diag.abort.pid !== process.pid, "abort sleeper did not start: " + snapshot());
+    assert.equal(diag.abort.aliveAfterWait, false, "abort sleeper PID survived teardown: " + snapshot());
+
+    assert.equal(timedOut.code, null, snapshot());
+    assert.equal(timedOut.issue, "timeout", snapshot());
+    assert.equal(diag.timeout.detached, false, snapshot());
+    assert.ok(diag.timeout.started && diag.timeout.pid && diag.timeout.pid !== process.pid, "timeout sleeper did not start: " + snapshot());
+    assert.notEqual(diag.timeout.pid, diag.abort.pid, "each leg must start its own child process: " + snapshot());
+    assert.equal(diag.timeout.aliveAfterWait, false, "timeout sleeper PID survived teardown: " + snapshot());
+  } finally {
+    // Scoped fallback: only terminate sleeper PIDs recorded by this test if a failure left one running.
+    for (const pid of trackedPids) {
+      if (isPidAlive(pid)) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    }
+  }
+});
+
+test("removeDirBounded recovers from transient Windows EPERM handles and fails loudly past deadline", { skip: !win && "Windows EPERM handle control" }, async () => {
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-rm-ctrl-"));
+  const heldDir = path.join(top, "held");
+  fs.mkdirSync(heldDir, { recursive: true });
+  const holder = spawn(nodeExe, ["-e", "setTimeout(() => {}, 10000);"], { cwd: heldDir, stdio: "ignore", windowsHide: true });
+  try {
+    // Wait briefly so the synthetic holder holds heldDir as its current directory.
+    await new Promise(r => setTimeout(r, 150));
+    // Short deadline while handle is still held must fail loudly (never silently swallow EPERM).
+    await assert.rejects(
+      () => removeDirBounded(top, { deadlineMs: 120, describe: () => `holderPid=${holder.pid}` }),
+      (/** @type {any} */ err) => /Fixture cleanup failed \(EPERM/.test(err?.message || "") && String(err?.message || "").includes(`holderPid=${holder.pid}`),
+    );
+    // Releasing the handle shortly after cleanup starts allows bounded retry to finish cleanly.
+    setTimeout(() => { try { holder.kill("SIGKILL"); } catch {} }, 120);
+    const cleaned = await removeDirBounded(top, { deadlineMs: 2000 });
+    assert.ok(cleaned.attempts >= 2, `expected transient retry before success (attempts=${cleaned.attempts})`);
+    assert.equal(fs.existsSync(top), false);
+  } finally {
+    if (holder.pid && isPidAlive(holder.pid)) {
+      try { holder.kill("SIGKILL"); } catch {}
+    }
+    if (fs.existsSync(top)) {
+      try { await removeDirBounded(top, { deadlineMs: 2000 }); } catch {}
+    }
+  }
 });
 
 test("trustedProgram locates executables on PATH outside project folders", t => {

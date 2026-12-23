@@ -472,23 +472,33 @@ function excerptOf(text, failed) {
 
 /**
  * Terminate a command and its full process tree.
- * @param {ReturnType<typeof spawn>} child @param {boolean} gone
+ * Calls `onDone` once termination finishes (or immediately when no external killer process is needed).
+ * @param {ReturnType<typeof spawn>} child @param {boolean} gone @param {() => void} [onDone]
  */
-function killTree(child, gone) {
+function killTree(child, gone, onDone) {
   const pid = child.pid;
   const single = () => { try { child.kill("SIGKILL"); } catch { /* Already gone. */ } };
-  if (!pid) return;
+  if (!pid) { onDone?.(); return; }
   if (!win) {
     try { process.kill(-pid, "SIGKILL"); } catch { single(); }
+    onDone?.();
     return;
   }
-  if (gone) return;
+  if (gone) { onDone?.(); return; }
+  let settled = false;
+  const done = () => {
+    if (settled) return;
+    settled = true;
+    single();
+    onDone?.();
+  };
   try {
     const system = process.env.SystemRoot || "";
-    const killer = spawn(path.join(localPath(system) ? system : "C:\\Windows", "System32", "taskkill.exe"),
-      ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true, shell: false, env: { SystemRoot: system } });
-    killer.once("error", single).once("exit", single);
-  } catch { single(); }
+    const sysRoot = localPath(system) ? system : "C:\\Windows";
+    const killer = spawn(path.join(sysRoot, "System32", "taskkill.exe"),
+      ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true, shell: false, env: { SystemRoot: sysRoot } });
+    killer.once("error", done).once("exit", done);
+  } catch { done(); }
 }
 
 /**
@@ -514,7 +524,7 @@ function executeCommand(plan, signal, timeoutMs = plan.timeoutMs || DEFAULT_TIME
       resolve(report(null, "start"));
       return;
     }
-    let reason = "", done = false, gone = false, size = 0;
+    let reason = "", done = false, gone = false, closed = false, killing = false, size = 0;
     /** @type {number|null} */
     let status = null;
     /** @type {NodeJS.Timeout|undefined} */
@@ -550,7 +560,11 @@ function executeCommand(plan, signal, timeoutMs = plan.timeoutMs || DEFAULT_TIME
       reason = why;
       const openPipes = streams.some(s => s.open);
       if (gone && openPipes && (why === "stopped" || why === "timeout")) detached = true;
-      killTree(child, gone);
+      killing = true;
+      killTree(child, gone, () => {
+        killing = false;
+        if (closed) finish();
+      });
       clearTimeout(settle);
       settle = setTimeout(() => {
         if ((why === "stopped" || why === "timeout") && streams.some(s => s.open)) detached = true;
@@ -594,7 +608,8 @@ function executeCommand(plan, signal, timeoutMs = plan.timeoutMs || DEFAULT_TIME
     });
     child.once("close", code => {
       status = code;
-      finish();
+      closed = true;
+      if (!killing) finish();
     });
   });
 }
