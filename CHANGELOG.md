@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.2 (2026-12-23)
+
+Click the brain in chat to open **Settings → Memory**, now between **Rules** and **Advanced**. The brain shows when Solder reads, saves, corrects or removes a memory.
+
+- **Manage saved entries.** Choose **Project** or **Personal** to search or browse recent entries. Inspect an entry, choose **Correct** to edit it or confirm **Forget** to remove it.
+- **Control access.** Automatic memory stays off by default. Upgrading keeps your existing choice. Approve project and personal memory separately for your gateway. Meaning search and optional Assist review still need separate approval. Turning memory off keeps your entries and permissions.
+- **Windows profiles.** Project knowledge now recognizes local storage that desktop VS Code reports as user data when Solder can verify it belongs to the same profile.
+- **PowerShell approvals.** When the model supplies an explanation, the approval card shows it above the exact command. Check the command and working folder before approving.
+- **Command progress.** Each command shows its status and execution time, excluding time spent waiting for approval or a folder lock. Expand it to see the command and captured output. Summaries no longer count stopped, declined or skipped steps as failures. Windows cleanup is more reliable when you stop a command or it times out.
+
 ## 0.12.1 (2026-12-22)
 
 Panel responsiveness fixes and automatic memory controls and lookups.
