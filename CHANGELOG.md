@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.3 (2026-12-23)
+
+Project knowledge and Memory now work in trusted Windows desktop VS Code workspaces on mapped drives and direct UNC shares, including nested chat folders, when Solder can verify the folder.
+
+- **Local storage.** Notes, memories and search vectors stay in your local VS Code profile. Workspace Trust, gateway permissions and opt-ins are unchanged.
+- **Folder access.** Every workspace folder must be accessible. Reconnect unavailable folders or open the folder you need in a separate window. Use a consistent share path because different DFS names can have separate scopes and approvals.
+- **Getting started.** Click the brain in chat to open **Settings → Memory**. If needed, turn on **Automatic memory**, select **Project**, click **Enable project…** and confirm the gateway. Personal memory remains a separate choice.
+
 ## 0.12.2 (2026-12-23)
 
 Click the brain in chat to open **Settings → Memory**, now between **Rules** and **Advanced**. The brain shows when Solder reads, saves, corrects or removes a memory.
