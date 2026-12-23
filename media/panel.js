@@ -468,7 +468,7 @@
   }
 
   /** What identifies an element across a redraw, most specific first. */
-  const FOCUS_KEYS = ["data-step", "data-chip", "data-stab", "data-field", "data-docs-about", "data-about", "data-pick-model", "data-sact", "data-setup",
+  const FOCUS_KEYS = ["data-mem", "data-step", "data-chip", "data-stab", "data-field", "data-docs-about", "data-about", "data-pick-model", "data-sact", "data-setup",
     "data-action", "data-switch", "data-preview-file", "data-review", "data-undo", "data-undo-task", "data-review-task", "data-preview", "data-turn", "data-unsteer", "data-model", "data-open", "id"];
 
   /**
@@ -608,6 +608,8 @@
     $("btn-done").title = projects ? "Back to the chat" : "Close the settings";
     if (state.setup || state.settings || projects) title.removeAttribute("aria-haspopup"); else title.setAttribute("aria-haspopup", "menu");
     document.body.classList.toggle("busy", !!state.busy && !state.setup);
+    renderBrain();
+    if (!state.settings || state.setup) clearMemoryPage();
     renderReadOnly();
     // The setup and settings screens draw into the transcript's place: the chat is redrawn whole afterwards.
     if (state.setup) { shownParts = []; transcriptCache = ""; awayFromChat = true; renderSetup(); updateToBottom(); return; }
@@ -626,6 +628,146 @@
     if (focusInput) { focusInput = false; input.focus(); }
   }
 
+  let brainTimer = 0;
+  function renderBrain(action = "") {
+    const button = $("btn-memory"), flash = $("memory-flash"), brain = state.brain;
+    if (!brain) return;
+    if (button.dataset.context !== brain.context || action) {
+      clearTimeout(brainTimer);
+      flash.textContent = action;
+      if (action) brainTimer = window.setTimeout(() => { flash.textContent = ""; renderBrain(); }, 2300);
+      button.dataset.context = brain.context;
+    }
+    button.dataset.mode = brain.mode;
+    button.title = "Memory · " + (flash.textContent ? flash.textContent + " · " : "") + brain.label + ". Open Memory settings";
+    button.setAttribute("aria-label", button.title);
+  }
+
+  // Memory text and searches never enter persisted webview state. Discard late
+  // replies, even a previous search in the same chat and at the same level.
+  let memoryContext = "", memorySeq = 0, memoryToken = "", memoryTimer = 0;
+  let personal = false, memorySize = 0, memoryOffset = 0, memoryQuery = "", memoryRevision = 0;
+  function clearMemoryPage() {
+    if (!memoryContext) return;
+    clearTimeout(memoryTimer);
+    memoryContext = memoryToken = memoryQuery = "";
+    personal = false;
+    memoryOffset = 0;
+  }
+
+  function syncMemoryPage(redrawn = false) {
+    if (settingsTab !== "memory" || !state.brain) { clearMemoryPage(); return; }
+    if (memoryContext !== state.brain.context) {
+      clearMemoryPage();
+      memoryContext = state.brain.context;
+      $("memory-page").textContent = "";
+    } else if (!redrawn && memoryRevision === state.brain.revision) return;
+    memoryRevision = state.brain.revision;
+    // Recreated webviews may have forgotten the last tab.
+    vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
+    requestMemory();
+  }
+
+  /** @param {string} [action] @param {string} [index] */
+  function requestMemory(action = "", index) {
+    clearTimeout(memoryTimer);
+    if (!memoryContext) return;
+    vscode.postMessage({ type: "memoryPage", context: memoryContext, seq: ++memorySeq, chatId: state.chat.id,
+      personal, offset: memoryOffset, query: memoryQuery, token: memoryToken, action, index });
+  }
+
+  function searchMemory() {
+    memoryQuery = /** @type {HTMLInputElement} */ ($("memory-query")).value;
+    memoryOffset = 0;
+    requestMemory();
+  }
+
+  transcript.addEventListener("input", event => {
+    if (/** @type {HTMLElement} */ (event.target).id !== "memory-query") return;
+    clearTimeout(memoryTimer);
+    memorySeq++;
+    memoryQuery = /** @type {HTMLInputElement} */ (event.target).value;
+    memoryOffset = 0;
+    memoryTimer = window.setTimeout(() => requestMemory(), 300);
+  });
+
+  transcript.addEventListener("click", event => {
+    const el = /** @type {HTMLElement|null} */ (/** @type {HTMLElement} */ (event.target).closest("[data-mem]"));
+    if (!el || !memoryContext) return;
+    const name = String(el.dataset.mem);
+    if (name === "personal" || name === "project") {
+      personal = name === "personal";
+      memoryOffset = 0;
+      memoryQuery = "";
+      memoryToken = "";
+      $("memory-page").querySelector(".memory-detail")?.remove();
+    } else if (name === "older") memoryOffset += memorySize;
+    else if (name === "newer") memoryOffset = Math.max(0, memoryOffset - memorySize);
+    else if (name !== "refresh") { requestMemory(name, el.dataset.index); return; }
+    requestMemory();
+  });
+
+  /** @param {any} data */
+  function drawMemoryPage(data) {
+    const root = $("memory-page"), enabled = state.settings.automaticMemory === "on";
+    memoryToken = data.token || "";
+    const open = root.querySelector("details")?.open && !!root.querySelector(".memory-detail");
+    const button = (/** @type {string} */ name, /** @type {string} */ text, style = "link", index = -1) =>
+      `<button class="${style}" data-mem="${name}"${index < 0 ? "" : ` data-index="${index}"`}>${text}</button>`;
+    const refresh = button("refresh", "Refresh");
+    if (data.error) {
+      root.innerHTML = `<div class="settings-notice bad" role="status">${escape(data.error)} ${refresh}</div>`;
+      return;
+    }
+    memorySize = data.size;
+    const name = personal ? "Personal" : "Project";
+    const on = data.levels[personal ? 1 : 0].on;
+    const tabs = data.levels.map((/** @type {any} */ level, /** @type {number} */ i) =>
+      `<button data-mem="${i ? "personal" : "project"}" aria-pressed="${personal === !!i}" class="seg${personal === !!i ? " on" : ""}">` +
+      `${i ? "Personal" : "Project"}<small>${escape(level.label)}</small></button>`).join("");
+    const guidance = !enabled ? (state.settings.memoryMissing || state.settings.policyError ? "" : state.settings.locked?.automaticMemory ? "Your organization has disabled automatic memory." : "Turn on automatic memory to start.")
+      : data.connect ? 'Choose a gateway and model in <button class="link" data-stab="connection">Connection</button>.'
+      : data.pause === "Read-only" ? 'Read-only mode pauses memory. Check access in <button class="link" data-stab="connection">Connection</button>.'
+      : data.pause ? escape(data.pause) + "." : data.blocked === "Gateway changed" ? "Return to the approved gateway or turn this level off and approve the new one."
+      : data.blocked ? "Personal memory is paused in this folder."
+      : !on ? "Approve this level to learn and share relevant entries with your gateway." : "";
+    const toggle = on ? button("toggle", "Turn off") : enabled && !data.connect && !data.pause
+      ? button("toggle", "Enable " + name.toLowerCase() + "…", "link-button primary") : "";
+    const pause = personal && on && (enabled || !data.excluded) ? button("pause", data.excluded ? "Allow here" : "Pause here") : "";
+    const option = (/** @type {string} */ key, /** @type {string} */ label) => {
+      const value = data[key];
+      if (!data.ready && !value) return "";
+      return `<div class="memory-row"><span>${label} · ${escape(value || "Off")}</span>` +
+        (value ? button(key, "Turn off") : key === "meaning" && !data.embed
+          ? '<button class="link" data-stab="docs">Set embeddings model</button>' : button(key, "Set up…")) + "</div>";
+    };
+    const options = option("meaning", "Meaning search") + option("review", "Assist review");
+    const items = data.items.map((/** @type {any} */ item, /** @type {number} */ i) => {
+      const date = new Date(item.updated);
+      return `<li>` + (item.damaged ? "Unreadable entry" :
+        `<div class="memory-row">${button("inspect", escape(item.topic), "memory-topic", i)}` +
+        `<time title="${escape(date.toLocaleString())}">${escape(date.toLocaleDateString())}</time></div>` +
+        `<div class="memory-text">${escape(item.text)}</div>`) +
+        `<div class="memory-links">` + (item.damaged ? "" :
+          `<span>${personal ? "Preference" : escape(item.kind)}${item.pinned ? " · Protected" : ""}</span>` +
+          (enabled ? button("correct", "Correct", "link", i) : "")) + button("forget", "Forget…", "link", i) + "</div></li>";
+    }).join("");
+    const list = data.blocked ? "" :
+      `<div class="memory-row"><b>Recently modified</b>${refresh}</div>` +
+      `<input class="field" id="memory-query" type="search" maxlength="100" aria-label="Search ${name.toLowerCase()} memory" placeholder="Search ${name.toLowerCase()} memory" value="${escape(memoryQuery)}">` +
+      (items ? `<ul>${items}</ul>` : `<div class="hint">${memoryOffset || memoryQuery ? "No matching entries." :
+        "No " + name.toLowerCase() + " entries yet." + (data.ready ? " Try “" + (personal ? "I prefer concise answers." : "This project uses two-space indentation.") + "” in chat." : "")}</div>`) +
+      `<div class="memory-row">${memoryOffset ? button("newer", "Newer") : ""}${data.more ? button("older", "Older") : ""}</div>`;
+    const html = `<div class="segs" role="group" aria-label="Memory level">${tabs}</div><div class="memory-detail">` +
+      `<div class="memory-row"><b>${personal ? "Preferences across trusted projects" : "Decisions and findings · " + escape(data.folder)}</b>${toggle}</div>` +
+      `<div class="hint">${data.origin ? "Gateway · " + escape(data.origin) : ""} ${pause}</div>` +
+      (guidance ? `<div class="hint">${guidance}</div>` : "") +
+      (options ? `<details${open ? " open" : ""}><summary>Meaning search &amp; Assist review</summary>${options}</details>` : "") +
+      `<div class="memory-links">${button("help", "How it works")}<button data-action="knowledge" class="link">Private notes…</button></div>` +
+      `<div role="status" class="memory-result">${escape(data.notice || "")}</div>${list}</div>`;
+    keepFocus(root, () => { root.innerHTML = html; }, $("stab-memory"));
+  }
+
   // ------------------------------------------------------------- settings --
   // The extension holds the values; fields save when you leave them (or press Enter), and a small
   // "Saved" shows where. Progress updates (the docs index) refresh only the status, never your typing.
@@ -634,7 +776,7 @@
   let settingsValues = "";
   let settingsSaved = "";
   /** The settings tabs, in order: id and label. Done is in the bar above, so it's always in reach. */
-  const SETTINGS_TABS = [["connection", "Connection"], ["docs", "Docs / RAG"], ["skills", "Skills"], ["rules", "Rules"], ["advanced", "Advanced"]];
+  const SETTINGS_TABS = [["connection", "Connection"], ["docs", "Docs / RAG"], ["skills", "Skills"], ["rules", "Rules"], ["memory", "Memory"], ["advanced", "Advanced"]];
   /** The tab that's open (kept while the panel lives, so Settings reopens where you left it), and the one last drawn. */
   let settingsTab = SETTINGS_TABS[0][0];
   let settingsTabShown = "";
@@ -695,6 +837,7 @@
       const notice = $("settings-notice");
       if (notice) { notice.textContent = s.notice || ""; notice.className = "settings-notice " + (s.noticeKind || ""); }
       const check = /** @type {HTMLButtonElement | null} */ (transcript.querySelector('[data-sact="check"]'));
+      syncMemoryPage();
       if (check) { check.disabled = !!s.checking; check.innerHTML = (s.checking ? `<span class="spinner"></span>` : "") + (s.checking ? "Checking…" : "Check connection"); }
       return;
     }
@@ -755,11 +898,14 @@
             `<div class="hint">Meaning search finds passages that say the same thing in other words. It sends every passage of your docs folders to the gateway once to be turned into numbers, then only changed files, and each search's words. The log (Copy diagnostics) shows the tokens each run used.</div>`
           : `<div class="hint">Keyword docs search keeps the index on this PC. Only passages the model reads are sent.</div>`)),
       skills: section("", skillsHtml(s)),
-      rules: section("",
-        `<div class="field-label" id="sf-automaticMemory-label"><span>Automatic memory</span>${orgMark("automaticMemory")}${saved("automaticMemory")}</div>` +
+      memory: section("",
+        `<div class="memory-row"><div class="field-label" id="sf-automaticMemory-label"><span>Automatic memory</span>${orgMark("automaticMemory")}${saved("automaticMemory")}</div>` +
         `<div class="segs" role="group" aria-labelledby="sf-automaticMemory-label">` +
         [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.automaticMemory === value ? " on" : ""}" data-sfield="automaticMemory" data-value="${value}" aria-pressed="${s.automaticMemory === value}">${text}</button>`).join("") + `</div>` +
-        `<div class="hint">Off by default. On resumes saved approvals for learning, recall, meaning search and Assist review. Choose project or personal memory and approve the gateway in Project knowledge. Off keeps saved entries. Private notes and written rules stay separate.</div>` +
+        `</div><div class="hint">Learn and recall across chats. On resumes approved levels. Off keeps your entries and approvals.</div>` +
+        (s.memoryMissing ? `<div class="settings-notice bad">Automatic memory isn’t registered. Run <b>Developer: Reload Window</b> from the Command Palette.</div>` : "") +
+        `<div id="memory-page"></div>`),
+      rules: section("",
         label("Your rules", "rules", saved("rules")) + `<textarea class="field area" id="sf-rules" data-field="rules" rows="4" placeholder="We target Python 3.10 and Node 18.&#10;Never edit files under generated/.">${escape(s.rules)}</textarea>` +
         `<div class="hint">Write About Me preferences here to apply them in every chat. Your rules take priority over learned preferences in Project knowledge.</div>` +
         (s.orgRules ? `<div class="field-label"><span>Added by your organization</span></div><div class="org-rules">${escape(s.orgRules)}</div>` : "") +
@@ -842,7 +988,10 @@
     keepFocus(transcript, () => { transcript.innerHTML = html; });
     for (const el of /** @type {NodeListOf<HTMLInputElement>} */ (transcript.querySelectorAll("[data-field], [data-sfield]"))) {
       const field = String(el.dataset.field || el.dataset.sfield);
-      if (s.locked?.[field]) {
+      if (field === "automaticMemory" && s.memoryMissing) {
+        el.disabled = true;
+        el.title = "Run Developer: Reload Window";
+      } else if (s.locked?.[field]) {
         el.disabled = true;
         el.title = unreadLock(field) ? "Your organization's settings for Solder couldn't be read, so Solder stays read-only until they can be." : "Set by your organization";
       }
@@ -850,10 +999,7 @@
     // A new tab starts at its top; the same tab redrawn (a folder added, say) stays where you were.
     transcript.scrollTop = settingsTabShown === settingsTab ? before : 0;
     settingsTabShown = settingsTab;
-    // In a very narrow side bar the tab bar scrolls sideways: the open tab is kept in view.
-    const bar = /** @type {HTMLElement | null} */ (transcript.querySelector(".stabs"));
-    const open = /** @type {HTMLElement | null} */ (document.getElementById("stab-" + settingsTab));
-    if (bar && open) bar.scrollLeft = Math.max(0, Math.min(open.offsetLeft - 8, open.offsetLeft + open.offsetWidth + 8 - bar.clientWidth));
+    syncMemoryPage(true);
     if (fresh) /** @type {HTMLElement | null} */ (document.getElementById("stab-" + settingsTab))?.focus();
     // The New skill form, as it opens: the cursor goes to its name.
     if (s.skillForm && !skillFormShown) /** @type {HTMLElement | null} */ (document.getElementById("sf-skillName"))?.focus();
@@ -1090,6 +1236,7 @@
     const el = /** @type {HTMLElement} */ (event.target);
     if (!state?.settings || event.key !== "Enter" || el.tagName !== "INPUT") return;
     event.preventDefault();
+    if (el.id === "memory-query") { searchMemory(); return; }
     if (el.id === "settings-key") /** @type {HTMLElement | null} */ (transcript.querySelector('[data-sact="key"]'))?.click();
     else el.blur();
   });
@@ -3148,6 +3295,12 @@
         reveal.pending = null;
       }
       applyState(message);
+    } else if (message.type === "memoryActivity") {
+      if (state?.brain?.context === message.context && state.chat.id === message.chatId && !state.settings &&
+          !state.setup && !state.projects && Date.now() - message.at < 2000) renderBrain(message.action);
+    } else if (message.type === "memoryPage") {
+      if (message.seq === memorySeq && message.context === memoryContext && memoryContext && state?.settings && settingsTab === "memory")
+        drawMemoryPage(message);
     } else if (message.type === "visible") {
       panelVisible = message.visible !== false;
       if (pet && typeof pet.setVisible === "function") pet.setVisible(panelVisible);
@@ -3601,7 +3754,7 @@
       vscode.postMessage({ type: "previewApproval", id: d.preview, chatId: card?.dataset.chat || state.chat.id });
       return;
     }
-    if (d.stab) { showSettingsTab(d.stab); return; }
+    if (d.stab) { showSettingsTab(d.stab, true); return; }
     if (d.openAttachment) { vscode.postMessage({ type: "openAttachment", id: d.openAttachment }); return; }
     if (d.removeAttachment) { vscode.postMessage({ type: "removeAttachment", id: d.removeAttachment }); input.focus(); return; }
     if (d.termAct && d.termId) { stickToBottom = true; vscode.postMessage({ type: "terminalAction", id: d.termId, action: d.termAct }); return; }
@@ -3614,7 +3767,7 @@
       return;
     }
     if (d.memory !== undefined) { vscode.postMessage({ type: "memoryMatches", chatId: state?.chat.id, index: Number(d.memory) }); return; }
-    if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "knowledge" ? { chatId: state?.chat.id } : {}) }); }
+    if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "knowledge" || d.action === "memorySettings" ? { chatId: state?.chat.id } : {}) }); }
     else if (d.switch) { closeMenus(); vscode.postMessage({ type: "switch-and-resume", model: d.switch }); }
     else if (d.starter) { stickToBottom = true; vscode.postMessage({ type: "starter", id: d.starter }); }
     else if (d.sact) {

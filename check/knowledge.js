@@ -206,7 +206,7 @@ exports.run = async function () {
     fresh();
     check("automatic memory starts off", !panel.settings().automaticMemory);
     const master = async (/** @type {string} */ value) => {
-      await panel.settingsScreen.open("rules");
+      await panel.settingsScreen.open("memory");
       await panel.settingsScreen.handle({ action: "set", field: "automaticMemory", value });
       check("Settings stores the master at user scope · " + value,
         vscode.workspace.getConfiguration("solder").inspect("automaticMemory")?.globalValue === (value === "on") &&

@@ -7,6 +7,7 @@ const crypto = require("node:crypto");
 const { KnowledgeError, digest, validate, freshness, snapshot, problem } = require("./knowledge.js");
 const rows = require("./memory-store.js");
 const { CHANGED } = rows;
+const { MemoryPage } = require("./memory-page.js");
 const { MemorySearch } = require("./memory-search.js");
 const { laneOf } = require("./lanes.js");
 const { TEXTS, MEMORY, MEMORY_TOOLS } = require("./prompt.js");
@@ -278,6 +279,7 @@ class ProjectMemory {
     this.ui = ui;
     this.panel = ui.panel;
     this.search = new MemorySearch(ui);
+    this.page = new MemoryPage(this, valid);
     this.control = new AbortController();
     /** @type {AbortController|undefined} */
     this.pending = undefined;
@@ -309,10 +311,11 @@ class ProjectMemory {
 
   /** Picker actions check the grant and, when editing, just the selected row.
    * @param {{key:string}} scope @param {State} state @param {import("./memory-store.js").Change} [edit] */
-  write(scope, state, edit) {
+  write(scope, state, edit, check = (/** @type {import("node:sqlite").DatabaseSync} */ _db) => {}) {
     const key = scope.key;
     this.ui.store.withDB(db => {
       db.exec("BEGIN IMMEDIATE");
+      check(db);
       const now = rows.head(db, key);
       if (now.rev !== state.rev) throw new KnowledgeError(CHANGED);
       if (edit) {
@@ -350,7 +353,7 @@ class ProjectMemory {
 
   /** @param {Scope} scope */
   status(scope, personal = false) {
-    if (!this.enabled) return "Automatic memory is off · Settings → Rules. Open to inspect or forget saved entries.";
+    if (!this.enabled) return "Automatic memory is off · Settings → Memory. Open to inspect or forget saved entries.";
     try {
       const state = this.read(personal ? PROFILE : scope);
       const mode = !state.endpoint ? "Off" : personal && this.read(scope).exclude ? "Paused here" : this.panel.settings().readOnly ? "Paused (read-only)"
@@ -359,19 +362,26 @@ class ProjectMemory {
     } catch { return "Check availability"; }
   }
 
-  /** @param {Scope} scope */
-  async open(scope, personal = false) {
+  /** The tab supplies a checked action from one page. The native picker can
+   * still select any entry. Both go through the same prompts and writer.
+   * @param {Scope} scope @param {boolean} personal
+   * @param {{action:string,ref?:import("./memory-store.js").Ref,check:()=>void}} [selection] */
+  async open(scope, personal = false, selection) {
     const target = personal ? PROFILE : scope;
     const title = personal ? "Personal memory · This VS Code profile" : "Project memory · " + scope.root;
     const win = this.ui.api.window, p = this.panel;
     const { enabled, control } = this;
     const current = () => {
-      if (control.signal.aborted || enabled !== this.enabled || p.syncChat() === "gone" || !this.ui.choices(p.chat, true).some(s => s.binding === scope.binding))
+      const synced = p.syncChat();
+      if (selection && synced !== "same") { this.page.invalidate(); p.post(); throw new KnowledgeError(CHANGED); }
+      if (control.signal.aborted || enabled !== this.enabled || synced === "gone" || !this.ui.choices(p.chat, true).some(s => s.binding === scope.binding))
         throw new KnowledgeError(CHANGED);
+      selection?.check();
     };
     current();
-    const state = this.read(target);
-    const local = personal ? this.read(scope) : state;
+    const state = !selection ? this.read(target) : this.ui.store.withDB(db => selection.ref
+      ? rows.read(db, target.key, valid, undefined, selection.ref) : rows.settings(db, target.key, valid));
+    const local = personal ? this.ui.store.withDB(db => rows.settings(db, scope.key, valid)) : state;
     const on = !!state.endpoint;
     const canSetup = () => {
       try { return enabled && on && !p.settings().readOnly && this.route(p.chat).endpoint === state.endpoint; }
@@ -384,8 +394,8 @@ class ProjectMemory {
     try { if (setup) embedding = this.search.config(state.endpoint); } catch { /* keyword only */ }
     const approved = !!state.meaning && embedding?.grant === state.meaning;
     let probes = 32;
-    const row = await win.showQuickPick([
-      ...(!enabled ? [{ label: "Automatic memory is off · Open Settings → Rules…", action: "settings",
+    const options = [
+      ...(!enabled ? [{ label: "Automatic memory is off · Open Settings → Memory…", action: "settings",
         detail: "Saved entries and approvals are kept. You can still inspect, forget or revoke approvals here." }] : []),
       ...(enabled || on ? [{ label: (on ? "Turn off " : "Turn on ") + (personal ? "personal memory" : "project memory") + (on ? "" : "…"), action: "toggle",
         detail: on ? "Keep entries. Stop learning, recall and review at this level." :
@@ -409,10 +419,15 @@ class ProjectMemory {
           detail: (personal ? "Personal preference" : fact.kind) + (fact.pinned ? " · edited by you" : "") +
             " · " + new Date(fact.updated).toLocaleDateString() + (fact.source ? " · " + status + " · " + fact.source.file : "") };
       }),
-    ], { title, placeHolder: "Search memories to inspect, " + (enabled ? "correct " : "") + "or forget (" + state.facts.length + ")", matchOnDetail: true });
+    ];
+    const row = selection ? options.find(option => selection.ref
+      ? "fact" in option || "ref" in option
+      : option.action === selection.action && !("fact" in option || "ref" in option))
+      : await win.showQuickPick(options, { title, placeHolder: "Search memories to inspect, " + (enabled ? "correct " : "") + "or forget (" + state.facts.length + ")", matchOnDetail: true });
+    if (!row && selection) throw new KnowledgeError(CHANGED);
     if (!row) return;
     current();
-    if (!("fact" in row) && row.action === "settings") return p.settingsScreen.open("rules");
+    if (!("fact" in row) && row.action === "settings") return p.settingsScreen.open("memory");
     if (!("fact" in row) && row.action === "pause") {
       local.exclude = !local.exclude;
       local.grant = crypto.randomUUID();
@@ -420,7 +435,9 @@ class ProjectMemory {
       delete local.reviewed;
       this.cancel();
       this.recent.delete(scope.key);
-      this.write(scope, local);
+      this.write(scope, local, undefined, db => {
+        if (rows.head(db, target.key).rev !== state.rev) throw new KnowledgeError(CHANGED);
+      });
       return;
     }
     /** @type {import("./memory-store.js").Change|undefined} */
@@ -432,7 +449,9 @@ class ProjectMemory {
       const fact = row.fact;
       const details = [title, fact.text, new Date(fact.updated).toLocaleString()];
       if (fact.source) details.push(fact.source.file + ":" + fact.source.line + " · " + freshness(scope, fact.source, this.ui.dirty()));
-      const action = await win.showInformationMessage(fact.topic, { modal: true, detail: details.join("\n\n") },
+      const action = selection?.action === "correct" ? "Correct" : selection?.action === "forget"
+        ? await win.showWarningMessage("Forget “" + fact.topic + "”?", { modal: true, detail: details.join("\n\n") }, "Forget")
+        : await win.showInformationMessage(fact.topic, { modal: true, detail: details.join("\n\n") },
         ...(enabled ? ["Correct"] : []), ...(fact.source ? ["Open source"] : []), "Forget");
       current();
       if (action === "Open source" && fact.source) {
@@ -478,7 +497,7 @@ class ProjectMemory {
           "Enable meaning") !== "Enable meaning") return;
         current();
         if (!canSetup() || this.search.config(state.endpoint)?.grant !== embedding.grant ||
-            (personal && this.read(scope).rev !== local.rev)) throw new KnowledgeError(CHANGED);
+            (personal && this.ui.store.withDB(db => rows.head(db, scope.key).rev) !== local.rev)) throw new KnowledgeError(CHANGED);
         state.meaning = embedding.grant;
         this.search.retry.at = 0;
       }
@@ -516,7 +535,10 @@ class ProjectMemory {
     current();
     this.cancel();
     this.recent.delete(scope.key);
-    this.write(target, state, edit);
+    this.write(target, state, edit, db => {
+      if (personal && rows.head(db, scope.key).rev !== local.rev) throw new KnowledgeError(CHANGED);
+    });
+    if (edit) return edit.next ? "Corrected" : "Removed";
   }
 
   /** @param {number} index */
@@ -701,6 +723,7 @@ class MemoryTurn {
   constructor(owner, run, scope, state, recipient, question, project = true, profile) {
     this.owner = owner;
     this.control = owner.control.signal;
+    this.indicator = owner.page.context;
     this.run = run;
     this.scope = scope;
     this.state = state;
@@ -1020,6 +1043,7 @@ class MemoryTurn {
       if (profile && personal) profile.epoch = personal.epoch;
     });
     if (edit) {
+      owner.page.activity(this, edit.next ? edit.old ? "Corrected" : "Saved" : "Removed");
       const target = edit.personal && profile ? profile : state;
       target.facts = target.facts.filter(f => f !== edit.old);
       if (edit.next) {
@@ -1131,6 +1155,7 @@ class MemoryTurn {
           !this.owner.panel.store.currentOnDisk(this.run.id)) throw new KnowledgeError("Automatic memory or its source changed before sending. Choose Resume to continue without memory.");
       request.beforeSend?.();
     }, onDispatch: () => {
+      if (facts.length && !this.issued.size) this.owner.page.activity(this, "Read");
       for (const f of facts) this.issued.set(this.ref(f), f);
       request.onDispatch?.();
     } };

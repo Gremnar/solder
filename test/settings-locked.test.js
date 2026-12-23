@@ -59,12 +59,15 @@ const settingsState = (more) => ({ tab: "connection", endpoint: "https://gateway
   assistSessionBlock: "", storageLimit: "", embedBudget: "", embedRate: "", docsSearch: "keyword", notifyWhenAway: "off",
   autoPreview: "off", version: "", access: "read", ...more });
 
-test("Rules shows the managed automatic memory switch and keeps written rules editable", () => {
-  const { html, fields } = drawSettings(settingsState({ tab: "rules", automaticMemory: "off", locked: { automaticMemory: true } }));
+test("Memory shows the managed automatic memory switch and keeps written rules editable", () => {
+  const { html, fields } = drawSettings(settingsState({ tab: "memory", automaticMemory: "off", locked: { automaticMemory: true } }));
   assert.match(html, /id="sf-automaticMemory-label">.*Set by your organization/);
   assert.match(html, /data-sfield="automaticMemory" data-value="off" aria-pressed="true"/);
   assert.deepEqual(fields.filter(f => f.dataset.sfield === "automaticMemory").map(f => f.disabled), [true, true]);
-  assert.equal(fields.find(f => f.dataset.field === "rules")?.disabled, false);
+  assert.deepEqual(Array.from(html.matchAll(/role="tab" id="stab-(\w+)"/g), m => m[1]), ["connection", "docs", "skills", "rules", "memory", "advanced"]);
+  const rules = drawSettings(settingsState({ tab: "rules" }));
+  assert.equal(rules.fields.find(f => f.dataset.field === "rules")?.disabled, false);
+  assert.doesNotMatch(rules.html + drawSettings(settingsState({ tab: "advanced" })).html, /sf-automaticMemory/);
 });
 
 test("Settings' locked access switch says the organization's settings couldn't be read while they can't, and who set it otherwise", () => {

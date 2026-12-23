@@ -44,10 +44,10 @@ class SettingsScreen {
     this._checkController = null;
   }
 
-  /** @param {string} [tab] the tab to open at (connection, docs, skills, rules or advanced); the last one used otherwise */
+  /** @param {string} [tab] the tab to open at (connection, docs, skills, rules, memory or advanced); the last one used otherwise */
   async open(tab = "", extra = {}) {
     const seq = ++this._seq;
-    const validTab = ["connection", "docs", "skills", "rules", "advanced"].includes(tab) ? tab : "";
+    const validTab = ["connection", "docs", "skills", "rules", "memory", "advanced"].includes(tab) ? tab : "";
     // Read the policy again; if it changed, the panel follows it too (its connection, models and docs).
     if (await policy.refresh().catch(() => false)) this.hooks.policyChanged?.();
     if (seq !== this._seq) return;
@@ -155,6 +155,7 @@ class SettingsScreen {
       storageLimit: Number(config.get("storageLimitGB", 5)),
       scratchFolder: String(config.get("scratchFolder", "") || ""),
       scratchDefault: path.join(this.context.globalStorageUri.fsPath, "scratch"),
+      memoryMissing: config.inspect("automaticMemory")?.defaultValue === undefined && !policy.locked("automaticMemory"),
       automaticMemory: automaticMemory() ? "on" : "off",
       notifyWhenAway: notifyWhenAway() ? "on" : "off",
       autoPreview: autoPreview() ? "on" : "off",
@@ -210,9 +211,16 @@ class SettingsScreen {
     const action = String(message.action || "");
     const config = solderSettings();
     const save = async (/** @type {string} */ name, /** @type {any} */ value, /** @type {string} */ field) => {
+      const memory = name === "automaticMemory";
+      const reload = "Automatic memory isn’t registered. Run Developer: Reload Window from the Command Palette, then try again.";
+      if (memory) view.saved = "";
       try {
+        if (memory && config.inspect(name)?.defaultValue === undefined) return note(reload, "bad");
         await config.update(name, value, vscode.ConfigurationTarget.Global);
+        if (memory && (solderSettings().inspect(name)?.globalValue !== value || automaticMemory() !== value))
+          return note("Automatic memory didn’t change. Check organization policy or run Developer: Reload Window.", "bad");
       } catch (error) {
+        if (memory && /not (?:a )?registered|unregistered|unknown configuration/i.test(messageOf(error))) return note(reload, "bad");
         note(`Couldn't save that setting: ${messageOf(error)}`, "bad");
         return;
       }
@@ -223,7 +231,7 @@ class SettingsScreen {
       case "close": this.close(); return;
       case "tab": {
         const nextTab = String(message.tab || "").trim();
-        if (["connection", "docs", "skills", "rules", "advanced"].includes(nextTab)) {
+        if (["connection", "docs", "skills", "rules", "memory", "advanced"].includes(nextTab)) {
           this._activeTab = nextTab;
           if (nextTab === "docs") {
             const docs = this.hooks.docs();

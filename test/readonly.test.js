@@ -324,6 +324,11 @@ test("Minor 2: while the organisation's settings can't be read, Settings locks t
     await screen.open();
     await screen.handle({ action: "set", field: "access", value: "change" });
     assert.match(screen.view.notice, /Your organization sets this/);
+    // This host has no registered contribution for the new application switch.
+    assert.equal(screen.view.memoryMissing, true);
+    await screen.handle({ action: "set", field: "automaticMemory", value: "on" });
+    assert.match(screen.view.notice, /Developer: Reload Window/);
+    assert.equal(screen.view.saved, "");
     screen.close();
     assert.deepEqual(updates, []);
   } finally {

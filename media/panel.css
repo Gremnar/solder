@@ -93,6 +93,15 @@ svg circle { fill: currentColor; stroke: none; }
 .icon:hover { background: var(--hover); }
 .icon:active { background: var(--press); transform: scale(0.9); }
 .icon svg { transition: transform var(--t-slow) var(--ease); }
+#btn-memory { position: relative; color: var(--muted); }
+#btn-memory svg { width: 18px; height: 18px; }
+#btn-memory::after { content: ""; position: absolute; right: 1px; bottom: 1px; width: 6px; height: 6px; border-radius: 50%; background: var(--bg); border: 1px solid currentColor; }
+#btn-memory[data-mode=ready]::after { background: var(--ok); border-color: var(--bg); }
+#btn-memory[data-mode=setup]::after { background: var(--warn); border-color: var(--bg); }
+#btn-memory[data-mode=paused]::after { border-radius: 0; height: 7px; width: 3px; border: solid var(--warn); border-width: 0 2px; }
+#memory-flash:not(:empty) { position: absolute; top: 100%; z-index: 5; pointer-events: none; font-size: .88em;
+  color: var(--fg); background: var(--bg); padding: 3px 8px; border: 1px solid var(--line); border-radius: var(--r-sm); }
+#btn-memory:has(#memory-flash:not(:empty)) { color: var(--link); background: var(--hover); }
 #btn-new:hover svg { transform: rotate(90deg); }
 .icon[aria-expanded="true"] { background: var(--press); }
 
@@ -426,14 +435,37 @@ body.in-settings #transcript { padding-top: 0; -webkit-mask-image: linear-gradie
 body.in-settings.vscode-high-contrast #transcript { -webkit-mask-image: none; mask-image: none; }
 .setup.settings { padding-top: 0; }
 .settings-top { position: sticky; top: 0; z-index: 3; margin: 0 -16px; padding: 6px 12px 0; background: var(--bg); border-bottom: 1px solid var(--hairline); }
-.stabs { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
-.stabs::-webkit-scrollbar { display: none; }
-.stab { position: relative; flex: 1 0 auto; padding: 6px 5px 8px; text-align: center; border: 0; background: none; color: var(--muted); font: inherit; font-size: 0.92em; cursor: pointer; border-radius: var(--r-sm) var(--r-sm) 0 0; white-space: nowrap; }
+.settings-top { container-type: inline-size; }
+.stabs { display: grid; grid-template-columns: repeat(6, auto); gap: 2px; }
+@container (width < 36em) { .stabs { grid-template-columns: repeat(3, 1fr); } }
+@container (width < 23em) { .stabs .stab { padding-inline: 1px; } }
+@container (width < 19em) { .stabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.stab { position: relative; flex: 1 0 auto; padding: 6px 5px 8px; text-align: center; border: 0; background: none; color: var(--muted); font: inherit; font-size: 0.92em; cursor: pointer; border-radius: var(--r-sm) var(--r-sm) 0 0; overflow-wrap: anywhere; }
 .stab:hover { color: var(--fg); background: var(--hover); }
-.stab.on { color: var(--fg); font-weight: 600; }
+.stab.on { color: var(--fg); font-weight: 600; background: var(--hover); }
 .stab.on::after { content: ""; position: absolute; left: 4px; right: 4px; bottom: -1px; height: 2px; border-radius: 2px 2px 0 0; background: var(--vscode-panelTitle-activeBorder, var(--link)); }
 .stab:focus-visible { outline: 1px solid var(--focus); outline-offset: -2px; }
 .stab-dot { display: inline-block; width: 6px; height: 6px; margin-left: 5px; border-radius: 50%; background: var(--warn); vertical-align: 0.12em; }
+.memory-row, .memory-links { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.memory-row { justify-content: space-between; }
+.settings .memory-row .field-label { margin: 0; font-size: 1em; font-weight: 600; flex-wrap: wrap; }
+#memory-page { margin-top: 14px; overflow-wrap: anywhere; font-size: .95em; }
+#memory-page .segs { display: flex; }
+#memory-page .seg { flex: 1; min-width: 0; font-size: 1em; padding: 5px; }
+#memory-page small { display: block; margin-top: 2px; }
+#memory-page .memory-row { margin: 12px 0 6px; }
+#memory-page .memory-row:empty { display: none; }
+#memory-page details { margin-top: 10px; font-size: .95em; }
+#memory-page summary { cursor: pointer; }
+#memory-page .memory-result { margin: 14px 0 0; border-top: 1px solid var(--line); color: var(--ok); }
+#memory-page .memory-result:not(:empty) { padding-top: 8px; }
+.memory-links, #memory-page time { color: var(--muted); font-size: .92em; }
+.memory-links { margin: 8px 0; }
+#memory-page ul { list-style: none; padding: 0; margin: 0; }
+#memory-page li { padding-bottom: 3px; border-bottom: 1px solid var(--hairline); }
+.memory-topic { font-weight: 600; text-align: left; color: var(--link); }
+.memory-topic:hover { text-decoration: underline; }
+.memory-text { line-height: 1.4; user-select: text; }
 .settings-panel { padding-top: 10px; }
 .settings-panel.swap { animation: appear var(--t) ease; }
 .settings-panel > .settings-section:first-of-type { margin-top: 0; padding-top: 0; border-top: 0; }
@@ -479,6 +511,7 @@ body.in-setup #btn-new, body.in-setup #chat-title .chev { visibility: hidden; }
 .setup .intro { margin: 0 0 14px; color: var(--muted); line-height: 1.55; }
 .setup.enter .dot.on::after { animation: grow 360ms var(--ease) both; animation-delay: 60ms; }
 .setup.enter > :not(.progress) { animation: fromRight var(--t-slow) var(--ease) both; }
+.setup.settings.enter > :is(.settings-top, .settings-panel) { animation-name: appear; }
 .setup.enter.back > :not(.progress) { animation-name: fromLeft; }
 .setup.enter > :nth-child(3) { animation-delay: 35ms; }
 .setup.enter > :nth-child(4) { animation-delay: 70ms; }
@@ -828,7 +861,7 @@ body.vscode-high-contrast #transcript { -webkit-mask-image: none; mask-image: no
 .fold-body { margin: 2px 0 0 4px; padding-left: 8px; border-left: 1px solid var(--line); animation: appear var(--t) ease; }
 @media (prefers-reduced-motion: reduce) { .fold-head .more { transition: none; } .fold-body { animation: none; } }
 /* Settings sits in the bar beside More (it's the open screen while Settings or setup shows) */
-body.in-setup #btn-settings { display: none; }
+body.in-setup #btn-memory, body.in-setup #btn-settings { display: none; }
 /* the step limit: a pause, not a failure (Continue, or Stop here) */
 .banner button.quiet { background: transparent; color: var(--fg); border-color: var(--line); }
 .banner button.quiet:hover { background: var(--hover); }

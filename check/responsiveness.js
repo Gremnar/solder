@@ -197,7 +197,17 @@ function webviewProbeScript() {
     if (m.type !== "__probeCmd") return;
     const { id, cmd } = m;
     const reply = (payload) => api.postMessage({ type: "__probeRes", id, ...payload });
-    if (cmd === "ping") {
+    if (cmd === "memoryTab") {
+      if (m.width !== undefined) document.body.style.width = m.width ? m.width + "px" : "";
+      if (m.click) document.querySelector(m.click)?.click();
+      if (m.key) document.querySelector(".stab.on")?.dispatchEvent(new KeyboardEvent("keydown", { key: m.key, bubbles: true }));
+      const tabs = [...document.querySelectorAll(".stab")];
+      reply({ selected: document.querySelector(".stab.on")?.id, focus: document.activeElement.id,
+        fits: tabs.length === 6 && tabs.every(t => t.offsetWidth && t.getBoundingClientRect().right <= document.body.clientWidth)
+          && transcript.scrollWidth <= transcript.clientWidth,
+        mode: document.getElementById("btn-memory")?.dataset.mode, activity: document.getElementById("memory-flash")?.textContent,
+        entry: document.querySelector(".memory-text")?.textContent });
+    } else if (cmd === "ping") {
       reply({ ok: true, busy: document.body.classList.contains("busy"), inputValue: input.value });
     } else if (cmd === "startTrace") {
       activeTrace = {
@@ -948,6 +958,19 @@ async function main() {
           && savedFacts.some(f => f.topic === "ledger-exports")
           && !diskText.includes("MEMORY_COMMIT"),
           { mid: { ans: midMem.answers.length, live: midMem.hasLive, st: midMem.status }, facts: savedFacts.map(f => f.topic) });
+        if (panel.knowledge.memory.page && !TARGET) {
+          const brain = await probe("memoryTab");
+          check("brain reports committed memory in chat", brain.mode === "ready" && brain.activity === "Saved", brain);
+          await probe("memoryTab", { width: 275, click: "#btn-memory" });
+          const narrow = await until(async () => { const s = await probe("memoryTab"); return s.entry ? s : null; }, 4000);
+          check("brain opens the saved entry on Memory in a narrow sidebar", narrow?.fits && narrow.selected === "stab-memory"
+            && narrow.focus === narrow.selected && narrow.entry === "Use tabs for ledger exports.", narrow);
+          const rules = await probe("memoryTab", { key: "ArrowLeft" });
+          const advanced = await probe("memoryTab", { key: "End", width: 575 });
+          check("Memory follows Rules and precedes Advanced with keyboard focus", rules.focus === "stab-rules" &&
+            advanced.focus === "stab-advanced" && advanced.fits);
+          await probe("memoryTab", { width: 0, click: "#btn-done" });
+        }
       }
       await cfg.update("automaticMemory", false, own.ConfigurationTarget.Global);
     }

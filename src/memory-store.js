@@ -19,6 +19,7 @@ function ensure(db) {
     CREATE TABLE IF NOT EXISTS memory_clock(scope TEXT PRIMARY KEY,turns INTEGER,cycle TEXT,reviewed TEXT,epoch INTEGER DEFAULT 0) STRICT;
     CREATE TABLE IF NOT EXISTS memory_items(scope TEXT,id TEXT,rev TEXT NOT NULL,created INTEGER,updated INTEGER,
       topic TEXT,body TEXT,data BLOB,PRIMARY KEY(scope,id),UNIQUE(scope,topic)) STRICT;
+    CREATE INDEX IF NOT EXISTS memory_recent ON memory_items(scope,updated);
     CREATE INDEX IF NOT EXISTS memory_body ON memory_items(scope,body);
     CREATE TABLE IF NOT EXISTS memory_vectors(scope TEXT,id TEXT,data BLOB CHECK(length(data)<66000),PRIMARY KEY(scope,id)) STRICT`);
 }
@@ -116,15 +117,36 @@ function head(db, key) {
     facts: [], damaged: [] };
 }
 
-/** @param {DB} db @param {string} key @param {(fact:Fact)=>boolean} valid @param {string} [endpoint] */
-function read(db, key, valid, endpoint) {
+/** @param {DB} db @param {string} key @param {(fact:Fact)=>boolean} valid */
+function settings(db, key, valid) {
   ensure(db);
   migrate(db, key, valid);
-  const state = head(db, key);
+  return head(db, key);
+}
+
+/** Only explicit local searches scan text. Recent pages use the date index and
+ * row actions fetch just the selected version. Always validate before display.
+ * @param {DB} db @param {string} key @param {(fact:Fact)=>boolean} valid @param {string} [endpoint]
+ * @param {{query:string,offset:number,limit:number,more:boolean}|Ref} [page] */
+function read(db, key, valid, endpoint, page) {
+  const state = settings(db, key, valid);
   if (endpoint && endpoint !== state.endpoint) return state;
+  let where = "";
+  const args = /** @type {(string|number)[]} */ ([key]);
+  if (page && "id" in page) {
+    where = " AND id=? AND rev=?";
+    args.push(page.id, page.rev);
+  } else if (page?.query) {
+    where = ` AND CASE WHEN json_valid(CAST(data AS TEXT)) THEN
+      instr(lower(json_extract(CAST(data AS TEXT),'$.topic') || ' ' || json_extract(CAST(data AS TEXT),'$.text')),lower(?)) END`;
+    args.push(page.query);
+  }
+  const limit = page && "limit" in page ? " LIMIT ? OFFSET ?" : "";
+  if (page && "limit" in page) args.push(page.limit + 1, page.offset);
   const rows = db.prepare(`SELECT id,rev,topic,CAST(created AS TEXT) AS created,CAST(updated AS TEXT) AS updated,data
-    FROM memory_items WHERE scope=? ORDER BY memory_items.updated DESC,rowid DESC`).iterate(key);
+    FROM memory_items WHERE scope=?${where} ORDER BY memory_items.updated DESC,rowid DESC${limit}`).iterate(...args);
   for (const row of rows) {
+    if (page && "limit" in page && state.facts.length + state.damaged.length === page.limit) { page.more = true; break; }
     const id = String(row.id), rev = String(row.rev);
     try {
       const bytes = Buffer.from(/** @type {Uint8Array} */ (row.data));
@@ -138,7 +160,7 @@ function read(db, key, valid, endpoint) {
   return state;
 }
 
-/** @param {DB} db @param {string} key @param {Fact[]} facts */
+/** @param {DB} db @param {string} key @param {(Fact|Ref)[]} facts */
 function unchanged(db, key, facts) {
   if (!facts.length) return true;
   const find = db.prepare("SELECT data FROM memory_items WHERE scope=? AND id=? AND rev=?");
@@ -148,4 +170,4 @@ function unchanged(db, key, facts) {
   });
 }
 
-module.exports = { CHANGED, read, head, change, clock, configure, unchanged };
+module.exports = { CHANGED, settings, read, head, change, clock, configure, unchanged };

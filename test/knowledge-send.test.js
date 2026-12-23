@@ -1098,6 +1098,86 @@ async function memorySetup(t) {
   return { ...s, ask, fresh, memory };
 }
 
+test("Memory browses one scoped page, rechecks prompts and keeps inspection and Forget when off", async t => {
+  const { panel, memory, scope, settings, posted, sent, project, fresh } = await memorySetup(t);
+  panel.setup = {};
+  panel.settingsScreen = { view: {}, _activeTab: "memory" };
+  const state = memory.read(scope);
+  for (let i = 0; i < 14; i++) memory.write(scope, state, { next: {
+    topic: "ledger-" + i, text: "Export format " + i, updated: Date.now() + i, kind: "Decision", source: null,
+  } });
+  const browse = async (extra = {}) => {
+    const brain = memory.page.brain(settings);
+    const before = posted.length;
+    await panel.onMessage({ type: "memoryPage", chatId: panel.chat.id, context: brain.context, personal: false, ...extra });
+    return posted[before];
+  };
+  const recent = await browse();
+  assert.equal(recent.items.length, 10);
+  assert.ok(recent.more);
+  assert.equal(recent.items[0].topic, "ledger-13");
+  assert.ok(!JSON.stringify(recent).includes(marker));
+  assert.equal((await browse({ offset: 10 })).items.length, 4);
+  assert.deepEqual((await browse({ personal: true })).items, []);
+  const search = await browse({ query: "FORMAT 5" });
+  assert.deepEqual(search.items.map((/** @type {any} */ i) => i.topic), ["ledger-5"]);
+  const correct = (/** @type {any} */ page) => browse({ action: "correct", index: 0, token: page.token });
+  const input = t.mock.fn(() => {
+    const old = memory.read(scope).facts.find(f => f.topic === "ledger-5");
+    assert.ok(old);
+    memory.write(scope, state, { old, next: { ...old, text: "Peer correction", updated: Date.now() + 100 } });
+    return "Lost race";
+  });
+  memory.ui.api = { ...api, window: { ...api.window, showInputBox: input } };
+  assert.match((await correct(search)).error, /changed/);
+  const peer = await browse();
+  assert.equal(peer.items[0].text, "Peer correction");
+  input.mock.mockImplementation(() => { endpoint = base + "other"; return "Wrong recipient"; });
+  assert.match((await correct(peer)).error, /changed/);
+  assert.deepEqual((await browse()).items, []);
+  endpoint = base;
+  input.mock.mockImplementation(() => "Corrected entry");
+  const edited = await correct(await browse());
+  assert.ok(edited.items[0].pinned && edited.items[0].text === "Corrected entry");
+  settings.automaticMemory = false;
+  const off = await browse();
+  const index = off.items.findIndex((/** @type {any} */ i) => i.pinned);
+  assert.ok(index >= 0);
+  const forget = (/** @type {any} */ page) => browse({ action: "forget", token: page.token, index });
+  const confirm = t.mock.fn(() => undefined);
+  memory.ui.api.window.showWarningMessage = confirm;
+  const cancelled = await forget(off);
+  assert.ok(cancelled.items[index].pinned);
+  confirm.mock.mockImplementation(() => "Forget");
+  assert.equal((await forget(cancelled)).notice, "Removed");
+  assert.equal(memory.read(scope).facts.length, 13);
+  fresh(project);
+  assert.deepEqual((await browse()).items, []);
+  assert.equal(sent.length, 0);
+});
+
+test("the brain signals dispatched reads and committed changes only in the current chat", async t => {
+  const { panel, settings, memory, posted, ask, fresh, scope } = await memorySetup(t);
+  panel.setup = panel.settingsScreen = {};
+  panel.view.visible = true;
+  const actions = () => posted.filter(m => m.type === "memoryActivity").map(m => m.action);
+  assert.equal(memory.page.brain(settings).mode, "ready");
+  await ask("Use tabs for ledger exports.", "Decision|ledger-format|Ledger exports use tabs.");
+  assert.deepEqual(actions(), ["Saved"]);
+  await ask("Use commas for ledger exports.", "Decision|ledger-format|Ledger exports use commas.");
+  assert.deepEqual(actions(), ["Saved", "Read", "Corrected"]);
+  await ask("We no longer use commas for ledger exports.", "Remove|ledger-format");
+  assert.deepEqual(actions().slice(-2), ["Read", "Removed"]);
+  await ask("Use tabs for ledger exports.", "Decision|ledger-format|Ledger exports use tabs.");
+  const before = memory.read(scope);
+  posted.length = 0;
+  await ask("Use pipes for ledger exports.", "Decision|ledger-format|Ledger exports use pipes.",
+    () => memory.write(scope, before, { old: before.facts[0] }));
+  assert.deepEqual(actions(), ["Read"]);
+  await ask("Use tabs for ledger exports.", "Decision|ledger-format|Ledger exports use tabs.", () => { fresh(); });
+  assert.deepEqual(actions(), ["Read"]);
+});
+
 test("automatic memory ignores workspace values and obeys the effective policy", t => {
   let globalValue;
   t.mock.method(api.workspace, "getConfiguration", () => ({

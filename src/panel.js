@@ -401,10 +401,19 @@ class SolderPanel {
     context.subscriptions.push(
       vscode.window.onDidChangeActiveTextEditor(() => this.postEditor()),
       // Back in this window: a chat another window went on with shows its newer turns before anything is typed.
-      vscode.window.onDidChangeWindowState((state) => { if (state.focused && this.syncChat() !== "same") this.post(); }),
+      vscode.window.onDidChangeWindowState(state => {
+        if (!state.focused) return;
+        const updated = this.syncChat() !== "same";
+        const page = this.knowledge.memory.page;
+        if (updated || (!page.busy && (automaticMemory() || page.selection))) {
+          if (updated) page.invalidate(); else page.refresh();
+          this.post();
+        }
+      }),
       vscode.window.onDidChangeTextEditorSelection(() => this.postEditor()),
       ...(typeof vscode.workspace.onDidChangeWorkspaceFolders === "function"
         ? [vscode.workspace.onDidChangeWorkspaceFolders(() => {
+            this.knowledge.memory.page.invalidate();
             this.knowledge.memory.cancel();
             this.subagents.threads.clear();
             this.resetTests();
@@ -434,6 +443,11 @@ class SolderPanel {
         if (!event.affectsConfiguration("solder")) return;
         this.knowledge.memory.cancel();
         if (event.affectsConfiguration("solder.automaticMemory")) this.memoryChanged();
+        else if (["endpoint", "embeddingsEndpoint", "embeddingModel", "model", "readOnly", "assistModels", "toolModels", "modelFilter"]
+          .some(key => event.affectsConfiguration("solder." + key))) {
+          this.knowledge.memory.page.invalidate();
+          this.post();
+        }
         if (["nodeTestRunner", "readOnly", "model", "toolModels", "assistModels", "modelFilter", "scratchFolder"]
           .some(k => event.affectsConfiguration("solder." + k))) this.resetTests();
         // Commands need no setting of their own: a leftover solder.enableRun, at any scope, changes nothing.
@@ -501,6 +515,7 @@ class SolderPanel {
     view.onDidChangeVisibility(() => {
       if (this.view !== view) return;
       view.webview.postMessage({ type: "visible", visible: view.visible });
+      this.knowledge.memory?.page?.invalidate();
       if (view.visible) {
         this.syncChat();
         this._lastEditorKey = "\0";
@@ -3051,10 +3066,12 @@ class SolderPanel {
   /** Invalidate outstanding work and redraw historical chips without rewriting chat. */
   memoryChanged() {
     this.knowledge?.memory?.reset();
+    this.knowledge?.memory?.page?.invalidate();
     this._itemsGen++;
     const view = this.settingsScreen?.view;
     if (view) {
       view.policyError = policy.error;
+      if (view.saved === "automaticMemory") view.saved = "";
       view.automaticMemory = automaticMemory() ? "on" : "off";
       view.locked.automaticMemory = !!policy.error || policy.locked("automaticMemory");
     }
@@ -3796,7 +3813,17 @@ class SolderPanel {
         return this.renameChat(this.chat.id, this.chat.title);
       }
       case "memoryMatches": if (message.chatId === this.chat.id) return this.knowledge.memory.inspect(message.index); return;
-      case "knowledge": if (message.chatId === this.chat.id) return this.knowledge.open(); return;
+      case "knowledge":
+        if (message.chatId === this.chat.id) {
+          await this.knowledge.open();
+          this.knowledge.memory.page.invalidate();
+          this.post();
+        }
+        return;
+      case "memorySettings":
+        if (message.chatId === this.chat.id) { this.projectsView = null; await this.settingsScreen.open("memory"); }
+        return;
+      case "memoryPage": return this.knowledge.memory.page.handle(message);
       case "projects": return this.openProjects(String(message.path || ""));
       case "projectsClose": return this.closeProjects();
       case "projectPreview": return this.previewProject(String(message.path || ""));
@@ -3989,7 +4016,10 @@ class SolderPanel {
       case "clearFolder": return this.setFolder("");
       case "setKey": await vscode.commands.executeCommand("solder.setApiKey"); return;
       case "settings": this.projectsView = null; await this.settingsScreen.open(); return;
-      case "settingsScreen": await this.settingsScreen.handle(message); return;
+      case "settingsScreen":
+        if (message.action === "tab" && message.tab !== "memory") this.knowledge.memory.page.selection = undefined;
+        await this.settingsScreen.handle(message);
+        return;
       case "refreshModels": return this.refreshModels();
       case "allowChanges": return this.allowChanges();
       case "setup":
@@ -4719,6 +4749,7 @@ class SolderPanel {
   /** @param {string} chatId @param {string} handle @param {boolean} sent @param {string} [target] */
   noteResult(chatId, handle, sent, target = chatId) {
     if (this.noteReceipts.has(handle)) return;
+    if (sent && this.chat.id === chatId) this.knowledge.memory?.page?.invalidate();
     const result = { chatId, handle, sent, target };
     this.noteReceipts.set(handle, result);
     if (this.noteReceipts.size > 32) this.noteReceipts.delete([...this.noteReceipts.keys()][0]);
@@ -5581,7 +5612,7 @@ class SolderPanel {
     const itemsHidden = itemsPayload ? itemsPayload.hidden : (this._postedItems?.hidden ?? 0);
     const noteChip = this.knowledge.pending.get(chat.id)?.chip;
     return this.tryPost(this.view, {
-      type: "state", composer: this.composerVersion(settings),
+      type: "state", composer: this.composerVersion(settings), brain: this.knowledge.memory?.page?.brain(settings),
       chat: { id: chat.id, title: chat.title, ...(itemsPayload ? { items: itemsPayload.slice } : {}), itemsHidden, itemsKey: key, tokens: chat.usage.tokens, freeTokens: chat.usage.assistTokens || 0, assistContext: u.assistContext || 0,
         context: u.context || 0, compactAt: settings.compactAt, cachedPct, cachedTokens: u.cached || 0, cacheSaved },
       // The title's dropdown: your projects' chats (whichever window they were started in), each marked with its
