@@ -447,6 +447,11 @@ test("SolderPanel.items() and sendStepOutput() surface run explanation, lifecycl
   ];
   const fold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
   assert.ok(fold);
+  // Genuine failures only (exit 2, timeout, unknown = 3); stopped/declined/skipped are counted separately; ok+remembered are clean.
+  assert.equal(fold.failed, 3);
+  assert.equal(fold.stopped, 1);
+  assert.equal(fold.declined, 1);
+  assert.equal(fold.notRun, 1);
   const settled = fold.items.filter((/** @type {any} */ i) => i.kind === "step");
   for (let i = 0; i < cases.length; i++) {
     assert.equal(settled[i].runOutcome, cases[i].wantOutcome, cases[i].id);

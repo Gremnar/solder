@@ -359,6 +359,7 @@ exports.run = async function () {
         hasStatus: !!(status && status.offsetParent !== null),
         statusText: (status?.textContent || "").trim(),
         foldCount: document.querySelectorAll("#transcript .turn-fold").length,
+        foldLabels: [...document.querySelectorAll("#transcript .turn-fold .fold-head span")].map(el => (el.textContent || "").trim()),
         transcriptOverflowX: !!t && t.scrollWidth > t.clientWidth + 2,
       };
     } finally {
@@ -845,6 +846,10 @@ exports.run = async function () {
     const stoppedStep = byLabel("will be stopped");
     assert.ok(stoppedStep && stoppedStep.status === "Stopped" && stoppedStep.cls.includes("neutral"), "stopped step shows neutral Stopped status");
     assert.ok(stoppedStep.time.length > 0, "stopped run shows elapsed run time");
+    assert.ok(doneSteps.foldLabels.some((/** @type {string} */ t) => t.startsWith("3 steps · 1 failed · 1 declined")),
+      "mixed turn fold separates failure and decline: " + JSON.stringify(doneSteps.foldLabels));
+    assert.ok(doneSteps.foldLabels.some((/** @type {string} */ t) => t.startsWith("1 step · stopped")),
+      "sole stopped turn fold says stopped, not failed: " + JSON.stringify(doneSteps.foldLabels));
     const narrowDone = (await probe("inspectSteps", { width: 280 })).info;
     assert.equal(narrowDone.transcriptOverflowX, false, "completed steps have no horizontal overflow at 280px");
     for (const st of narrowDone.steps) assert.equal(st.overflowX, false, "step has no overflow at 280px: " + st.label);

@@ -6012,8 +6012,23 @@ class SolderPanel {
       items.push(...segment.slice(0, head));
       if (folded.length) {
         const changes = folded.reduce((sum, item) => sum + (typeof item.changeCount === "number" ? item.changeCount : (item.change && !item.undone ? 1 : 0)), 0);
+        let failed = 0, stopped = 0, declined = 0, notRun = 0;
+        for (const item of folded) {
+          if (item.name === "run") {
+            if (item.pending) continue;
+            if (item.runOutcome === "stopped") stopped++;
+            else if (item.runOutcome === "declined") declined++;
+            else if (item.runOutcome === "skipped") notRun++;
+            else if (item.failed) failed++;
+          } else if (item.failed) {
+            failed++;
+          }
+        }
         items.push({ kind: "fold", id: "t" + at, items: inner, steps: folded.length, changes,
-          failed: folded.filter((item) => item.failed).length,
+          failed,
+          ...(stopped ? { stopped } : {}),
+          ...(declined ? { declined } : {}),
+          ...(notRun ? { notRun } : {}),
           // How long the turn worked, start to finish (Resumes included, waits for your approval left out). A chat from
           // before this was kept has none: nothing is shown then (the steps' own times left out the model's).
           worked: Number(this.chat.messages[at]?.meta?.worked) || 0,

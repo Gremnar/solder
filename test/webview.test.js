@@ -1410,4 +1410,10 @@ test("run lifecycle step rendering: waiting suppresses Working spinner, running 
   assert.match(decStep, /class="step neutral run-step"/);
   assert.match(decStep, />Run echo hi<\/span>/);
   assert.doesNotMatch(decStep, /class="step-cmd"|class="time"/, "blank explanation uses fallback label without duplicating command or showing a run time");
+
+  // Collapsed turn fold labels distinguish genuine failures from stopped, declined, and skipped/not-run steps.
+  assert.match(s.foldHtml({ id: "t1", steps: 3, changes: 0, failed: 1, declined: 1, worked: 0, items: [] }), />3 steps · 1 failed · 1 declined<\/span>/);
+  assert.match(s.foldHtml({ id: "t2", steps: 1, changes: 0, failed: 0, stopped: 1, worked: 0, items: [] }), />1 step · stopped<\/span>/);
+  assert.match(s.foldHtml({ id: "t3", steps: 3, changes: 1, failed: 0, declined: 1, notRun: 1, worked: 0, items: [] }), />3 steps · 1 change · 1 declined · 1 not run<\/span>/);
+  assert.match(s.foldHtml({ id: "t4", steps: 1, changes: 0, failed: 1, worked: 0, items: [] }), />1 step · 1 failed<\/span>/);
 });

@@ -1472,8 +1472,17 @@
     const key = state.chat.id + ":" + item.id;
     const open = openTurns.has(key);
     const time = item.worked >= 1000 ? `Worked for ${workedFor(item.worked)}` : "";
-    const facts = [`${item.steps} step${item.steps === 1 ? "" : "s"}`, item.changes ? `${item.changes} change${item.changes === 1 ? "" : "s"}` : "",
-      item.failed ? `${item.failed} failed` : "", time].filter(Boolean).join(" · ");
+    const countOf = (/** @type {number} */ n, /** @type {string} */ label) =>
+      !n ? "" : item.steps === 1 && n === 1 ? label : `${n} ${label}`;
+    const facts = [
+      `${item.steps} step${item.steps === 1 ? "" : "s"}`,
+      item.changes ? `${item.changes} change${item.changes === 1 ? "" : "s"}` : "",
+      item.failed ? `${item.failed} failed` : "",
+      countOf(item.stopped, "stopped"),
+      countOf(item.declined, "declined"),
+      countOf(item.notRun, "not run"),
+      time,
+    ].filter(Boolean).join(" · ");
     let inner = "";
     if (open) {
       /** @type {string[]} */
@@ -1487,7 +1496,7 @@
       flush();
     }
     return `<div class="turn-fold${open ? " open" : ""}"><div class="fold-row">` +
-      `<button class="fold-head" data-turn="${escape(item.id)}" aria-expanded="${open}">${ICONS.more}<span>${escape(facts)}</span></button>` +
+      `<button class="fold-head" data-turn="${escape(item.id)}" aria-expanded="${open}" title="${escape(facts)}">${ICONS.more}<span>${escape(facts)}</span></button>` +
       (item.reviewAll ? `<button class="fold-undo" data-review-task="${item.reviewAll.at}" title="See everything this turn changed: one diff a file, from before the turn to now">${ICONS.review}Review${item.changes > 1 ? " all" : ""}</button>` : "") +
       (item.undoAll ? `<button class="fold-undo" data-undo-task="${item.undoAll.at}" title="Put back every file this turn changed">${ICONS.undo}Undo all ${item.undoAll.count}</button>` : "") +
       `</div>${open ? `<div class="fold-body">${inner}</div>` : ""}</div>`;
@@ -3782,7 +3791,7 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, formatClock, duration, runDuration, elapsed, modelMenuHtml, footerHtml, itemHtml, step, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
+  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, formatClock, duration, runDuration, elapsed, modelMenuHtml, footerHtml, itemHtml, foldHtml, step, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
     tableToTsv, failedStepLabel, isRealStepFailure, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();
