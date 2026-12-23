@@ -331,6 +331,7 @@ exports.run = async function () {
     try {
       const t = document.getElementById("transcript");
       const status = document.getElementById("status");
+      const folds = [...document.querySelectorAll("#transcript .turn-fold .fold-head > span")];
       const steps = [...document.querySelectorAll("#transcript .step.run-step")].map(el => {
         const label = el.querySelector(".label");
         const stateEl = el.querySelector(".step-state");
@@ -359,7 +360,8 @@ exports.run = async function () {
         hasStatus: !!(status && status.offsetParent !== null),
         statusText: (status?.textContent || "").trim(),
         foldCount: document.querySelectorAll("#transcript .turn-fold").length,
-        foldLabels: [...document.querySelectorAll("#transcript .turn-fold .fold-head span")].map(el => (el.textContent || "").trim()),
+        clippedFold: folds.some(el => el.scrollWidth > el.clientWidth + 1),
+        foldLabels: folds.map(el => (el.textContent || "").trim()),
         transcriptOverflowX: !!t && t.scrollWidth > t.clientWidth + 2,
       };
     } finally {
@@ -851,6 +853,7 @@ exports.run = async function () {
     assert.ok(doneSteps.foldLabels.some((/** @type {string} */ t) => t.startsWith("1 step · stopped")),
       "sole stopped turn fold says stopped, not failed: " + JSON.stringify(doneSteps.foldLabels));
     const narrowDone = (await probe("inspectSteps", { width: 280 })).info;
+    assert.equal(narrowDone.clippedFold, false, "full step summaries and durations fit at 280px");
     assert.equal(narrowDone.transcriptOverflowX, false, "completed steps have no horizontal overflow at 280px");
     for (const st of narrowDone.steps) assert.equal(st.overflowX, false, "step has no overflow at 280px: " + st.label);
 

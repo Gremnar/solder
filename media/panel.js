@@ -1629,7 +1629,8 @@
       countOf(item.declined, "declined"),
       countOf(item.notRun, "not run"),
       time,
-    ].filter(Boolean).join(" · ");
+    ].filter(Boolean);
+    const label = facts.map(fact => `<span>${escape(fact)}</span>`).join(" · ");
     let inner = "";
     if (open) {
       /** @type {string[]} */
@@ -1643,7 +1644,7 @@
       flush();
     }
     return `<div class="turn-fold${open ? " open" : ""}"><div class="fold-row">` +
-      `<button class="fold-head" data-turn="${escape(item.id)}" aria-expanded="${open}" title="${escape(facts)}">${ICONS.more}<span>${escape(facts)}</span></button>` +
+      `<button class="fold-head" data-turn="${escape(item.id)}" aria-expanded="${open}" title="${escape(facts.join(" · "))}">${ICONS.more}<span>${label}</span></button>` +
       (item.reviewAll ? `<button class="fold-undo" data-review-task="${item.reviewAll.at}" title="See everything this turn changed: one diff a file, from before the turn to now">${ICONS.review}Review${item.changes > 1 ? " all" : ""}</button>` : "") +
       (item.undoAll ? `<button class="fold-undo" data-undo-task="${item.undoAll.at}" title="Put back every file this turn changed">${ICONS.undo}Undo all ${item.undoAll.count}</button>` : "") +
       `</div>${open ? `<div class="fold-body">${inner}</div>` : ""}</div>`;
