@@ -1147,6 +1147,7 @@ test("desktop shares keep grants, decisions and pending notes bound to the curre
   const native = fs.realpathSync.native, stat = fs.statSync;
   let target = share;
   t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file) => {
+    if (file === "q:\\") return target;
     if (file === drive || file.startsWith(drive + "\\")) {
       if (!target) throw new Error("offline");
       return "\\\\?\\UNC\\" + target.slice(2) + file.slice(drive.length);
@@ -1155,7 +1156,7 @@ test("desktop shares keep grants, decisions and pending notes bound to the curre
     return native(file);
   });
   t.mock.method(fs, "statSync", (/** @type {string} */ file, /** @type {any} */ options) =>
-    stat(file.startsWith("\\\\") ? drive + file.slice(share.length) : file, options));
+    stat(file === "q:\\" ? drive : file.startsWith("\\\\") ? drive + file.slice(share.length) : file, options));
   const desktop = ui.api = { ...api, UIKind: { Desktop: 1 }, env: { appHost: "desktop", uiKind: 1 },
     workspace: { ...api.workspace }, window: { ...api.window, showWarningMessage: () => "Enable" } };
   const open = (root = drive, authority = "") => {
@@ -1163,6 +1164,9 @@ test("desktop shares keep grants, decisions and pending notes bound to the curre
     desktop.workspace.workspaceFolders = [{ uri: { scheme: "file", authority, fsPath: root } }];
     Object.assign(fresh(""), { home: root, folder: "origin" });
   };
+  open("q:\\");
+  panel.chat.folder = "";
+  assert.equal((await browse()).folder, "Q:\\");
   open();
   const page = await browse();
   assert.ok(!page.ready && page.token);

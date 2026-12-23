@@ -126,7 +126,7 @@ Use `/coordinate --review <task>` to allow **one extra billed Tool request** on 
 
 In a trusted desktop workspace, open **⋯ → Project knowledge…**. Save up to 100 decisions and findings per scope, each on one line of up to 2,000 characters. A listed project in the workspace has its own notes. Other chats use a workspace folder. Choose one when several apply.
 
-On Windows, mapped drives and UNC shares work when Solder can verify the folder. Keep your VS Code profile on this PC. If a drive is unavailable, reconnect it or open the share directly. A different target can have a separate set of notes and project permissions. Personal memory follows its profile approval across trusted folders, including shares, unless paused here. Remote extension hosts and virtual workspaces are unsupported.
+On Windows, mapped drives and UNC shares work when Solder can verify the folder. Keep your VS Code profile on this PC. If a drive is unavailable, reconnect it or open the share directly. Keep every workspace folder accessible and use the same share path consistently because different DFS names can have separate approvals. A different target can have a separate set of notes and project permissions. Personal memory follows its profile approval across trusted folders, including shares, unless paused here. Remote extension hosts and virtual workspaces are unsupported.
 
 Optionally link the cursor line in a saved text file in that folder. The link stays local. If the file changes, review the note and relink it or remove the link before sending.
 

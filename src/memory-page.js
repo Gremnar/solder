@@ -184,7 +184,8 @@ class MemoryPage {
       this.selection = { token, binding: scope.binding, recipient: route?.recipient, grants: levels.map(l => l.state.rev), personal,
         refs: [...facts.map(f => ({ id: String(f.id), rev: String(f.rev) })), ...damaged.map(ref => ({ ...ref, damaged: true }))] };
       this.status = status;
-      reply({ token, folder: path.basename(scope.folder), origin: route?.origin, connect, pause, blocked, ready,
+      const folder = path.basename(scope.folder) || path.parse(scope.folder).root.toUpperCase();
+      reply({ token, folder, origin: route?.origin, connect, pause, blocked, ready,
         levels: levels.map(l => ({ on: l.on, label: l.label })), excluded: !!levels[0].state.exclude,
         meaning: state.meaning ? (state.meaning === embedding?.grant ? embedding?.model : "Paused") : "",
         review: reviewer,
