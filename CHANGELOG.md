@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.4 (2026-12-23)
+
+File edits and ordinary Undo can now continue when only a timestamp changes and Solder can verify that the file and its contents are the same. This reduces interruptions on Windows network shares.
+
+- **Protect newer changes.** Solder checks the saved file before applying an edit and again before saving. If it detects a different file, newer contents or an unreadable copy, it stops. Expand the step to see what happened.
+- **Check unsaved edit.** Solder stopped before requesting a save. Compare the editor with the saved file and preserve any typing or outside changes before merging.
+- **Check file.** A save may already have reached disk. Inspect the editor, the saved file and **Review** before retrying or using **Undo**. If several files were involved, check each one separately.
+
 ## 0.12.3 (2026-12-23)
 
 Project knowledge and Memory now work in trusted Windows desktop VS Code workspaces on mapped drives and direct UNC shares, including nested chat folders, when Solder can verify the folder.
