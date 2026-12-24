@@ -1347,12 +1347,13 @@ class SolderPanel {
         const scope = resolveSubagentScope(paths, tools);
         return scope.ok ? scope.normalized : { error: scope.error };
       },
-      approvalStamp: (/** @type {string} */ name, /** @type {any} */ args) => tools.approvalStamp(name, args),
+      approvalStamp: (/** @type {string} */ name, /** @type {any} */ args) => tools.approvalStamp(name, args, true),
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
         if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
         if (name === "delegate") return await this.runSubagentFor(run, args, ctx);
         const locks = tools.lockPaths(name, args);
-        const stamp = ctx.stamp ?? tools.approvalStamp(name, args);
+        const stamp = ctx.stamp === undefined ? tools.approvalStamp(name, args, true) : ctx.stamp;
+        const revision = stamp && typeof stamp === "object" ? stamp : undefined;
         const guard = () => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
           if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
@@ -1366,12 +1367,25 @@ class SolderPanel {
             }
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
           }
-          if (tools.needsApproval(name, args) !== (ctx.reason ?? null) || tools.approvalStamp(name, args) !== stamp) {
+          if (stamp === null && (name === "edit_file" || name === "write_file")) {
+            const shown = tools.resolve(args.path).shown;
+            return { failed: true, output: RESULTS.unverified(shown), summary: "Check file: " + shown };
+          }
+          if (tools.needsApproval(name, args) !== (ctx.reason ?? null)) {
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
+          }
+          const current = tools.approvalStamp(name, args);
+          if (current !== (revision?.stamp ?? stamp)) {
+            // Only a clean workspace edit has pre-lock bytes. The editor path
+            // confirms a time-only change on a separate handle before applying.
+            const now = revision && tools.approvalStamp(name, args, true);
+            if (!now || typeof now !== "object" || now.stamp !== current || now.identity !== revision.identity || now.digest !== revision.digest) {
+              return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
+            }
           }
           return null;
         };
-        const res = await this.pathLock.withPaths(locks, () => guard() || tools.run(name, args, { ...ctx, guard }), ctx.signal)
+        const res = await this.pathLock.withPaths(locks, () => guard() || tools.run(name, args, { ...ctx, guard, revision }), ctx.signal)
           .catch((error) => {
             if (ctx.signal?.aborted && error === ctx.signal.reason) return guard();
             throw error;

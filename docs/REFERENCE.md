@@ -69,6 +69,8 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 - **Approval prompts:** Required for `remove_item`, writes/edits/moves outside the workspace (except the chat's scratch folder), changes to instruction files (`AGENTS.md`, etc.), project `.solder/` files, `.git/`, `.gitattributes`, `.gitmodules`, `.gitconfig`, `.vscode/`, or `*.code-workspace` files, files with unsaved editor changes, and reads/searches outside the workspace, docs folders, skills folders, attached paths, or `solder:help`.
 - **Network shares (`\\server\share`):** Only opened inside the workspace or configured docs/skills folders (compared as written) so fabricated paths cannot leak Windows credentials. A link in the workspace whose target is a network share is refused the same way.
 
+**If an edit stops.** Expand the step to see which file needs attention. **Check unsaved edit** means Solder stopped before requesting a save. Compare the buffer with the saved file and keep any typing or external changes before merging. **Check file** can mean a save already happened. Check both copies before retrying or using Undo. If a clean editor is stale, close and reopen it after confirming there are no unsaved changes. Check each file separately in a batch.
+
 ### Project commands
 
 Solder runs approved workspace commands in the chat's working folder (or a subdirectory inside the workspace). Approve only commands and code you trust.

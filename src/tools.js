@@ -106,6 +106,9 @@ class ToolError extends Error {
 
 /** A save that went through, but the disk doesn't hold the text it was given: a commit to check, never one undone. */
 class SavedOtherwise extends ToolError {}
+/** The versioned edit ran but Solder stopped before requesting a save. */
+class UnsavedEdit extends ToolError {}
+class UnverifiedFile extends ToolError {}
 
 /** A missed edit shows at most this many of the file's lines around where it was meant to go. */
 const MISS_LINES = 40;
@@ -348,8 +351,10 @@ class WorkspaceTools {
     }));
   }
 
-  /** @param {string} name @param {any} args */
-  approvalStamp(name, args) {
+  /** Only an ordinary, already permitted parent edit may read bytes before waiting
+   * on the lock. Cards, workers awaiting scope checks and dirty files stay strict.
+   * @param {string} name @param {any} args @param {boolean} [direct] */
+  approvalStamp(name, args, direct = false) {
     if (name === "move_item") {
       try {
         const from = this.resolve(args.from).full;
@@ -358,7 +363,21 @@ class WorkspaceTools {
         return this.targetStamp([from, into ? path.join(to, path.basename(from)) : to], false, true);
       } catch { /* invalid paths fail in moveItem */ }
     }
-    return this.targetStamp(this.lockPaths(name, args), name === "remove_item", true);
+    const paths = this.lockPaths(name, args);
+    const stamp = this.targetStamp(paths, name === "remove_item", true);
+    if (direct && paths.length && (name === "edit_file" || name === "write_file")
+      && !this.needsApproval(name, args) && (!this.location || this.location.current())) {
+      try {
+        const file = this.resolve(args.path);
+        if (file.inside && !file.builtin && file.full === paths[0]) {
+          const st = fs.statSync(file.full, { bigint: true });
+          if (st.isFile() && st.ino && st.size <= 5 * 1024 * 1024) return { stamp, ...editRevision(file, { initial: st }) };
+        }
+      } catch (error) {
+        if (!notFoundError(error)) return null; // an inconsistent read cannot grant a write
+      }
+    }
+    return stamp;
   }
 
   /** @param {any} change */
@@ -2261,6 +2280,7 @@ class WorkspaceTools {
       change.after = hash(saved);
       change.afterCode = hash(stripSignatureBlock(saved));
     } catch (error) {
+      if (error instanceof UnverifiedFile) throw error;
       if (change.created && /** @type {any} */ (error)?.code === "EEXIST") throw new ToolError(TEXTS.targetChanged);
       // A save that lost text may have written the very bytes that were there: it happened all the same.
       if (this.targetStamp([change.path]) === stamp && !(error instanceof SavedOtherwise)) {
@@ -2269,7 +2289,8 @@ class WorkspaceTools {
       }
       change.uncertain = true;
       await ctx.onChange?.(change);
-      return { failed: true, change, output: TEXTS.recovered, summary: "Check file: " + change.shown };
+      if (error instanceof UnsavedEdit) return { failed: true, change, output: error.message, summary: "Check unsaved edit: " + change.shown };
+      return { failed: true, change, output: RESULTS.checkSave(change.shown), summary: "Check file: " + change.shown };
     }
     // Only a successful commit supplies text evidence. It never goes on the Undo record.
     await ctx.onChange?.(change, SIGNED.test(before) || SIGNED.test(saved) ? undefined : { before, after: saved });
@@ -2285,7 +2306,8 @@ class WorkspaceTools {
    */
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
     const stamp = this.targetStamp([this.resolve(args.path).full]);
-    const { file, document, text, old, found } = await this.plannedEdit(args, ctx.signal);
+    const { file, document, text, old, found, revision } = await this.plannedEdit(args, ctx.signal);
+    if (ctx.revision && revision?.digest !== ctx.revision.digest) throw new ToolError(RESULTS.unverified(file.shown));
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = this.rulesFirst(file, chat);
     if (rules) return rules;
@@ -2300,7 +2322,7 @@ class WorkspaceTools {
       if (document.getText() !== text || document.isClosed) throw new ToolError(TEXTS.targetChanged);
       const edit = new vscode.WorkspaceEdit();
       edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
-      await applyTextEdit(edit, file);
+      await applyTextEdit(edit, file, document, revision, ctx, () => this.openTarget(file.full));
       return committedAs(document, file, await saveOrRevert(document, file, text, next, change, ctx.checkAdmission), next);
     }, text);
     if (uncertain) return uncertain;
@@ -2333,10 +2355,10 @@ class WorkspaceTools {
     const already = this.openTarget(file.full);
     const document = await vscode.workspace.openTextDocument(already?.uri || file.uri);
     if (!sameEditorPath(document.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
-    await freshen(document, file, signal);
+    const revision = await freshen(document, file, signal);
     const text = document.getText();
     const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-    return { file, document, text, eol, ...planEdit(file.shown, text, args, eol) };
+    return { file, document, text, eol, revision, ...planEdit(file.shown, text, args, eol) };
   }
 
   /** An edit's result, once it's made. */
@@ -2368,9 +2390,10 @@ class WorkspaceTools {
     }
     let open = this.openTarget(file.full);
     // VS Code's copy made the disk's first (as an edit does): the backup, and the "unchanged" check, are of what's there.
-    if (open) await freshen(open, file, ctx.signal);
+    let revision = open ? await freshen(open, file, ctx.signal) : undefined;
     // #5: a file that isn't open is read as its encoding says (UTF-16 included), so its backup is its text.
     const raw = exists && !open ? fs.readFileSync(file.full) : null;
+    if (ctx.revision && (raw ? hashBytes(raw) : revision?.digest) !== ctx.revision.digest) throw new ToolError(RESULTS.unverified(file.shown));
     const previous = exists ? (open ? open.getText() : decodeText(/** @type {Buffer} */ (raw))) : "";
     if (previous === null) throw new ToolError(RESULTS.notText(file.shown)); // a binary file: no text to keep for Undo
     if (exists && hash(previous) === hash(content)) return { unchanged: hash(previous), output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
@@ -2388,7 +2411,8 @@ class WorkspaceTools {
     if (exists && !open && !legacy) {
       open = await vscode.workspace.openTextDocument(file.uri);
       if (!sameEditorPath(open.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
-      await freshen(open, file, ctx.signal);
+      revision = await freshen(open, file, ctx.signal);
+      if (!revision || revision.digest !== hashBytes(/** @type {Buffer} */ (raw))) throw new ToolError(RESULTS.unverified(file.shown));
       if (open.isDirty || hash(open.getText()) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
     }
     if (open) keepsText(open, content);
@@ -2418,7 +2442,7 @@ class WorkspaceTools {
         const edit = new vscode.WorkspaceEdit();
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
         edit.replace(open.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
-        await applyTextEdit(edit, file);
+        await applyTextEdit(edit, file, open, revision, ctx, () => this.openTarget(file.full));
         return committedAs(open, file, await saveOrRevert(open, file, current, next, change, ctx.checkAdmission), next);
       }
       fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
@@ -3469,17 +3493,42 @@ function diskTextIfNewer(document, full) {
   return hash(disk) === hash(document.getText()) ? null : disk;
 }
 
+/** Bind raw bytes to the file and resolved name. Verify the opened handle
+ * against the path before applying and when confirming a timestamp change.
+ * @param {{full:string, shown:string}} file
+ * @param {{initial?: import("node:fs").BigIntStats, raw?: Buffer, reopen?: boolean}} [options] */
+function editRevision(file, { initial, raw, reopen } = {}) {
+  try {
+    const st = initial ?? fs.statSync(file.full, { bigint: true });
+    if (!st.isFile()) throw new Error();
+    const real = fs.realpathSync.native(file.full);
+    const same = (/** @type {import("node:fs").BigIntStats} */ other) => st.ino === other.ino && st.dev === other.dev
+      && st.birthtimeNs === other.birthtimeNs && st.mtimeNs === other.mtimeNs && st.ctimeNs === other.ctimeNs && st.size === other.size;
+    if (reopen) {
+      const fd = fs.openSync(file.full, "r");
+      try {
+        if (!st.ino || !same(fs.fstatSync(fd, { bigint: true }))) throw new Error();
+        raw = fs.readFileSync(fd);
+      } finally { fs.closeSync(fd); }
+    }
+    raw ??= fs.readFileSync(file.full);
+    const end = fs.statSync(file.full, { bigint: true });
+    if (!same(end) || BigInt(raw.length) !== end.size) throw new Error();
+    return { identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]),
+      time: String(st.mtimeNs) + "/" + st.ctimeNs, digest: hashBytes(raw) };
+  } catch { throw new UnverifiedFile(RESULTS.unverified(file.shown)); }
+}
+
 /** A clean editor can lag behind disk. Give the watcher time to catch up. Never
  * write a disk snapshot back to trigger a reload, even when the watcher fails.
  * @param {vscode.TextDocument} document @param {any} file @param {AbortSignal} [signal] */
 async function freshen(document, file, signal) {
-  /** Cache disk snapshot by (mtimeMs, size) and editor hash by document.version across poll ticks. */
-  /** @type {{stamp: string, raw: Buffer, text: string | null, digest: string}} */
-  let diskSnap = { stamp: "", raw: Buffer.alloc(0), text: null, digest: "" };
+  /** @type {{stamp: string, raw: Buffer, digest: string, revision: ReturnType<typeof editRevision>} | undefined} */
+  let diskSnap;
   let docVer = -1;
   let docDigest = "";
   // A document VS Code keeps in another legacy encoding than Windows-1252 is read in that encoding, by VS Code: Solder's
-  // own decoder would take its letters for others. Without VS Code's decoder there's nothing to tell, so it isn't behind.
+  // own decoder would take its letters for others. An unavailable comparison cannot authorize a save.
   const encoding = legacyEncodingOf(document);
   const api = /** @type {any} */ (vscode.workspace);
   const own = encoding && encoding !== "windows1252";
@@ -3490,15 +3539,16 @@ async function freshen(document, file, signal) {
   const isBehind = async () => {
     if (document.isDirty) return false;
     let stat;
-    try { stat = fs.statSync(file.full); } catch { return false; }
-    const stamp = `${stat.mtimeMs}:${stat.size}`;
-    if (stamp !== diskSnap.stamp) {
+    try { stat = fs.statSync(file.full, { bigint: true }); } catch { throw new UnverifiedFile(RESULTS.unverified(file.shown)); }
+    const stamp = [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join("/");
+    if (stamp !== diskSnap?.stamp) {
       let raw;
-      try { raw = fs.readFileSync(file.full); } catch { return false; }
+      try { raw = fs.readFileSync(file.full); } catch { throw new UnverifiedFile(RESULTS.unverified(file.shown)); }
+      const revision = editRevision(file, { initial: stat, raw });
       const decoded = await decode(raw);
-      diskSnap = { stamp, raw, text: decoded !== null && !decoded.includes("\uFFFD") ? decoded : null, digest: decoded !== null ? hash(decoded) : "" };
+      if (decoded === null) throw new UnverifiedFile(RESULTS.unverified(file.shown));
+      diskSnap = { stamp, raw, digest: hash(decoded), revision };
     }
-    if (diskSnap.text === null) return false;
     const ver = typeof document.version === "number" ? document.version : -1;
     if (ver < 0 || ver !== docVer) {
       docVer = ver;
@@ -3509,7 +3559,7 @@ async function freshen(document, file, signal) {
   };
   for (let waited = 0; waited <= 500; waited += 50) {
     if (signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
-    if (!await isBehind()) return;
+    if (!await isBehind()) return document.isDirty ? undefined : diskSnap?.revision;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new ToolError(RESULTS.changedOnDisk(file.shown));
@@ -3552,16 +3602,43 @@ function replaceClosedBytes(full, expected, next) {
   } finally { fs.closeSync(fd); }
 }
 
-/** Check for an intervening disk save while VS Code applied the versioned buffer edit.
- * @param {vscode.WorkspaceEdit} edit @param {any} file */
-async function applyTextEdit(edit, file) {
-  const disk = () => {
-    const st = fs.statSync(file.full);
-    return JSON.stringify([realPath(file.full), st.dev, st.ino, st.mtimeMs, st.ctimeMs, stampOf(file.full)]);
+/** Compare with the actual bytes freshen decoded. Only a time-only difference
+ * earns one more observation. Never repeat the edit or save.
+ * @param {vscode.WorkspaceEdit} edit @param {any} file @param {vscode.TextDocument} [document]
+ * @param {ReturnType<typeof editRevision>} [revision] @param {any} [ctx]
+ * @param {() => vscode.TextDocument | undefined} [current] */
+async function applyTextEdit(edit, file, document, revision, ctx = {}, current) {
+  const stop = () => new UnverifiedFile(RESULTS.unverified(file.shown));
+  const matches = (/** @type {ReturnType<typeof editRevision>} */ a, /** @type {ReturnType<typeof editRevision>} */ b) =>
+    a.identity === b.identity && a.digest === b.digest;
+  const confirm = async (/** @type {ReturnType<typeof editRevision>} */ sample) => {
+    const version = document?.version;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const again = editRevision(file, { reopen: true });
+    if (!matches(sample, again) || sample.time !== again.time || !document || document.isClosed ||
+      document.version !== version || current?.() !== document || ctx.signal?.aborted) throw stop();
   };
-  const before = disk();
+  // Don't authorize a clean editor from repeated path reads alone. This
+  // replaces the pre-apply read, with no extra wait on a stable file.
+  const before = editRevision(file, { reopen: !!revision });
+  if (revision && !matches(revision, before) || ctx.revision && !matches(ctx.revision, before)) throw stop();
+  if (revision && (revision.time !== before.time || ctx.revision && ctx.revision.time !== before.time)) {
+    await confirm(before);
+    if (ctx.guard?.() || document?.isDirty) throw stop();
+  }
   if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
-  if (disk() !== before) throw new ToolError(TEXTS.targetChanged);
+  try {
+    const after = editRevision(file);
+    if (!matches(before, after)) throw stop();
+    if (after.time !== before.time) {
+      if (!revision) throw stop();
+      await confirm(after);
+    }
+    if (document && (document.isClosed || current?.() !== document || ctx.signal?.aborted)) throw stop();
+  } catch {
+    if (document?.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+    throw new ToolError(TEXTS.targetChanged);
+  }
 }
 
 /** The encoding VS Code keeps an open document in, when it's a legacy one (not UTF-8 or UTF-16), else "".
@@ -3611,7 +3688,10 @@ async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @ty
   /** @type {(() => boolean) | undefined} */ checkAdmission = undefined) {
   const appliedVersion = document.version;
   const applied = document.getText();
-  if (hash(applied) !== hash(expected)) throw new ToolError(TEXTS.targetChanged);
+  if (hash(applied) !== hash(expected)) {
+    if (change && document.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+    throw new ToolError(TEXTS.targetChanged);
+  }
   const saved = (!file.scopeCurrent || file.scopeCurrent()) && (!checkAdmission || checkAdmission())
     && await document.save().then((ok) => ok, () => false);
   const changed = document.version !== appliedVersion || document.getText() !== applied;

@@ -921,6 +921,83 @@ test("step and task Undo wait for the real path and refuse a retargeted alias ev
   }
 });
 
+test("clean edits survive a touch before and during apply, but not a replacement or a cached read hiding a writer", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("touch");
+  const api = vscodeStub.workspace, apply = api.applyEdit, config = api.getConfiguration, read = fs.readFileSync;
+  try {
+    api.getConfiguration = () => ({ get: (key, fallback) => key === "readOnly" ? false : fallback });
+    const host = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock(),
+      previewRootsFor: () => [], preview: { onFileChanged: async () => false } }).host();
+    tools.problemsAfter = async () => ({ text: "", summary: "" });
+    for (const kind of ["before", "during", "replace", "cached", "typing"]) {
+      const file = path.join(top, kind + ".txt");
+      fs.writeFileSync(file, "\uFEFFold\r\ntail\n");
+      const original = read(file), doc = openDoc(file, "old\ntail\n");
+      const touch = () => fs.utimesSync(file, new Date(), new Date(Date.now() - 10000));
+      const name = kind === "during" ? "write_file" : "edit_file";
+      const args = name === "edit_file" ? { path: file, old_text: "old", new_text: "new" } : { path: file, content: "new\ntail\n" };
+      const stamp = host.approvalStamp(name, args);
+      if (kind === "before") touch();
+      api.applyEdit = async edit => {
+        const ok = await apply(edit);
+        if (kind === "typing") doc.text += "typed";
+        if (kind === "replace") { fs.renameSync(file, file + ".prev"); fs.writeFileSync(file, original); }
+        if (kind === "cached") {
+          fs.writeFileSync(file, Buffer.from("\uFEFFEXT\r\ntail\n"));
+          // Path reads keep returning stale bytes. A newly opened handle sees the other writer.
+          fs.readFileSync = /** @type {any} */ ((p, ...rest) => p === file ? original : read(p, ...rest));
+        }
+        if (kind !== "before") touch();
+        return ok;
+      };
+      const result = await host.runTool(name, args, { chat, stamp, reason: null });
+      fs.readFileSync = read;
+      assert.equal(doc.text, "new\ntail\n" + (kind === "typing" ? "typed" : ""), result.output);
+      assert.equal(read(result.change.backup, "utf8"), "old\ntail\n");
+      if (kind === "before" || kind === "during") {
+        assert.ok(!result.failed && !doc.isDirty && !result.change.uncertain, result.output);
+        assert.equal(read(file, "utf8"), doc.text);
+      } else {
+        assert.ok(result.failed && result.change.uncertain && doc.isDirty, result.output);
+        assert.match(result.output, /unsaved changes/);
+        assert.equal(read(file, "utf8"), kind === "cached" ? "\uFEFFEXT\r\ntail\n" : original.toString());
+        assert.equal(tools.undoStatus(result.change), "changed");
+      }
+    }
+  } finally { fs.readFileSync = read; api.applyEdit = apply; api.getConfiguration = config; done(); }
+});
+
+test("a failed or stale clean-editor read cannot overwrite a same-size external revision", async () => {
+  const { top, tools, done } = workspace("freshness");
+  const read = fs.readFileSync;
+  try {
+    for (const name of ["edit_file", "write_file"]) for (const fault of ["EIO", "once", "cached"]) {
+      const full = path.join(top, name + fault + ".txt");
+      fs.writeFileSync(full, "EXT");
+      const doc = openDoc(full, "old");
+      // The cache can affect every path read, including the two commit stamps.
+      const stale = /** @type {any} */ ((p, ...rest) => p === full ? Buffer.from("old") : read(p, ...rest));
+      if (fault === "cached") fs.readFileSync = stale;
+      hooks.stat = () => {
+        if (fault !== "cached") fs.readFileSync = /** @type {any} */ ((p, ...rest) => {
+          if (p !== full) return read(p, ...rest);
+          fs.readFileSync = read;
+          if (fault === "EIO") throw Object.assign(new Error("unavailable"), { code: "EIO" });
+          return Buffer.from("old");
+        });
+        return { type: 1, size: 3 };
+      };
+      const result = await tools.run(name, { path: full, content: "new", old_text: "old", new_text: "new" }, { chat });
+      fs.readFileSync = read;
+      assert.ok(result.failed && !result.change && !doc.isDirty, result.output);
+      assert.equal(doc.text, "old");
+      assert.equal(read(full, "utf8"), "EXT");
+    }
+  } finally { fs.readFileSync = read; done(); }
+});
+
 test("Stop while checking a missing file or a stale editor causes no side effects, and a competing save wins", async () => {
   const { top, tools, done } = workspace("dispatch");
   const apply = vscodeStub.workspace.applyEdit;

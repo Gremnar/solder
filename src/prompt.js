@@ -488,6 +488,9 @@ strings, or uses it missed, such as through require):`,
   notReported: (/** @type {string} */ file) => `Nothing was reported for ${file}, even opened in an editor, and nothing in VS Code has reported problems in this kind of file yet: it may have no language support that checks it. Its problems are unknown, not necessarily none. Tell the user it may not have been checked.`,
   pastEnd: (/** @type {string} */ file, /** @type {number} */ lines) => `${file} has only ${lines.toLocaleString("en-US")} line${lines === 1 ? "" : "s"}.`,
   sameText: "old_text and new_text are the same, so there's nothing to change.",
+  unverified: (/** @type {string} */ file) => `Couldn't verify the current contents of ${file}. No edit was applied. Check the saved file and reload any stale editor before retrying.`,
+  unsavedEdit: (/** @type {string} */ file) => `Solder stopped before requesting a save of ${file}. The editor has unsaved changes. Compare it with disk and preserve any other edits before saving or retrying.`,
+  checkSave: (/** @type {string} */ file) => `${file}: ${TEXTS.recovered} Compare the editor and disk before retrying or undoing.`,
   changedOnDisk: (/** @type {string} */ file) => `${file} is different on disk from the copy VS Code has open, and VS Code \
 didn't reload it, so nothing was changed. Trying again won't help: ask the user to close the file's tab and open it again.`,
   notSaved: (/** @type {string} */ file) => `VS Code couldn't save ${file} (it may be read-only, or have changed on disk), so the \
