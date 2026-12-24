@@ -921,22 +921,23 @@ test("step and task Undo wait for the real path and refuse a retargeted alias ev
   }
 });
 
-test("clean edits survive a touch before and during apply, but not a replacement or a cached read hiding a writer", async () => {
+test("clean edits and Undo survive touches, but stop for replacement, typing or a writer hidden by stale path reads", async () => {
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
   const { top, tools, done } = workspace("touch");
   const api = vscodeStub.workspace, apply = api.applyEdit, config = api.getConfiguration, read = fs.readFileSync;
+  const stat = fs.statSync;
   try {
     api.getConfiguration = () => ({ get: (key, fallback) => key === "readOnly" ? false : fallback });
     const host = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock(),
       previewRootsFor: () => [], preview: { onFileChanged: async () => false } }).host();
     tools.problemsAfter = async () => ({ text: "", summary: "" });
-    for (const kind of ["before", "during", "replace", "cached", "typing"]) {
+    for (const kind of ["before", "during", "replace", "cached", "cachedWrite", "typing"]) {
       const file = path.join(top, kind + ".txt");
       fs.writeFileSync(file, "\uFEFFold\r\ntail\n");
       const original = read(file), doc = openDoc(file, "old\ntail\n");
       const touch = () => fs.utimesSync(file, new Date(), new Date(Date.now() - 10000));
-      const name = kind === "during" ? "write_file" : "edit_file";
+      const name = kind === "during" || kind === "cachedWrite" ? "write_file" : "edit_file";
       const args = name === "edit_file" ? { path: file, old_text: "old", new_text: "new" } : { path: file, content: "new\ntail\n" };
       const stamp = host.approvalStamp(name, args);
       if (kind === "before") touch();
@@ -944,9 +945,12 @@ test("clean edits survive a touch before and during apply, but not a replacement
         const ok = await apply(edit);
         if (kind === "typing") doc.text += "typed";
         if (kind === "replace") { fs.renameSync(file, file + ".prev"); fs.writeFileSync(file, original); }
-        if (kind === "cached") {
+        if (kind.startsWith("cached")) {
+          const previous = stat(file, { bigint: true });
+          if (kind === "cachedWrite") fs.renameSync(file, file + ".prev");
           fs.writeFileSync(file, Buffer.from("\uFEFFEXT\r\ntail\n"));
-          // Path reads keep returning stale bytes. A newly opened handle sees the other writer.
+          // Even the path timestamps look unchanged. Only the opened handle sees the writer.
+          fs.statSync = /** @type {any} */ ((p, opts) => p === file && opts?.bigint ? previous : stat(p, opts));
           fs.readFileSync = /** @type {any} */ ((p, ...rest) => p === file ? original : read(p, ...rest));
         }
         if (kind !== "before") touch();
@@ -954,19 +958,55 @@ test("clean edits survive a touch before and during apply, but not a replacement
       };
       const result = await host.runTool(name, args, { chat, stamp, reason: null });
       fs.readFileSync = read;
+      fs.statSync = stat;
       assert.equal(doc.text, "new\ntail\n" + (kind === "typing" ? "typed" : ""), result.output);
       assert.equal(read(result.change.backup, "utf8"), "old\ntail\n");
       if (kind === "before" || kind === "during") {
         assert.ok(!result.failed && !doc.isDirty && !result.change.uncertain, result.output);
         assert.equal(read(file, "utf8"), doc.text);
+        if (kind === "during") {
+          // The same touch now occurs while restoring the original text.
+          await tools.undo(result.change);
+          assert.equal(read(file, "utf8"), "old\ntail\n");
+          assert.equal(doc.isDirty, false);
+        } else {
+          api.applyEdit = async edit => { const ok = await apply(edit); fs.writeFileSync(file, "EXT"); return ok; };
+          await assert.rejects(tools.undo(result.change), /before\.txt.*unsaved changes/);
+          assert.equal(read(file, "utf8"), "EXT");
+          assert.ok(doc.isDirty);
+        }
       } else {
         assert.ok(result.failed && result.change.uncertain && doc.isDirty, result.output);
         assert.match(result.output, /unsaved changes/);
-        assert.equal(read(file, "utf8"), kind === "cached" ? "\uFEFFEXT\r\ntail\n" : original.toString());
+        assert.equal(read(file, "utf8"), kind.startsWith("cached") ? "\uFEFFEXT\r\ntail\n" : original.toString());
         assert.equal(tools.undoStatus(result.change), "changed");
       }
     }
-  } finally { fs.readFileSync = read; api.applyEdit = apply; api.getConfiguration = config; done(); }
+  } finally { fs.statSync = stat; fs.readFileSync = read; api.applyEdit = apply; api.getConfiguration = config; done(); }
+});
+
+test("a provider with zero file IDs can save a stable edit but cannot establish a harmless touch", async () => {
+  const { top, tools, done } = workspace("zero-id");
+  const stat = fs.statSync, fstat = fs.fstatSync, api = vscodeStub.workspace, apply = api.applyEdit;
+  const file = path.join(top, "a.txt");
+  const zero = (/** @type {any} */ st) => { st.ino = typeof st.ino === "bigint" ? 0n : 0; return st; };
+  try {
+    fs.writeFileSync(file, "old");
+    const doc = openDoc(file);
+    fs.statSync = /** @type {any} */ ((p, opts) => p === file ? zero(stat(p, opts)) : stat(p, opts));
+    fs.fstatSync = /** @type {any} */ ((fd, opts) => zero(fstat(fd, opts)));
+    tools.problemsAfter = async () => ({ text: "", summary: "" });
+    const edit = await tools.run("edit_file", { path: file, old_text: "old", new_text: "new" }, { chat });
+    assert.ok(!edit.failed && !doc.isDirty, edit.output);
+    api.applyEdit = async edit => {
+      const ok = await apply(edit);
+      fs.utimesSync(file, new Date(), new Date(Date.now() - 10000));
+      return ok;
+    };
+    const write = await tools.run("write_file", { path: file, content: "later" }, { chat });
+    assert.ok(write.failed && write.change.uncertain && doc.isDirty, write.output);
+    assert.equal(fs.readFileSync(file, "utf8"), "new");
+  } finally { fs.statSync = stat; fs.fstatSync = fstat; api.applyEdit = apply; done(); }
 });
 
 test("a failed or stale clean-editor read cannot overwrite a same-size external revision", async () => {

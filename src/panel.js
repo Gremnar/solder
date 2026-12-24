@@ -1369,7 +1369,7 @@ class SolderPanel {
           }
           if (stamp === null && (name === "edit_file" || name === "write_file")) {
             const shown = tools.resolve(args.path).shown;
-            return { failed: true, output: RESULTS.unverified(shown), summary: "Check file: " + shown };
+            return { failed: true, output: RESULTS.unverified(shown), summary: "No edit applied: " + shown };
           }
           if (tools.needsApproval(name, args) !== (ctx.reason ?? null)) {
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };

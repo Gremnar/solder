@@ -801,4 +801,6 @@ A separate cold control restored the first delegated pass's files, reports and p
 
 **Measured offline.** Scripted Tool and Assist turns in isolated Windows VS Code saved timestamp-only edits once, including a touch during the buffer change. Undo restored the originals. Injected read errors and same-size stale reads stopped before applying. A conflicting writer or file replacement during apply left the editor dirty, preserved disk and showed **Check unsaved edit**. A separate simulation with stale path reads throughout reproduced a missed external edit until the pre-apply comparison read through a checked handle.
 
+**Follow-up.** A stale path read and unchanged timestamps hid a writer during apply. Checking an opened handle again before saving preserved that writer in both lanes. In the isolated editor, a stable zero-ID file saved while a touch on that provider stopped before save. Ordinary Undo completed on a touch and reported the unsaved buffer on a real conflict. One simulated mapped edit went from six content reads and 53 target real-path lookups to five and 41 by reusing the initial digest and resolving editor aliases only when needed.
+
 **Limits.** Local files and simulated share paths only. Consistently stale bytes and metadata across all observations can hide a writer. No live provider ran. Check model recovery on Tool and Assist before release.

@@ -287,9 +287,11 @@ class WorkspaceTools {
 
   /** @param {string} full @param {boolean} [dirtyOnly] */
   editors(full, dirtyOnly = false) {
-    const real = realPath(full);
+    // Only look up aliases if a candidate actually needs that comparison.
+    /** @type {string | undefined} */
+    let real;
     return vscode.workspace.textDocuments.filter((d) => (!dirtyOnly || d.isDirty) && d.uri.scheme === "file"
-      && (editorWithin(d.uri.fsPath, full) || editorWithin(realPath(d.uri.fsPath), real)));
+      && (editorWithin(d.uri.fsPath, full) || editorWithin(realPath(d.uri.fsPath), real ??= realPath(full))));
   }
 
   /** A different URI can have an independent buffer for the same bytes. @param {string} full */
@@ -335,8 +337,9 @@ class WorkspaceTools {
 
   /** Bind a decision to the resolved disk targets and unsaved editor versions.
    * Use only metadata while deciding whether to ask, without reading file contents.
-   * @param {string[]} paths @param {boolean} [trees] @param {boolean} [metadataOnly] */
-  targetStamp(paths, trees = false, metadataOnly = false) {
+   * @param {string[]} paths @param {boolean} [trees] @param {boolean} [metadataOnly]
+   * @param {string} [initialDigest] Already read for a single clean edit. Commit and recovery always read again. */
+  targetStamp(paths, trees = false, metadataOnly = false, initialDigest) {
     return JSON.stringify(paths.map((full) => {
       const dirty = this.editors(full, true)
         .map((d) => [d.uri.fsPath, d.version, hash(d.getText())]);
@@ -344,7 +347,7 @@ class WorkspaceTools {
       try {
         const st = fs.statSync(full);
         disk = !metadataOnly && st.isFile() && st.size <= 5 * 1024 * 1024
-          ? [st.dev, st.ino, stampOf(full)]
+          ? [st.dev, st.ino, initialDigest ?? hashBytes(fs.readFileSync(full))]
           : [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, trees && st.isDirectory() ? treeStamp(full, metadataOnly) : ""];
       } catch (error) { disk = /** @type {any} */ (error).code; }
       return [full, realPath(full), disk, dirty];
@@ -2305,7 +2308,7 @@ class WorkspaceTools {
    * (then the problems check waits for that last edit, against the file as it was before the first)
    */
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
-    const stamp = this.targetStamp([this.resolve(args.path).full]);
+    const stamp = this.targetStamp([this.resolve(args.path).full], false, false, ctx.revision?.digest);
     const { file, document, text, old, found, revision } = await this.plannedEdit(args, ctx.signal);
     if (ctx.revision && revision?.digest !== ctx.revision.digest) throw new ToolError(RESULTS.unverified(file.shown));
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
@@ -2373,8 +2376,8 @@ class WorkspaceTools {
 
   /** @param {any} args @param {any} chat @param {{group: string, more: boolean}} [hint] as editFile's */
   async writeFile(args, chat, hint, /** @type {any} */ ctx = {}) {
-    const stamp = this.targetStamp([this.resolve(args.path).full]);
     const file = this.resolve(args.path);
+    const stamp = this.targetStamp([file.full], false, false, ctx.revision?.digest);
     this.assertNotBuiltin(file);
     const content = String(args.content);
     let exists = false;
@@ -3029,13 +3032,15 @@ class WorkspaceTools {
     const already = this.openTarget(change.path);
     const document = await vscode.workspace.openTextDocument(already?.uri || uri);
     if (!sameEditorPath(document.uri.fsPath, change.path)) throw new ToolError(TEXTS.targetChanged);
-    if (!document.isDirty) await freshen(document, { full: change.path, uri, shown: change.shown });
+    const file = { full: change.path, shown: change.shown };
+    const revision = await freshen(document, file);
     verify();
     const now = document.getText();
     const edit = new vscode.WorkspaceEdit();
     edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(now.length)), text);
-    await applyTextEdit(edit, { full: change.path, shown: change.shown });
-    await saveOrRevert(document, { full: change.path, shown: change.shown }, now, text);
+    // A forced restore must stay bound to the exact revision confirmed by the user.
+    await applyTextEdit(edit, file, document, revision, { strict: force || confirmed !== undefined }, () => this.openTarget(change.path));
+    await saveOrRevert(document, file, now, text);
   }
 
   /** Where every chat's backups live (one folder per chat). */
@@ -3494,7 +3499,7 @@ function diskTextIfNewer(document, full) {
 }
 
 /** Bind raw bytes to the file and resolved name. Verify the opened handle
- * against the path before applying and when confirming a timestamp change.
+ * against the path before and after applying and when confirming a timestamp change.
  * @param {{full:string, shown:string}} file
  * @param {{initial?: import("node:fs").BigIntStats, raw?: Buffer, reopen?: boolean}} [options] */
 function editRevision(file, { initial, raw, reopen } = {}) {
@@ -3507,14 +3512,14 @@ function editRevision(file, { initial, raw, reopen } = {}) {
     if (reopen) {
       const fd = fs.openSync(file.full, "r");
       try {
-        if (!st.ino || !same(fs.fstatSync(fd, { bigint: true }))) throw new Error();
+        if (!same(fs.fstatSync(fd, { bigint: true }))) throw new Error();
         raw = fs.readFileSync(fd);
       } finally { fs.closeSync(fd); }
     }
     raw ??= fs.readFileSync(file.full);
     const end = fs.statSync(file.full, { bigint: true });
     if (!same(end) || BigInt(raw.length) !== end.size) throw new Error();
-    return { identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]),
+    return { identified: !!st.ino, identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]),
       time: String(st.mtimeNs) + "/" + st.ctimeNs, digest: hashBytes(raw) };
   } catch { throw new UnverifiedFile(RESULTS.unverified(file.shown)); }
 }
@@ -3604,40 +3609,40 @@ function replaceClosedBytes(full, expected, next) {
 
 /** Compare with the actual bytes freshen decoded. Only a time-only difference
  * earns one more observation. Never repeat the edit or save.
- * @param {vscode.WorkspaceEdit} edit @param {any} file @param {vscode.TextDocument} [document]
- * @param {ReturnType<typeof editRevision>} [revision] @param {any} [ctx]
- * @param {() => vscode.TextDocument | undefined} [current] */
-async function applyTextEdit(edit, file, document, revision, ctx = {}, current) {
+ * @param {vscode.WorkspaceEdit} edit @param {any} file @param {vscode.TextDocument} document
+ * @param {ReturnType<typeof editRevision> | undefined} revision @param {any} ctx
+ * @param {() => vscode.TextDocument | undefined} current */
+async function applyTextEdit(edit, file, document, revision, ctx, current) {
   const stop = () => new UnverifiedFile(RESULTS.unverified(file.shown));
   const matches = (/** @type {ReturnType<typeof editRevision>} */ a, /** @type {ReturnType<typeof editRevision>} */ b) =>
     a.identity === b.identity && a.digest === b.digest;
   const confirm = async (/** @type {ReturnType<typeof editRevision>} */ sample) => {
-    const version = document?.version;
+    // Zero IDs can agree on an unchanged file, but can't prove that only its times changed.
+    if (!sample.identified || !revision || ctx.strict) throw stop();
+    const version = document.version;
     await new Promise(resolve => setTimeout(resolve, 50));
+    if (ctx.signal?.aborted) throw new UnverifiedFile(TEXTS.notRunStopped);
     const again = editRevision(file, { reopen: true });
-    if (!matches(sample, again) || sample.time !== again.time || !document || document.isClosed ||
-      document.version !== version || current?.() !== document || ctx.signal?.aborted) throw stop();
+    if (!matches(sample, again) || sample.time !== again.time || document.isClosed ||
+      document.version !== version || current() !== document) throw stop();
   };
   // Don't authorize a clean editor from repeated path reads alone. This
   // replaces the pre-apply read, with no extra wait on a stable file.
-  const before = editRevision(file, { reopen: !!revision });
+  const before = editRevision(file, { reopen: true });
   if (revision && !matches(revision, before) || ctx.revision && !matches(ctx.revision, before)) throw stop();
   if (revision && (revision.time !== before.time || ctx.revision && ctx.revision.time !== before.time)) {
     await confirm(before);
-    if (ctx.guard?.() || document?.isDirty) throw stop();
+    if (ctx.guard?.() || document.isDirty) throw stop();
   }
   if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
   try {
-    const after = editRevision(file);
+    const after = editRevision(file, { reopen: true });
     if (!matches(before, after)) throw stop();
-    if (after.time !== before.time) {
-      if (!revision) throw stop();
-      await confirm(after);
-    }
-    if (document && (document.isClosed || current?.() !== document || ctx.signal?.aborted)) throw stop();
+    if (after.time !== before.time) await confirm(after);
+    if (document.isClosed || current() !== document || ctx.signal?.aborted) throw stop();
   } catch {
-    if (document?.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
-    throw new ToolError(TEXTS.targetChanged);
+    if (document.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+    throw new ToolError(RESULTS.checkSave(file.shown));
   }
 }
 
@@ -3689,11 +3694,11 @@ async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @ty
   const appliedVersion = document.version;
   const applied = document.getText();
   if (hash(applied) !== hash(expected)) {
-    if (change && document.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
-    throw new ToolError(TEXTS.targetChanged);
+    if (document.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+    throw new ToolError(RESULTS.checkSave(file.shown));
   }
-  const saved = (!file.scopeCurrent || file.scopeCurrent()) && (!checkAdmission || checkAdmission())
-    && await document.save().then((ok) => ok, () => false);
+  const admitted = (!file.scopeCurrent || file.scopeCurrent()) && (!checkAdmission || checkAdmission());
+  const saved = admitted && await document.save().then((ok) => ok, () => false);
   const changed = document.version !== appliedVersion || document.getText() !== applied;
   if (saved && !document.isDirty) {
     // A formatter and a second user save are indistinguishable here. Record
@@ -3714,6 +3719,9 @@ async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @ty
     back.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(applied.length)), was);
     await vscode.workspace.applyEdit(back);
   }
+  if (!admitted && document.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+  // Undo has no commitText wrapper to flag a failed save that may have reached disk.
+  if (!change) throw new ToolError(RESULTS.checkSave(file.shown));
   throw new ToolError(RESULTS.notSaved(file.shown));
 }
 
