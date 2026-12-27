@@ -628,6 +628,7 @@
     if (awayFromChat) { awayFromChat = false; stickToBottom = true; transcriptCache = ""; }
     settingsShape = "";
     settingsTabShown = "";
+    settingsKeyDirty = false;
     setupDraft = null;
     setupShown = "";
     renderTranscript();
@@ -792,6 +793,7 @@
   let settingsTabShown = "";
   let settingsTabSeq = 0;
   let skillFormShown = false;
+  let settingsKeyDirty = false;
 
   function renderSettings() {
     const s = state.settings;
@@ -815,7 +817,8 @@
     const status = docsStatusText(s.docsStatus);
     if (shape === settingsShape && transcript.querySelector(".settings")) {
       for (const el of /** @type {NodeListOf<HTMLInputElement>} */ (transcript.querySelectorAll("[data-field]"))) {
-        const want = String(s[String(el.dataset.field)] ?? "");
+        const field = String(el.dataset.field);
+        const want = s.invalidField === field ? String(s.invalidValue ?? "") : String(s[field] ?? "");
         if (el !== document.activeElement && el.value !== want) el.value = want;
       }
       for (const el of /** @type {NodeListOf<HTMLInputElement>} */ (transcript.querySelectorAll("[data-docs-about]"))) {
@@ -835,6 +838,7 @@
       if (savedNow === "key") {
         const keyEl = /** @type {HTMLInputElement | null} */ ($("settings-key"));
         if (keyEl) keyEl.value = "";
+        settingsKeyDirty = false;
       }
       const el = $("docs-status");
       if (el) { el.textContent = status.text; el.className = "status-pill" + (status.busy ? " busy" : ""); }
@@ -1231,12 +1235,24 @@
     if (input.dataset.field) {
       const now = input.value;
       const before = String(state.settings[input.dataset.field] ?? "");
-      if (now !== before) vscode.postMessage({ type: "settingsScreen", action: "set", field: input.dataset.field, value: now });
+      if (now !== before || state.settings.invalidField === input.dataset.field) {
+        vscode.postMessage({ type: "settingsScreen", action: "set", field: input.dataset.field, value: now });
+      }
     } else if (input.dataset.docsAbout !== undefined) {
       const index = Number(input.dataset.docsAbout);
       if (input.value !== (state.settings.docs[index]?.about ?? "")) vscode.postMessage({ type: "settingsScreen", action: "docsAbout", index, value: input.value });
     }
   }
+
+  transcript.addEventListener("input", (event) => {
+    const el = /** @type {HTMLInputElement} */ (event.target);
+    if (el.id !== "settings-key" || !state?.settings) return;
+    const dirty = !!el.value.trim();
+    if (dirty !== settingsKeyDirty) {
+      settingsKeyDirty = dirty;
+      vscode.postMessage({ type: "settingsScreen", action: "keyDirty", dirty });
+    }
+  });
 
   transcript.addEventListener("change", (event) => {
     const el = /** @type {HTMLElement} */ (event.target);
@@ -3841,8 +3857,8 @@
       if (d.sact === "close" && state.projects && !state.settings) { vscode.postMessage({ type: "projectsClose" }); return; }
       if (d.sact === "key") {
         const key = /** @type {HTMLInputElement | null} */ (document.getElementById("settings-key"))?.value ?? "";
-        if (key.trim()) vscode.postMessage({ type: "settingsScreen", action: "key", key });
-      } else if (d.sact === "clearKey") vscode.postMessage({ type: "settingsScreen", action: "key", key: "" });
+        if (key.trim()) { settingsKeyDirty = false; vscode.postMessage({ type: "settingsScreen", action: "key", key }); }
+      } else if (d.sact === "clearKey") { settingsKeyDirty = false; vscode.postMessage({ type: "settingsScreen", action: "key", key: "" }); }
       else if (d.sact === "createSkill") createSkill();
       else vscode.postMessage({ type: "settingsScreen", action: d.sact, index: d.index !== undefined ? Number(d.index) : undefined, name: d.name });
     } else if (d.sfield) vscode.postMessage({ type: "settingsScreen", action: "set", field: d.sfield, value: d.value });

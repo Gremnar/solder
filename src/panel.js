@@ -1939,6 +1939,7 @@ class SolderPanel {
       const text = selected(result);
       if (!result || !text) throw new Error("Select text in an HTML Live Preview first.");
       await vscode.commands.executeCommand("solder.chat.focus");
+      if (!(await this.showChat())) return;
       if (!result.current() || local.source(true).hash !== hash || scope !== local.scope() || this.isChatBusy()) throw new Error(STALE);
       if (this.attachments.length >= MAX_ATTACHMENTS) throw new Error("Remove an attachment first.");
       this.attachments.push(selectionChip(attachmentId(), local.shown, text));
@@ -2000,6 +2001,7 @@ class SolderPanel {
       return;
     }
     await vscode.commands.executeCommand("solder.chat.focus");
+    if (!(await this.showChat())) return;
     this.attachPreviewErrors(info, { auto: false });
     this.view?.webview.postMessage({ type: "focusInput" });
   }
@@ -2029,6 +2031,7 @@ class SolderPanel {
       return;
     }
     await vscode.commands.executeCommand("solder.chat.focus");
+    if (!(await this.showChat())) return;
     this.attachTerminal(info, { auto: false });
     this.view?.webview.postMessage({ type: "focusInput" });
   }
@@ -2045,6 +2048,7 @@ class SolderPanel {
       return;
     }
     await vscode.commands.executeCommand("solder.chat.focus");
+    if (!(await this.showChat())) return;
     if (kind === "add") {
       this.attachTerminal(info, { auto: false });
       this.view?.webview.postMessage({ type: "focusInput" });
@@ -2397,6 +2401,54 @@ class SolderPanel {
   closeProjects() {
     this.projectsView = null;
     this.post();
+  }
+
+  /**
+   * Ensure the chat view is visible before an explicit user-invoked chat action runs.
+   * Waits for any pending Settings save; if Guided Setup is active or Settings/Projects
+   * has an unsaved form or validation error, keeps that screen visible and warns instead
+   * of losing edits or starting work behind the overlay.
+   * @returns {Promise<boolean>}
+   */
+  async showChat() {
+    if (typeof this.settingsScreen?.waitForPendingSaves === "function") {
+      await this.settingsScreen.waitForPendingSaves();
+    }
+    const setupOpen = !!this.setup?.view;
+    const settingsView = this.settingsScreen?.view;
+    const projectsView = this.projectsView;
+    const settingsBlocked = !!settingsView && (
+      !!settingsView.skillForm ||
+      !!settingsView.checking ||
+      !!settingsView.keyDirty ||
+      !!settingsView.invalidField ||
+      !!settingsView.validationFailed ||
+      settingsView.noticeKind === "bad" ||
+      !!this.knowledge?.memory?.page?.busy
+    );
+    const projectsBlocked = !!projectsView && (
+      !!projectsView.skillForm ||
+      projectsView.noticeKind === "bad"
+    );
+    if (setupOpen || settingsBlocked || projectsBlocked) {
+      const what = setupOpen ? "Guided setup" : settingsBlocked ? "Settings" : "Projects";
+      const hasError = !!(settingsView?.invalidField || settingsView?.noticeKind === "bad" || projectsView?.noticeKind === "bad");
+      const detail = hasError
+        ? `Fix or dismiss the error in ${what} before running chat actions.`
+        : `Finish or close ${what} before running chat actions.`;
+      if (settingsBlocked && typeof this.settingsScreen?.notice === "function" && settingsView.noticeKind !== "bad") {
+        this.settingsScreen.notice(detail, "bad");
+      } else if (projectsBlocked && projectsView.noticeKind !== "bad") {
+        this.projectNotice(detail, "bad");
+      }
+      vscode.window.showInformationMessage(`Solder: ${detail}`);
+      return false;
+    }
+    let closed = false;
+    if (settingsView && typeof this.settingsScreen.close === "function") { this.settingsScreen.close(); closed = true; }
+    if (projectsView) { this.projectsView = null; closed = true; }
+    if (closed) this.post();
+    return true;
   }
 
   /** @param {string} text @param {"ok" | "bad" | ""} [kind] */
@@ -2875,6 +2927,7 @@ class SolderPanel {
    * PowerPoint files go as their text, as read_file reads them. @param {vscode.Uri[]} [given] for the checks
    */
   async attachFiles(given) {
+    if (!(await this.showChat())) return;
     const chat = this.chat, into = this.attachments;
     const picking = this.picking ??= /** @type {Map<any[], number>} */ (new Map());
     picking.set(into, (picking.get(into) || 0) + 1);
@@ -4131,6 +4184,7 @@ class SolderPanel {
         if ((message.chatId && message.chatId !== this.chat.id) || (message.itemsKey && message.itemsKey !== this.itemsKey(this.chat))) return;
         return this.changeMessage(message.type === "editMessage", Number(message.index));
       case "new": {
+        if (!(await this.showChat())) return;
         // A new chat is in no project (a project's are started from the New chat menu, or the Projects screen). It
         // keeps working where you were, unless that was a project's folder.
         const folder = this.chat.project && this.projects.has(this.chat.project) ? "" : this.chat.folder || "";
@@ -4144,6 +4198,7 @@ class SolderPanel {
         return;
       }
       case "open": {
+        if (!(await this.showChat())) return;
         // Any chat can be read or worked in concurrently; reattach to the live in-memory copy while a run is active.
         const chat = this.chatById(message.id);
         if (!chat) {
@@ -4302,6 +4357,7 @@ class SolderPanel {
    * @param {string} name @param {string} arg @param {any} [message]
    */
   async command(name, arg, message = {}) {
+    if (!["settings", "pet", "new"].includes(name) && !(await this.showChat())) return;
     const taskCommand = /^\/(?:plan|review|coordinate|direct)(?:\s|$)/i;
     const info = (/** @type {string} */ text) => { vscode.window.showInformationMessage(text); };
     const busy = () => info(`Solder is working on a reply. /${name} can wait until it's done, or press Stop first.`);
@@ -4752,6 +4808,7 @@ class SolderPanel {
     const add = kind === "add" ? { id: crypto.randomUUID(), place: this.selectionPlace(editor) } : null;
     if (add && this.view) void this.tryPost(this.view, { type: "addStarted", id: add.id });
     await vscode.commands.executeCommand("solder.chat.focus");
+    if (!(await this.showChat())) return;
     if (add) { this.view?.webview.postMessage({ type: "attachSelection", ...add }); return; }
     let text = kind === "fix" ? SELECTION.fix : SELECTION.explain;
     if (kind === "fix") {
@@ -4798,6 +4855,7 @@ class SolderPanel {
     };
     const lines = relevant.slice(0, 10).map((d) => `- line ${d.range.start.line + 1}: ${d.message.split("\n")[0]}` + (d.source ? ` (${d.source})` : ""));
     await vscode.commands.executeCommand("solder.chat.focus");
+    if (!(await this.showChat())) return;
     await this.send({ text: `${SELECTION.fix}\n\n${SELECTION.problems(lines)}`, selection: true, picked });
   }
 
@@ -5055,6 +5113,7 @@ class SolderPanel {
   }
 
   async send(message, /** @type {"direct" | "plan" | "review" | undefined} */ route = undefined) {
+    if (!message.composer && !(await this.showChat())) return;
     const coordinate = route === "direct" ? undefined : route;
     if (this.editing?.has(this.chat.id)) {
       if (message.knowledge) this.rejectNote(message, "Wait for the message edit to finish first.");
@@ -5292,6 +5351,7 @@ class SolderPanel {
 
   /** Pick the chat's working folder (in the workspace, or added to it). */
   async chooseFolder() {
+    if (!(await this.showChat())) return;
     const root = this.tools.root();
     if (!root) { vscode.window.showWarningMessage("Solder: open a folder first."); return; }
     const picked = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false,
@@ -5720,7 +5780,7 @@ class SolderPanel {
       if (!pick) return;
       return Promise.all([
         Promise.resolve(vscode.commands.executeCommand("solder.focus")),
-        chatId && chatId !== this.chat.id ? this.onMessage({ type: "open", id: chatId }) : undefined,
+        chatId && chatId !== this.chat.id ? this.onMessage({ type: "open", id: chatId }) : this.showChat(),
       ]);
     }).catch(() => { /* a notification is a convenience: failing to show or follow it changes nothing */ });
   }

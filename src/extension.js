@@ -135,6 +135,7 @@ async function activate(context) {
       vscode.commands.executeCommand("markdown.showPreview", vscode.Uri.joinPath(context.extensionUri, "README.md"))),
     vscode.commands.registerCommand("solder.useFolder", async (/** @type {vscode.Uri | undefined} */ uri) => {
       await vscode.commands.executeCommand("solder.chat.focus");
+      if (!(await panel.showChat())) return;
       if (uri) await panel.setFolder(uri.fsPath);
       else await panel.chooseFolder();
     }),
@@ -158,6 +159,7 @@ async function activate(context) {
       const files = list.filter((u) => { try { return !!u?.fsPath && fs.statSync(u.fsPath).isFile(); } catch { return false; } });
       if (!files.length) return;
       await vscode.commands.executeCommand("solder.chat.focus");
+      if (!(await panel.showChat())) return;
       await panel.attachFiles(files);
       panel.focusInput();
     }),
