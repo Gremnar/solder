@@ -1460,12 +1460,21 @@ test("UI fixes (items 18, 19, 20): Scratch controls update in place, finished ba
   assert.match(transcript.innerHTML, /Settings → Skills\./);
   assert.doesNotMatch(transcript.innerHTML, /Your skills/);
 
-  // Item 20b: Attachment-only Send state removes .idle when an attachment exists and restores .idle when removed.
+  // Item 20b: Attachment-only Send state removes .idle when an attachment exists and restores .idle when removed,
+  // and attachment chip token labels singularize "~1 token" vs "~2 tokens".
   elements.get("input").value = "";
   onMessage({ data: baseState({ attachments: [] }) });
   assert.equal(elements.get("send").classList.contains("idle"), true, "empty draft with no attachments is idle");
-  onMessage({ data: baseState({ attachments: [{ id: "a1", label: "Pasted", kind: "paste" }] }) });
+  onMessage({ data: baseState({ attachments: [
+    { id: "a1", label: "one.txt", tokens: 1 },
+    { id: "a2", label: "two.txt", tokens: 2 },
+  ] }) });
   assert.equal(elements.get("send").classList.contains("idle"), false, "attachment-only draft enables Send");
+  const chipsHtml = elements.get("chips").innerHTML;
+  assert.match(chipsHtml, /~1 token</, "1-token attachment uses singular label");
+  assert.doesNotMatch(chipsHtml, /~1 tokens/, "1-token attachment never renders plural tokens");
+  assert.match(chipsHtml, /about 1 token with your message/, "1-token tooltip uses singular");
+  assert.match(chipsHtml, /~2 tokens</, "2-token attachment uses plural label");
   onMessage({ data: baseState({ attachments: [] }) });
   assert.equal(elements.get("send").classList.contains("idle"), true, "removing last attachment restores idle");
 

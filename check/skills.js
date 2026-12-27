@@ -382,6 +382,7 @@ async function main() {
     check("compaction divider carries its summary for inline inspection", compactNote && compactNote.summary === "Summary text kept.", compactNote);
     panel.chat.compaction = null;
     panel.chat.model = "";
+    await panel.onMessage({ type: "settings" });
     await panel.onMessage({ type: "settingsScreen", action: "moveModel", name: "model-a", index: 0 });
     check("... and back", (settings().get("assistModels") || []).length === 0, settings().get("assistModels"));
     await settings().update("assistModels", undefined, vscode.ConfigurationTarget.Global);
@@ -407,6 +408,7 @@ async function main() {
       && sent.length === 1 && sent[0].text === SKILL.about("how we name branches") && panel.promptContext().skillsFolder.toLowerCase() === mine.toLowerCase(), [sent, settings().get("skillsFolders")]);
     await panel.onMessage({ type: "command", name: "skill", arg: "" });
     check("/skill alone in a new chat opens Settings' New skill form instead", sent.length === 1 && panel.settingsScreen.view?.skillForm === true, panel.settingsScreen.view?.tab);
+    panel.settingsScreen.close();
     panel.chat.messages.push({ role: "user", content: "x" }, { role: "assistant", content: "y" });
     await panel.onMessage({ type: "command", name: "skill", arg: "" });
     check("/skill alone after a task asks the model to save how it was done", sent.length === 2 && sent[1].text === SKILL.fromChat, sent[1]);
