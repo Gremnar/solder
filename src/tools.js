@@ -2312,13 +2312,18 @@ class WorkspaceTools {
     signal?.addEventListener("abort", stop, { once: true });
     try {
       found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless(include)), undefined, max, source?.token);
-    } catch { /* walk instead */ }
+      // Descendants can fill the entire combined page before a deeper exact file appears.
+      if (alsoFolder && found.length >= max && !signal?.aborted) {
+        const exact = await vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless(glob)), undefined, max, source?.token);
+        if (exact.length) found = exact;
+      }
+    } catch { found = []; /* one bounded walk instead */ }
     finally { signal?.removeEventListener("abort", stop); source?.dispose(); }
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (found.length) return filesWithin(root, found, signal);
     const home = this.rootOf(root) || root;
     const exclude = vscode.workspace.getConfiguration("files", vscode.Uri.file(root)).get("exclude", {});
-    const files = await walkFiles(root, globPattern(include), max, { signal, home, exclude, dirs });
+    const files = await walkFiles(root, globPattern(include), max, { signal, home, exclude, dirs, glob, alsoFolder });
     return filesWithin(root, files.map((fsPath) => ({ fsPath })), signal);
   }
 
@@ -4553,8 +4558,16 @@ function ignoreRules(text, base) {
  * of sibling directories concurrently, without following links, and apply
  * exclusions before descending. Ancestors of a pinned folder still count.
  * @param {string} root @param {RegExp} pattern @param {number} max
- * @param {{signal?:AbortSignal, home?:string, exclude?:Record<string,boolean|{when:string}>, dirs?:Set<string>}} [options] */
-async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}, dirs } = {}) {
+ * @param {{signal?:AbortSignal, home?:string, exclude?:Record<string,boolean|{when:string}>, dirs?:Set<string>, glob?:string, alsoFolder?:boolean}} [options] */
+async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}, dirs, glob = "", alsoFolder = false } = {}) {
+  // Follow literal components from the root, still reading each ancestor's exclusions.
+  const prefix = [];
+  for (const part of glob.split("/")) {
+    if (!part || part === "." || part === ".." || /[*?[\]{}]/.test(part)) break;
+    prefix.push(part.toLowerCase());
+  }
+  const exact = alsoFolder ? globPattern(glob) : null;
+  const nested = [];
   const excludes = Object.entries(exclude).filter(([, value]) => value).map(([glob, value]) =>
     ({ pattern: globPattern(glob), when: typeof value === "object" ? value.when : "" }));
   const until = Date.now() + 10_000;
@@ -4584,6 +4597,7 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
     for (const { folder, rules, list } of batch) {
       check();
       const above = !within(folder, root);
+      const next = !above && prefix.length ? prefix[folder === root ? 0 : path.relative(root, folder).split(path.sep).length] : "";
       const siblings = excludes.some(e => e.when) ? new Set(list.map(e => e.name.toLowerCase())) : null;
       const patterns = rules.map(rule => {
         const dir = path.relative(rule.base, folder).split(path.sep).join("/");
@@ -4596,6 +4610,7 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
         if (above && !within(root, full)) continue;
         entries++;
         check();
+        if (next && entry.name.toLowerCase() !== next) continue;
         if (directory && WALK_SKIP.has(entry.name.toLowerCase())) continue;
         const relative = path.relative(home, full).split(path.sep).join("/");
         if (excludes.some(e => e.pattern.test(relative) && (!e.when ||
@@ -4607,13 +4622,18 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
         if (ignored) continue;
         if (directory && folder === root) dirs?.add(entry.name + "/");
         if (directory) stack.push({ folder: full, rules });
-        else if (!above && pattern.test(path.relative(root, full).split(path.sep).join("/"))) found.push(full);
+        else if (!above) {
+          const local = path.relative(root, full).split(path.sep).join("/");
+          if (!pattern.test(local)) continue;
+          if (!exact || exact.test(local)) found.push(full);
+          else if (nested.length < max) nested.push(full);
+        }
         if (found.length >= max) break;
       }
       if (found.length >= max) break;
     }
   }
-  return found.sort();
+  return (found.length ? found : nested).sort();
 }
 
 /**

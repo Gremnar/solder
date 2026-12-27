@@ -215,6 +215,7 @@ test("empty editor search falls back once, respects ancestor and nested exclusio
     t.mock.method(fs.promises, "readdir", async (/** @type {string} */ dir, /** @type {any} */ options) => {
       if (cancel) stop.abort();
       visits.push(dir);
+      if (path.basename(dir) === "denied") throw Object.assign(new Error("unreadable"), { code: "EACCES" });
       return readdir(dir, options);
     });
     const find = (/** @type {string} */ glob) => tools.run("find_files", { glob }, { signal: stop.signal });
@@ -224,10 +225,40 @@ test("empty editor search falls back once, respects ancestor and nested exclusio
     assert.equal((await find("pkg")).output, "pkg/keep.map\npkg/ok.js");
     write("src/pkg/a,b.txt", "token");
     assert.equal((await find("a,b.txt")).output, "pkg/a,b.txt");
+    write("src/denied/other.txt", "token");
+    assert.equal((await find("PKG/ok.js")).output, "pkg/ok.js");
+    assert.equal((await find("pkg/*.map")).output, "pkg/keep.map");
+    assert.match((await find("pkg/generated.js")).output, /No files/);
+    assert.match((await find("dist/hidden.js")).output, /No files/);
+    assert.ok(!visits.includes(path.join(ws, "src", "denied")));
+    assert.ok((await find("denied/other.txt")).output.includes(RESULTS.walkFailed));
+    assert.ok((await find("*.txt")).output.includes(RESULTS.walkFailed));
     visits.length = 0;
     cancel = true;
     assert.match((await find("*.txt")).output, /Stopped/);
     assert.equal(visits.length, 1);
+  } finally { done(); }
+});
+
+test("a full page of folder descendants cannot hide exact files from the walk or editor", async t => {
+  const { tools, write, ws, done } = workspace("folder-hits");
+  try {
+    const exact = ["a/LICENSE", "b/far/deep/LICENSE"];
+    const nested = Array.from({ length: 302 }, (_, i) => "z/LICENSE/" + i + ".txt");
+    for (const file of [...exact, ...nested]) write(file, "");
+    const results = (/** @type {string[]} */ paths) => paths.map(file => uriOf(path.join(ws, file)));
+    let calls = 0;
+    const api = /** @type {any} */ (vscodeStub.workspace);
+    t.mock.method(api, "findFiles", async (/** @type {any} */ { pattern }, /** @type {any} */ _, /** @type {number} */ max) => {
+      if (++calls === 1) return []; // force a single fallback walk
+      return results((pattern.includes("{") ? [exact[0], ...nested] : exact).slice(0, max));
+    });
+    for (const expected of [1, 3]) {
+      const found = await run(tools, "find_files", { glob: "LICENSE" }, {});
+      assert.equal(found.output, exact.join("\n"));
+      assert.equal(found.observed.clipped, false);
+      assert.equal(calls, expected);
+    }
   } finally { done(); }
 });
 
