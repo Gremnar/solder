@@ -74,7 +74,7 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 
 ### Project commands
 
-Solder runs approved workspace commands in the chat's working folder (or a subdirectory inside the workspace). Approve only commands and code you trust.
+Solder runs approved workspace commands in the chat's working folder or a subfolder. With no working folder selected, commands default to the main folder and can request a full path in another open folder. The approval card shows the launch folder. Approve only commands and code you trust.
 
 - **Shell & environment.** On Windows, Solder runs commands via PowerShell (preferring `pwsh.exe` on `PATH`, falling back to `powershell.exe`) with UTF-8 output and accurate exit-code propagation for both native executables and PowerShell cmdlets/errors. Your real environment variables (`PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `VIRTUAL_ENV`, etc.) are preserved, and `.cmd`/`.bat` shims, pipelines, redirects, globs, and chained commands all work.
 - **Permissions.** Every `run` command can be remembered per chat by normalized `(command, resolved cwd)` until window reload, policy/trust/mode change, or **Forget**. Declining a card declines only that command and passes your optional reason back to the model; remaining calls in the same reply are skipped cleanly.

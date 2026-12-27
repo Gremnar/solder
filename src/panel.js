@@ -1268,8 +1268,10 @@ class SolderPanel {
     const notRun = () => ({ failed: true, summary: "Command not run", output: RUN.changed });
     const expectedRoot = plan.realRoot || realPath(root);
     const expectedCwd = plan.realCwd || realPath(plan.cwd);
-    const held = [...new Set([plan.cwd, expectedCwd])];
-    return { command: plan.command, cwd: plan.cwd, ...(plan.explanation ? { explanation: plan.explanation } : {}), allowed, repeatable: true,
+    // An internal junction may have a different launch path. Show the
+    // exact folder PowerShell receives and keep all spellings locked.
+    const held = [...new Set([plan.cwd, plan.launchCwd, expectedCwd])];
+    return { command: plan.command, cwd: plan.launchCwd, ...(plan.explanation ? { explanation: plan.explanation } : {}), allowed, repeatable: true,
       execute: (remember, signal, current, delivery) => {
         const confirmed = !allowed && delivery?.approved === true && this.chat?.id === run.id;
         const grantVersion = run.commandGrantVersion;
@@ -1285,7 +1287,8 @@ class SolderPanel {
           const rechecked = live
             ? commandRunner.resolveWorkspaceCwd(live.root, typeof args.cwd === "string" ? args.cwd : "", { workspaceRoot: live.workspaceRoot })
             : null;
-          if (!rechecked || path.relative(rechecked.cwd, plan.cwd) || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
+          if (!rechecked || path.relative(rechecked.cwd, plan.cwd) || path.relative(rechecked.launchCwd, plan.launchCwd)
+            || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
             return notRun();
           }
           const stop = new AbortController();

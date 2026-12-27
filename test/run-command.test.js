@@ -67,7 +67,7 @@ function fakeRunner(t) {
     const command = args.command.trim();
     const explanation = runner.normalizeExplanation(args.explanation);
     const key = JSON.stringify([context.binding, command, resolved.realCwd.toLowerCase()]);
-    return { program: "powershell.exe", argv: ["-Command", command], cwd: resolved.cwd, realRoot: resolved.realRoot, realCwd: resolved.realCwd, command, explanation, key, stamp: key, repeatable: true, timeoutMs: 120_000, timeoutSeconds: 120, env: {} };
+    return { program: "powershell.exe", argv: ["-Command", command], ...resolved, command, explanation, key, stamp: key, repeatable: true, timeoutMs: 120_000, timeoutSeconds: 120, env: {} };
   };
   runner.executeCommand = (/** @type {any} */ plan, /** @type {AbortSignal} */ signal) => {
     if (fake.result) {
@@ -88,7 +88,7 @@ function fakeRunner(t) {
 
 /** @param {any} t */
 async function fixture(t) {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-run-"));
+  const top = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-run-"));
   t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
   const root = path.join(top, "workspace"), storage = path.join(top, "store");
   const a = path.join(root, "a"), b = path.join(root, "b");
@@ -137,6 +137,7 @@ const always = () => true;
 
 test("an unpinned command can select an open root by full path, and approval stays with that folder", async t => {
   const { panel, run, first, root, args, fake, live } = await fixture(t);
+  runner.commandPlan = (context, request, report) => original.commandPlan({ ...context, env: { PATH: "" } }, request, report);
   const other = path.join(path.dirname(root), "second");
   fs.mkdirSync(other);
   api.workspace.workspaceFolders.push({ uri: uri(other) });
@@ -152,6 +153,13 @@ test("an unpinned command can select an open root by full path, and approval sta
   assert.equal(fake.started.at(-1)?.plan.cwd, other);
   assert.equal(plan(other)?.allowed, true);
   assert.equal(plan(root)?.allowed, false);
+  const alias = path.join(other, "alias"), target = path.join(other, "target");
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, alias, "junction");
+  const linked = plan(alias);
+  assert.equal(linked?.cwd, fs.realpathSync.native(target));
+  await linked.execute(false, live(), always, { approved: true, started() {} });
+  assert.equal(fake.started.at(-1)?.plan.cwd, linked.cwd);
   first.project = other;
   panel.projects = new Set([other]);
   run.tools = panel.toolsFor(first);
