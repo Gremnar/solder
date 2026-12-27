@@ -21,6 +21,7 @@
  */
 const fs = require("node:fs");
 const path = require("node:path");
+const { promisify } = require("node:util");
 const { listSkills } = require("./skills.js");
 const { filesUnder } = require("./zip.js");
 
@@ -57,12 +58,12 @@ function realFolderPath(target) {
 }
 
 /** A file that really is in the folder (links followed), so a link by a rule file's name can't bring in another file. */
-function ownFile(file, folder, maxBytes = Infinity) {
+function ownFile(file, folder, maxBytes = Infinity, /** @type {string|undefined} */ checkedHome = undefined) {
   try {
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size > maxBytes) return false;
     const real = realFolderPath(file).toLowerCase();
-    const home = realFolderPath(folder).toLowerCase().replace(/[\\/]+$/, "");
+    const home = (checkedHome ?? realFolderPath(folder)).toLowerCase().replace(/[\\/]+$/, "");
     return real.startsWith(home + path.sep);
   } catch { return false; }
 }
@@ -95,13 +96,20 @@ function isProject(folder) {
   return readName(folder) !== null;
 }
 
+/** As with realFolderPath, some mapped folders need the JS fallback.
+ * @param {string} file */
+async function realFolderPathAsync(file) {
+  try { return await fs.promises.realpath(file); }
+  catch { return promisify(fs.realpath)(file); }
+}
+
 /** Async version of readName: returns the project's name or null without blocking on slow network shares. @param {string} folder @returns {Promise<string | null>} */
 async function readNameAsync(folder) {
   const file = path.join(folder, DIR, FILE);
   try {
     const st = await fs.promises.stat(file);
     if (!st.isFile() || st.size > MAX_PROJECT_FILE_BYTES) return null;
-    const [real, home] = await Promise.all([fs.promises.realpath(file), fs.promises.realpath(folder)]);
+    const [real, home] = await Promise.all([realFolderPathAsync(file), realFolderPathAsync(folder)]);
     if (!real.toLowerCase().startsWith(home.toLowerCase().replace(/[\\/]+$/, "") + path.sep)) return null;
     const raw = await fs.promises.readFile(file, "utf8");
     const data = JSON.parse(raw.replace(/^\uFEFF/, ""));
@@ -130,31 +138,37 @@ function readName(folder) {
  */
 function readProject(folder, ruleNames = ["AGENTS.md"]) {
   const full = path.resolve(folder);
-  const project = projectPrompt(full, ruleNames);
+  let home;
+  try { home = realFolderPath(full); } catch { return null; }
+  const project = projectPrompt(full, ruleNames, home);
   if (!project) return null;
   const skillsAt = skillsFolder(full);
   let skills = [];
   // Only a skills folder that's really the project's: a junction or link there to somewhere else lists nothing.
-  try { if (ownSkillsFolder(full) && fs.statSync(skillsAt).isDirectory()) skills = listSkills([skillsAt]); } catch { /* none yet */ }
+  try {
+    if (fs.statSync(skillsAt).isDirectory() && realFolderPath(skillsAt).toLowerCase().startsWith(home.toLowerCase().replace(/[\\/]+$/, "") + path.sep)) {
+      skills = listSkills([skillsAt]);
+    }
+  } catch { /* none yet */ }
   return { ...project, skills, skillsFolder: skillsAt };
 }
 
 /** Prompt construction lists skills via its scoped tools. Read only the
  * metadata and rules it needs, once per check, including skill switches.
  * @param {string} folder @param {string[]} names */
-function projectPrompt(folder, names) {
+function projectPrompt(folder, names, /** @type {string|undefined} */ home = undefined) {
   const full = path.resolve(folder);
-  const data = readData(full);
-  return data && { path: full, name: label(full, data), switches: switchesFrom(data.skills), rules: projectRules(full, names) };
+  const data = readData(full, home);
+  return data && { path: full, name: label(full, data), switches: switchesFrom(data.skills), rules: projectRules(full, names, home) };
 }
 
 /** @param {string} full @param {string[]} ruleNames */
-function projectRules(full, ruleNames) {
+function projectRules(full, ruleNames, /** @type {string|undefined} */ home = undefined) {
   const rules = [];
   for (const rule of ruleNames) {
     if (!/^[^\\/:]+$/.test(rule) || rule === "." || rule === "..") continue;
     const file = path.join(full, rule);
-    if (!ownFile(file, full)) continue;
+    if (!ownFile(file, full, Infinity, home)) continue;
     try {
       const text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
       if (text.trim()) rules.push({ name: rule, text: text.slice(0, MAX_RULES_CHARS), cut: text.length > MAX_RULES_CHARS });
@@ -495,10 +509,10 @@ const MAX_SWITCH_NAME = 200;
  * What's in a project's file, as an object: null when the folder isn't a project (no file, not the folder's own, too
  * big, or not an object). @param {string} folder @returns {Record<string, any> | null}
  */
-function readData(folder) {
+function readData(folder, /** @type {string|undefined} */ home = undefined) {
   const file = path.join(folder, DIR, FILE);
   try {
-    if (!ownFile(file, folder, MAX_PROJECT_FILE_BYTES)) return null;
+    if (!ownFile(file, folder, MAX_PROJECT_FILE_BYTES, home)) return null;
     const text = fs.readFileSync(file, "utf8");
     const data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
     return data && typeof data === "object" && !Array.isArray(data) ? data : null;

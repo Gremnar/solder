@@ -188,7 +188,7 @@ class WorkspaceTools {
     this._gitCache = { key: "", value: false, at: 0 };
     /** Root owner of shared caches, listeners and DocsIndex so `forChat()` clones never duplicate them. */
     this._root = this;
-    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, current:()=>boolean} | undefined} */
+    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, current:(homes?:Map<string,string>)=>boolean} | undefined} */
     this.location = undefined;
   }
 
@@ -215,19 +215,22 @@ class WorkspaceTools {
       const base = main && child.folder ? path.resolve(main, child.folder) : main;
       const folders = [...new Set([...roots, ...(base ? [base] : [])])];
       const scratch = child.scratchDir;
-      const stamp = () => {
+      const stamp = (/** @type {Map<string,string>|undefined} */ homes = undefined) => {
         try {
           if (child.folder && (!base || !roots.some(r => within(base, r)))) return "";
           return JSON.stringify([scratch && realPath(scratch), folders.map(folder => {
             const st = fs.statSync(folder, { bigint: true });
             if (!st.isDirectory()) throw new Error();
-            return [realPath(folder), String(st.dev), String(st.ino), String(st.birthtimeNs)];
+            // Only a successful native resolution can serve as a prompt's
+            // ownership check. Never save a guessed or missing path.
+            return [resolvedPath(folder, homes), String(st.dev), String(st.ino), String(st.birthtimeNs)];
           })]);
         } catch { return ""; }
       };
       const bound = stamp();
       child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "", binding: bound,
-        current: () => !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp() === bound };
+        current: (/** @type {Map<string,string>|undefined} */ homes) =>
+          !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp(homes) === bound };
     }
     child.roots = () => [...child.location.roots];
     child._pendingProblems = new Map();
@@ -898,12 +901,12 @@ class WorkspaceTools {
    * junction or link there that leads somewhere else would make that place readable without asking (a skills folder
    * is), so it isn't used, as a rules file that's a link out isn't.
    */
-  ownProjectSkills() {
+  ownProjectSkills(/** @type {Map<string,string>|undefined} */ homes = undefined) {
     if (!this.projectSkills) return false;
     try {
       const project = path.dirname(path.dirname(this.projectSkills));
       const real = realPath(this.projectSkills);
-      const home = realPath(project);
+      const home = homes?.get(project) ?? realPath(project);
       return real.toLowerCase() !== home.toLowerCase() && within(real, home);
     } catch { return false; }
   }
@@ -935,8 +938,11 @@ class WorkspaceTools {
    * The skills the model is told about: in the skills folders, the organisation's first, the project's last.
    * @param {boolean} [withProject] false for your own and your organization's alone (Settings lists those)
    */
-  skills(withProject = true) {
-    return skills.listSkills(withProject ? this.skillsFolders() : this.skillsFolders(solderSettings().get("skillsFolders", []) || []));
+  skills(withProject = true, /** @type {Map<string,string>|undefined} */ homes = undefined) {
+    // listSkills already skips unavailable folders on readdir.
+    const paths = solderSettings().get("skillsFolders", []) || [];
+    const project = withProject && this.ownProjectSkills(homes) ? [this.projectSkills] : [];
+    return skills.listSkills(this.skillPaths([...(Array.isArray(paths) ? paths : []), ...project]));
   }
 
   /** The first read in a folder with its own AGENTS.md brings that file along (the nearest one wins). */
@@ -4114,9 +4120,18 @@ function followedLater(full, names) {
  * that isn't there yet). @param {string} full
  */
 function realPath(full) {
+  return resolvedPath(full);
+}
+
+/** @param {string} full @param {Map<string,string>} [homes] */
+function resolvedPath(full, homes) {
   const rest = [];
   for (let at = path.resolve(full); ;) {
-    try { return path.join(fs.realpathSync.native(at), ...rest.reverse()); } catch { /* not there yet */ }
+    try {
+      const real = fs.realpathSync.native(at);
+      if (!rest.length) homes?.set(full, real);
+      return path.join(real, ...rest.reverse());
+    } catch { /* not there yet */ }
     const up = path.dirname(at);
     if (up === at) return path.resolve(full);
     rest.push(path.basename(at));
@@ -4222,8 +4237,8 @@ function linkTarget(from, text) {
  * is inside the folder's. A repository can carry a symbolic link by that name pointing anywhere on the disk; following it
  * would send that file to the model as "instructions", with no approval asked. @param {string} full @param {string} folder
  */
-function ownFile(full, folder) {
-  try { return fs.statSync(full).isFile() && within(realPath(full), realPath(folder)); } catch { return false; }
+function ownFile(full, folder, /** @type {string|undefined} */ home = undefined) {
+  try { return fs.statSync(full).isFile() && within(realPath(full), home ?? realPath(folder)); } catch { return false; }
 }
 
 /** The instruction file names from the settings (plain names only). */

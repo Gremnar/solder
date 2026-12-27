@@ -433,6 +433,8 @@ class SolderPanel {
     this._projectPageCache = null;
     /** @type {WorkerSlot | undefined} */
     this._projectReader = undefined;
+    /** @type {AbortController | undefined} */
+    this._pageRead = undefined;
     /** Last terminal Solder pasted into, so the next command finished there auto-feeds its output back as a chip. @type {{terminal: vscode.Terminal, at: number, code: string} | null} */
     this._pastedTerminal = null;
     /** Most recent command completed in VS Code's integrated terminal (via Terminal Shell Integration). @type {any} */
@@ -674,6 +676,7 @@ class SolderPanel {
         this.setup.dispose();
         this._projectPageCache = null;
         this.projectNames.clear();
+        this._pageRead?.abort();
         this._projectReader?.dispose();
         this.tools.dispose();
       },
@@ -852,11 +855,18 @@ class SolderPanel {
     return new Engine({
       client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
       host: this.host(run),
-      // Most settings reads concern model or turn state. Only probe the
-      // working folder and runtime when an execution offer is requested.
-      settings: () => ({ ...this.settings(run?.tools),
-        get testRunner() { return !!panel.testsOffered(run); },
-        get runEnabled() { return panel.commandsOffered(run); } }),
+      // Token estimates and the request use the same settings snapshot.
+      // Probe each offer once, on demand. Starting a command or test still
+      // checks the live policy, workspace, approval and locked target.
+      settings: () => {
+        /** @type {boolean | undefined} */
+        let tests;
+        /** @type {boolean | undefined} */
+        let commands;
+        return { ...this.settings(run?.tools),
+          get testRunner() { return tests ??= !!panel.testsOffered(run); },
+          get runEnabled() { return commands ??= panel.commandsOffered(run); } };
+      },
       onEvent: (event) => this.onEvent(event, run),
       compactHolds: this.compactHolds,
     });
@@ -938,11 +948,12 @@ class SolderPanel {
       const s = this.settings();
       const model = s.modelLocked ? s.model : parent.model || s.model;
       const location = tools.location;
-      if (!location?.current() || !this._client || (run.route && run.route !== this._client)
+      const homes = new Map();
+      if (!location?.current(homes) || !this._client || (run.route && run.route !== this._client)
         || !allowsWorkerHistory(parent, s, display) || !model || (s.modelAllowed && !s.modelAllowed(model))
         || laneOf(model, s) !== "tool" || run.note || run.visual) return "";
       if (!workerRoutes.has(this._client)) workerRoutes.set(this._client, crypto.randomUUID());
-      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, location);
+      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location, homes });
       return crypto.createHash("sha256").update(JSON.stringify([
         parent.id, model, workerRoutes.get(this._client), solderSettings().get("endpoint", ""),
         location.binding, location.base, location.project, location.home, tools.scratchDir, context,
@@ -1489,19 +1500,22 @@ class SolderPanel {
   }
 
   /** What the model is told about the workspace, for either lane: folders, instruction files, rules, docs, skills. */
-  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false, /** @type {any} */ checkedLocation = undefined) {
+  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false,
+    /** @type {{location:any, homes:Map<string,string>}|undefined} */ checked = undefined) {
     const child = this.childRuns.get(chat.id);
     const active = this.runs.get(chat.id)?.tools || child?.tools;
     const location = active?.location || child?.location;
     // The displayed chat can change while a worker is running in a different project.
     const tools = active || this.tools;
-    if (location && location !== checkedLocation && !location.current()) throw new Error(TEXTS.targetChanged);
-    const instructions = this.instructions();
+    // Reuse only this synchronous location check, never a prior request.
+    const homes = checked && location === checked.location ? checked.homes : new Map();
+    if (location && location !== checked?.location && !location.current(homes)) throw new Error(TEXTS.targetChanged);
+    const instructions = this.instructions(homes);
     // The chat's project: its rules go with the workspace's (when its folder isn't a workspace folder itself, whose
     // rules are there already), named by where they are. Its skills come with the tools' own list (useChat).
     const folder = String((location || chat)?.project || "");
     const atRoot = folder && this.tools.roots().some(root => projectKey(root) === projectKey(folder));
-    const project = folder && this.projects.has(folder) ? projectPrompt(folder, atRoot ? [] : this.ruleNames()) : null;
+    const project = folder && this.projects.has(folder) ? projectPrompt(folder, atRoot ? [] : this.ruleNames(), homes.get(path.resolve(folder))) : null;
     if (project && !atRoot) {
       const root = this.tools.rootOf(project.path);
       for (const rule of project.rules) {
@@ -1517,7 +1531,7 @@ class SolderPanel {
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
     if (instructionsOnly) return context;
     return { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings()),
-      skills: this.skillsOffered(project ? project.path : "", tools, project?.switches).map(({ name, path: file, when }) => ({ name, path: file, when })),
+      skills: this.skillsOffered(project ? project.path : "", tools, project?.switches, homes).map(({ name, path: file, when }) => ({ name, path: file, when })),
       skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: tools.hasGit(),
       scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
   }
@@ -2376,8 +2390,9 @@ class SolderPanel {
   }
 
   /** The skills the model is told about: those that say when to use them and are switched on, up to MAX_SKILLS. @param {string} [project] */
-  skillsOffered(project = "", tools = this.tools, /** @type {Record<string, boolean> | undefined} */ switches = undefined) {
-    return this.skillSwitches(project, tools.skills(), switches).filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map((item) => item.skill);
+  skillsOffered(project = "", tools = this.tools, /** @type {Record<string, boolean> | undefined} */ switches = undefined,
+    /** @type {Map<string,string>|undefined} */ homes = undefined) {
+    return this.skillSwitches(project, tools.skills(true, homes), switches).filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map((item) => item.skill);
   }
 
   /**
@@ -2418,6 +2433,7 @@ class SolderPanel {
 
   closeProjects() {
     this.projectsView = null;
+    this._pageRead?.abort();
     this.post();
   }
 
@@ -2445,8 +2461,10 @@ class SolderPanel {
     if (!cache.pending) {
       const active = () => cache === this._projectPageCache && view === this.projectsView && view.page === folder
         && preview !== this.projects.has(folder) && key === JSON.stringify([folder, preview, names, folders, scope()]);
+      this._pageRead?.abort();
+      this._pageRead = new AbortController();
       const reader = this._projectReader ??= new WorkerSlot();
-      cache.pending = reader.run("projectPage", { folder, names, folders }).then(project => {
+      cache.pending = reader.run("projectPage", { folder, names, folders }, { signal: this._pageRead.signal }).then(project => {
         if (!active()) return;
         if (!project) {
           view.page = "";
@@ -3160,14 +3178,14 @@ class SolderPanel {
   }
 
   /** The instruction files (AGENTS.md by default) at the top of each workspace folder. */
-  instructions() {
+  instructions(/** @type {Map<string,string>|undefined} */ homes = undefined) {
     const roots = this.tools.roots();
     const names = plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"]));
     const found = [];
     for (const root of roots) {
       for (const name of names) {
         // The folder's own file only: a link by that name to somewhere else on the disk isn't read (see ownFile).
-        if (!ownFile(path.join(root, name), root)) continue;
+        if (!ownFile(path.join(root, name), root, homes?.get(root))) continue;
         try {
           const text = fs.readFileSync(path.join(root, name), "utf8").slice(0, 40_000);
           // With several folders, each is named by its folder, so the model knows which one it's for.
