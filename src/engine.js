@@ -17,7 +17,7 @@ const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { testFiles, testArgsProblem } = require("./test-runner.js");
 const { validCommand, commandProblem, normalizeExplanation } = require("./command-runner.js");
-const { TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { MEMORY_TOOLS, TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
 const memoryProtocol = require("./memory-protocol.js");
 const { normalizeLockPath } = require("./runs.js");
@@ -740,7 +740,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun);
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, this._lastSentMemoryTools || "");
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
@@ -1710,6 +1710,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const memory = side ? undefined : this.host.memory;
     const suffix = memory ? request.memoryContext ?? memory.context() : "";
     if (memory) request = memory.prepare(request, suffix);
+    if (!side && !request.assist) {
+      this._lastSentMemoryTools = (request.tools || [])
+        .map((/** @type {any} */ t) => t?.function?.name)
+        .filter((/** @type {any} */ n) => typeof n === "string" && n.startsWith("memory_"))
+        .join(",");
+    }
     if (request.assist && !side) delete request.memoryContext;
     let uncertainTried = false;
     let emptyTried = false;
@@ -1878,9 +1884,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   /**
    * Detect unexpected drops in cached prompt tokens between consecutive Tool replies in the same epoch and model,
    * recording `chat.usage.cacheDrops` and emitting `cache-drop` with elapsed idle time for diagnostics.
-   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run]
+   * When the outgoing `memory_*` tool list changed between replies, attribute it separately instead of flagging an
+   * unexplained cache drop.
+   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run] @param {string} [memoryTools]
    */
-  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false) {
+  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, memoryTools = "") {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -1892,10 +1900,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
       && prompt >= prev.prompt * 0.9 && cached < prev.cached * 0.6) {
       const idleMs = Math.max(0, nowMs - (prev.at || nowMs));
-      u.cacheDrops = (u.cacheDrops || 0) + 1;
-      this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
+      const prevMemoryTools = typeof prev.memoryTools === "string" ? prev.memoryTools : "";
+      if (prevMemoryTools !== memoryTools) {
+        u.memoryToolCacheDrops = (u.memoryToolCacheDrops || 0) + 1;
+        this.emit({ type: "cache-drop-explained", chat: chat.id, reason: "memory-tools",
+          prevMemoryTools, memoryTools, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
+      } else {
+        u.cacheDrops = (u.cacheDrops || 0) + 1;
+        this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
+      }
     }
-    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run };
+    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, memoryTools };
   }
 
   /**
@@ -2014,8 +2029,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const warmAsk = `${TEXTS.compaction}\n\n${TEXTS.compactionNoTools}` + (focus ? `\n\n${TEXTS.compactionFocus(focus)}` : "");
           warmMessages.push({ role: "user", content: warmAsk });
           try {
+            const warmTools = this.host.memory?.activeNativeTools?.() ? [...effective.tools, ...MEMORY_TOOLS] : effective.tools;
             const warmReply = await this._patient(chat, {
-              model: modelOf(chat, settings), signal, effort: "low", tools: effective.tools,
+              model: modelOf(chat, settings), signal, effort: "low", tools: warmTools,
               messages: warmMessages, noUncertainRetry: true,
             }, true, reserve);
             this._spend(chat, warmReply.usage, warmReply.credits, false, true);
@@ -2492,6 +2508,7 @@ function tokenReport(chat, system, tools, options = {}) {
       (u.thinking ? ` (${n(u.thinking)} ${u.thinkingExtra ? "thinking" : "of it thinking"})` : "") + (u.side ? ` · ${n(u.side)} on summaries and titles` : "") +
       (saved ? ` · ~${n(saved)} saved by cache (~${Math.round(share * 100)}% discount)` : "") +
       (u.cacheDrops ? ` · ${u.cacheDrops} cache drop${u.cacheDrops === 1 ? "" : "s"}` : "") +
+      (u.memoryToolCacheDrops ? ` · ${u.memoryToolCacheDrops} cache drop${u.memoryToolCacheDrops === 1 ? "" : "s"} after memory tool change` : "") +
       (chat.usage.tokens - counted > 100 ? ` · ${n(chat.usage.tokens - counted)} from before this was recorded` : ""));
     if (u.by) lines.push("What the tokens in carried, over every request:", ...table(u.by));
   } else if (chat.usage.tokens && !u.subagentTokens) lines.push(`Where this chat's tokens went: not recorded (its ${n(chat.usage.tokens)} tokens were used before Solder kept count by kind).`);

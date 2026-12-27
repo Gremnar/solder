@@ -261,3 +261,105 @@ test("#14: equivalent Windows paths within verified scope and multi-word inline 
   const { turn } = await startTurn("Always run unit tests with `npm test`.");
   assert.equal(turn.learn({ scope: "project", action: "create", topic: "new-tests", text: "Always run unit tests with npm test." }), MEMORY.protected);
 });
+
+test("#22: outgoing memory tool lists stay stable across steers and warm compaction, diagnostics explain memory-tool drops, and paused/disabled stay empty", async () => {
+  const { tokenReport } = require("../src/engine.js");
+  const f = fixture();
+  f.settings.runEnabled = true;
+  const chat = { ...Engine.newChat(), titleSource: /** @type {const} */ ("user"), title: "Cache22" };
+  const run = { id: chat.id, chat, tools: {} };
+  const observed = /** @type {{label: string, tools: string[], memTools: string[]}[]} */ ([]);
+  const drops = /** @type {any[]} */ ([]);
+  const explained = /** @type {any[]} */ ([]);
+  /** @type {any[]} */
+  let script = [];
+  const host = {
+    systemPrompt: async () => systemPrompt({ workspace: f.ws }),
+    save: async () => {},
+    needsApproval: () => null,
+    runTool: async () => ({ output: "ok", summary: "ok" }),
+    /** @type {any} */
+    memory: null,
+  };
+  let eng;
+  eng = new Engine({
+    settings: () => f.settings,
+    host,
+    client: {
+      async reply(req) {
+        const next = script.shift() || { label: "end", calls: [], content: "ok", cached: 45_000 };
+        const names = (req.tools || []).map((/** @type {any} */ t) => t.function.name);
+        observed.push({ label: next.label, tools: names, memTools: names.filter((/** @type {string} */ n) => n.startsWith("memory_")) });
+        if (next.steer) eng.steer(next.steer);
+        return {
+          content: next.content ?? "ok",
+          calls: next.calls || [],
+          finishReason: next.calls?.length ? "tool_calls" : "stop",
+          usage: { prompt_tokens: 50_000, completion_tokens: 10, total_tokens: 50_010, prompt_tokens_details: { cached_tokens: next.cached } },
+        };
+      },
+    },
+    onEvent: (e) => {
+      if (e.type === "cache-drop") drops.push(e);
+      if (e.type === "cache-drop-explained") explained.push(e);
+    },
+  });
+
+  // 1. Plain turn -> mid-turn steer keeps all 3 MEMORY_TOOLS byte-identical, while memory_commit is still refused.
+  host.memory = f.pm.start(run, "Plain turn");
+  script = [
+    { label: "plain", calls: [{ id: "r1", name: "read_file", arguments: '{"path":"src/app.ps1"}' }], content: "", cached: 45_000, steer: "New direction" },
+    { label: "steered_commit_attempt", calls: [{ id: "m1", name: "memory_commit", arguments: JSON.stringify({ scope: "project", action: "create", topic: "steered-save", text: "Always use tabs." }) }], content: "", cached: 45_000 },
+    { label: "steered_done", calls: [], content: "Steered ok.", cached: 45_000 },
+  ];
+  await eng.ask(chat, "Plain turn");
+  assert.equal(f.pm.read(f.scope).facts.length, 0, "steered memory_commit still refused");
+  assert.deepEqual(observed[0].tools, observed[1].tools, "mid-turn steer preserves identical tool list");
+  assert.deepEqual(observed[1].tools, observed[2].tools);
+
+  // 2. Selection / read-only /plan / attachment / Resume drop memory tools -> drop is attributed to memory-tools, not unexplained cacheDrops.
+  host.memory = null;
+  script = [{ label: "selection", calls: [], content: "Selection ok.", cached: 0 }];
+  await eng.ask(chat, "Explain selection");
+  assert.equal(drops.length, 0, "memory-tool drop not misreported as unexplained cache-drop");
+  assert.equal(explained.length, 1);
+  assert.equal(explained[0].reason, "memory-tools");
+  assert.equal(explained[0].prevMemoryTools, "memory_search,memory_read,memory_commit");
+  assert.equal(explained[0].memoryTools, "");
+
+  // 3. Genuine unexplained drop when tool list is identical (selection -> /plan, both 0 memory tools) still reports cache-drop.
+  script = [
+    { label: "plan_warm", calls: [], content: "Plan warm.", cached: 45_000 },
+  ];
+  await eng.ask(chat, "/plan one", { readOnlyTurn: true });
+  script = [
+    { label: "attachment_real_drop", calls: [], content: "Real drop.", cached: 0 },
+  ];
+  await eng.ask(chat, "Inspect attachment");
+  assert.equal(drops.length, 1, "genuine unexplained drop still fires cache-drop");
+
+  // 4. Plain turn + warm-prefix compaction while memory active preserves MEMORY_TOOLS on warmCompact.
+  host.memory = f.pm.start(run, "Plain before compact");
+  script = [{ label: "plain_before_compact", calls: [], content: "Done.", cached: 45_000 }];
+  await eng.ask(chat, "Plain before compact");
+  script = [{ label: "warm_compact_active", calls: [], content: "Summary of turns.", cached: 45_000 }];
+  await eng.compactNow(chat);
+  const plainRec = observed.find(o => o.label === "plain_before_compact");
+  const warmRec = observed.find(o => o.label === "warm_compact_active");
+  assert.deepEqual(warmRec?.tools, plainRec?.tools, "warm compaction keeps active turn's tools");
+
+  // 5. Paused memory (automaticMemory: false) exposes zero memory tools on normal turns AND warm compaction.
+  f.settings.automaticMemory = false;
+  host.memory = f.pm.start(run, "Paused turn");
+  script = [{ label: "paused", calls: [], content: "Paused ok.", cached: 45_000 }];
+  await eng.ask(chat, "Paused turn");
+  script = [{ label: "warm_compact_paused", calls: [], content: "Summary paused.", cached: 45_000 }];
+  await eng.compactNow(chat);
+  assert.deepEqual(observed.find(o => o.label === "paused")?.memTools, []);
+  assert.deepEqual(observed.find(o => o.label === "warm_compact_paused")?.memTools, []);
+
+  // 6. Diagnostics report distinguishes unexplained cache drops from memory-tool-change drops.
+  const report = tokenReport(chat, "SYSTEM", [], { cacheDiscount: "on" }).join("\n");
+  assert.match(report, /1 cache drop\b/);
+  assert.match(report, /1 cache drop after memory tool change/);
+});

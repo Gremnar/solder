@@ -1480,9 +1480,8 @@ for (const assist of [false, true]) test("memory operations and revocable recall
       const p = sent.at(-1);
       if (assist) assert.ok(!p.tools && p.messages.length === 1 && p.messages[0].role === "user");
       else {
-        const steered = panel.chat.messages.some((/** @type {any} */ m) => m.meta?.steer);
         const names = p.tools.map((/** @type {any} */ d) => d.function.name).filter((/** @type {string} */ n) => n.startsWith("memory_"));
-        assert.deepEqual(names, !settings.automaticMemory ? [] : steered ? ["memory_search", "memory_read"] : ["memory_search", "memory_read", "memory_commit"]);
+        assert.deepEqual(names, !settings.automaticMemory ? [] : ["memory_search", "memory_read", "memory_commit"]);
       }
       const reply = script.shift()?.();
       const session = assist ? { fields: { session_id: "held" } } : null;

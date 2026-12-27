@@ -1172,6 +1172,11 @@ class MemoryTurn {
     return body ? TEXTS.memory + "\n" + body : "";
   }
 
+  /** Whether this active turn is currently offering native MEMORY_TOOLS on Tool requests. */
+  activeNativeTools() {
+    return !this.control.aborted && !this.noRecall && !this.suspended && !!this.learning && this.current();
+  }
+
   /** Only a matching held session can cover a row. Prose (even an
    * exact quote) carries neither scope nor version. view() merges reads
    * with automatic matches by identity before rendering the wire copy.
@@ -1197,7 +1202,8 @@ class MemoryTurn {
     }
     if (this.outcome && (!request.session || !this.continued)) suffix += (suffix ? "\n" : "") + MEMORY.saved + " · " + this.outcome;
     const native = !request.assist && !!this.learning && !this.suspended;
-    const tools = this.steered ? MEMORY_TOOLS.slice(0, 2) : MEMORY_TOOLS;
+    // Keep all 3 MEMORY_TOOLS across a mid-turn steer so the Tool prefix stays stable; learn() still refuses commits with MEMORY.steer.
+    const tools = MEMORY_TOOLS;
     if (response) {
       if (native && response.call) protocol.exchange(messages, response.call, response.result);
       else suffix += (suffix ? "\n" : "") + MEMORY.result + " · " + response.result;
