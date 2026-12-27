@@ -226,6 +226,7 @@ test("empty editor search falls back once, respects ancestor and nested exclusio
     write("src/pkg/a,b.txt", "token");
     assert.equal((await find("a,b.txt")).output, "pkg/a,b.txt");
     write("src/denied/other.txt", "token");
+    if (process.platform === "win32") tools.useFolder("SRC"); // the pinned spelling can differ from the directory entry
     assert.equal((await find("PKG/ok.js")).output, "pkg/ok.js");
     assert.equal((await find("pkg/*.map")).output, "pkg/keep.map");
     assert.match((await find("pkg/generated.js")).output, /No files/);

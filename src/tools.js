@@ -4597,7 +4597,8 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
     for (const { folder, rules, list } of batch) {
       check();
       const above = !within(folder, root);
-      const next = !above && prefix.length ? prefix[folder === root ? 0 : path.relative(root, folder).split(path.sep).length] : "";
+      const localDir = !above && prefix.length ? path.relative(root, folder) : "";
+      const next = !above && prefix[localDir ? localDir.split(path.sep).length : 0];
       const siblings = excludes.some(e => e.when) ? new Set(list.map(e => e.name.toLowerCase())) : null;
       const patterns = rules.map(rule => {
         const dir = path.relative(rule.base, folder).split(path.sep).join("/");
