@@ -586,10 +586,15 @@ class Engine {
     // Only ordinary foreground requests have this service. A memory
     // exchange counts as a step, but its private data never enters chat.
     const memory = this.host.memory;
+    let memorySteps = 0;
     const handleMemory = async (/** @type {any} */ step) => {
       if (signal.aborted) throw new Cancelled();
       if (++rounds > maxRounds) throw new Error(TEXTS.notRunLimit);
-      if (!this.steers.length) return memory?.operate(step);
+      if (!this.steers.length) {
+        if (++memorySteps > 12) throw new Error(TEXTS.notRunLimit);
+        return memory?.operate(step);
+      }
+      memorySteps = 0;
       // No durable tool result to carry this steer. Keep it in the same
       // turn so Stop/Resume retains the text and invalidates earlier evidence.
       const { text, content, chips } = this._takeSteer();
@@ -817,6 +822,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
         offeredWorkers && !interrupted, offeredWrites, offeredTests && !interrupted, offeredRun && !interrupted);
       if (signal.aborted) throw new Cancelled();
+      if (chat.messages.slice(firstResult).some(m => !m.meta?.failed)) memory?.noteProgress?.();
       // A finished assignment can exceed the retention cap or fail after it
       // claimed the old thread. Stop offering that ID in the very next request.
       refreshRoster = chat.messages.slice(firstResult).some(m =>

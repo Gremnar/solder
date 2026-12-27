@@ -21,6 +21,21 @@ const protocol = require("./memory-protocol.js");
 const PROFILE = { key: "personal" };
 const TOPIC = /^[a-z][a-z0-9-]{2,47}$/;
 const PRIVATE = /(?:https?:\/\/|[a-z]:[\\/]|\\\\|\S+@\S+|\b(?:password|passwd|bearer|secret|api[_ -]?key|access[_ -]?token)\b)/i;
+const MEMORY_REJECT_LIMIT = 3;
+const MEMORY_STEP_LIMIT = 8;
+const MEMORY_DISTINCT_MISSES = 2;
+
+/** Canonical lookup key for relative paths within one verified scope. Rejects absolute, UNC, and traversal paths.
+ * @param {string} p */
+function sourcePathKey(p) {
+  if (typeof p !== "string") return "";
+  let s = p.trim().replace(/\\/g, "/");
+  while (s.startsWith("./")) s = s.slice(2);
+  if (!s || s.startsWith("/") || /^[a-z]:/i.test(s)) return "";
+  const parts = s.split("/");
+  if (parts.some(seg => !seg || seg === "." || seg === "..")) return "";
+  return process.platform === "win32" ? s.toLowerCase() : s;
+}
 
 // A long command, slug or path alone says little. Keep rejecting long
 // opaque values with encoding markers, hex strings or mixed digits.
@@ -144,9 +159,11 @@ function assertion(text, project = false) {
   // Subject-first "should" can specify a project rule. Keep the stricter
   // test for withdrawals and personal preferences.
   if (/\bshould\b/i.test(text) && (!project || /^\s*should\b|\b(?:i|we|you|they)\s+should\b/i.test(text))) return false;
-  // Inline identifiers are ordinary developer prose. Quoted statements
-  // and code blocks still fail the assertion check.
-  text = text.replace(/\x60([\w][\w.:/-]*)\x60/g, "$1");
+  // Reject fenced blocks, quotes, speaker labels, indented code and standalone backticked lines before stripping inline code.
+  if (BLOCK.test(text) || /^\s*\x60[^\x60]+\x60[.!]?\s*$/.test(text)) return false;
+  // Inline identifiers and short single-line commands are ordinary developer prose.
+  // Quoted statements, shell syntax and code blocks still fail the assertion check.
+  text = text.replace(/(?<!\x60)\x60([\w./-](?:[\w.:/-]| (?=[\w.:/-])){0,60})\x60(?!\x60)/g, "$1");
   return !issue(text) && !UNCERTAIN.test(text) && !NO_SAVE.test(text) &&
     !BLOCK.test(text) && !TENTATIVE.test(text) &&
     !/[?"“”‘\x60{}|]|(?:^|\s)'|\b(?:if|unless|suppose|example|hypothetical|imagine|quote[ds]?|says?|said|asks?|could|would|might|whether|reportedly|private|confidential|sensitive|credential|token|pin)\b/i.test(text);
@@ -788,6 +805,12 @@ class MemoryTurn {
     this.done = false;
     this.continued = false;
     this.operated = false;
+    this.memorySteps = 0;
+    this.memoryRejected = 0;
+    this.memoryMisses = 0;
+    /** @type {Set<string>} */
+    this.seenMisses = new Set();
+    this.suspended = false;
     this.finished = false;
     this.interrupted = false;
     /** @type {Source|undefined} */
@@ -805,9 +828,14 @@ class MemoryTurn {
     // stale editor buffer. Never fingerprint a later version at answer time.
     run.tools.observeRead = (/** @type {string} */ full, /** @type {string} */ shown, /** @type {number} */ start, /** @type {string} */ text, /** @type {string} */ output) => {
       if (this.control.aborted || this.steered) return;
-      this.sources.delete(shown);
-      this.outputs.delete(shown);
-      if (this.stale?.shown === shown) this.stale = undefined;
+      const shownKey = sourcePathKey(shown);
+      for (const existing of [...this.sources.keys()]) {
+        if (existing === shown || (shownKey && sourcePathKey(existing) === shownKey)) {
+          this.sources.delete(existing);
+          this.outputs.delete(existing);
+        }
+      }
+      if (this.stale && (this.stale.shown === shown || (shownKey && sourcePathKey(this.stale.shown) === shownKey))) this.stale = undefined;
       try {
         if (this.sources.size >= 12 || text.length > 2 * 1024 * 1024) return;
         const source = snapshot(scope, full, start, owner.ui.dirty(), text);
@@ -978,7 +1006,39 @@ class MemoryTurn {
     this.evidence = null;
     this.sources.clear();
     this.outputs.clear();
+    this.memorySteps = 0;
+    this.memoryRejected = 0;
+    this.memoryMisses = 0;
+    this.seenMisses.clear();
+    this.suspended = false;
     this.status = MEMORY.steer;
+  }
+
+  /** Fresh workspace tool evidence resets consecutive memory rejections for this turn. */
+  noteProgress() {
+    this.memoryRejected = 0;
+    this.memoryMisses = 0;
+    this.seenMisses.clear();
+    if (this.suspended && this.memorySteps < MEMORY_STEP_LIMIT) this.suspended = false;
+  }
+
+  /** Match a model-supplied relative path against verified read_file sources within this scope.
+   * Rejects traversal, absolute/UNC, and ambiguous paths. @param {string} file */
+  findSource(file) {
+    if (typeof file !== "string" || !file) return null;
+    const direct = this.sources.get(file);
+    if (direct) return { key: file, source: direct, output: this.outputs.get(file) || "" };
+    const want = sourcePathKey(file);
+    if (!want) return null;
+    /** @type {{key:string, source:Source, output:string} | null} */
+    let found = null;
+    for (const [shown, source] of this.sources.entries()) {
+      if (sourcePathKey(shown) === want || sourcePathKey(source.file) === want) {
+        if (found && found.source.file !== source.file) return null; // ambiguous
+        found = { key: shown, source, output: this.outputs.get(shown) || "" };
+      }
+    }
+    return found;
   }
 
   /** @param {Fact[]} [extra] */
@@ -1121,7 +1181,7 @@ class MemoryTurn {
     const response = this.response;
     this.response = null;
     this.sentChars = this.schemaChars = 0;
-    if (!context) return request;
+    if (!context && !response) return request;
     const facts = this.wireFacts;
     if (this.stale && facts.includes(this.stale.fact) && this.receipt && !this.receipt.mode.includes("outdated finding"))
       this.receipt.mode += " · outdated finding supplied for verification after reading its source";
@@ -1129,14 +1189,18 @@ class MemoryTurn {
     let suffix = request.session ? (this.continued ? "" : this.learning) : context;
     // Keep the held-session identity tied to its actual rows. A steer
     // changes allowed operations without evicting that identical context.
-    if (this.steered && this.learning) suffix = (request.session ? "" : context.slice(0, -this.learning.length))
-      + MEMORY.steer + (request.assist ? "\n" + MEMORY.lookup : "");
-    if (this.outcome && (!request.session || !this.continued)) suffix += "\n" + MEMORY.saved + " · " + this.outcome;
-    const native = !request.assist && !!this.learning;
+    if (this.suspended && this.learning) {
+      suffix = request.session ? "" : (context.endsWith(this.learning) ? context.slice(0, -this.learning.length).trimEnd() : context);
+    } else if (this.steered && this.learning) {
+      suffix = (request.session ? "" : context.slice(0, -this.learning.length))
+        + MEMORY.steer + (request.assist ? "\n" + MEMORY.lookup : "");
+    }
+    if (this.outcome && (!request.session || !this.continued)) suffix += (suffix ? "\n" : "") + MEMORY.saved + " · " + this.outcome;
+    const native = !request.assist && !!this.learning && !this.suspended;
     const tools = this.steered ? MEMORY_TOOLS.slice(0, 2) : MEMORY_TOOLS;
     if (response) {
       if (native && response.call) protocol.exchange(messages, response.call, response.result);
-      else suffix += "\n" + MEMORY.result + " · " + response.result;
+      else suffix += (suffix ? "\n" : "") + MEMORY.result + " · " + response.result;
     }
     if (suffix) {
       // Append only on the outbound copy, after any transient native pair.
@@ -1163,7 +1227,7 @@ class MemoryTurn {
   /** @param {any} reply @param {boolean} offered @param {boolean} native */
   extract(reply, offered, native) {
     this.continued = true;
-    const clean = protocol.extract(reply, offered && !this.control.aborted && !!this.learning, native);
+    const clean = protocol.extract(reply, offered && !this.control.aborted && !!this.learning && !this.suspended, native);
     this.interrupted = /^(?:length|max_tokens|max_output_tokens|truncated)$/i.test(reply.finishReason);
     if (this.interrupted && clean !== reply) this.status = MEMORY.invalid;
     this.proposal = clean.proposal;
@@ -1228,12 +1292,34 @@ class MemoryTurn {
   /** @param {any} step */
   operate(step) {
     this.operated = true;
+    this.memorySteps++;
     let result = step.problem || MEMORY.invalid;
     try {
       if (!this.current() || !this.owner.panel.store.currentOnDisk(this.run.id)) result = MEMORY.unavailable;
       else if (!step.problem) result = step.name === "memory_commit" ? this.learn(step.input) : this.lookupRows(step.name, step.input);
     } catch { result = MEMORY.unavailable; }
-    this.response = { result, call: result === MEMORY.conflict || result === MEMORY.unavailable ? null : step.call };
+    const productive = result.startsWith(MEMORY.found) || result === MEMORY.staged;
+    if (productive) {
+      this.memoryRejected = 0;
+      this.memoryMisses = 0;
+      this.seenMisses.clear();
+    } else if (result === MEMORY.missing) {
+      const sig = digest(JSON.stringify([step.name, step.input]));
+      if (!this.seenMisses.has(sig) && this.memoryMisses < MEMORY_DISTINCT_MISSES) {
+        this.seenMisses.add(sig);
+        this.memoryMisses++;
+      } else {
+        this.memoryRejected++;
+      }
+    } else {
+      this.memoryRejected++;
+    }
+    if (this.memoryRejected >= MEMORY_REJECT_LIMIT || this.memorySteps >= MEMORY_STEP_LIMIT) {
+      this.suspended = true;
+      this.response = { result: `${result} ${MEMORY.suspended}`, call: null };
+    } else {
+      this.response = { result, call: result === MEMORY.conflict || result === MEMORY.unavailable ? null : step.call };
+    }
     if (step.name === "memory_commit" && !this.edit) this.status = result;
   }
 
@@ -1269,7 +1355,8 @@ class MemoryTurn {
     const create = action === "create", remove = action === "retire";
     if ((!create && !remove && action !== "replace") || (create ? !TOPIC.test(input.topic || "") || ref : !ref || input.topic) ||
         (remove && text) || (!remove && evidence) || (personal && (text || file || evidence))) return MEMORY.invalid;
-    const key = digest(JSON.stringify([scope, action, ref, input.topic, text, file, evidence]));
+    const observed = file ? this.findSource(file) : null;
+    const key = digest(JSON.stringify([scope, action, ref, input.topic, text, observed?.source.file || file, evidence]));
     if (this.edit) {
       if (this.edit.old && !this.current(false, [this.edit.old])) return MEMORY.conflict;
       return this.staged === key ? MEMORY.staged : MEMORY.busy;
@@ -1287,14 +1374,15 @@ class MemoryTurn {
     const parts = !personal && (!file || (remove && !evidence)) ? statements(this.question) : [];
     const limit = restriction(this.question);
     if (old && (personal ? sibling(old, state.facts, sentence) : parts.some(s => sibling(old, state.facts, s)))) return MEMORY.evidence;
-    const source = file ? this.sources.get(file) : null;
+    const source = observed?.source || null;
+    const output = observed?.output || "";
     if (file && (!source || freshness(this.scope, source, this.owner.ui.dirty()) !== "Unchanged" ||
         (old && old.source?.file !== source.file))) return MEMORY.evidence;
     if (old && !file && !(remove ? this.verified(old) : this.fresh(old))) return MEMORY.stale;
     if (remove) {
       if (evidence) {
         if (!file || !withdraws(evidence, old) ||
-            !this.outputs.get(file)?.split("\n").some(line => line.replace(/^\d+\t\s*(?:(?:\/\/|#)\s*)?/, "").trim() === evidence)) return MEMORY.evidence;
+            !output.split("\n").some(line => line.replace(/^\d+\t\s*(?:(?:\/\/|#)\s*)?/, "").trim() === evidence)) return MEMORY.evidence;
       } else if (personal) {
         if (!GENERAL.test(sentence) || !this.input?.personal || !this.owner.eligible(this.input) ||
             !withdraws(sentence, old)) return MEMORY.personalRetire;
@@ -1316,7 +1404,7 @@ class MemoryTurn {
       if (state.facts.some(f => f.pinned && protects(f, fact.text))) return MEMORY.protected;
       if (state.facts.some(f => f !== old && f.text.toLowerCase() === fact.text.toLowerCase())) return MEMORY.unchanged;
       if (source) {
-        if (!overlap(terms(this.outputs.get(file) || ""), text).length) return MEMORY.evidence;
+        if (!overlap(terms(output), text).length) return MEMORY.evidence;
       } else {
         if ((limit && restriction(text) !== limit) ||
             !parts.some(s => grounded(s, text, old))) return MEMORY.evidence;

@@ -190,6 +190,7 @@ const MEMORY = {
   shadow: "Local choices or written rules take precedence here.",
   found: "Matches in current memory context",
   stale: "Source changed. Read the current file to verify.",
+  suspended: "Memory operations are paused for this turn after repeated unsuccessful attempts. Continue answering without memory operations.",
 };
 
 /** @param {string} name @param {string} description @param {string[]} fields @param {string[]} required */
