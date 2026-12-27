@@ -1608,14 +1608,14 @@ test("the JavaScript search and find_files skip files reached through a link tha
     fs.symlinkSync(outside, path.join(top, "linked"), "junction");
     // VS Code's file search follows links. A file link is a directory entry Windows won't let a test make: stood in for.
     api.findFiles = async () => ["mine.txt", "alias.txt", "linked/secret.txt"].map((name) => ({ fsPath: path.join(top, name), scheme: "file" }));
-    const readdir = fs.readdirSync, real = fs.realpathSync.native;
-    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
-      const list = readdir(dir, options);
+    const readdir = fs.promises.readdir, real = fs.promises.realpath;
+    t.mock.method(fs.promises, "readdir", async (/** @type {string} */ dir, /** @type {any} */ options) => {
+      const list = await readdir(dir, options);
       return options?.withFileTypes && dir === top
         ? list.map((/** @type {any} */ entry) => entry.name === "alias.txt" ? Object.assign(Object.create(entry), { isSymbolicLink: () => true, isFile: () => false }) : entry)
         : list;
     });
-    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
+    t.mock.method(fs.promises, "realpath", async (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
     /** @type {any} */ (tools)._rg = null;
     const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
     assert.match(result.output, /needle inside/);
@@ -1636,12 +1636,12 @@ test("the JavaScript search checks every file's real path in a folder it can't l
     fs.writeFileSync(path.join(top, "alias.txt"), "needle alias\n");
     api.findFiles = async () => ["mine.txt", "alias.txt"].map((name) => ({ fsPath: path.join(top, name), scheme: "file" }));
     // A folder whose entries can't be listed (it can still be passed through): which of them are links is unknown.
-    const readdir = fs.readdirSync, real = fs.realpathSync.native;
-    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+    const readdir = fs.promises.readdir, real = fs.promises.realpath;
+    t.mock.method(fs.promises, "readdir", async (/** @type {string} */ dir, /** @type {any} */ options) => {
       if (options?.withFileTypes && dir === top) throw Object.assign(new Error("denied"), { code: "EACCES" });
       return readdir(dir, options);
     });
-    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
+    t.mock.method(fs.promises, "realpath", async (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
     /** @type {any} */ (tools)._rg = null;
     const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
     assert.match(result.output, /needle inside/);

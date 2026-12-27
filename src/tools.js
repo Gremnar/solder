@@ -2226,7 +2226,7 @@ class WorkspaceTools {
     try { new RegExp(pat, flags); } catch { throw new ToolError(RESULTS.badRegex); }
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const one = options.text ? options.text.file : options.target && options.target !== "." ? path.join(root, options.target) : "";
-    const files = one ? [{ fsPath: one }] : filesWithin(root, await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000, options.signal));
+    const files = one ? [{ fsPath: one }] : await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000, options.signal);
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const items = files.map((uri) => (options.text
       ? { shown: options.shownAs || this.shown(uri.fsPath), text: options.text.text }
@@ -2280,11 +2280,11 @@ class WorkspaceTools {
     } catch { /* walk instead */ }
     finally { signal?.removeEventListener("abort", stop); source?.dispose(); }
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
-    if (found.length) return found;
+    if (found.length) return filesWithin(root, found, signal);
     const home = this.rootOf(root) || root;
     const exclude = vscode.workspace.getConfiguration("files", vscode.Uri.file(root)).get("exclude", {});
     const files = await walkFiles(root, globPattern(include), max, { signal, home, exclude, dirs });
-    return files.map((fsPath) => ({ fsPath }));
+    return filesWithin(root, files.map((fsPath) => ({ fsPath })), signal);
   }
 
   async findFiles(/** @type {any} */ args, /** @type {AbortSignal} */ signal) {
@@ -2308,7 +2308,7 @@ class WorkspaceTools {
     const direct = [], nested = [];
     for (const root of roots) {
       const files = await this.listFiles(root, glob, MAX_FOUND + 1, signal, !!exact, dirs);
-      for (const uri of filesWithin(root, files)) {
+      for (const uri of files) {
         if (!exact || exact.test(path.relative(root, uri.fsPath).split(path.sep).join("/"))) direct.push(uri);
         else nested.push(uri);
       }
@@ -4569,28 +4569,38 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
 /**
  * The files whose real path stays in the folder, as ripgrep's and the walk's do: VS Code's file search follows links,
  * which can lead anywhere. Each folder's real path and its links are looked up once.
- * @param {string} root @param {{fsPath: string}[]} files
+ * @param {string} root @param {{fsPath: string}[]} files @param {AbortSignal} [signal]
  */
-function filesWithin(root, files) {
+async function filesWithin(root, files, signal) {
   if (!files.length) return [];
-  const realRoot = realPath(root);
-  const key = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
-  /** @type {Map<string, {inside: boolean, links: Set<string> | null}>} */
+  const resolve = (/** @type {string} */ full) => fs.promises.realpath(full).catch(() => realPath(full));
+  const realRoot = await resolve(root);
+  const requested = new Set(files.map(file => path.basename(file.fsPath)));
+  // Only plain files seen by name can skip the individual link check.
+  // A failed listing still permits files whose own real paths check out.
+  const inspect = async (/** @type {string} */ dir) => {
+    const [real, list] = await Promise.all([resolve(dir), fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [])]);
+    if (!within(real, realRoot)) return null;
+    return new Set(list.filter(entry => entry.isFile() && requested.has(entry.name)).map(entry => entry.name));
+  };
+  /** @type {Map<string, Promise<Set<string> | null>>} */
   const folders = new Map();
-  return files.filter(({ fsPath }) => {
-    const dir = path.dirname(fsPath);
-    let folder = folders.get(dir);
-    if (!folder) {
-      /** @type {Set<string> | null} */
-      let links = null;
-      try {
-        links = new Set(fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => key(entry.name)));
-      } catch { /* Not listed: which entries are links isn't known, so each file's real path is looked up. */ }
-      folder = { inside: within(dir, root) && within(realPath(dir), realRoot), links };
-      folders.set(dir, folder);
-    }
-    return folder.inside && ((folder.links && !folder.links.has(key(path.basename(fsPath)))) || within(realPath(fsPath), realRoot));
-  });
+  const safe = [];
+  for (let i = 0; i < files.length; i += 4) {
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    const batch = files.slice(i, i + 4);
+    const keep = await Promise.all(batch.map(async ({ fsPath }) => {
+      const dir = path.dirname(fsPath);
+      if (!within(dir, root)) return false;
+      let info = folders.get(dir);
+      if (!info) folders.set(dir, info = inspect(dir));
+      const plain = await info;
+      return plain && (plain.has(path.basename(fsPath)) || within(await resolve(fsPath), realRoot));
+    }));
+    safe.push(...batch.filter((_, j) => keep[j]));
+  }
+  if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+  return safe;
 }
 
 function globOf(glob) {

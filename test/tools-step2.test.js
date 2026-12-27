@@ -209,24 +209,23 @@ test("empty editor search falls back once, respects ancestor and nested exclusio
     t.mock.method(api, "getConfiguration", (/** @type {string} */ section) =>
       section === "files" ? { get: () => ({ "**/generated.js": true }) } : config());
     const readdir = fs.promises.readdir;
-    const visits = new Set();
+    const visits = /** @type {string[]} */ ([]);
     const stop = new AbortController();
     let cancel = false;
     t.mock.method(fs.promises, "readdir", async (/** @type {string} */ dir, /** @type {any} */ options) => {
       if (cancel) stop.abort();
-      assert.ok(!visits.has(dir), dir);
-      visits.add(dir);
+      visits.push(dir);
       return readdir(dir, options);
     });
     const find = (/** @type {string} */ glob) => tools.run("find_files", { glob }, { signal: stop.signal });
     assert.match((await find("Makefile")).output, /No files/);
-    assert.ok(visits.has(path.join(ws, "src", "pkg")) && !visits.has(path.join(ws, "src", "dist")));
-    visits.clear();
+    assert.equal(visits.length, new Set(visits).size, "a miss lists each directory just once");
+    assert.ok(visits.includes(path.join(ws, "src", "pkg")) && !visits.includes(path.join(ws, "src", "dist")));
     assert.equal((await find("pkg")).output, "pkg/keep.map\npkg/ok.js");
-    visits.clear();
+    visits.length = 0;
     cancel = true;
     assert.match((await find("*.txt")).output, /Stopped/);
-    assert.equal(visits.size, 1);
+    assert.equal(visits.length, 1);
   } finally { done(); }
 });
 
