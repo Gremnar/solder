@@ -621,7 +621,7 @@ async function main() {
       await panel.settingsScreen.open("advanced");
       await sleep(80);
       await probe("click", { selector: '[data-sact="clearScratchFolder"]' });
-      await sleep(120);
+      await until(async () => !(await probe("scratchInfo")).hasReset, 3000, 40);
       const sCleared = await probe("scratchInfo");
 
       // Valid scratch value + immediate Done -> saves and closes Settings cleanly.

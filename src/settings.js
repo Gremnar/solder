@@ -18,10 +18,10 @@ class SettingsScreen {
    * @param {vscode.ExtensionContext} context
    * @param {import("./key.js").SavedKey} key your key, kept with the gateway it's for
    * @param {{models: () => {id: string, name: string}[], docs: () => any, refreshDocs: () => void, startEmbedding: () => void, stopEmbedding: () => void, raiseEmbedBudget: () => void,
-   *          instructions: () => {folder: string, name: string, found: string[]}, openInstructions: () => Promise<string>, refreshModels: () => Promise<void>,
-   *          skills: () => import("./skills.js").Skill[], skillsHome: () => string, newSkill: () => Promise<string>, interviewSkill: () => Promise<void>,
+   *          instructions: () => ({folder: string, name: string, found: string[]} | Promise<{folder: string, name: string, found: string[]}>), openInstructions: () => Promise<string>, refreshModels: () => Promise<void>,
+   *          skills: () => (import("./skills.js").Skill[] | Promise<import("./skills.js").Skill[]>), skillsHome: () => string, newSkill: () => Promise<string>, interviewSkill: () => Promise<void>,
    *          createSkill: (name: string, when: string) => Promise<{file: string} | {problem: string}>,
-   *          deleteSkill: (name: string) => Promise<boolean>, orgSkillsFolders: () => string[], policyChanged?: () => void,
+   *          deleteSkill: (name: string) => Promise<boolean>, orgSkillsFolders: () => (string[] | Promise<string[]>), policyChanged?: () => void,
    *          testEmbedding: (model: string) => Promise<{dims: number, tokens: number}>, visible?: () => boolean,
    *          cacheDiscount?: () => {value: "on" | "off", asOf: string, how: string} | null}} hooks
    * @param {() => void} changed called whenever what the panel shows changes
@@ -37,7 +37,10 @@ class SettingsScreen {
     this.timer = null;
     /** Increments on every open()/close() so an older awaiting open() never clobbers a later close(). */
     this._seq = 0;
-    /** Active Settings tab reported by the webview so the 1.5 s poll only refreshes the visible tab. */
+    /** Monotonic guards for async Skills and Rules refreshes so late share reads never clobber newer state. */
+    this._skillsSeq = 0;
+    this._instructionsSeq = 0;
+    /** Active Settings tab reported by the webview so the 1.5 s Docs poll only refreshes while Docs is shown. */
     this._activeTab = "connection";
     this._tabSeq = 0;
     /** @type {AbortController | null} */
@@ -63,17 +66,14 @@ class SettingsScreen {
     if (seq !== this._seq) return;
     this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "",
       invalidField: "", invalidValue: "", validationFailed: false, keyDirty: false, ...values, ...extra };
-    // While it's open and visible, poll ONLY the active tab (Docs status on Docs tab, Skills on Skills tab)
-    // so viewing Connection/Rules/Advanced never hits disk or SQLite every 1.5 s.
+    // Poll ONLY in-memory Docs indexing/embedding progress while Docs is visible; Skills refreshes on open, tab switch,
+    // explicit actions, .md save, and window focus instead of polling network shares every 1.5 s.
     clearInterval(this.timer);
-    this.timer = setInterval(async () => {
+    this.timer = setInterval(() => {
       if (!this.view || this.hooks.visible?.() === false) return;
       if (this._activeTab === "docs") {
         const docs = this.hooks.docs();
         if (JSON.stringify(docs) !== JSON.stringify(this.view.docsStatus)) { this.view.docsStatus = docs; this.changed(); }
-      } else if (this._activeTab === "skills") {
-        const skills = this.skills();
-        if (JSON.stringify(skills) !== JSON.stringify(this.view.skills)) { this.view.skills = skills; this.changed(); }
       }
     }, 1500);
     this.changed();
@@ -81,11 +81,39 @@ class SettingsScreen {
 
   close() {
     this._seq++;
+    this._skillsSeq++;
+    this._instructionsSeq++;
     if (this._checkController) { this._checkController.abort(); this._checkController = null; }
     clearInterval(this.timer);
     this.timer = null;
     this.view = null;
     this.changed();
+  }
+
+  /** Refresh Skills asynchronously without blocking the UI thread or clobbering a newer/closed view. */
+  async refreshSkills() {
+    const view = this.view;
+    if (!view) return;
+    const seq = ++this._skillsSeq;
+    const skills = await this.skills();
+    if (this.view !== view || seq !== this._skillsSeq) return;
+    if (JSON.stringify(skills) !== JSON.stringify(view.skills)) {
+      view.skills = skills;
+      this.changed();
+    }
+  }
+
+  /** Refresh workspace instruction files asynchronously without blocking the UI thread or clobbering a newer/closed view. */
+  async refreshInstructions() {
+    const view = this.view;
+    if (!view) return;
+    const seq = ++this._instructionsSeq;
+    const instructionsHere = await Promise.resolve(this.hooks.instructions());
+    if (this.view !== view || seq !== this._instructionsSeq) return;
+    if (JSON.stringify(instructionsHere) !== JSON.stringify(view.instructionsHere)) {
+      view.instructionsHere = instructionsHere;
+      this.changed();
+    }
   }
 
   /** Refresh policy-derived fields and locks while the Settings screen is open. */
@@ -109,7 +137,8 @@ class SettingsScreen {
     this.view.kindsListed = (config.get("assistModels", []) || []).length > 0;
   }
 
-  async values() {
+  /** @param {{instructionsHere?: any, skills?: any[]}} [opts] */
+  async values(opts = {}) {
     const config = solderSettings();
     // The user's own folders (the organisation's are shown apart, and can't be changed here).
     const raw = config.own("docsFolders", []);
@@ -123,10 +152,16 @@ class SettingsScreen {
     const maxRoundsDefault = 0;
     const maxRoundsConfigured = isConfigured("maxRounds");
     const maxRounds = maxRoundsConfigured ? Number(config.get("maxRounds", 0)) : 0;
+    const [savedKey, keyElsewhere, instructionsHere, skills] = await Promise.all([
+      this.key.get(),
+      this.key.elsewhere(),
+      opts.instructionsHere !== undefined ? opts.instructionsHere : Promise.resolve(this.hooks.instructions()),
+      opts.skills !== undefined ? opts.skills : this.skills(),
+    ]);
     return {
       endpoint: String(config.get("endpoint", "")),
       // A key for this gateway: one saved for another gateway isn't sent here, and this one needs its own.
-      hasKey: !!(await this.key.get()), keyElsewhere: await this.key.elsewhere(),
+      hasKey: !!savedKey, keyElsewhere,
       model: String(config.get("model", "")),
       models: this.hooks.models(),
       effort: effortOf(config.get("effort", "low")),
@@ -134,7 +169,7 @@ class SettingsScreen {
       rules: String(config.get("rules", "")),
       instructionFiles: (config.get("instructionFiles", ["AGENTS.md"]) || []).join(", "),
       // This workspace's instruction file: where it goes, and whether it's there (it's one you make yourself).
-      instructionsHere: this.hooks.instructions(),
+      instructionsHere,
       docs: (Array.isArray(raw) ? raw : []).map((item) => typeof item === "string" ? { path: item, about: "" }
         : { path: String(item?.path ?? ""), about: String(item?.about ?? "") }).filter((d) => d.path),
       docsStatus: this.hooks.docs(),
@@ -177,7 +212,7 @@ class SettingsScreen {
       orgDocs: policy.orgDocs(), docsLocked: policy.locked("docsFolders"), orgRules: policy.orgRules, policyError: policy.error,
       version: String(this.context.extension?.packageJSON?.version ?? ""),
       skillsFolders: (config.own("skillsFolders", []) || []).map((/** @type {any} */ item) => String(typeof item === "string" ? item : item?.path ?? "")).filter(Boolean),
-      orgSkills: policy.orgSkills(), skillsLocked: policy.locked("skillsFolders"), skills: this.skills(), skillsOffered: MAX_SKILLS,
+      orgSkills: policy.orgSkills(), skillsLocked: policy.locked("skillsFolders"), skills, skillsOffered: MAX_SKILLS,
       skillsHome: this.hooks.skillsHome(),
     };
   }
@@ -186,11 +221,15 @@ class SettingsScreen {
    * The skills found, for the screen: name, when, any problem, whether it's the organisation's, and whether the model is
    * offered it (as the prompt does: those with instructions, up to MAX_SKILLS).
    */
-  skills() {
-    const org = this.hooks.orgSkillsFolders().map((folder) => folder.toLowerCase());
+  async skills() {
+    const [orgFolders, list] = await Promise.all([
+      Promise.resolve(this.hooks.orgSkillsFolders()),
+      Promise.resolve(this.hooks.skills()),
+    ]);
+    const org = orgFolders.map((folder) => folder.toLowerCase());
     const off = offNames(solderSettings().get("skillsOff", []));
     let offered = 0;
-    return this.hooks.skills().map((skill) => {
+    return list.map((skill) => {
       const isOrg = org.includes(path.dirname(skill.path).toLowerCase());
       // Your switch for it: off, and the model isn't told about it (in a project it can be switched on again). The
       // organization's are always on.
@@ -215,7 +254,7 @@ class SettingsScreen {
     const view = this.view;
     const action = String(message.action || "");
     if (action === "keyDirty") { view.keyDirty = !!message.dirty; return; }
-    if (action === "set" || action === "docsAbout") {
+    if (["set", "docsAbout", "clearScratchFolder", "resetCompactAt", "resetMaxRounds", "moveModel", "removeDocs", "removeSkills", "skillSwitch"].includes(action)) {
       const run = () => this._handleAction(view, message);
       const task = this._pendingSave.then(run, run);
       this._pendingSave = task;
@@ -265,7 +304,13 @@ class SettingsScreen {
         fail(field, rawValue, `Couldn't save that setting: ${messageOf(error)}`);
         return;
       }
-      Object.assign(view, await this.values(), { saved: field, notice: "", noticeKind: "", invalidField: "", invalidValue: "", validationFailed: false });
+      const reuse = {
+        ...(name === "instructionFiles" ? {} : { instructionsHere: view.instructionsHere }),
+        ...(name === "skillsFolders" || name === "skillsOff" ? {} : { skills: view.skills }),
+      };
+      const nextValues = await this.values(reuse);
+      if (!current()) return;
+      Object.assign(view, nextValues, { saved: field, notice: "", noticeKind: "", invalidField: "", invalidValue: "", validationFailed: false });
       changed();
     };
     switch (action) {
@@ -277,8 +322,9 @@ class SettingsScreen {
             const docs = this.hooks.docs();
             if (JSON.stringify(docs) !== JSON.stringify(view.docsStatus)) { view.docsStatus = docs; changed(); }
           } else if (nextTab === "skills") {
-            const skills = this.skills();
-            if (JSON.stringify(skills) !== JSON.stringify(view.skills)) { view.skills = skills; changed(); }
+            await this.refreshSkills();
+          } else if (nextTab === "rules") {
+            await this.refreshInstructions();
           }
         }
         return;
@@ -386,7 +432,9 @@ class SettingsScreen {
         const key = String(message.key || "").trim();
         await this.key.save(key);
         await this.hooks.refreshModels();
-        Object.assign(view, await this.values(), { saved: "key", keyDirty: false, validationFailed: false });
+        const nextValues = await this.values({ instructionsHere: view.instructionsHere, skills: view.skills });
+        if (!current()) return;
+        Object.assign(view, nextValues, { saved: "key", keyDirty: false, validationFailed: false });
         note(key ? "Key saved." : "Key removed.", "ok");
         return;
       }
@@ -440,7 +488,13 @@ class SettingsScreen {
         const shown = String(view.docs[Number(message.index)]?.path ?? "").toLowerCase();
         const docs = ownDocs(config);
         const index = docs.findIndex((d) => d.path.toLowerCase() === shown);
-        if (!shown || index < 0) { Object.assign(view, await this.values()); changed(); return; }
+        if (!shown || index < 0) {
+          const nextValues = await this.values({ instructionsHere: view.instructionsHere, skills: view.skills });
+          if (!current()) return;
+          Object.assign(view, nextValues);
+          changed();
+          return;
+        }
         docs[index] = { ...docs[index], about: String(message.value || "").trim() };
         await save("docsFolders", stored(docs), "docs-" + index);
         return;
@@ -463,7 +517,9 @@ class SettingsScreen {
         return;
       }
       case "openSkill": {
-        const skill = this.hooks.skills().find((s) => s.name === String(message.name || ""));
+        const list = await Promise.resolve(this.hooks.skills());
+        if (!current()) return;
+        const skill = list.find((s) => s.name === String(message.name || ""));
         if (skill) await vscode.window.showTextDocument(vscode.Uri.file(skill.path), { preview: false });
         return;
       }
@@ -491,37 +547,55 @@ class SettingsScreen {
       case "refreshModels": {
         note("Asking the gateway for its models…");
         await this.hooks.refreshModels();
-        Object.assign(view, await this.values(), { models: this.hooks.models() });
+        const nextValues = await this.values({ instructionsHere: view.instructionsHere, skills: view.skills });
+        if (!current()) return;
+        Object.assign(view, nextValues, { models: this.hooks.models() });
         note(`The gateway lists ${view.models.length} model${view.models.length === 1 ? "" : "s"}.`, "ok");
         return;
       }
       case "createSkill": {
         // Its name and when to use it, from the form; the skills folder is made if there's none yet.
         const made = await this.hooks.createSkill(String(message.name || ""), String(message.when || ""));
+        if (!current()) return;
         if ("problem" in made) { note(made.problem, "bad"); return; }
-        Object.assign(view, await this.values(), { skillForm: false, saved: "skills", notice: "Made: write its instructions in the editor.", noticeKind: "ok" });
+        const nextValues = await this.values({ instructionsHere: view.instructionsHere });
+        if (!current()) return;
+        Object.assign(view, nextValues, { skillForm: false, saved: "skills", notice: "Made: write its instructions in the editor.", noticeKind: "ok" });
         changed();
         return;
       }
       case "skillSwitch": {
         // On or off everywhere: the setting holds the names that are off.
-        const skill = this.skills().find((item) => item.name === String(message.name || ""));
+        const currentSkills = await this.skills();
+        if (!current()) return;
+        const skill = currentSkills.find((item) => item.name === String(message.name || ""));
         if (!skill || skill.org) return;
         const key = skill.name.toLowerCase();
         const off = offNames(config.get("skillsOff", [])).filter((name) => name !== key);
         if (skill.on) off.push(key);
         await config.update("skillsOff", off.length ? off : undefined, vscode.ConfigurationTarget.Global);
-        Object.assign(view, { skills: this.skills(), notice: "", noticeKind: "" });
+        const nextSkills = await this.skills();
+        if (!current()) return;
+        Object.assign(view, { skills: nextSkills, notice: "", noticeKind: "" });
         changed();
         return;
       }
       case "deleteSkill": {
-        if (await this.hooks.deleteSkill(String(message.name || ""))) { Object.assign(view, { skills: this.skills() }); changed(); }
+        if (await this.hooks.deleteSkill(String(message.name || ""))) {
+          if (!current()) return;
+          const nextSkills = await this.skills();
+          if (!current()) return;
+          Object.assign(view, { skills: nextSkills });
+          changed();
+        }
         return;
       }
       case "openInstructions": {
         const problem = await this.hooks.openInstructions();
-        Object.assign(view, { instructionsHere: this.hooks.instructions() });
+        if (!current()) return;
+        const instructionsHere = await Promise.resolve(this.hooks.instructions());
+        if (!current()) return;
+        Object.assign(view, { instructionsHere });
         note(problem, problem ? "bad" : "");
         return;
       }
