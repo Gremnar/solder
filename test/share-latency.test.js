@@ -122,10 +122,11 @@ test("async attachFiles preserves exact order under out-of-order delays, stays b
   assert.deepEqual(panel.attachments.map((/** @type {any} */ a) => a.name), ["first.txt", "second.txt", "third.txt", "pic.png"]);
 
   // 2. Switching to an Assist chat (chatB) while chatA's image+text attach is in flight still attaches to chatA using chatA's Tool model.
-  panel.attachments = [];
+  panel.attachments = [{ id: "old", name: "old.txt", kind: "file" }];
   readGate = Promise.withResolvers();
   const pending = panel.attachFiles([vscodeApi.Uri.file(f1), vscodeApi.Uri.file(img)]);
   await new Promise((r) => setTimeout(r, 10));
+  panel.removeAttachment("old");
   panel.chat = chatB;
   readGate.resolve();
   await pending;
@@ -141,6 +142,14 @@ test("async attachFiles preserves exact order under out-of-order delays, stays b
   await fromExplorer;
   assert.equal(panel.drafts.get(chatA.id)[0].name, "first.txt");
   assert.deepEqual(panel.drafts.get(chatB.id) || [], []);
+
+  // A new draft while the Explorer stat is pending must not receive the earlier pick.
+  panel.chat = chatA;
+  const replaced = panel.attachFromExplorer([vscodeApi.Uri.file(f2)]);
+  panel.attachments = [{ id: "fresh", kind: "paste", text: "another draft" }];
+  await replaced;
+  assert.deepEqual(panel.attachments.map((/** @type {any} */ a) => a.id), ["fresh"]);
+  assert.match(infos.at(-1) || "", /draft changed/i);
 
   // 3. Deleting the target chat mid-async-read drops the draft cleanly without notices or resurrection.
   panel.chat = chatA;

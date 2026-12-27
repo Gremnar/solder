@@ -3068,10 +3068,13 @@ class SolderPanel {
     this.post();
   }
 
-  /** Capture the destination before the first slow Explorer stat. @param {vscode.Uri[]} list */
+  /** @param {vscode.Uri[]} list */
   async attachFromExplorer(list) {
-    const chat = this.chat;
-    if (!list.length) return;
+    if (list.length) await this.attachFiles(list, undefined, true);
+  }
+
+  /** @param {vscode.Uri[]} list */
+  async explorerFiles(list) {
     /** @type {Map<string, number>} */
     const sizes = new Map();
     const kept = new Array(list.length);
@@ -3088,11 +3091,7 @@ class SolderPanel {
         } catch { /* skip missing or unreadable entries */ }
       }
     }));
-    const files = kept.filter(Boolean);
-    if (!files.length) { vscode.window.showInformationMessage("No readable files to attach."); return; }
-    if (chat === this.chat) await vscode.commands.executeCommand("solder.chat.focus");
-    await this.attachFiles(files, sizes, chat);
-    if (chat === this.chat) this.focusInput();
+    return { files: kept.filter(Boolean), sizes };
   }
 
   /**
@@ -3100,17 +3099,28 @@ class SolderPanel {
    * one goes by its path, for the model to read the parts it needs (without asking: you attached it). Word, Excel and
    * PowerPoint files go as their text, as read_file reads them. @param {vscode.Uri[]} [given] for the checks
    * @param {Map<string, number>} [prefetchedSizes]
-   * @param {any} [chat] original recipient, even while focus or a pending Settings save waits
+   * @param {boolean} [fromExplorer]
    */
-  async attachFiles(given, prefetchedSizes, chat = this.chat) {
-    if (chat === this.chat && !(await this.showChat())) return;
-    if (this.store?.removed?.has(chat.id)) return;
-    const into = this.drafts.get(chat.id) || [];
-    this.drafts.set(chat.id, into);
+  async attachFiles(given, prefetchedSizes, fromExplorer = false) {
+    // Reserve this draft before even the first Explorer stat, focus or pending Settings save.
+    const chat = this.chat;
+    const into = this.attachments;
     const picking = this.picking ??= /** @type {Map<any[], number>} */ (new Map());
     picking.set(into, (picking.get(into) || 0) + 1);
-    try { await this.pickAttachments(into, given, { chat, sizes: prefetchedSizes }); }
-    finally {
+    try {
+      if (fromExplorer && given) {
+        const { files, sizes } = await this.explorerFiles(given);
+        if (!this.currentPicker(chat, into)) return;
+        if (!files.length) { vscode.window.showInformationMessage("No readable files to attach."); return; }
+        given = files;
+        prefetchedSizes = sizes;
+        if (chat === this.chat) await vscode.commands.executeCommand("solder.chat.focus");
+      }
+      if (chat === this.chat && !(await this.showChat())) return;
+      if (!this.currentPicker(chat, into)) return;
+      await this.pickAttachments(into, given, { chat, sizes: prefetchedSizes });
+      if (fromExplorer && chat === this.chat && this.drafts.get(chat.id) === into) this.focusInput();
+    } finally {
       const remaining = (picking.get(into) || 1) - 1;
       if (remaining) picking.set(into, remaining);
       else {
@@ -3123,6 +3133,15 @@ class SolderPanel {
       } else if (chat !== this.chat) this.trackDraft(chat);
       this.post();
     }
+  }
+
+  /** A Send or draft replacement ends this pick. Removing a chip does not.
+   * @param {any} chat @param {any[]} into */
+  currentPicker(chat, into) {
+    if (this.store?.removed?.has(chat.id)) return false;
+    if (this.drafts.get(chat.id) === into) return true;
+    vscode.window.showInformationMessage("The draft changed. Attach any remaining files again.");
+    return false;
   }
 
   /** @param {any[]} into @param {vscode.Uri[]} [given] @param {{chat?: any, sizes?: Map<string, number>}} [opts] */
@@ -3170,7 +3189,7 @@ class SolderPanel {
     };
     let stop = false;
     for (let offset = 0; offset < list.length && !stop; offset += WAVE) {
-      if (this.store?.removed?.has(chat.id)) return;
+      if (!this.currentPicker(chat, into)) return;
       const batch = list.slice(offset, offset + WAVE);
       const hasReserved = into.some((a) => this.reservedImages?.has(a));
       const hasVisual = into.some((a) => a.visual && a.kind === "image");
@@ -3190,7 +3209,7 @@ class SolderPanel {
         if (isImg && (hasVisual || assistNow)) return null;
         return loadOne(full, isImg, reservedNow);
       }));
-      if (this.store?.removed?.has(chat.id)) return;
+      if (!this.currentPicker(chat, into)) return;
       for (let i = 0; i < batch.length; i++) {
         const full = batch[i].fsPath;
         const name = path.basename(full);
@@ -3203,7 +3222,7 @@ class SolderPanel {
           if (this.onAssistModel(chat)) { refused.push(`${name}: ${IMAGES_NEED_TOOLS_SHORT}`); continue; }
           try {
             const res = loaded[i] || await loadOne(full, true, reserved);
-            if (this.store?.removed?.has(chat.id)) return;
+            if (!this.currentPicker(chat, into)) return;
             if (res.error) throw res.error;
             const { size, data } = /** @type {{size: number, data: Buffer}} */ (res);
             const fits = size <= remainingImageBytes(into);
@@ -3225,7 +3244,7 @@ class SolderPanel {
           continue;
         }
         const res = loaded[i] || await loadOne(full, false, false);
-        if (this.store?.removed?.has(chat.id)) return;
+        if (!this.currentPicker(chat, into)) return;
         if (res.tooBig) { refused.push(`${name} is too big`); continue; }
         let text = res.text;
         if (text === null || text === undefined || text.includes("\uFFFD")) { refused.push(`${name} isn't a text file Solder can read`); continue; }
@@ -3246,7 +3265,10 @@ class SolderPanel {
   removeAttachment(id) {
     if (this.knowledge.pending.get(this.chat.id)?.chip.id === id) this.knowledge.pending.delete(this.chat.id);
     if (this.preview.visual?.grant?.id === id) this.preview.visual.revoke();
-    this.attachments = this.attachments.filter((a) => a.id !== id);
+    const list = this.attachments;
+    const index = list.findIndex((a) => a.id === id);
+    if (index >= 0) list.splice(index, 1);
+    if (!list.length && !this.picking?.has(list)) this.drafts.delete(this.chat.id);
     this.post();
   }
 
