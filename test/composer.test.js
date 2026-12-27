@@ -609,3 +609,78 @@ for (const lost of ["delivery", "acknowledgement"]) test(`a chat deleted elsewhe
   assert.equal(text.split("new text").length, 2, "what was typed goes once");
   assert.match(extra.context, /current attachment/);
 });
+
+test("path-only file chip accepts edits and caret moves in the same file, while real file switches and selection edits still reject", async t => {
+  const { panel, root, ask, request, last, submit } = await open(t);
+  panel.tools.shown = (/** @type {string} */ full) => path.basename(full);
+  const docA = { uri: { scheme: "file", fsPath: path.join(root, "calc.ts") }, version: 1, languageId: "typescript", getText: () => "let x = 1;" };
+  const docB = { uri: { scheme: "file", fsPath: path.join(root, "other.ts") }, version: 1, languageId: "typescript", getText: () => "let y = 2;" };
+  const caret = { isEmpty: true, start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
+  api.window.activeTextEditor = { document: docA, selection: caret };
+  panel.postEditor();
+  const ver = last("editor").version;
+
+  // Content edit and caret move in the same file (file chip only, no selection): first Send succeeds.
+  docA.version++;
+  caret.start.line = 3;
+  caret.end.line = 3;
+  await submit({ ...request(), file: true, selection: false, editorVersion: ver });
+  assert.equal(last("draftResult").accepted, true);
+  assert.equal(ask.mock.callCount(), 1);
+  assert.match(ask.mock.calls[0].arguments[2].context, /calc\.ts/);
+
+  // Switching to a different active file before the webview sees the new editor event still rejects.
+  api.window.activeTextEditor = { document: docB, selection: caret };
+  await submit({ ...request(), file: true, selection: false, editorVersion: ver });
+  assert.equal(last("draftResult").accepted, false);
+  assert.equal(ask.mock.callCount(), 1);
+
+  // Closing the active editor also rejects a stale file-chip send.
+  const verB = last("editor").version;
+  delete api.window.activeTextEditor;
+  await submit({ ...request(), file: true, selection: false, editorVersion: verB });
+  assert.equal(last("draftResult").accepted, false);
+  assert.equal(ask.mock.callCount(), 1);
+});
+
+test("busy-run progress churn keeps a mid-turn steer valid, while genuine changes still reject", async t => {
+  const { panel, chat, root, last, request, submit, settings } = await open(t);
+  const steer = t.mock.fn();
+  const activeRun = { id: chat.id, chat, approvals: [], engine: { steer, steers: [] }, tools: { attached: new Set() } };
+  panel.runs.set(chat.id, activeRun);
+  panel.post();
+
+  // Simulate tool-call progress churn during an active run (as happens while prose fade-in defers state).
+  const req = request();
+  chat.messages.push({ role: "assistant", content: "Checking…", tool_calls: [{ id: "tc1", function: { name: "read_file", arguments: "{}" } }] });
+  panel._itemsGen++;
+  await submit(req);
+  assert.equal(last("draftResult").accepted, true);
+  assert.equal(steer.mock.callCount(), 1);
+
+  // Genuine changes during the same active run must still rotate composerVersion and reject.
+  for (const mutate of [
+    () => { panel.attachments.push({ id: "term-err", kind: "paste", text: "error output", lines: 2 }); },
+    () => { chat.folder = "sub"; },
+    () => { Object.assign(settings, { readOnly: true }); },
+    () => { panel.runs.delete(chat.id); },
+  ]) {
+    panel.post();
+    const stale = request();
+    mutate();
+    await submit(stale);
+    assert.equal(last("draftResult").accepted, false);
+    assert.notEqual(last("state").composer, stale.composer);
+  }
+  assert.equal(steer.mock.callCount(), 1);
+  // Restore activeRun and verify a simultaneous chat switch rejects without steering the wrong chat.
+  panel.runs.set(chat.id, activeRun);
+  panel.post();
+  const beforeSwitch = request();
+  const other = Object.assign(Engine.newChat(), { model: "model-a", title: "Other", titleSource: "user" });
+  panel.chat = other;
+  await submit(beforeSwitch);
+  assert.equal(last("draftResult").accepted, false);
+  assert.equal(steer.mock.callCount(), 1);
+  assert.ok(root);
+});

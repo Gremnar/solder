@@ -562,6 +562,11 @@ class SolderPanel {
         }
       }),
       vscode.window.onDidChangeTextEditorSelection(() => this.postEditor()),
+      ...(typeof vscode.workspace.onDidChangeTextDocument === "function"
+        ? [vscode.workspace.onDidChangeTextDocument((event) => {
+            const active = vscode.window.activeTextEditor;
+            if (active && event.document === active.document && (!active.selection.isEmpty || this._lastEditorHadSelection)) this.postEditor();
+          })] : []),
       ...(typeof vscode.workspace.onDidChangeWorkspaceFolders === "function"
         ? [vscode.workspace.onDidChangeWorkspaceFolders(() => {
             this.knowledge.memory.page.invalidate();
@@ -3709,15 +3714,21 @@ class SolderPanel {
 
   /** Keep the inputs here. Only a random version travels with webview state.
    * A refresh can replace messages in place on the same chat before Send.
+   * While a run is active in this chat, ignore transient step-progress churn
+   * so mid-turn steers stay valid during fade-in, while still binding the run
+   * identity, chat, scope, recipient, permissions and attachments.
    * @param {any} settings */
   composerVersion(settings) {
     const chat = this.chat;
     const model = this.recipientModel(chat, settings);
+    const active = this.runs.get(chat.id) ?? null;
+    const editing = !!this.editing?.has(chat.id);
+    const liveRun = !!active && !editing;
     /** @type {any[]} */
     const inputs = [
       this.view, chat, chat.id, chat.home, chat.project, chat.folder, this.folderOf(chat),
-      ...this.tools.roots(), null, this.runs.get(chat.id), this.editing?.has(chat.id),
-      chat.messages, chat.messages.length, chat.messages.at(-1), this._itemsGen,
+      ...this.tools.roots(), null, active, editing,
+      chat.messages, liveRun ? null : chat.messages.length, liveRun ? null : chat.messages.at(-1), liveRun ? null : this._itemsGen,
       model, laneOf(model, settings), String(solderSettings().get("endpoint", "") || ""),
       settings.modelLocked, settings.readOnly, settings.allowDelegate, this.inlineLimit(),
       this.knowledge.pending.get(chat.id)?.chip.id,
@@ -3746,6 +3757,12 @@ class SolderPanel {
     return JSON.stringify([editor.document.uri.fsPath, editor.document.version, start.line, start.character, end.line, end.character]);
   }
 
+  /** Active file path only, matching what a path-only file chip sends. @param {vscode.TextEditor | undefined} editor */
+  editorFileKey(editor) {
+    if (!editor || editor.document.uri.scheme !== "file") return "";
+    return editor.document.uri.fsPath;
+  }
+
   /** Only native commands may use the programmatic unbound Send path.
    * @param {vscode.WebviewView} view @param {any} message */
   async receiveMessage(view, message) {
@@ -3768,11 +3785,17 @@ class SolderPanel {
     // Held for the chat whose box the returned text goes to: a moved draft's new chat, though its receipt names the old one.
     const waiting = [...(this.draftReplies?.values() || [])].filter(reply => (reply.target || reply.chatId) === message.chatId);
     const pendingEdit = waiting.length > 0;
+    const editorOk = message.selection
+      ? !!(message.editorVersion && message.editorVersion === this._editorVersion &&
+          this._lastEditorKey === this.editorKey(vscode.window.activeTextEditor))
+      : message.file
+        ? !!(message.editorVersion && this._editorFileVersions?.has(message.editorVersion) &&
+            this._lastEditorFileKey === this.editorFileKey(vscode.window.activeTextEditor))
+        : true;
     if (sameChat && this.chat.id === message.chatId && this.view && this.view.visible !== false &&
         !this.editing?.has(message.chatId) && !pendingEdit &&
         message.composer === this.composerVersion(this.settings()) &&
-        (!(message.selection || message.file) || (message.editorVersion && message.editorVersion === this._editorVersion &&
-          this._lastEditorKey === this.editorKey(vscode.window.activeTextEditor)))) return true;
+        editorOk) return true;
 
     message.refused = true;
     if (message.type === "send" && message.knowledge) {
@@ -3784,6 +3807,8 @@ class SolderPanel {
     }
     this._postedItems = null;
     this._lastEditorKey = "\0";
+    this._lastEditorFileKey = "\0";
+    this._editorFileVersions = new Set();
     this.post();
     this.postEditor();
     if (pendingEdit) {
@@ -3898,6 +3923,8 @@ class SolderPanel {
         this.noteView++;
         this._postedItems = null;
         this._lastEditorKey = "\0";
+        this._lastEditorFileKey = "\0";
+        this._editorFileVersions = new Set();
         this._resetPostedLive();
         this.view?.webview.postMessage({ type: "visible", visible: this.view.visible !== false });
         this.post();
@@ -5949,8 +5976,16 @@ class SolderPanel {
       ? `${editor.selection.start.line + 1}–${editor.selection.end.line + (editor.selection.end.character === 0 ? 0 : 1)}` : "";
     const ekey = this.editorKey(editor);
     if (ekey === this._lastEditorKey) return;
+    const fileKey = this.editorFileKey(editor);
+    if (fileKey !== this._lastEditorFileKey) {
+      this._lastEditorFileKey = fileKey;
+      this._editorFileVersions = new Set();
+    }
     this._lastEditorKey = ekey;
+    this._lastEditorHadSelection = !!selection;
     this._editorVersion = crypto.randomUUID();
+    (this._editorFileVersions ??= new Set()).add(this._editorVersion);
+    if (this._editorFileVersions.size > 32) this._editorFileVersions.delete(this._editorFileVersions.values().next().value);
     void this.tryPost(this.view, { type: "editor", file, selection, place: this.selectionPlace(editor), version: this._editorVersion });
   }
 

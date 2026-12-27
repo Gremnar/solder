@@ -226,6 +226,9 @@
       clearPendingSend(result.chatId, result.draftId);
       const target = pending.target || result.target || result.chatId;
       restoreDraft(target, target === result.chatId ? pending.text : joinDraft(pending.text, takeDraft(result.chatId)));
+      saveDraft();
+      if (reveal.pending) flushReveal();
+      return;
     }
     saveDraft();
   }
