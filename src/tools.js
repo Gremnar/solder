@@ -593,12 +593,13 @@ class WorkspaceTools {
       try {
         if (/[\\/]$/.test(args.to) || fs.statSync(to.full).isDirectory()) to = this.resolve(path.join(to.full, path.basename(from.full)));
       } catch { /* destination not present */ }
-      const risky = programRisk(from.full) || programRisk(to.full) || programRisk(realPath(from.full)) || programRisk(realPath(to.full));
+      const paths = [...approvalPaths(from.full), ...approvalPaths(to.full)];
+      const risky = paths.map(runsPrograms).find(Boolean);
       if (risky) return RUNS_PROGRAMS(risky);
       const fromOk = from.inside || this.inScratch(from.full);
       const toOk = to.inside || this.inScratch(to.full);
       if (!fromOk || !toOk) return args.copy ? "It copies to or from outside the workspace folder." : "It moves something into or out of the workspace folder.";
-      return this.followed(from.full) || this.followed(to.full) || this.followed(realPath(from.full)) || this.followed(realPath(to.full)) || null;
+      return this.followed(paths) || null;
     }
     if (name === "read_file" || name === "symbols" || name === "problems" || name === "search") {
       if (!args.path || (name === "search" && args.docs)) return null;
@@ -631,10 +632,11 @@ class WorkspaceTools {
       return what + place + unsaved;
     }
     if (name !== "write_file" && name !== "edit_file") return null;
-    const risky = programRisk(target.full) || programRisk(realPath(target.full));
+    const paths = approvalPaths(target.full);
+    const risky = paths.map(runsPrograms).find(Boolean);
     if (risky) return RUNS_PROGRAMS(risky);
     if (!target.inside && !this.inScratch(target.full)) return "It changes a file outside the workspace folder.";
-    const followed = this.followed(target.full) || this.followed(realPath(target.full));
+    const followed = this.followed(paths);
     if (followed) return followed;
     // Solder saves what it changes: unsaved typing in that file would be saved along with it.
     if (scope) {
@@ -646,10 +648,10 @@ class WorkspaceTools {
 
   /**
    * Why a change to this path is asked about as one the model follows in later chats, or "": a rules file (by the
-   * instruction file names in the settings, in any folder), or anything in a project's .solder folder. @param {string} full
+   * instruction file names in the settings, in any folder), or anything in a project's .solder folder. @param {string[]} paths
    */
-  followed(full) {
-    const what = followedLater(full, plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"])));
+  followed(paths) {
+    const what = followedLater(paths, plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"])));
     if (!what) return "";
     return what === PROJECT_FOLDER ? `It changes ${what}, a project's own folder: its skills and skill switches are followed in later chats.`
       : `It changes ${what}, rules the model follows in later chats.`;
@@ -691,10 +693,10 @@ class WorkspaceTools {
   async readFile(/** @type {any} */ args, /** @type {any} */ chat, /** @type {AbortSignal | undefined} */ signal = undefined) {
     let file = this.resolve(args.path);
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
-    const hits = { done: false, found: /** @type {string[]} */ ([]) };
+    const hits = { done: false, found: /** @type {string[]} */ ([]), stat: undefined };
     const instead = file.builtin ? null : await this.onlyOfName(file, hits);
     if (instead) file = instead;
-    await this.mustBeFile(file, hits.done ? hits.found : undefined);
+    await this.mustBeFile(file, hits.done ? hits.found : undefined, hits.stat);
     const head = instead ? RESULTS.readInstead(path.basename(String(args.path).trim().replace(/^["']|["']$/g, "")), file.shown) + "\n" : "";
     const read = await this.readResolved(file, args, chat, signal);
     return head ? { ...read, output: head + read.output } : read;
@@ -705,11 +707,15 @@ class WorkspaceTools {
    * extension), resolved as any read is, when reading it needs no approval. null when the path is there, when there
    * are none or several, or when the path asked for is outside the workspace. Never used for a change.
    * When `hits` is given, records the found paths so a subsequent nearby() call reuses them without a second scan.
-   * @param {any} file resolve()'s @param {{done: boolean, found: string[]}} [hits] @returns {Promise<any>}
+   * @param {any} file resolve()'s @param {{done: boolean, found: string[], stat?: import("vscode").FileStat}} [hits] @returns {Promise<any>}
    */
   async onlyOfName(file, hits) {
     if (!file.inside) return null;
-    try { await vscode.workspace.fs.stat(file.uri); return null; } catch { /* not there */ }
+    try {
+      const stat = await vscode.workspace.fs.stat(file.uri);
+      if (hits) hits.stat = stat;
+      return null;
+    } catch { /* not there */ }
     const name = path.basename(file.full);
     if (!name || /[*?[\]{}]/.test(name)) return null;
     /** @type {string[]} */
@@ -3228,10 +3234,10 @@ class WorkspaceTools {
     }
   }
 
-  /** @param {any} file @param {string[]} [sameName] */
-  async mustBeFile(file, sameName) {
+  /** @param {any} file @param {string[]} [sameName] @param {import("vscode").FileStat} [known] just checked by readFile */
+  async mustBeFile(file, sameName, known) {
     let stat;
-    try { stat = await vscode.workspace.fs.stat(file.uri); } catch { throw new ToolError(RESULTS.missing(file.shown), await this.nearby(file, sameName)); }
+    try { stat = known ?? await vscode.workspace.fs.stat(file.uri); } catch { throw new ToolError(RESULTS.missing(file.shown), await this.nearby(file, sameName)); }
     if (stat.type & vscode.FileType.Directory) throw new ToolError(RESULTS.readFolder(file.shown), folderEntries(file.full));
     if (stat.size > 20 * 1024 * 1024) throw new ToolError(RESULTS.tooLarge(file.shown, Math.round(stat.size / 1048576)));
   }
@@ -3999,11 +4005,14 @@ const RUNS_PROGRAMS = (/** @type {string} */ what) =>
   `It changes ${what}, where a change can make programs run (git's hooks and filters, VS Code's tasks and settings).`;
 
 /**
- * The git or VS Code folder or file a path is in, as written or once Windows has resolved it: an 8.3 short name
- * (GIT~1 for .git) or a link to it counts too. "" when it's neither. @param {string} full
+ * The written path, its resolved name and any further alias (e.g. a short
+ * name under a mapped root). Check each for both program and instruction
+ * files in this synchronous decision. Recompute at every guard.
+ * @param {string} full
  */
-function programRisk(full) {
-  return runsPrograms(full) || runsPrograms(realPath(full));
+function approvalPaths(full) {
+  const real = realPath(full);
+  return real === full ? [full] : [...new Set([full, real, realPath(real)])];
 }
 
 /**
@@ -4032,10 +4041,10 @@ const PROJECT_FOLDER = ".solder";
 /**
  * The rules file a path is, or the project folder it is (or is in): what the model is given as instructions in later
  * chats, so a change there outlasts the chat that made it. As written, or once Windows has resolved it (a short name,
- * a link); "" when it's neither. @param {string} full @param {string[]} names the instruction file names
+ * a link); "" when it's neither. @param {string|string[]} full @param {string[]} names the instruction file names
  */
 function followedLater(full, names) {
-  for (const given of [full, realPath(full)]) {
+  for (const given of Array.isArray(full) ? full : approvalPaths(full)) {
     const parts = nameParts(given);
     if (parts.includes(PROJECT_FOLDER)) return PROJECT_FOLDER;
     const name = names.find((candidate) => candidate.toLowerCase() === parts[parts.length - 1]);
