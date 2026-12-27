@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.6 (2026-12-27)
+
+The updated guide follows a CSV export bug in Ledger from a read-only question through steering the chat, approving a test command and reviewing the fix. The guide includes 15 current screenshots, with new views of command approval and memory settings.
+
+This documentation-only release also updates the Marketplace description and clarifies the reference, security and policy guides. Solder's behavior is unchanged.
+
 ## 0.12.5 (2026-12-26)
 
 You can change direction while Solder is editing, keep working while shared folders load and see which settings still need attention.
