@@ -4459,8 +4459,9 @@ class SolderPanel {
       case "editMessage": case "deleteMessage":
         if ((message.chatId && message.chatId !== this.chat.id) || (message.itemsKey && message.itemsKey !== this.itemsKey(this.chat))) return;
         return this.changeMessage(message.type === "editMessage", Number(message.index));
+      // Switch immediately in chat so a pending Edit confirmation cannot win the race.
       case "new": {
-        if (!(await this.showChat())) return;
+        if ((this.setup?.view || this.settingsScreen?.view || this.projectsView) && !(await this.showChat())) return;
         // A new chat is in no project (a project's are started from the New chat menu, or the Projects screen). It
         // keeps working where you were, unless that was a project's folder.
         const folder = this.chat.project && this.projects.has(this.chat.project) ? "" : this.chat.folder || "";
@@ -4474,7 +4475,7 @@ class SolderPanel {
         return;
       }
       case "open": {
-        if (!(await this.showChat())) return;
+        if ((this.setup?.view || this.settingsScreen?.view || this.projectsView) && !(await this.showChat())) return;
         // Any chat can be read or worked in concurrently; reattach to the live in-memory copy while a run is active.
         const chat = this.chatById(message.id);
         if (!chat) {
