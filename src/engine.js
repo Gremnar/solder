@@ -1733,6 +1733,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let told = 0;
       let visibleLen = 0;
       let heldBack = "";
+      let holding = false;
       let recentTail = "";
       let cutFound = false;
       const visible = side ? undefined : memoryProtocol.stream();
@@ -1745,13 +1746,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (side) return;
           if (!request.assist) { this.emit({ type: "delta", chat: chat.id, text }); return; }
           // An Assist reply streams its tool requests as text: only the words before them are shown.
-          // Fast-path O(1) streaming: scan only a rolling tail unless a fence (``) or bare JSON opener appears,
-          // and stop scanning once a tool request cut is found.
+          // Fast-path O(1) streaming: scan only a rolling tail unless a fence (``), bare JSON opener, or pending candidate is active,
+          // and stop scanning once a confirmed tool request cut is found.
           if (!cutFound) {
             const scan = recentTail + text;
             recentTail = scan.length > 160 ? scan.slice(-160) : scan;
             const maybeTrigger = scan.includes("``") || /(?:^|\n)[ \t]*\{/.test(scan);
-            if (!maybeTrigger) {
+            if (!maybeTrigger && !holding) {
               const combined = heldBack + text;
               const trail = /`{1,3}$/.exec(combined);
               const out = trail ? combined.slice(0, trail.index) : combined;
@@ -1766,7 +1767,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
                 this.emit({ type: "delta", chat: chat.id, text: diff });
               }
               heldBack = full.slice(visibleLen).match(/^`{1,3}$/)?.[0] || "";
-              // Real tool cut found (not merely 1–3 held-back trailing backticks): stop scanning visibleText.
+              holding = visibleLen + heldBack.length < full.length;
+              // Confirmed tool cut found (not merely a held-back ambiguous fence prefix): stop scanning visibleText.
               if (visibleText(full, false).length < full.trimEnd().length) cutFound = true;
             }
           }

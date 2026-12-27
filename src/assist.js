@@ -712,20 +712,99 @@ function promisesAction(text) {
   return WILL_ACT.test(last) && !OFFER.test(s);
 }
 
+const TOOLISH_KEYS = ["tool", "tool_name", "name", "function", "action", "type"];
+const SURELY_KEYS = ["tool", "tool_name", "function", "action"];
+
+/** Whether `body` could still become a JSON tool-request opening key as more tokens stream.
+ * @param {string} body @param {string[]} keys */
+function maybeToolPrefix(body, keys) {
+  let s = body.trimStart();
+  if (!s) return true;
+  if (s[0] === "[") {
+    s = s.slice(1).trimStart();
+    if (!s) return true;
+  }
+  if (s[0] !== "{") return false;
+  s = s.slice(1).trimStart();
+  if (!s) return true;
+  if (s[0] === '"' || s[0] === "'" || s[0] === "\u201c" || s[0] === "\u201d") {
+    s = s.slice(1);
+    if (!s) return true;
+  }
+  const m = /^([A-Za-z_]*)(?:['"\u201c\u201d]?[ \t]*:?)$/.exec(s);
+  if (!m) return false;
+  const lower = m[1].toLowerCase();
+  return keys.some((k) => k.startsWith(lower));
+}
+
+/** Classify a fenced block as a confirmed tool payload ("cut"), ambiguous while streaming ("wait"), or ordinary content ("show").
+ * @param {string} tag @param {string} body @param {boolean} streaming @returns {"cut" | "wait" | "show"} */
+function classifyFenceBody(tag, body, streaming) {
+  if (tag.startsWith("tool")) return "cut";
+  if (CALL_SYNTAX_TAGS.has(tag)) {
+    if (DEFAULT_API_CALL.test(body)) return "cut";
+    if (streaming) {
+      const t = body.trimStart();
+      if (t && !t.includes("\n") && ("default_api.".startsWith(t) || "print(default_api.".startsWith(t) || /^\s*(?:print\s*\(\s*)?default_api\./.test(body))) {
+        return "wait";
+      }
+    }
+  }
+  if (SURELY_TOOL.test(body)) return "cut";
+  if (PLAIN_TAGS.has(tag)) {
+    if (TOOLISH.test(body)) {
+      const val = /^\s*\[?\s*\{\s*['"\u201c\u201d]?(?:tool|tool_name|name|function|action|type)['"\u201c\u201d]?\s*:\s*['"\u201c\u201d]([A-Za-z0-9_.-]+)['"\u201c\u201d]/i.exec(body);
+      if (val) return Object.hasOwn(TOOLS, canonical(val[1])) ? "cut" : "show";
+      if (streaming && /^\s*\[?\s*\{\s*['"\u201c\u201d]?(?:name|type)['"\u201c\u201d]?\s*:\s*(?:['"\u201c\u201d][A-Za-z0-9_.-]*)?$/i.test(body)) return "wait";
+      return "show";
+    }
+    if (streaming && maybeToolPrefix(body, TOOLISH_KEYS)) return "wait";
+    return "show";
+  }
+  if (streaming && body.trimStart() && maybeToolPrefix(body, SURELY_KEYS)) return "wait";
+  return "show";
+}
+
 /**
- * While a reply streams: only the words before a request (from the first ``` that opens a tool or json block, or a
- * line starting {"tool"; and a half-typed fence at the very end is held back too).
+ * While a reply streams (or after a partial disconnect): only the words before a tool request, keeping ordinary JSON
+ * and code blocks visible once their opening makes clear they are not a private tool payload.
  * @param {string} text @param {boolean} [streaming]
  */
 function visibleText(text, streaming = false) {
   const s = String(text || "");
-  const fence = /`{2,}[ \t]*(?:tool[A-Za-z0-9_-]*|json|jsonc|json5)?[ \t]*(?:\r?\n|$|(?=[{[]))/i.exec(s);
-  const bare = /(?:^|\n)[ \t]*\{\s*["']?(?:tool|tool_name)["']?\s*:/i.exec(s);
-  const cuts = [fence ? (/`{2,}[ \t]*(?:tool|json)/i.test(fence[0]) || /\{|\[/.test(s.slice(fence.index + fence[0].length, fence.index + fence[0].length + 2)) ? fence.index : -1) : -1,
-    bare ? bare.index : -1].filter((n) => n >= 0);
-  let out = cuts.length ? s.slice(0, Math.min(...cuts)) : s;
-  if (streaming) out = out.replace(/`{1,3}$/, "");
-  return cuts.length ? out.trimEnd() : out;
+  const bareRe = /(?:^|\n)[ \t]*\{\s*["']?(?:tool|tool_name)["']?\s*:/i;
+  const openRe = /(`{2,})[ \t]*([A-Za-z0-9_+#.-]*)[ \t]*(?:\r?\n|(?=[{[]))/g;
+  let pos = 0;
+  let insideOpenFence = false;
+  while (pos < s.length) {
+    openRe.lastIndex = pos;
+    const fence = openRe.exec(s);
+    const bare = bareRe.exec(s.slice(pos));
+    const bareAt = bare ? pos + bare.index : -1;
+    if (bareAt >= 0 && (!fence || bareAt < fence.index)) {
+      return s.slice(0, bareAt).trimEnd();
+    }
+    if (!fence) break;
+    const start = fence.index;
+    const ticks = fence[1].length;
+    const tag = fence[2].toLowerCase();
+    const bodyStart = start + fence[0].length;
+    const body = s.slice(bodyStart);
+    const kind = classifyFenceBody(tag, body, streaming);
+    if (kind === "cut" || kind === "wait") return s.slice(0, start).trimEnd();
+    const close = new RegExp(`\\r?\\n[ \\t]*\`{${ticks},}[ \\t]*(?=\\r?\\n|$)`).exec(body);
+    if (!close) {
+      insideOpenFence = true;
+      break;
+    }
+    pos = bodyStart + close.index + close[0].length;
+  }
+  if (streaming && !insideOpenFence) {
+    const rest = s.slice(pos);
+    const trail = /`{2,}[ \t]*[A-Za-z0-9_-]*$|`{1,3}$/.exec(rest);
+    if (trail) return s.slice(0, pos + trail.index);
+  }
+  return s;
 }
 
 /**

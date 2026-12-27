@@ -115,3 +115,46 @@ test("a save blocked by a stale lock that can't be removed fails near the deadli
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).messages.at(-1).content, "second");
   assert.ok(!fs.existsSync(file + ".lock"));
 });
+
+test("#17: ChatStore.remove recovers a stale lock with existing semantics while protecting an active writer", async () => {
+  const { spawn } = require("node:child_process");
+  const dir = fresh();
+  const store = new ChatStore(dir);
+  const chat = { id: "d1", title: "del", created: 1, updated: 1, compaction: null, usage: { tokens: 0 }, messages: [{ role: "user", content: "first" }] };
+  await store.save(chat);
+  const file = store.file("d1");
+  const lock = file + ".lock";
+
+  // 1. Stale 30s-old lock from a dead process: recovered and chat deleted.
+  fs.writeFileSync(lock, JSON.stringify({ pid: 999999, token: "dead", at: Date.now() - 30_000 }));
+  const old = new Date(Date.now() - 30_000);
+  fs.utimesSync(lock, old, old);
+  const rev = store.revision(store.load("d1"));
+  assert.equal(store.remove("d1", { revision: rev }), true);
+  assert.ok(!fs.existsSync(file), "chat deleted after stale lock recovery");
+  assert.ok(!fs.existsSync(lock), "lock cleaned up after delete");
+
+  // 2. Active writer in another live process (even with a 30s-old mtime): NEVER inferred abandoned from age alone.
+  const chat2 = { id: "d2", title: "live", created: 1, updated: 1, compaction: null, usage: { tokens: 0 }, messages: [{ role: "user", content: "keep" }] };
+  await store.save(chat2);
+  const file2 = store.file("d2");
+  const lock2 = file2 + ".lock";
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore", windowsHide: true });
+  try {
+    assert.ok(child.pid);
+    const livePayload = JSON.stringify({ pid: child.pid, token: "live-writer", at: Date.now() - 30_000 });
+    fs.writeFileSync(lock2, livePayload);
+    fs.utimesSync(lock2, old, old);
+    assert.equal(store.remove("d2"), false, "delete refuses while another live process holds the lock");
+    assert.ok(fs.existsSync(file2), "chat file preserved");
+    assert.equal(fs.readFileSync(lock2, "utf8"), livePayload, "active writer's lock preserved untouched");
+  } finally {
+    child.kill();
+    await new Promise((r) => child.once("exit", r));
+  }
+
+  // Once that process exits, the same leftover lock is dead and remove() recovers it.
+  assert.equal(store.remove("d2"), true, "delete recovers once writer process has exited");
+  assert.ok(!fs.existsSync(file2));
+  assert.ok(!fs.existsSync(lock2));
+});
