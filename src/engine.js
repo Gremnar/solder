@@ -1101,7 +1101,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     };
     /** Start compatible neighbour calls in parallel, up to READS_AT_ONCE in all. */
     const startAhead = (/** @type {number} */ from) => {
-      if (signal.aborted || batchChars >= batchLimit) return; // stopped, or the reply's results are already as much as one may bring back
+      if (signal.aborted || this.steers.length || batchChars >= batchLimit) return; // stopped, steered, or the reply's results are already as much as one may bring back
       const fromEditDelegate = isEditDelegate(from);
       // Reserve worst-case space before paying for another report. Direct reads
       // retain their usual concurrency, even when no more scouts would fit.
@@ -1219,6 +1219,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } else if (name === "delegate" && (decision === "full"
           || (!parsed.problem && (!automatic || decision === "run") && batchChars + (automatic?.cost(index) ?? MAX_REPORT_CHARS) > batchLimit))) {
           result = { output: TEXTS.notRunFull, summary: "Not run (batch budget): " + label, failed: true };
+        } else if (this.steers.length && !ahead.has(index)) {
+          skip = TEXTS.notRunSteered;
+          result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (name !== "delegate" && isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
           // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
           // keep (a folder's instructions, given once) still is.
@@ -1280,6 +1283,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             else dependencies.direct(parsed.args.path);
           }
           if (signal.aborted) skip = TEXTS.notRunStopped;
+          else if (this.steers.length && !skip) skip = TEXTS.notRunSteered;
         }
         if (refused && Object.hasOwn(TOOLS, name) && !READ_ONLY.has(name) && !signal.aborted) {
           // As if it had run and failed: what was built on it is skipped (a reviewer found it went ahead). An edit or write

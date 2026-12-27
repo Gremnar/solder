@@ -147,3 +147,150 @@ test("problems settled after a reply's edits are saved and shown, and edits by a
   const second = events.indexOf(events.filter((event) => event.type === "thinking")[1]);
   assert.equal(events.slice(0, second).filter((event) => event.type === "message").length, 5, "your message, the reply, two results, then once more with the problems");
 });
+
+test("steering during a file edit pauses unstarted edits, approvals and lookahead in Tool and Assist while keeping Stop distinct", async () => {
+  const calls = [
+    call("e1", "edit_file", { path: "a.js", old_text: "1", new_text: "2" }),
+    call("e2", "edit_file", { path: "b.js", old_text: "1", new_text: "2" }),
+    call("w1", "write_file", { path: "c.js", content: "hi" }),
+    call("r1", "remove_item", { path: "d.js" }),
+  ];
+  const assistReply = calls.map((c) => "```tool\n" + JSON.stringify({ tool: c.name, ...JSON.parse(c.arguments) }) + "\n```").join("\n");
+  for (const lane of ["tool", "assist"]) {
+    const ran = /** @type {string[]} */ ([]);
+    const approvals = /** @type {string[]} */ ([]);
+    const events = /** @type {any[]} */ ([]);
+    const sent = /** @type {any[]} */ ([]);
+    /** @type {Engine} */
+    let eng;
+    let step = 0;
+    eng = new Engine({
+      settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 0, assistMaxRounds: 10,
+        ...(lane === "assist" ? { assistModels: ["model-a"] } : {}) }),
+      client: { async reply(req) {
+        sent.push(req);
+        step++;
+        if (step === 1) return lane === "assist"
+          ? { content: assistReply, calls: [], finishReason: "stop", usage: { total_tokens: 10 } }
+          : { content: "", calls, finishReason: "tool_calls", usage: { total_tokens: 10 } };
+        return { content: "redirected", calls: [], finishReason: "stop", usage: { total_tokens: 10 } };
+      } },
+      host: {
+        systemPrompt: async () => "SYSTEM",
+        assistContext: async () => ({ workspace: "W" }),
+        save: async () => {},
+        needsApproval: (name) => (name === "remove_item" ? "remove?" : null),
+        settleEdits: async () => [{ path: "a.js", text: "\nNo new problems.", summary: "" }],
+        runTool: async (name, args) => {
+          ran.push(`${name}:${args.path}`);
+          if (args.path === "a.js") eng.steer("Leave b, c and d alone.");
+          return { output: `Edited ${args.path}`, summary: `Edited ${args.path}`, change: { path: args.path, backup: "b-" + args.path } };
+        },
+      },
+      onEvent: (ev) => {
+        events.push(ev);
+        if (ev.type === "approval") { approvals.push(`${ev.name}:${ev.args.path}`); setImmediate(() => eng.decide(ev.id, { decision: "allow" })); }
+      },
+    });
+    const chat = { ...Engine.newChat(), titleSource: /** @type {const} */ ("user"), title: "Steer" };
+    await eng.ask(chat, "update all four");
+    assert.deepEqual(ran, ["edit_file:a.js"], `${lane}: only the started edit ran`);
+    assert.deepEqual(approvals, [], `${lane}: no approval card opened after steer`);
+    const tools = chat.messages.filter((m) => m.role === "tool");
+    assert.equal(tools.length, 4, `${lane}: 1:1 protocol pairing preserved`);
+    assert.equal(tools[0].meta.change.backup, "b-a.js", `${lane}: started Undo record kept`);
+    assert.match(tools[0].content, /No new problems\./, `${lane}: settled diagnostics kept`);
+    assert.equal(tools[1].content, TEXTS.notRunSteered);
+    assert.equal(tools[2].content, TEXTS.notRunSteered);
+    assert.ok(tools[3].content.startsWith(TEXTS.notRunSteered));
+    assert.equal(events.filter((e) => e.type === "steer-sent").length, 1, `${lane}: steer delivered once`);
+    assert.equal(sent.length, 2, `${lane}: model received steer on next step`);
+    const nextPayload = JSON.stringify(sent[1].messages);
+    assert.match(nextPayload, /Leave b, c and d alone\./);
+    if (lane === "assist") {
+      assert.doesNotMatch(nextPayload, /the user sent a new message/, "Assist receives first-person wording");
+      assert.match(nextPayload, /I sent a new message/);
+    }
+  }
+
+  // Already-started lookahead reads complete and keep their results; unstarted reads and trailing edits are skipped.
+  const ranReads = /** @type {string[]} */ ([]);
+  const readCalls = [
+    ...Array.from({ length: 10 }, (_, i) => call(`r${i}`, "read_file", { path: `f${i}.js` })),
+    call("ed", "edit_file", { path: "f0.js", old_text: "1", new_text: "2" }),
+  ];
+  /** @type {Engine} */
+  let engLook;
+  let lookStep = 0;
+  engLook = new Engine({
+    settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 0 }),
+    client: { async reply() {
+      lookStep++;
+      if (lookStep === 1) return { content: "", calls: readCalls, finishReason: "tool_calls", usage: { total_tokens: 10 } };
+      return { content: "done", calls: [], finishReason: "stop", usage: { total_tokens: 10 } };
+    } },
+    host: {
+      systemPrompt: async () => "SYSTEM",
+      save: async () => {},
+      needsApproval: () => null,
+      runTool: async (name, args) => {
+        ranReads.push(`${name}:${args.path}`);
+        if (args.path === "f0.js") {
+          await new Promise((r) => setImmediate(r)); // let initial lookahead start
+          engLook.steer("Stop after current reads");
+        }
+        return { output: `content of ${args.path}`, summary: `Read ${args.path}` };
+      },
+    },
+    onEvent: () => {},
+  });
+  const lookChat = Engine.newChat();
+  await engLook.ask(lookChat, "read 10 then edit");
+  assert.ok(ranReads.includes("read_file:f0.js") && ranReads.includes("read_file:f1.js"), "already-started lookahead reads ran");
+  assert.ok(!ranReads.includes("read_file:f8.js") && !ranReads.includes("read_file:f9.js"), "unstarted reads beyond lookahead were skipped");
+  assert.ok(!ranReads.includes("edit_file:f0.js"), "trailing edit did not run");
+  const lookTools = lookChat.messages.filter((m) => m.role === "tool");
+  assert.equal(lookTools.length, 11);
+  assert.equal(lookTools[1].content, "content of f1.js", "already-started read result preserved");
+  assert.equal(lookTools[8].content, TEXTS.notRunSteered);
+  assert.ok(lookTools[10].content.startsWith(TEXTS.notRunSteered));
+
+  // Contrasting Stop control: halts with notRunStopped, sends no second request, preserves started Undo record.
+  const stopRan = /** @type {string[]} */ ([]);
+  const stopEvents = /** @type {any[]} */ ([]);
+  let stopReqs = 0;
+  /** @type {Engine} */
+  let engStop;
+  engStop = new Engine({
+    settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 0 }),
+    client: { async reply() {
+      stopReqs++;
+      return { content: "", calls, finishReason: "tool_calls", usage: { total_tokens: 10 } };
+    } },
+    host: {
+      systemPrompt: async () => "SYSTEM",
+      save: async () => {},
+      needsApproval: (name) => (name === "remove_item" ? "remove?" : null),
+      runTool: async (name, args) => {
+        stopRan.push(`${name}:${args.path}`);
+        if (args.path === "a.js") {
+          engStop.steer("queued before stop");
+          engStop.stop();
+        }
+        return { output: `Edited ${args.path}`, summary: `Edited ${args.path}`, change: { path: args.path, backup: "b-stop" } };
+      },
+    },
+    onEvent: (ev) => stopEvents.push(ev),
+  });
+  const stopChat = Engine.newChat();
+  await engStop.ask(stopChat, "update all four");
+  assert.deepEqual(stopRan, ["edit_file:a.js"]);
+  assert.equal(stopReqs, 1, "Stop does not send another request");
+  const stopTools = stopChat.messages.filter((m) => m.role === "tool");
+  assert.equal(stopTools.length, 4);
+  assert.equal(stopTools[0].meta.change.backup, "b-stop");
+  assert.equal(stopTools[1].content, TEXTS.notRunStopped);
+  assert.equal(stopTools[3].content, TEXTS.notRunStopped);
+  assert.ok(stopEvents.some((e) => e.type === "stopped"));
+  assert.ok(stopEvents.some((e) => e.type === "steer-unsent" && e.send === false));
+});
