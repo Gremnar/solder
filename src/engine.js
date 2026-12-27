@@ -709,6 +709,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         offeredRun = tools.some(tool => tool.function.name === "run");
         offeredWorkers = tools.some(tool => tool.function.name === "delegate");
         offeredWrites = tools.some(tool => tool.function.name === "edit_file");
+        const offeredChanges = tools.some(tool => tool.function.name === "changes");
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
         // Compaction can release the receipt identifying a worker.
@@ -740,7 +741,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, this._lastSentMemoryTools || "");
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, this._lastSentMemoryTools || "", offeredChanges);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
@@ -1861,7 +1862,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     const epoch = chat.compaction ? chat.compaction.through : 0;
     const p = c.cachePrefix;
-    if (!canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate)) {
+    if (!canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate, liveHasGit)) {
       c.cachePrefix = { epoch, workerRules: WORKER_RULES, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, system: liveSystem, liveHash: hashText(liveSystem), compactAt: ec.compactAt };
       return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), changed: true };
     }
@@ -1886,9 +1887,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * recording `chat.usage.cacheDrops` and emitting `cache-drop` with elapsed idle time for diagnostics.
    * When the outgoing `memory_*` tool list changed between replies, attribute it separately instead of flagging an
    * unexplained cache drop.
-   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run] @param {string} [memoryTools]
+   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run] @param {string} [memoryTools] @param {boolean} [changes]
    */
-  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, memoryTools = "") {
+  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, memoryTools = "", changes = true) {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -1897,6 +1898,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const u = /** @type {any} */ (chat.usage);
     const prev = u.lastReply;
     if (prev && prev.epoch === epoch && prev.model === model && prev.workers === workers && !!prev.tests === tests && !!prev.run === run
+      && (prev.changes === undefined || !!prev.changes === changes)
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
       && prompt >= prev.prompt * 0.9 && cached < prev.cached * 0.6) {
       const idleMs = Math.max(0, nowMs - (prev.at || nowMs));
@@ -1910,7 +1912,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
       }
     }
-    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, memoryTools };
+    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, memoryTools, changes };
   }
 
   /**
@@ -2733,7 +2735,7 @@ function offersDelegation(chat, settings) {
   const meta = chat?.messages?.length ? chat.messages[taskStart(chat)]?.meta : null;
   const prefix = /** @type {any} */ (chat)?.cachePrefix;
   return !!meta?.workersClosed && !meta.direct && !meta.hideWorkers && allowsDelegation(undefined, settings)
-    && canReusePrefix(chat, prefix, !!settings?.readOnly, settings?.hasDocs !== false, true)
+    && canReusePrefix(chat, prefix, !!settings?.readOnly, settings?.hasDocs !== false, true, settings?.hasGit !== false)
     && epochCacheSettings(chat, settings).cacheDiscount === "on";
 }
 
@@ -3171,11 +3173,14 @@ function epochCacheSettings(chat, settings) {
 
 /** The preview also decides whether a request can skip rebuilding the live system.
  * Keep it in sync with the request path when a saved prefix becomes invalid.
- * @param {Chat} chat @param {any} p @param {boolean} readOnly @param {boolean} hasDocs @param {boolean} allowDelegate */
-function canReusePrefix(chat, p, readOnly, hasDocs, allowDelegate) {
+ * Mirror SIM-023's `hasDocs` rule for `hasGit`: gaining Git (`false → true`) refreshes immediately so `changes` is
+ * offered, while losing Git (`true → false`) keeps the warm prefix intact (avoiding KV cache busts on folder switches
+ * or transient share probes; `changes` safely refuses in non-Git folders).
+ * @param {Chat} chat @param {any} p @param {boolean} readOnly @param {boolean} hasDocs @param {boolean} allowDelegate @param {boolean} [hasGit] */
+function canReusePrefix(chat, p, readOnly, hasDocs, allowDelegate, hasGit = false) {
   return !!p && typeof p.system === "string"
     && p.epoch === (chat.compaction ? chat.compaction.through : 0) && chat.messages.length > p.epoch
-    && p.readOnly === readOnly && !(hasDocs && !p.hasDocs)
+    && p.readOnly === readOnly && !(hasDocs && !p.hasDocs) && !(hasGit && p.hasGit === false)
     && !!p.allowDelegate === allowDelegate && (!allowDelegate || p.workerRules === WORKER_RULES);
 }
 
@@ -3249,7 +3254,7 @@ function basePrefix(chat, liveSystem, settings) {
   const liveAllowDelegate = offersDelegation(chat, settings);
   const p = /** @type {any} */ (chat).cachePrefix;
   if (epochCacheSettings(chat, settings).cacheDiscount === "on"
-    && canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate)) {
+    && canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate, liveHasGit)) {
     return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, liveAllowDelegate), pinned: true };
   }
   return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), pinned: false };

@@ -294,3 +294,75 @@ test("steering during a file edit pauses unstarted edits, approvals and lookahea
   assert.ok(stopEvents.some((e) => e.type === "stopped"));
   assert.ok(stopEvents.some((e) => e.type === "steer-unsent" && e.send === false));
 });
+
+test("#15/#23: cached prefix refreshes when switching non-Git -> Git pin without mid-turn lookups, and keeps warm prefix on Git -> non-Git", async () => {
+  const { pinnedPrefixOf } = require("../src/engine.js");
+  const { systemPrompt } = require("../src/prompt.js");
+  let hasGit = false;
+  let folder = "C:\\work\\plain";
+  let systemCalls = 0;
+  const requests = /** @type {{tools: string[], sys: string}[]} */ ([]);
+  const dropEvents = /** @type {any[]} */ ([]);
+  let script = /** @type {{calls?: any[], content?: string, cached: number}[]} */ ([]);
+  const eng = new Engine({
+    settings: () => ({ model: "model-a", compactAt: 225_000, maxRounds: 0, cacheDiscount: "on", hasGit }),
+    host: {
+      systemPrompt: async () => { systemCalls++; return systemPrompt({ workspace: folder }); },
+      save: async () => {},
+      needsApproval: () => null,
+      runTool: async () => ({ output: "ok", summary: "ok" }),
+    },
+    client: {
+      async reply(req) {
+        const next = script.shift() || { content: "ok", cached: 45_000 };
+        requests.push({
+          tools: (req.tools || []).map((/** @type {any} */ t) => t.function.name),
+          sys: req.messages[0]?.content || "",
+        });
+        return {
+          content: next.content ?? "",
+          calls: next.calls || [],
+          finishReason: next.calls?.length ? "tool_calls" : "stop",
+          usage: { prompt_tokens: 50_000, completion_tokens: 10, total_tokens: 50_010, prompt_tokens_details: { cached_tokens: next.cached } },
+        };
+      },
+    },
+    onEvent: (e) => { if (e.type === "cache-drop") dropEvents.push(e); },
+  });
+  const chat = { ...Engine.newChat(), titleSource: /** @type {const} */ ("user"), title: "GitPin" };
+
+  // 1. Non-Git pin (2 steps): changes omitted, systemPrompt called once (zero mid-turn re-fetches).
+  script = [{ calls: [call("r1", "read_file", { path: "a.txt" })], cached: 45_000 }, { content: "done 1", cached: 45_000 }];
+  await eng.ask(chat, "check plain folder");
+  assert.equal(systemCalls, 1, "mid-turn step reuses pinned prefix with zero extra systemPrompt calls");
+  assert.ok(!requests[0].tools.includes("changes"));
+  assert.ok(!requests[1].tools.includes("changes"));
+
+  // 2. Switch pin to a Git folder (false -> true): refreshes prefix once so changes becomes available, no false cache-drop.
+  hasGit = true;
+  folder = "C:\\work\\repo";
+  assert.equal(pinnedPrefixOf(chat, "", { model: "model-a", cacheDiscount: "on", hasGit: true }).pinned, false);
+  script = [{ calls: [call("r2", "read_file", { path: "b.txt" })], cached: 0 }, { content: "done 2", cached: 45_000 }];
+  await eng.ask(chat, "check git folder");
+  assert.equal(systemCalls, 2, "one refresh on non-Git -> Git, zero mid-turn lookups");
+  assert.ok(requests[2].tools.includes("changes"), "changes tool exposed immediately after non-Git -> Git switch");
+  assert.ok(requests[3].tools.includes("changes"));
+  assert.equal(dropEvents.length, 0, "intentional non-Git -> Git tool refresh is not reported as an unexplained cache drop");
+
+  // 3. Reverse switch Git -> non-Git (true -> false): keeps warm prefix intact per SIM-023 (mirroring hasDocs), zero mid-turn lookups.
+  hasGit = false;
+  folder = "C:\\work\\plain";
+  assert.equal(pinnedPrefixOf(chat, "", { model: "model-a", cacheDiscount: "on", hasGit: false }).pinned, true);
+  script = [{ calls: [call("r3", "read_file", { path: "c.txt" })], cached: 45_000 }, { content: "done 3", cached: 45_000 }];
+  await eng.ask(chat, "back to plain folder");
+  assert.equal(systemCalls, 3, "only the turn-start delta check ran, zero mid-turn lookups");
+  assert.equal(requests[4].sys, requests[2].sys, "warm message [0] stays pinned on Git -> non-Git");
+  assert.ok(requests[4].tools.includes("changes"), "warm prefix preserved until compaction");
+
+  // 4. After compaction, new epoch snapshots fresh hasGit: false.
+  script = [{ content: "Summary.", cached: 45_000 }];
+  await eng.compactNow(chat);
+  script = [{ content: "after compact", cached: 0 }];
+  await eng.ask(chat, "post-compact plain");
+  assert.ok(!requests.at(-1)?.tools.includes("changes"), "new epoch after compaction drops stale changes tool");
+});
