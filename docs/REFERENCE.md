@@ -7,6 +7,7 @@ Concise reference for Solder's features, tools, preview rules, workflows, and co
 - **Execution.** Files, search, Git and diagnostics use dedicated tools. Project commands need no setup in eligible chats and ask before each new command. The Node.js test runner is optional. When a command cannot run, offer a manual command and mark the check unrun.
 - **Network access.** Solder contacts only the configured OpenAI-compatible gateway. Approved programs run under your account and can make their own network requests.
 - **Undoable edits:** Every `edit_file`, `write_file`, `move_item`, and `remove_item` keeps a backup behind **Review** (VS Code diff) and **Undo** (per step or per turn).
+- **Recycle Bin unavailable.** If Undo cannot recycle a new file or copy, retry or cancel and try again later. For an item Solder can verify, you can also choose **Delete permanently** for that item alone. Undo all keeps completed steps when you stop.
 
 ## Live Preview & Integrated Browser
 
@@ -73,7 +74,7 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 
 ### Project commands
 
-Solder runs approved workspace commands in the chat's working folder (or a subdirectory inside the workspace). Approve only commands and code you trust.
+Solder runs approved workspace commands in the chat's working folder or a subfolder. With no working folder selected, commands default to the main folder and can request a full path in another open folder. The approval card shows the launch folder. Approve only commands and code you trust.
 
 - **Shell & environment.** On Windows, Solder runs commands via PowerShell (preferring `pwsh.exe` on `PATH`, falling back to `powershell.exe`) with UTF-8 output and accurate exit-code propagation for both native executables and PowerShell cmdlets/errors. Your real environment variables (`PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `VIRTUAL_ENV`, etc.) are preserved, and `.cmd`/`.bat` shims, pipelines, redirects, globs, and chained commands all work.
 - **Permissions.** Every `run` command can be remembered per chat by normalized `(command, resolved cwd)` until window reload, policy/trust/mode change, or **Forget**. Declining a card declines only that command and passes your optional reason back to the model; remaining calls in the same reply are skipped cleanly.

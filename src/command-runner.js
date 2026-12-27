@@ -393,7 +393,7 @@ function powerShellScript(command) {
  * @param {{cwd:string, workspaceRoot?:string, binding?:string, env?:NodeJS.ProcessEnv}} context
  * @param {any} args
  * @param {(code:"invalid"|"folder"|"other", detail?:string)=>void} [reportProblem]
- * @returns {{program:string, argv:string[], cwd:string, realRoot:string, realCwd:string, command:string, explanation:string, key:string, stamp:string, repeatable:true,
+ * @returns {{program:string, argv:string[], cwd:string, launchCwd:string, realRoot:string, realCwd:string, command:string, explanation:string, key:string, stamp:string, repeatable:true,
  *   timeoutMs:number, timeoutSeconds:number, env:NodeJS.ProcessEnv} | null}
  */
 function commandPlan({ cwd: root, workspaceRoot = "", binding = "", env = process.env }, args, reportProblem) {
@@ -422,6 +422,7 @@ function commandPlan({ cwd: root, workspaceRoot = "", binding = "", env = proces
     program,
     argv,
     cwd: runDir,
+    launchCwd: resolved.launchCwd,
     realRoot,
     realCwd,
     command,

@@ -446,6 +446,34 @@ test("validGitRef rejects flags and range syntax; formatBlame caches commit meta
   assert.ok(validScratchRoot(path.join(os.tmpdir(), "solder-scratch-ok")));
 });
 
+test("changes names the sole Git folder, asks when ambiguous and respects a working folder", async () => {
+  const { top, tools, done } = workspace("git-roots");
+  const main = path.join(top, "main"), other = path.join(top, "other");
+  try {
+    for (const root of [main, other]) fs.mkdirSync(root);
+    tools.roots = () => [main, other];
+    tools.gitPath = () => "git.exe";
+    const init = (/** @type {string} */ root) => runGit(tools.gitPath(), root, ["init", "-q"]);
+    await init(other);
+    fs.writeFileSync(path.join(other, "only.txt"), "text");
+    const changes = (args = {}) => tools.run("changes", args, { signal: AbortSignal.timeout(10000) });
+    assert.ok(tools.hasGit());
+    const sole = await changes();
+    assert.equal(sole.observed?.path, other, sole.output);
+    assert.ok(sole.output.includes(other) && sole.output.includes("only.txt"));
+    tools.useFolder(main);
+    assert.equal(tools.hasGit(), false);
+    assert.ok((await changes()).failed);
+    tools.useFolder("");
+    await init(main);
+    const both = await changes();
+    assert.ok(both.failed && both.output.includes(main) && both.output.includes(other));
+    assert.match((await changes({ path: other })).output, /only.txt/);
+    tools.useFolder(other);
+    assert.match((await changes()).output, /only.txt/);
+  } finally { done(); }
+});
+
 test("changes supports base branch diff, commit log, and line-range blame (and rejects invalid refs)", async () => {
   const { top, tools } = workspace("git-ext");
   const gitBin = process.platform === "win32" ? "git.exe" : "git";
@@ -1580,14 +1608,14 @@ test("the JavaScript search and find_files skip files reached through a link tha
     fs.symlinkSync(outside, path.join(top, "linked"), "junction");
     // VS Code's file search follows links. A file link is a directory entry Windows won't let a test make: stood in for.
     api.findFiles = async () => ["mine.txt", "alias.txt", "linked/secret.txt"].map((name) => ({ fsPath: path.join(top, name), scheme: "file" }));
-    const readdir = fs.readdirSync, real = fs.realpathSync.native;
-    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
-      const list = readdir(dir, options);
+    const readdir = fs.promises.readdir, real = fs.promises.realpath;
+    t.mock.method(fs.promises, "readdir", async (/** @type {string} */ dir, /** @type {any} */ options) => {
+      const list = await readdir(dir, options);
       return options?.withFileTypes && dir === top
         ? list.map((/** @type {any} */ entry) => entry.name === "alias.txt" ? Object.assign(Object.create(entry), { isSymbolicLink: () => true, isFile: () => false }) : entry)
         : list;
     });
-    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
+    t.mock.method(fs.promises, "realpath", async (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
     /** @type {any} */ (tools)._rg = null;
     const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
     assert.match(result.output, /needle inside/);
@@ -1608,12 +1636,12 @@ test("the JavaScript search checks every file's real path in a folder it can't l
     fs.writeFileSync(path.join(top, "alias.txt"), "needle alias\n");
     api.findFiles = async () => ["mine.txt", "alias.txt"].map((name) => ({ fsPath: path.join(top, name), scheme: "file" }));
     // A folder whose entries can't be listed (it can still be passed through): which of them are links is unknown.
-    const readdir = fs.readdirSync, real = fs.realpathSync.native;
-    t.mock.method(fs, "readdirSync", (/** @type {string} */ dir, /** @type {any} */ options) => {
+    const readdir = fs.promises.readdir, real = fs.promises.realpath;
+    t.mock.method(fs.promises, "readdir", async (/** @type {string} */ dir, /** @type {any} */ options) => {
       if (options?.withFileTypes && dir === top) throw Object.assign(new Error("denied"), { code: "EACCES" });
       return readdir(dir, options);
     });
-    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
+    t.mock.method(fs.promises, "realpath", async (/** @type {string} */ p) => p === path.join(top, "alias.txt") ? path.join(outside, "secret.txt") : real(p));
     /** @type {any} */ (tools)._rg = null;
     const result = await tools.run("search", { query: "needle" }, { chat, signal: AbortSignal.timeout(15_000) });
     assert.match(result.output, /needle inside/);
@@ -1826,6 +1854,81 @@ test("move refuses a destination junction redirected while preparing the parent"
     assert.deepEqual(fs.readdirSync(other), []);
     assert.equal(fs.readFileSync(path.join(top, "x"), "utf8"), "original");
   } finally { api.createDirectory = createDirectory; done(); }
+});
+
+test("Undo retries Trash or deletes only the confirmed copy after rechecking under the lock", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  for (const mode of ["retry", "permanent", "changed", "dirty", "failed"]) {
+    const { top, tools, done } = workspace("trash");
+    const window = vscodeStub.window, api = /** @type {any} */ (vscodeStub.workspace.fs);
+    const original = { ...api };
+    try {
+      fs.writeFileSync(path.join(top, "one"), "original");
+      api.copy = async (/** @type {any} */ from, /** @type {any} */ to) => fs.copyFileSync(from.fsPath, to.fsPath);
+      const { change } = await tools.moveItem({ from: "one", to: "two", copy: true }, chat);
+      const meta = { change, undone: false };
+      const pathLock = new PathLock();
+      const panel = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock, chat: { id: "c1", messages: [{ role: "tool", tool_call_id: "t", meta }] },
+        isChatBusy: () => false, preview: { onFileChanged: async () => {} }, store: { save: async () => {} }, post() {},
+      });
+      const calls = /** @type {boolean[]} */ ([]);
+      api.delete = async (/** @type {any} */ uri, /** @type {any} */ options) => {
+        calls.push(options.useTrash);
+        if (calls.length === 1 || mode === "failed") throw new Error("busy");
+        await original.delete(uri, options);
+      };
+      vscodeStub.window = { showWarningMessage: async (_msg, options, ...buttons) => {
+        assert.ok(options.modal && options.detail.includes(change.path) && buttons.includes("Delete permanently"));
+        if (mode === "changed") {
+          void pathLock.withPaths([change.path], async () => {
+            await new Promise(resolve => setImmediate(resolve));
+            fs.writeFileSync(change.path, "updated");
+          });
+        }
+        if (mode === "dirty") openDoc(change.path).isDirty = true;
+        return mode === "retry" || mode === "failed" ? "Retry Recycle Bin" : "Delete permanently";
+      } };
+      if (mode === "changed" || mode === "dirty" || mode === "failed") {
+        await assert.rejects(panel.undo("t"), /changed while waiting|busy/);
+        assert.ok(!meta.undone && fs.existsSync(change.path));
+        assert.deepEqual(calls, mode === "failed" ? [true, true] : [true]);
+      } else {
+        await panel.undo("t");
+        assert.ok(meta.undone && !fs.existsSync(change.path));
+        assert.deepEqual(calls, [true, mode === "retry"]);
+      }
+    } finally { vscodeStub.window = window; delete api.copy; Object.assign(api, original); done(); }
+  }
+});
+
+test("cancelling a Recycle Bin failure saves earlier Undo all progress and leaves the rest actionable", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("undo-stop");
+  const window = vscodeStub.window, api = vscodeStub.workspace.fs, remove = api.delete;
+  try {
+    const items = [];
+    for (const name of ["one.txt", "two.txt", "three.txt"]) {
+      const { change } = await tools.writeFile({ path: name, content: name }, chat);
+      items.push({ role: "tool", tool_call_id: name, meta: { change, undone: false } });
+    }
+    const source = { id: "c1", messages: items, notes: [] };
+    let saved = "";
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock(), chat: source,
+      isChatBusy: () => false, preview: { onFileChanged: async () => {} }, store: { save: async () => { saved = JSON.stringify(source); } }, post() {} });
+    api.delete = async (uri, options) => {
+      assert.equal(options.useTrash, true);
+      if (uri.fsPath === path.join(top, "two.txt")) throw new Error("busy");
+      await remove(uri, options);
+    };
+    vscodeStub.window = { showWarningMessage: async (msg) => msg.includes("Undo all") ? "Undo all" : undefined };
+    await panel.undoEntries(source, items.flatMap(item => panel.messageChanges(item)), "this task");
+    assert.deepEqual(JSON.parse(saved).messages.map((/** @type {any} */ m) => m.meta.undone), [true, false, false]);
+    assert.equal(source.notes.length, 1);
+    assert.deepEqual(items.map(m => fs.existsSync(m.meta.change.path)), [false, true, true]);
+  } finally { vscodeStub.window = window; api.delete = remove; done(); }
 });
 
 test("forced move Undo only trashes the exact collision confirmed in the panel", async () => {

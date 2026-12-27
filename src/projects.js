@@ -145,6 +145,25 @@ function readProject(folder, ruleNames = ["AGENTS.md"]) {
   const full = path.resolve(folder);
   const name = readName(full);
   if (name === null) return null;
+  const rules = projectRules(full, ruleNames);
+  const skillsAt = skillsFolder(full);
+  let skills = [];
+  // Only a skills folder that's really the project's: a junction or link there to somewhere else lists nothing.
+  try { if (ownSkillsFolder(full) && fs.statSync(skillsAt).isDirectory()) skills = listSkills([skillsAt]); } catch { /* none yet */ }
+  return { path: full, name, rules, skills, skillsFolder: skillsAt };
+}
+
+/** Prompt construction lists skills via its scoped tools. Read only the
+ * metadata and rules it needs, once per check, including skill switches.
+ * @param {string} folder @param {string[]} names */
+function projectPrompt(folder, names) {
+  const full = path.resolve(folder);
+  const data = readData(full);
+  return data && { path: full, switches: switchesFrom(data.skills), rules: projectRules(full, names) };
+}
+
+/** @param {string} full @param {string[]} ruleNames */
+function projectRules(full, ruleNames) {
   const rules = [];
   for (const rule of ruleNames) {
     if (!/^[^\\/:]+$/.test(rule) || rule === "." || rule === "..") continue;
@@ -155,11 +174,7 @@ function readProject(folder, ruleNames = ["AGENTS.md"]) {
       if (text.trim()) rules.push({ name: rule, text: text.slice(0, MAX_RULES_CHARS), cut: text.length > MAX_RULES_CHARS });
     } catch { /* unreadable: left out */ }
   }
-  const skillsAt = skillsFolder(full);
-  let skills = [];
-  // Only a skills folder that's really the project's: a junction or link there to somewhere else lists nothing.
-  try { if (ownSkillsFolder(full) && fs.statSync(skillsAt).isDirectory()) skills = listSkills([skillsAt]); } catch { /* none yet */ }
-  return { path: full, name, rules, skills, skillsFolder: skillsAt };
+  return rules;
 }
 
 /**
@@ -545,4 +560,4 @@ function switchesFrom(value) {
 }
 
 module.exports = { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel: readName, projectLabelAsync: readNameAsync, readProject, createProject, renameProject, nearestProject, isProject, nameProblem, projectKey, skillsFolder,
-  ownSkillsFolder, DIR, MAX_NAME_CHARS };
+  projectPrompt, ownSkillsFolder, DIR, MAX_NAME_CHARS };

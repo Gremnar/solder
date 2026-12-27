@@ -36,12 +36,12 @@ const { KnowledgeError } = require("./knowledge.js");
 const { KnowledgeSend } = require("./knowledge-send.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
-const { WorkspaceTools, plainNames, ownFile, validGitRef, realPath, within } = require("./tools.js");
+const { WorkspaceTools, TrashFailed, plainNames, ownFile, validGitRef, realPath, within } = require("./tools.js");
 const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
 const { MAX_SKILLS, offered, offNames, switchedOn } = require("./skills.js");
-const { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
+const { ProjectList, projectPrompt, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
 const { documentText, isOffice, decodeText, withoutSignatures, meaningFloor } = require("./docs.js");
 const os = require("node:os");
 /** The pets' names (the panel's own script, media/pet.js, has the pets), and where your choice of one is kept. */
@@ -339,6 +339,29 @@ const POLICY_MS = 30 * 60_000;
 /** The least time a failed automatic summary's notice stays up before thinking or the reply's words replace it. */
 const COMPACT_NOTICE_MS = 5_000;
 const COMPACT_FAILED_STATUS = "Couldn't summarise the older part of this chat; sending it as it is.";
+
+/** Release the lock for the decision. Only the failed item gets this
+ * choice, even in Undo all. Reacquire and check the original stamp.
+ * @param {SolderPanel} panel @param {any} chat @param {any} change @param {string[]} locks
+ * @param {()=>boolean} current @param {()=>Promise<boolean>} apply */
+async function undoLocked(panel, chat, change, locks, current, apply) {
+  try { return await panel.pathLock.withPaths(locks, apply); }
+  catch (error) {
+    if (!(error instanceof TrashFailed) || !current()) throw error;
+    const buttons = ["Retry Recycle Bin"];
+    if (error.identity) buttons.push("Delete permanently");
+    const detail = change.path + "\n\nThe item may be in use or this drive may not support the Recycle Bin. Retry now or cancel and try Undo later."
+      + (error.identity ? " Permanent deletion bypasses the Recycle Bin and cannot be undone." : "");
+    const pick = await vscode.window.showWarningMessage("Could not move " + change.shown + " to the Recycle Bin.",
+      { modal: true, detail }, ...buttons);
+    if (!pick || !buttons.includes(pick)) return false;
+    return panel.pathLock.withPaths(panel.tools.undoLocks(change), async () => {
+      if (!current() || panel.isChatBusy(chat.id)) return false;
+      await panel.tools.undo(change, { force: error.force, confirmed: error.confirmed, retry: error, permanent: pick === "Delete permanently" });
+      return true;
+    });
+  }
+}
 
 class SolderPanel {
   /** @param {vscode.ExtensionContext} context */
@@ -823,10 +846,15 @@ class SolderPanel {
 
   /** Build an isolated `Engine` instance bound to `run`'s scoped host and event handler. @param {any} run */
   createEngine(run) {
+    const panel = this;
     return new Engine({
       client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
       host: this.host(run),
-      settings: () => ({ ...this.settings(), testRunner: !!this.testsOffered(run), runEnabled: this.commandsOffered(run) }),
+      // Most settings reads concern model or turn state. Only probe the
+      // working folder and runtime when an execution offer is requested.
+      settings: () => ({ ...this.settings(run?.tools),
+        get testRunner() { return !!panel.testsOffered(run); },
+        get runEnabled() { return panel.commandsOffered(run); } }),
       onEvent: (event) => this.onEvent(event, run),
       compactHolds: this.compactHolds,
     });
@@ -912,7 +940,7 @@ class SolderPanel {
         || !allowsWorkerHistory(parent, s, display) || !model || (s.modelAllowed && !s.modelAllowed(model))
         || laneOf(model, s) !== "tool" || run.note || run.visual) return "";
       if (!workerRoutes.has(this._client)) workerRoutes.set(this._client, crypto.randomUUID());
-      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] });
+      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, location);
       return crypto.createHash("sha256").update(JSON.stringify([
         parent.id, model, workerRoutes.get(this._client), solderSettings().get("endpoint", ""),
         location.binding, location.base, location.project, location.home, tools.scratchDir, context,
@@ -990,7 +1018,7 @@ class SolderPanel {
             imageUrl: () => "",
           },
           settings: () => ({
-            ...this.settings(),
+            ...this.settings(baseTools),
             readOnly: mode === "read" || readOnly(),
             allowDelegate: false,
             isSubagent: true,
@@ -1212,7 +1240,12 @@ class SolderPanel {
   prepareCommand(run, chat, args, reportProblem) {
     const tools = run?.tools;
     const resolveRoot = () => {
-      const rawRoot = tools?.base();
+      const cwd = typeof args?.cwd === "string" ? args.cwd.trim() : "";
+      // Only an absolute path can opt out of the main root. Select from
+      // this turn's original roots, without probing an unrecognized path.
+      const pinned = tools?.location?.folder ?? tools?.folder;
+      const selected = !pinned && path.isAbsolute(cwd) ? tools?.rootOf(cwd) : "";
+      const rawRoot = selected || tools?.base();
       const workspaceRoot = rawRoot ? tools.rootOf(rawRoot) : "";
       if (!rawRoot || !workspaceRoot) return null;
       const root = path.isAbsolute(rawRoot) ? path.resolve(rawRoot) : path.resolve(workspaceRoot, rawRoot);
@@ -1240,8 +1273,10 @@ class SolderPanel {
     const notRun = () => ({ failed: true, summary: "Command not run", output: RUN.changed });
     const expectedRoot = plan.realRoot || realPath(root);
     const expectedCwd = plan.realCwd || realPath(plan.cwd);
-    const held = [...new Set([plan.cwd, expectedCwd])];
-    return { command: plan.command, cwd: plan.cwd, ...(plan.explanation ? { explanation: plan.explanation } : {}), allowed, repeatable: true,
+    // An internal junction may have a different launch path. Show the
+    // exact folder PowerShell receives and keep all spellings locked.
+    const held = [...new Set([plan.cwd, plan.launchCwd, expectedCwd])];
+    return { command: plan.command, cwd: plan.launchCwd, ...(plan.explanation ? { explanation: plan.explanation } : {}), allowed, repeatable: true,
       execute: (remember, signal, current, delivery) => {
         const confirmed = !allowed && delivery?.approved === true && this.chat?.id === run.id;
         const grantVersion = run.commandGrantVersion;
@@ -1257,7 +1292,8 @@ class SolderPanel {
           const rechecked = live
             ? commandRunner.resolveWorkspaceCwd(live.root, typeof args.cwd === "string" ? args.cwd : "", { workspaceRoot: live.workspaceRoot })
             : null;
-          if (!rechecked || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
+          if (!rechecked || path.relative(rechecked.cwd, plan.cwd) || path.relative(rechecked.launchCwd, plan.launchCwd)
+            || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
             return notRun();
           }
           const stop = new AbortController();
@@ -1446,18 +1482,20 @@ class SolderPanel {
   }
 
   /** What the model is told about the workspace, for either lane: folders, instruction files, rules, docs, skills. */
-  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false) {
+  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false, /** @type {any} */ checkedLocation = undefined) {
     const child = this.childRuns.get(chat.id);
     const active = this.runs.get(chat.id)?.tools || child?.tools;
     const location = active?.location || child?.location;
     // The displayed chat can change while a worker is running in a different project.
     const tools = active || this.tools;
-    if (location && !location.current()) throw new Error(TEXTS.targetChanged);
+    if (location && location !== checkedLocation && !location.current()) throw new Error(TEXTS.targetChanged);
     const instructions = this.instructions();
     // The chat's project: its rules go with the workspace's (when its folder isn't a workspace folder itself, whose
     // rules are there already), named by where they are. Its skills come with the tools' own list (useChat).
-    const project = this.projectOf(location || chat);
-    if (project && !this.tools.roots().some((root) => projectKey(root) === projectKey(project.path))) {
+    const folder = String((location || chat)?.project || "");
+    const atRoot = folder && this.tools.roots().some(root => projectKey(root) === projectKey(folder));
+    const project = folder && this.projects.has(folder) ? projectPrompt(folder, atRoot ? [] : this.ruleNames()) : null;
+    if (project && !atRoot) {
       const root = this.tools.rootOf(project.path);
       for (const rule of project.rules) {
         const file = path.join(project.path, rule.name);
@@ -1472,7 +1510,7 @@ class SolderPanel {
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
     if (instructionsOnly) return context;
     return { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings()),
-      skills: this.skillsOffered(project ? project.path : "", tools).map(({ name, path: file, when }) => ({ name, path: file, when })),
+      skills: this.skillsOffered(project ? project.path : "", tools, project?.switches).map(({ name, path: file, when }) => ({ name, path: file, when })),
       skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: tools.hasGit(),
       scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
   }
@@ -2345,11 +2383,12 @@ class SolderPanel {
    * organization's skills are always on.
    * @param {string} [project] the folder of the project the chat is in ("" for none)
    * @param {import("./skills.js").Skill[]} [list] the skills (the ones the tools would offer now, otherwise)
+   * @param {Record<string, boolean>} [switches] from this prompt's project metadata
    */
-  skillSwitches(project = "", list = this.tools.skills()) {
+  skillSwitches(project = "", list = this.tools.skills(), switches) {
     const org = this.tools.skillsFolders(policy.orgSkills()).map((folder) => folder.toLowerCase());
     const off = offNames(solderSettings().get("skillsOff", []));
-    const own = project && this.projects.has(project) ? projectSwitches(project) : {};
+    const own = project && this.projects.has(project) ? switches ?? projectSwitches(project) : {};
     return list.map((skill) => {
       const isOrg = org.includes(path.dirname(skill.path).toLowerCase());
       const everywhere = isOrg || switchedOn(skill.name, off);
@@ -2358,8 +2397,8 @@ class SolderPanel {
   }
 
   /** The skills the model is told about: those that say when to use them and are switched on, up to MAX_SKILLS. @param {string} [project] */
-  skillsOffered(project = "", tools = this.tools) {
-    return this.skillSwitches(project, tools.skills()).filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map((item) => item.skill);
+  skillsOffered(project = "", tools = this.tools, /** @type {Record<string, boolean> | undefined} */ switches = undefined) {
+    return this.skillSwitches(project, tools.skills(), switches).filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map((item) => item.skill);
   }
 
   /**
@@ -3231,7 +3270,7 @@ class SolderPanel {
     return "";
   }
 
-  settings() {
+  settings(tools = this.tools) {
     const config = solderSettings();
     const lanes = { toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String) };
     const promptCaching = promptCachingOf(config.get("promptCaching", "auto"));
@@ -3248,7 +3287,7 @@ class SolderPanel {
       toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String), assistSessionBlock: String(config.get("assistSessionBlock", "") || ""),
       modelAllowed: modelAllowed(), readOnly: readOnly(), automaticMemory: automaticMemory(),
       // search's docs argument goes with the tools only when there are docs folders to search; changes only in a git repo.
-      hasDocs: this.tools.docsFolders().length > 0, hasGit: this.tools.hasGit(),
+      hasDocs: this.tools.docsFolders().length > 0, hasGit: tools.hasGit(),
       // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
       assistTwinOf: (/** @type {string} */ model) => laneOf(model, lanes) === "tool" ? this.laneTarget(model, "assist", lanes) : "",
       promptCaching, cacheDiscount };
@@ -4979,11 +5018,8 @@ class SolderPanel {
   turnContextPrefix(chat) {
     const parts = [];
     for (const note of chat.notes || []) parts.push(note);
-    if (chat.folder) {
-      // Where you are, not something to read: the model reads only what the request is about.
-      const resolved = this.folderOf(chat);
-      parts.push(CONTEXT.workingIn(path.isAbsolute(resolved) ? resolved : chat.folder));
-    }
+    const working = (chat.folder || chat.project) && this.folderOf(chat);
+    if (working) parts.push(CONTEXT.workingIn(working));
     const scratch = this.scratchNoteFor(chat);
     if (scratch) parts.push(CONTEXT.scratch(scratch));
     return { parts, scratch };
@@ -5531,7 +5567,7 @@ class SolderPanel {
       force = true;
     }
     const locks = this.tools.undoLocks(change);
-    const applied = await this.pathLock.withPaths(locks, async () => {
+    const applied = await undoLocked(this, chat, change, locks, current, async () => {
       if (!current()) return false;
       await this.tools.undo(change, { force, confirmed });
       return true;
@@ -5623,7 +5659,7 @@ class SolderPanel {
       const locks = this.tools.undoLocks(change);
       const touched = locks.some((p) => unwound.has(path.resolve(p).toLowerCase()));
       try {
-        const applied = await this.pathLock.withPaths(locks, async () => {
+        const applied = await undoLocked(this, chat, change, locks, current, async () => {
           // Once this batch has started, finish recording its changes on the source chat.
           if (!done && !current()) return false;
           // A later move or create may just have restored this path. In that
@@ -5635,7 +5671,11 @@ class SolderPanel {
           await this.tools.undo(change, { force: confirmed !== undefined, confirmed });
           return true;
         });
-        if (applied === false) return;
+        if (applied === false) {
+          if (!done) return;
+          problem = "Undo cancelled.";
+          break;
+        }
       } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
       for (const p of locks) unwound.add(path.resolve(p).toLowerCase());
       if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});

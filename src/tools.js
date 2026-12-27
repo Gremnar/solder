@@ -110,6 +110,17 @@ class SavedOtherwise extends ToolError {}
 class UnsavedEdit extends ToolError {}
 class UnverifiedFile extends ToolError {}
 
+/** Only an intact created/copied item can be retried from the local Undo UI. */
+class TrashFailed extends Error {
+  /** @param {string} confirmed @param {boolean} force @param {string} identity */
+  constructor(confirmed, force, identity) {
+    super("Moving the item to the Recycle Bin failed. Check the item and try Undo again.");
+    this.confirmed = confirmed;
+    this.force = force;
+    this.identity = identity;
+  }
+}
+
 /** A missed edit shows at most this many of the file's lines around where it was meant to go. */
 const MISS_LINES = 40;
 /** ... and old_text found in several places, this many of them, with a line either side. */
@@ -222,7 +233,7 @@ class WorkspaceTools {
     child._pendingProblems = new Map();
     child._notChecked = new Set();
     child.dispose = () => {};
-    for (const prop of ["_rg", "_gitCache", "_docs", "_docsReachable", "_docsProbing", "_docsRun", "_docsAgain",
+    for (const prop of ["_rg", "_docs", "_docsReachable", "_docsProbing", "_docsRun", "_docsAgain",
       "_budget", "_embedCache", "_embedState", "embedder", "pauseEmbedding", "isExhausted", "onDocsLog", "onEmbedWaiting"]) {
       Object.defineProperty(child, prop, {
         get: () => /** @type {any} */ (root)[prop],
@@ -415,13 +426,22 @@ class WorkspaceTools {
     return (vscode.workspace.workspaceFolders || []).filter((folder) => folder.uri.scheme === "file").map((folder) => folder.uri.fsPath);
   }
 
-  /** Whether any open workspace folder (or an ancestor folder) is inside a git repository (cached briefly). */
+  /** Default Git scopes. Keep the turn's working folder, including a
+   * project in another root, even if the displayed chat changes. */
+  gitFolders() {
+    const folder = this.location?.folder ?? this.folder;
+    if (!folder) return this.roots();
+    const full = this.location?.base || path.resolve(this.root(), folder);
+    return this.rootOf(full) ? [full] : [];
+  }
+
+  /** Offer hint only. changes checks the actual repository each time. */
   hasGit() {
-    const roots = this.roots();
+    const roots = this.gitFolders();
     if (!roots.length) return false;
     const key = roots.join("\0").toLowerCase();
     const now = Date.now();
-    if (this._gitCache.key === key && now - this._gitCache.at < 30_000) return this._gitCache.value;
+    if (this._gitCache?.key === key && now - this._gitCache.at < 30_000) return this._gitCache.value;
     let found = false;
     for (const root of roots) {
       let dir = path.resolve(root);
@@ -582,12 +602,13 @@ class WorkspaceTools {
       try {
         if (/[\\/]$/.test(args.to) || fs.statSync(to.full).isDirectory()) to = this.resolve(path.join(to.full, path.basename(from.full)));
       } catch { /* destination not present */ }
-      const risky = programRisk(from.full) || programRisk(to.full) || programRisk(realPath(from.full)) || programRisk(realPath(to.full));
+      const paths = [...approvalPaths(from.full), ...approvalPaths(to.full)];
+      const risky = paths.map(runsPrograms).find(Boolean);
       if (risky) return RUNS_PROGRAMS(risky);
       const fromOk = from.inside || this.inScratch(from.full);
       const toOk = to.inside || this.inScratch(to.full);
       if (!fromOk || !toOk) return args.copy ? "It copies to or from outside the workspace folder." : "It moves something into or out of the workspace folder.";
-      return this.followed(from.full) || this.followed(to.full) || this.followed(realPath(from.full)) || this.followed(realPath(to.full)) || null;
+      return this.followed(paths) || null;
     }
     if (name === "read_file" || name === "symbols" || name === "problems" || name === "search") {
       if (!args.path || (name === "search" && args.docs)) return null;
@@ -620,10 +641,11 @@ class WorkspaceTools {
       return what + place + unsaved;
     }
     if (name !== "write_file" && name !== "edit_file") return null;
-    const risky = programRisk(target.full) || programRisk(realPath(target.full));
+    const paths = approvalPaths(target.full);
+    const risky = paths.map(runsPrograms).find(Boolean);
     if (risky) return RUNS_PROGRAMS(risky);
     if (!target.inside && !this.inScratch(target.full)) return "It changes a file outside the workspace folder.";
-    const followed = this.followed(target.full) || this.followed(realPath(target.full));
+    const followed = this.followed(paths);
     if (followed) return followed;
     // Solder saves what it changes: unsaved typing in that file would be saved along with it.
     if (scope) {
@@ -635,10 +657,10 @@ class WorkspaceTools {
 
   /**
    * Why a change to this path is asked about as one the model follows in later chats, or "": a rules file (by the
-   * instruction file names in the settings, in any folder), or anything in a project's .solder folder. @param {string} full
+   * instruction file names in the settings, in any folder), or anything in a project's .solder folder. @param {string[]} paths
    */
-  followed(full) {
-    const what = followedLater(full, plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"])));
+  followed(paths) {
+    const what = followedLater(paths, plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"])));
     if (!what) return "";
     return what === PROJECT_FOLDER ? `It changes ${what}, a project's own folder: its skills and skill switches are followed in later chats.`
       : `It changes ${what}, rules the model follows in later chats.`;
@@ -658,7 +680,7 @@ class WorkspaceTools {
         case "symbols": return this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
         case "changes": return await this.changes(args, ctx.signal);
         case "search": return args.docs ? await this.search(args, ctx.signal) : this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
-        case "find_files": return await this.findFiles(args);
+        case "find_files": return await this.findFiles(args, ctx.signal);
         case "edit_file": return await this.editFile(args, ctx.chat, ctx.edit, ctx);
         case "write_file": return await this.writeFile(args, ctx.chat, ctx.edit, ctx);
         case "remove_item": return await this.removeItem(args, ctx.chat, ctx);
@@ -680,10 +702,10 @@ class WorkspaceTools {
   async readFile(/** @type {any} */ args, /** @type {any} */ chat, /** @type {AbortSignal | undefined} */ signal = undefined) {
     let file = this.resolve(args.path);
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
-    const hits = { done: false, found: /** @type {string[]} */ ([]) };
+    const hits = { done: false, found: /** @type {string[]} */ ([]), stat: undefined };
     const instead = file.builtin ? null : await this.onlyOfName(file, hits);
     if (instead) file = instead;
-    await this.mustBeFile(file, hits.done ? hits.found : undefined);
+    await this.mustBeFile(file, hits.done ? hits.found : undefined, hits.stat);
     const head = instead ? RESULTS.readInstead(path.basename(String(args.path).trim().replace(/^["']|["']$/g, "")), file.shown) + "\n" : "";
     const read = await this.readResolved(file, args, chat, signal);
     return head ? { ...read, output: head + read.output } : read;
@@ -694,11 +716,15 @@ class WorkspaceTools {
    * extension), resolved as any read is, when reading it needs no approval. null when the path is there, when there
    * are none or several, or when the path asked for is outside the workspace. Never used for a change.
    * When `hits` is given, records the found paths so a subsequent nearby() call reuses them without a second scan.
-   * @param {any} file resolve()'s @param {{done: boolean, found: string[]}} [hits] @returns {Promise<any>}
+   * @param {any} file resolve()'s @param {{done: boolean, found: string[], stat?: import("vscode").FileStat}} [hits] @returns {Promise<any>}
    */
   async onlyOfName(file, hits) {
     if (!file.inside) return null;
-    try { await vscode.workspace.fs.stat(file.uri); return null; } catch { /* not there */ }
+    try {
+      const stat = await vscode.workspace.fs.stat(file.uri);
+      if (hits) hits.stat = stat;
+      return null;
+    } catch { /* not there */ }
     const name = path.basename(file.full);
     if (!name || /[*?[\]{}]/.test(name)) return null;
     /** @type {string[]} */
@@ -918,17 +944,24 @@ class WorkspaceTools {
     /** @type {{key: string, file: string, shown: string}[]} */
     const rules = [];
     const folders = new Set();
+    // Share only within this result, never with a later read or mutation.
+    const reals = new Map(), walks = new Map(), checked = new Set();
+    const base = this.base() || process.cwd();
     let unseen = 0;
     for (const given of [...first, ...namedPaths(String(result.output ?? ""))]) {
       if (signal?.aborted || folders.size >= 100 || unseen >= MAX_RULES_A_RESULT) break;
       let file;
-      try { file = this.resolve(given); } catch { continue; }
+      // Skip siblings only after verifying an actual workspace file in that
+      // logical folder. A missing name or outside link must not mask the next hit.
+      const raw = given.trim().replace(/^["']|["']$/g, "");
+      if (folders.has(path.dirname(path.resolve(base, raw)).toLowerCase())) continue;
+      try { file = this.resolve(given, reals, walks); } catch { continue; }
       const root = this.rootOf(file.full);
       const folder = path.dirname(file.full).toLowerCase();
       if (!file.inside || !root || folders.has(folder)) continue;
       try { if (!fs.statSync(file.full).isFile()) continue; } catch { continue; }
       folders.add(folder);
-      for (const rule of folderRules(file.full, root, names)) {
+      for (const rule of folderRules(file.full, root, names, checked)) {
         if (rules.some((other) => other.key === rule.key)) continue;
         rules.push(rule);
         if (!seen.has(rule.key)) {
@@ -1283,30 +1316,46 @@ class WorkspaceTools {
   async changes(/** @type {any} */ args, /** @type {AbortSignal} */ signal) {
     if (!this.root()) throw new ToolError(RESULTS.noWorkspace);
     const target = args.path ? this.resolve(args.path) : null;
-    let folder = this.base();
+    let folders = this.gitFolders();
     if (target) {
       let stat;
       try { stat = fs.statSync(target.full); } catch { stat = null; }
-      folder = stat?.isDirectory() ? target.full : path.dirname(target.full);
+      let folder = stat?.isDirectory() ? target.full : path.dirname(target.full);
       // A path that's gone (a removed folder): git runs from the nearest folder that's still there.
       while (!fs.existsSync(folder) && path.dirname(folder) !== folder) folder = path.dirname(folder);
+      folders = [folder];
     }
     const git = this.gitPath();
-    let top;
-    try {
-      top = (await runGit(git, folder, ["rev-parse", "--show-toplevel"], signal)).trim();
-    } catch (error) {
-      const e = /** @type {any} */ (error);
-      if (e.code === "ENOENT" || e.code === "EACCES" || e.code === "EPERM") throw new ToolError(RESULTS.noGit);
-      if (/not a git repository/i.test(e.message)) throw new ToolError(RESULTS.notGit(target ? target.shown : this.shown(folder)));
-      throw new ToolError(RESULTS.gitFailed(e.message));
+    const matches = [];
+    for (const folder of folders) {
+      try {
+        const top = (await runGit(git, folder, ["rev-parse", "--show-toplevel"], signal)).trim();
+        matches.push({ folder, top });
+      } catch (error) {
+        const e = /** @type {any} */ (error);
+        if (e.code === "ENOENT" || e.code === "EACCES" || e.code === "EPERM") throw new ToolError(RESULTS.noGit);
+        if (!/not a git repository/i.test(e.message)) throw new ToolError(RESULTS.gitFailed(e.message));
+      }
     }
-    const scope = target ? target.full : this.base();
+    if (!matches.length) throw new ToolError(RESULTS.notGit(target ? target.shown : folders.join(", ") || this.folder));
+    if (matches.length > 1) throw new ToolError(RESULTS.chooseGit(matches.map(m => m.folder)));
+    const { folder, top } = matches[0];
+    const where = target ? target.shown : folders.length > 1 ? folder : (this.location?.folder ?? this.folder);
+    const result = await this.gitChanges(args, signal, git, top, target, target ? target.full : folder, where);
+    if (folders.length > 1) {
+      result.output = RESULTS.gitFolder(folder) + "\n" + result.output;
+      result.summary += " · " + folder;
+    }
+    return result;
+  }
+
+  /** @param {any} args @param {AbortSignal} signal @param {string} git @param {string} top
+   * @param {any} target @param {string} scope @param {string} where */
+  async gitChanges(args, signal, git, top, target, scope, where) {
     const realTop = realPath(top);
     const spec = path.relative(realTop, realPath(scope)).split(path.sep).join("/");
     // Literal, so a folder like app/[slug] isn't read as a pattern.
     const pathspec = ["--", spec && spec !== "." ? ":(literal)" + spec : "."];
-    const where = target ? target.shown : (this.folder || "");
     const observed = { path: where, clipped: false, incomplete: false };
     const [quiet, hasHead] = await Promise.all([
       quietFilters(git, top, signal),
@@ -2177,7 +2226,7 @@ class WorkspaceTools {
     try { new RegExp(pat, flags); } catch { throw new ToolError(RESULTS.badRegex); }
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const one = options.text ? options.text.file : options.target && options.target !== "." ? path.join(root, options.target) : "";
-    const files = one ? [{ fsPath: one }] : filesWithin(root, await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000));
+    const files = one ? [{ fsPath: one }] : await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000, options.signal);
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const items = files.map((uri) => (options.text
       ? { shown: options.shownAs || this.shown(uri.fsPath), text: options.text.text }
@@ -2216,51 +2265,67 @@ class WorkspaceTools {
    * Files under `root` matching a glob, regardless of case. VS Code's file search first (it knows files.exclude);
    * when it finds nothing, a direct walk of the folder (bounded), since on some network shares it came back empty
    * for files that were there. @param {string} root @param {string} glob @param {number} max
+   * @param {AbortSignal} [signal] @param {boolean} [alsoFolder] @param {Set<string>} [dirs]
    * @returns {Promise<{fsPath: string}[]>}
    */
-  async listFiles(root, glob, max) {
+  async listFiles(root, glob, max, signal, alsoFolder = false, dirs) {
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    // Inside braces a comma would split a literal filename into alternatives.
+    const name = alsoFolder ? glob.replace(/,/g, "[,]") : glob;
+    const include = alsoFolder ? "{" + name + "," + name + "/**}" : glob;
     let found = [];
-    try { found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless(glob)), undefined, max); } catch { /* walk instead */ }
-    if (found.length) return found;
-    return walkFiles(root, globPattern(glob), max).map((fsPath) => ({ fsPath }));
+    const source = signal && vscode.CancellationTokenSource ? new vscode.CancellationTokenSource() : undefined;
+    const stop = () => source?.cancel();
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless(include)), undefined, max, source?.token);
+    } catch { /* walk instead */ }
+    finally { signal?.removeEventListener("abort", stop); source?.dispose(); }
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    if (found.length) return filesWithin(root, found, signal);
+    const home = this.rootOf(root) || root;
+    const exclude = vscode.workspace.getConfiguration("files", vscode.Uri.file(root)).get("exclude", {});
+    const files = await walkFiles(root, globPattern(include), max, { signal, home, exclude, dirs });
+    return filesWithin(root, files.map((fsPath) => ({ fsPath })), signal);
   }
 
-  async findFiles(/** @type {any} */ args) {
+  async findFiles(/** @type {any} */ args, /** @type {AbortSignal} */ signal) {
     const roots = this.searchRoots();
     if (!roots.length) throw new ToolError(RESULTS.noWorkspace);
     const rawGlob = String(args.glob ?? "").trim();
     const clean = rawGlob.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
-    const find = async (/** @type {string} */ glob) => {
-      const uris = [];
+    const plain = !!clean && clean !== "." && !/[*?[\]{}]/.test(clean);
+    // Keep the top-level folder shortcut. Otherwise look for files and
+    // descendants together, preferring exact files across all roots.
+    let folder = plain && /[\\/]$/.test(rawGlob);
+    if (plain && !folder && clean !== ".." && !clean.includes("/")) {
       for (const root of roots) {
-        uris.push(...filesWithin(root, await this.listFiles(root, glob, MAX_FOUND + 1)));
-        if (uris.length > MAX_FOUND) break;
+        if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+        try { if ((await fs.promises.lstat(path.join(root, clean))).isDirectory()) { folder = true; break; } } catch { /* absent */ }
       }
-      return uris;
-    };
-    let pattern = !clean || clean === "." ? "**/*" : globOf(rawGlob);
-    // If a plain name/path is already a folder under a root, search it directly (avoids a fruitless findFiles + sync walkFiles).
-    if (clean && clean !== "." && !/[*?[\]{}]/.test(clean)
-      && (rawGlob.endsWith("/") || rawGlob.endsWith("\\") || roots.some((root) => { try { return fs.statSync(path.join(root, clean)).isDirectory(); } catch { return false; } }))) {
-      pattern = clean + "/**";
     }
-    let uris = await find(pattern);
-    // A plain name ("lib") with no files of that name (e.g. nested subfolder): the folder of that name, if there is one.
-    if (!uris.length && clean && clean !== "." && !/[*?[\]{}]/.test(clean) && !pattern.endsWith("/**")) {
-      uris = await find(globOf(rawGlob).replace(/\/+$/, "") + "/**");
+    const glob = folder ? clean + "/**" : !clean || clean === "." ? "**/*" : globOf(rawGlob);
+    const exact = plain && !folder ? globPattern(glob) : null;
+    const dirs = new Set();
+    const direct = [], nested = [];
+    for (const root of roots) {
+      const files = await this.listFiles(root, glob, MAX_FOUND + 1, signal, !!exact, dirs);
+      for (const uri of files) {
+        if (!exact || exact.test(path.relative(root, uri.fsPath).split(path.sep).join("/"))) direct.push(uri);
+        else nested.push(uri);
+      }
+      if (direct.length > MAX_FOUND) break;
     }
+    const uris = direct.length ? direct : nested;
     const shown = uris.map((uri) => this.shown(uri.fsPath)).sort((a, b) => a.localeCompare(b));
     if (!shown.length) return { output: RESULTS.noFiles(args.glob), summary: `Found no ${args.glob}` };
     const more = shown.length > MAX_FOUND;
     let foldersNote = "";
     if (more) {
-      const dirs = new Set();
-      for (const root of roots) {
-        try {
-          for (const e of fs.readdirSync(root, { withFileTypes: true })) {
-            if (e.isDirectory() && !WALK_SKIP.has(e.name.toLowerCase())) dirs.add(e.name + "/");
-          }
-        } catch { /* ignore */ }
+      for (const uri of uris) {
+        const root = roots.find(r => within(uri.fsPath, r));
+        const parts = root && path.relative(root, uri.fsPath).split(path.sep);
+        if (parts && parts.length > 1) dirs.add(parts[0] + "/");
       }
       if (dirs.size) foldersNote = `\nTop-level folders: ${[...dirs].sort((a, b) => a.localeCompare(b)).slice(0, 30).join(", ")}`;
     }
@@ -2912,9 +2977,9 @@ class WorkspaceTools {
   /**
    * Put a changed file back as it was before the step (or remove one the step created).
    * Without `force: true`, refuses if the file has changed since the step so later work isn't lost silently.
-   * @param {any} change @param {{force?: boolean, confirmed?: string}} [options]
+   * @param {any} change @param {{force?: boolean, confirmed?: string, retry?: TrashFailed, permanent?: boolean}} [options]
    */
-  async undo(change, { force = false, confirmed } = {}) {
+  async undo(change, { force = false, confirmed, retry, permanent = false } = {}) {
     if (change.removed && change.uncertain && fs.existsSync(change.path)) {
       const note = change.backup && fs.existsSync(change.backup) ? " Recover missing items from the backup using Review." : " No backup is available.";
       throw new Error("Removal was interrupted. Existing items were left in place." + note);
@@ -2986,8 +3051,29 @@ class WorkspaceTools {
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
-    if (change.copied) {
-      if (fs.existsSync(change.path)) await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
+    if (change.copied || change.created) {
+      // existsSync also returns false on access errors. Only a confirmed
+      // absence counts as already gone. Never infer success from rejection.
+      if (!vacant(change.path)) {
+        if (retry || permanent) {
+          if (!(retry instanceof TrashFailed) || retry.confirmed !== stamp || this.dirty(change.path)
+            || (permanent && !retry.identity) || (retry.identity && collisionStamp(change.path) !== retry.identity)) {
+            throw new Error("Cannot verify " + change.shown + " for Undo. Check it again.");
+          }
+          verify();
+        }
+        try {
+          await vscode.workspace.fs.delete(uri, { ...(change.copied ? { recursive: true } : {}), useTrash: !permanent });
+        } catch (error) {
+          if (permanent || retry) throw error;
+          verify();
+          if (this.dirty(change.path)) throw error;
+          fs.lstatSync(change.path); // still present and accessible
+          throw new TrashFailed(stamp, force, collisionStamp(change.path));
+        }
+      } else if (retry || permanent) {
+        throw new Error(change.shown + " disappeared while waiting for Undo. Check it again.");
+      }
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
@@ -3000,11 +3086,6 @@ class WorkspaceTools {
       }
       fs.mkdirSync(path.dirname(change.path), { recursive: true });
       fs.cpSync(change.backup, change.path, { recursive: true, force: false, errorOnExist: true });
-      return;
-    }
-    if (change.created) {
-      if (fs.existsSync(change.path)) await vscode.workspace.fs.delete(uri, { useTrash: true });
-      removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
     if (!fs.existsSync(change.backup)) throw new Error(BACKUP_GONE);
@@ -3180,10 +3261,10 @@ class WorkspaceTools {
     }
   }
 
-  /** @param {any} file @param {string[]} [sameName] */
-  async mustBeFile(file, sameName) {
+  /** @param {any} file @param {string[]} [sameName] @param {import("vscode").FileStat} [known] just checked by readFile */
+  async mustBeFile(file, sameName, known) {
     let stat;
-    try { stat = await vscode.workspace.fs.stat(file.uri); } catch { throw new ToolError(RESULTS.missing(file.shown), await this.nearby(file, sameName)); }
+    try { stat = known ?? await vscode.workspace.fs.stat(file.uri); } catch { throw new ToolError(RESULTS.missing(file.shown), await this.nearby(file, sameName)); }
     if (stat.type & vscode.FileType.Directory) throw new ToolError(RESULTS.readFolder(file.shown), folderEntries(file.full));
     if (stat.size > 20 * 1024 * 1024) throw new ToolError(RESULTS.tooLarge(file.shown, Math.round(stat.size / 1048576)));
   }
@@ -3951,11 +4032,14 @@ const RUNS_PROGRAMS = (/** @type {string} */ what) =>
   `It changes ${what}, where a change can make programs run (git's hooks and filters, VS Code's tasks and settings).`;
 
 /**
- * The git or VS Code folder or file a path is in, as written or once Windows has resolved it: an 8.3 short name
- * (GIT~1 for .git) or a link to it counts too. "" when it's neither. @param {string} full
+ * The written path, its resolved name and any further alias (e.g. a short
+ * name under a mapped root). Check each for both program and instruction
+ * files in this synchronous decision. Recompute at every guard.
+ * @param {string} full
  */
-function programRisk(full) {
-  return runsPrograms(full) || runsPrograms(realPath(full));
+function approvalPaths(full) {
+  const real = realPath(full);
+  return real === full ? [full] : [...new Set([full, real, realPath(real)])];
 }
 
 /**
@@ -3984,10 +4068,10 @@ const PROJECT_FOLDER = ".solder";
 /**
  * The rules file a path is, or the project folder it is (or is in): what the model is given as instructions in later
  * chats, so a change there outlasts the chat that made it. As written, or once Windows has resolved it (a short name,
- * a link); "" when it's neither. @param {string} full @param {string[]} names the instruction file names
+ * a link); "" when it's neither. @param {string|string[]} full @param {string[]} names the instruction file names
  */
 function followedLater(full, names) {
-  for (const given of [full, realPath(full)]) {
+  for (const given of Array.isArray(full) ? full : approvalPaths(full)) {
     const parts = nameParts(given);
     if (parts.includes(PROJECT_FOLDER)) return PROJECT_FOLDER;
     const name = names.find((candidate) => candidate.toLowerCase() === parts[parts.length - 1]);
@@ -4122,16 +4206,18 @@ function ruleNames() {
  * The folder rules for a path in a workspace folder: the instruction files of each folder from the path's own up to
  * the workspace folder, not including it (its own are in the system prompt). Nearest first. A folder's own file only
  * (ownFile): a link by that name to elsewhere isn't used. The path itself needn't exist (a new file).
- * @param {string} full @param {string} root @param {string[]} names
+ * @param {string} full @param {string} root @param {string[]} names @param {Set<string>} [checked] ancestors already collected for this result
  * @returns {{key: string, file: string, shown: string}[]}
  */
-function folderRules(full, root, names) {
+function folderRules(full, root, names, checked) {
   /** @type {{key: string, file: string, shown: string}[]} */
   const out = [];
   let folder = path.dirname(full);
   // A drive root (Z:\) already ends in its separator; the root folder itself is never walked (its own is read already).
   const inRoot = (root.endsWith(path.sep) ? root : root + path.sep).toLowerCase();
   while (folder.length > inRoot.length && folder.toLowerCase().startsWith(inRoot)) {
+    if (checked?.has(folder)) break;
+    checked?.add(folder);
     for (const name of names) {
       const file = path.join(folder, name);
       if (ownFile(file, root)) out.push({ key: file.toLowerCase(), file, shown: path.relative(root, file).split(path.sep).join("/") });
@@ -4392,25 +4478,90 @@ function globPattern(glob) {
 /** Folders a direct walk never goes into. */
 const WALK_SKIP = new Set([".git", "node_modules", "$recycle.bin", "system volume information"]);
 
-/**
- * The files under `root` whose relative path matches, by walking the folder: at most `max` matches, 50,000
- * entries and 10 seconds (a big share stays bounded). @param {string} root @param {RegExp} pattern @param {number} max
- */
-function walkFiles(root, pattern, max) {
-  const found = [];
-  const stack = [root];
+/** @typedef {{base:string, pattern:RegExp, directory:boolean, allow:boolean}} IgnoreRule */
+
+/** Git patterns are relative to the directory containing the ignore file.
+ * Patterns without a slash match names at any depth. Last match wins.
+ * @param {string} text @param {string} base @returns {IgnoreRule[]} */
+function ignoreRules(text, base) {
+  const rules = [];
+  for (let line of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    line = line.replace(/(?<!\\) +$/, "");
+    if (!line || line.startsWith("#")) continue;
+    const allow = line.startsWith("!");
+    if (allow) line = line.slice(1);
+    const directory = line.endsWith("/");
+    if (directory) line = line.slice(0, -1);
+    if (!line) continue;
+    const glob = line.includes("/") ? line.replace(/^\//, "") : "**/" + line;
+    // Braces are literal in ignore files. Quote escaped glob characters.
+    const literal = glob.replace(/\\(.)|[{}]/g, (match, escaped) => "[" + (escaped || match) + "]");
+    rules.push({ base, pattern: globPattern(literal), directory, allow });
+  }
+  return rules;
+}
+
+/** Direct fallback when editor search comes back empty. Read a small batch
+ * of sibling directories concurrently, without following links, and apply
+ * exclusions before descending. Ancestors of a pinned folder still count.
+ * @param {string} root @param {RegExp} pattern @param {number} max
+ * @param {{signal?:AbortSignal, home?:string, exclude?:Record<string,boolean|{when:string}>, dirs?:Set<string>}} [options] */
+async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}, dirs } = {}) {
+  const excludes = Object.entries(exclude).filter(([, value]) => value).map(([glob, value]) =>
+    ({ pattern: globPattern(glob), when: typeof value === "object" ? value.when : "" }));
   const until = Date.now() + 10_000;
+  const found = [];
   let entries = 0;
-  while (stack.length && found.length < max && entries < 50_000 && Date.now() < until) {
-    const folder = /** @type {string} */ (stack.pop());
-    let list;
-    try { list = fs.readdirSync(folder, { withFileTypes: true }); } catch { continue; }
-    for (const entry of list) {
-      entries++;
-      const full = path.join(folder, entry.name);
-      if (entry.isDirectory()) { if (!WALK_SKIP.has(entry.name.toLowerCase())) stack.push(full); continue; }
-      if (!entry.isFile()) continue;
-      if (pattern.test(path.relative(root, full).split(path.sep).join("/"))) found.push(full);
+  const check = () => {
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    if (entries > 50_000 || Date.now() > until) throw new ToolError(RESULTS.walkLimit);
+  };
+  /** @type {{folder:string, rules:IgnoreRule[]}[]} */
+  const stack = [{ folder: home, rules: [] }];
+  while (stack.length && found.length < max) {
+    check();
+    const batch = await Promise.all(stack.splice(-4).map(async ({ folder, rules }) => {
+      const list = await fs.promises.readdir(folder, { withFileTypes: true });
+      check();
+      const ignore = list.find(e => e.isFile() && e.name.toLowerCase() === ".gitignore");
+      if (ignore) {
+        const text = await fs.promises.readFile(path.join(folder, ignore.name), { encoding: "utf8", signal });
+        rules = rules.concat(ignoreRules(text, folder));
+      }
+      return { folder, rules, list };
+    })).catch(error => {
+      if (error instanceof ToolError) throw error;
+      throw new ToolError(signal?.aborted ? RESULTS.stopped : RESULTS.walkFailed);
+    });
+    for (const { folder, rules, list } of batch) {
+      check();
+      const above = !within(folder, root);
+      const siblings = excludes.some(e => e.when) ? new Set(list.map(e => e.name.toLowerCase())) : null;
+      const patterns = rules.map(rule => {
+        const dir = path.relative(rule.base, folder).split(path.sep).join("/");
+        return { ...rule, prefix: dir ? dir + "/" : "" };
+      });
+      for (const entry of list) {
+        const directory = entry.isDirectory();
+        if (!directory && !entry.isFile()) continue;
+        const full = path.join(folder, entry.name);
+        if (above && !within(root, full)) continue;
+        entries++;
+        check();
+        if (directory && WALK_SKIP.has(entry.name.toLowerCase())) continue;
+        const relative = path.relative(home, full).split(path.sep).join("/");
+        if (excludes.some(e => e.pattern.test(relative) && (!e.when ||
+          siblings?.has(e.when.replace("$(basename)", path.parse(entry.name).name).toLowerCase())))) continue;
+        let ignored = false;
+        for (const rule of patterns) {
+          if ((!rule.directory || directory) && rule.pattern.test(rule.prefix + entry.name)) ignored = !rule.allow;
+        }
+        if (ignored) continue;
+        if (directory && folder === root) dirs?.add(entry.name + "/");
+        if (directory) stack.push({ folder: full, rules });
+        else if (!above && pattern.test(path.relative(root, full).split(path.sep).join("/"))) found.push(full);
+        if (found.length >= max) break;
+      }
       if (found.length >= max) break;
     }
   }
@@ -4420,27 +4571,38 @@ function walkFiles(root, pattern, max) {
 /**
  * The files whose real path stays in the folder, as ripgrep's and the walk's do: VS Code's file search follows links,
  * which can lead anywhere. Each folder's real path and its links are looked up once.
- * @param {string} root @param {{fsPath: string}[]} files
+ * @param {string} root @param {{fsPath: string}[]} files @param {AbortSignal} [signal]
  */
-function filesWithin(root, files) {
-  const realRoot = realPath(root);
-  const key = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
-  /** @type {Map<string, {inside: boolean, links: Set<string> | null}>} */
+async function filesWithin(root, files, signal) {
+  if (!files.length) return [];
+  const resolve = (/** @type {string} */ full) => fs.promises.realpath(full).catch(() => realPath(full));
+  const realRoot = await resolve(root);
+  const requested = new Set(files.map(file => path.basename(file.fsPath)));
+  // Only plain files seen by name can skip the individual link check.
+  // A failed listing still permits files whose own real paths check out.
+  const inspect = async (/** @type {string} */ dir) => {
+    const [real, list] = await Promise.all([resolve(dir), fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [])]);
+    if (!within(real, realRoot)) return null;
+    return new Set(list.filter(entry => entry.isFile() && requested.has(entry.name)).map(entry => entry.name));
+  };
+  /** @type {Map<string, Promise<Set<string> | null>>} */
   const folders = new Map();
-  return files.filter(({ fsPath }) => {
-    const dir = path.dirname(fsPath);
-    let folder = folders.get(dir);
-    if (!folder) {
-      /** @type {Set<string> | null} */
-      let links = null;
-      try {
-        links = new Set(fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => key(entry.name)));
-      } catch { /* Not listed: which entries are links isn't known, so each file's real path is looked up. */ }
-      folder = { inside: within(dir, root) && within(realPath(dir), realRoot), links };
-      folders.set(dir, folder);
-    }
-    return folder.inside && ((folder.links && !folder.links.has(key(path.basename(fsPath)))) || within(realPath(fsPath), realRoot));
-  });
+  const safe = [];
+  for (let i = 0; i < files.length; i += 4) {
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    const batch = files.slice(i, i + 4);
+    const keep = await Promise.all(batch.map(async ({ fsPath }) => {
+      const dir = path.dirname(fsPath);
+      if (!within(dir, root)) return false;
+      let info = folders.get(dir);
+      if (!info) folders.set(dir, info = inspect(dir));
+      const plain = await info;
+      return plain && (plain.has(path.basename(fsPath)) || within(await resolve(fsPath), realRoot));
+    }));
+    safe.push(...batch.filter((_, j) => keep[j]));
+  }
+  if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+  return safe;
 }
 
 function globOf(glob) {
@@ -5038,4 +5200,4 @@ function validScratchRoot(raw) {
   return full;
 }
 
-module.exports = { savedTextHash: hash, folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, runsPrograms, followedLater, planEdit, withContext, realPath, within, withoutSignatureLines, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };
+module.exports = { savedTextHash: hash, folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, TrashFailed, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, runsPrograms, followedLater, planEdit, withContext, realPath, within, withoutSignatureLines, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };

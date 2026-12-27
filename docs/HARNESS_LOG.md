@@ -828,3 +828,17 @@ A separate cold control restored the first delegated pass's files, reports and p
   - Assist ordinary `tsconfig.json` example increased live streaming/partial visibility from 16/104 chars to 104/104 chars while hiding ` ```tool ` and tool-shaped ` ```json ` payloads.
   - Offline #22 request/prefix measurement across 13 transitions (`plain`, `steered`, `selection`, `/plan`, `attachment`, `resume`, `warm_compact`, `paused`, `disabled_scope`, `readonly_mode`): `plain` → `steered` stabilized at 15 → 15 tools (was 15 → 14), `plain` → `warm_compact` stabilized at 15 → 15 (was 15 → 12), paused/disabled/read-only stayed at 0 memory tools, and cross-turn drops at `selection`/`resume` boundaries moved from unexplained `cacheDrops` to `cache-drop-explained` (`memory-tools`).
 - **Revisit when:** Live model runs measure actual provider cache hit rates across `selection`/`/plan`/`attachment`/`resume` boundaries, or show models retrying `memory_commit` after `MEMORY.steer` or misreading the concise `RUN.tool` PowerShell guidance.
+
+### SIM-060 — Search on slow folders (2026-12-26)
+
+**Hypothesis.** A single cancellable fallback can find nested folders on shares where editor search returns nothing. An incomplete scan should report the limit or read failure so the model can narrow its search.
+
+**Measured offline.** With empty editor results, a missing plain name in eight directories took one editor call and eight asynchronous listings, down from two calls and sixteen synchronous listings. Windows fixtures exercised ancestor exclusions, nested exceptions, Stop, folder results and linked files. Search and symbols collect folder instructions nearest first and share directory checks only within one result. No live share or model ran.
+
+### SIM-061 — Command and Git folders (2026-12-26)
+
+**Hypothesis.** Explain where an absolute command folder is valid, include the project's actual working folder in the message and identify the Git folder in multi-root results. This should reduce avoidable refusals and prevent a model from guessing which repository supplied a diff.
+
+**Measured offline.** Previously the second folder was refused for commands and a pathless Git request failed in the non-repository main folder. The command fixture now approves and starts the selected folder only, with a separate permission for the main folder. Local Git fixtures verified a sole repository, ambiguous folders, an explicit path and a pinned non-repository. Check interpretation with a live Tool model before release.
+
+**Integration.** With SIM-059 through SIM-061 combined, the Tool fingerprint is `b29d943d57f00ef7` and the Assist fingerprint is `9e999a42474b8457`. Ordinary and queued messages share the working-folder reminder, including project-only pins.

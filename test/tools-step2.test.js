@@ -76,7 +76,7 @@ const vscodeStub = {
     },
     // As VS Code's: the files under the pattern's folder whose path matches its glob.
     findFiles: async (/** @type {any} */ pattern, /** @type {any} */ _exclude, /** @type {number} */ max) =>
-      T.walkFiles(pattern.base, T.globPattern(pattern.pattern), max ?? 1000).map(uriOf),
+      (await T.walkFiles(pattern.base, T.globPattern(pattern.pattern), max ?? 1000)).map(uriOf),
     openTextDocument: async (/** @type {any} */ uri) => docs.find((d) => same(d.uri, uri.fsPath)) ?? openDoc(uri.fsPath),
     applyEdit: async (/** @type {WorkspaceEdit} */ edit) => {
       for (const op of edit.ops) {
@@ -196,6 +196,41 @@ function plant(/** @type {string} */ name) {
   return w;
 }
 
+test("empty editor search falls back once, respects ancestor and nested exclusions and stops during enumeration", async t => {
+  const { tools, write, ws, done } = workspace("empty-search");
+  try {
+    write(".gitignore", "dist/\n*.map\n");
+    write("src/.gitignore", "!keep.map\n");
+    for (const file of ["dist/hidden.js", "pkg/hidden.map", "pkg/keep.map", "pkg/generated.js", "pkg/ok.js"]) write("src/" + file, "token");
+    tools.useFolder("src");
+    const api = /** @type {any} */ (vscodeStub.workspace);
+    t.mock.method(api, "findFiles", async () => []);
+    const config = api.getConfiguration;
+    t.mock.method(api, "getConfiguration", (/** @type {string} */ section) =>
+      section === "files" ? { get: () => ({ "**/generated.js": true }) } : config());
+    const readdir = fs.promises.readdir;
+    const visits = /** @type {string[]} */ ([]);
+    const stop = new AbortController();
+    let cancel = false;
+    t.mock.method(fs.promises, "readdir", async (/** @type {string} */ dir, /** @type {any} */ options) => {
+      if (cancel) stop.abort();
+      visits.push(dir);
+      return readdir(dir, options);
+    });
+    const find = (/** @type {string} */ glob) => tools.run("find_files", { glob }, { signal: stop.signal });
+    assert.match((await find("Makefile")).output, /No files/);
+    assert.equal(visits.length, new Set(visits).size, "a miss lists each directory just once");
+    assert.ok(visits.includes(path.join(ws, "src", "pkg")) && !visits.includes(path.join(ws, "src", "dist")));
+    assert.equal((await find("pkg")).output, "pkg/keep.map\npkg/ok.js");
+    write("src/pkg/a,b.txt", "token");
+    assert.equal((await find("a,b.txt")).output, "pkg/a,b.txt");
+    visits.length = 0;
+    cancel = true;
+    assert.match((await find("*.txt")).output, /Stopped/);
+    assert.equal(visits.length, 1);
+  } finally { done(); }
+});
+
 test("a search brings the rules of the folders it found things in, once a chat; the workspace's own aren't sent again", async () => {
   const { tools, done } = plant("rules-search");
   try {
@@ -214,6 +249,21 @@ test("a search brings the rules of the folders it found things in, once a chat; 
     assert.match(String((await run(tools, "search", { query: "openValve", files_only: true }, fresh)).keep), /Owner: plant-ops/);
     const other = newChat().chat;
     assert.match(String((await run(tools, "search", { query: "openValve", context_lines: 1 }, other)).keep), /Owner: plant-ops/);
+  } finally { done(); }
+});
+
+test("folder rules follow real hits, nested before shared, and see newly added sibling rules on the next search", async () => {
+  const { tools, write, done } = workspace("rules-next");
+  try {
+    for (const file of ["a/x.js", "a/y.js", "b/z.js"]) write("src/" + file, "const token = 1;");
+    write("src/AGENTS.md", "Shared.");
+    write("src/a/AGENTS.md", "Nearest.");
+    const { chat } = newChat();
+    const search = () => run(tools, "search", { query: "token" }, chat);
+    const first = await search();
+    assert.equal(first.keep, [RESULTS.folderAgents("src/a/AGENTS.md", "Nearest."), RESULTS.folderAgents("src/AGENTS.md", "Shared.")].join("\n\n"));
+    write("src/b/AGENTS.md", "Added.");
+    assert.equal((await search()).keep, RESULTS.folderAgents("src/b/AGENTS.md", "Added."));
   } finally { done(); }
 });
 

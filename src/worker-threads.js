@@ -131,11 +131,12 @@ class WorkerThreads {
    * @param {{valid?:()=>boolean, replayOnly?:boolean}} [view] One parent's current request. */
   roster(ctx, readOnly, hasAssist, prior, view) {
     const rows = [];
-    const key = this.entries.size ? binding(ctx) : "";
+    let key;
     for (const entry of [...this.entries.values()].reverse()) {
       if (entry.parent !== ctx.parent.id) continue;
       if (entry.scope ? readOnly : hasAssist) { entry.views.length = 0; continue; }
-      if (!this.current(ctx, entry, key)) continue;
+      // Other chats and ineligible workers need no project or file reads.
+      if (!this.current(ctx, entry, key ??= binding(ctx))) continue;
       rows.push({ id: entry.id, mode: entry.scope ? "edit" : "read", role: entry.role,
         task: entry.task, files: [...entry.files.values()].map(f => f.shown),
         ...(entry.scope ? { paths: entry.scope.shown } : {}) });
