@@ -851,7 +851,14 @@
       const shared = $("embed-shared");
       if (shared) { const html = embedSharedHtml(s); if (shared.innerHTML !== html) shared.innerHTML = html; }
       const notice = $("settings-notice");
-      if (notice) { notice.textContent = s.notice || ""; notice.className = "settings-notice " + (s.noticeKind || ""); }
+      if (notice) {
+        const nextText = s.notice || "";
+        const nextClass = "settings-notice " + (s.noticeKind || "");
+        const newBad = s.noticeKind === "bad" && nextText && (notice.textContent !== nextText || notice.className !== nextClass);
+        notice.textContent = nextText;
+        notice.className = nextClass;
+        if (newBad) notice.scrollIntoView?.({ block: "nearest" });
+      }
       const check = /** @type {HTMLButtonElement | null} */ (transcript.querySelector('[data-sact="check"]'));
       syncMemoryPage();
       if (check) { check.disabled = !!s.checking; check.innerHTML = (s.checking ? `<span class="spinner"></span>` : "") + (s.checking ? "Checking…" : "Check connection"); }

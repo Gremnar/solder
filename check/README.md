@@ -16,7 +16,7 @@ Run `node check/run.js commands` from standalone Node.js for the general command
 
 ```
 node check/run.js              every check
-node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing, commands, responsiveness)
+node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing, commands, responsiveness, panel-ux)
 node check/run.js --keep       keep the logs and the throwaway folders
 ```
 

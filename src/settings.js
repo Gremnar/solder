@@ -242,6 +242,7 @@ class SettingsScreen {
     const note = (/** @type {string} */ text, /** @type {"ok" | "bad" | ""} */ kind = "") => { if (current()) this.notice(text, kind); };
     const fail = (/** @type {string} */ field, /** @type {any} */ value, /** @type {string} */ text) => {
       if (!current()) return;
+      view.saved = "";
       view.invalidField = field;
       view.invalidValue = String(value ?? "");
       view.validationFailed = true;
