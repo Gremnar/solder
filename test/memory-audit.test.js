@@ -229,30 +229,58 @@ test("#14: equivalent Windows paths within verified scope and multi-word inline 
     assert.equal(turn.learn({ scope: "project", action: "create", topic: "ps-target", text: "App targets PowerShell 5.1.", path: "src\\app.ps1" }), MEMORY.evidence, "changed file rejected");
   }
 
-  // Multi-word inline commands in clear user rules stage cleanly.
+  // Multi-word inline commands and relative Windows paths in clear project rules stage cleanly.
   for (const [question, text] of [
     ["Always run unit tests with `npm test`.", "Always run unit tests with npm test."],
     ["Always build releases with `dotnet build -c Release`.", "Always build releases with dotnet build -c Release."],
     ["Always run `node --test test/app.test.js` before committing.", "Always run node --test test/app.test.js before committing."],
+    ["Always run `.\\build.ps1` before cutting a release.", "Always run .\\build.ps1 before cutting a release."],
+    ["Always keep fixtures in `test\\fixtures` for this repo.", "Always keep fixtures in test\\fixtures for this repo."],
+    ["Always run `pwsh -File .\\scripts\\verify.ps1` before tagging.", "Always run pwsh -File .\\scripts\\verify.ps1 before tagging."],
+    ["Always run `node --test test\\app.test.js` before committing.", "Always run node --test test\\app.test.js before committing."],
   ]) {
     const { turn } = await startTurn(question);
     assert.equal(turn.learn({ scope: "project", action: "create", topic: "test-cmd", text }), MEMORY.staged, question);
   }
 
-  // Contrasting quote, paste, code-block, shell-operator, standalone-code, private-data and pin protections.
+  // Contrasting quote, paste, code-block, shell-operator, standalone-code, UNC/drive/traversal, private-data and pin protections.
   for (const bad of [
     "> Always run unit tests with `npm test`.",
+    "> Always run `.\\build.ps1` before release.",
     '"Always run unit tests with `npm test`."',
+    '"Always run `.\\build.ps1` before release."',
     "Alice: Always run unit tests with `npm test`.",
     "Always run unit tests with ```\nnpm test\n```.",
     "Always run unit tests with `npm test | tee out.log`.",
     "Always run unit tests with `npm test; exit 0`.",
+    "Always run `.\\build.ps1 && rm -rf dist`.",
     "`Always run unit tests with npm test.`",
+    "`.\\build.ps1`",
     "Review this:\nAlways run unit tests with `npm test`.",
     "Always fetch from `https://internal.example/api`.",
+    "Always run `\\\\server\\share\\build.ps1` before release.",
+    "Always run `pwsh \\\\server\\share\\build.ps1` before release.",
+    "Always run `C:\\tools\\build.ps1` before release.",
+    "Always run `pwsh -File C:\\tools\\build.ps1` before release.",
+    "Always run `C:build.ps1` before release.",
+    "Always use `\\Windows\\System32\\cmd.exe` here.",
+    "Always run `..\\outside\\build.ps1` before release.",
+    "Always keep fixtures in `test\\..\\outside`.",
+    "Always use `a\\\\b` for paths.",
+    "Always load `.\\secrets\\api_key.txt` before running.",
   ]) {
     const { turn } = await startTurn(bad);
     assert.equal(turn.learn({ scope: "project", action: "create", topic: "test-cmd", text: "Always run unit tests with npm test." }), MEMORY.evidence, bad);
+  }
+
+  // Personal scope rejects local backslash commands even with explicit general phrasing.
+  {
+    const personalState = f.pm.read({ key: "personal" });
+    personalState.endpoint = digest(ENDPOINT);
+    personalState.grant = "g-personal";
+    f.pm.write({ key: "personal" }, personalState);
+    const { turn } = await startTurn("Across all my projects, always run `.\\build.ps1`.");
+    assert.equal(turn.learn({ scope: "personal", action: "create", topic: "build-script" }), MEMORY.evidence);
   }
 
   // Pinned manual edit stays protected against replacement with an inline command rule.

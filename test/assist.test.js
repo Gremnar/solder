@@ -336,4 +336,61 @@ test("#16: Assist streams and preserves ordinary JSON examples without revealing
   await eng.ask(chat, "Show tsconfig");
   assert.equal(deltas.join(""), chunks.join(""), "Engine streamed every ordinary JSON chunk live");
   assert.equal(chat.messages.at(-1)?.content, chunks.join(""), "partial ordinary JSON preserved on disconnect");
+
+  // 6. Empty fenced blocks (LF, CRLF, txt/json, split over chunks) before a real tool block never leak tool JSON.
+  const emptyTxtLF = 'Empty:\n\n```txt\n```\n\nReading:\n\n```tool\n{"tool": "read_file", "path": "a.js"}\n```';
+  const emptyTxtCRLF = emptyTxtLF.replace(/\n/g, "\r\n");
+  const emptyJsonLF = 'Empty:\n\n```json\n```\n\n```tool\n{"tool": "read_file", "path": "a.js"}\n```';
+  const emptyThenJsonThenTool = 'Empty:\n\n```txt\n```\n\nConfig:\n\n```json\n{"compilerOptions":{"strict":true}}\n```\n\n```tool\n{"tool": "read_file", "path": "a.js"}\n```';
+  for (const [label, sample, expectedVis] of [
+    ["empty txt LF", emptyTxtLF, "Empty:\n\n```txt\n```\n\nReading:"],
+    ["empty txt CRLF", emptyTxtCRLF, "Empty:\r\n\r\n```txt\r\n```\r\n\r\nReading:"],
+    ["empty json LF", emptyJsonLF, "Empty:\n\n```json\n```"],
+    ["empty + ordinary JSON + tool", emptyThenJsonThenTool, 'Empty:\n\n```txt\n```\n\nConfig:\n\n```json\n{"compilerOptions":{"strict":true}}\n```'],
+  ]) {
+    assert.equal(visibleText(sample, true), expectedVis, `${label} streaming`);
+    assert.equal(visibleText(sample, false), expectedVis, `${label} non-streaming`);
+    assert.equal(visibleText(sample.slice(0, -8), false), expectedVis, `${label} partial disconnect`);
+    const parsed = parseReply(sample);
+    assert.equal(parsed.calls.length, 1, `${label} parsed once`);
+    assert.deepEqual(parsed.calls[0], { name: "read_file", args: { path: "a.js" } });
+  }
+
+  // Chunk-split Engine streaming across empty LF/CRLF fences (including split closing ticks & CRLF boundary).
+  for (const [label, parts] of [
+    ["LF split", ['Empty:\n\n```txt\n', '```\n\nReading:\n\n', '```tool\n{"tool": "read_file", "path": "a.js"}\n```']],
+    ["CRLF split across \\r\\n", ['Empty:\r\n\r\n```txt\r\n', '```\r', '\n\r\nReading:\r\n\r\n```tool\r\n{"tool": "read_file", "path": "a.js"}\r\n```']],
+    ["empty json split mid-ticks", ['Empty:\n\n```json\n', '``', '`\n```tool\n{"tool": "read_file", "path": "a.js"}\n```']],
+  ]) {
+    const streamed = /** @type {string[]} */ ([]);
+    const ran = /** @type {any[]} */ ([]);
+    let step = 0;
+    const c2 = { ...Engine.newChat(), titleSource: /** @type {const} */ ("user"), title: label };
+    const e2 = new Engine({
+      settings: () => ({ model: "assist-a", assistModels: ["assist-a"], compactAt: 100_000, assistMaxRounds: 4 }),
+      host: {
+        systemPrompt: async () => "",
+        assistContext: async () => ({ workspace: "W" }),
+        save: async () => {},
+        needsApproval: () => null,
+        runTool: async (name, args) => { ran.push({ name, args }); return { output: "1\tok", summary: "Read a.js" }; },
+      },
+      client: {
+        async reply(req) {
+          step++;
+          if (step === 1) {
+            let full = "";
+            for (const p of parts) { full += p; req.onText?.(p); }
+            return { content: full, calls: [], finishReason: "stop", usage: { total_tokens: 10 } };
+          }
+          return { content: "Done.", calls: [], finishReason: "stop", usage: { total_tokens: 10 } };
+        },
+      },
+      onEvent: (ev) => { if (ev.type === "delta" && step === 1) streamed.push(ev.text); },
+    });
+    await e2.ask(c2, "read it");
+    assert.ok(!streamed.join("").includes('"read_file"'), `${label}: no tool JSON leaked during streaming`);
+    assert.ok(!streamed.join("").includes("```tool"), `${label}: no tool fence leaked during streaming`);
+    assert.deepEqual(ran, [{ name: "read_file", args: { path: "a.js" } }], `${label}: tool parsed and executed once`);
+  }
 });

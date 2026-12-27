@@ -161,9 +161,10 @@ function assertion(text, project = false) {
   if (/\bshould\b/i.test(text) && (!project || /^\s*should\b|\b(?:i|we|you|they)\s+should\b/i.test(text))) return false;
   // Reject fenced blocks, quotes, speaker labels, indented code and standalone backticked lines before stripping inline code.
   if (BLOCK.test(text) || /^\s*\x60[^\x60]+\x60[.!]?\s*$/.test(text)) return false;
-  // Inline identifiers and short single-line commands are ordinary developer prose.
-  // Quoted statements, shell syntax and code blocks still fail the assertion check.
-  text = text.replace(/(?<!\x60)\x60([\w./-](?:[\w.:/-]| (?=[\w.:/-])){0,60})\x60(?!\x60)/g, "$1");
+  // Inline identifiers and short single-line commands (including relative Windows paths like .\build.ps1)
+  // are ordinary developer prose. Quoted statements, traversal/UNC/drive paths, shell syntax and code blocks still fail.
+  text = text.replace(/(?<!\x60)\x60([\w./-](?:[\w.:/-]|\\(?=[\w.-])| (?=[\w./-])){0,60})\x60(?!\x60)/g, (match, inner) =>
+    /(?:^|[\\/])\.\.(?:[\\/]|$)|(?:^| )[a-z]:/i.test(inner) ? match : inner);
   return !issue(text) && !UNCERTAIN.test(text) && !NO_SAVE.test(text) &&
     !BLOCK.test(text) && !TENTATIVE.test(text) &&
     !/[?"“”‘\x60{}|]|(?:^|\s)'|\b(?:if|unless|suppose|example|hypothetical|imagine|quote[ds]?|says?|said|asks?|could|would|might|whether|reportedly|private|confidential|sensitive|credential|token|pin)\b/i.test(text);
