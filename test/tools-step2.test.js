@@ -76,7 +76,7 @@ const vscodeStub = {
     },
     // As VS Code's: the files under the pattern's folder whose path matches its glob.
     findFiles: async (/** @type {any} */ pattern, /** @type {any} */ _exclude, /** @type {number} */ max) =>
-      T.walkFiles(pattern.base, T.globPattern(pattern.pattern), max ?? 1000).map(uriOf),
+      (await T.walkFiles(pattern.base, T.globPattern(pattern.pattern), max ?? 1000)).map(uriOf),
     openTextDocument: async (/** @type {any} */ uri) => docs.find((d) => same(d.uri, uri.fsPath)) ?? openDoc(uri.fsPath),
     applyEdit: async (/** @type {WorkspaceEdit} */ edit) => {
       for (const op of edit.ops) {
@@ -195,6 +195,40 @@ function plant(/** @type {string} */ name) {
   w.write("src/app.js", "const { startPump } = require(\"./plant/pump\");\nstartPump(1);\n");
   return w;
 }
+
+test("empty editor search falls back once, respects ancestor and nested exclusions and stops during enumeration", async t => {
+  const { tools, write, ws, done } = workspace("empty-search");
+  try {
+    write(".gitignore", "dist/\n*.map\n");
+    write("src/.gitignore", "!keep.map\n");
+    for (const file of ["dist/hidden.js", "pkg/hidden.map", "pkg/keep.map", "pkg/generated.js", "pkg/ok.js"]) write("src/" + file, "token");
+    tools.useFolder("src");
+    const api = /** @type {any} */ (vscodeStub.workspace);
+    t.mock.method(api, "findFiles", async () => []);
+    const config = api.getConfiguration;
+    t.mock.method(api, "getConfiguration", (/** @type {string} */ section) =>
+      section === "files" ? { get: () => ({ "**/generated.js": true }) } : config());
+    const readdir = fs.promises.readdir;
+    const visits = new Set();
+    const stop = new AbortController();
+    let cancel = false;
+    t.mock.method(fs.promises, "readdir", async (/** @type {string} */ dir, /** @type {any} */ options) => {
+      if (cancel) stop.abort();
+      assert.ok(!visits.has(dir), dir);
+      visits.add(dir);
+      return readdir(dir, options);
+    });
+    const find = (/** @type {string} */ glob) => tools.run("find_files", { glob }, { signal: stop.signal });
+    assert.match((await find("Makefile")).output, /No files/);
+    assert.ok(visits.has(path.join(ws, "src", "pkg")) && !visits.has(path.join(ws, "src", "dist")));
+    visits.clear();
+    assert.equal((await find("pkg")).output, "pkg/keep.map\npkg/ok.js");
+    visits.clear();
+    cancel = true;
+    assert.match((await find("*.txt")).output, /Stopped/);
+    assert.equal(visits.size, 1);
+  } finally { done(); }
+});
 
 test("a search brings the rules of the folders it found things in, once a chat; the workspace's own aren't sent again", async () => {
   const { tools, done } = plant("rules-search");

@@ -804,3 +804,9 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Follow-up.** A stale path read and unchanged timestamps hid a writer during apply. Checking an opened handle again before saving preserved that writer in both lanes. In the isolated editor, a stable zero-ID file saved while a touch on that provider stopped before save. Ordinary Undo completed on a touch and reported the unsaved buffer on a real conflict. One simulated mapped edit went from six content reads and 53 target real-path lookups to five and 41 by reusing the initial digest and resolving editor aliases only when needed.
 
 **Limits.** Local files and simulated share paths only. Consistently stale bytes and metadata across all observations can hide a writer. No live provider ran. Check model recovery on Tool and Assist before release.
+
+### SIM-059 — Search on slow folders (2026-12-26)
+
+**Hypothesis.** A single cancellable fallback can find nested folders on shares where editor search returns nothing. An incomplete scan should report the limit or read failure so the model can narrow its search.
+
+**Measured offline.** With empty editor results, a missing plain name in eight directories took one editor call and eight asynchronous listings, down from two calls and sixteen synchronous listings. Windows fixtures exercised ancestor exclusions, nested exceptions, Stop, folder results and linked files. Search and symbols collect folder instructions nearest first and share directory checks only within one result. No live share or model ran.

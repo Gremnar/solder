@@ -658,7 +658,7 @@ class WorkspaceTools {
         case "symbols": return this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
         case "changes": return await this.changes(args, ctx.signal);
         case "search": return args.docs ? await this.search(args, ctx.signal) : this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
-        case "find_files": return await this.findFiles(args);
+        case "find_files": return await this.findFiles(args, ctx.signal);
         case "edit_file": return await this.editFile(args, ctx.chat, ctx.edit, ctx);
         case "write_file": return await this.writeFile(args, ctx.chat, ctx.edit, ctx);
         case "remove_item": return await this.removeItem(args, ctx.chat, ctx);
@@ -2184,7 +2184,7 @@ class WorkspaceTools {
     try { new RegExp(pat, flags); } catch { throw new ToolError(RESULTS.badRegex); }
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const one = options.text ? options.text.file : options.target && options.target !== "." ? path.join(root, options.target) : "";
-    const files = one ? [{ fsPath: one }] : filesWithin(root, await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000));
+    const files = one ? [{ fsPath: one }] : filesWithin(root, await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000, options.signal));
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const items = files.map((uri) => (options.text
       ? { shown: options.shownAs || this.shown(uri.fsPath), text: options.text.text }
@@ -2223,51 +2223,65 @@ class WorkspaceTools {
    * Files under `root` matching a glob, regardless of case. VS Code's file search first (it knows files.exclude);
    * when it finds nothing, a direct walk of the folder (bounded), since on some network shares it came back empty
    * for files that were there. @param {string} root @param {string} glob @param {number} max
+   * @param {AbortSignal} [signal] @param {boolean} [alsoFolder] @param {Set<string>} [dirs]
    * @returns {Promise<{fsPath: string}[]>}
    */
-  async listFiles(root, glob, max) {
+  async listFiles(root, glob, max, signal, alsoFolder = false, dirs) {
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    const include = alsoFolder ? "{" + glob + "," + glob + "/**}" : glob;
     let found = [];
-    try { found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless(glob)), undefined, max); } catch { /* walk instead */ }
+    const source = signal && vscode.CancellationTokenSource ? new vscode.CancellationTokenSource() : undefined;
+    const stop = () => source?.cancel();
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless(include)), undefined, max, source?.token);
+    } catch { /* walk instead */ }
+    finally { signal?.removeEventListener("abort", stop); source?.dispose(); }
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (found.length) return found;
-    return walkFiles(root, globPattern(glob), max).map((fsPath) => ({ fsPath }));
+    const home = this.rootOf(root) || root;
+    const exclude = vscode.workspace.getConfiguration("files", vscode.Uri.file(root)).get("exclude", {});
+    const files = await walkFiles(root, globPattern(include), max, { signal, home, exclude, dirs });
+    return files.map((fsPath) => ({ fsPath }));
   }
 
-  async findFiles(/** @type {any} */ args) {
+  async findFiles(/** @type {any} */ args, /** @type {AbortSignal} */ signal) {
     const roots = this.searchRoots();
     if (!roots.length) throw new ToolError(RESULTS.noWorkspace);
     const rawGlob = String(args.glob ?? "").trim();
     const clean = rawGlob.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
-    const find = async (/** @type {string} */ glob) => {
-      const uris = [];
+    const plain = !!clean && clean !== "." && !/[*?[\]{}]/.test(clean);
+    // Keep the top-level folder shortcut. Otherwise look for files and
+    // descendants together, preferring exact files across all roots.
+    let folder = plain && /[\\/]$/.test(rawGlob);
+    if (plain && !folder && !clean.includes("/")) {
       for (const root of roots) {
-        uris.push(...filesWithin(root, await this.listFiles(root, glob, MAX_FOUND + 1)));
-        if (uris.length > MAX_FOUND) break;
+        if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+        try { if ((await fs.promises.lstat(path.join(root, clean))).isDirectory()) { folder = true; break; } } catch { /* absent */ }
       }
-      return uris;
-    };
-    let pattern = !clean || clean === "." ? "**/*" : globOf(rawGlob);
-    // If a plain name/path is already a folder under a root, search it directly (avoids a fruitless findFiles + sync walkFiles).
-    if (clean && clean !== "." && !/[*?[\]{}]/.test(clean)
-      && (rawGlob.endsWith("/") || rawGlob.endsWith("\\") || roots.some((root) => { try { return fs.statSync(path.join(root, clean)).isDirectory(); } catch { return false; } }))) {
-      pattern = clean + "/**";
     }
-    let uris = await find(pattern);
-    // A plain name ("lib") with no files of that name (e.g. nested subfolder): the folder of that name, if there is one.
-    if (!uris.length && clean && clean !== "." && !/[*?[\]{}]/.test(clean) && !pattern.endsWith("/**")) {
-      uris = await find(globOf(rawGlob).replace(/\/+$/, "") + "/**");
+    const glob = folder ? clean + "/**" : !clean || clean === "." ? "**/*" : globOf(rawGlob);
+    const exact = plain && !folder ? globPattern(glob) : null;
+    const dirs = new Set();
+    const direct = [], nested = [];
+    for (const root of roots) {
+      const files = await this.listFiles(root, glob, MAX_FOUND + 1, signal, !!exact, dirs);
+      for (const uri of filesWithin(root, files)) {
+        if (!exact || exact.test(path.relative(root, uri.fsPath).split(path.sep).join("/"))) direct.push(uri);
+        else nested.push(uri);
+      }
+      if (direct.length > MAX_FOUND) break;
     }
+    const uris = direct.length ? direct : nested;
     const shown = uris.map((uri) => this.shown(uri.fsPath)).sort((a, b) => a.localeCompare(b));
     if (!shown.length) return { output: RESULTS.noFiles(args.glob), summary: `Found no ${args.glob}` };
     const more = shown.length > MAX_FOUND;
     let foldersNote = "";
     if (more) {
-      const dirs = new Set();
-      for (const root of roots) {
-        try {
-          for (const e of fs.readdirSync(root, { withFileTypes: true })) {
-            if (e.isDirectory() && !WALK_SKIP.has(e.name.toLowerCase())) dirs.add(e.name + "/");
-          }
-        } catch { /* ignore */ }
+      for (const uri of uris) {
+        const root = roots.find(r => within(uri.fsPath, r));
+        const parts = root && path.relative(root, uri.fsPath).split(path.sep);
+        if (parts && parts.length > 1) dirs.add(parts[0] + "/");
       }
       if (dirs.size) foldersNote = `\nTop-level folders: ${[...dirs].sort((a, b) => a.localeCompare(b)).slice(0, 30).join(", ")}`;
     }
@@ -4401,25 +4415,90 @@ function globPattern(glob) {
 /** Folders a direct walk never goes into. */
 const WALK_SKIP = new Set([".git", "node_modules", "$recycle.bin", "system volume information"]);
 
-/**
- * The files under `root` whose relative path matches, by walking the folder: at most `max` matches, 50,000
- * entries and 10 seconds (a big share stays bounded). @param {string} root @param {RegExp} pattern @param {number} max
- */
-function walkFiles(root, pattern, max) {
-  const found = [];
-  const stack = [root];
+/** @typedef {{base:string, pattern:RegExp, directory:boolean, allow:boolean}} IgnoreRule */
+
+/** Git patterns are relative to the directory containing the ignore file.
+ * Patterns without a slash match names at any depth. Last match wins.
+ * @param {string} text @param {string} base @returns {IgnoreRule[]} */
+function ignoreRules(text, base) {
+  const rules = [];
+  for (let line of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    line = line.replace(/(?<!\\) +$/, "");
+    if (!line || line.startsWith("#")) continue;
+    const allow = line.startsWith("!");
+    if (allow) line = line.slice(1);
+    const directory = line.endsWith("/");
+    if (directory) line = line.slice(0, -1);
+    if (!line) continue;
+    const glob = line.includes("/") ? line.replace(/^\//, "") : "**/" + line;
+    // Braces are literal in ignore files. Quote escaped glob characters.
+    const literal = glob.replace(/\\(.)|[{}]/g, (match, escaped) => "[" + (escaped || match) + "]");
+    rules.push({ base, pattern: globPattern(literal), directory, allow });
+  }
+  return rules;
+}
+
+/** Direct fallback when editor search comes back empty. Read a small batch
+ * of sibling directories concurrently, without following links, and apply
+ * exclusions before descending. Ancestors of a pinned folder still count.
+ * @param {string} root @param {RegExp} pattern @param {number} max
+ * @param {{signal?:AbortSignal, home?:string, exclude?:Record<string,boolean|{when:string}>, dirs?:Set<string>}} [options] */
+async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}, dirs } = {}) {
+  const excludes = Object.entries(exclude).filter(([, value]) => value).map(([glob, value]) =>
+    ({ pattern: globPattern(glob), when: typeof value === "object" ? value.when : "" }));
   const until = Date.now() + 10_000;
+  const found = [];
   let entries = 0;
-  while (stack.length && found.length < max && entries < 50_000 && Date.now() < until) {
-    const folder = /** @type {string} */ (stack.pop());
-    let list;
-    try { list = fs.readdirSync(folder, { withFileTypes: true }); } catch { continue; }
-    for (const entry of list) {
-      entries++;
-      const full = path.join(folder, entry.name);
-      if (entry.isDirectory()) { if (!WALK_SKIP.has(entry.name.toLowerCase())) stack.push(full); continue; }
-      if (!entry.isFile()) continue;
-      if (pattern.test(path.relative(root, full).split(path.sep).join("/"))) found.push(full);
+  const check = () => {
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    if (entries > 50_000 || Date.now() > until) throw new ToolError(RESULTS.walkLimit);
+  };
+  /** @type {{folder:string, rules:IgnoreRule[]}[]} */
+  const stack = [{ folder: home, rules: [] }];
+  while (stack.length && found.length < max) {
+    check();
+    const batch = await Promise.all(stack.splice(-4).map(async ({ folder, rules }) => {
+      const list = await fs.promises.readdir(folder, { withFileTypes: true });
+      check();
+      const ignore = list.find(e => e.isFile() && e.name.toLowerCase() === ".gitignore");
+      if (ignore) {
+        const text = await fs.promises.readFile(path.join(folder, ignore.name), { encoding: "utf8", signal });
+        rules = rules.concat(ignoreRules(text, folder));
+      }
+      return { folder, rules, list };
+    })).catch(error => {
+      if (error instanceof ToolError) throw error;
+      throw new ToolError(signal?.aborted ? RESULTS.stopped : RESULTS.walkFailed);
+    });
+    for (const { folder, rules, list } of batch) {
+      check();
+      const above = !within(folder, root);
+      const siblings = excludes.some(e => e.when) ? new Set(list.map(e => e.name.toLowerCase())) : null;
+      const patterns = rules.map(rule => {
+        const dir = path.relative(rule.base, folder).split(path.sep).join("/");
+        return { ...rule, prefix: dir ? dir + "/" : "" };
+      });
+      for (const entry of list) {
+        const directory = entry.isDirectory();
+        if (!directory && !entry.isFile()) continue;
+        const full = path.join(folder, entry.name);
+        if (above && !within(root, full)) continue;
+        entries++;
+        check();
+        if (directory && WALK_SKIP.has(entry.name.toLowerCase())) continue;
+        const relative = path.relative(home, full).split(path.sep).join("/");
+        if (excludes.some(e => e.pattern.test(relative) && (!e.when ||
+          siblings?.has(e.when.replace("$(basename)", path.parse(entry.name).name).toLowerCase())))) continue;
+        let ignored = false;
+        for (const rule of patterns) {
+          if ((!rule.directory || directory) && rule.pattern.test(rule.prefix + entry.name)) ignored = !rule.allow;
+        }
+        if (ignored) continue;
+        if (directory && folder === root) dirs?.add(entry.name + "/");
+        if (directory) stack.push({ folder: full, rules });
+        else if (!above && pattern.test(path.relative(root, full).split(path.sep).join("/"))) found.push(full);
+        if (found.length >= max) break;
+      }
       if (found.length >= max) break;
     }
   }
@@ -4432,6 +4511,7 @@ function walkFiles(root, pattern, max) {
  * @param {string} root @param {{fsPath: string}[]} files
  */
 function filesWithin(root, files) {
+  if (!files.length) return [];
   const realRoot = realPath(root);
   const key = (/** @type {string} */ name) => process.platform === "win32" ? name.toLowerCase() : name;
   /** @type {Map<string, {inside: boolean, links: Set<string> | null}>} */
