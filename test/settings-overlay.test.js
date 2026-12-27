@@ -207,19 +207,31 @@ test("User-invoked editor and chat actions show chat from clean overlays, but pr
   assert.equal(panel.projectsView, null, "clean Projects closed");
   assert.equal(sendCalls.length, 2);
 
-  // A newer Explain supersedes even a Settings open that has yet to publish a view.
+  // Successful navigation supersedes a Settings open that has yet to publish a view.
   panel.projectsView = null;
-  const started = Promise.withResolvers();
-  const listing = Promise.withResolvers();
   const skills = screen.hooks.skills;
-  screen.hooks.skills = () => { started.resolve(); return listing.promise; };
-  const opening = screen.open("skills");
-  await started.promise;
-  await panel.fromEditor("explain");
-  listing.resolve([]);
-  await opening;
-  assert.equal(screen.view, null);
-  assert.equal(sendCalls.pop().chatId, panel.chat.id);
+  Object.assign(panel, { store: { load: (/** @type {string} */ id) => id === chat.id ? chat : null, unreadable: () => false },
+    syncChat: () => "same", awayDone: [], unreadChats: new Map() });
+  for (const action of ["explain", "open", "new", "missing"]) {
+    const started = Promise.withResolvers();
+    const listing = Promise.withResolvers();
+    screen.hooks.skills = () => { started.resolve(); return listing.promise; };
+    const opening = screen.open("skills");
+    await started.promise;
+    if (action === "explain") {
+      await panel.fromEditor("explain");
+      assert.equal(sendCalls.pop().chatId, panel.chat.id);
+    } else {
+      const current = panel.chat;
+      const nav = panel.onMessage({ type: action === "new" ? "new" : "open", id: action === "missing" ? "missing" : chat.id });
+      assert.equal(panel.chat === current, action === "missing", "switch synchronously in chat");
+      await nav;
+    }
+    listing.resolve([]);
+    await opening;
+    assert.equal(!!screen.view, action === "missing");
+  }
+  screen.close();
   screen.hooks.skills = skills;
 
   // Switching while focus is pending leaves the new chat and both drafts alone.

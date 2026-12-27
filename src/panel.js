@@ -4507,6 +4507,7 @@ class SolderPanel {
         const folder = this.chat.project && this.projects.has(this.chat.project) ? "" : this.chat.folder || "";
         this.chat = Engine.newChat();
         if (folder) this.chat.folder = folder;
+        this.settingsScreen?.cancelOpening?.();
         this._itemsExtra = 0;
         this._resetPostedLive();
         this.useChat(this.chat);
@@ -4515,8 +4516,6 @@ class SolderPanel {
         return;
       }
       case "open": {
-        if ((this.setup?.view || this.settingsScreen?.view || this.projectsView) && !(await this.showChat())) return;
-        // Any chat can be read or worked in concurrently; reattach to the live in-memory copy while a run is active.
         const chat = this.chatById(message.id);
         if (!chat) {
           if (this.store.unreadable(String(message.id || ""))) {
@@ -4524,13 +4523,17 @@ class SolderPanel {
           }
           return;
         }
+        if ((this.setup?.view || this.settingsScreen?.view || this.projectsView) && !(await this.showChat())) return;
         const switched = this.chat?.id !== chat.id;
-        this.chat = chat;
+        // A run may have started while a Settings save was finishing.
+        this.chat = this.runs.get(chat.id)?.chat || chat;
         if (switched) {
           this._itemsExtra = 0;
           this._resetPostedLive();
         }
         if (this.syncChat() === "gone") { this.post(); return; } // deleted in another window meanwhile
+        // Even when there was no visible overlay, an earlier Settings open may still be loading.
+        this.settingsScreen?.cancelOpening?.();
         this.useChat(this.chat);
         this.projectsView = null;
         this._removeAwayDone(this.chat.id);
