@@ -222,6 +222,8 @@ test("empty editor search falls back once, respects ancestor and nested exclusio
     assert.equal(visits.length, new Set(visits).size, "a miss lists each directory just once");
     assert.ok(visits.includes(path.join(ws, "src", "pkg")) && !visits.includes(path.join(ws, "src", "dist")));
     assert.equal((await find("pkg")).output, "pkg/keep.map\npkg/ok.js");
+    write("src/pkg/a,b.txt", "token");
+    assert.equal((await find("a,b.txt")).output, "pkg/a,b.txt");
     visits.length = 0;
     cancel = true;
     assert.match((await find("*.txt")).output, /Stopped/);

@@ -2270,7 +2270,9 @@ class WorkspaceTools {
    */
   async listFiles(root, glob, max, signal, alsoFolder = false, dirs) {
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
-    const include = alsoFolder ? "{" + glob + "," + glob + "/**}" : glob;
+    // Inside braces a comma would split a literal filename into alternatives.
+    const name = alsoFolder ? glob.replace(/,/g, "[,]") : glob;
+    const include = alsoFolder ? "{" + name + "," + name + "/**}" : glob;
     let found = [];
     const source = signal && vscode.CancellationTokenSource ? new vscode.CancellationTokenSource() : undefined;
     const stop = () => source?.cancel();
@@ -2296,7 +2298,7 @@ class WorkspaceTools {
     // Keep the top-level folder shortcut. Otherwise look for files and
     // descendants together, preferring exact files across all roots.
     let folder = plain && /[\\/]$/.test(rawGlob);
-    if (plain && !folder && !clean.includes("/")) {
+    if (plain && !folder && clean !== ".." && !clean.includes("/")) {
       for (const root of roots) {
         if (signal?.aborted) throw new ToolError(RESULTS.stopped);
         try { if ((await fs.promises.lstat(path.join(root, clean))).isDirectory()) { folder = true; break; } } catch { /* absent */ }
