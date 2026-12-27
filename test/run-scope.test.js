@@ -721,6 +721,37 @@ test("A repeat in the same parent task shares one worker prompt cap and a new ta
   assert.doesNotMatch(JSON.stringify(chat), /workerBudget/);
 });
 
+test("a worker binding sees immediate instruction, skill and permission changes in its own project", t => {
+  const { panel, root, run, chat } = fixture(t);
+  panel.projects = new Set([root]);
+  panel._client = {};
+  panel.tools.docsFolders = () => [];
+  panel.tools._gitCache = { key: "", at: 0 };
+  delete panel.promptContext;
+  chat.project = root;
+  run.tools = panel.toolsFor(chat);
+  const metadata = path.join(root, ".solder", "project.json");
+  const skill = path.join(root, ".solder", "skills", "demo.md");
+  const rules = path.join(root, "AGENTS.md");
+  fs.mkdirSync(path.dirname(skill), { recursive: true });
+  fs.writeFileSync(metadata, "{}");
+  fs.writeFileSync(skill, "When to use: Testing.\n\nRun checks.\n");
+  fs.writeFileSync(rules, "First.");
+  const { bind } = panel.workerContext(run, chat, run.tools);
+  const first = bind();
+  assert.ok(first);
+  assert.equal(bind(), first);
+  fs.writeFileSync(rules, "Other.");
+  const second = bind();
+  assert.notEqual(second, first);
+  fs.writeFileSync(metadata, '{"skills":{"demo":false}}');
+  assert.notEqual(bind(), second);
+  fs.writeFileSync(metadata, "{}");
+  assert.equal(bind(), second);
+  panel.settings = () => ({ modelAllowed: () => false });
+  assert.equal(bind(), "");
+});
+
 test("Windows accepts the worker's applied edit through another case spelling of the same file", { skip: process.platform !== "win32" }, t => {
   const { run, a } = fixture(t);
   const file = path.join(a, "Mixed.txt");

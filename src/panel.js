@@ -41,7 +41,7 @@ const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
 const { MAX_SKILLS, offered, offNames, switchedOn } = require("./skills.js");
-const { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
+const { ProjectList, projectPrompt, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
 const { documentText, isOffice, decodeText, withoutSignatures, meaningFloor } = require("./docs.js");
 const os = require("node:os");
 /** The pets' names (the panel's own script, media/pet.js, has the pets), and where your choice of one is kept. */
@@ -841,10 +841,15 @@ class SolderPanel {
 
   /** Build an isolated `Engine` instance bound to `run`'s scoped host and event handler. @param {any} run */
   createEngine(run) {
+    const panel = this;
     return new Engine({
       client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
       host: this.host(run),
-      settings: () => ({ ...this.settings(), testRunner: !!this.testsOffered(run), runEnabled: this.commandsOffered(run) }),
+      // Most settings reads concern model or turn state. Only probe the
+      // working folder and runtime when an execution offer is requested.
+      settings: () => ({ ...this.settings(),
+        get testRunner() { return !!panel.testsOffered(run); },
+        get runEnabled() { return panel.commandsOffered(run); } }),
       onEvent: (event) => this.onEvent(event, run),
       compactHolds: this.compactHolds,
     });
@@ -930,7 +935,7 @@ class SolderPanel {
         || !allowsWorkerHistory(parent, s, display) || !model || (s.modelAllowed && !s.modelAllowed(model))
         || laneOf(model, s) !== "tool" || run.note || run.visual) return "";
       if (!workerRoutes.has(this._client)) workerRoutes.set(this._client, crypto.randomUUID());
-      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] });
+      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, location);
       return crypto.createHash("sha256").update(JSON.stringify([
         parent.id, model, workerRoutes.get(this._client), solderSettings().get("endpoint", ""),
         location.binding, location.base, location.project, location.home, tools.scratchDir, context,
@@ -1464,18 +1469,20 @@ class SolderPanel {
   }
 
   /** What the model is told about the workspace, for either lane: folders, instruction files, rules, docs, skills. */
-  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false) {
+  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false, /** @type {any} */ checkedLocation = undefined) {
     const child = this.childRuns.get(chat.id);
     const active = this.runs.get(chat.id)?.tools || child?.tools;
     const location = active?.location || child?.location;
     // The displayed chat can change while a worker is running in a different project.
     const tools = active || this.tools;
-    if (location && !location.current()) throw new Error(TEXTS.targetChanged);
+    if (location && location !== checkedLocation && !location.current()) throw new Error(TEXTS.targetChanged);
     const instructions = this.instructions();
     // The chat's project: its rules go with the workspace's (when its folder isn't a workspace folder itself, whose
     // rules are there already), named by where they are. Its skills come with the tools' own list (useChat).
-    const project = this.projectOf(location || chat);
-    if (project && !this.tools.roots().some((root) => projectKey(root) === projectKey(project.path))) {
+    const folder = String((location || chat)?.project || "");
+    const atRoot = folder && this.tools.roots().some(root => projectKey(root) === projectKey(folder));
+    const project = folder && this.projects.has(folder) ? projectPrompt(folder, atRoot ? [] : this.ruleNames()) : null;
+    if (project && !atRoot) {
       const root = this.tools.rootOf(project.path);
       for (const rule of project.rules) {
         const file = path.join(project.path, rule.name);
@@ -1490,7 +1497,7 @@ class SolderPanel {
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
     if (instructionsOnly) return context;
     return { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings()),
-      skills: this.skillsOffered(project ? project.path : "", tools).map(({ name, path: file, when }) => ({ name, path: file, when })),
+      skills: this.skillsOffered(project ? project.path : "", tools, project?.switches).map(({ name, path: file, when }) => ({ name, path: file, when })),
       skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: tools.hasGit(),
       scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
   }
@@ -2359,11 +2366,12 @@ class SolderPanel {
    * organization's skills are always on.
    * @param {string} [project] the folder of the project the chat is in ("" for none)
    * @param {import("./skills.js").Skill[]} [list] the skills (the ones the tools would offer now, otherwise)
+   * @param {Record<string, boolean>} [switches] from this prompt's project metadata
    */
-  skillSwitches(project = "", list = this.tools.skills()) {
+  skillSwitches(project = "", list = this.tools.skills(), switches) {
     const org = this.tools.skillsFolders(policy.orgSkills()).map((folder) => folder.toLowerCase());
     const off = offNames(solderSettings().get("skillsOff", []));
-    const own = project && this.projects.has(project) ? projectSwitches(project) : {};
+    const own = project && this.projects.has(project) ? switches ?? projectSwitches(project) : {};
     return list.map((skill) => {
       const isOrg = org.includes(path.dirname(skill.path).toLowerCase());
       const everywhere = isOrg || switchedOn(skill.name, off);
@@ -2372,8 +2380,8 @@ class SolderPanel {
   }
 
   /** The skills the model is told about: those that say when to use them and are switched on, up to MAX_SKILLS. @param {string} [project] */
-  skillsOffered(project = "", tools = this.tools) {
-    return this.skillSwitches(project, tools.skills()).filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map((item) => item.skill);
+  skillsOffered(project = "", tools = this.tools, /** @type {Record<string, boolean> | undefined} */ switches = undefined) {
+    return this.skillSwitches(project, tools.skills(), switches).filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map((item) => item.skill);
   }
 
   /**
