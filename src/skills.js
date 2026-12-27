@@ -103,6 +103,28 @@ function isSkillFile(entry) {
 const SKILL_CACHE = new Map();
 const MAX_SKILL_CACHE = 500;
 
+/** Decode, parse, and cache one skill buffer against its stat signature. @param {Skill} skill @param {string} key @param {fs.BigIntStats} stat @param {Buffer} raw @returns {Skill} */
+function finishSkill(skill, key, stat, raw) {
+  // UTF-16 LE or BE with its byte-order mark (Notepad's "Unicode"), otherwise UTF-8.
+  let decoded;
+  if (raw[0] === 0xff && raw[1] === 0xfe) {
+    decoded = raw.toString("utf16le");
+  } else if (raw[0] === 0xfe && raw[1] === 0xff) {
+    const body = Buffer.from(raw.subarray(2, raw.length - (raw.length % 2)));
+    for (let i = 0; i + 1 < body.length; i += 2) { const b = body[i]; body[i] = body[i + 1]; body[i + 1] = b; }
+    decoded = body.toString("utf16le");
+  } else {
+    decoded = raw.toString("utf8");
+  }
+  const { when, text } = parse(decoded);
+  const cut = text.length > MAX_SKILL_CHARS;
+  const parsed = { ...skill, when, text: cut ? text.slice(0, MAX_SKILL_CHARS) : text, cut,
+    problem: !text ? "It has no instructions." : !when ? "It has no \"When to use:\" line, so the model isn't told about it. Add one as its first line." : "" };
+  if (SKILL_CACHE.size >= MAX_SKILL_CACHE) SKILL_CACHE.clear();
+  SKILL_CACHE.set(key, { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, skill: parsed });
+  return { ...parsed };
+}
+
 /**
  * One skill file, read (using the stat-validated cache when unchanged). A file that can't be read (or is far too big)
  * comes back with a problem and no text.
@@ -130,24 +152,36 @@ function readSkill(file) {
     SKILL_CACHE.delete(key);
     return { ...skill, problem: `It can't be read (${/** @type {any} */ (error)?.code || "error"}).` };
   }
-  // UTF-16 LE or BE with its byte-order mark (Notepad's "Unicode"), otherwise UTF-8.
-  let decoded;
-  if (raw[0] === 0xff && raw[1] === 0xfe) {
-    decoded = raw.toString("utf16le");
-  } else if (raw[0] === 0xfe && raw[1] === 0xff) {
-    const body = Buffer.from(raw.subarray(2, raw.length - (raw.length % 2)));
-    for (let i = 0; i + 1 < body.length; i += 2) { const b = body[i]; body[i] = body[i + 1]; body[i + 1] = b; }
-    decoded = body.toString("utf16le");
-  } else {
-    decoded = raw.toString("utf8");
+  return finishSkill(skill, key, stat, raw);
+}
+
+/**
+ * Async variant of `readSkill` for Settings UI paths, sharing the same stat-validated `SKILL_CACHE`.
+ * @param {string} file the full path @returns {Promise<Skill>}
+ */
+async function readSkillAsync(file) {
+  const name = nameOf(file);
+  const key = path.resolve(file).toLowerCase();
+  /** @type {Skill} */
+  const skill = { name, when: "", text: "", path: file, cut: false, problem: "" };
+  let stat;
+  let raw;
+  try {
+    stat = await fs.promises.stat(file, { bigint: true });
+    if (stat.size > BigInt(MAX_FILE_BYTES)) {
+      SKILL_CACHE.delete(key);
+      return { ...skill, problem: "It's over 1 MB, so it isn't read: a skill should be a page or two." };
+    }
+    const cached = SKILL_CACHE.get(key);
+    if (cached && cached.mtimeNs === stat.mtimeNs && cached.ctimeNs === stat.ctimeNs && cached.size === stat.size) {
+      return { ...cached.skill, path: file };
+    }
+    raw = await fs.promises.readFile(file);
+  } catch (error) {
+    SKILL_CACHE.delete(key);
+    return { ...skill, problem: `It can't be read (${/** @type {any} */ (error)?.code || "error"}).` };
   }
-  const { when, text } = parse(decoded);
-  const cut = text.length > MAX_SKILL_CHARS;
-  const parsed = { ...skill, when, text: cut ? text.slice(0, MAX_SKILL_CHARS) : text, cut,
-    problem: !text ? "It has no instructions." : !when ? "It has no \"When to use:\" line, so the model isn't told about it. Add one as its first line." : "" };
-  if (SKILL_CACHE.size >= MAX_SKILL_CACHE) SKILL_CACHE.clear();
-  SKILL_CACHE.set(key, { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, skill: parsed });
-  return { ...parsed };
+  return finishSkill(skill, key, stat, raw);
 }
 
 /**
@@ -171,6 +205,44 @@ function listSkills(folders) {
       found.push(readSkill(path.join(folder, entry)));
     }
   }
+  return found;
+}
+
+/**
+ * Async variant of `listSkills` for Settings UI refreshes: lists folders in parallel and reads unique skills with
+ * bounded concurrency while preserving exact folder priority and alphabetical ordering.
+ * @param {string[]} folders full paths @returns {Promise<Skill[]>}
+ */
+async function listSkillsAsync(folders) {
+  const dirLists = await Promise.all(folders.map(async (folder) => {
+    try { return await fs.promises.readdir(folder, { withFileTypes: true }); } catch { return null; }
+  }));
+  /** @type {string[]} */
+  const filesToRead = [];
+  const names = new Set();
+  for (let i = 0; i < folders.length; i++) {
+    const entries = dirLists[i];
+    if (!entries) continue;
+    const files = entries.filter((entry) => entry.isFile() && isSkillFile(entry.name)).map((entry) => entry.name)
+      .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    for (const entry of files) {
+      const key = nameOf(entry).toLowerCase();
+      if (!key || names.has(key)) continue;
+      names.add(key);
+      filesToRead.push(path.join(folders[i], entry));
+    }
+  }
+  if (!filesToRead.length) return [];
+  /** @type {Skill[]} */
+  const found = new Array(filesToRead.length);
+  let cursor = 0;
+  const workers = Math.min(6, filesToRead.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (cursor < filesToRead.length) {
+      const idx = cursor++;
+      found[idx] = await readSkillAsync(filesToRead[idx]);
+    }
+  }));
   return found;
 }
 
@@ -216,4 +288,4 @@ function switchedOn(name, off, own) {
   return typeof mine === "boolean" ? mine : !off.includes(key);
 }
 
-module.exports = { offered, offNames, switchedOn, parse, readSkill, listSkills, isSkill, nameOf, MAX_SKILLS, MAX_WHEN_CHARS, MAX_SKILL_CHARS, MAX_FILE_BYTES };
+module.exports = { offered, offNames, switchedOn, parse, readSkill, readSkillAsync, listSkills, listSkillsAsync, isSkill, nameOf, MAX_SKILLS, MAX_WHEN_CHARS, MAX_SKILL_CHARS, MAX_FILE_BYTES };

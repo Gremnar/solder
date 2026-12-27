@@ -40,7 +40,7 @@ const { WorkspaceTools, plainNames, ownFile, validGitRef, realPath, within } = r
 const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
-const { MAX_SKILLS, offered, offNames, switchedOn } = require("./skills.js");
+const { MAX_SKILLS, offered, offNames, switchedOn, listSkillsAsync } = require("./skills.js");
 const { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
 const { documentText, isOffice, decodeText, withoutSignatures, meaningFloor } = require("./docs.js");
 const os = require("node:os");
@@ -93,6 +93,34 @@ function attachmentKey(a) {
   if (a.kind === "image" && a.file) return "image:" + a.file;
   if ((a.kind === "file" || a.kind === "path") && a.full) return "path:" + String(a.full).toLowerCase();
   return "";
+}
+
+/** Non-blocking file/folder existence check for workspace and network-share paths. @param {string} file */
+async function fileExistsAsync(file) {
+  try { await fs.promises.access(file); return true; } catch { return false; }
+}
+
+/** Resolve links/junctions asynchronously, matching `ownFile`'s realpath semantics. @param {string} target */
+async function realFolderPathAsync(target) {
+  return fs.promises.realpath(target);
+}
+
+/** Async variant of `tools.skillsFolders(given)` so Settings UI never stats share folders synchronously. @param {unknown} given */
+async function skillsFoldersAsync(given) {
+  const raw = Array.isArray(given) ? given : [];
+  /** @type {string[]} */
+  const resolved = [];
+  for (const item of raw) {
+    const text = typeof item === "string" ? item : item && typeof item === "object" ? String(/** @type {any} */ (item).path ?? "") : "";
+    if (!text.trim()) continue;
+    const full = path.resolve(text.trim().replace(/^~(?=$|[\\/])/, os.homedir()));
+    if (!resolved.some((folder) => folder.toLowerCase() === full.toLowerCase())) resolved.push(full);
+  }
+  if (!resolved.length) return [];
+  const flags = await Promise.all(resolved.map(async (full) => {
+    try { return (await fs.promises.stat(full)).isDirectory(); } catch { return false; }
+  }));
+  return resolved.filter((_, idx) => flags[idx]);
 }
 
 // Translate stored outcomes for the chip only. Inspection uses the original receipt.
@@ -513,8 +541,8 @@ class SolderPanel {
         .then((pick) => { if (pick) { this.projectsView = null; this.settingsScreen.open("docs"); } });
     };
     this.settingsScreen = new SettingsScreen(context, this.savedKey, { models: () => this.models, docs: () => this.tools.docsState(),
-      skills: () => this.tools.skills(false), skillsHome: () => this.skillsFolder() || DEFAULT_SKILLS(), newSkill: () => this.newSkill(), interviewSkill: () => this.interviewSkill(), createSkill: (/** @type {string} */ name, /** @type {string} */ when) => this.createSkill(name, when),
-      deleteSkill: (/** @type {string} */ name) => this.deleteSkill(name), orgSkillsFolders: () => this.tools.skillsFolders(policy.orgSkills()),
+      skills: () => this.skillsAsync(), skillsHome: () => this.skillsFolder() || DEFAULT_SKILLS(), newSkill: () => this.newSkill(), interviewSkill: () => this.interviewSkill(), createSkill: (/** @type {string} */ name, /** @type {string} */ when) => this.createSkill(name, when),
+      deleteSkill: (/** @type {string} */ name) => this.deleteSkill(name), orgSkillsFolders: () => skillsFoldersAsync(policy.orgSkills()),
       policyChanged: () => { this.policyChanged(); },
       testEmbedding: async (/** @type {string} */ model) => {
         const text = "A test passage from Solder's settings.";
@@ -538,7 +566,7 @@ class SolderPanel {
       startEmbedding: () => this.tools.startEmbedding(), stopEmbedding: () => this.tools.stopEmbedding(),
       raiseEmbedBudget: () => this.tools.raiseEmbedBudget(),
       clearEmbedRaise: () => this.tools.embedBudget().raiseToday(null),
-      instructions: () => this.instructionsStatus(), openInstructions: () => this.openInstructions(), refreshModels: () => this.refreshModels(),
+      instructions: () => this.instructionsStatusAsync(), openInstructions: () => this.openInstructions(), refreshModels: () => this.refreshModels(),
       cacheDiscount: () => this.cacheDiscount?.state ?? null,
       visible: () => this.view?.visible !== false }, () => this.post());
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -560,6 +588,10 @@ class SolderPanel {
           if (updated) page.invalidate(); else page.refresh();
           this.post();
         }
+        if (this.settingsScreen?.view) {
+          if (this.settingsScreen._activeTab === "skills") this.settingsScreen.refreshSkills().catch(() => {});
+          else if (this.settingsScreen._activeTab === "rules") this.settingsScreen.refreshInstructions().catch(() => {});
+        }
       }),
       vscode.window.onDidChangeTextEditorSelection(() => this.postEditor()),
       ...(typeof vscode.workspace.onDidChangeTextDocument === "function"
@@ -576,6 +608,7 @@ class SolderPanel {
             this.resetRuns();
             this.foundCache = null;
             this.useChat(this.chat);
+            if (this.settingsScreen?.view) this.settingsScreen.refreshInstructions().catch(() => {});
             this.post();
           })] : []),
       ...(typeof vscode.window.onDidStartTerminalShellExecution === "function"
@@ -592,7 +625,12 @@ class SolderPanel {
           })] : []),
       ...(typeof vscode.workspace.onDidSaveTextDocument === "function"
         ? [vscode.workspace.onDidSaveTextDocument((doc) => {
-            if (doc?.uri?.scheme === "file") this.preview.onFileChanged(doc.uri.fsPath, { bySolder: false }).catch(() => {});
+            if (doc?.uri?.scheme !== "file") return;
+            this.preview.onFileChanged(doc.uri.fsPath, { bySolder: false }).catch(() => {});
+            if (this.settingsScreen?.view) {
+              if (doc.uri.fsPath.toLowerCase().endsWith(".md")) this.settingsScreen.refreshSkills().catch(() => {});
+              if (this.settingsScreen._activeTab === "rules") this.settingsScreen.refreshInstructions().catch(() => {});
+            }
           })] : []),
       this.preview,
       vscode.workspace.onDidChangeConfiguration((event) => {
@@ -2296,6 +2334,15 @@ class SolderPanel {
     return this.tools.rootOf(full) && fs.existsSync(full) ? full : "";
   }
 
+  /** Async variant of `chatFolderPath` so picker dialogs avoid blocking the UI thread on slow shares. @param {any} chat */
+  async chatFolderPathAsync(chat) {
+    const folder = this.folderOf(chat);
+    const root = this.tools.root();
+    if (!folder || (!root && !path.isAbsolute(folder))) return "";
+    const full = path.isAbsolute(folder) ? path.resolve(folder) : path.resolve(root, folder);
+    return this.tools.rootOf(full) && (await fileExistsAsync(full)) ? full : "";
+  }
+
   /**
    * A project's name for the panel, returned synchronously from cache so `post()` never stalls on slow or unreachable
    * network shares. Expired (>15 s) and UNC entries refresh asynchronously in the background.
@@ -2925,13 +2972,14 @@ class SolderPanel {
    * Attach text files (the paperclip): each is read now. One of a size to send goes whole, after your message; a longer
    * one goes by its path, for the model to read the parts it needs (without asking: you attached it). Word, Excel and
    * PowerPoint files go as their text, as read_file reads them. @param {vscode.Uri[]} [given] for the checks
+   * @param {Map<string, number>} [prefetchedSizes]
    */
-  async attachFiles(given) {
+  async attachFiles(given, prefetchedSizes) {
     if (!(await this.showChat())) return;
     const chat = this.chat, into = this.attachments;
     const picking = this.picking ??= /** @type {Map<any[], number>} */ (new Map());
     picking.set(into, (picking.get(into) || 0) + 1);
-    try { await this.pickAttachments(into, given); }
+    try { await this.pickAttachments(into, given, { chat, sizes: prefetchedSizes }); }
     finally {
       const remaining = (picking.get(into) || 1) - 1;
       if (remaining) picking.set(into, remaining);
@@ -2939,65 +2987,127 @@ class SolderPanel {
         picking.delete(into);
         if (!into.length && this.drafts.get(chat.id) === into) this.drafts.delete(chat.id);
       }
-      if (chat !== this.chat) this.trackDraft(chat);
+      if (this.store?.removed?.has(chat.id)) {
+        into.length = 0;
+        this.drafts.delete(chat.id);
+      } else if (chat !== this.chat) this.trackDraft(chat);
       this.post();
     }
   }
 
-  /** @param {any[]} into @param {vscode.Uri[]} [given] */
-  async pickAttachments(into, given) {
-    const start = this.chatFolderPath(this.chat) || this.tools.root();
-    const picked = given ?? await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectFolders: false, canSelectMany: true,
-      openLabel: "Attach", title: "Solder: attach files", ...(start ? { defaultUri: vscode.Uri.file(start) } : {}) });
+  /** @param {any[]} into @param {vscode.Uri[]} [given] @param {{chat?: any, sizes?: Map<string, number>}} [opts] */
+  async pickAttachments(into, given, opts = {}) {
+    const chat = opts.chat || this.chat;
+    const prefetchedSizes = opts.sizes instanceof Map ? opts.sizes : null;
+    let picked = given;
+    if (!picked) {
+      const start = (await this.chatFolderPathAsync(chat)) || this.tools.root();
+      picked = await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectFolders: false, canSelectMany: true,
+        openLabel: "Attach", title: "Solder: attach files", ...(start ? { defaultUri: vscode.Uri.file(start) } : {}) });
+    }
+    const list = Array.isArray(picked) ? picked : [];
+    if (!list.length) return;
     /** @type {string[]} */
     const refused = [];
-    for (const uri of picked || []) {
-      const full = uri.fsPath;
-      const name = path.basename(full);
-      const reserved = IMAGE_FILE.test(name) && into.some(a => this.reservedImages?.has(a));
-      if (!reserved && into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); break; }
-      if (into.some((a) => !this.reservedImages?.has(a) && a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
-      // A PNG or JPEG goes as an image, for a Tool model to see.
-      if (IMAGE_FILE.test(name)) {
-        if (into.some(a => a.visual && a.kind === "image")) { refused.push("Remove the inspection before attaching another image."); continue; }
-        if (this.onAssistModel()) { refused.push(`${name}: ${IMAGES_NEED_TOOLS_SHORT}`); continue; }
+    const WAVE = 6;
+    /** Read one candidate off the UI thread, reusing Explorer's stat size when present. @param {string} full @param {boolean} isImg @param {boolean} reservedNow */
+    const loadOne = async (full, isImg, reservedNow) => {
+      if (isImg) {
         try {
-          const size = fs.statSync(full).size;
+          const size = prefetchedSizes?.has(full) ? /** @type {number} */ (prefetchedSizes.get(full)) : (await fs.promises.stat(full)).size;
           if (size > MAX_IMAGE_BYTES) throw new Error(`it's bigger than ${MAX_IMAGE_BYTES / 1_000_000} MB (paste a screenshot or resize it first)`);
-          const fits = size <= remainingImageBytes(into);
-          if (!reserved && !fits) throw new Error("the attached images together are too large for one request");
-          const data = fs.readFileSync(full);
+          if (!reservedNow && size > remainingImageBytes(into)) throw new Error("the attached images together are too large for one request");
+          const data = await fs.promises.readFile(full);
           if (data.length !== size) throw new Error("the image changed while it was being read");
-          // An explicit pick of the same image takes ownership of that slot.
-          // Rollback removes only the original provisional object.
-          const slot = reserved ? into.findIndex(a => this.reservedImages?.has(a) && a.bytes === size &&
-            fromDataUrl(imageUrl(this.imagesFolder(), a.file) || "")?.equals(data)) : -1;
-          if (slot < 0 && into.length >= MAX_ATTACHMENTS) throw new Error(`only ${MAX_ATTACHMENTS} things can go with one message`);
-          if (slot < 0 && !fits) throw new Error("the attached images together are too large for one request");
-          const kept = keepImage(this.imagesFolder(), data);
-          if (slot >= 0) {
-            into[slot] = { ...into[slot], id: attachmentId(), name, ...kept };
-            continue;
-          }
-          if (into.some((a) => a.kind === "image" && a.file === kept.file)) continue;
-          into.push({ id: attachmentId(), kind: "image", name, ...kept, full: path.join(this.imagesFolder(), kept.file) });
-        } catch (error) { refused.push(`${name}: ${/** @type {Error} */ (error).message}`); }
-        continue;
+          return { kind: "image", size, data };
+        } catch (error) {
+          return { kind: "image", error: /** @type {Error} */ (error) };
+        }
       }
-      let text = null;
       try {
-        if (fs.statSync(full).size > MAX_ATTACH_BYTES) { refused.push(`${name} is too big`); continue; }
-        text = isOffice(full) ? await documentText(full) : decodeText(fs.readFileSync(full));
-      } catch { text = null; }
-      if (text === null || text.includes("\uFFFD")) { refused.push(`${name} isn't a text file Solder can read`); continue; }
-      // An Edit or another picker can settle while Office text is being read.
-      if (into.some((a) => a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
-      if (into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); break; }
-      text = withoutSignatures(text.replace(/\r\n?/g, "\n")).replace(/\s+$/, "");
-      const lines = text.split("\n").length;
-      // One too long to send whole goes by its path. It's read without asking once it's sent, not before.
-      if (text.length <= this.inlineLimit()) into.push({ id: attachmentId(), kind: "file", name, lines, text, full });
-      else into.push({ id: attachmentId(), kind: "path", name, lines, full });
+        const size = prefetchedSizes?.has(full) ? /** @type {number} */ (prefetchedSizes.get(full)) : (await fs.promises.stat(full)).size;
+        if (size > MAX_ATTACH_BYTES) return { kind: "file", tooBig: true };
+        if (isOffice(full)) {
+          const text = await documentText(full);
+          return { kind: "file", text };
+        }
+        const buf = await fs.promises.readFile(full);
+        if (buf.length > MAX_ATTACH_BYTES) return { kind: "file", tooBig: true };
+        return { kind: "file", text: decodeText(buf) };
+      } catch {
+        return { kind: "file", text: null };
+      }
+    };
+    let stop = false;
+    for (let offset = 0; offset < list.length && !stop; offset += WAVE) {
+      if (this.store?.removed?.has(chat.id)) return;
+      const batch = list.slice(offset, offset + WAVE);
+      const hasReserved = into.some((a) => this.reservedImages?.has(a));
+      const hasVisual = into.some((a) => a.visual && a.kind === "image");
+      const batchHasImage = batch.some((uri) => IMAGE_FILE.test(path.basename(uri.fsPath)));
+      const assistNow = batchHasImage ? this.onAssistModel(chat) : false;
+      const seenInWave = new Set();
+      const loaded = await Promise.all(batch.map(async (uri) => {
+        const full = uri.fsPath;
+        const name = path.basename(full);
+        const key = full.toLowerCase();
+        const isImg = IMAGE_FILE.test(name);
+        const reservedNow = isImg && hasReserved;
+        if (!reservedNow && into.length >= MAX_ATTACHMENTS) return null;
+        if (into.some((a) => !this.reservedImages?.has(a) && a.full && a.full.toLowerCase() === key)) return null;
+        if (!isImg && seenInWave.has(key)) return null;
+        seenInWave.add(key);
+        if (isImg && (hasVisual || assistNow)) return null;
+        return loadOne(full, isImg, reservedNow);
+      }));
+      if (this.store?.removed?.has(chat.id)) return;
+      for (let i = 0; i < batch.length; i++) {
+        const full = batch[i].fsPath;
+        const name = path.basename(full);
+        const reserved = IMAGE_FILE.test(name) && into.some((a) => this.reservedImages?.has(a));
+        if (!reserved && into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); stop = true; break; }
+        if (into.some((a) => !this.reservedImages?.has(a) && a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
+        // A PNG or JPEG goes as an image, for a Tool model to see.
+        if (IMAGE_FILE.test(name)) {
+          if (into.some((a) => a.visual && a.kind === "image")) { refused.push("Remove the inspection before attaching another image."); continue; }
+          if (this.onAssistModel(chat)) { refused.push(`${name}: ${IMAGES_NEED_TOOLS_SHORT}`); continue; }
+          try {
+            const res = loaded[i] || await loadOne(full, true, reserved);
+            if (this.store?.removed?.has(chat.id)) return;
+            if (res.error) throw res.error;
+            const { size, data } = /** @type {{size: number, data: Buffer}} */ (res);
+            const fits = size <= remainingImageBytes(into);
+            if (!reserved && !fits) throw new Error("the attached images together are too large for one request");
+            // An explicit pick of the same image takes ownership of that slot.
+            // Rollback removes only the original provisional object.
+            const slot = reserved ? into.findIndex((a) => this.reservedImages?.has(a) && a.bytes === size &&
+              fromDataUrl(imageUrl(this.imagesFolder(), a.file) || "")?.equals(data)) : -1;
+            if (slot < 0 && into.length >= MAX_ATTACHMENTS) throw new Error(`only ${MAX_ATTACHMENTS} things can go with one message`);
+            if (slot < 0 && !fits) throw new Error("the attached images together are too large for one request");
+            const kept = keepImage(this.imagesFolder(), data);
+            if (slot >= 0) {
+              into[slot] = { ...into[slot], id: attachmentId(), name, ...kept };
+              continue;
+            }
+            if (into.some((a) => a.kind === "image" && a.file === kept.file)) continue;
+            into.push({ id: attachmentId(), kind: "image", name, ...kept, full: path.join(this.imagesFolder(), kept.file) });
+          } catch (error) { refused.push(`${name}: ${/** @type {Error} */ (error).message}`); }
+          continue;
+        }
+        const res = loaded[i] || await loadOne(full, false, false);
+        if (this.store?.removed?.has(chat.id)) return;
+        if (res.tooBig) { refused.push(`${name} is too big`); continue; }
+        let text = res.text;
+        if (text === null || text === undefined || text.includes("\uFFFD")) { refused.push(`${name} isn't a text file Solder can read`); continue; }
+        // An Edit or another picker can settle while reading.
+        if (into.some((a) => a.full && a.full.toLowerCase() === full.toLowerCase())) continue;
+        if (into.length >= MAX_ATTACHMENTS) { refused.push(`only ${MAX_ATTACHMENTS} things can go with one message`); stop = true; break; }
+        text = withoutSignatures(text.replace(/\r\n?/g, "\n")).replace(/\s+$/, "");
+        const lines = text.split("\n").length;
+        // One too long to send whole goes by its path. It's read without asking once it's sent, not before.
+        if (text.length <= this.inlineLimit()) into.push({ id: attachmentId(), kind: "file", name, lines, text, full });
+        else into.push({ id: attachmentId(), kind: "path", name, lines, full });
+      }
     }
     if (refused.length) vscode.window.showInformationMessage(`Not attached: ${refused.join("; ")}.`);
   }
@@ -3160,12 +3270,18 @@ class SolderPanel {
     return { file };
   }
 
+  /** Skills for Settings (user + organization folders only), read off the UI thread. */
+  async skillsAsync() {
+    const folders = await skillsFoldersAsync(solderSettings().get("skillsFolders", []) || []);
+    return listSkillsAsync(folders);
+  }
+
   /** Delete one of the user's own skills (to the recycle bin), after asking. @param {string} name */
   async deleteSkill(name) {
-    const skill = this.tools.skills().find((item) => item.name === name);
+    const skill = (await this.skillsAsync()).find((item) => item.name === name);
     if (!skill) return false;
     // The organization's folders as the listing has them (~ expanded, resolved), so the check can't be dodged.
-    const org = this.tools.skillsFolders(policy.orgSkills()).some((folder) => folder.toLowerCase() === path.dirname(skill.path).toLowerCase());
+    const org = (await skillsFoldersAsync(policy.orgSkills())).some((folder) => folder.toLowerCase() === path.dirname(skill.path).toLowerCase());
     if (org) { vscode.window.showInformationMessage("That skill comes from your organization."); return false; }
     const pick = await vscode.window.showWarningMessage(`Delete the skill ${skill.name}?`, { modal: true, detail: `${skill.path} goes to the recycle bin.` }, "Delete");
     if (pick !== "Delete") return false;
@@ -3210,6 +3326,33 @@ class SolderPanel {
   }
 
   /**
+   * Async variant of `instructionsStatus` for Settings UI: resolves each workspace root's real path at most once and
+   * checks candidate instruction files concurrently off the UI thread while preserving exact containment and order.
+   * @returns {Promise<{folder: string, name: string, found: string[]}>}
+   */
+  async instructionsStatusAsync() {
+    const roots = this.tools.roots();
+    const names = plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"]));
+    const perRoot = await Promise.all(roots.map(async (root) => {
+      /** @type {Promise<string> | null} */
+      let homePromise = null;
+      const homeOf = () => (homePromise ??= realFolderPathAsync(root).then((p) => p.toLowerCase().replace(/[\\/]+$/, ""), () => ""));
+      const hits = await Promise.all(names.map(async (name) => {
+        const full = path.join(root, name);
+        try {
+          const st = await fs.promises.stat(full);
+          if (!st.isFile()) return "";
+          const [real, home] = await Promise.all([realFolderPathAsync(full), homeOf()]);
+          if (!home || !real.toLowerCase().startsWith(home + path.sep)) return "";
+          return roots.length > 1 ? `${path.basename(root)}/${name}` : name;
+        } catch { return ""; }
+      }));
+      return hits.filter(Boolean);
+    }));
+    return { folder: roots[0] ? path.basename(roots[0]) : "", name: names[0] || "AGENTS.md", found: perRoot.flat() };
+  }
+
+  /**
    * Settings' Create (or Open) for the instruction file: it's a file you make yourself, so this makes it, with a few
    * lines on what to put in it, and opens it to write. One that's there is opened as it is, never overwritten.
    * @returns {Promise<string>} what to say ("" when it opened)
@@ -3218,12 +3361,24 @@ class SolderPanel {
     const root = folder || this.tools.roots()[0];
     if (!root) return "Open a folder first: an instruction file lives in a project's top folder.";
     const names = plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"]));
+    /** @type {Promise<string> | null} */
+    let homePromise = null;
+    const homeOf = () => (homePromise ??= realFolderPathAsync(root).then((p) => p.toLowerCase().replace(/[\\/]+$/, ""), () => ""));
+    const existing = await Promise.all(names.map(async (candidate) => {
+      const full = path.join(root, candidate);
+      try {
+        const st = await fs.promises.stat(full);
+        if (!st.isFile()) return false;
+        const [real, home] = await Promise.all([realFolderPathAsync(full), homeOf()]);
+        return !!home && real.toLowerCase().startsWith(home + path.sep);
+      } catch { return false; }
+    }));
     // The file asked for, when it's one of the instruction files and there (a project with two shows an Edit for each).
-    const wanted = names.find((candidate) => candidate.toLowerCase() === asked.toLowerCase() && ownFile(path.join(root, candidate), root));
-    const name = wanted || names.find((candidate) => ownFile(path.join(root, candidate), root)) || names[0] || "AGENTS.md";
+    const wanted = names.find((candidate, idx) => existing[idx] && candidate.toLowerCase() === asked.toLowerCase());
+    const name = wanted || names.find((_, idx) => existing[idx]) || names[0] || "AGENTS.md";
     const file = path.join(root, name);
     try {
-      fs.writeFileSync(file, INSTRUCTIONS_STARTER, { flag: "wx" });
+      await fs.promises.writeFile(file, INSTRUCTIONS_STARTER, { flag: "wx" });
     } catch (error) {
       if (/** @type {any} */ (error)?.code !== "EEXIST") return `Solder couldn't make ${name} (${/** @type {any} */ (error)?.code || error}).`;
     }
@@ -4999,7 +5154,6 @@ class SolderPanel {
     const restoreParts = Array.isArray(queued.restore) ? queued.restore : [];
     // Never deliver or honor attachments across a different chat.
     if (restoreParts.some((part) => part?.chatId && part.chatId !== target.id)) return;
-    if (this.folderMissing(target) || vscode.workspace.isTrusted === false) { this.recoverSteering(target, queued); return; }
     const kept = [];
     const seen = new Set();
     for (const part of restoreParts) {
@@ -5011,8 +5165,26 @@ class SolderPanel {
         kept.push(a);
       }
     }
+    // Revalidate all path attachments concurrently off the UI thread, and share the results with recoverSteering.
+    const pathSet = new Set();
+    for (const a of kept) if (a.kind === "path" && a.full) pathSet.add(a.full);
+    for (const part of restoreParts) {
+      for (const a of part?.attachments || []) if (a?.kind === "path" && a.full) pathSet.add(a.full);
+    }
+    /** @type {Map<string, boolean>} */
+    const knownExists = new Map();
+    if (pathSet.size) {
+      const checked = await Promise.all([...pathSet].map(async (full) => /** @type {[string, boolean]} */ ([full, await fileExistsAsync(full)])));
+      for (const [full, ok] of checked) knownExists.set(full, ok);
+      // Re-check chat deletion and concurrent run state after awaiting share I/O.
+      if (this.store?.removed?.has(target.id)) return;
+      if (this.store?.known?.has(target.id) && this.store.file && !fs.existsSync(this.store.file(target.id))) return;
+      const activeAfter = this.runs.get(target.id);
+      if (activeAfter) { activeAfter.engine.steer(queued.text, { context: queued.context, chips: queued.chips, restore: queued.restore }); this.post(); return; }
+    }
+    if (this.folderMissing(target) || vscode.workspace.isTrusted === false) { this.recoverSteering(target, queued, knownExists); return; }
     if (kept.length) {
-      if (policy.error) { this.recoverSteering(target, queued); return; }
+      if (policy.error) { this.recoverSteering(target, queued, knownExists); return; }
       const s = this.settings();
       const curModel = this.recipientModel(target, s);
       const curEndpoint = String(solderSettings().get("endpoint", "") || "");
@@ -5023,12 +5195,12 @@ class SolderPanel {
         const r = part.recipient;
         return r.endpoint !== curEndpoint || r.project !== curProject || (s.modelLocked && r.model !== curModel) || (r.readOnly === false && curReadOnly);
       });
-      const missingPath = kept.some((a) => a.kind === "path" && !(a.full && fs.existsSync(a.full)));
-      if (shifted || missingPath) { this.recoverSteering(target, queued); return; }
+      const missingPath = kept.some((a) => a.kind === "path" && !(a.full && knownExists.get(a.full)));
+      if (shifted || missingPath) { this.recoverSteering(target, queued, knownExists); return; }
     }
     const extraAttached = kept.filter((a) => a.kind === "path" && a.full).map((a) => String(a.full).toLowerCase());
     const run = this.beginRun(target, { extraAttached });
-    if (!run) { this.recoverSteering(target, queued); return; }
+    if (!run) { this.recoverSteering(target, queued, knownExists); return; }
     this.errors.delete(target.id);
     const savedNotes = Array.isArray(target.notes) ? [...target.notes] : [];
     const { parts, scratch } = this.turnContextPrefix(target);
@@ -5046,7 +5218,7 @@ class SolderPanel {
       .catch(() => {}).finally(() => {
         if (!admitted()) {
           if (savedNotes.length) target.notes = [...savedNotes, ...(target.notes || [])];
-          this.recoverSteering(target, queued);
+          this.recoverSteering(target, queued, knownExists);
         }
       });
   }
@@ -5055,9 +5227,9 @@ class SolderPanel {
    * What was typed while Solder worked and never went (a Stop, a failure, taken back, or refused as a message of its
    * own): back in its own chat's box once, before anything typed there since, with what it had attached that can still
    * be reviewed; what can't is named. Never sent again by itself, and nothing for a deleted chat.
-   * @param {any} chat @param {{text?: string, restore?: any[]}} queued
+   * @param {any} chat @param {{text?: string, restore?: any[]}} queued @param {Map<string, boolean>} [knownExists]
    */
-  recoverSteering(chat, queued) {
+  recoverSteering(chat, queued, knownExists) {
     const id = chat?.id;
     if (!id || this.store?.removed?.has(id)) return;
     const parts = queued.restore?.length ? queued.restore : [{ typed: queued.text || "" }];
@@ -5065,10 +5237,11 @@ class SolderPanel {
     const dropped = parts.flatMap((part) => part.dropped || []);
     const box = this.drafts.get(id) || [];
     const seen = new Set(box.map(attachmentKey).filter(Boolean));
+    const exists = (/** @type {string} */ full) => knownExists?.has(full) ? !!knownExists.get(full) : fs.existsSync(full);
     for (const a of parts.flatMap((part) => part.attachments || [])) {
       const key = attachmentKey(a);
       if (key && seen.has(key)) continue; // attached again since: that one stays
-      if (a.kind === "path" && !(a.full && fs.existsSync(a.full))) dropped.push(`${a.name} (no longer there)`);
+      if (a.kind === "path" && !(a.full && exists(a.full))) dropped.push(`${a.name} (no longer there)`);
       else if (box.length >= MAX_ATTACHMENTS) dropped.push(`${attachmentLabel(a)} (the box is full)`);
       else {
         box.push(a);

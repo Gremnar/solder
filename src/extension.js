@@ -156,11 +156,28 @@ async function activate(context) {
     }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
     vscode.commands.registerCommand("solder.addFileToChat", async (/** @type {vscode.Uri | undefined} */ uri, /** @type {vscode.Uri[] | undefined} */ uris) => {
       const list = Array.isArray(uris) && uris.length ? uris : uri ? [uri] : [];
-      const files = list.filter((u) => { try { return !!u?.fsPath && fs.statSync(u.fsPath).isFile(); } catch { return false; } });
+      if (!list.length) return;
+      /** @type {Map<string, number>} */
+      const sizes = new Map();
+      const kept = new Array(list.length);
+      let cursor = 0;
+      const workers = Math.min(6, list.length);
+      await Promise.all(Array.from({ length: workers }, async () => {
+        while (cursor < list.length) {
+          const i = cursor++;
+          const u = list[i];
+          if (!u?.fsPath) continue;
+          try {
+            const st = await fs.promises.stat(u.fsPath);
+            if (st.isFile()) { kept[i] = u; sizes.set(u.fsPath, st.size); }
+          } catch { /* skip missing or unreadable entries */ }
+        }
+      }));
+      const files = kept.filter(Boolean);
       if (!files.length) return;
       await vscode.commands.executeCommand("solder.chat.focus");
       if (!(await panel.showChat())) return;
-      await panel.attachFiles(files);
+      await panel.attachFiles(files, sizes);
       panel.focusInput();
     }),
     vscode.commands.registerCommand("solder.generateCommitMessage", (/** @type {any} */ scmArg) => panel.generateCommitMessage(scmArg)),
