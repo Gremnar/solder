@@ -98,6 +98,7 @@ test("run tool schema and system guidance are concise and PowerShell-aware witho
     assert.equal(system, runSystem(base(), false));
     assert.match(system, /built-in file, search, edit, diagnostics, and Git tools/);
     assert.match(run.description, /PowerShell on Windows/);
+    assert.match(run.description, /stdout and stderr are already captured.*2>&1/);
     assert.doesNotMatch(system + run.description, /only call in its reply|can't run commands|Do not try to work around/i);
     assert.equal(rest(system), rest(base()));
   }
@@ -244,7 +245,13 @@ test("RUN.report, pinnedPrefixOf, parseArguments, and legacy labelOf work as exp
     { args: { command: "npm test", cwd: "pkg", timeout_seconds: 60 } });
   assert.deepEqual(parseArguments("run", JSON.stringify({ command: "npm test", timeout_seconds: "45" }), false),
     { args: { command: "npm test", timeout_seconds: 45 } });
-  assert.equal(parseArguments("run", runCall.arguments, true).problem, RUN.invalid);
+  assert.deepEqual(parseArguments("run", JSON.stringify({ command: "npm test", explanation: null, cwd: null, timeout_seconds: null }), false),
+    { args: { command: "npm test" } });
+  assert.equal(parseArguments("run", runCall.arguments, true).problem, TEXTS.cutOff);
+  assert.match(parseArguments("run", JSON.stringify({ command: "npm test", cwd: "src\ttests" }), false).problem, /\binvalid cwd\b/);
+  assert.match(parseArguments("run", JSON.stringify({ command: "npm test", extra: 1 }), false).problem, /unexpected field: extra/);
+  assert.match(parseArguments("run", JSON.stringify({ command: "npm test", timeout_seconds: 0 }), false).problem, /\binvalid timeout_seconds\b/);
+  assert.match(parseArguments("run", '{"command":"echo C:\\work\\a","cwd":"packages\\worker"}', false).problem, /not valid JSON/);
 
   assert.equal(labelOf("run", { command: "npm test", cwd: "pkg" }), "Run npm test · in pkg");
   assert.equal(labelOf("run", { program: "python", args: ["verify.py"], cwd: "tools" }), "Run python verify.py · in tools");

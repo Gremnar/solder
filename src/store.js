@@ -970,16 +970,11 @@ class ChatStore {
    * @param {string} id @param {{revision?: string, seen?: string, unreadable?: boolean}} [options] @returns {boolean | "changed"}
    */
   remove(id, { revision, seen, unreadable = false } = {}) {
-    // Share the writer's lock. Decline a busy delete instead of cleaning up a
-    // live chat or deleting a new checkpoint between inspection and unlink.
+    // Share the writer's lock and stale-lock recovery checks. Decline a live
+    // writer instead of cleaning up an active chat or racing a checkpoint.
     const target = this.file(id);
-    const lock = target + ".lock";
-    let fd;
-    try { fd = fs.openSync(lock, "wx"); }
-    catch (error) {
-      if (/** @type {any} */ (error).code === "EEXIST") return false;
-      throw error;
-    }
+    const release = tryAcquireFileLockSync(target);
+    if (!release) return false;
     try {
       let current;
       try { current = parse(fs.readFileSync(target, "utf8")); }
@@ -992,7 +987,7 @@ class ChatStore {
         if (now !== revision && (seen === undefined || now !== seen)) return "changed";
       }
       fs.rmSync(target, { force: true });
-    } finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
+    } finally { release(); }
     this.removed.add(id);
     this.missing.delete(id);
     this.listed = null;
@@ -1024,6 +1019,78 @@ const CHAT_LOCK_SLEEP_MS = 25;
 const CHAT_LOCK_QUICK_TRIES = 3;
 /** Errors creating a lock file that pass on Windows (a lock being deleted, a scanner holding it): tried until the deadline. */
 const CHAT_LOCK_PASSING = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/**
+ * Whether an existing chat lockfile is abandoned and safe to recover.
+ * Never infer an abandoned writer from file age alone while its recorded PID is still alive.
+ * @param {number} age @param {string} raw
+ */
+function isLockStale(age, raw) {
+  if (!raw.trim()) return age > 2_000;
+  let info;
+  try { info = JSON.parse(raw); } catch { return age > 2_000; }
+  const pid = Number(info?.pid);
+  if (Number.isInteger(pid) && pid > 0) {
+    if (pid === process.pid) return false;
+    try { process.kill(pid, 0); return false; } catch (e) {
+      return /** @type {any} */ (e)?.code === "ESRCH";
+    }
+  }
+  return age > CHAT_LOCK_STALE_MS;
+}
+
+/**
+ * Synchronous single-pass lock acquisition with stale-lock recovery for `ChatStore.remove()`.
+ * Returns a token-verified release function, or `null` if an active writer currently holds the lock.
+ * @param {string} target
+ */
+function tryAcquireFileLockSync(target) {
+  const lock = `${target}.lock`;
+  const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const payload = JSON.stringify({ pid: process.pid, token, at: Date.now() });
+  for (let attempt = 0; attempt <= CHAT_LOCK_QUICK_TRIES; attempt++) {
+    let fd;
+    try { fd = fs.openSync(lock, "wx"); } catch (error) {
+      if (/** @type {any} */ (error)?.code !== "EEXIST") throw error;
+    }
+    if (fd !== undefined) {
+      try {
+        fs.writeFileSync(fd, payload, "utf8");
+        fs.closeSync(fd);
+      } catch (error) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+        try { fs.rmSync(lock, { force: true }); } catch { /* ignore */ }
+        throw error;
+      }
+      return () => {
+        try {
+          const cur = JSON.parse(fs.readFileSync(lock, "utf8"));
+          if (cur?.token === token) fs.rmSync(lock, { force: true });
+        } catch { /* already gone */ }
+      };
+    }
+    let stale = false;
+    let prevRaw = "";
+    try {
+      const st = fs.statSync(lock);
+      const age = Date.now() - st.mtimeMs;
+      prevRaw = fs.readFileSync(lock, "utf8");
+      stale = isLockStale(age, prevRaw);
+    } catch (e) {
+      if (/** @type {any} */ (e)?.code === "ENOENT") continue;
+      return null;
+    }
+    if (!stale) return null;
+    try {
+      if (!prevRaw || fs.readFileSync(lock, "utf8") === prevRaw) {
+        fs.rmSync(lock, { force: true });
+      }
+    } catch (e) {
+      if (/** @type {any} */ (e)?.code !== "ENOENT") return null;
+    }
+  }
+  return null;
+}
 
 /**
  * Acquire a recoverable per-file lockfile so cross-window settle -> rename/delete runs atomically. Every way of not
@@ -1082,19 +1149,8 @@ async function acquireFileLock(target, { waitMs = CHAT_LOCK_WAIT_MS } = {}) {
     try {
       const st = await fs.promises.stat(lock);
       const age = Date.now() - st.mtimeMs;
-      if (age > CHAT_LOCK_STALE_MS) stale = true;
-      else {
-        prevRaw = await fs.promises.readFile(lock, "utf8");
-        if (!prevRaw.trim()) {
-          if (age > 2_000) stale = true; // creator just opened with "wx" and hasn't finished writing payload
-        } else {
-          const info = JSON.parse(prevRaw);
-          const pid = Number(info?.pid);
-          if (pid && pid !== process.pid) {
-            try { process.kill(pid, 0); } catch (e) { if (/** @type {any} */ (e)?.code === "ESRCH") stale = true; }
-          }
-        }
-      }
+      prevRaw = await fs.promises.readFile(lock, "utf8");
+      stale = isLockStale(age, prevRaw);
     } catch (e) {
       if (/** @type {any} */ (e)?.code === "ENOENT") { await again(true); continue; }
       if (/** @type {any} */ (e)?.code) problem = e;

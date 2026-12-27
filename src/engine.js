@@ -15,9 +15,9 @@
 
 const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
-const { testFiles } = require("./test-runner.js");
-const { validCommand, normalizeExplanation } = require("./command-runner.js");
-const { TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { testFiles, testArgsProblem } = require("./test-runner.js");
+const { validCommand, commandProblem, normalizeExplanation } = require("./command-runner.js");
+const { MEMORY_TOOLS, TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
 const memoryProtocol = require("./memory-protocol.js");
 const { normalizeLockPath } = require("./runs.js");
@@ -586,10 +586,15 @@ class Engine {
     // Only ordinary foreground requests have this service. A memory
     // exchange counts as a step, but its private data never enters chat.
     const memory = this.host.memory;
+    let memorySteps = 0;
     const handleMemory = async (/** @type {any} */ step) => {
       if (signal.aborted) throw new Cancelled();
       if (++rounds > maxRounds) throw new Error(TEXTS.notRunLimit);
-      if (!this.steers.length) return memory?.operate(step);
+      if (!this.steers.length) {
+        if (++memorySteps > 12) throw new Error(TEXTS.notRunLimit);
+        return memory?.operate(step);
+      }
+      memorySteps = 0;
       // No durable tool result to carry this steer. Keep it in the same
       // turn so Stop/Resume retains the text and invalidates earlier evidence.
       const { text, content, chips } = this._takeSteer();
@@ -704,6 +709,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         offeredRun = tools.some(tool => tool.function.name === "run");
         offeredWorkers = tools.some(tool => tool.function.name === "delegate");
         offeredWrites = tools.some(tool => tool.function.name === "edit_file");
+        const offeredChanges = tools.some(tool => tool.function.name === "changes");
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
         // Compaction can release the receipt identifying a worker.
@@ -735,7 +741,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun);
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, this._lastSentMemoryTools || "", offeredChanges);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
@@ -817,6 +823,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
         offeredWorkers && !interrupted, offeredWrites, offeredTests && !interrupted, offeredRun && !interrupted);
       if (signal.aborted) throw new Cancelled();
+      if (chat.messages.slice(firstResult).some(m => !m.meta?.failed)) memory?.noteProgress?.();
       // A finished assignment can exceed the retention cap or fail after it
       // claimed the old thread. Stop offering that ID in the very next request.
       refreshRoster = chat.messages.slice(firstResult).some(m =>
@@ -1101,7 +1108,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     };
     /** Start compatible neighbour calls in parallel, up to READS_AT_ONCE in all. */
     const startAhead = (/** @type {number} */ from) => {
-      if (signal.aborted || batchChars >= batchLimit) return; // stopped, or the reply's results are already as much as one may bring back
+      if (signal.aborted || this.steers.length || batchChars >= batchLimit) return; // stopped, steered, or the reply's results are already as much as one may bring back
       const fromEditDelegate = isEditDelegate(from);
       // Reserve worst-case space before paying for another report. Direct reads
       // retain their usual concurrency, even when no more scouts would fit.
@@ -1177,7 +1184,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
               : offeredTests && offeredWrites && !assistLane && now.testRunner === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
               : { output: TESTS.unavailable, summary: "Tests not run", failed: true };
           } else if (calls.length !== 1 || parsed.problem) {
-            result = { output: calls.length !== 1 ? TESTS.separate : TESTS.invalid, summary: "Tests not run", failed: true };
+            result = { output: calls.length !== 1 ? TESTS.separate : parsed.problem, summary: "Tests not run", failed: true };
             skip = TEXTS.notRun;
           } else {
             result = await this._runTests(chat, call.id, parsed.args, label, signal);
@@ -1219,6 +1226,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } else if (name === "delegate" && (decision === "full"
           || (!parsed.problem && (!automatic || decision === "run") && batchChars + (automatic?.cost(index) ?? MAX_REPORT_CHARS) > batchLimit))) {
           result = { output: TEXTS.notRunFull, summary: "Not run (batch budget): " + label, failed: true };
+        } else if (this.steers.length && !ahead.has(index)) {
+          skip = TEXTS.notRunSteered;
+          result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (name !== "delegate" && isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
           // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
           // keep (a folder's instructions, given once) still is.
@@ -1280,6 +1290,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             else dependencies.direct(parsed.args.path);
           }
           if (signal.aborted) skip = TEXTS.notRunStopped;
+          else if (this.steers.length && !skip) skip = TEXTS.notRunSteered;
         }
         if (refused && Object.hasOwn(TOOLS, name) && !READ_ONLY.has(name) && !signal.aborted) {
           // As if it had run and failed: what was built on it is skipped (a reviewer found it went ahead). An edit or write
@@ -1700,6 +1711,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const memory = side ? undefined : this.host.memory;
     const suffix = memory ? request.memoryContext ?? memory.context() : "";
     if (memory) request = memory.prepare(request, suffix);
+    if (!side && !request.assist) {
+      this._lastSentMemoryTools = (request.tools || [])
+        .map((/** @type {any} */ t) => t?.function?.name)
+        .filter((/** @type {any} */ n) => typeof n === "string" && n.startsWith("memory_"))
+        .join(",");
+    }
     if (request.assist && !side) delete request.memoryContext;
     let uncertainTried = false;
     let emptyTried = false;
@@ -1723,6 +1740,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let told = 0;
       let visibleLen = 0;
       let heldBack = "";
+      let holding = false;
       let recentTail = "";
       let cutFound = false;
       const visible = side ? undefined : memoryProtocol.stream();
@@ -1735,13 +1753,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (side) return;
           if (!request.assist) { this.emit({ type: "delta", chat: chat.id, text }); return; }
           // An Assist reply streams its tool requests as text: only the words before them are shown.
-          // Fast-path O(1) streaming: scan only a rolling tail unless a fence (``) or bare JSON opener appears,
-          // and stop scanning once a tool request cut is found.
+          // Fast-path O(1) streaming: scan only a rolling tail unless a fence (``), bare JSON opener, or pending candidate is active,
+          // and stop scanning once a confirmed tool request cut is found.
           if (!cutFound) {
             const scan = recentTail + text;
             recentTail = scan.length > 160 ? scan.slice(-160) : scan;
             const maybeTrigger = scan.includes("``") || /(?:^|\n)[ \t]*\{/.test(scan);
-            if (!maybeTrigger) {
+            if (!maybeTrigger && !holding) {
               const combined = heldBack + text;
               const trail = /`{1,3}$/.exec(combined);
               const out = trail ? combined.slice(0, trail.index) : combined;
@@ -1756,7 +1774,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
                 this.emit({ type: "delta", chat: chat.id, text: diff });
               }
               heldBack = full.slice(visibleLen).match(/^`{1,3}$/)?.[0] || "";
-              // Real tool cut found (not merely 1–3 held-back trailing backticks): stop scanning visibleText.
+              holding = visibleLen + heldBack.length < full.length;
+              // Confirmed tool cut found (not merely a held-back ambiguous fence prefix): stop scanning visibleText.
               if (visibleText(full, false).length < full.trimEnd().length) cutFound = true;
             }
           }
@@ -1843,7 +1862,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     }
     const epoch = chat.compaction ? chat.compaction.through : 0;
     const p = c.cachePrefix;
-    if (!canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate)) {
+    if (!canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate, liveHasGit)) {
       c.cachePrefix = { epoch, workerRules: WORKER_RULES, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, system: liveSystem, liveHash: hashText(liveSystem), compactAt: ec.compactAt };
       return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), changed: true };
     }
@@ -1866,9 +1885,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   /**
    * Detect unexpected drops in cached prompt tokens between consecutive Tool replies in the same epoch and model,
    * recording `chat.usage.cacheDrops` and emitting `cache-drop` with elapsed idle time for diagnostics.
-   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run]
+   * When the outgoing `memory_*` tool list changed between replies, attribute it separately instead of flagging an
+   * unexplained cache drop.
+   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run] @param {string} [memoryTools] @param {boolean} [changes]
    */
-  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false) {
+  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, memoryTools = "", changes = true) {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -1877,13 +1898,21 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const u = /** @type {any} */ (chat.usage);
     const prev = u.lastReply;
     if (prev && prev.epoch === epoch && prev.model === model && prev.workers === workers && !!prev.tests === tests && !!prev.run === run
+      && (prev.changes === undefined || !!prev.changes === changes)
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
       && prompt >= prev.prompt * 0.9 && cached < prev.cached * 0.6) {
       const idleMs = Math.max(0, nowMs - (prev.at || nowMs));
-      u.cacheDrops = (u.cacheDrops || 0) + 1;
-      this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
+      const prevMemoryTools = typeof prev.memoryTools === "string" ? prev.memoryTools : "";
+      if (prevMemoryTools !== memoryTools) {
+        u.memoryToolCacheDrops = (u.memoryToolCacheDrops || 0) + 1;
+        this.emit({ type: "cache-drop-explained", chat: chat.id, reason: "memory-tools",
+          prevMemoryTools, memoryTools, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
+      } else {
+        u.cacheDrops = (u.cacheDrops || 0) + 1;
+        this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
+      }
     }
-    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run };
+    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, memoryTools, changes };
   }
 
   /**
@@ -2002,8 +2031,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const warmAsk = `${TEXTS.compaction}\n\n${TEXTS.compactionNoTools}` + (focus ? `\n\n${TEXTS.compactionFocus(focus)}` : "");
           warmMessages.push({ role: "user", content: warmAsk });
           try {
+            const warmTools = this.host.memory?.activeNativeTools?.() ? [...effective.tools, ...MEMORY_TOOLS] : effective.tools;
             const warmReply = await this._patient(chat, {
-              model: modelOf(chat, settings), signal, effort: "low", tools: effective.tools,
+              model: modelOf(chat, settings), signal, effort: "low", tools: warmTools,
               messages: warmMessages, noUncertainRetry: true,
             }, true, reserve);
             this._spend(chat, warmReply.usage, warmReply.credits, false, true);
@@ -2480,6 +2510,7 @@ function tokenReport(chat, system, tools, options = {}) {
       (u.thinking ? ` (${n(u.thinking)} ${u.thinkingExtra ? "thinking" : "of it thinking"})` : "") + (u.side ? ` · ${n(u.side)} on summaries and titles` : "") +
       (saved ? ` · ~${n(saved)} saved by cache (~${Math.round(share * 100)}% discount)` : "") +
       (u.cacheDrops ? ` · ${u.cacheDrops} cache drop${u.cacheDrops === 1 ? "" : "s"}` : "") +
+      (u.memoryToolCacheDrops ? ` · ${u.memoryToolCacheDrops} cache drop${u.memoryToolCacheDrops === 1 ? "" : "s"} after memory tool change` : "") +
       (chat.usage.tokens - counted > 100 ? ` · ${n(chat.usage.tokens - counted)} from before this was recorded` : ""));
     if (u.by) lines.push("What the tokens in carried, over every request:", ...table(u.by));
   } else if (chat.usage.tokens && !u.subagentTokens) lines.push(`Where this chat's tokens went: not recorded (its ${n(chat.usage.tokens)} tokens were used before Solder kept count by kind).`);
@@ -2704,7 +2735,7 @@ function offersDelegation(chat, settings) {
   const meta = chat?.messages?.length ? chat.messages[taskStart(chat)]?.meta : null;
   const prefix = /** @type {any} */ (chat)?.cachePrefix;
   return !!meta?.workersClosed && !meta.direct && !meta.hideWorkers && allowsDelegation(undefined, settings)
-    && canReusePrefix(chat, prefix, !!settings?.readOnly, settings?.hasDocs !== false, true)
+    && canReusePrefix(chat, prefix, !!settings?.readOnly, settings?.hasDocs !== false, true, settings?.hasGit !== false)
     && epochCacheSettings(chat, settings).cacheDiscount === "on";
 }
 
@@ -3142,11 +3173,14 @@ function epochCacheSettings(chat, settings) {
 
 /** The preview also decides whether a request can skip rebuilding the live system.
  * Keep it in sync with the request path when a saved prefix becomes invalid.
- * @param {Chat} chat @param {any} p @param {boolean} readOnly @param {boolean} hasDocs @param {boolean} allowDelegate */
-function canReusePrefix(chat, p, readOnly, hasDocs, allowDelegate) {
+ * Mirror SIM-023's `hasDocs` rule for `hasGit`: gaining Git (`false → true`) refreshes immediately so `changes` is
+ * offered, while losing Git (`true → false`) keeps the warm prefix intact (avoiding KV cache busts on folder switches
+ * or transient share probes; `changes` safely refuses in non-Git folders).
+ * @param {Chat} chat @param {any} p @param {boolean} readOnly @param {boolean} hasDocs @param {boolean} allowDelegate @param {boolean} [hasGit] */
+function canReusePrefix(chat, p, readOnly, hasDocs, allowDelegate, hasGit = false) {
   return !!p && typeof p.system === "string"
     && p.epoch === (chat.compaction ? chat.compaction.through : 0) && chat.messages.length > p.epoch
-    && p.readOnly === readOnly && !(hasDocs && !p.hasDocs)
+    && p.readOnly === readOnly && !(hasDocs && !p.hasDocs) && !(hasGit && p.hasGit === false)
     && !!p.allowDelegate === allowDelegate && (!allowDelegate || p.workerRules === WORKER_RULES);
 }
 
@@ -3220,7 +3254,7 @@ function basePrefix(chat, liveSystem, settings) {
   const liveAllowDelegate = offersDelegation(chat, settings);
   const p = /** @type {any} */ (chat).cachePrefix;
   if (epochCacheSettings(chat, settings).cacheDiscount === "on"
-    && canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate)) {
+    && canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate, liveHasGit)) {
     return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, liveAllowDelegate), pinned: true };
   }
   return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), pinned: false };
@@ -3229,22 +3263,32 @@ function basePrefix(chat, liveSystem, settings) {
 /** A call's arguments checked against its definition. */
 function parseArguments(/** @type {string} */ name, /** @type {string} */ text, /** @type {boolean} */ cutOff) {
   if (name === "run_tests") {
-    try {
-      const args = JSON.parse(text);
-      if (!cutOff && testFiles(args)) return { args };
-    } catch { /* exact JSON only */ }
-    return { args: {}, problem: TESTS.invalid };
+    if (cutOff) return { args: {}, problem: TEXTS.cutOff };
+    let args;
+    try { args = JSON.parse(text); } catch { return { args: {}, problem: `${TESTS.invalid} (arguments were not valid JSON)` }; }
+    if (!args || typeof args !== "object" || Array.isArray(args)) return { args: {}, problem: `${TESTS.invalid} (arguments must be a JSON object)` };
+    if (args.scratch === null) delete args.scratch;
+    const problem = testArgsProblem(args);
+    if (problem) return { args: {}, problem: `${TESTS.invalid} (${problem})` };
+    const normalized = testFiles(args);
+    if (!normalized) return { args: {}, problem: `${TESTS.invalid} (invalid files)` };
+    args.files = normalized;
+    return { args };
   }
   if (name === "run") {
-    try {
-      const args = JSON.parse(text);
-      if (!cutOff && args && typeof args === "object" && !Array.isArray(args)) {
-        if (typeof args.timeout_seconds === "string" && /^\d+(?:\.\d+)?$/.test(args.timeout_seconds)) {
-          args.timeout_seconds = Number(args.timeout_seconds);
-        }
-        if (validCommand(args)) return { args };
-      }
-    } catch { /* invalid JSON */ }
+    if (cutOff) return { args: {}, problem: TEXTS.cutOff };
+    let args;
+    try { args = JSON.parse(text); } catch { return { args: {}, problem: `${RUN.invalid} (arguments were not valid JSON)` }; }
+    if (!args || typeof args !== "object" || Array.isArray(args)) return { args: {}, problem: `${RUN.invalid} (arguments must be a JSON object)` };
+    if (args.cwd === null) delete args.cwd;
+    if (args.timeout_seconds === null) delete args.timeout_seconds;
+    if (args.explanation === null) delete args.explanation;
+    if (typeof args.timeout_seconds === "string" && /^\d+(?:\.\d+)?$/.test(args.timeout_seconds)) {
+      args.timeout_seconds = Number(args.timeout_seconds);
+    }
+    const problem = commandProblem(args);
+    if (problem) return { args: {}, problem: `${RUN.invalid} (${problem})` };
+    if (validCommand(args)) return { args };
     return { args: {}, problem: RUN.invalid };
   }
   const definition = Object.hasOwn(TOOLS, name) ? TOOLS[/** @type {keyof TOOLS} */ (name)] : null;

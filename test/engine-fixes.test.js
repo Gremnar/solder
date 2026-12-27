@@ -147,3 +147,222 @@ test("problems settled after a reply's edits are saved and shown, and edits by a
   const second = events.indexOf(events.filter((event) => event.type === "thinking")[1]);
   assert.equal(events.slice(0, second).filter((event) => event.type === "message").length, 5, "your message, the reply, two results, then once more with the problems");
 });
+
+test("steering during a file edit pauses unstarted edits, approvals and lookahead in Tool and Assist while keeping Stop distinct", async () => {
+  const calls = [
+    call("e1", "edit_file", { path: "a.js", old_text: "1", new_text: "2" }),
+    call("e2", "edit_file", { path: "b.js", old_text: "1", new_text: "2" }),
+    call("w1", "write_file", { path: "c.js", content: "hi" }),
+    call("r1", "remove_item", { path: "d.js" }),
+  ];
+  const assistReply = calls.map((c) => "```tool\n" + JSON.stringify({ tool: c.name, ...JSON.parse(c.arguments) }) + "\n```").join("\n");
+  for (const lane of ["tool", "assist"]) {
+    const ran = /** @type {string[]} */ ([]);
+    const approvals = /** @type {string[]} */ ([]);
+    const events = /** @type {any[]} */ ([]);
+    const sent = /** @type {any[]} */ ([]);
+    /** @type {Engine} */
+    let eng;
+    let step = 0;
+    eng = new Engine({
+      settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 0, assistMaxRounds: 10,
+        ...(lane === "assist" ? { assistModels: ["model-a"] } : {}) }),
+      client: { async reply(req) {
+        sent.push(req);
+        step++;
+        if (step === 1) return lane === "assist"
+          ? { content: assistReply, calls: [], finishReason: "stop", usage: { total_tokens: 10 } }
+          : { content: "", calls, finishReason: "tool_calls", usage: { total_tokens: 10 } };
+        return { content: "redirected", calls: [], finishReason: "stop", usage: { total_tokens: 10 } };
+      } },
+      host: {
+        systemPrompt: async () => "SYSTEM",
+        assistContext: async () => ({ workspace: "W" }),
+        save: async () => {},
+        needsApproval: (name) => (name === "remove_item" ? "remove?" : null),
+        settleEdits: async () => [{ path: "a.js", text: "\nNo new problems.", summary: "" }],
+        runTool: async (name, args) => {
+          ran.push(`${name}:${args.path}`);
+          if (args.path === "a.js") eng.steer("Leave b, c and d alone.");
+          return { output: `Edited ${args.path}`, summary: `Edited ${args.path}`, change: { path: args.path, backup: "b-" + args.path } };
+        },
+      },
+      onEvent: (ev) => {
+        events.push(ev);
+        if (ev.type === "approval") { approvals.push(`${ev.name}:${ev.args.path}`); setImmediate(() => eng.decide(ev.id, { decision: "allow" })); }
+      },
+    });
+    const chat = { ...Engine.newChat(), titleSource: /** @type {const} */ ("user"), title: "Steer" };
+    await eng.ask(chat, "update all four");
+    assert.deepEqual(ran, ["edit_file:a.js"], `${lane}: only the started edit ran`);
+    assert.deepEqual(approvals, [], `${lane}: no approval card opened after steer`);
+    const tools = chat.messages.filter((m) => m.role === "tool");
+    assert.equal(tools.length, 4, `${lane}: 1:1 protocol pairing preserved`);
+    assert.equal(tools[0].meta.change.backup, "b-a.js", `${lane}: started Undo record kept`);
+    assert.match(tools[0].content, /No new problems\./, `${lane}: settled diagnostics kept`);
+    assert.equal(tools[1].content, TEXTS.notRunSteered);
+    assert.equal(tools[2].content, TEXTS.notRunSteered);
+    assert.ok(tools[3].content.startsWith(TEXTS.notRunSteered));
+    assert.equal(events.filter((e) => e.type === "steer-sent").length, 1, `${lane}: steer delivered once`);
+    assert.equal(sent.length, 2, `${lane}: model received steer on next step`);
+    const nextPayload = JSON.stringify(sent[1].messages);
+    assert.match(nextPayload, /Leave b, c and d alone\./);
+    if (lane === "assist") {
+      assert.doesNotMatch(nextPayload, /the user sent a new message/, "Assist receives first-person wording");
+      assert.match(nextPayload, /I sent a new message/);
+    }
+  }
+
+  // Already-started lookahead reads complete and keep their results; unstarted reads and trailing edits are skipped.
+  const ranReads = /** @type {string[]} */ ([]);
+  const readCalls = [
+    ...Array.from({ length: 10 }, (_, i) => call(`r${i}`, "read_file", { path: `f${i}.js` })),
+    call("ed", "edit_file", { path: "f0.js", old_text: "1", new_text: "2" }),
+  ];
+  /** @type {Engine} */
+  let engLook;
+  let lookStep = 0;
+  engLook = new Engine({
+    settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 0 }),
+    client: { async reply() {
+      lookStep++;
+      if (lookStep === 1) return { content: "", calls: readCalls, finishReason: "tool_calls", usage: { total_tokens: 10 } };
+      return { content: "done", calls: [], finishReason: "stop", usage: { total_tokens: 10 } };
+    } },
+    host: {
+      systemPrompt: async () => "SYSTEM",
+      save: async () => {},
+      needsApproval: () => null,
+      runTool: async (name, args) => {
+        ranReads.push(`${name}:${args.path}`);
+        if (args.path === "f0.js") {
+          await new Promise((r) => setImmediate(r)); // let initial lookahead start
+          engLook.steer("Stop after current reads");
+        }
+        return { output: `content of ${args.path}`, summary: `Read ${args.path}` };
+      },
+    },
+    onEvent: () => {},
+  });
+  const lookChat = Engine.newChat();
+  await engLook.ask(lookChat, "read 10 then edit");
+  assert.ok(ranReads.includes("read_file:f0.js") && ranReads.includes("read_file:f1.js"), "already-started lookahead reads ran");
+  assert.ok(!ranReads.includes("read_file:f8.js") && !ranReads.includes("read_file:f9.js"), "unstarted reads beyond lookahead were skipped");
+  assert.ok(!ranReads.includes("edit_file:f0.js"), "trailing edit did not run");
+  const lookTools = lookChat.messages.filter((m) => m.role === "tool");
+  assert.equal(lookTools.length, 11);
+  assert.equal(lookTools[1].content, "content of f1.js", "already-started read result preserved");
+  assert.equal(lookTools[8].content, TEXTS.notRunSteered);
+  assert.ok(lookTools[10].content.startsWith(TEXTS.notRunSteered));
+
+  // Contrasting Stop control: halts with notRunStopped, sends no second request, preserves started Undo record.
+  const stopRan = /** @type {string[]} */ ([]);
+  const stopEvents = /** @type {any[]} */ ([]);
+  let stopReqs = 0;
+  /** @type {Engine} */
+  let engStop;
+  engStop = new Engine({
+    settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 0 }),
+    client: { async reply() {
+      stopReqs++;
+      return { content: "", calls, finishReason: "tool_calls", usage: { total_tokens: 10 } };
+    } },
+    host: {
+      systemPrompt: async () => "SYSTEM",
+      save: async () => {},
+      needsApproval: (name) => (name === "remove_item" ? "remove?" : null),
+      runTool: async (name, args) => {
+        stopRan.push(`${name}:${args.path}`);
+        if (args.path === "a.js") {
+          engStop.steer("queued before stop");
+          engStop.stop();
+        }
+        return { output: `Edited ${args.path}`, summary: `Edited ${args.path}`, change: { path: args.path, backup: "b-stop" } };
+      },
+    },
+    onEvent: (ev) => stopEvents.push(ev),
+  });
+  const stopChat = Engine.newChat();
+  await engStop.ask(stopChat, "update all four");
+  assert.deepEqual(stopRan, ["edit_file:a.js"]);
+  assert.equal(stopReqs, 1, "Stop does not send another request");
+  const stopTools = stopChat.messages.filter((m) => m.role === "tool");
+  assert.equal(stopTools.length, 4);
+  assert.equal(stopTools[0].meta.change.backup, "b-stop");
+  assert.equal(stopTools[1].content, TEXTS.notRunStopped);
+  assert.equal(stopTools[3].content, TEXTS.notRunStopped);
+  assert.ok(stopEvents.some((e) => e.type === "stopped"));
+  assert.ok(stopEvents.some((e) => e.type === "steer-unsent" && e.send === false));
+});
+
+test("#15/#23: cached prefix refreshes when switching non-Git -> Git pin without mid-turn lookups, and keeps warm prefix on Git -> non-Git", async () => {
+  const { pinnedPrefixOf } = require("../src/engine.js");
+  const { systemPrompt } = require("../src/prompt.js");
+  let hasGit = false;
+  let folder = "C:\\work\\plain";
+  let systemCalls = 0;
+  const requests = /** @type {{tools: string[], sys: string}[]} */ ([]);
+  const dropEvents = /** @type {any[]} */ ([]);
+  let script = /** @type {{calls?: any[], content?: string, cached: number}[]} */ ([]);
+  const eng = new Engine({
+    settings: () => ({ model: "model-a", compactAt: 225_000, maxRounds: 0, cacheDiscount: "on", hasGit }),
+    host: {
+      systemPrompt: async () => { systemCalls++; return systemPrompt({ workspace: folder }); },
+      save: async () => {},
+      needsApproval: () => null,
+      runTool: async () => ({ output: "ok", summary: "ok" }),
+    },
+    client: {
+      async reply(req) {
+        const next = script.shift() || { content: "ok", cached: 45_000 };
+        requests.push({
+          tools: (req.tools || []).map((/** @type {any} */ t) => t.function.name),
+          sys: req.messages[0]?.content || "",
+        });
+        return {
+          content: next.content ?? "",
+          calls: next.calls || [],
+          finishReason: next.calls?.length ? "tool_calls" : "stop",
+          usage: { prompt_tokens: 50_000, completion_tokens: 10, total_tokens: 50_010, prompt_tokens_details: { cached_tokens: next.cached } },
+        };
+      },
+    },
+    onEvent: (e) => { if (e.type === "cache-drop") dropEvents.push(e); },
+  });
+  const chat = { ...Engine.newChat(), titleSource: /** @type {const} */ ("user"), title: "GitPin" };
+
+  // 1. Non-Git pin (2 steps): changes omitted, systemPrompt called once (zero mid-turn re-fetches).
+  script = [{ calls: [call("r1", "read_file", { path: "a.txt" })], cached: 45_000 }, { content: "done 1", cached: 45_000 }];
+  await eng.ask(chat, "check plain folder");
+  assert.equal(systemCalls, 1, "mid-turn step reuses pinned prefix with zero extra systemPrompt calls");
+  assert.ok(!requests[0].tools.includes("changes"));
+  assert.ok(!requests[1].tools.includes("changes"));
+
+  // 2. Switch pin to a Git folder (false -> true): refreshes prefix once so changes becomes available, no false cache-drop.
+  hasGit = true;
+  folder = "C:\\work\\repo";
+  assert.equal(pinnedPrefixOf(chat, "", { model: "model-a", cacheDiscount: "on", hasGit: true }).pinned, false);
+  script = [{ calls: [call("r2", "read_file", { path: "b.txt" })], cached: 0 }, { content: "done 2", cached: 45_000 }];
+  await eng.ask(chat, "check git folder");
+  assert.equal(systemCalls, 2, "one refresh on non-Git -> Git, zero mid-turn lookups");
+  assert.ok(requests[2].tools.includes("changes"), "changes tool exposed immediately after non-Git -> Git switch");
+  assert.ok(requests[3].tools.includes("changes"));
+  assert.equal(dropEvents.length, 0, "intentional non-Git -> Git tool refresh is not reported as an unexplained cache drop");
+
+  // 3. Reverse switch Git -> non-Git (true -> false): keeps warm prefix intact per SIM-023 (mirroring hasDocs), zero mid-turn lookups.
+  hasGit = false;
+  folder = "C:\\work\\plain";
+  assert.equal(pinnedPrefixOf(chat, "", { model: "model-a", cacheDiscount: "on", hasGit: false }).pinned, true);
+  script = [{ calls: [call("r3", "read_file", { path: "c.txt" })], cached: 45_000 }, { content: "done 3", cached: 45_000 }];
+  await eng.ask(chat, "back to plain folder");
+  assert.equal(systemCalls, 3, "only the turn-start delta check ran, zero mid-turn lookups");
+  assert.equal(requests[4].sys, requests[2].sys, "warm message [0] stays pinned on Git -> non-Git");
+  assert.ok(requests[4].tools.includes("changes"), "warm prefix preserved until compaction");
+
+  // 4. After compaction, new epoch snapshots fresh hasGit: false.
+  script = [{ content: "Summary.", cached: 45_000 }];
+  await eng.compactNow(chat);
+  script = [{ content: "after compact", cached: 0 }];
+  await eng.ask(chat, "post-compact plain");
+  assert.ok(!requests.at(-1)?.tools.includes("changes"), "new epoch after compaction drops stale changes tool");
+});

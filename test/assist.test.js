@@ -286,3 +286,54 @@ test("parser: Python-style tool_code call-syntax fallback (and ordinary python c
   assert.equal(normalPy.calls.length, 0);
   assert.equal(normalPy.found, false);
 });
+
+test("#16: Assist streams and preserves ordinary JSON examples without revealing private tool payloads", async () => {
+  const { Engine } = require("../src/engine.js");
+  const { GatewayError } = require("../src/gateway.js");
+
+  // 1. Ordinary tsconfig.json streams once its opening key rules out a tool call, and survives partial disconnects.
+  const cfg = 'Use this config:\n\n```json\n{\n  "compilerOptions": {\n    "strict": true,\n    "target": "ES2022"\n  }\n}\n```\n';
+  assert.equal(visibleText('Use this config:\n\n```json\n', true), "Use this config:", "ambiguous empty json fence held briefly");
+  assert.equal(visibleText('Use this config:\n\n```json\n{"to', true), "Use this config:", "tool-key prefix held while streaming");
+  assert.equal(visibleText(cfg.slice(0, 60), true), cfg.slice(0, 60), "ordinary JSON streams live");
+  assert.equal(visibleText(cfg.slice(0, 60), false), cfg.slice(0, 60), "interrupted ordinary JSON preserved");
+  assert.equal(visibleText(cfg, true), cfg);
+
+  // 2. Ordinary package.json starting with "name": "my-app" is shown once the non-tool name completes.
+  const pkg = 'Example:\n\n```json\n{\n  "name": "my-app",\n  "version": "1.0.0"\n}\n```';
+  assert.equal(visibleText(pkg, true), pkg);
+  assert.equal(visibleText(pkg, false), pkg);
+
+  // 3. Genuine tool payloads in ```json or ```tool stay hidden during streaming and partial disconnects.
+  const jsonTool = 'Checking.\n\n```json\n{"tool": "read_file", "path": "secret.js"}\n```';
+  assert.equal(visibleText(jsonTool, true), "Checking.");
+  assert.equal(visibleText(jsonTool.slice(0, 42), false), "Checking.");
+  const namedTool = 'Checking.\n\n```json\n{"name": "read_file", "path": "secret.js"}\n```';
+  assert.equal(visibleText(namedTool, true), "Checking.");
+  assert.equal(visibleText(namedTool, false), "Checking.");
+
+  // 4. Ordinary JSON followed by a real ```tool block shows the JSON and hides the tool block.
+  const mixed = cfg + '\nNow reading:\n\n```tool\n{"tool": "read_file", "path": "tsconfig.json"}\n```';
+  assert.equal(visibleText(mixed, true), cfg + "\nNow reading:");
+  assert.equal(visibleText(mixed, false), cfg + "\nNow reading:");
+
+  // 5. Real Engine Assist streaming emits chunks of ordinary JSON live and preserves partial JSON on mid-stream drop.
+  const chunks = ['Use this:\n\n', '```json\n', '{"comp', 'ilerOptions": {"strict": true'];
+  const deltas = /** @type {string[]} */ ([]);
+  const chat = { ...Engine.newChat(), titleSource: /** @type {const} */ ("user"), title: "AssistJSON" };
+  const eng = new Engine({
+    settings: () => ({ model: "assist-a", assistModels: ["assist-a"], compactAt: 100_000, assistMaxRounds: 10 }),
+    host: { systemPrompt: async () => "", assistContext: async () => ({ workspace: "W" }), save: async () => {}, needsApproval: () => null, runTool: async () => ({ output: "ok", summary: "ok" }) },
+    client: {
+      async reply(req) {
+        let sent = "";
+        for (const c of chunks) { sent += c; req.onText?.(c); }
+        throw Object.assign(new GatewayError("Stream dropped", { transient: false }), { partial: sent });
+      },
+    },
+    onEvent: (e) => { if (e.type === "delta") deltas.push(e.text); },
+  });
+  await eng.ask(chat, "Show tsconfig");
+  assert.equal(deltas.join(""), chunks.join(""), "Engine streamed every ordinary JSON chunk live");
+  assert.equal(chat.messages.at(-1)?.content, chunks.join(""), "partial ordinary JSON preserved on disconnect");
+});

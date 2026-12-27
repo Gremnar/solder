@@ -190,6 +190,7 @@ const MEMORY = {
   shadow: "Local choices or written rules take precedence here.",
   found: "Matches in current memory context",
   stale: "Source changed. Read the current file to verify.",
+  suspended: "Memory operations are paused for this turn after repeated unsuccessful attempts. Continue answering without memory operations.",
 };
 
 /** @param {string} name @param {string} description @param {string[]} fields @param {string[]} required */
@@ -247,8 +248,8 @@ const RUN = {
   /** The definition names run_tests only when that tool goes in the same request. @param {boolean} tests */
   tool: (tests) => ({ type: "function", function: {
     name: "run",
-    description: "Run a shell command in the workspace (PowerShell on Windows: use `;` only for independent statements; for dependent steps, guard with `if ($?) { ... }` or use separate calls so a failure is not masked) with user approval. "
-      + `Use for builds, tests, linters, scripts, and CLI tools${tests ? " (use run_tests when running supported Node.js test files)" : ""}. Avoid interactive prompts or indefinite servers.`,
+    description: "Run a workspace command with approval (PowerShell on Windows: stdout and stderr are already captured, so avoid unnecessary `2>&1`; use `;` only for independent statements, or `if ($?) { ... }` / separate calls for dependent steps). "
+      + `Use for builds, tests, linters, scripts, and CLI tools${tests ? " (prefer run_tests for Node.js tests)" : ""}. Avoid interactive or indefinite commands.`,
     parameters: { type: "object", additionalProperties: false, required: ["command", "explanation"], properties: {
       command: { type: "string", description: "Command to execute." },
       explanation: { type: "string", description: "One short, concrete plain-language sentence saying what this command will actually do, including material changes or external effects when relevant." },
@@ -369,6 +370,7 @@ const TEXTS = {
 one right first, then send this one again.",
   interrupted: "The reply was interrupted. No workers or changes from this reply were started. Check what is still needed.",
   notRunStopped: "Not run: the user stopped the reply before this call.",
+  notRunSteered: "Not run: the user sent a new message while this reply was running, so remaining calls in this reply were skipped. Read the message before deciding what to do next.",
   notRunFull: "Not run yet, only because this reply's results reached the size limit for one step. Call it again \
 in your next step, before you answer: nothing is wrong with it.",
   resume: "Please carry on from where you stopped.",
@@ -985,6 +987,7 @@ I'm likely to repeat you may offer once, but save one only if I agree.`);
 const ASSIST_SWAPS = [
   [TEXTS.notRun, "My extension didn't run this one: an earlier request in the same reply failed or I declined it."],
   [TEXTS.notRunStopped, "I stopped the reply before this one, so my extension didn't run it."],
+  [TEXTS.notRunSteered, "I sent a new message while this reply was running, so my extension skipped the remaining requests. Read my message before deciding what to do next."],
   [TEXTS.stoppedRunning, "I stopped the reply while this was running, so there's no result."],
   [TEXTS.declined, "I declined this."],
   [TEXTS.emptyReply, "\n\n(Your reply to this came back empty, so here it is again. Please carry on: send your next tool \
