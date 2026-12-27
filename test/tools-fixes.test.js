@@ -960,6 +960,14 @@ test("clean edits and Undo survive touches, but stop for replacement, typing or 
     const host = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock(),
       previewRootsFor: () => [], preview: { onFileChanged: async () => false } }).host();
     tools.problemsAfter = async () => ({ text: "", summary: "" });
+    const queued = path.join(top, "queued.txt");
+    fs.writeFileSync(queued, "old");
+    const controller = new AbortController();
+    setImmediate(() => controller.abort());
+    const stopped = await host.runTool("edit_file", { path: queued, old_text: "old", new_text: "new" },
+      { chat, signal: controller.signal });
+    assert.ok(stopped.failed && !stopped.change);
+    assert.equal(fs.readFileSync(queued, "utf8"), "old");
     for (const kind of ["before", "during", "replace", "cached", "cachedWrite", "typing"]) {
       const file = path.join(top, kind + ".txt");
       fs.writeFileSync(file, "\uFEFFold\r\ntail\n");

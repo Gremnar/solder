@@ -41,6 +41,7 @@ const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
 const { MAX_SKILLS, offered, offNames, switchedOn } = require("./skills.js");
+const { WorkerSlot } = require("./worker.js");
 const { ProjectList, projectPrompt, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
 const { documentText, isOffice, decodeText, withoutSignatures, meaningFloor } = require("./docs.js");
 const os = require("node:os");
@@ -427,8 +428,13 @@ class SolderPanel {
     this._composer = undefined;
     this._editorVersion = "";
     this._lastEditorKey = "\0";
-    /** Short-TTL cache for `readProject()` while viewing a project page so 400 ms posts don't re-read disk. @type {{key: string, at: number, project: any} | null} */
+    /** Display only. Keep this queue separate from searches and prompt construction.
+     * @type {{key:string, view:any, project:any, pending?:Promise<void>} | null} */
     this._projectPageCache = null;
+    /** @type {WorkerSlot | undefined} */
+    this._projectReader = undefined;
+    /** @type {AbortController | undefined} */
+    this._pageRead = undefined;
     /** Last terminal Solder pasted into, so the next command finished there auto-feeds its output back as a chip. @type {{terminal: vscode.Terminal, at: number, code: string} | null} */
     this._pastedTerminal = null;
     /** Most recent command completed in VS Code's integrated terminal (via Terminal Shell Integration). @type {any} */
@@ -445,8 +451,6 @@ class SolderPanel {
     this._scmGen = new Map();
     /** Monotonic chat-search sequence counter so obsolete async search replies are suppressed. */
     this._searchSeq = 0;
-    /** In-flight background project label refreshes (deduped by projectKey). @type {Set<string>} */
-    this._projectNameRefreshing = new Set();
     /** Managed Live Preview webview + Integrated Browser handoff. */
     this.preview = new PreviewHost({
       extensionUri: context.extensionUri,
@@ -463,9 +467,9 @@ class SolderPanel {
     /** Outcome handles only. A reloaded webview can reconcile its unsent draft. @type {Map<string, any>} */
     this.noteReceipts = new Map();
     this.noteView = 0;
-    /** @type {{page: string, skillForm: boolean, notice: string, noticeKind: string} | null} the Projects screen, when it's open */
+    /** @type {{page: string, preview?: boolean, skillForm: boolean, notice: string, noticeKind: string} | null} the Projects screen, when it's open */
     this.projectsView = null;
-    /** @type {Map<string, {name: string, at: number}>} */
+    /** @type {Map<string, {name: string, at: number, missing:boolean, pending?:Promise<void>}>} */
     this.projectNames = new Map();
     this.testPermissions = new TestPermissions();
     this.testEpoch = 0;
@@ -598,6 +602,8 @@ class SolderPanel {
             this.resetTests();
             this.resetRuns();
             this.foundCache = null;
+            this.projectNames.clear();
+            this._projectPageCache = null;
             this.useChat(this.chat);
             this.post();
           })] : []),
@@ -673,6 +679,10 @@ class SolderPanel {
         if (this._clipboard?.timer) { clearTimeout(this._clipboard.timer); this._clipboard = null; }
         this.settingsScreen.close();
         this.setup.dispose();
+        this._projectPageCache = null;
+        this.projectNames.clear();
+        this._pageRead?.abort();
+        this._projectReader?.dispose();
         this.tools.dispose();
       },
     });
@@ -850,11 +860,18 @@ class SolderPanel {
     return new Engine({
       client: { reply: (/** @type {any} */ request) => this.replyFor(run, request) },
       host: this.host(run),
-      // Most settings reads concern model or turn state. Only probe the
-      // working folder and runtime when an execution offer is requested.
-      settings: () => ({ ...this.settings(run?.tools),
-        get testRunner() { return !!panel.testsOffered(run); },
-        get runEnabled() { return panel.commandsOffered(run); } }),
+      // Token estimates and the request use the same settings snapshot.
+      // Probe each offer once, on demand. Starting a command or test still
+      // checks the live policy, workspace, approval and locked target.
+      settings: () => {
+        /** @type {boolean | undefined} */
+        let tests;
+        /** @type {boolean | undefined} */
+        let commands;
+        return { ...this.settings(run?.tools),
+          get testRunner() { return tests ??= !!panel.testsOffered(run); },
+          get runEnabled() { return commands ??= panel.commandsOffered(run); } };
+      },
       onEvent: (event) => this.onEvent(event, run),
       compactHolds: this.compactHolds,
     });
@@ -936,11 +953,12 @@ class SolderPanel {
       const s = this.settings();
       const model = s.modelLocked ? s.model : parent.model || s.model;
       const location = tools.location;
-      if (!location?.current() || !this._client || (run.route && run.route !== this._client)
+      const homes = new Map();
+      if (!location?.current(homes) || !this._client || (run.route && run.route !== this._client)
         || !allowsWorkerHistory(parent, s, display) || !model || (s.modelAllowed && !s.modelAllowed(model))
         || laneOf(model, s) !== "tool" || run.note || run.visual) return "";
       if (!workerRoutes.has(this._client)) workerRoutes.set(this._client, crypto.randomUUID());
-      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, location);
+      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location, homes });
       return crypto.createHash("sha256").update(JSON.stringify([
         parent.id, model, workerRoutes.get(this._client), solderSettings().get("endpoint", ""),
         location.binding, location.base, location.project, location.home, tools.scratchDir, context,
@@ -1412,10 +1430,11 @@ class SolderPanel {
             const shown = tools.resolve(args.path).shown;
             return { failed: true, output: RESULTS.unverified(shown), summary: "No edit applied: " + shown };
           }
-          if (tools.needsApproval(name, args) !== (ctx.reason ?? null)) {
+          const edit = tools.editTarget?.(name, args);
+          if (tools.needsApproval(name, args, false, edit) !== (ctx.reason ?? null)) {
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
           }
-          const current = tools.approvalStamp(name, args);
+          const current = tools.approvalStamp(name, args, false, edit);
           if (current !== (revision?.stamp ?? stamp)) {
             // Only a clean workspace edit has pre-lock bytes. The editor path
             // confirms a time-only change on a separate handle before applying.
@@ -1426,8 +1445,10 @@ class SolderPanel {
           }
           return null;
         };
-        // Check steering once at admission, never partway through a started save.
-        const res = await this.pathLock.withPaths(locks, () => {
+        const res = await this.pathLock.withPaths(locks, async () => {
+          // Let input queued during preflight run before a fresh locked check.
+          if (locks.length) await new Promise(resolve => setImmediate(resolve));
+          // Check steering once at admission, never partway through a started save.
           if (!ctx.signal?.aborted && locks.length && ctx.mayStart && !ctx.mayStart()) {
             return { failed: true, output: TEXTS.notRunSteered, summary: "Not run: " + name };
           }
@@ -1488,19 +1509,22 @@ class SolderPanel {
   }
 
   /** What the model is told about the workspace, for either lane: folders, instruction files, rules, docs, skills. */
-  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false, /** @type {any} */ checkedLocation = undefined) {
+  promptContext(/** @type {any} */ chat = this.chat, instructionsOnly = false,
+    /** @type {{location:any, homes:Map<string,string>}|undefined} */ checked = undefined) {
     const child = this.childRuns.get(chat.id);
     const active = this.runs.get(chat.id)?.tools || child?.tools;
     const location = active?.location || child?.location;
     // The displayed chat can change while a worker is running in a different project.
     const tools = active || this.tools;
-    if (location && location !== checkedLocation && !location.current()) throw new Error(TEXTS.targetChanged);
-    const instructions = this.instructions();
+    // Reuse only this synchronous location check, never a prior request.
+    const homes = checked && location === checked.location ? checked.homes : new Map();
+    if (location && location !== checked?.location && !location.current(homes)) throw new Error(TEXTS.targetChanged);
+    const instructions = this.instructions(homes);
     // The chat's project: its rules go with the workspace's (when its folder isn't a workspace folder itself, whose
     // rules are there already), named by where they are. Its skills come with the tools' own list (useChat).
     const folder = String((location || chat)?.project || "");
     const atRoot = folder && this.tools.roots().some(root => projectKey(root) === projectKey(folder));
-    const project = folder && this.projects.has(folder) ? projectPrompt(folder, atRoot ? [] : this.ruleNames()) : null;
+    const project = folder && this.projects.has(folder) ? projectPrompt(folder, atRoot ? [] : this.ruleNames(), homes.get(path.resolve(folder))) : null;
     if (project && !atRoot) {
       const root = this.tools.rootOf(project.path);
       for (const rule of project.rules) {
@@ -1516,7 +1540,7 @@ class SolderPanel {
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
     if (instructionsOnly) return context;
     return { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings(tools)),
-      skills: this.skillsOffered(project ? project.path : "", tools, project?.switches).map(({ name, path: file, when }) => ({ name, path: file, when })),
+      skills: this.skillsOffered(project ? project.path : "", tools, project?.switches, homes).map(({ name, path: file, when }) => ({ name, path: file, when })),
       skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: tools.hasGit(),
       scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
   }
@@ -2340,47 +2364,23 @@ class SolderPanel {
     return this.tools.rootOf(full) && fs.existsSync(full) ? full : "";
   }
 
-  /**
-   * A project's name for the panel, returned synchronously from cache so `post()` never stalls on slow or unreachable
-   * network shares. Expired (>15 s) and UNC entries refresh asynchronously in the background.
-   * @param {string} folder
-   */
+  /** A drive letter can be a slow mapped share too. Show the basename
+   * immediately, then update the label if this list entry is still current.
+   * @param {string} folder */
   projectName(folder) {
     const key = projectKey(folder);
-    const known = this.projectNames.get(key);
-    const now = Date.now();
-    if (known) {
-      if (now - known.at >= 15_000) this._refreshProjectName(folder);
-      return known.name;
+    const entry = this.projectNames.get(key) || { name: path.basename(folder) || folder, missing: false, at: 0, pending: undefined };
+    this.projectNames.set(key, entry);
+    if (!entry.pending && Date.now() - entry.at >= 15_000 && this.projectsView?.page !== folder) {
+      entry.pending = projectLabelAsync(folder).then(label => {
+        if (this.projectNames.get(key) !== entry || !this.projects.has(folder)) return;
+        const name = label ?? path.basename(folder);
+        const missing = label === null;
+        this.projectNames.set(key, { name, missing, at: Date.now() });
+        if (name !== entry.name || missing !== entry.missing) this.post();
+      }).catch(() => {}).finally(() => { entry.pending = undefined; });
     }
-    const isUnc = /^\\\\/.test(path.resolve(folder));
-    if (isUnc) {
-      const fallback = path.basename(folder) || folder;
-      this.projectNames.set(key, { name: fallback, missing: false, at: 0 });
-      this._refreshProjectName(folder);
-      return fallback;
-    }
-    // First local lookup: fast local read once, then subsequent refreshes stay async.
-    const label = projectLabel(folder);
-    const name = label ?? path.basename(folder);
-    this.projectNames.set(key, { name, missing: label === null, at: now });
-    return name;
-  }
-
-  /** Asynchronously refresh one project's label and redraw only if it changed. @param {string} folder */
-  _refreshProjectName(folder) {
-    const key = projectKey(folder);
-    if (this._projectNameRefreshing.has(key)) return;
-    this._projectNameRefreshing.add(key);
-    projectLabelAsync(folder).then((label) => {
-      const prev = this.projectNames.get(key);
-      const name = label ?? path.basename(folder);
-      const missing = label === null;
-      this.projectNames.set(key, { name, missing, at: Date.now() });
-      if (!prev || prev.name !== name || prev.missing !== missing) this.post();
-    }).catch(() => {}).finally(() => {
-      this._projectNameRefreshing.delete(key);
-    });
+    return entry.name;
   }
 
   /**
@@ -2403,8 +2403,9 @@ class SolderPanel {
   }
 
   /** The skills the model is told about: those that say when to use them and are switched on, up to MAX_SKILLS. @param {string} [project] */
-  skillsOffered(project = "", tools = this.tools, /** @type {Record<string, boolean> | undefined} */ switches = undefined) {
-    return this.skillSwitches(project, tools.skills(), switches).filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map((item) => item.skill);
+  skillsOffered(project = "", tools = this.tools, /** @type {Record<string, boolean> | undefined} */ switches = undefined,
+    /** @type {Map<string,string>|undefined} */ homes = undefined) {
+    return this.skillSwitches(project, tools.skills(true, homes), switches).filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map((item) => item.skill);
   }
 
   /**
@@ -2413,10 +2414,11 @@ class SolderPanel {
    */
   switchProjectSkill(folder, name, on) {
     if (!this.projects.has(folder)) return;
-    const found = this.skillSwitches("", [...this.tools.skills(false), ...(readProject(folder)?.skills || [])]).find((item) => item.skill.name.toLowerCase() === name.trim().toLowerCase());
+    const found = this.skillSwitches("", [...this.tools.skills(false), ...(readProject(folder, [])?.skills || [])]).find((item) => item.skill.name.toLowerCase() === name.trim().toLowerCase());
     if (!found || found.org) return;
     try { setProjectSwitch(folder, found.skill.name, on === found.everywhere ? null : on); }
     catch (error) { this.projectNotice(error instanceof Error ? error.message : String(error), "bad"); return; }
+    this.projectChanged(folder);
     this.post();
   }
 
@@ -2445,6 +2447,7 @@ class SolderPanel {
 
   closeProjects() {
     this.projectsView = null;
+    this._pageRead?.abort();
     this.post();
   }
 
@@ -2503,6 +2506,57 @@ class SolderPanel {
     this.post();
   }
 
+  /** Discard any read begun before the change, keeping the visible page
+   * in place while the next post refreshes it. @param {string} folder */
+  projectChanged(folder) {
+    const cache = this._projectPageCache;
+    if (cache?.pending && projectKey(cache.view.page) === projectKey(folder)) {
+      this._projectPageCache = { ...cache, pending: undefined };
+      this._pageRead?.abort();
+    }
+  }
+
+  /** Read one display snapshot off the extension host. Posts during a read
+   * share it. A new view, changed permissions or another chat discards it.
+   * Prompts and actions always read their own inputs.
+   * @param {any} view @param {string[]} names @param {boolean} preview */
+  projectPage(view, names, preview) {
+    const folder = view.page;
+    const folders = preview ? [] : this.tools.skillPaths(solderSettings().get("skillsFolders", []));
+    const scope = () => JSON.stringify([this.chat.id, this.chat.project, this.folderOf(this.chat), this.tools.roots()]);
+    const key = JSON.stringify([folder, preview, names, folders, scope()]);
+    if (this.projects.has(folder) === preview) { view.page = ""; return null; }
+    if (this._projectPageCache?.key !== key || this._projectPageCache.view !== view) {
+      this._projectPageCache = { key, view, project: null };
+    }
+    const cache = this._projectPageCache;
+    if (!cache.pending) {
+      const active = () => cache === this._projectPageCache && view === this.projectsView && view.page === folder
+        && preview !== this.projects.has(folder) && key === JSON.stringify([folder, preview, names, folders, scope()]);
+      this._pageRead?.abort();
+      this._pageRead = new AbortController();
+      const reader = this._projectReader ??= new WorkerSlot();
+      cache.pending = reader.run("projectPage", { folder, names, folders }, { signal: this._pageRead.signal }).then(project => {
+        if (!active()) return;
+        if (!project) {
+          view.page = "";
+          view.notice = "Could not read this project. Check its folder and try again.";
+          view.noticeKind = "bad";
+        } else {
+          if (!preview) this.projectNames.set(projectKey(folder), { name: project.name, missing: false, at: Date.now() });
+          if (JSON.stringify(cache.project) === JSON.stringify(project)) return;
+          cache.project = project;
+        }
+        this.post();
+      }, () => {
+        if (!active()) return;
+        view.page = "";
+        this.projectNotice("Could not load the project. Open it again to retry.", "bad");
+      }).finally(() => { cache.pending = undefined; });
+    }
+    return cache.project;
+  }
+
   /**
    * What the Projects screen shows: your projects with their chats (whichever window they were started in), this
    * window's other chats, projects found in this window that you haven't taken on, and the open project's page.
@@ -2524,50 +2578,26 @@ class SolderPanel {
       .slice(0, 200).map(({ id, title, updated, pinned, archived }) => ({ id, title, updated, pinned: !!pinned, archived: !!archived, project: "" }));
     // Projects in this window that aren't yours yet (a folder someone shared, opened here): offered, never just used.
     const found = this.foundProjects().filter((item) => !this.projects.has(item.path));
-    const cachedReadProject = (/** @type {string} */ dir) => {
-      const full = path.resolve(dir);
-      const statOf = (/** @type {string} */ p) => {
-        try { const st = fs.statSync(p); return `${Math.round(st.mtimeMs)}:${st.size}`; } catch { return "-"; }
-      };
-      const parts = [full.toLowerCase(), statOf(path.join(full, ".solder", "project.json"))];
-      for (const n of names) parts.push(`${n}=${statOf(path.join(full, n))}`);
-      const skillsDir = path.join(full, ".solder", "skills");
-      try {
-        const entries = fs.readdirSync(skillsDir).sort();
-        for (const e of entries) parts.push(`s:${e}=${statOf(path.join(skillsDir, e))}`);
-      } catch { parts.push("s:-"); }
-      const stamp = parts.join("|");
-      if (this._projectPageCache && this._projectPageCache.key === stamp) {
-        return this._projectPageCache.project;
-      }
-      const project = readProject(dir, names);
-      this._projectPageCache = { key: stamp, at: Date.now(), project };
-      return project;
-    };
+    const preview = !!view.preview;
+    const project = view.page ? this.projectPage(view, names, preview) : null;
     let page = null;
-    if (view.page && /** @type {any} */ (view).preview) {
+    if (project && preview) {
       // Not yours yet: what it holds, to read. Nothing of it is used, and nothing can be changed from here.
-      const project = this.projects.has(view.page) ? null : cachedReadProject(view.page);
-      if (project) {
-        page = { path: project.path, name: project.name, preview: true, here: !!this.tools.rootOf(project.path), ruleName: names[0] || "AGENTS.md",
-          rules: project.rules, skillsLocked: policy.locked("skillsFolders"), yours: [], chats: [],
-          skills: project.skills.map((skill) => ({ name: skill.name, when: skill.when, text: skill.text, cut: skill.cut, on: true, everywhere: true, problem: skill.problem || "" })),
-          switched: Object.keys(projectSwitches(project.path)).length };
-      } else { view.page = ""; /** @type {any} */ (view).preview = false; }
-    } else if (view.page) {
-      const project = cachedReadProject(view.page);
-      const yours = project ? this.skillSwitches(project.path, this.tools.skills(false)) : [];
-      if (project) {
-        page = { path: project.path, name: project.name, here: !!this.tools.rootOf(project.path), ruleName: names[0] || "AGENTS.md",
-          rules: project.rules, skillsLocked: policy.locked("skillsFolders"),
-          skills: this.skillSwitches(project.path, project.skills).map(({ skill, on, everywhere }) => ({ name: skill.name, when: skill.when, text: skill.text, cut: skill.cut, on, everywhere,
-            problem: skill.problem || (yours.some((item) => item.skill.name.toLowerCase() === skill.name.toLowerCase()) ? "You have a skill of your own with this name, and that one is used." : "") })),
-          // Your own skills and your organization's: each can be on or off in this project alone.
-          yours: yours.map(({ skill, on, everywhere, org }) => ({ name: skill.name, when: skill.when, problem: skill.problem, on, everywhere, org })),
-          chats: (mine.find((item) => projectKey(item.path) === projectKey(project.path))?.chats || []) };
-      } else view.page = "";
+      page = { path: project.path, name: project.name, preview: true, here: !!this.tools.rootOf(project.path), ruleName: names[0] || "AGENTS.md",
+        rules: project.rules, skillsLocked: policy.locked("skillsFolders"), yours: [], chats: [],
+        skills: project.skills.map((skill) => ({ name: skill.name, when: skill.when, text: skill.text, cut: skill.cut, on: true, everywhere: true, problem: skill.problem || "" })),
+        switched: Object.keys(project.switches).length };
+    } else if (project) {
+      const yours = this.skillSwitches(project.path, project.yours, project.switches);
+      page = { path: project.path, name: project.name, here: !!this.tools.rootOf(project.path), ruleName: names[0] || "AGENTS.md",
+        rules: project.rules, skillsLocked: policy.locked("skillsFolders"),
+        skills: this.skillSwitches(project.path, project.skills, project.switches).map(({ skill, on, everywhere }) => ({ name: skill.name, when: skill.when, text: skill.text, cut: skill.cut, on, everywhere,
+          problem: skill.problem || (yours.some((item) => item.skill.name.toLowerCase() === skill.name.toLowerCase()) ? "You have a skill of your own with this name, and that one is used." : "") })),
+        // Your own skills and your organization's: each can be on or off in this project alone.
+        yours: yours.map(({ skill, on, everywhere, org }) => ({ name: skill.name, when: skill.when, problem: skill.problem, on, everywhere, org })),
+        chats: (mine.find((item) => projectKey(item.path) === projectKey(project.path))?.chats || []) };
     }
-    return { projects: mine, other, found, page, skillForm: !!view.skillForm, notice: view.notice || "", noticeKind: view.noticeKind || "",
+    return { projects: mine, other, found, page, skillForm: !!view.skillForm, notice: !page && view.page ? "Loading project…" : view.notice || "", noticeKind: view.noticeKind || "",
       current: this.chat.id };
   }
 
@@ -2611,9 +2641,9 @@ class SolderPanel {
       folder = picked?.[0]?.fsPath;
     }
     if (!folder) return;
-    if (isProject(folder) && !this.projects.has(folder)) {
-      const theirs = readProject(folder, this.ruleNames());
-      const switched = Object.keys(projectSwitches(folder)).length;
+    const theirs = !this.projects.has(folder) && readProject(folder, this.ruleNames());
+    if (theirs) {
+      const switched = Object.keys(theirs.switches).length;
       const brings = [theirs?.rules.length ? "rules" : "", theirs?.skills.length ? `${theirs.skills.length} skill${theirs.skills.length === 1 ? "" : "s"}` : "",
         switched ? `switches for ${switched} skill${switched === 1 ? "" : "s"} (on or off in its chats)` : ""].filter(Boolean)
         .reduce((text, part, index, all) => text + (index ? (index === all.length - 1 ? " and " : ", ") : "") + part, "");
@@ -2638,20 +2668,21 @@ class SolderPanel {
   /** @param {string} folder @param {string} name */
   renameProjectTo(folder, name) {
     if (!this.projects.has(folder)) return;
-    try { renameProject(folder, name); this.projectNames.clear(); this.projectNotice("Saved.", "ok"); }
+    try { renameProject(folder, name); this.projectNames.clear(); this.projectChanged(folder); this.projectNotice("Saved.", "ok"); }
     catch (error) { this.projectNotice(error instanceof Error ? error.message : String(error), "bad"); }
   }
 
   /** Off your list, after asking: the folder, its rules and its skills stay as they are. @param {string} folder */
   async removeProject(folder) {
     if (!this.projects.has(folder)) return;
-    const name = readProject(folder)?.name ?? path.basename(folder);
+    const name = projectLabel(folder) ?? path.basename(folder);
     const pick = await vscode.window.showWarningMessage(`Remove "${name}" from your projects?`, { modal: true,
       detail: "Only Solder's list changes: the folder, its rules and its skills stay as they are, and its chats move to Other chats." }, "Remove");
     if (pick !== "Remove") return;
     try { this.projects.remove(folder); }
     catch { vscode.window.showWarningMessage("Couldn't save the project removal. The project may still be available in other windows or after reopening Solder."); }
     this.foundCache = null;
+    this.projectNames.delete(projectKey(folder));
     if (this.projectsView) this.projectsView.page = "";
     this.useChat(this.chat);
     this.post();
@@ -2753,7 +2784,7 @@ class SolderPanel {
       vscode.window.showWarningMessage(`Solder: the project folder "${full}" couldn't be found.`);
       return;
     }
-    const name = this.projectName(full);
+    const name = this.tools.rootOf(full) ? "" : projectLabel(full) ?? path.basename(full);
     if (!this.tools.root()) {
       if (this.runs.size > 0) { vscode.window.showInformationMessage("Solder is working in another chat. Wait for it to finish, or stop it before opening another folder."); return; }
       const pick = await vscode.window.showInformationMessage(`Open "${name}" in this window to start a chat in this project?`,
@@ -2806,7 +2837,7 @@ class SolderPanel {
    */
   async exportProject(folder, given, to) {
     if (!this.projects.has(folder)) return null;
-    const name = this.projectName(folder);
+    const name = projectLabel(folder) ?? path.basename(folder);
     let what = given;
     if (!what) {
       const pick = await vscode.window.showQuickPick([
@@ -2857,6 +2888,7 @@ class SolderPanel {
   async openProjectRules(folder, name = "") {
     if (!this.projects.has(folder)) return;
     const problem = await this.openInstructions(path.resolve(folder), name);
+    this.projectChanged(folder);
     if (problem) this.projectNotice(problem, "bad"); else this.post();
   }
 
@@ -2870,19 +2902,21 @@ class SolderPanel {
     const made = await this.createSkill(name, when, into);
     if ("problem" in made) { this.projectNotice(made.problem, "bad"); return; }
     if (!this.projectsView) return; // Projects closed meanwhile
+    this.projectChanged(folder);
     Object.assign(this.projectsView, { skillForm: false, notice: "", noticeKind: "" });
     this.post();
   }
 
   /** One of the project's skills: opened in the editor, or deleted (to the recycle bin, after asking). */
   async projectSkill(/** @type {string} */ folder, /** @type {string} */ name, /** @type {"open" | "delete"} */ what) {
-    const skill = this.projects.has(folder) ? readProject(folder)?.skills.find((item) => item.name === name) : null;
+    const skill = this.projects.has(folder) ? readProject(folder, [])?.skills.find((item) => item.name === name) : null;
     if (!skill) return;
     if (what === "open") { await vscode.window.showTextDocument(vscode.Uri.file(skill.path), { preview: false }); return; }
     const pick = await vscode.window.showWarningMessage(`Delete the project's skill ${skill.name}?`, { modal: true, detail: `${skill.path} goes to the recycle bin.` }, "Delete");
     if (pick !== "Delete") return;
     try { await vscode.workspace.fs.delete(vscode.Uri.file(skill.path), { useTrash: true }); }
     catch { await vscode.workspace.fs.delete(vscode.Uri.file(skill.path), { useTrash: false }); } // no recycle bin there (a share)
+    this.projectChanged(folder);
     this.post();
   }
 
@@ -3220,14 +3254,14 @@ class SolderPanel {
   }
 
   /** The instruction files (AGENTS.md by default) at the top of each workspace folder. */
-  instructions() {
+  instructions(/** @type {Map<string,string>|undefined} */ homes = undefined) {
     const roots = this.tools.roots();
     const names = plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"]));
     const found = [];
     for (const root of roots) {
       for (const name of names) {
         // The folder's own file only: a link by that name to somewhere else on the disk isn't read (see ownFile).
-        if (!ownFile(path.join(root, name), root)) continue;
+        if (!ownFile(path.join(root, name), root, homes?.get(root))) continue;
         try {
           const text = fs.readFileSync(path.join(root, name), "utf8").slice(0, 40_000);
           // With several folders, each is named by its folder, so the model knows which one it's for.
@@ -3293,7 +3327,7 @@ class SolderPanel {
       toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String), assistSessionBlock: String(config.get("assistSessionBlock", "") || ""),
       modelAllowed: modelAllowed(), readOnly: readOnly(), automaticMemory: automaticMemory(),
       // search's docs argument goes with the tools only when there are docs folders to search; changes only in a git repo.
-      hasDocs: this.tools.docsFolders().length > 0, hasGit: tools.hasGit(),
+      hasDocs: this.tools.docsFolders().length > 0, get hasGit() { return tools.hasGit(); },
       // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
       assistTwinOf: (/** @type {string} */ model) => laneOf(model, lanes) === "tool" ? this.laneTarget(model, "assist", lanes) : "",
       promptCaching, cacheDiscount };
@@ -4169,15 +4203,15 @@ class SolderPanel {
         if (given && !isProject(given)) return;
         return this.addProject(given || undefined);
       }
-      case "projectRename": this._projectPageCache = null; return this.renameProjectTo(String(message.path || ""), String(message.name ?? ""));
-      case "projectRemove": this._projectPageCache = null; return this.removeProject(String(message.path || ""));
+      case "projectRename": return this.renameProjectTo(String(message.path || ""), String(message.name ?? ""));
+      case "projectRemove": return this.removeProject(String(message.path || ""));
       case "projectChat": return this.newProjectChat(String(message.path || ""));
-      case "projectRules": this._projectPageCache = null; return this.openProjectRules(String(message.path || ""), String(message.name || ""));
+      case "projectRules": return this.openProjectRules(String(message.path || ""), String(message.name || ""));
       case "projectSkillForm": if (this.projectsView) { Object.assign(this.projectsView, { skillForm: !!message.open, notice: "", noticeKind: "" }); this.post(); } return;
-      case "projectSkillNew": this._projectPageCache = null; return this.createProjectSkill(String(message.path || ""), String(message.name ?? ""), String(message.when ?? ""));
-      case "projectSkillSwitch": this._projectPageCache = null; return this.switchProjectSkill(String(message.path || ""), String(message.name || ""), !!message.on);
-      case "projectSkillOpen": this._projectPageCache = null; return this.projectSkill(String(message.path || ""), String(message.name || ""), "open");
-      case "projectSkillDelete": this._projectPageCache = null; return this.projectSkill(String(message.path || ""), String(message.name || ""), "delete");
+      case "projectSkillNew": return this.createProjectSkill(String(message.path || ""), String(message.name ?? ""), String(message.when ?? ""));
+      case "projectSkillSwitch": return this.switchProjectSkill(String(message.path || ""), String(message.name || ""), !!message.on);
+      case "projectSkillOpen": return this.projectSkill(String(message.path || ""), String(message.name || ""), "open");
+      case "projectSkillDelete": return this.projectSkill(String(message.path || ""), String(message.name || ""), "delete");
       case "projectExport": await this.exportProject(String(message.path || "")); return;
       case "projectReveal": if (this.projects.has(String(message.path || ""))) await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(String(message.path))); return;
       case "attach": return this.attachFiles();

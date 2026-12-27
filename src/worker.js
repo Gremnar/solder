@@ -105,6 +105,11 @@ async function executeTask(task, payload, state = {}) {
       return { ok: true, worker: !isMainThread };
     case "regexSearch":
       return runRegexSearch(payload);
+    case "projectPage": {
+      const project = require("./projects.js").readProject(payload.folder, payload.names);
+      if (!project) return null;
+      return { ...project, yours: require("./skills.js").listSkills(payload.folders) };
+    }
     case "sqliteOverview":
       return require("./docs.js").sqliteOverview(String(payload.full || ""));
     case "extractOffice":

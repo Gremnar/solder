@@ -188,7 +188,7 @@ class WorkspaceTools {
     this._gitCache = { key: "", value: false, at: 0 };
     /** Root owner of shared caches, listeners and DocsIndex so `forChat()` clones never duplicate them. */
     this._root = this;
-    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, current:()=>boolean} | undefined} */
+    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, current:(homes?:Map<string,string>)=>boolean} | undefined} */
     this.location = undefined;
   }
 
@@ -215,19 +215,22 @@ class WorkspaceTools {
       const base = main && child.folder ? path.resolve(main, child.folder) : main;
       const folders = [...new Set([...roots, ...(base ? [base] : [])])];
       const scratch = child.scratchDir;
-      const stamp = () => {
+      const stamp = (/** @type {Map<string,string>|undefined} */ homes = undefined) => {
         try {
           if (child.folder && (!base || !roots.some(r => within(base, r)))) return "";
           return JSON.stringify([scratch && realPath(scratch), folders.map(folder => {
             const st = fs.statSync(folder, { bigint: true });
             if (!st.isDirectory()) throw new Error();
-            return [realPath(folder), String(st.dev), String(st.ino), String(st.birthtimeNs)];
+            // Only a successful native resolution can serve as a prompt's
+            // ownership check. Never save a guessed or missing path.
+            return [resolvedPath(folder, homes), String(st.dev), String(st.ino), String(st.birthtimeNs)];
           })]);
         } catch { return ""; }
       };
       const bound = stamp();
       child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "", binding: bound,
-        current: () => !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp() === bound };
+        current: (/** @type {Map<string,string>|undefined} */ homes) =>
+          !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp(homes) === bound };
     }
     child.roots = () => [...child.location.roots];
     child._pendingProblems = new Map();
@@ -248,9 +251,10 @@ class WorkspaceTools {
   /**
    * Resolved target paths for a mutating tool call so concurrent chats serialize overlapping edits without delaying reads.
    * Invalid or unresolvable paths are omitted so `run()` surfaces its normal validation error untouched.
-   * @param {string} name @param {any} args @returns {string[]}
+   * @param {string} name @param {any} args @param {any} [edit] resolved in the same synchronous approval check
+   * @returns {string[]}
    */
-  lockPaths(name, args) {
+  lockPaths(name, args, edit) {
     if (!args || typeof args !== "object") return [];
     const raw = name === "move_item" ? [args.from, args.to]
       : (name === "edit_file" || name === "write_file" || name === "remove_item") ? [args.path]
@@ -260,10 +264,10 @@ class WorkspaceTools {
     for (const item of raw) {
       if (typeof item !== "string" || !item.trim()) continue;
       try {
-        const resolved = this.resolve(item);
+        const resolved = edit || this.resolve(item);
         if (resolved?.full && !resolved.builtin) {
           out.push(resolved.full);
-          const real = realPath(resolved.full);
+          const real = resolved.real ?? realPath(resolved.full);
           if (real !== resolved.full) out.push(real);
         }
       } catch { /* let run() report the invalid path directly */ }
@@ -323,12 +327,13 @@ class WorkspaceTools {
     try {
       const file = this.resolve(raw);
       const { full, shown } = file;
-      if (file.builtin || (!file.inside && !this.inScratch(full)) || isNetwork(full)
-        || this.needsApproval("read_file", { path: raw })) return null;
+      // These are the two unconditionally readable locations. A reference
+      // folder or attachment does not qualify, even if reading was approved.
+      if (file.builtin || (!file.inside && !this.inScratch(full)) || isNetwork(full)) return null;
       const root = this.rootOf(full);
       const rules = root ? folderRules(full, root, ruleNames()).map(r => r.file) : [];
       const digest = crypto.createHash("sha256");
-      let bytes = 0;
+      let bytes = 0, target = "";
       for (const name of [full, ...rules]) {
         const st = fs.lstatSync(name, { bigint: true });
         if (!st.isFile() || st.nlink !== 1n || ((!applying || !sameEditorPath(name, applying)) && this.dirty(name))
@@ -339,10 +344,13 @@ class WorkspaceTools {
           const decoded = decodeText(data);
           if (decoded === null || hash(decoded) !== after) return null;
         }
-        digest.update(JSON.stringify([name, realPath(name), String(st.dev), String(st.ino), data.length]));
+        const real = realPath(name);
+        if (name === full) target = real;
+        digest.update(JSON.stringify([name, real, String(st.dev), String(st.ino), data.length]));
         digest.update(data);
       }
-      return { shown, full: realPath(full), bytes, stamp: digest.digest("hex") };
+      if ((file.real && file.real !== target) || (rules.length && realPath(full) !== target)) return null;
+      return { shown, full: target, bytes, stamp: digest.digest("hex") };
     } catch { return null; }
   }
 
@@ -365,10 +373,20 @@ class WorkspaceTools {
     }));
   }
 
+  /** Share only the resolution inside a single synchronous check, never
+   * across a wait for approval, the lock or the editor.
+   * @param {string} name @param {any} args */
+  editTarget(name, args) {
+    if (name === "edit_file" || name === "write_file") {
+      try { return this.resolve(args.path); } catch { /* the tool reports invalid paths */ }
+    }
+    return undefined;
+  }
+
   /** Only an ordinary, already permitted parent edit may read bytes before waiting
    * on the lock. Cards, workers awaiting scope checks and dirty files stay strict.
-   * @param {string} name @param {any} args @param {boolean} [direct] */
-  approvalStamp(name, args, direct = false) {
+   * @param {string} name @param {any} args @param {boolean} [direct] @param {any} [edit] */
+  approvalStamp(name, args, direct = false, edit = this.editTarget(name, args)) {
     if (name === "move_item") {
       try {
         const from = this.resolve(args.from).full;
@@ -377,12 +395,12 @@ class WorkspaceTools {
         return this.targetStamp([from, into ? path.join(to, path.basename(from)) : to], false, true);
       } catch { /* invalid paths fail in moveItem */ }
     }
-    const paths = this.lockPaths(name, args);
+    const paths = this.lockPaths(name, args, edit);
     const stamp = this.targetStamp(paths, name === "remove_item", true);
     if (direct && paths.length && (name === "edit_file" || name === "write_file")
-      && !this.needsApproval(name, args) && (!this.location || this.location.current())) {
+      && edit && !this.needsApproval(name, args, false, edit) && (!this.location || this.location.current())) {
       try {
-        const file = this.resolve(args.path);
+        const file = edit;
         if (file.inside && !file.builtin && file.full === paths[0]) {
           const st = fs.statSync(file.full, { bigint: true });
           if (st.isFile() && st.ino && st.size <= 5 * 1024 * 1024) return { stamp, ...editRevision(file, { initial: st }) };
@@ -584,7 +602,7 @@ class WorkspaceTools {
       if (isNetwork(real()) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
         .some((folder) => within(real(), realOf(folder)))) throw new ToolError(RESULTS.networkPath);
     }
-    return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full), builtin: false,
+    return { uri: vscode.Uri.file(full), full, inside, real: realFull, shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
   }
 
@@ -593,7 +611,7 @@ class WorkspaceTools {
    * that can make programs run (git's and VS Code's), or to what the model follows in later chats (the rules files
    * and a project's .solder folder); reading outside the workspace and your docs folders.
    */
-  needsApproval(/** @type {string} */ name, /** @type {any} */ args, scope = false) {
+  needsApproval(/** @type {string} */ name, /** @type {any} */ args, scope = false, /** @type {any} */ edit = undefined) {
     if (name === "move_item") {
       // Anything that leaves the workspace (and isn't in this chat's scratch folder), or lands outside both, is asked about.
       let from, to;
@@ -626,7 +644,7 @@ class WorkspaceTools {
       return target.inside ? null : "It runs git in a folder outside the workspace folder.";
     }
     let target;
-    try { target = this.resolve(args.path); } catch { return null; }
+    try { target = edit || this.resolve(args.path); } catch { return null; }
     if (target.builtin) return null; // write/edit/remove refuse builtin read-only reference directly
     if (name === "remove_item") {
       let what = "It deletes this file";
@@ -641,7 +659,7 @@ class WorkspaceTools {
       return what + place + unsaved;
     }
     if (name !== "write_file" && name !== "edit_file") return null;
-    const paths = approvalPaths(target.full);
+    const paths = approvalPaths(target.full, target.real);
     const risky = paths.map(runsPrograms).find(Boolean);
     if (risky) return RUNS_PROGRAMS(risky);
     if (!target.inside && !this.inScratch(target.full)) return "It changes a file outside the workspace folder.";
@@ -677,9 +695,9 @@ class WorkspaceTools {
       switch (name) {
         case "read_file": return await this.readFile(args, ctx.chat, ctx.signal);
         // The folder rules of the files a search or symbols result names come with it (a few at most).
-        case "symbols": return this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
+        case "symbols": return await this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
         case "changes": return await this.changes(args, ctx.signal);
-        case "search": return args.docs ? await this.search(args, ctx.signal) : this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
+        case "search": return args.docs ? await this.search(args, ctx.signal) : await this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
         case "find_files": return await this.findFiles(args, ctx.signal);
         case "edit_file": return await this.editFile(args, ctx.chat, ctx.edit, ctx);
         case "write_file": return await this.writeFile(args, ctx.chat, ctx.edit, ctx);
@@ -883,12 +901,12 @@ class WorkspaceTools {
    * junction or link there that leads somewhere else would make that place readable without asking (a skills folder
    * is), so it isn't used, as a rules file that's a link out isn't.
    */
-  ownProjectSkills() {
+  ownProjectSkills(/** @type {Map<string,string>|undefined} */ homes = undefined) {
     if (!this.projectSkills) return false;
     try {
       const project = path.dirname(path.dirname(this.projectSkills));
       const real = realPath(this.projectSkills);
-      const home = realPath(project);
+      const home = homes?.get(project) ?? realPath(project);
       return real.toLowerCase() !== home.toLowerCase() && within(real, home);
     } catch { return false; }
   }
@@ -897,13 +915,20 @@ class WorkspaceTools {
   skillsFolders(given) {
     // Your own and your organization's, then the project's (when the chat is in one): a given list is just itself.
     const raw = given ?? [...(solderSettings().get("skillsFolders", []) || []), ...(this.ownProjectSkills() ? [this.projectSkills] : [])];
+    return this.skillPaths(raw).filter(full => {
+      try { return fs.statSync(full).isDirectory(); } catch { return false; }
+    });
+  }
+
+  /** Configured paths only. A display worker can do its own disk checks.
+   * @param {unknown} raw */
+  skillPaths(raw) {
     /** @type {string[]} */
     const out = [];
     for (const item of Array.isArray(raw) ? raw : []) {
       const given = typeof item === "string" ? item : item && typeof item === "object" ? String(item.path ?? "") : "";
       if (!given.trim()) continue;
       const full = path.resolve(given.trim().replace(/^~(?=$|[\\/])/, os.homedir()));
-      try { if (!fs.statSync(full).isDirectory()) continue; } catch { continue; }
       if (!out.some((folder) => folder.toLowerCase() === full.toLowerCase())) out.push(full);
     }
     return out;
@@ -913,8 +938,11 @@ class WorkspaceTools {
    * The skills the model is told about: in the skills folders, the organisation's first, the project's last.
    * @param {boolean} [withProject] false for your own and your organization's alone (Settings lists those)
    */
-  skills(withProject = true) {
-    return skills.listSkills(withProject ? this.skillsFolders() : this.skillsFolders(solderSettings().get("skillsFolders", []) || []));
+  skills(withProject = true, /** @type {Map<string,string>|undefined} */ homes = undefined) {
+    // listSkills already skips unavailable folders on readdir.
+    const paths = solderSettings().get("skillsFolders", []) || [];
+    const project = withProject && this.ownProjectSkills(homes) ? [this.projectSkills] : [];
+    return skills.listSkills(this.skillPaths([...(Array.isArray(paths) ? paths : []), ...project]));
   }
 
   /** The first read in a folder with its own AGENTS.md brings that file along (the nearest one wins). */
@@ -937,11 +965,11 @@ class WorkspaceTools {
    * @param {any} result @param {any} chat @param {string[]} first paths to take first (the file a symbols call named)
    * @param {AbortSignal} [signal]
    */
-  withFolderRules(result, chat, first, signal) {
-    if (!result || result.failed || !chat || signal?.aborted) return result;
+  async withFolderRules(result, chat, first, signal) {
+    if (!result || result.failed || !chat) return result;
     const names = ruleNames();
     const seen = new Set(Array.isArray(chat.agentsSeen) ? chat.agentsSeen : []);
-    /** @type {{key: string, file: string, shown: string}[]} */
+    /** @type {{key: string, file: string, shown: string, text: string}[]} */
     const rules = [];
     const folders = new Set();
     // Share only within this result, never with a later read or mutation.
@@ -959,16 +987,21 @@ class WorkspaceTools {
       const root = this.rootOf(file.full);
       const folder = path.dirname(file.full).toLowerCase();
       if (!file.inside || !root || folders.has(folder)) continue;
-      try { if (!fs.statSync(file.full).isFile()) continue; } catch { continue; }
+      try { if (!(await fs.promises.stat(file.full)).isFile()) continue; } catch { continue; }
+      if (signal?.aborted) break;
       folders.add(folder);
       for (const rule of folderRules(file.full, root, names, checked)) {
         if (rules.some((other) => other.key === rule.key)) continue;
-        rules.push(rule);
-        if (!seen.has(rule.key)) {
-          try { if (fs.statSync(rule.file).size > 0) unseen++; } catch { /* skip */ }
-        }
+        // Read immediately after checking ownership. Defer marking anything
+        // seen until the entire result has survived cancellation.
+        if (seen.has(rule.key) || unseen >= MAX_RULES_A_RESULT) continue;
+        const text = ruleText(rule.file);
+        rules.push({ ...rule, text });
+        if (text) unseen++;
       }
     }
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    if (rules.length && this.location && !this.location.current()) throw new ToolError(TEXTS.targetChanged);
     const { notes } = giveRules(rules, chat, MAX_RULES_A_RESULT);
     return notes ? { ...result, keep: [result.keep, notes].filter(Boolean).join("\n\n") } : result;
   }
@@ -2337,6 +2370,9 @@ class WorkspaceTools {
   // changing the file. Retain the backup in that case and require confirmation to restore.
   /** @param {any} ctx @param {any} change @param {string} stamp @param {() => Promise<string>} apply @param {string} before */
   async commitText(ctx, change, stamp, apply, before) {
+    // Process queued Stop and editor changes before the final synchronous
+    // checks. Never yield between those checks and starting the write.
+    await new Promise(resolve => setImmediate(resolve));
     const blocked = ctx.guard?.();
     if (blocked) throw new ToolError(blocked.output);
     if (ctx.signal?.aborted || this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
@@ -2373,8 +2409,9 @@ class WorkspaceTools {
    * (then the problems check waits for that last edit, against the file as it was before the first)
    */
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
-    const stamp = this.targetStamp([this.resolve(args.path).full], false, false, ctx.revision?.digest);
-    const { file, document, text, old, found, revision } = await this.plannedEdit(args, ctx.signal);
+    const file = this.resolve(args.path);
+    const stamp = this.targetStamp([file.full], false, false, ctx.revision?.digest);
+    const { document, text, old, found, revision } = await this.plannedEdit(args, ctx.signal, file);
     if (ctx.revision && revision?.digest !== ctx.revision.digest) throw new ToolError(RESULTS.unverified(file.shown));
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = this.rulesFirst(file, chat);
@@ -2416,8 +2453,7 @@ class WorkspaceTools {
    * edit would (no such file, old_text not found or found more than once).
    * @param {any} args
    */
-  async plannedEdit(args, /** @type {AbortSignal | undefined} */ signal = undefined) {
-    const file = this.resolve(args.path);
+  async plannedEdit(args, /** @type {AbortSignal | undefined} */ signal = undefined, file = this.resolve(args.path)) {
     this.assertNotBuiltin(file);
     await this.mustBeFile(file);
     const already = this.openTarget(file.full);
@@ -4037,8 +4073,7 @@ const RUNS_PROGRAMS = (/** @type {string} */ what) =>
  * files in this synchronous decision. Recompute at every guard.
  * @param {string} full
  */
-function approvalPaths(full) {
-  const real = realPath(full);
+function approvalPaths(full, real = realPath(full)) {
   return real === full ? [full] : [...new Set([full, real, realPath(real)])];
 }
 
@@ -4085,9 +4120,18 @@ function followedLater(full, names) {
  * that isn't there yet). @param {string} full
  */
 function realPath(full) {
+  return resolvedPath(full);
+}
+
+/** @param {string} full @param {Map<string,string>} [homes] */
+function resolvedPath(full, homes) {
   const rest = [];
   for (let at = path.resolve(full); ;) {
-    try { return path.join(fs.realpathSync.native(at), ...rest.reverse()); } catch { /* not there yet */ }
+    try {
+      const real = fs.realpathSync.native(at);
+      if (!rest.length) homes?.set(full, real);
+      return path.join(real, ...rest.reverse());
+    } catch { /* not there yet */ }
     const up = path.dirname(at);
     if (up === at) return path.resolve(full);
     rest.push(path.basename(at));
@@ -4193,8 +4237,8 @@ function linkTarget(from, text) {
  * is inside the folder's. A repository can carry a symbolic link by that name pointing anywhere on the disk; following it
  * would send that file to the model as "instructions", with no approval asked. @param {string} full @param {string} folder
  */
-function ownFile(full, folder) {
-  try { return fs.statSync(full).isFile() && within(realPath(full), realPath(folder)); } catch { return false; }
+function ownFile(full, folder, /** @type {string|undefined} */ home = undefined) {
+  try { return fs.statSync(full).isFile() && within(realPath(full), home ?? realPath(folder)); } catch { return false; }
 }
 
 /** The instruction file names from the settings (plain names only). */
@@ -4243,11 +4287,16 @@ function currentReply(chat) {
   return null;
 }
 
+/** @param {string} file */
+function ruleText(file) {
+  try { return fs.readFileSync(file, "utf8").slice(0, 20_000).trim(); } catch { return ""; }
+}
+
 /**
  * Of these folder rules, gives the chat those it hasn't been given (read now, up to `max` with text, and marked given in
  * `chat.agentsSeen`), and says which were given in the reply now running (`pending`). The record is the chat's: what it
  * says was given counts as given, even after compaction summarised the text away.
- * @param {{key: string, file: string, shown: string}[]} rules @param {any} chat @param {number} [max]
+ * @param {{key: string, file: string, shown: string, text?:string}[]} rules @param {any} chat @param {number} [max]
  * @returns {{notes: string, fresh: string[], pending: string[]}}
  */
 function giveRules(rules, chat, max = Infinity) {
@@ -4266,8 +4315,7 @@ function giveRules(rules, chat, max = Infinity) {
       continue;
     }
     if (fresh.length >= max) continue;
-    let text = "";
-    try { text = fs.readFileSync(rule.file, "utf8").slice(0, 20_000).trim(); } catch { /* unreadable: skip */ }
+    const text = rule.text ?? ruleText(rule.file);
     chat.agentsSeen.push(rule.key);
     if (!text) continue;
     notes.push(RESULTS.folderAgents(rule.shown, text));

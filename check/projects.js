@@ -78,14 +78,21 @@ async function main() {
     panel.refreshModels = async () => {};
     const posted = [];
     panel.view = { webview: { postMessage: (m) => { posted.push(m); return Promise.resolve(true); } }, visible: true };
-    const state = () => { posted.length = 0; panel.post(); return posted.filter((m) => m.type === "state").at(-1); };
+    const state = async () => {
+      await panel._projectPageCache?.pending;
+      posted.length = 0;
+      panel.post();
+      await Promise.all([...panel.projectNames.values()].map(item => item.pending));
+      await panel._projectPageCache?.pending;
+      return posted.filter((m) => m.type === "state").at(-1);
+    };
 
     // ---- a new project: the folder gets a .solder folder, and it's on your list
     await panel.addProject(mine);
     check("New project makes the folder a project (.solder, a place for skills), named after it, and opens its page",
       fs.existsSync(path.join(mine, ".solder", "project.json")) && fs.statSync(path.join(mine, ".solder", "skills")).isDirectory()
       && panel.projects.has(mine) && panel.projectsView?.page.toLowerCase() === mine.toLowerCase() && asked.length === 0, [panel.projects.paths(), panel.projectsView]);
-    let s = state();
+    let s = await state();
     check("... the Projects screen lists it, with its page", s.projects.projects.length === 1 && s.projects.projects[0].name === "decloning" && s.projects.page?.name === "decloning"
       && s.projects.page.rules.length === 0 && s.projects.page.skills.length === 0, s.projects);
     check("... and a project found in this window that isn't yours yet is offered, not used", s.projects.found.length === 0 || s.projects.found.every((f) => f.name !== "decloning"), s.projects.found);
@@ -101,7 +108,7 @@ async function main() {
       && JSON.stringify(vscode.workspace.getConfiguration("solder").get("skillsFolders") || []).toLowerCase().indexOf("decloning") < 0, vscode.workspace.getConfiguration("solder").get("skillsFolders"));
     fs.writeFileSync(skillFile, "When to use: Restoring a database copy.\n\nTake the tail-log backup first.\n");
     await vscode.commands.executeCommand("workbench.action.closeAllEditors");
-    s = state();
+    s = await state();
     check("... and the page shows the rules and the skill in full, to read", s.projects.page.rules[0]?.text.includes("Never drop a database") && s.projects.page.skills[0]?.name === "restore_steps"
       && s.projects.page.skills[0].text.includes("tail-log backup"), s.projects.page);
 
@@ -135,16 +142,16 @@ async function main() {
     plain.messages.push({ role: "user", content: "hello", meta: { typed: "hello" } }, { role: "assistant", content: "Hi." });
     plain.title = "Just a question";
     await panel.store.save(plain);
-    s = state();
+    s = await state();
     const grouped = (/** @type {any} */ st) => st.chats.map((/** @type {any} */ c) => c.title + (c.project ? " @" + (st.projectList.find((/** @type {any} */ p) => p.key === c.project)?.name ?? "?") : "")).sort().join();
     check("the dropdown gets every chat marked with its project, the projects to group them by, and the chip names this chat's", grouped(s) === "Just a question,Restore the copy @decloning" && s.project?.name === "decloning" && s.project.key === s.projectList[0]?.key && s.projectList[0].missing === false, [grouped(s), s.project, s.projectList]);
     await panel.onMessage({ type: "new" });
-    check("New chat (the + button) is in no project, and not in the project's folder", !panel.chat.project && !panel.chat.folder && panel.chat.id !== chat.id && state().project === null && panel.tools.projectSkills === "", [panel.chat.project, panel.chat.folder, panel.tools.projectSkills]);
+    check("New chat (the + button) is in no project, and not in the project's folder", !panel.chat.project && !panel.chat.folder && panel.chat.id !== chat.id && (await state()).project === null && panel.tools.projectSkills === "", [panel.chat.project, panel.chat.folder, panel.tools.projectSkills]);
     await panel.onMessage({ type: "open", id: plain.id });
-    s = state();
+    s = await state();
     check("in a chat with no project, the dropdown has the same chats and no project chip", grouped(s) === "Just a question,Restore the copy @decloning" && s.project === null, grouped(s));
     await panel.onMessage({ type: "projects" });
-    s = state();
+    s = await state();
     check("the Projects screen groups them: the project with its chat, the rest under other chats", s.projects.projects[0].chats.map((c) => c.title).join() === "Restore the copy"
       && s.projects.other.map((c) => c.title).join() === "Just a question" && s.projects.page === null, s.projects);
     await panel.onMessage({ type: "open", id: chat.id });
@@ -153,14 +160,14 @@ async function main() {
     // ---- moving existing chats into and out of a project (drag-and-drop & right-click)
     await panel.onMessage({ type: "open", id: plain.id });
     await panel.onMessage({ type: "moveChatProject", id: plain.id, project: mine });
-    s = state();
+    s = await state();
     check("dragging a chat into a project updates its project, working folder, skills, and saved file",
       panel.chat.project && projectKey(panel.chat.project) === projectKey(mine)
       && s.project?.name === "decloning" && panel.tools.projectSkills !== ""
       && panel.store.load(plain.id)?.project && projectKey(panel.store.load(plain.id).project) === projectKey(mine),
       [panel.chat.project, panel.chat.folder, s.project]);
     await panel.onMessage({ type: "chatAction", action: "removeFromProject", id: plain.id });
-    s = state();
+    s = await state();
     check("Remove from project moves the chat back to Other chats and clears its project skills",
       !panel.chat.project && !panel.chat.folder && s.project === null && panel.tools.projectSkills === ""
       && !panel.store.load(plain.id)?.project, [panel.chat.project, panel.chat.folder, s.project]);
@@ -240,10 +247,10 @@ async function main() {
     // ---- a project someone else set up: asked about first
     const opened = Date.now();
     await panel.onMessage({ type: "projects" });
-    s = state();
+    s = await state();
     check("the Projects screen opens at once: the look for projects in this window goes on behind it", Date.now() - opened < 1000 && !!panel.foundScan, [Date.now() - opened, !!panel.foundScan]);
     await panel.foundScan;
-    s = state();
+    s = await state();
     check("a project in this window that isn't yours yet is listed as found", s.projects.found.some((f) => f.name === "Shared tooling"), s.projects.found);
     asked.length = 0;
     answer = undefined;
@@ -256,7 +263,7 @@ async function main() {
     // Read it first: its page, read-only, before you decide.
     answer = "Read it first";
     await panel.addProject(theirs);
-    s = state();
+    s = await state();
     check("Read it first (in the question) opens its page read-only: its rules and its skill, and it's still not yours", s.projects.page?.preview === true && s.projects.page.name === "Shared tooling"
       && s.projects.page.rules.some((r) => r.text.includes("Their rules")) && s.projects.page.skills.some((k) => k.name === "their_way") && !panel.projects.has(theirs), s.projects.page);
     await panel.onMessage({ type: "projectSkillNew", path: theirs, name: "sneaky", when: "Always." });
@@ -265,10 +272,10 @@ async function main() {
     check("... and nothing on it can be changed: no new skill, no new name, no switch", !fs.existsSync(path.join(theirs, ".solder", "skills", "sneaky.md"))
       && JSON.parse(fs.readFileSync(path.join(theirs, ".solder", "project.json"), "utf8")).name === "Shared tooling" && !Object.keys(JSON.parse(fs.readFileSync(path.join(theirs, ".solder", "project.json"), "utf8")).skills || {}).length);
     await panel.onMessage({ type: "projectPreview", path: path.join(T, "not-a-project-" + Date.now()) });
-    check("... a folder that isn't a project found in this window can't be opened that way", state().projects.page?.path?.toLowerCase() === path.resolve(theirs).toLowerCase(), state().projects.page?.path);
+    check("... a folder that isn't a project found in this window can't be opened that way", (await state()).projects.page?.path?.toLowerCase() === path.resolve(theirs).toLowerCase(), (await state()).projects.page?.path);
     await panel.onMessage({ type: "projects" });
     await panel.onMessage({ type: "projectPreview", path: theirs });
-    check("... and Read it first beside Use it… on the Projects screen opens the same page", state().projects.page?.preview === true);
+    check("... and Read it first beside Use it… on the Projects screen opens the same page", (await state()).projects.page?.preview === true);
     answer = "Use project";
     await panel.addProject(theirs);
     check("... yes puts it on your list, as it was made (nothing in its folder is changed)", panel.projects.has(theirs) && JSON.parse(fs.readFileSync(path.join(theirs, ".solder", "project.json"), "utf8")).name === "Shared tooling");
@@ -297,11 +304,11 @@ async function main() {
       await panel.onMessage({ type: "settingsScreen", action: "close" });
       await panel.onMessage({ type: "projectSkillSwitch", path: mine, name: "own_way", on: true });
       await panel.onMessage({ type: "projects", path: mine });
-      s = state();
+      s = await state();
       check("switched on in one project, it's offered in that project's chats only; the page says so", offered(plain) === "" && offered(chat) === "own_way,restore_steps"
         && s.projects.page.yours.some((k) => k.name === "own_way" && k.on === true && k.everywhere === false), [offered(plain), offered(chat), s.projects.page.yours]);
       await panel.onMessage({ type: "projectSkillSwitch", path: mine, name: "restore_steps", on: false });
-      s = state();
+      s = await state();
       check("a project's own skill can be switched off there too", offered(chat) === "own_way" && s.projects.page.skills.some((k) => k.name === "restore_steps" && k.on === false), [offered(chat), s.projects.page.skills]);
       check("... the switches are in the project's own file (so they travel with it), beside its name", switchesIn() === '{"own_way":true,"restore_steps":false}'
         && JSON.parse(fs.readFileSync(path.join(mine, ".solder", "project.json"), "utf8")).name === "decloning", switchesIn());
@@ -347,7 +354,7 @@ async function main() {
 
     // ---- light edits: the name; and removing it from your list
     await panel.onMessage({ type: "projectRename", path: mine, name: "SQL decloning" });
-    s = state();
+    s = await state();
     check("renaming saves the name in the project's own file", JSON.parse(fs.readFileSync(path.join(mine, ".solder", "project.json"), "utf8")).name === "SQL decloning"
       && s.projects.projects.some((p) => p.name === "SQL decloning"), s.projects.projects.map((p) => p.name));
     await panel.onMessage({ type: "projectRename", path: mine, name: "  " });
@@ -355,7 +362,7 @@ async function main() {
     asked.length = 0;
     answer = "Remove";
     await panel.removeProject(mine);
-    s = state();
+    s = await state();
     check("Remove takes it off your list after asking, leaves its folder alone, and its chats go to other chats", !panel.projects.has(mine) && fs.existsSync(skillFile) && fs.existsSync(rules)
       && /Remove "SQL decloning" from your projects\?/.test(asked[0]?.text || "") && s.projects.other.some((c) => c.title === "Restore the copy"), [asked, s.projects.other]);
     panel.useChat(chat);
