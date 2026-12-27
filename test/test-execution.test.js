@@ -189,3 +189,43 @@ test("New input during a card takes priority over Allow and explains the skip", 
   assert.match(TESTS.tool.function.description, /no writes or child processes/);
   assert.match(f.cards()[0].reason, /no writes or child processes/);
 });
+
+test("Cut-off run_tests calls report TEXTS.cutOff when offered, stay distinct from unavailable, stopped, and malformed", async () => {
+  const stepOf = (/** @type {any} */ f) => f.chat.messages.find((/** @type {any} */ m) => m.role === "tool");
+
+  // 1. Offered + finishReason:"length" with incomplete JSON -> TEXTS.cutOff, 0 launches, 0 approvals.
+  const inc = fixture({ finish: "length", calls: [[{ ...runCall, arguments: '{"files":["test/a' }], []] });
+  await inc.engine.ask(inc.chat, "Check");
+  assert.equal(inc.launches.length, 0);
+  assert.equal(inc.cards().length, 0);
+  assert.equal(stepOf(inc)?.content, TEXTS.cutOff);
+
+  // 2. Offered + finishReason:"length" with syntactically valid JSON -> still TEXTS.cutOff, 0 launches, 0 approvals.
+  const validCut = fixture({ finish: "length", calls: [[runCall], []] });
+  await validCut.engine.ask(validCut.chat, "Check");
+  assert.equal(validCut.launches.length, 0);
+  assert.equal(validCut.cards().length, 0);
+  assert.equal(stepOf(validCut)?.content, TEXTS.cutOff);
+
+  // 3. Contrasting controls: never offered, disabled after send, plan turn, stopped, malformed on complete reply.
+  const unoffered = fixture({ settings: { testRunner: false }, finish: "length", calls: [[{ ...runCall, arguments: '{"files":["test/a' }], []] });
+  await unoffered.engine.ask(unoffered.chat, "Check");
+  assert.equal(stepOf(unoffered)?.content, TESTS.unavailable);
+
+  const disabledAfter = fixture({ finish: "length", sent: (/** @type {any} */ s) => { s.testRunner = false; }, calls: [[{ ...runCall, arguments: '{"files":["test/a' }], []] });
+  await disabledAfter.engine.ask(disabledAfter.chat, "Check");
+  assert.equal(stepOf(disabledAfter)?.content, TESTS.unavailable);
+
+  const planCut = fixture({ finish: "length", calls: [[{ ...runCall, arguments: '{"files":["test/a' }], []] });
+  await planCut.engine.ask(planCut.chat, "Plan", { readOnlyTurn: true });
+  assert.equal(stepOf(planCut)?.content, TEXTS.readOnlyTurn);
+
+  const stoppedCut = fixture({ finish: "length", sent: (/** @type {any} */ _s, /** @type {Engine} */ e) => e.stop(), calls: [[{ ...runCall, arguments: '{"files":["test/a' }], []] });
+  await stoppedCut.engine.ask(stoppedCut.chat, "Check");
+  assert.equal(stepOf(stoppedCut)?.content, TEXTS.notRunStopped);
+
+  const malformed = fixture({ calls: [[{ ...runCall, arguments: '{"files":["test/a' }], []] });
+  await malformed.engine.ask(malformed.chat, "Check");
+  assert.ok(stepOf(malformed)?.content.startsWith(TESTS.invalid));
+  assert.match(stepOf(malformed)?.content || "", /not valid JSON/);
+});

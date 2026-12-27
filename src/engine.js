@@ -817,7 +817,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
       const firstResult = chat.messages.length;
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
-        offeredWorkers && !interrupted, offeredWrites, offeredTests && !interrupted, offeredRun && !interrupted);
+        offeredWorkers && !interrupted, offeredWrites, offeredTests, offeredRun);
       if (signal.aborted) throw new Cancelled();
       if (memory && chat.messages.slice(firstResult).some(m => !m.meta?.failed)) memory.noteProgress?.();
       // A finished assignment can exceed the retention cap or fail after it
@@ -1169,7 +1169,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (!within[index]) {
           result = { output: TEXTS.notRunBatch(MAX_BATCH), summary: "Not run: " + label, failed: true };
-        } else if (cutOff && (name === "delegate" || !isReadOnlyCall(name, parsed.args)) && !parsed.problem) {
+        } else if (cutOff && name !== "run" && name !== "run_tests" && (name === "delegate" || !isReadOnlyCall(name, parsed.args)) && !parsed.problem) {
           result = { output: TEXTS.interrupted, summary: "Not run (interrupted reply): " + label, failed: true };
         } else if (name === "run_tests") {
           // Never use the generic tool dispatcher, look-ahead or change approvals for execution.
@@ -1179,6 +1179,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             result = this.steers.length ? { output: TESTS.steered, summary: "Tests skipped after your message", failed: true }
               : offeredTests && offeredWrites && !assistLane && now.testRunner === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
               : { output: TESTS.unavailable, summary: "Tests not run", failed: true };
+          } else if (cutOff) {
+            result = parsed.problem === TEXTS.cutOff
+              ? { output: TEXTS.cutOff, summary: "Tests not run (cut off)", failed: true }
+              : { output: TEXTS.interrupted, summary: "Not run (interrupted reply): " + label, failed: true };
           } else if (calls.length !== 1 || parsed.problem) {
             result = { output: calls.length !== 1 ? TESTS.separate : parsed.problem, summary: "Tests not run", failed: true };
             skip = TEXTS.notRun;
@@ -1196,6 +1200,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
               result = offeredRun && offeredWrites && !assistLane && now.runEnabled === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
                 : { output: RUN.unavailable, summary: "Command not run", failed: true };
             }
+          } else if (cutOff) {
+            result = parsed.problem === TEXTS.cutOff
+              ? { output: TEXTS.cutOff, summary: "Command not run (cut off)", failed: true }
+              : { output: TEXTS.interrupted, summary: "Not run (interrupted reply): " + label, failed: true };
           } else if (parsed.problem) {
             result = { output: parsed.problem, summary: "Command not run", failed: true };
           } else {

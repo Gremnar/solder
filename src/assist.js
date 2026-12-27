@@ -792,7 +792,7 @@ function visibleText(text, streaming = false) {
     const body = s.slice(bodyStart);
     const kind = classifyFenceBody(tag, body, streaming);
     if (kind === "cut" || kind === "wait") return s.slice(0, start).trimEnd();
-    const close = new RegExp(`\\r?\\n[ \\t]*\`{${ticks},}[ \\t]*(?=\\r?\\n|$)`).exec(body);
+    const close = new RegExp(`(?:^|\\r?\\n)[ \\t]*\`{${ticks},}[ \\t]*(?=\\r?\\n|$)`).exec(body);
     if (!close) {
       insideOpenFence = true;
       break;

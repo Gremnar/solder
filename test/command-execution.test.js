@@ -370,3 +370,53 @@ test("Command elapsed ms excludes approval and folder-lock waits, carries callId
   const remEv = rem.events.find(e => e.type === "running" && e.id === "call-3");
   assert.equal(remEv?.repeat, true);
 });
+
+test("Cut-off run calls report TEXTS.cutOff when offered, stay distinct from unavailable, stopped, and malformed", async () => {
+  // 1. Offered + finishReason:"length" with incomplete JSON -> TEXTS.cutOff, 0 launches, 0 approvals.
+  const inc = fixture({ finish: "length", calls: [[{ ...runCall, arguments: '{"command":"echo' }], []] });
+  await inc.engine.ask(inc.chat, "Run");
+  assert.equal(inc.launches.length, 0);
+  assert.equal(inc.cards().length, 0);
+  assert.equal(inc.steps()[0].content, TEXTS.cutOff);
+
+  // 2. Offered + finishReason:"length" with syntactically valid JSON -> still TEXTS.cutOff, 0 launches, 0 approvals.
+  const validCut = fixture({ finish: "length", calls: [[runCall], []] });
+  await validCut.engine.ask(validCut.chat, "Run");
+  assert.equal(validCut.launches.length, 0);
+  assert.equal(validCut.cards().length, 0);
+  assert.equal(validCut.steps()[0].content, TEXTS.cutOff);
+
+  // 3. Earlier run in a multi-call cut-off batch -> TEXTS.interrupted, 0 launches, 0 approvals.
+  const multiCut = fixture({
+    finish: "length",
+    calls: [[runCall, { id: "e2", name: "edit_file", arguments: '{"path":"a.js","old_text":"x' }], []],
+  });
+  await multiCut.engine.ask(multiCut.chat, "Run then edit");
+  assert.equal(multiCut.launches.length, 0);
+  assert.equal(multiCut.cards().length, 0);
+  assert.equal(multiCut.steps()[0].content, TEXTS.interrupted);
+  assert.equal(multiCut.steps()[1].content, TEXTS.cutOff);
+
+  // 4. Contrasting controls: never offered -> RUN.unavailable; disabled after send -> RUN.unavailable;
+  //    plan turn -> TEXTS.readOnlyTurn; stopped -> TEXTS.notRunStopped; complete malformed -> RUN.invalid.
+  const unoffered = fixture({ settings: { runEnabled: false }, finish: "length", calls: [[{ ...runCall, arguments: '{"command":"echo' }], []] });
+  await unoffered.engine.ask(unoffered.chat, "Run");
+  assert.equal(unoffered.steps()[0].content, RUN.unavailable);
+
+  const disabledAfter = fixture({ finish: "length", sent: (/** @type {any} */ s) => { s.runEnabled = false; }, calls: [[{ ...runCall, arguments: '{"command":"echo' }], []] });
+  await disabledAfter.engine.ask(disabledAfter.chat, "Run");
+  assert.equal(disabledAfter.steps()[0].content, RUN.unavailable);
+
+  const planCut = fixture({ finish: "length", calls: [[{ ...runCall, arguments: '{"command":"echo' }], []] });
+  await planCut.engine.ask(planCut.chat, "Plan", { readOnlyTurn: true });
+  assert.equal(planCut.steps()[0].content, TEXTS.readOnlyTurn);
+
+  const stoppedCut = fixture({ finish: "length", sent: (/** @type {any} */ _s, /** @type {Engine} */ e) => e.stop(), calls: [[{ ...runCall, arguments: '{"command":"echo' }], []] });
+  await stoppedCut.engine.ask(stoppedCut.chat, "Run");
+  assert.equal(stoppedCut.steps()[0].content, TEXTS.notRunStopped);
+
+  const malformed = fixture({ calls: [[{ ...runCall, arguments: '{"command":"echo' }], []] });
+  await malformed.engine.ask(malformed.chat, "Run");
+  assert.ok(malformed.steps()[0].content.startsWith(RUN.invalid));
+  assert.match(malformed.steps()[0].content, /not valid JSON/);
+});
