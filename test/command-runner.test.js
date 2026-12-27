@@ -663,3 +663,42 @@ test("Stop while a detached background child holds stdout open after shell exit 
   assert.equal(result.issue, "stopped");
   assert.equal(result.detached, true);
 });
+
+test("#12: Windows PowerShell 5.1 captures stdout and stderr without 2>&1 and never masks real pipeline failures", { skip: !win && "Windows only" }, async t => {
+  const ps51 = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  if (!fs.existsSync(ps51)) return;
+  const { root } = fixture(t, {
+    "emit.cjs": 'console.log("out-line"); console.error("err-line"); process.exit(Number(process.argv[2] || 0));\n',
+    "stream.cjs": 'console.log("hit"); setTimeout(() => { console.error("late-stderr"); process.exit(0); }, 150);\n',
+  });
+  const runPs51 = async (/** @type {string} */ command) => {
+    const plan = commandPlan({ cwd: root, binding: "ps51", env: { ...process.env, PATH: path.dirname(ps51) } }, { command });
+    assert.ok(plan);
+    assert.equal(path.basename(plan.program).toLowerCase(), "powershell.exe");
+    return executeCommand(plan, new AbortController().signal, 15_000);
+  };
+  // Native stderr + exit 0 without 2>&1: reliable exit 0 and captures both stdout and stderr.
+  const okBoth = await runPs51(`& '${nodeExe}' emit.cjs 0`);
+  assert.equal(okBoth.code, 0);
+  assert.match(okBoth.excerpt, /out-line/);
+  assert.match(okBoth.excerpt, /err-line/);
+
+  // Native stderr + exit 2 without 2>&1: preserves exit 2.
+  const failNative = await runPs51(`& '${nodeExe}' emit.cjs 2`);
+  assert.equal(failNative.code, 2);
+
+  // Genuine PowerShell cmdlet error: exit 1.
+  const cmdletFail = await runPs51("Get-Item 'does-not-exist-xyz'");
+  assert.equal(cmdletFail.code, 1);
+
+  // Counterexample CE1: deliberate 2>&1 streaming pipeline with a real PowerShell Write-Error must NOT be masked to exit 0.
+  const pipeFail = await runPs51(`& '${nodeExe}' stream.cjs 2>&1 | ForEach-Object { if ($_ -eq 'hit') { Write-Error 'real-ps-fail' }; $_ }`);
+  assert.equal(pipeFail.code, 1);
+
+  // Deliberate file redirect is preserved verbatim (PS 5.1 `>` writes UTF-16LE).
+  const redir = await runPs51(`& '${nodeExe}' emit.cjs 0 > out.txt`);
+  assert.equal(redir.code, 0);
+  const raw = fs.readFileSync(path.join(root, "out.txt"));
+  const decoded = raw[0] === 0xff && raw[1] === 0xfe ? raw.toString("utf16le") : raw.toString("utf8");
+  assert.match(decoded, /out-line/);
+});

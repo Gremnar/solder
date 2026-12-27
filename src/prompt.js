@@ -248,8 +248,8 @@ const RUN = {
   /** The definition names run_tests only when that tool goes in the same request. @param {boolean} tests */
   tool: (tests) => ({ type: "function", function: {
     name: "run",
-    description: "Run a shell command in the workspace (PowerShell on Windows: use `;` only for independent statements; for dependent steps, guard with `if ($?) { ... }` or use separate calls so a failure is not masked) with user approval. "
-      + `Use for builds, tests, linters, scripts, and CLI tools${tests ? " (use run_tests when running supported Node.js test files)" : ""}. Avoid interactive prompts or indefinite servers.`,
+    description: "Run a workspace command with approval (PowerShell on Windows: stdout and stderr are already captured, so avoid unnecessary `2>&1`; use `;` only for independent statements, or `if ($?) { ... }` / separate calls for dependent steps). "
+      + `Use for builds, tests, linters, scripts, and CLI tools${tests ? " (prefer run_tests for Node.js tests)" : ""}. Avoid interactive or indefinite commands.`,
     parameters: { type: "object", additionalProperties: false, required: ["command", "explanation"], properties: {
       command: { type: "string", description: "Command to execute." },
       explanation: { type: "string", description: "One short, concrete plain-language sentence saying what this command will actually do, including material changes or external effects when relevant." },

@@ -3,7 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Engine, pinnedPrefixOf, parseArguments } = require("../src/engine.js");
-const { TESTS, systemPrompt, toolDefinitions, ASSIST } = require("../src/prompt.js");
+const { TESTS, TEXTS, systemPrompt, toolDefinitions, ASSIST } = require("../src/prompt.js");
 
 const args = { files: ["unit.test.cjs"] };
 const runCall = { name: "run_tests", arguments: JSON.stringify(args), id: "same-id" };
@@ -51,9 +51,21 @@ test("The fixed test command is absent by default, including Assist text definit
   assert.ok(!offered({ tools: toolDefinitions() }));
   assert.ok(!ASSIST.setup({ workspace: "sample" }).includes("run_tests"));
   assert.deepEqual(parseArguments("run_tests", runCall.arguments, false).args, args);
-  for (const raw of ['{"files":"unit.test.cjs"}', '{"files":["unit.test.cjs"],}', '{"paths":["unit.test.cjs"]}',
-    '{"files":["unit.test.cjs"],"remember":true}', '{"files":["unit.test.cjs"],"args":["extra"]}', "null"]) {
-    assert.equal(parseArguments("run_tests", raw, false).problem, TESTS.invalid);
+  assert.deepEqual(parseArguments("run_tests", JSON.stringify({ files: ["test\\unit.test.cjs", "./sub/b.spec.js"], scratch: null }), false),
+    { args: { files: ["test/unit.test.cjs", "sub/b.spec.js"] } });
+  assert.equal(parseArguments("run_tests", runCall.arguments, true).problem, TEXTS.cutOff);
+  for (const [raw, detail] of [
+    ['{"files":"unit.test.cjs"}', /invalid files/],
+    ['{"files":["unit.test.cjs"],}', /not valid JSON/],
+    ['{"paths":["unit.test.cjs"]}', /unexpected field: paths/],
+    ['{"files":["unit.test.cjs"],"remember":true}', /unexpected field: remember/],
+    ['{"files":["unit.test.cjs"],"args":["extra"]}', /unexpected field: args/],
+    ['{"files":["unit.test.cjs"],"scratch":"yes"}', /invalid scratch/],
+    ['null', /JSON object/],
+  ]) {
+    const parsed = parseArguments("run_tests", raw, false);
+    assert.ok(parsed.problem.startsWith(TESTS.invalid), raw);
+    assert.match(parsed.problem, detail, raw);
   }
 });
 

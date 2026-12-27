@@ -16,15 +16,20 @@ const DEADLINE = 60_000;
 const MAX_EXCERPT = 4800;
 const hash = (/** @type {string|Buffer} */ data) => crypto.createHash("sha256").update(data).digest("hex");
 
-/** Exact JSON only. No command line, switches, environment, patterns or configurable working directory.
+/** Exact JSON only. Normalizes equivalent relative Windows separators (`\`) and leading `./` prefixes,
+ * while rejecting absolute/UNC paths, traversals, control characters, unknown fields, and duplicates.
  * @param {any} args @returns {string[] | null} */
 function testFiles(args) {
-  if (!args || typeof args !== "object" || Object.keys(args).some(k => k !== "files" && k !== "scratch")
-    || (Object.hasOwn(args, "scratch") && typeof args.scratch !== "boolean")
+  if (!args || typeof args !== "object" || Array.isArray(args)
+    || Object.keys(args).some(k => k !== "files" && k !== "scratch")
+    || (Object.hasOwn(args, "scratch") && args.scratch !== undefined && typeof args.scratch !== "boolean")
     || !Array.isArray(args.files) || !args.files.length || args.files.length > 8) return null;
   const files = [];
-  for (const file of args.files) {
-    if (typeof file !== "string" || file.length > 240 || !file.length) return null;
+  for (const raw of args.files) {
+    if (typeof raw !== "string" || raw.length > 240 || !raw.length) return null;
+    let file = raw.replace(/\\/g, "/");
+    while (file.startsWith("./")) file = file.slice(2);
+    if (!file.length) return null;
     const parts = file.split("/");
     if (parts.some(s => !/^[\p{L}\p{N}_][\p{L}\p{N}._ -]*$/u.test(s) || /[ .]$/.test(s)
       || /^(?:node_modules|con|prn|aux|nul|(?:com|lpt)[0-9])(?:\.|$)/i.test(s))) return null;
@@ -32,6 +37,16 @@ function testFiles(args) {
     files.push(file);
   }
   return new Set(files.map(x => x.toLowerCase())).size === files.length ? files : null;
+}
+
+/** Return "" when valid, or a short reason naming the offending field. @param {any} args */
+function testArgsProblem(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return "arguments must be a JSON object";
+  const unknown = Object.keys(args).filter(k => k !== "files" && k !== "scratch");
+  if (unknown.length) return `unexpected field: ${unknown.join(", ")}`;
+  if (Object.hasOwn(args, "scratch") && args.scratch !== undefined && typeof args.scratch !== "boolean") return "invalid scratch";
+  if (!testFiles(args)) return "invalid files";
+  return "";
 }
 
 /** @param {string} name */
@@ -260,4 +275,4 @@ class TestPermissions {
   }
 }
 
-module.exports = { testFiles, testPlan, testReport, executeTests, trustedRuntime, TestPermissions };
+module.exports = { testFiles, testArgsProblem, testPlan, testReport, executeTests, trustedRuntime, TestPermissions };

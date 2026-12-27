@@ -15,8 +15,8 @@
 
 const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
-const { testFiles } = require("./test-runner.js");
-const { validCommand, normalizeExplanation } = require("./command-runner.js");
+const { testFiles, testArgsProblem } = require("./test-runner.js");
+const { validCommand, commandProblem, normalizeExplanation } = require("./command-runner.js");
 const { TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
 const memoryProtocol = require("./memory-protocol.js");
@@ -1183,7 +1183,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
               : offeredTests && offeredWrites && !assistLane && now.testRunner === true && offersExecution(chat, now) ? taskRefusal(chat, name, label)
               : { output: TESTS.unavailable, summary: "Tests not run", failed: true };
           } else if (calls.length !== 1 || parsed.problem) {
-            result = { output: calls.length !== 1 ? TESTS.separate : TESTS.invalid, summary: "Tests not run", failed: true };
+            result = { output: calls.length !== 1 ? TESTS.separate : parsed.problem, summary: "Tests not run", failed: true };
             skip = TEXTS.notRun;
           } else {
             result = await this._runTests(chat, call.id, parsed.args, label, signal);
@@ -3239,22 +3239,32 @@ function basePrefix(chat, liveSystem, settings) {
 /** A call's arguments checked against its definition. */
 function parseArguments(/** @type {string} */ name, /** @type {string} */ text, /** @type {boolean} */ cutOff) {
   if (name === "run_tests") {
-    try {
-      const args = JSON.parse(text);
-      if (!cutOff && testFiles(args)) return { args };
-    } catch { /* exact JSON only */ }
-    return { args: {}, problem: TESTS.invalid };
+    if (cutOff) return { args: {}, problem: TEXTS.cutOff };
+    let args;
+    try { args = JSON.parse(text); } catch { return { args: {}, problem: `${TESTS.invalid} (arguments were not valid JSON)` }; }
+    if (!args || typeof args !== "object" || Array.isArray(args)) return { args: {}, problem: `${TESTS.invalid} (arguments must be a JSON object)` };
+    if (args.scratch === null) delete args.scratch;
+    const problem = testArgsProblem(args);
+    if (problem) return { args: {}, problem: `${TESTS.invalid} (${problem})` };
+    const normalized = testFiles(args);
+    if (!normalized) return { args: {}, problem: `${TESTS.invalid} (invalid files)` };
+    args.files = normalized;
+    return { args };
   }
   if (name === "run") {
-    try {
-      const args = JSON.parse(text);
-      if (!cutOff && args && typeof args === "object" && !Array.isArray(args)) {
-        if (typeof args.timeout_seconds === "string" && /^\d+(?:\.\d+)?$/.test(args.timeout_seconds)) {
-          args.timeout_seconds = Number(args.timeout_seconds);
-        }
-        if (validCommand(args)) return { args };
-      }
-    } catch { /* invalid JSON */ }
+    if (cutOff) return { args: {}, problem: TEXTS.cutOff };
+    let args;
+    try { args = JSON.parse(text); } catch { return { args: {}, problem: `${RUN.invalid} (arguments were not valid JSON)` }; }
+    if (!args || typeof args !== "object" || Array.isArray(args)) return { args: {}, problem: `${RUN.invalid} (arguments must be a JSON object)` };
+    if (args.cwd === null) delete args.cwd;
+    if (args.timeout_seconds === null) delete args.timeout_seconds;
+    if (args.explanation === null) delete args.explanation;
+    if (typeof args.timeout_seconds === "string" && /^\d+(?:\.\d+)?$/.test(args.timeout_seconds)) {
+      args.timeout_seconds = Number(args.timeout_seconds);
+    }
+    const problem = commandProblem(args);
+    if (problem) return { args: {}, problem: `${RUN.invalid} (${problem})` };
+    if (validCommand(args)) return { args };
     return { args: {}, problem: RUN.invalid };
   }
   const definition = Object.hasOwn(TOOLS, name) ? TOOLS[/** @type {keyof TOOLS} */ (name)] : null;

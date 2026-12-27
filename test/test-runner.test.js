@@ -31,13 +31,17 @@ test("Only named JavaScript tests relative to one location are accepted", () => 
   for (const files of [["a.test.js"], ["test/sub dir/b.spec.mjs", "test.js", "api.test.cjs"]]) {
     assert.deepEqual(testFiles({ files, scratch: true }), files);
   }
-  for (const name of ["", "README.md", "src/app.js", "test.js/..", "x.test.js\n", "a\\b.test.js", "/a.test.js",
-    "d:/x.test.js", "../test.js", "src//test.js", ".hidden/a.test.js", "*.test.js", "a[1].test.js", "--test.js",
+  assert.deepEqual(testFiles({ files: ["test\\app.test.js", "./sub/b.spec.cjs", ".\\nested\\c.test.mjs"] }),
+    ["test/app.test.js", "sub/b.spec.cjs", "nested/c.test.mjs"]);
+  for (const name of ["", "README.md", "src/app.js", "test.js/..", "x.test.js\n", "src\ttest.js", "/a.test.js", "\\a.test.js",
+    "d:/x.test.js", "d:\\x.test.js", "\\\\server\\share\\a.test.js", "../test.js", "..\\test.js", "test\\..\\a.test.js",
+    "src//test.js", "src\\\\test.js", "src/./test.js", ".hidden/a.test.js", "*.test.js", "a[1].test.js", "--test.js",
     "AUX.test.js", "Node_Modules/x.test.js", "a. /b.test.js", "b.test.js ", "file:test.js", 5, {}, false]) {
     assert.equal(testFiles({ files: [name] }), null, String(name));
   }
   for (const args of [{}, null, [], { files: [] }, { files: "test.js" }, { ...input, command: "anything" },
     { ...input, env: {} }, { ...input, scratch: "false" }, { files: ["a.test.js", "A.test.js"] },
+    { files: ["test\\a.test.js", "test/a.test.js"] },
     { files: Array.from({ length: 9 }, (_, n) => n + ".test.js") }]) assert.equal(testFiles(args), null);
 });
 
