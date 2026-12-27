@@ -267,7 +267,7 @@ test("folder rules follow real hits, nested before shared, and see newly added s
   } finally { done(); }
 });
 
-test("a broad search brings at most two folders' rules; the rest come before a change there", async () => {
+test("a broad search brings at most two folders' rules; the rest come before a change there", async t => {
   const { tools, write, done } = workspace("rules-many");
   try {
     for (const folder of ["a", "b", "c"]) {
@@ -275,6 +275,16 @@ test("a broad search brings at most two folders' rules; the rest come before a c
       write(`${folder}/x.js`, "const marker = 1;\n");
     }
     const { chat, reply } = newChat();
+    const stop = new AbortController();
+    const stat = fs.promises.stat;
+    const check = t.mock.method(fs.promises, "stat", async (/** @type {string} */ file) => {
+      if (file.endsWith(path.join("b", "x.js"))) stop.abort();
+      return stat(file);
+    });
+    const interrupted = await tools.run("search", { query: "marker" }, { chat, signal: stop.signal });
+    check.mock.restore();
+    assert.match(interrupted.output, /Stopped/);
+    assert.deepEqual(chat.agentsSeen || [], []);
     const found = await run(tools, "search", { query: "marker" }, chat);
     assert.equal((String(found.keep).match(/This folder's/g) || []).length, 2);
     assert.ok(!String(found.keep).includes("Rules of c."));

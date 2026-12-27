@@ -692,9 +692,9 @@ class WorkspaceTools {
       switch (name) {
         case "read_file": return await this.readFile(args, ctx.chat, ctx.signal);
         // The folder rules of the files a search or symbols result names come with it (a few at most).
-        case "symbols": return this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
+        case "symbols": return await this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
         case "changes": return await this.changes(args, ctx.signal);
-        case "search": return args.docs ? await this.search(args, ctx.signal) : this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
+        case "search": return args.docs ? await this.search(args, ctx.signal) : await this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
         case "find_files": return await this.findFiles(args, ctx.signal);
         case "edit_file": return await this.editFile(args, ctx.chat, ctx.edit, ctx);
         case "write_file": return await this.writeFile(args, ctx.chat, ctx.edit, ctx);
@@ -959,11 +959,11 @@ class WorkspaceTools {
    * @param {any} result @param {any} chat @param {string[]} first paths to take first (the file a symbols call named)
    * @param {AbortSignal} [signal]
    */
-  withFolderRules(result, chat, first, signal) {
-    if (!result || result.failed || !chat || signal?.aborted) return result;
+  async withFolderRules(result, chat, first, signal) {
+    if (!result || result.failed || !chat) return result;
     const names = ruleNames();
     const seen = new Set(Array.isArray(chat.agentsSeen) ? chat.agentsSeen : []);
-    /** @type {{key: string, file: string, shown: string}[]} */
+    /** @type {{key: string, file: string, shown: string, text: string}[]} */
     const rules = [];
     const folders = new Set();
     // Share only within this result, never with a later read or mutation.
@@ -981,16 +981,21 @@ class WorkspaceTools {
       const root = this.rootOf(file.full);
       const folder = path.dirname(file.full).toLowerCase();
       if (!file.inside || !root || folders.has(folder)) continue;
-      try { if (!fs.statSync(file.full).isFile()) continue; } catch { continue; }
+      try { if (!(await fs.promises.stat(file.full)).isFile()) continue; } catch { continue; }
+      if (signal?.aborted) break;
       folders.add(folder);
       for (const rule of folderRules(file.full, root, names, checked)) {
         if (rules.some((other) => other.key === rule.key)) continue;
-        rules.push(rule);
-        if (!seen.has(rule.key)) {
-          try { if (fs.statSync(rule.file).size > 0) unseen++; } catch { /* skip */ }
-        }
+        // Read immediately after checking ownership. Defer marking anything
+        // seen until the entire result has survived cancellation.
+        if (seen.has(rule.key) || unseen >= MAX_RULES_A_RESULT) continue;
+        const text = ruleText(rule.file);
+        rules.push({ ...rule, text });
+        if (text) unseen++;
       }
     }
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    if (rules.length && this.location && !this.location.current()) throw new ToolError(TEXTS.targetChanged);
     const { notes } = giveRules(rules, chat, MAX_RULES_A_RESULT);
     return notes ? { ...result, keep: [result.keep, notes].filter(Boolean).join("\n\n") } : result;
   }
@@ -4267,11 +4272,16 @@ function currentReply(chat) {
   return null;
 }
 
+/** @param {string} file */
+function ruleText(file) {
+  try { return fs.readFileSync(file, "utf8").slice(0, 20_000).trim(); } catch { return ""; }
+}
+
 /**
  * Of these folder rules, gives the chat those it hasn't been given (read now, up to `max` with text, and marked given in
  * `chat.agentsSeen`), and says which were given in the reply now running (`pending`). The record is the chat's: what it
  * says was given counts as given, even after compaction summarised the text away.
- * @param {{key: string, file: string, shown: string}[]} rules @param {any} chat @param {number} [max]
+ * @param {{key: string, file: string, shown: string, text?:string}[]} rules @param {any} chat @param {number} [max]
  * @returns {{notes: string, fresh: string[], pending: string[]}}
  */
 function giveRules(rules, chat, max = Infinity) {
@@ -4290,8 +4300,7 @@ function giveRules(rules, chat, max = Infinity) {
       continue;
     }
     if (fresh.length >= max) continue;
-    let text = "";
-    try { text = fs.readFileSync(rule.file, "utf8").slice(0, 20_000).trim(); } catch { /* unreadable: skip */ }
+    const text = rule.text ?? ruleText(rule.file);
     chat.agentsSeen.push(rule.key);
     if (!text) continue;
     notes.push(RESULTS.folderAgents(rule.shown, text));
