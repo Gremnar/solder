@@ -847,7 +847,7 @@ class SolderPanel {
       host: this.host(run),
       // Most settings reads concern model or turn state. Only probe the
       // working folder and runtime when an execution offer is requested.
-      settings: () => ({ ...this.settings(),
+      settings: () => ({ ...this.settings(run?.tools),
         get testRunner() { return !!panel.testsOffered(run); },
         get runEnabled() { return panel.commandsOffered(run); } }),
       onEvent: (event) => this.onEvent(event, run),
@@ -1013,7 +1013,7 @@ class SolderPanel {
             imageUrl: () => "",
           },
           settings: () => ({
-            ...this.settings(),
+            ...this.settings(baseTools),
             readOnly: mode === "read" || readOnly(),
             allowDelegate: false,
             isSubagent: true,
@@ -1235,7 +1235,12 @@ class SolderPanel {
   prepareCommand(run, chat, args, reportProblem) {
     const tools = run?.tools;
     const resolveRoot = () => {
-      const rawRoot = tools?.base();
+      const cwd = typeof args?.cwd === "string" ? args.cwd.trim() : "";
+      // Only an absolute path can opt out of the main root. Select from
+      // this turn's original roots, without probing an unrecognized path.
+      const pinned = tools?.location?.folder ?? tools?.folder;
+      const selected = !pinned && path.isAbsolute(cwd) ? tools?.rootOf(cwd) : "";
+      const rawRoot = selected || tools?.base();
       const workspaceRoot = rawRoot ? tools.rootOf(rawRoot) : "";
       if (!rawRoot || !workspaceRoot) return null;
       const root = path.isAbsolute(rawRoot) ? path.resolve(rawRoot) : path.resolve(workspaceRoot, rawRoot);
@@ -1280,7 +1285,7 @@ class SolderPanel {
           const rechecked = live
             ? commandRunner.resolveWorkspaceCwd(live.root, typeof args.cwd === "string" ? args.cwd : "", { workspaceRoot: live.workspaceRoot })
             : null;
-          if (!rechecked || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
+          if (!rechecked || path.relative(rechecked.cwd, plan.cwd) || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
             return notRun();
           }
           const stop = new AbortController();
@@ -3204,7 +3209,7 @@ class SolderPanel {
     return "";
   }
 
-  settings() {
+  settings(tools = this.tools) {
     const config = solderSettings();
     const lanes = { toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String) };
     const promptCaching = promptCachingOf(config.get("promptCaching", "auto"));
@@ -3221,7 +3226,7 @@ class SolderPanel {
       toolModels: String(config.get("toolModels", "") || ""), assistModels: (config.get("assistModels", []) || []).map(String), assistSessionBlock: String(config.get("assistSessionBlock", "") || ""),
       modelAllowed: modelAllowed(), readOnly: readOnly(), automaticMemory: automaticMemory(),
       // search's docs argument goes with the tools only when there are docs folders to search; changes only in a git repo.
-      hasDocs: this.tools.docsFolders().length > 0, hasGit: this.tools.hasGit(),
+      hasDocs: this.tools.docsFolders().length > 0, hasGit: tools.hasGit(),
       // A Tool model's Assist twin on offer (or best allowed Assist model when names don't pair up): writes summaries and titles free of the allowance.
       assistTwinOf: (/** @type {string} */ model) => laneOf(model, lanes) === "tool" ? this.laneTarget(model, "assist", lanes) : "",
       promptCaching, cacheDiscount };
@@ -5134,9 +5139,10 @@ class SolderPanel {
     const parts = [];
     const chips = Array.isArray(message.extraChips) ? [...message.extraChips] : [];
     for (const note of chat.notes || []) parts.push(note);
-    if (chat.folder) {
+    const working = (chat.folder || chat.project) && this.folderOf(chat);
+    if (working) {
       // Where you are, not something to read: the model reads only what the request is about.
-      parts.push(CONTEXT.workingIn(path.isAbsolute(this.folderOf(chat)) ? this.folderOf(chat) : chat.folder));
+      parts.push(CONTEXT.workingIn(working));
     }
     const scratch = this.scratchNoteFor(chat);
     if (scratch) parts.push(CONTEXT.scratch(scratch));

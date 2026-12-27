@@ -233,7 +233,7 @@ class WorkspaceTools {
     child._pendingProblems = new Map();
     child._notChecked = new Set();
     child.dispose = () => {};
-    for (const prop of ["_rg", "_gitCache", "_docs", "_docsReachable", "_docsProbing", "_docsRun", "_docsAgain",
+    for (const prop of ["_rg", "_docs", "_docsReachable", "_docsProbing", "_docsRun", "_docsAgain",
       "_budget", "_embedCache", "_embedState", "embedder", "pauseEmbedding", "isExhausted", "onDocsLog", "onEmbedWaiting"]) {
       Object.defineProperty(child, prop, {
         get: () => /** @type {any} */ (root)[prop],
@@ -426,13 +426,22 @@ class WorkspaceTools {
     return (vscode.workspace.workspaceFolders || []).filter((folder) => folder.uri.scheme === "file").map((folder) => folder.uri.fsPath);
   }
 
-  /** Whether any open workspace folder (or an ancestor folder) is inside a git repository (cached briefly). */
+  /** Default Git scopes. Keep the turn's working folder, including a
+   * project in another root, even if the displayed chat changes. */
+  gitFolders() {
+    const folder = this.location?.folder ?? this.folder;
+    if (!folder) return this.roots();
+    const full = this.location?.base || path.resolve(this.root(), folder);
+    return this.rootOf(full) ? [full] : [];
+  }
+
+  /** Offer hint only. changes checks the actual repository each time. */
   hasGit() {
-    const roots = this.roots();
+    const roots = this.gitFolders();
     if (!roots.length) return false;
     const key = roots.join("\0").toLowerCase();
     const now = Date.now();
-    if (this._gitCache.key === key && now - this._gitCache.at < 30_000) return this._gitCache.value;
+    if (this._gitCache?.key === key && now - this._gitCache.at < 30_000) return this._gitCache.value;
     let found = false;
     for (const root of roots) {
       let dir = path.resolve(root);
@@ -1307,30 +1316,46 @@ class WorkspaceTools {
   async changes(/** @type {any} */ args, /** @type {AbortSignal} */ signal) {
     if (!this.root()) throw new ToolError(RESULTS.noWorkspace);
     const target = args.path ? this.resolve(args.path) : null;
-    let folder = this.base();
+    let folders = this.gitFolders();
     if (target) {
       let stat;
       try { stat = fs.statSync(target.full); } catch { stat = null; }
-      folder = stat?.isDirectory() ? target.full : path.dirname(target.full);
+      let folder = stat?.isDirectory() ? target.full : path.dirname(target.full);
       // A path that's gone (a removed folder): git runs from the nearest folder that's still there.
       while (!fs.existsSync(folder) && path.dirname(folder) !== folder) folder = path.dirname(folder);
+      folders = [folder];
     }
     const git = this.gitPath();
-    let top;
-    try {
-      top = (await runGit(git, folder, ["rev-parse", "--show-toplevel"], signal)).trim();
-    } catch (error) {
-      const e = /** @type {any} */ (error);
-      if (e.code === "ENOENT" || e.code === "EACCES" || e.code === "EPERM") throw new ToolError(RESULTS.noGit);
-      if (/not a git repository/i.test(e.message)) throw new ToolError(RESULTS.notGit(target ? target.shown : this.shown(folder)));
-      throw new ToolError(RESULTS.gitFailed(e.message));
+    const matches = [];
+    for (const folder of folders) {
+      try {
+        const top = (await runGit(git, folder, ["rev-parse", "--show-toplevel"], signal)).trim();
+        matches.push({ folder, top });
+      } catch (error) {
+        const e = /** @type {any} */ (error);
+        if (e.code === "ENOENT" || e.code === "EACCES" || e.code === "EPERM") throw new ToolError(RESULTS.noGit);
+        if (!/not a git repository/i.test(e.message)) throw new ToolError(RESULTS.gitFailed(e.message));
+      }
     }
-    const scope = target ? target.full : this.base();
+    if (!matches.length) throw new ToolError(RESULTS.notGit(target ? target.shown : folders.join(", ") || this.folder));
+    if (matches.length > 1) throw new ToolError(RESULTS.chooseGit(matches.map(m => m.folder)));
+    const { folder, top } = matches[0];
+    const where = target ? target.shown : folders.length > 1 ? folder : (this.location?.folder ?? this.folder);
+    const result = await this.gitChanges(args, signal, git, top, target, target ? target.full : folder, where);
+    if (folders.length > 1) {
+      result.output = RESULTS.gitFolder(folder) + "\n" + result.output;
+      result.summary += " · " + folder;
+    }
+    return result;
+  }
+
+  /** @param {any} args @param {AbortSignal} signal @param {string} git @param {string} top
+   * @param {any} target @param {string} scope @param {string} where */
+  async gitChanges(args, signal, git, top, target, scope, where) {
     const realTop = realPath(top);
     const spec = path.relative(realTop, realPath(scope)).split(path.sep).join("/");
     // Literal, so a folder like app/[slug] isn't read as a pattern.
     const pathspec = ["--", spec && spec !== "." ? ":(literal)" + spec : "."];
-    const where = target ? target.shown : (this.folder || "");
     const observed = { path: where, clipped: false, incomplete: false };
     const [quiet, hasHead] = await Promise.all([
       quietFilters(git, top, signal),

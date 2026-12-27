@@ -810,3 +810,9 @@ A separate cold control restored the first delegated pass's files, reports and p
 **Hypothesis.** A single cancellable fallback can find nested folders on shares where editor search returns nothing. An incomplete scan should report the limit or read failure so the model can narrow its search.
 
 **Measured offline.** With empty editor results, a missing plain name in eight directories took one editor call and eight asynchronous listings, down from two calls and sixteen synchronous listings. Windows fixtures exercised ancestor exclusions, nested exceptions, Stop, folder results and linked files. Search and symbols collect folder instructions nearest first and share directory checks only within one result. No live share or model ran.
+
+### SIM-060 — Command and Git folders (2026-12-26)
+
+**Hypothesis.** Explain where an absolute command folder is valid, include the project's actual working folder in the message and identify the Git folder in multi-root results. This should reduce avoidable refusals and prevent a model from guessing which repository supplied a diff.
+
+**Measured offline.** Previously the second folder was refused for commands and a pathless Git request failed in the non-repository main folder. The command fixture now approves and starts the selected folder only, with a separate permission for the main folder. Local Git fixtures verified a sole repository, ambiguous folders, an explicit path and a pinned non-repository. Check interpretation with a live Tool model before release.

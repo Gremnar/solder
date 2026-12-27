@@ -252,7 +252,7 @@ const RUN = {
     parameters: { type: "object", additionalProperties: false, required: ["command", "explanation"], properties: {
       command: { type: "string", description: "Command to execute." },
       explanation: { type: "string", description: "One short, concrete plain-language sentence saying what this command will actually do, including material changes or external effects when relevant." },
-      cwd: { type: "string", description: "Subdirectory relative to the chat's working folder (defaults to the chat's working folder)." },
+      cwd: { type: "string", description: "Stay in the chat's working folder or a subfolder. With no working folder selected, default to the main workspace folder or use a full path in another open workspace folder." },
       timeout_seconds: { type: "number", description: "Optional timeout in seconds (5–600, default 120)." },
     } },
   } }),
@@ -518,6 +518,8 @@ and other things with the same name:`,
 whole-word text matches either.`,
   noGit: "Git isn't available here (not installed, or blocked), so changes can't be shown.",
   notGit: (/** @type {string} */ where) => `${where} isn't in a git repository, so there are no changes to show.`,
+  chooseGit: (/** @type {string[]} */ folders) => "Several workspace folders use Git. Give changes a path in one of them:\n" + folders.join("\n"),
+  gitFolder: (/** @type {string} */ folder) => "Git workspace folder: " + folder,
   gitFailed: (/** @type {string} */ message) => `git couldn't show the changes: ${message}`,
   noChanges: (/** @type {string} */ where) => `Nothing has changed since the last commit${where ? ` in ${where}` : ""}.`,
   changedFiles: (/** @type {number} */ count, /** @type {boolean} */ withDiff) =>

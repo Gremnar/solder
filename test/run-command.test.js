@@ -135,6 +135,30 @@ async function fixture(t) {
 
 const always = () => true;
 
+test("an unpinned command can select an open root by full path, and approval stays with that folder", async t => {
+  const { panel, run, first, root, args, fake, live } = await fixture(t);
+  const other = path.join(path.dirname(root), "second");
+  fs.mkdirSync(other);
+  api.workspace.workspaceFolders.push({ uri: uri(other) });
+  first.folder = "";
+  run.tools = panel.toolsFor(first);
+  const plan = (/** @type {string} */ cwd) => panel.prepareCommand(run, first, { ...args, cwd });
+  assert.equal(plan("")?.cwd, root);
+  assert.equal(plan(path.dirname(root)), null);
+  const card = plan(other);
+  assert.equal(card?.cwd, other);
+  fake.result = { code: 0, issue: "", excerpt: "ok", clipped: false };
+  assert.equal((await card.execute(true, live(), always, { approved: true, started() {} })).failed, false);
+  assert.equal(fake.started.at(-1)?.plan.cwd, other);
+  assert.equal(plan(other)?.allowed, true);
+  assert.equal(plan(root)?.allowed, false);
+  first.project = other;
+  panel.projects = new Set([other]);
+  run.tools = panel.toolsFor(first);
+  assert.equal(plan("")?.cwd, other);
+  assert.equal(plan(root), null);
+});
+
 test("Every run command can be remembered per chat and revoked with Forget independently of run_tests", async t => {
   const { panel, first, fake, a, plan, live } = await fixture(t);
   panel.testPermissions.remember(first.id, { key: "tests", stamp: "1" });

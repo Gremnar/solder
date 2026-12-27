@@ -446,6 +446,34 @@ test("validGitRef rejects flags and range syntax; formatBlame caches commit meta
   assert.ok(validScratchRoot(path.join(os.tmpdir(), "solder-scratch-ok")));
 });
 
+test("changes names the sole Git folder, asks when ambiguous and respects a working folder", async () => {
+  const { top, tools, done } = workspace("git-roots");
+  const main = path.join(top, "main"), other = path.join(top, "other");
+  try {
+    for (const root of [main, other]) fs.mkdirSync(root);
+    tools.roots = () => [main, other];
+    tools.gitPath = () => "git.exe";
+    const init = (/** @type {string} */ root) => runGit(tools.gitPath(), root, ["init", "-q"]);
+    await init(other);
+    fs.writeFileSync(path.join(other, "only.txt"), "text");
+    const changes = (args = {}) => tools.run("changes", args, { signal: AbortSignal.timeout(10000) });
+    assert.ok(tools.hasGit());
+    const sole = await changes();
+    assert.equal(sole.observed?.path, other, sole.output);
+    assert.ok(sole.output.includes(other) && sole.output.includes("only.txt"));
+    tools.useFolder(main);
+    assert.equal(tools.hasGit(), false);
+    assert.ok((await changes()).failed);
+    tools.useFolder("");
+    await init(main);
+    const both = await changes();
+    assert.ok(both.failed && both.output.includes(main) && both.output.includes(other));
+    assert.match((await changes({ path: other })).output, /only.txt/);
+    tools.useFolder(other);
+    assert.match((await changes()).output, /only.txt/);
+  } finally { done(); }
+});
+
 test("changes supports base branch diff, commit log, and line-range blame (and rejects invalid refs)", async () => {
   const { top, tools } = workspace("git-ext");
   const gitBin = process.platform === "win32" ? "git.exe" : "git";
