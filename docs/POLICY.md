@@ -1,7 +1,9 @@
 # Enforcing Solder's settings (Group Policy and Intune)
 
-An organization can set any of Solder's settings for its users and lock them, with Group Policy or Intune. The
-gateway address is the one most will want. Every user still sets their own API key: keys are never set by policy.
+Use Group Policy or Intune to enforce the values listed below. Users choose the Node.js test executable.
+There are no direct policy values for `solder.nodeTestRunner`, `solder.meaningFloor` or `solder.skillsOff`.
+
+API keys stay in VS Code’s secret storage. Policy cannot supply a key. An enforced `Endpoint` can carry an existing saved key to a new gateway origin. Check the destination before changing it.
 
 ## How it works
 
@@ -25,7 +27,7 @@ Solder reads two registry keys, both writable only by administrators:
 
 | Value | Type | What it does |
 |---|---|---|
-| `ReadOnly` | REG_DWORD | `1`: Solder is always in read-only mode (it reads, searches and explains, but the tools that change files or run programs are neither offered to the model nor run), and users can't turn changes on. `0`: changes are always on. Absent: Solder starts in read-only mode and each user can turn changes on once. With changes on, a Tool chat in a trusted local workspace can also ask to run project commands, each after the user's approval, unless `AllowRun` or `AllowTestRuns` is `0`. To keep changes on without commands, set `AllowRun=0` too. |
+| `ReadOnly` | REG_DWORD | `1`: Solder is always in read-only mode (it reads, searches and explains, but the tools that change files or run programs are neither offered to the model nor run), and users can't turn changes on. `0`: changes are always on. Absent: Solder starts in read-only mode and each user can turn changes on or off. With changes on, a Tool chat in a trusted local workspace can also ask to run project commands, each after the user's approval, unless `AllowRun` or `AllowTestRuns` is `0`. To keep changes on without commands, set `AllowRun=0` too. |
 | `AllowTestRuns` | REG_DWORD | `0` blocks both approved Node.js tests and general project commands. With `1` or no policy the user can opt in to the test runner by selecting a trusted local Node.js 24+ program in `solder.nodeTestRunner`, and `AllowRun` decides project commands. Use `AllowRun=0` to permit only the Node.js runner. |
 | `AllowRun` | REG_DWORD | `0` disables project commands. With `1` or no policy, project commands are available without user setup in a writable Tool chat in a trusted local workspace with changes enabled. Neither value grants approval or lifts another limit: each new command still needs the user's approval on its card, unless the user remembers that command in that chat until reload or **Forget**. Read-only mode, `AllowTestRuns=0`, any other `AllowRun` value, malformed execution policies or policy read errors block commands. Commands can run arbitrary code, make network requests and write files outside Undo. Up to 24,000 characters of output per command can reach the model. **Changed after 0.8.1:** Solder 0.8.0 and 0.8.1 also required the user setting `solder.enableRun`. Later versions ignore it at every scope, so set `AllowRun` to `0` before deploying a later version if commands must stay off. |
 | `AutomaticMemory` | REG_DWORD | **Disabled** (`0`) locks automatic memory off. **Enabled** (`1`) locks the master switch on and resumes existing approvals. **Not Configured** follows **Settings → Memory → Automatic memory** (`solder.automaticMemory`), off by default even on upgrade. Workspace settings cannot enable it. |

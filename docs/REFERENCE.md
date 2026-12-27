@@ -6,8 +6,10 @@ Concise reference for Solder's features, tools, preview rules, workflows, and co
 
 - **Execution.** Files, search, Git and diagnostics use dedicated tools. Project commands need no setup in eligible chats and ask before each new command. The Node.js test runner is optional. When a command cannot run, offer a manual command and mark the check unrun.
 - **Network access.** Solder contacts only the configured OpenAI-compatible gateway. Approved programs run under your account and can make their own network requests.
-- **Undoable edits:** Every `edit_file`, `write_file`, `move_item`, and `remove_item` keeps a backup behind **Review** (VS Code diff) and **Undo** (per step or per turn).
-- **Recycle Bin unavailable.** If Undo cannot recycle a new file or copy, retry or cancel and try again later. For an item Solder can verify, you can also choose **Delete permanently** for that item alone. Undo all keeps completed steps when you stop.
+- **Review and Undo.** Expand a step for its recorded change. The turn’s **Review** or **Review all** compares files before the turn with their current contents. **Undo anyway** and **Undo all anyway** can overwrite later edits or signatures. Choose **Undo unchanged only** when offered to skip changed files. If a batch stops partway, completed undos stand.
+- **Recycle Bin unavailable.** If Undo cannot recycle a new file or copy, choose **Retry Recycle Bin** or cancel and try again later. **Delete permanently** is irreversible and offered only for the specific item Solder can verify.
+- **Parallel chats.** Up to four Tool chats can run in one VS Code window. Assist chats don’t count toward that limit. Return to the relevant chat for approvals or Stop.
+- **Steering.** Press **Send** or **Enter** while a Tool or Assist chat runs. Solder skips unstarted calls in the current batch and withdraws pending file approvals. Work in progress can finish. The message goes with the next result or can start a follow-up after success. Images wait for an idle chat. Take back a queued message with **×**. After Stop, failure or a blocked follow-up, check the original draft for unsent text and recovered attachments. A changed recipient, folder, project or read-only setting, or a missing attached path, can block the follow-up.
 
 ## Live Preview & Integrated Browser
 
@@ -60,21 +62,21 @@ Preview keeps the displayed image locally. Solder holds the images for sharing i
 | `move_item` | Renames/moves or copies (`copy: true`) without overwriting. Link and junction entries cannot be moved or copied. Lists up to 20 remaining references to the old name. |
 | `remove_item` | Deletes a file or folder (always asks for approval first; keeps a backup for Undo). |
 | `problems` | Reads VS Code diagnostics (errors and warnings) for the workspace or one path. |
-| `run_tests` | Optional. Request one to eight saved Node.js test files with relative paths. Use the chat scratch folder with `scratch: true`. |
+| `run_tests` | Optional. Request one to eight saved Node.js test files relative to the working folder. Both `unit/price.test.js` and `.\unit\price.test.js` work. No duplicate, absolute, UNC or parent paths. Use the chat scratch folder with `scratch: true`. |
 | `run` | Offered in eligible chats. Runs a workspace command (`command`, `explanation`, optional `cwd`, optional `timeout_seconds` 5–600, default 120) via PowerShell on Windows, with approval (showing the model's plain-language explanation alongside the exact command) and optional per-chat Remember. Can batch sequentially with native tools. |
 
-- **Project commands.** No setting is needed. In a trusted local workspace, a writable Tool chat can request workspace commands unless policy turns commands off (`AllowRun=0` or `AllowTestRuns=0`). Read-only mode keeps them off. Each new command asks first on a card with **Run**, **Remember this command in this chat**, **Decline** (with an optional reason sent back to the model without banning further commands), and **Copy**. Use **Forget** to clear remembered commands in that chat. Code runs with your permissions and environment, outside Undo. Output (up to 24,000 characters) reaches the model. See the [guide](../README.md#run-project-commands).
+- **Project commands.** No additional setting is needed. Commands and Node.js tests are limited to the main chat and unavailable during read-only tasks, `/coordinate`, manual note turns or visual inspections. In a trusted local workspace, a writable Tool chat can request workspace commands unless policy turns commands off (`AllowRun=0` or `AllowTestRuns=0`). Read-only mode keeps them off. Each new command asks first on a card with **Run**, **Remember this command in this chat**, **Decline** (with an optional reason sent back to the model without banning further commands), and **Copy**. Use **Forget** to clear remembered commands in that chat. Code runs with your permissions and environment, outside Undo. Output (up to 24,000 characters) reaches the model. See the [guide](../README.md#run-project-commands).
 
-- **Testing.** Set `solder.nodeTestRunner` to the full path of a trusted Node.js 24+ executable outside your projects. Use a trusted local workspace and a writable Tool chat. Solder asks before each run. **Copy command** leaves the run pending. **Decline** stops further requests on the task. **Forget** clears remembered commands in that chat. Repeat permission lasts only in this window until reload, and changed test files require fresh approval. Imported implementation code may change. Run only trusted tests and imports. The runner grants folder reads, with no write or subprocess grants. It can send excerpts of failed or incomplete output to the model. Undo covers edits only.
+- **Testing.** In VS Code’s user settings, set `solder.nodeTestRunner` to the full path of a trusted Node.js 24+ executable outside your projects. Use a trusted local workspace and a writable Tool chat. Solder asks unless you allowed a repeat. **Copy command** leaves the run pending. **Decline** blocks further Node test requests on the task, including on Resume. **Forget** clears remembered commands in that chat. Repeat permission lasts only in this window until reload, and changed test files require fresh approval. Imported implementation code may change. Run only trusted tests and imports. The runner grants folder reads, with no write or subprocess grants. It can send excerpts of failed or incomplete output to the model. Undo covers edits only.
 
-- **Approval prompts:** Required for `remove_item`, writes/edits/moves outside the workspace (except the chat's scratch folder), changes to instruction files (`AGENTS.md`, etc.), project `.solder/` files, `.git/`, `.gitattributes`, `.gitmodules`, `.gitconfig`, `.vscode/`, or `*.code-workspace` files, files with unsaved editor changes, and reads/searches outside the workspace, docs folders, skills folders, attached paths, or `solder:help`.
+- **Approval prompts.** Solder asks before removal, edits or writes to unsaved files, writes, moves or copies outside both the workspace and chat scratch folder, and Git changes outside the workspace. Changes to instruction files, project `.solder/` files, `.git/`, `.gitattributes`, `.gitmodules`, `.gitconfig`, `.vscode/` or `*.code-workspace` files also need approval. Reads, searches, symbols and diagnostics for paths outside the workspace, scratch, docs and skills folders normally ask. Reading and searching attached paths and `solder:help` need no extra approval.
 - **Network shares (`\\server\share`):** Only opened inside the workspace or configured docs/skills folders (compared as written) so fabricated paths cannot leak Windows credentials. A link in the workspace whose target is a network share is refused the same way.
 
 **If an edit stops.** Expand the step to see which file needs attention. **Check unsaved edit** means Solder stopped before requesting a save. Compare the buffer with the saved file and keep any typing or external changes before merging. **Check file** can mean a save already happened. Check both copies before retrying or using Undo. If a clean editor is stale, close and reopen it after confirming there are no unsaved changes. Check each file separately in a batch.
 
 ### Project commands
 
-Solder runs approved workspace commands in the chat's working folder or a subfolder. With no working folder selected, commands default to the main folder and can request a full path in another open folder. The approval card shows the launch folder. Approve only commands and code you trust.
+Solder runs approved workspace commands in the chat's working folder or a subfolder. With no working folder selected, commands default to the main folder and can request a full path in another open folder. The approval card shows **The model says:** when the model provides an explanation. Check it against **Working folder** and **Command**. Approve only commands and code you trust.
 
 - **Shell & environment.** On Windows, Solder runs commands via PowerShell (preferring `pwsh.exe` on `PATH`, falling back to `powershell.exe`) with UTF-8 output and accurate exit-code propagation for both native executables and PowerShell cmdlets/errors. Your real environment variables (`PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `VIRTUAL_ENV`, etc.) are preserved, and `.cmd`/`.bat` shims, pipelines, redirects, globs, and chained commands all work.
 - **Permissions.** Every `run` command can be remembered per chat by normalized `(command, resolved cwd)` until window reload, policy/trust/mode change, or **Forget**. Declining a card declines only that command and passes your optional reason back to the model; remaining calls in the same reply are skipped cleanly.
@@ -231,10 +233,10 @@ Models and word matching may miss decisions or misjudge relevance. Keep sensitiv
 | `/coordinate [--review] <task>` | Share one edit plan across distinct files. Only `--review` permits an additional billed check. |
 | `/skill [topic]` | Save a reusable skill from the chat or open the new-skill form |
 | `/settings [tab]` | Open Settings (`connection`, `docs`, `skills`, `rules`, `memory`, `advanced`) |
-| `/projects` | Open the Projects view |
-| `/tokens` | Show detailed token breakdown for the current chat |
-| `/pet [name\|corner\|on\|off]` | Toggle or pick the desk pet (`bit`, `mote`, `pippin`, `bloop`, `spark`, `pip`) |
+| `/pet [name\|corner\|on\|off]` | Toggle or pick the desk pet (`bit`, `flux`, `wisp`, `bloop`, `spark`, `pip`) |
 | `/help` | Open Solder's Guide (`README.md`) |
+
+Use **Projects** in the header for the Projects view and **⋯ → Copy diagnostics** for token details. Type **/** for recognized commands. Unrecognized commands can be sent as ordinary chat text.
 
 ## Group Policy & Intune (Windows)
 
