@@ -918,17 +918,24 @@ class WorkspaceTools {
     /** @type {{key: string, file: string, shown: string}[]} */
     const rules = [];
     const folders = new Set();
+    // Share only within this result, never with a later read or mutation.
+    const reals = new Map(), walks = new Map(), checked = new Set();
+    const base = this.base() || process.cwd();
     let unseen = 0;
     for (const given of [...first, ...namedPaths(String(result.output ?? ""))]) {
       if (signal?.aborted || folders.size >= 100 || unseen >= MAX_RULES_A_RESULT) break;
       let file;
-      try { file = this.resolve(given); } catch { continue; }
+      // Skip siblings only after verifying an actual workspace file in that
+      // logical folder. A missing name or outside link must not mask the next hit.
+      const raw = given.trim().replace(/^["']|["']$/g, "");
+      if (folders.has(path.dirname(path.resolve(base, raw)).toLowerCase())) continue;
+      try { file = this.resolve(given, reals, walks); } catch { continue; }
       const root = this.rootOf(file.full);
       const folder = path.dirname(file.full).toLowerCase();
       if (!file.inside || !root || folders.has(folder)) continue;
       try { if (!fs.statSync(file.full).isFile()) continue; } catch { continue; }
       folders.add(folder);
-      for (const rule of folderRules(file.full, root, names)) {
+      for (const rule of folderRules(file.full, root, names, checked)) {
         if (rules.some((other) => other.key === rule.key)) continue;
         rules.push(rule);
         if (!seen.has(rule.key)) {
@@ -4122,16 +4129,18 @@ function ruleNames() {
  * The folder rules for a path in a workspace folder: the instruction files of each folder from the path's own up to
  * the workspace folder, not including it (its own are in the system prompt). Nearest first. A folder's own file only
  * (ownFile): a link by that name to elsewhere isn't used. The path itself needn't exist (a new file).
- * @param {string} full @param {string} root @param {string[]} names
+ * @param {string} full @param {string} root @param {string[]} names @param {Set<string>} [checked] ancestors already collected for this result
  * @returns {{key: string, file: string, shown: string}[]}
  */
-function folderRules(full, root, names) {
+function folderRules(full, root, names, checked) {
   /** @type {{key: string, file: string, shown: string}[]} */
   const out = [];
   let folder = path.dirname(full);
   // A drive root (Z:\) already ends in its separator; the root folder itself is never walked (its own is read already).
   const inRoot = (root.endsWith(path.sep) ? root : root + path.sep).toLowerCase();
   while (folder.length > inRoot.length && folder.toLowerCase().startsWith(inRoot)) {
+    if (checked?.has(folder)) break;
+    checked?.add(folder);
     for (const name of names) {
       const file = path.join(folder, name);
       if (ownFile(file, root)) out.push({ key: file.toLowerCase(), file, shown: path.relative(root, file).split(path.sep).join("/") });

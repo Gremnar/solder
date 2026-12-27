@@ -217,6 +217,21 @@ test("a search brings the rules of the folders it found things in, once a chat; 
   } finally { done(); }
 });
 
+test("folder rules follow real hits, nested before shared, and see newly added sibling rules on the next search", async () => {
+  const { tools, write, done } = workspace("rules-next");
+  try {
+    for (const file of ["a/x.js", "a/y.js", "b/z.js"]) write("src/" + file, "const token = 1;");
+    write("src/AGENTS.md", "Shared.");
+    write("src/a/AGENTS.md", "Nearest.");
+    const { chat } = newChat();
+    const search = () => run(tools, "search", { query: "token" }, chat);
+    const first = await search();
+    assert.equal(first.keep, [RESULTS.folderAgents("src/a/AGENTS.md", "Nearest."), RESULTS.folderAgents("src/AGENTS.md", "Shared.")].join("\n\n"));
+    write("src/b/AGENTS.md", "Added.");
+    assert.equal((await search()).keep, RESULTS.folderAgents("src/b/AGENTS.md", "Added."));
+  } finally { done(); }
+});
+
 test("a broad search brings at most two folders' rules; the rest come before a change there", async () => {
   const { tools, write, done } = workspace("rules-many");
   try {
