@@ -70,6 +70,35 @@ const write = { name: "write_file", id: "w", arguments: JSON.stringify({ path: "
 const job = { role: "worker", task: "Write the result", mode: "edit", paths: ["result.txt"] };
 const reply = (/** @type {any[]} */ calls) => ({ content: "Done", calls, finishReason: calls.length ? "tool_calls" : "stop" });
 
+test("project labels and pages load off the panel, ignore late results and show changed switches", async t => {
+  const { a, b, panel } = fixture(t);
+  const { createProject, projectKey, renameProject, setProjectSwitch } = require("../src/projects.js");
+  for (const folder of [a, b]) createProject(folder);
+  renameProject(a, "First");
+  renameProject(b, "Second");
+  fs.writeFileSync(path.join(b, ".solder", "skills", "build.md"), "When to use: Build\n\nCheck output");
+  let shown;
+  Object.assign(panel, {
+    projectNames: new Map(), projects: { has: () => true, paths: () => [a, b] },
+    projectsView: { page: a }, foundProjects: () => [], post() { shown = panel.projectsState()?.page; },
+  });
+  t.after(() => panel._projectReader?.dispose());
+  assert.equal(panel.projectName(b), "b");
+  const label = panel.projectNames.get(projectKey(b)).pending;
+  assert.equal(panel.projectsState().page, null);
+  const first = panel._projectPageCache.pending;
+  panel.projectsView = { page: b };
+  assert.equal(panel.projectsState().page, null);
+  const second = panel._projectPageCache.pending;
+  await Promise.all([first, second, label]);
+  assert.equal(shown.name, "Second");
+  assert.equal(shown.skills[0].on, true);
+  setProjectSwitch(b, "build", false);
+  panel.post();
+  await panel._projectPageCache.pending;
+  assert.equal(shown.skills[0].on, false);
+});
+
 test("Preflight preserves a protected path's approval reason and starts neither editor", async t => {
   const { a, panel, host, chat, requests } = fixture(t);
   const engine = new Engine({ settings: panel.settings, host, onEvent() {},

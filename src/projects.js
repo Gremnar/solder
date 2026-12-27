@@ -57,9 +57,10 @@ function realFolderPath(target) {
 }
 
 /** A file that really is in the folder (links followed), so a link by a rule file's name can't bring in another file. */
-function ownFile(file, folder) {
+function ownFile(file, folder, maxBytes = Infinity) {
   try {
-    if (!fs.statSync(file).isFile()) return false;
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > maxBytes) return false;
     const real = realFolderPath(file).toLowerCase();
     const home = realFolderPath(folder).toLowerCase().replace(/[\\/]+$/, "");
     return real.startsWith(home + path.sep);
@@ -94,63 +95,48 @@ function isProject(folder) {
   return readName(folder) !== null;
 }
 
-/** Async realpath helper matching realFolderPath without blocking the extension host. @param {string} target */
-async function realFolderPathAsync(target) {
-  try { return await fs.promises.realpath(target); } catch { return path.resolve(target); }
-}
-
-/** Async version of ownFile so project validation & background label refresh never block on UNC shares. */
-async function ownFileAsync(/** @type {string} */ file, /** @type {string} */ folder) {
-  try {
-    if (!(await fs.promises.stat(file)).isFile()) return false;
-    const [real, home] = await Promise.all([realFolderPathAsync(file), realFolderPathAsync(folder)]);
-    return real.toLowerCase().startsWith(home.toLowerCase().replace(/[\\/]+$/, "") + path.sep);
-  } catch { return false; }
-}
-
 /** Async version of readName: returns the project's name or null without blocking on slow network shares. @param {string} folder @returns {Promise<string | null>} */
 async function readNameAsync(folder) {
   const file = path.join(folder, DIR, FILE);
   try {
-    if (!(await ownFileAsync(file, folder))) return null;
     const st = await fs.promises.stat(file);
-    if (st.size > MAX_PROJECT_FILE_BYTES) return null;
+    if (!st.isFile() || st.size > MAX_PROJECT_FILE_BYTES) return null;
+    const [real, home] = await Promise.all([fs.promises.realpath(file), fs.promises.realpath(folder)]);
+    if (!real.toLowerCase().startsWith(home.toLowerCase().replace(/[\\/]+$/, "") + path.sep)) return null;
     const raw = await fs.promises.readFile(file, "utf8");
     const data = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-    const name = typeof data.name === "string" ? data.name.replace(/[\u0000-\u001f]+/g, " ").trim().slice(0, MAX_NAME_CHARS) : "";
-    return name || path.basename(path.resolve(folder)) || "Project";
+    return label(folder, data);
   } catch { return null; }
+}
+
+/** @param {string} folder @param {Record<string, any>} data */
+function label(folder, data) {
+  const name = typeof data.name === "string" ? data.name.replace(/[\u0000-\u001f]+/g, " ").trim().slice(0, MAX_NAME_CHARS) : "";
+  return name || path.basename(path.resolve(folder)) || "Project";
 }
 
 /** A project's name from its file: null when the folder isn't a project. @param {string} folder @returns {string | null} */
 function readName(folder) {
-  const file = path.join(folder, DIR, FILE);
-  try {
-    if (!ownFile(file, folder) || fs.statSync(file).size > MAX_PROJECT_FILE_BYTES) return null;
-    const data = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
-    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-    const name = typeof data.name === "string" ? data.name.replace(/[\u0000-\u001f]+/g, " ").trim().slice(0, MAX_NAME_CHARS) : "";
-    return name || path.basename(path.resolve(folder)) || "Project";
-  } catch { return null; }
+  const data = readData(folder);
+  return data && label(folder, data);
 }
 
 /**
  * A project, read from its folder: its name, its rules (the instruction files at its top) and its skills.
  * @param {string} folder @param {string[]} [ruleNames] the instruction file names looked for (plain names)
  * @returns {{path: string, name: string, rules: {name: string, text: string, cut: boolean}[], skills: import("./skills.js").Skill[],
- *            skillsFolder: string} | null} null when the folder isn't a project (any more)
+ *            switches: Record<string, boolean>, skillsFolder: string} | null} null when the folder isn't a project (any more)
  */
 function readProject(folder, ruleNames = ["AGENTS.md"]) {
   const full = path.resolve(folder);
-  const name = readName(full);
-  if (name === null) return null;
-  const rules = projectRules(full, ruleNames);
+  const project = projectPrompt(full, ruleNames);
+  if (!project) return null;
   const skillsAt = skillsFolder(full);
   let skills = [];
   // Only a skills folder that's really the project's: a junction or link there to somewhere else lists nothing.
   try { if (ownSkillsFolder(full) && fs.statSync(skillsAt).isDirectory()) skills = listSkills([skillsAt]); } catch { /* none yet */ }
-  return { path: full, name, rules, skills, skillsFolder: skillsAt };
+  return { ...project, skills, skillsFolder: skillsAt };
 }
 
 /** Prompt construction lists skills via its scoped tools. Read only the
@@ -159,7 +145,7 @@ function readProject(folder, ruleNames = ["AGENTS.md"]) {
 function projectPrompt(folder, names) {
   const full = path.resolve(folder);
   const data = readData(full);
-  return data && { path: full, switches: switchesFrom(data.skills), rules: projectRules(full, names) };
+  return data && { path: full, name: label(full, data), switches: switchesFrom(data.skills), rules: projectRules(full, names) };
 }
 
 /** @param {string} full @param {string[]} ruleNames */
@@ -512,7 +498,7 @@ const MAX_SWITCH_NAME = 200;
 function readData(folder) {
   const file = path.join(folder, DIR, FILE);
   try {
-    if (!ownFile(file, folder) || fs.statSync(file).size > MAX_PROJECT_FILE_BYTES) return null;
+    if (!ownFile(file, folder, MAX_PROJECT_FILE_BYTES)) return null;
     const text = fs.readFileSync(file, "utf8");
     const data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
     return data && typeof data === "object" && !Array.isArray(data) ? data : null;

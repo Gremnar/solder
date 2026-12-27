@@ -897,13 +897,20 @@ class WorkspaceTools {
   skillsFolders(given) {
     // Your own and your organization's, then the project's (when the chat is in one): a given list is just itself.
     const raw = given ?? [...(solderSettings().get("skillsFolders", []) || []), ...(this.ownProjectSkills() ? [this.projectSkills] : [])];
+    return this.skillPaths(raw).filter(full => {
+      try { return fs.statSync(full).isDirectory(); } catch { return false; }
+    });
+  }
+
+  /** Configured paths only. A display worker can do its own disk checks.
+   * @param {unknown} raw */
+  skillPaths(raw) {
     /** @type {string[]} */
     const out = [];
     for (const item of Array.isArray(raw) ? raw : []) {
       const given = typeof item === "string" ? item : item && typeof item === "object" ? String(item.path ?? "") : "";
       if (!given.trim()) continue;
       const full = path.resolve(given.trim().replace(/^~(?=$|[\\/])/, os.homedir()));
-      try { if (!fs.statSync(full).isDirectory()) continue; } catch { continue; }
       if (!out.some((folder) => folder.toLowerCase() === full.toLowerCase())) out.push(full);
     }
     return out;
