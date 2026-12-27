@@ -46,12 +46,12 @@ class SettingsScreen {
     /** @type {AbortController | null} */
     this._checkController = null;
     /** Serializes field-save mutations so an immediate Done/close waits for pending validation. */
-    this._pendingSave = Promise.resolve();
+    this._pendingSave = /** @type {Promise<void> | undefined} */ (undefined);
   }
 
   /** Wait for any in-flight field save/validation to finish before closing or checking overlay state. */
   async waitForPendingSaves() {
-    await this._pendingSave.catch(() => {});
+    await this._pendingSave?.catch(() => {});
   }
 
   /** @param {string} [tab] the tab to open at (connection, docs, skills, rules, memory or advanced); the last one used otherwise */
@@ -250,21 +250,21 @@ class SettingsScreen {
   }
 
   /** A message from the settings screen. @param {any} message */
-  async handle(message) {
-    if (!this.view) return;
+  handle(message) {
+    if (!this.view) return Promise.resolve();
     // The screen this message came from. A wait below (a save, a check, a picker) can end after it was closed or
     // opened again: what comes back then goes to the screen that asked, which is no longer shown, never to another.
     const view = this.view;
     const action = String(message.action || "");
-    if (action === "keyDirty") { view.keyDirty = !!message.dirty; return; }
+    if (action === "keyDirty") { view.keyDirty = !!message.dirty; return Promise.resolve(); }
     if (["set", "docsAbout", "clearScratchFolder", "resetCompactAt", "resetMaxRounds", "moveModel", "removeDocs", "removeSkills", "skillSwitch"].includes(action)) {
       const run = () => this._handleAction(view, message);
-      const task = this._pendingSave.then(run, run);
+      // Start the first save on this click, even if the screen closes before the next microtask.
+      const task = this._pendingSave ? this._pendingSave.then(run, run) : run();
       this._pendingSave = task;
-      return task;
+      return task.finally(() => { if (this._pendingSave === task) this._pendingSave = undefined; });
     }
-    if (action === "close") {
-      await this.waitForPendingSaves();
+    if (action === "close") return this.waitForPendingSaves().then(() => {
       if (this.view !== view) return;
       if (view.validationFailed) {
         view.validationFailed = false;
@@ -272,8 +272,7 @@ class SettingsScreen {
         return;
       }
       this.close();
-      return;
-    }
+    });
     return this._handleAction(view, message);
   }
 
@@ -307,6 +306,7 @@ class SettingsScreen {
         fail(field, rawValue, `Couldn't save that setting: ${messageOf(error)}`);
         return;
       }
+      if (!current()) return;
       const reuse = {
         ...(name === "instructionFiles" ? {} : { instructionsHere: view.instructionsHere }),
         ...(name === "skillsFolders" || name === "skillsOff" ? {} : { skills: view.skills }),

@@ -4634,7 +4634,7 @@ class SolderPanel {
    * @param {string} name @param {string} arg @param {any} [message]
    */
   async command(name, arg, message = {}) {
-    if (!["settings", "pet", "new"].includes(name) && !(await this.showChat())) return;
+    if (!["settings", "pet", "new", "effort"].includes(name) && !(await this.showChat())) return;
     const taskCommand = /^\/(?:plan|review|coordinate|direct)(?:\s|$)/i;
     const info = (/** @type {string} */ text) => { vscode.window.showInformationMessage(text); };
     const busy = () => info(`Solder is working on a reply. /${name} can wait until it's done, or press Stop first.`);
@@ -4743,10 +4743,11 @@ class SolderPanel {
         return this.onMessage({ type: "model", id: found.id });
       }
       case "effort": {
+        const chat = this.chat;
         const levels = [...EFFORT_LEVELS];
         const level = arg ? levels.find((l) => l.startsWith(arg.toLowerCase())) : await vscode.window.showQuickPick(levels, { title: "How hard this chat thinks" });
         if (!level) return arg ? info(`Effort is one of: ${levels.join(", ")}.`) : undefined;
-        if (this.checkComposer(message)) return this.onMessage({ type: "effort", level });
+        if (chat === this.chat && this.checkComposer(message)) return this.onMessage({ type: "effort", level });
         return;
       }
       case "direct": {
