@@ -4911,22 +4911,80 @@ class SolderPanel {
     return already ? "" : dir;
   }
 
+  /** Shared per-turn context prefix (notes, working folder header, per-chat scratch path). @param {any} chat */
+  turnContextPrefix(chat) {
+    const parts = [];
+    for (const note of chat.notes || []) parts.push(note);
+    if (chat.folder) {
+      // Where you are, not something to read: the model reads only what the request is about.
+      const resolved = this.folderOf(chat);
+      parts.push(CONTEXT.workingIn(path.isAbsolute(resolved) ? resolved : chat.folder));
+    }
+    const scratch = this.scratchNoteFor(chat);
+    if (scratch) parts.push(CONTEXT.scratch(scratch));
+    return { parts, scratch };
+  }
+
   /** A queued message that never went with a step: now as a message of its own in that same chat. @param {any} target @param {any} queued */
   async sendQueued(target, queued) {
     // Deleted between the end of its reply and now: nothing is sent, and there's no box to put it back in.
     if (!target?.id || this.store?.removed?.has(target.id)) return;
+    if (this.store?.known?.has(target.id) && this.store.file && !fs.existsSync(this.store.file(target.id))) return;
     const active = this.runs.get(target.id);
     if (active) { active.engine.steer(queued.text, { context: queued.context, chips: queued.chips, restore: queued.restore }); this.post(); return; }
-    const run = this.beginRun(target);
+    const restoreParts = Array.isArray(queued.restore) ? queued.restore : [];
+    // Never deliver or honor attachments across a different chat.
+    if (restoreParts.some((part) => part?.chatId && part.chatId !== target.id)) return;
+    if (this.folderMissing(target) || vscode.workspace.isTrusted === false) { this.recoverSteering(target, queued); return; }
+    const kept = [];
+    const seen = new Set();
+    for (const part of restoreParts) {
+      for (const a of part?.kept || []) {
+        if (!a || a.kind === "image" || a.visual) continue;
+        const key = attachmentKey(a);
+        if (key && seen.has(key)) continue;
+        if (key) seen.add(key);
+        kept.push(a);
+      }
+    }
+    if (kept.length) {
+      if (policy.error) { this.recoverSteering(target, queued); return; }
+      const s = this.settings();
+      const curModel = this.recipientModel(target, s);
+      const curEndpoint = String(solderSettings().get("endpoint", "") || "");
+      const curProject = String(target.project || "");
+      const curReadOnly = !!s.readOnly || !!readOnly();
+      const shifted = restoreParts.some((part) => {
+        if (!part?.kept?.length || !part.recipient) return false;
+        const r = part.recipient;
+        return r.endpoint !== curEndpoint || r.project !== curProject || (s.modelLocked && r.model !== curModel) || (r.readOnly === false && curReadOnly);
+      });
+      const missingPath = kept.some((a) => a.kind === "path" && !(a.full && fs.existsSync(a.full)));
+      if (shifted || missingPath) { this.recoverSteering(target, queued); return; }
+    }
+    const extraAttached = kept.filter((a) => a.kind === "path" && a.full).map((a) => String(a.full).toLowerCase());
+    const run = this.beginRun(target, { extraAttached });
     if (!run) { this.recoverSteering(target, queued); return; }
     this.errors.delete(target.id);
-    const scratch = this.scratchNoteFor(target);
-    const context = [scratch ? CONTEXT.scratch(scratch) : "", queued.context || ""].filter(Boolean).join("\n\n");
+    const savedNotes = Array.isArray(target.notes) ? [...target.notes] : [];
+    const { parts, scratch } = this.turnContextPrefix(target);
+    if (queued.context) parts.push(queued.context);
+    const context = parts.join("\n\n");
+    const memoryEligible = !kept.length && (restoreParts.length > 0
+      ? restoreParts.every((part) => part?.memoryEligible === true)
+      : (!queued.context && !(queued.chips?.length)));
+    if (memoryEligible) run.memory = this.knowledge.memory?.start(run, queued.text);
+    target.notes = [];
     const before = target.messages.length;
     // Refused before it was saved as a message (another window's batch, say): back in the box, as after a Stop.
     const admitted = () => target.messages.slice(before).some((/** @type {any} */ m) => m.role === "user");
-    this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, ...(scratch ? { scratch } : {}) }))
-      .catch(() => {}).finally(() => { if (!admitted()) this.recoverSteering(target, queued); });
+    this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, attachments: kept, ...(scratch ? { scratch } : {}) }))
+      .catch(() => {}).finally(() => {
+        if (!admitted()) {
+          if (savedNotes.length) target.notes = [...savedNotes, ...(target.notes || [])];
+          this.recoverSteering(target, queued);
+        }
+      });
   }
 
   /**
@@ -5106,14 +5164,30 @@ class SolderPanel {
       // would have when idle; the selection from the editor's menu too.
       const editor = message.editor ?? vscode.window.activeTextEditor;
       let picked = message.picked ?? null;
+      const hasSelection = !!(message.picked || message.editor || (editor && editor.document.uri.scheme === "file" && message.selection));
       if (!picked && editor && editor.document.uri.scheme === "file") {
         if (message.editor || message.selection) picked = this.selectionBlock(editor);
         else if (message.file) { const shown = this.tools.shown(editor.document.uri.fsPath); picked = { block: CONTEXT.openFile(shown), chip: path.basename(shown) }; }
       }
       const going = [...(picked ? [picked] : []), ...attached];
+      const keptSteer = this.attachments.filter((a) => a.kind !== "image" && !a.visual);
+      const s = this.settings();
+      const memoryEligible = message.type === "send" && !knowledge && !coordinate && !inspection && !keptSteer.length && !hasSelection && !route;
       // Kept with it, never sent: if it doesn't go (a Stop, a failure, taken back), this goes back in this chat's box.
-      const restore = { typed: String(message.text || "").trim(), dropped: picked && !picked.paste ? [`the open file ${picked.chip}`] : [],
-        attachments: [...(picked?.paste ? [{ ...picked.paste, id: attachmentId() }] : []), ...this.attachments.filter((a) => a.kind !== "image")] };
+      const restore = {
+        typed: String(message.text || "").trim(),
+        dropped: picked && !picked.paste ? [`the open file ${picked.chip}`] : [],
+        attachments: [...(picked?.paste ? [{ ...picked.paste, id: attachmentId() }] : []), ...keptSteer],
+        chatId: chat.id,
+        kept: keptSteer,
+        memoryEligible,
+        recipient: {
+          model: this.recipientModel(chat, s),
+          endpoint: String(solderSettings().get("endpoint", "") || ""),
+          project: String(chat.project || ""),
+          readOnly: !!s.readOnly || !!readOnly(),
+        },
+      };
       active.engine.steer(text, { ...(going.length ? { context: going.map((part) => part.block).join("\n\n"), chips: going.map((part) => part.chip) } : {}),
         restore: [restore] });
       this.attachments = images;
@@ -5127,15 +5201,8 @@ class SolderPanel {
       vscode.window.showInformationMessage("Select a Tool model before coordinating edits.");
       return;
     }
-    const parts = [];
+    const { parts, scratch } = this.turnContextPrefix(chat);
     const chips = Array.isArray(message.extraChips) ? [...message.extraChips] : [];
-    for (const note of chat.notes || []) parts.push(note);
-    if (chat.folder) {
-      // Where you are, not something to read: the model reads only what the request is about.
-      parts.push(CONTEXT.workingIn(path.isAbsolute(this.folderOf(chat)) ? this.folderOf(chat) : chat.folder));
-    }
-    const scratch = this.scratchNoteFor(chat);
-    if (scratch) parts.push(CONTEXT.scratch(scratch));
     // Undo notices and the parent scratch path belong to this chat. Only
     // the deliberate selection and attachments accompany the shared task.
     const sharedStart = parts.length;
