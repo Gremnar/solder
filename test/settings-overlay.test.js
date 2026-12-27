@@ -164,6 +164,34 @@ test("User-invoked editor and chat actions show chat from clean overlays, but pr
   assert.equal(panel.projectsView, null, "clean Projects closed");
   assert.equal(sendCalls.length, 2);
 
+  // A newer Explain supersedes even a Settings open that has yet to publish a view.
+  panel.projectsView = null;
+  const started = Promise.withResolvers();
+  const listing = Promise.withResolvers();
+  const skills = screen.hooks.skills;
+  screen.hooks.skills = () => { started.resolve(); return listing.promise; };
+  const opening = screen.open("skills");
+  await started.promise;
+  await panel.fromEditor("explain");
+  listing.resolve([]);
+  await opening;
+  assert.equal(screen.view, null);
+  assert.equal(sendCalls.pop().chatId, panel.chat.id);
+  screen.hooks.skills = skills;
+
+  // Switching while focus is pending leaves the new chat and both drafts alone.
+  const origin = panel.chat;
+  const other = Engine.newChat();
+  panel.drafts.set(origin.id, [{ id: "one", kind: "paste", text: "first" }]);
+  panel.drafts.set(other.id, [{ id: "two", kind: "paste", text: "second" }]);
+  const explain = panel.fromEditor("explain");
+  panel.chat = other;
+  await explain;
+  assert.equal(panel.chat, other);
+  assert.equal(sendCalls.length, 2);
+  assert.deepEqual([...panel.drafts.values()].map(a => a[0].text), ["first", "second"]);
+  assert.match(infos.at(-1) || "", /chat changed/i);
+
   // 4. Settings with New skill form open: blocks Explain and New Chat, preserving the form.
   await screen.open("skills");
   await screen.handle({ action: "newSkill" });

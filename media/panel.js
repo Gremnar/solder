@@ -3499,6 +3499,7 @@
       // selection shown.
       const overruled = addsOverruled.delete(message.id);
       addsStarted.delete(message.id);
+      if (message.chatId && message.chatId !== state?.chat.id) return;
       if (!overruled && (typeof message.place !== "string" || message.place === editor.place)) {
         offPlace = "";
         chipsOn.selection = true;

@@ -79,6 +79,9 @@ class SettingsScreen {
     this.changed();
   }
 
+  /** An explicit return to chat also supersedes an open still loading its first view. */
+  cancelOpening() { this._seq++; }
+
   close() {
     this._seq++;
     this._skillsSeq++;

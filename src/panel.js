@@ -2102,13 +2102,14 @@ class SolderPanel {
 
   /** Editor-title warning button on Live Preview: focus Solder and attach current preview errors. */
   async attachCurrentPreviewErrors() {
+    const chatId = this.chat.id;
     const info = this.preview.currentErrors();
     if (!info) {
       vscode.window.showInformationMessage("Solder: no runtime or console errors recorded in the current Live Preview.");
       return;
     }
     await vscode.commands.executeCommand("solder.chat.focus");
-    if (!(await this.showChat())) return;
+    if (!(await this.showChat(chatId)) || !this.stillInChat(chatId)) return;
     this.attachPreviewErrors(info, { auto: false });
     this.view?.webview.postMessage({ type: "focusInput" });
   }
@@ -2127,6 +2128,7 @@ class SolderPanel {
 
   /** Attach the last captured terminal command output on demand (even when exit code was 0). */
   async attachLastTerminal() {
+    const chatId = this.chat.id;
     const info = await this.resolveLastTerminal();
     if (!info) {
       const status = this.terminalShellStatus();
@@ -2138,7 +2140,7 @@ class SolderPanel {
       return;
     }
     await vscode.commands.executeCommand("solder.chat.focus");
-    if (!(await this.showChat())) return;
+    if (!(await this.showChat(chatId)) || !this.stillInChat(chatId)) return;
     this.attachTerminal(info, { auto: false });
     this.view?.webview.postMessage({ type: "focusInput" });
   }
@@ -2149,20 +2151,21 @@ class SolderPanel {
    * @param {"explain" | "fix" | "add"} kind
    */
   async fromTerminal(kind) {
+    const chatId = this.chat.id;
     const info = (await this.readTerminalSelection()) || (await this.resolveLastTerminal());
     if (!info) {
       vscode.window.showInformationMessage("Select text in the terminal first, or run a command in VS Code's integrated terminal.");
       return;
     }
     await vscode.commands.executeCommand("solder.chat.focus");
-    if (!(await this.showChat())) return;
+    if (!(await this.showChat(chatId)) || !this.stillInChat(chatId)) return;
     if (kind === "add") {
       this.attachTerminal(info, { auto: false });
       this.view?.webview.postMessage({ type: "focusInput" });
       return;
     }
     this.attachTerminal(info, { auto: false });
-    await this.send({ text: kind === "fix" ? TERMINAL.fix : TERMINAL.explain });
+    await this.send({ chatId, text: kind === "fix" ? TERMINAL.fix : TERMINAL.explain });
   }
 
   /**
@@ -2504,12 +2507,14 @@ class SolderPanel {
    * Waits for any pending Settings save; if Guided Setup is active or Settings/Projects
    * has an unsaved form or validation error, keeps that screen visible and warns instead
    * of losing edits or starting work behind the overlay.
+   * @param {string} [chatId] recipient of a command begun before focus or validation
    * @returns {Promise<boolean>}
    */
-  async showChat() {
+  async showChat(chatId) {
     if (typeof this.settingsScreen?.waitForPendingSaves === "function") {
       await this.settingsScreen.waitForPendingSaves();
     }
+    if (chatId && !this.stillInChat(chatId)) return false;
     const setupOpen = !!this.setup?.view;
     const settingsView = this.settingsScreen?.view;
     const projectsView = this.projectsView;
@@ -2542,6 +2547,7 @@ class SolderPanel {
     }
     let closed = false;
     if (settingsView && typeof this.settingsScreen.close === "function") { this.settingsScreen.close(); closed = true; }
+    else this.settingsScreen?.cancelOpening?.();
     if (projectsView) { this.projectsView = null; closed = true; }
     if (closed) this.post();
     return true;
@@ -5072,31 +5078,39 @@ class SolderPanel {
     await this.send({ text: starter.prompt });
   }
 
+  /** @param {string} chatId */
+  stillInChat(chatId) {
+    if (this.chat.id === chatId) return true;
+    vscode.window.showInformationMessage("The chat changed. Nothing was sent. Try again in the intended chat.");
+    return false;
+  }
+
   /**
    * From the editor's right-click menu, with text selected: "explain" or "fix" sends it (with the selection, and
    * for a fix the problems VS Code shows in it); "add" opens the panel with the selection attached, to ask your own.
    * @param {"explain" | "fix" | "add"} kind
    */
   async fromEditor(kind) {
+    const chatId = this.chat.id;
     const editor = vscode.window.activeTextEditor; // taken before the panel gets focus
     const picked = editor ? this.selectionBlock(editor) : null; // and the selection with it
     if (!editor || !picked) return;
+    const range = editor.selection;
     // Add to chat names the selection it starts on and tells a page already there that it has started: the page takes it
     // only while that selection is the one shown, and not after a click on its chip in between.
     const add = kind === "add" ? { id: crypto.randomUUID(), place: this.selectionPlace(editor) } : null;
     if (add && this.view) void this.tryPost(this.view, { type: "addStarted", id: add.id });
     await vscode.commands.executeCommand("solder.chat.focus");
-    if (!(await this.showChat())) return;
-    if (add) { this.view?.webview.postMessage({ type: "attachSelection", ...add }); return; }
+    if (!(await this.showChat(chatId)) || !this.stillInChat(chatId)) return;
+    if (add) { this.view?.webview.postMessage({ type: "attachSelection", chatId, ...add }); return; }
     let text = kind === "fix" ? SELECTION.fix : SELECTION.explain;
     if (kind === "fix") {
-      const range = editor.selection;
       const lines = vscode.languages.getDiagnostics(editor.document.uri)
         .filter((d) => d.severity <= vscode.DiagnosticSeverity.Warning && d.range.intersection(range))
         .slice(0, 20).map((d) => `- line ${d.range.start.line + 1}: ${d.message.split("\n")[0]}`);
       if (lines.length) text += "\n\n" + SELECTION.problems(lines);
     }
-    await this.send({ text, selection: true, editor, picked });
+    await this.send({ chatId, text, selection: true, editor, picked });
   }
 
   /** Put keyboard focus in the composer input box. */
@@ -5110,9 +5124,11 @@ class SolderPanel {
    * @param {vscode.Uri} uri @param {vscode.Range} range @param {readonly vscode.Diagnostic[]} diagnostics
    */
   async fixDiagnostic(uri, range, diagnostics) {
+    const chatId = this.chat.id;
     if (!uri || uri.scheme !== "file") return;
     let document;
     try { document = await vscode.workspace.openTextDocument(uri); } catch { return; }
+    if (!this.stillInChat(chatId)) return;
     const relevant = (Array.isArray(diagnostics) && diagnostics.length ? diagnostics : vscode.languages.getDiagnostics(uri)
       .filter((d) => d.severity <= vscode.DiagnosticSeverity.Warning && (!range || d.range.intersection(range))))
       .filter((d) => d.severity <= vscode.DiagnosticSeverity.Warning);
@@ -5133,8 +5149,8 @@ class SolderPanel {
     };
     const lines = relevant.slice(0, 10).map((d) => `- line ${d.range.start.line + 1}: ${d.message.split("\n")[0]}` + (d.source ? ` (${d.source})` : ""));
     await vscode.commands.executeCommand("solder.chat.focus");
-    if (!(await this.showChat())) return;
-    await this.send({ text: `${SELECTION.fix}\n\n${SELECTION.problems(lines)}`, selection: true, picked });
+    if (!(await this.showChat(chatId)) || !this.stillInChat(chatId)) return;
+    await this.send({ chatId, text: `${SELECTION.fix}\n\n${SELECTION.problems(lines)}`, selection: true, picked });
   }
 
   /**
@@ -5406,7 +5422,10 @@ class SolderPanel {
   }
 
   async send(message, /** @type {"direct" | "plan" | "review" | undefined} */ route = undefined) {
-    if (!message.composer && !(await this.showChat())) return;
+    if (!message.composer) {
+      const target = message.type === "send" ? undefined : message.chatId || this.chat.id;
+      if (!(await this.showChat(target)) || (target && !this.stillInChat(target))) return;
+    }
     const coordinate = route === "direct" ? undefined : route;
     if (this.editing?.has(this.chat.id)) {
       if (message.knowledge) this.rejectNote(message, "Wait for the message edit to finish first.");
@@ -5427,6 +5446,7 @@ class SolderPanel {
         if (!pending) vscode.window.showWarningMessage("That chat was deleted elsewhere. Nothing was sent. Review the draft before sending.");
         return;
       }
+      if (message.picked) { this.stillInChat(message.chatId); this.post(); return; }
       this.chat = Engine.newChat(); this.useChat(this.chat);
     }
     const chat = this.chat;
