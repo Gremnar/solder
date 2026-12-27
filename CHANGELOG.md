@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.5 (2026-12-26)
+
+You can change direction while Solder is editing, keep working while shared folders load and see which settings still need attention.
+
+- **Steer a running chat.** Send a correction to pause edits that have yet to start and withdraw a pending file approval. Work already underway can finish, and completed edits stay available in **Undo**.
+- **Follow-ups and drafts.** Queued messages keep their working folder and attachments. If the model or working folder changes while a message waits, Solder returns the message to the original chat for review. Progress updates leave your draft and file picks in place.
+- **Narrow sidebars.** Click the effort level to open a menu above the message box, leaving room for **Send** and **Stop**.
+- **Shared folders.** Project details and Skills load in the background. If VS Code finds no matches, Solder checks files and folders in one pass. You can use **Stop** during the search.
+- **Memory.** Repeated unsuccessful memory requests pause so the answer can continue. Memory also recognizes equivalent Windows paths and project rules that include short commands.
+- **Windows commands and tests.** Approval cards show the folder where the command will start. With no folder selected, Solder finds the only Git repository or asks which one to use when several are open. Test requests accept common Windows path spellings and explain which input needs fixing.
+- **Undo and Skills.** If the Recycle Bin is unavailable during Undo, retry or cancel. When Solder can verify the item, you can also choose **Delete permanently** for that item alone. If recycling a skill fails, Solder stops and asks you to check the file.
+- **Settings.** If a save fails on another tab, **Done** takes you to the field and keeps your entry so you can correct it or choose **Done** again to discard it. Switching chats or starting a new one keeps a slow Settings page from covering the chat.
+
 ## 0.12.4 (2026-12-23)
 
 File edits and ordinary Undo can now continue when only a timestamp changes and Solder can verify that the file and its contents are the same. This reduces interruptions on Windows network shares.
