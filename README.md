@@ -1,17 +1,21 @@
 # Solder
 
-**Trace a bug across files, fix it and review the diff in VS Code.** Solder is a coding agent in the side bar. Connect your OpenAI-compatible Chat Completions endpoint and start with a read-only question.
+**Trace a bug across files and review the fix in VS Code.** [Get started](#getting-started) with your OpenAI-compatible Chat Completions endpoint.
 
-> Where do we round invoice amounts? The exported total is a cent higher than the total on screen.
+Start with a [read-only](#read-only-mode) question in Solder’s side panel.
 
-[Get started](#getting-started) · [Choose a model](#tool-models-and-assist-models) · [Settings](#settings) · [Privacy](#privacy) · [For admins](#built-for-organizations)
+> Why does a comma in a memo create an extra column in my CSV export?
 
-<p><img src="media/screenshots/finished-chat.png" width="380" alt="A completed chat with the steps Solder took, Review and Undo controls, and the answer"></p>
+Choose **Enable tools** to ask for a fix and a test.
 
-- **[Steer a running chat](#steer-a-running-chat).** Send “Check the export first. Leave the display alone.” Start a [parallel chat](#parallel-chats) to investigate a different issue.
-- **[Review and undo edits](#review-and-undo).** See what changed in each file. [Command approvals](#run-project-commands) show the exact command, working folder and any explanation from the model.
-- **[Choose what Solder remembers](#project-knowledge).** Automatic memory is off by default. Approve project memory and cross-project preferences separately. Private notes stay out of chat until you attach and send them.
-- **[Work on Windows network drives](#windows-network-drives).** Use a mapped drive or UNC share, including over VPN. Keep chatting while project details and skills load in the background.
+- **[Steer a chat](#steer-a-running-chat).** Send “Check quoted memos too. Leave the totals alone.” Or [run chats in parallel](#parallel-chats).
+- **[Approve commands](#run-project-commands)** after checking the explanation, command and folder. [Review or undo](#review-and-undo) each edit.
+- **[Opt in to memory](#project-knowledge)** for one project or across projects. [Private notes](#personal-notes) wait for you to attach and send them.
+- **[Use Windows network drives](#windows-network-drives)** over VPN while project details and skills load in the background.
+
+In Ledger, Solder uses optional project memory, edits two files and runs the approved CSV tests.
+
+<p><img src="media/screenshots/finished-chat.png" width="380" alt="Ledger chat showing edits to src/csv.js and test/csv.test.js, a completed test command, Review all and Undo all"></p>
 
 ## Getting started
 
@@ -23,7 +27,9 @@
    - Skip the optional [docs folders](#your-docs) and [rules](#instructions-it-follows) for now, or add your own. Leave changes off to explore first.
 4. **Ask about your code.** Pick a starter card, or select a function in the editor and ask “Where is this called?” Press **Enter** to send or **Shift+Enter** for a new line.
 
-<p><img src="media/screenshots/new-chat.png" width="380" alt="A new chat: starter cards for common tasks"> <img src="media/screenshots/guided-setup.png" width="380" alt="Guided setup: choosing the default model"></p>
+[Choose a model](#tool-models-and-assist-models) · [Settings](#settings) · [Privacy](#privacy) · [For admins](#built-for-organizations)
+
+<p><img src="media/screenshots/guided-setup.png" width="380" alt="Guided setup with a default model selected"> <img src="media/screenshots/new-chat.png" width="380" alt="New chat in read-only mode with Enable tools and six starter cards"></p>
 
 ## Read-only mode
 
@@ -169,11 +175,15 @@ Only the main chat can run programs. Workers, Assist chats, read-only tasks, `/c
 
 ### Run project commands
 
-In a Tool chat with changes enabled, ask Solder to run a project check. For example, “Reproduce the invoice bug with `python verify.py`, fix the calculation and run the check again.”
+In a Tool chat with changes enabled, ask Solder to check the fix.
+
+> Run the CSV export tests to verify quoted memos and totals.
+
+In Ledger, Solder proposes `node --test .\test\csv.test.js` as a project command. It uses your normal environment. You can run it without configuring Solder’s separate [Node.js test runner](#run-selected-tests).
 
 When the model supplies an explanation, it appears under **The model says:** on the approval card. Check the exact **Command** and **Working folder** before choosing **Run**. The command starts in the selected folder or a subfolder. With no selection, it defaults to the main folder and can use a full path in another open workspace folder.
 
-<p><img src="media/screenshots/command-approval.png" width="380" alt="Command approval showing the model’s explanation, working folder, exact command and Run, Decline and Copy buttons"></p>
+<p><img src="media/screenshots/command-approval.png" width="380" alt="Ledger command awaiting approval to test CSV quoting and cent formatting, with Run, Decline and Copy buttons"></p>
 
 - **Run** approves this execution. **Copy** leaves the decision pending and copies the command for manual use. **Decline** skips this command and remaining calls in that reply. An optional reason goes back to the model so it can adjust.
 - **Remember this command in this chat** allows the same command in the same folder to run again without asking. Files and scripts it uses can change between runs. Reloading the window, choosing **Forget** or changing trust, mode or policy can clear the permission.
@@ -222,7 +232,7 @@ Solder can search local and shared folders of reference material, such as in-hou
 - **Sharing embeddings (optional):** embedding the same docs on every PC costs the same tokens every time. Set **Shared embeddings folder** (in **Settings → Docs / RAG**, under the embeddings model) to a folder your team shares, such as a network share. What one PC has embedded is put there, and the others take it from there: no tokens, nothing against the daily budget, and no waiting for it. A file's embeddings are used only where the file's text is exactly the same, with the same embeddings model; a file that changed is embedded again by whoever has it first. The folder holds numbers only, no text and no file names, but they're derived from your docs, so share it only with people who may read them. If the folder can't be reached, Solder embeds through the gateway as before. Admins can set it for everyone with the `EmbeddingsCache` policy.
 - **A daily budget for it:** embedding counts against the same daily allowance as the models, so it's held to a budget of its own, 250,000 tokens a day by default (the gateway's day, from midnight UTC). Past it, embedding waits for the next day, and keyword search, and meaning over what's already embedded, go on. Change it under **Daily budget**, or choose **Raise for today** for a temporary increase. A local gateway normally bypasses the budget. The `EmbedDailyBudget` policy also limits memory search and model tests on local gateways.
 
-<img src="media/screenshots/docs-settings.png" width="380" alt="Settings, Docs / RAG: the docs folders with notes, the index's status, search by keywords and meaning, the daily budget and the shared embeddings folder">
+<img src="media/screenshots/docs-settings.png" width="380" alt="Docs / RAG settings with indexed folders, keyword and meaning search, embedding model, daily budget and pace">
 
 ## Skills
 
@@ -286,7 +296,7 @@ For a decision you want to share only when you choose, use [personal notes](#per
 
 In a chat with changes enabled, select the brain in the chat header or open **Settings → Memory**. Turn on **Automatic memory**. It defaults to off and a workspace can’t enable it. Turning it on resumes previous approvals. Turning it off pauses both levels, including meaning search and Assist review. You can still inspect or forget entries and revoke approvals. Your organization can [manage the switch](https://github.com/Gremnar/solder/blob/HEAD/docs/POLICY.md) without granting access to either level.
 
-<p><img src="media/screenshots/memory-settings.png" width="380" alt="Memory settings with the Automatic memory switch and separate Project and Personal controls"></p>
+<p><img src="media/screenshots/memory-settings.png" width="380" alt="Ledger project memory ready and personal memory off, with saved entries for CSV quoting and amounts in cents"></p>
 
 1. Choose **Project → Enable project…** to remember decisions and file discoveries in this project. Outside a listed project, this follows the working folder or sole workspace root. Leave personal memory off to limit automatic recall to this project or folder.
 2. To carry preferences across projects, choose **Personal → Enable personal…**. Check the gateway. This applies to trusted local projects and folders in this VS Code profile, including new ones. Try “Across my work I use Windows PowerShell 5.1. Can you check this script?” in a regular Tool or Assist chat.
@@ -385,9 +395,9 @@ The table covers Solder’s panel and VS Code’s user settings.
 | **Notify when away** | alerts for approvals, completed replies and failures when the panel is hidden or VS Code loses focus |
 | **Auto-open Live Preview** | open supported HTML, SVG and Markdown after edits |
 | **Effort** | default thinking level for Tool chats |
-| **Prompt caching**, **Compact at tokens** | cache behavior and when to summarise [older Tool turns](#tokens-and-cost) |
-| **Max rounds** | optional limit on Tool-lane replies with tool calls per message (`0` = unlimited, the default) |
-| **Assist max rounds**, **Assist carry-over tokens** | the same limit for chats on an Assist model, and how much of a conversation is carried over to one in a single request (see [Assist models in detail](#assist-models-in-detail)) |
+| **Prompt caching**, **Compact at tokens** | how to reuse earlier input and when to summarise [older Tool turns](#tokens-and-cost) |
+| **Max rounds** | maximum replies with tool calls per message in a Tool chat. The default of `0` means unlimited. |
+| **Assist max rounds**, **Assist carry-over tokens** | reply limit for [Assist chats](#assist-models-in-detail) and how much history to send in one request |
 | **Rules**, **Instruction files** | what the model always follows |
 | **Docs folders** | your own reference docs |
 | **Docs search**, **Embeddings model** | keyword or hybrid [docs search](#your-docs) and the model for optional meaning searches |

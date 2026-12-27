@@ -22,7 +22,7 @@ Solder is a **developer coding agent for trusted local VS Code workspaces**. Its
 - **Organization Group Policy (Windows).** Administrators can restrict settings—including locking the gateway endpoint, enforcing Read-Only mode, or disabling `AllowRun` and `AllowTestRuns`—via Group Policy or Intune (`HKLM`/`HKCU\Software\Policies\Gremnar\Solder`). Group Policy only restricts; normal local setup never requires it. If policy is present but unreadable or malformed, Solder fails closed.
 - **Network.** Solder sends model requests only to your configured endpoint, and the panel loads local assets only. Approved project commands and tests run under your account and can make their own network requests.
 - **Secrets and local data.**
-  - Your API key is stored in VS Code's secret storage—never in settings, logs, or diagnostics—and is bound to the gateway origin (scheme, host, and port) it was saved for.
+  - VS Code's secret storage holds your API key. It stays out of settings, logs and diagnostics. If you choose a different gateway origin (scheme, host or port), Solder won't send it the saved key. If your organization enforces an endpoint by policy, Solder can use the saved key at that new origin and bind it there.
   - Chats, Undo backups, and the local docs index stay on your PC in VS Code's storage for Solder.
   - Endpoint URL and model filter are machine-scoped settings so a repository's `.vscode/settings.json` cannot redirect your key or code.
 
