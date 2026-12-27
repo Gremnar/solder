@@ -248,9 +248,10 @@ class WorkspaceTools {
   /**
    * Resolved target paths for a mutating tool call so concurrent chats serialize overlapping edits without delaying reads.
    * Invalid or unresolvable paths are omitted so `run()` surfaces its normal validation error untouched.
-   * @param {string} name @param {any} args @returns {string[]}
+   * @param {string} name @param {any} args @param {any} [edit] resolved in the same synchronous approval check
+   * @returns {string[]}
    */
-  lockPaths(name, args) {
+  lockPaths(name, args, edit) {
     if (!args || typeof args !== "object") return [];
     const raw = name === "move_item" ? [args.from, args.to]
       : (name === "edit_file" || name === "write_file" || name === "remove_item") ? [args.path]
@@ -260,10 +261,10 @@ class WorkspaceTools {
     for (const item of raw) {
       if (typeof item !== "string" || !item.trim()) continue;
       try {
-        const resolved = this.resolve(item);
+        const resolved = edit || this.resolve(item);
         if (resolved?.full && !resolved.builtin) {
           out.push(resolved.full);
-          const real = realPath(resolved.full);
+          const real = resolved.real ?? realPath(resolved.full);
           if (real !== resolved.full) out.push(real);
         }
       } catch { /* let run() report the invalid path directly */ }
@@ -323,12 +324,13 @@ class WorkspaceTools {
     try {
       const file = this.resolve(raw);
       const { full, shown } = file;
-      if (file.builtin || (!file.inside && !this.inScratch(full)) || isNetwork(full)
-        || this.needsApproval("read_file", { path: raw })) return null;
+      // These are the two unconditionally readable locations. A reference
+      // folder or attachment does not qualify, even if reading was approved.
+      if (file.builtin || (!file.inside && !this.inScratch(full)) || isNetwork(full)) return null;
       const root = this.rootOf(full);
       const rules = root ? folderRules(full, root, ruleNames()).map(r => r.file) : [];
       const digest = crypto.createHash("sha256");
-      let bytes = 0;
+      let bytes = 0, target = "";
       for (const name of [full, ...rules]) {
         const st = fs.lstatSync(name, { bigint: true });
         if (!st.isFile() || st.nlink !== 1n || ((!applying || !sameEditorPath(name, applying)) && this.dirty(name))
@@ -339,10 +341,13 @@ class WorkspaceTools {
           const decoded = decodeText(data);
           if (decoded === null || hash(decoded) !== after) return null;
         }
-        digest.update(JSON.stringify([name, realPath(name), String(st.dev), String(st.ino), data.length]));
+        const real = realPath(name);
+        if (name === full) target = real;
+        digest.update(JSON.stringify([name, real, String(st.dev), String(st.ino), data.length]));
         digest.update(data);
       }
-      return { shown, full: realPath(full), bytes, stamp: digest.digest("hex") };
+      if (file.real && file.real !== target) return null;
+      return { shown, full: target, bytes, stamp: digest.digest("hex") };
     } catch { return null; }
   }
 
@@ -365,10 +370,20 @@ class WorkspaceTools {
     }));
   }
 
+  /** Share only the resolution inside a single synchronous check, never
+   * across a wait for approval, the lock or the editor.
+   * @param {string} name @param {any} args */
+  editTarget(name, args) {
+    if (name === "edit_file" || name === "write_file") {
+      try { return this.resolve(args.path); } catch { /* the tool reports invalid paths */ }
+    }
+    return undefined;
+  }
+
   /** Only an ordinary, already permitted parent edit may read bytes before waiting
    * on the lock. Cards, workers awaiting scope checks and dirty files stay strict.
-   * @param {string} name @param {any} args @param {boolean} [direct] */
-  approvalStamp(name, args, direct = false) {
+   * @param {string} name @param {any} args @param {boolean} [direct] @param {any} [edit] */
+  approvalStamp(name, args, direct = false, edit = this.editTarget(name, args)) {
     if (name === "move_item") {
       try {
         const from = this.resolve(args.from).full;
@@ -377,12 +392,12 @@ class WorkspaceTools {
         return this.targetStamp([from, into ? path.join(to, path.basename(from)) : to], false, true);
       } catch { /* invalid paths fail in moveItem */ }
     }
-    const paths = this.lockPaths(name, args);
+    const paths = this.lockPaths(name, args, edit);
     const stamp = this.targetStamp(paths, name === "remove_item", true);
     if (direct && paths.length && (name === "edit_file" || name === "write_file")
-      && !this.needsApproval(name, args) && (!this.location || this.location.current())) {
+      && edit && !this.needsApproval(name, args, false, edit) && (!this.location || this.location.current())) {
       try {
-        const file = this.resolve(args.path);
+        const file = edit;
         if (file.inside && !file.builtin && file.full === paths[0]) {
           const st = fs.statSync(file.full, { bigint: true });
           if (st.isFile() && st.ino && st.size <= 5 * 1024 * 1024) return { stamp, ...editRevision(file, { initial: st }) };
@@ -584,7 +599,7 @@ class WorkspaceTools {
       if (isNetwork(real()) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
         .some((folder) => within(real(), realOf(folder)))) throw new ToolError(RESULTS.networkPath);
     }
-    return { uri: vscode.Uri.file(full), full, inside, shown: this.shown(full), builtin: false,
+    return { uri: vscode.Uri.file(full), full, inside, real: realFull, shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
   }
 
@@ -593,7 +608,7 @@ class WorkspaceTools {
    * that can make programs run (git's and VS Code's), or to what the model follows in later chats (the rules files
    * and a project's .solder folder); reading outside the workspace and your docs folders.
    */
-  needsApproval(/** @type {string} */ name, /** @type {any} */ args, scope = false) {
+  needsApproval(/** @type {string} */ name, /** @type {any} */ args, scope = false, /** @type {any} */ edit = undefined) {
     if (name === "move_item") {
       // Anything that leaves the workspace (and isn't in this chat's scratch folder), or lands outside both, is asked about.
       let from, to;
@@ -626,7 +641,7 @@ class WorkspaceTools {
       return target.inside ? null : "It runs git in a folder outside the workspace folder.";
     }
     let target;
-    try { target = this.resolve(args.path); } catch { return null; }
+    try { target = edit || this.resolve(args.path); } catch { return null; }
     if (target.builtin) return null; // write/edit/remove refuse builtin read-only reference directly
     if (name === "remove_item") {
       let what = "It deletes this file";
@@ -641,7 +656,7 @@ class WorkspaceTools {
       return what + place + unsaved;
     }
     if (name !== "write_file" && name !== "edit_file") return null;
-    const paths = approvalPaths(target.full);
+    const paths = approvalPaths(target.full, target.real);
     const risky = paths.map(runsPrograms).find(Boolean);
     if (risky) return RUNS_PROGRAMS(risky);
     if (!target.inside && !this.inScratch(target.full)) return "It changes a file outside the workspace folder.";
@@ -2344,6 +2359,9 @@ class WorkspaceTools {
   // changing the file. Retain the backup in that case and require confirmation to restore.
   /** @param {any} ctx @param {any} change @param {string} stamp @param {() => Promise<string>} apply @param {string} before */
   async commitText(ctx, change, stamp, apply, before) {
+    // Process queued Stop and editor changes before the final synchronous
+    // checks. Never yield between those checks and starting the write.
+    await new Promise(resolve => setImmediate(resolve));
     const blocked = ctx.guard?.();
     if (blocked) throw new ToolError(blocked.output);
     if (ctx.signal?.aborted || this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
@@ -2380,8 +2398,9 @@ class WorkspaceTools {
    * (then the problems check waits for that last edit, against the file as it was before the first)
    */
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
-    const stamp = this.targetStamp([this.resolve(args.path).full], false, false, ctx.revision?.digest);
-    const { file, document, text, old, found, revision } = await this.plannedEdit(args, ctx.signal);
+    const file = this.resolve(args.path);
+    const stamp = this.targetStamp([file.full], false, false, ctx.revision?.digest);
+    const { document, text, old, found, revision } = await this.plannedEdit(args, ctx.signal, file);
     if (ctx.revision && revision?.digest !== ctx.revision.digest) throw new ToolError(RESULTS.unverified(file.shown));
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = this.rulesFirst(file, chat);
@@ -2423,8 +2442,7 @@ class WorkspaceTools {
    * edit would (no such file, old_text not found or found more than once).
    * @param {any} args
    */
-  async plannedEdit(args, /** @type {AbortSignal | undefined} */ signal = undefined) {
-    const file = this.resolve(args.path);
+  async plannedEdit(args, /** @type {AbortSignal | undefined} */ signal = undefined, file = this.resolve(args.path)) {
     this.assertNotBuiltin(file);
     await this.mustBeFile(file);
     const already = this.openTarget(file.full);
@@ -4044,8 +4062,7 @@ const RUNS_PROGRAMS = (/** @type {string} */ what) =>
  * files in this synchronous decision. Recompute at every guard.
  * @param {string} full
  */
-function approvalPaths(full) {
-  const real = realPath(full);
+function approvalPaths(full, real = realPath(full)) {
   return real === full ? [full] : [...new Set([full, real, realPath(real)])];
 }
 

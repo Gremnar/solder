@@ -1414,10 +1414,11 @@ class SolderPanel {
             const shown = tools.resolve(args.path).shown;
             return { failed: true, output: RESULTS.unverified(shown), summary: "No edit applied: " + shown };
           }
-          if (tools.needsApproval(name, args) !== (ctx.reason ?? null)) {
+          const edit = tools.editTarget?.(name, args);
+          if (tools.needsApproval(name, args, false, edit) !== (ctx.reason ?? null)) {
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
           }
-          const current = tools.approvalStamp(name, args);
+          const current = tools.approvalStamp(name, args, false, edit);
           if (current !== (revision?.stamp ?? stamp)) {
             // Only a clean workspace edit has pre-lock bytes. The editor path
             // confirms a time-only change on a separate handle before applying.
@@ -1428,7 +1429,11 @@ class SolderPanel {
           }
           return null;
         };
-        const res = await this.pathLock.withPaths(locks, () => guard() || tools.run(name, args, { ...ctx, guard, revision }), ctx.signal)
+        const res = await this.pathLock.withPaths(locks, async () => {
+          // Let input queued during preflight run before a fresh locked check.
+          if (locks.length) await new Promise(resolve => setImmediate(resolve));
+          return guard() || tools.run(name, args, { ...ctx, guard, revision });
+        }, ctx.signal)
           .catch((error) => {
             if (ctx.signal?.aborted && error === ctx.signal.reason) return guard();
             throw error;
