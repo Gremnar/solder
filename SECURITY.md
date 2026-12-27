@@ -41,7 +41,7 @@ Links and junctions are resolved before workspace checks, and network paths (`\\
 
 ## Project commands (`run`) and optional Node.js tests (`run_tests`)
 
-- **Project commands (`run`).** In a trusted local workspace with changes enabled, a writable Tool chat can ask to run a workspace command (via Windows PowerShell 5.1) unless policy disables commands (`AllowRun=0` or `AllowTestRuns=0`).
+- **Project commands (`run`).** In a trusted local workspace with changes enabled, a writable Tool chat can ask to run a workspace command (via PowerShell on Windows, preferring `pwsh.exe` and falling back to `powershell.exe`) unless policy disables commands (`AllowRun=0` or `AllowTestRuns=0`).
   - Nothing runs until you approve its card (showing the exact command and working folder), unless you checked **Remember this command in this chat**.
   - Remembered commands are keyed by normalized command and resolved working folder within that chat until the window reloads, Workspace Trust/Read-Only/policy changes, or you select **Forget**.
   - Declining a command declines only that command and returns your optional reason to the model; it does not block later adjusted commands.
