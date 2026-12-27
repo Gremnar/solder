@@ -1,0 +1,218 @@
+// @ts-check
+"use strict";
+// Settings validation on Done (item 10) and showing chat on explicit actions while preserving unsaved overlays (item 7).
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Module = /** @type {any} */ (require("node:module"));
+
+/** @type {Map<string, any>} */
+const cfgValues = new Map();
+/** @type {string[]} */
+const infos = [];
+/** @type {(() => Promise<void>) | null} */
+let updateGate = null;
+
+const api = /** @type {any} */ ({
+  ConfigurationTarget: { Global: 1 },
+  commands: { async executeCommand() {} },
+  window: {
+    showInformationMessage(/** @type {string} */ m) { infos.push(m); },
+    showWarningMessage(/** @type {string} */ m) { infos.push(m); },
+  },
+  workspace: {
+    textDocuments: [],
+    isTrusted: true,
+    getConfiguration: () => ({
+      inspect: (/** @type {string} */ k) => ({ defaultValue: "", globalValue: cfgValues.get(k) }),
+      get: (/** @type {string} */ k, /** @type {any} */ fallback) => cfgValues.has(k) ? cfgValues.get(k) : fallback,
+      async update(/** @type {string} */ k, /** @type {any} */ v) {
+        if (updateGate) await updateGate();
+        cfgValues.set(k, v);
+      },
+    }),
+  },
+});
+
+const load = Module._load;
+Module._load = (/** @type {string} */ name, .../** @type {any[]} */ rest) => name === "vscode" ? api : load.call(Module, name, ...rest);
+const { SettingsScreen } = require("../src/settings.js");
+const { SolderPanel } = require("../src/panel.js");
+const { Engine } = require("../src/engine.js");
+Module._load = load;
+
+function makeSettings() {
+  let posts = 0;
+  let savedKey = "";
+  const screen = new SettingsScreen(
+    /** @type {any} */ ({ globalStorageUri: { fsPath: "C:\\temp\\solder-storage" }, extension: { packageJSON: { version: "0.12.4" } } }),
+    /** @type {any} */ ({ get: async () => savedKey, elsewhere: async () => false, save: async (/** @type {string} */ k) => { savedKey = k; } }),
+    /** @type {any} */ ({
+      models: () => [], docs: () => null, refreshDocs() {}, startEmbedding() {}, stopEmbedding() {}, raiseEmbedBudget() {},
+      instructions: () => ({ folder: "", name: "AGENTS.md", found: [] }), openInstructions: async () => "",
+      refreshModels: async () => {}, skills: () => [], skillsHome: () => "", newSkill: async () => "",
+      interviewSkill: async () => {}, createSkill: async () => ({ file: "" }), deleteSkill: async () => false,
+      orgSkillsFolders: () => [], testEmbedding: async () => ({ dims: 1, tokens: 1 }), visible: () => true,
+    }),
+    () => { posts++; },
+  );
+  return { screen, getPosts: () => posts, getSavedKey: () => savedKey };
+}
+
+test("Settings waits for pending validation on Done: invalid value stays visible, valid value saves and closes, key requires explicit Save", async (t) => {
+  cfgValues.clear();
+  updateGate = null;
+  const { screen, getSavedKey } = makeSettings();
+  t.after(() => { updateGate = null; screen.close(); });
+  await screen.open("advanced");
+  assert.ok(screen.view);
+
+  // Invalid scratch folder followed immediately by Done stays open with field + red notice.
+  const bad = "\\\\server\\share\\bad";
+  await Promise.all([
+    screen.handle({ action: "set", field: "scratchFolder", value: bad }),
+    screen.handle({ action: "close" }),
+  ]);
+  assert.ok(screen.view, "Settings stays open after validation failure on Done");
+  assert.equal(screen.view.noticeKind, "bad");
+  assert.match(screen.view.notice, /local full path/i);
+  assert.equal(screen.view.invalidField, "scratchFolder");
+  assert.equal(screen.view.invalidValue, bad);
+  assert.equal(cfgValues.get("scratchFolder"), undefined);
+
+  // A deliberate second Done click closes Settings so the user is never trapped.
+  await screen.handle({ action: "close" });
+  assert.equal(screen.view, null);
+
+  // Valid scratch folder with an async save followed immediately by Done waits for save, then closes cleanly.
+  await screen.open("advanced");
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  updateGate = () => { entered.resolve(); return gate.promise; };
+  const setP = screen.handle({ action: "set", field: "scratchFolder", value: "C:\\Work\\scratch" });
+  const closeP = screen.handle({ action: "close" });
+  await entered.promise;
+  assert.ok(screen.view, "close waits while valid save is still in flight");
+  gate.resolve();
+  await Promise.all([setP, closeP]);
+  updateGate = null;
+  assert.equal(cfgValues.get("scratchFolder"), "C:\\Work\\scratch");
+  assert.equal(screen.view, null, "valid save followed by Done closes Settings");
+
+  // Typing an API key without clicking Save does not auto-save on Done; explicit key action saves it.
+  await screen.open("connection");
+  await screen.handle({ action: "keyDirty", dirty: true });
+  assert.equal(screen.view.keyDirty, true);
+  await screen.handle({ action: "close" });
+  assert.equal(getSavedKey(), "", "Done never auto-saves an unsubmitted key");
+  await screen.open("connection");
+  await screen.handle({ action: "key", key: "test-key-123" });
+  assert.equal(getSavedKey(), "test-key-123");
+  assert.equal(screen.view.keyDirty, false);
+  screen.close();
+});
+
+test("User-invoked editor and chat actions show chat from clean overlays, but preserve unsaved Settings/Projects forms and errors", async (t) => {
+  cfgValues.clear();
+  infos.length = 0;
+  updateGate = null;
+  const { screen } = makeSettings();
+  const sendCalls = /** @type {any[]} */ ([]);
+  const chat = Object.assign(Engine.newChat(), { title: "Initial" });
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    chat,
+    setup: { view: null },
+    settingsScreen: screen,
+    projectsView: null,
+    projects: { has: () => false },
+    knowledge: { pending: new Map(), memory: { cancel() {}, page: { busy: false, invalidate() {} } } },
+    runs: new Map(),
+    drafts: new Map(),
+    errors: new Map(),
+    tools: { shown: () => "app.js" },
+    post() {},
+    useChat() {},
+    _resetPostedLive() {},
+    selectionBlock: () => ({ block: "code", chip: "app.js:1-2" }),
+    selectionPlace: () => "place-1",
+    async send(/** @type {any} */ msg) {
+      if (!msg.composer && !(await this.showChat())) return;
+      sendCalls.push(msg);
+    },
+  });
+  api.window.activeTextEditor = {
+    document: { uri: { scheme: "file", fsPath: "C:\\Work\\app.js" } },
+    selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 1, character: 4 } },
+  };
+  t.after(() => { delete api.window.activeTextEditor; screen.close(); });
+
+  // 1. Clean Settings: fromEditor("explain") closes Settings and sends visibly.
+  await screen.open("connection");
+  await panel.fromEditor("explain");
+  assert.equal(screen.view, null, "clean Settings closed");
+  assert.equal(sendCalls.length, 1, "Explain ran after closing Settings");
+
+  // 2. Clean Settings: New Chat closes Settings and switches conversation.
+  await screen.open("connection");
+  const beforeId = panel.chat.id;
+  await panel.onMessage({ type: "new" });
+  assert.equal(screen.view, null, "New Chat closed Settings");
+  assert.notEqual(panel.chat.id, beforeId);
+
+  // 3. Clean Projects: fromEditor("explain") closes Projects and sends visibly.
+  panel.projectsView = { page: "", skillForm: false, notice: "", noticeKind: "" };
+  await panel.fromEditor("explain");
+  assert.equal(panel.projectsView, null, "clean Projects closed");
+  assert.equal(sendCalls.length, 2);
+
+  // 4. Settings with New skill form open: blocks Explain and New Chat, preserving the form.
+  await screen.open("skills");
+  await screen.handle({ action: "newSkill" });
+  assert.equal(screen.view.skillForm, true);
+  const idWhileSkillForm = panel.chat.id;
+  await panel.fromEditor("explain");
+  await panel.onMessage({ type: "new" });
+  assert.ok(screen.view && screen.view.skillForm, "Settings New skill form preserved");
+  assert.equal(sendCalls.length, 2, "no hidden Explain turn behind skill form");
+  assert.equal(panel.chat.id, idWhileSkillForm, "no hidden chat switch behind skill form");
+
+  // 5. Settings with validation error (including pending blur validation): blocks Explain and preserves error.
+  await screen.open("advanced");
+  await screen.handle({ action: "set", field: "scratchFolder", value: "\\\\srv\\share\\x" });
+  await panel.fromEditor("explain");
+  assert.ok(screen.view && screen.view.noticeKind === "bad", "validation error preserved");
+  assert.equal(sendCalls.length, 2);
+
+  // 6. Settings with unsaved API key typed: blocks Explain and preserves Settings.
+  await screen.open("connection");
+  await screen.handle({ action: "keyDirty", dirty: true });
+  await panel.fromEditor("explain");
+  assert.ok(screen.view && screen.view.keyDirty, "unsaved API key preserved");
+  assert.equal(sendCalls.length, 2);
+  screen.close();
+
+  // 7. Projects with New skill form open: blocks Explain and preserves the form.
+  panel.projectsView = { page: "C:\\Work\\Proj", skillForm: true, notice: "", noticeKind: "" };
+  await panel.fromEditor("explain");
+  assert.ok(panel.projectsView && panel.projectsView.skillForm, "Projects New skill form preserved");
+  assert.equal(sendCalls.length, 2);
+});
+
+test("dismissAway clears the finished-chat banner without switching chats, preserves unread state, and shows subsequent completions", async () => {
+  const active = Object.assign(Engine.newChat(), { title: "Chat B" });
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    chat: active,
+    runs: new Map(),
+    errors: new Map(),
+    unreadChats: new Map([["chat-a", "done"], ["chat-d", "done"]]),
+    awayDone: [{ id: "chat-a", title: "Chat A" }, { id: "chat-d", title: "Chat D" }],
+    post() {},
+  });
+  assert.equal(panel.elsewhere()?.id, "chat-a");
+  await panel.onMessage({ type: "dismissAway", id: "chat-a" });
+  assert.equal(panel.chat, active, "stays on current chat");
+  assert.equal(panel.unreadChats.get("chat-a"), "done", "unread marker preserved for dismissed chat");
+  assert.equal(panel.elsewhere()?.id, "chat-d", "subsequent completion remains visible");
+  await panel.onMessage({ type: "dismissAway", id: "chat-d" });
+  assert.equal(panel.elsewhere(), null);
+  assert.equal(panel.unreadChats.get("chat-d"), "done");
+});

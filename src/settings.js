@@ -42,6 +42,13 @@ class SettingsScreen {
     this._tabSeq = 0;
     /** @type {AbortController | null} */
     this._checkController = null;
+    /** Serializes field-save mutations so an immediate Done/close waits for pending validation. */
+    this._pendingSave = Promise.resolve();
+  }
+
+  /** Wait for any in-flight field save/validation to finish before closing or checking overlay state. */
+  async waitForPendingSaves() {
+    await this._pendingSave.catch(() => {});
   }
 
   /** @param {string} [tab] the tab to open at (connection, docs, skills, rules, memory or advanced); the last one used otherwise */
@@ -54,7 +61,8 @@ class SettingsScreen {
     if (validTab) { this._activeTab = validTab; this._tabSeq++; }
     const values = await this.values();
     if (seq !== this._seq) return;
-    this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "", ...values, ...extra };
+    this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "",
+      invalidField: "", invalidValue: "", validationFailed: false, keyDirty: false, ...values, ...extra };
     // While it's open and visible, poll ONLY the active tab (Docs status on Docs tab, Skills on Skills tab)
     // so viewing Connection/Rules/Advanced never hits disk or SQLite every 1.5 s.
     clearInterval(this.timer);
@@ -205,30 +213,62 @@ class SettingsScreen {
     // The screen this message came from. A wait below (a save, a check, a picker) can end after it was closed or
     // opened again: what comes back then goes to the screen that asked, which is no longer shown, never to another.
     const view = this.view;
+    const action = String(message.action || "");
+    if (action === "keyDirty") { view.keyDirty = !!message.dirty; return; }
+    if (action === "set" || action === "docsAbout") {
+      const run = () => this._handleAction(view, message);
+      const task = this._pendingSave.then(run, run);
+      this._pendingSave = task;
+      return task;
+    }
+    if (action === "close") {
+      await this.waitForPendingSaves();
+      if (this.view !== view) return;
+      if (view.validationFailed) {
+        view.validationFailed = false;
+        this.changed();
+        return;
+      }
+      this.close();
+      return;
+    }
+    return this._handleAction(view, message);
+  }
+
+  /** @param {any} view @param {any} message */
+  async _handleAction(view, message) {
     const current = () => this.view === view;
+    if (!current()) return;
     const note = (/** @type {string} */ text, /** @type {"ok" | "bad" | ""} */ kind = "") => { if (current()) this.notice(text, kind); };
+    const fail = (/** @type {string} */ field, /** @type {any} */ value, /** @type {string} */ text) => {
+      if (!current()) return;
+      view.saved = "";
+      view.invalidField = field;
+      view.invalidValue = String(value ?? "");
+      view.validationFailed = true;
+      this.notice(text, "bad");
+    };
     const changed = () => { if (current()) this.changed(); };
     const action = String(message.action || "");
     const config = solderSettings();
-    const save = async (/** @type {string} */ name, /** @type {any} */ value, /** @type {string} */ field) => {
+    const save = async (/** @type {string} */ name, /** @type {any} */ value, /** @type {string} */ field, /** @type {any} */ rawValue = value) => {
       const memory = name === "automaticMemory";
       const reload = "Automatic memory isn’t registered. Run Developer: Reload Window from the Command Palette, then try again.";
       if (memory) view.saved = "";
       try {
-        if (memory && config.inspect(name)?.defaultValue === undefined) return note(reload, "bad");
+        if (memory && config.inspect(name)?.defaultValue === undefined) return fail(field, rawValue, reload);
         await config.update(name, value, vscode.ConfigurationTarget.Global);
         if (memory && (solderSettings().inspect(name)?.globalValue !== value || automaticMemory() !== value))
-          return note("Automatic memory didn’t change. Check organization policy or run Developer: Reload Window.", "bad");
+          return fail(field, rawValue, "Automatic memory didn’t change. Check organization policy or run Developer: Reload Window.");
       } catch (error) {
-        if (memory && /not (?:a )?registered|unregistered|unknown configuration/i.test(messageOf(error))) return note(reload, "bad");
-        note(`Couldn't save that setting: ${messageOf(error)}`, "bad");
+        if (memory && /not (?:a )?registered|unregistered|unknown configuration/i.test(messageOf(error))) return fail(field, rawValue, reload);
+        fail(field, rawValue, `Couldn't save that setting: ${messageOf(error)}`);
         return;
       }
-      Object.assign(view, await this.values(), { saved: field, notice: "", noticeKind: "" });
+      Object.assign(view, await this.values(), { saved: field, notice: "", noticeKind: "", invalidField: "", invalidValue: "", validationFailed: false });
       changed();
     };
     switch (action) {
-      case "close": this.close(); return;
       case "tab": {
         const nextTab = String(message.tab || "").trim();
         if (["connection", "docs", "skills", "rules", "memory", "advanced"].includes(nextTab)) {
@@ -249,96 +289,96 @@ class SettingsScreen {
         const value = message.value;
         const policyMap = /** @type {Record<string, string>} */ ({ compactAt: "compactAtTokens", embedBudget: "embedDailyBudget", embedRate: "embedTokensPerMinute", kinds: "assistModels", storageLimit: "storageLimitGB", access: "readOnly" });
         const policyField = policyMap[field] || field;
-        if (["access", "automaticMemory"].includes(field) && policy.error) { note(READ_ONLY_UNREAD, "bad"); return; }
-        if (view.locked?.[field] || policy.locked(policyField)) { note("Your organization sets this.", "bad"); return; }
+        if (["access", "automaticMemory"].includes(field) && policy.error) { fail(field, value, READ_ONLY_UNREAD); return; }
+        if (view.locked?.[field] || policy.locked(policyField)) { fail(field, value, "Your organization sets this."); return; }
         if (field === "endpoint") {
           const endpoint = String(value || "").trim();
-          if (endpoint) { try { new GatewayClient({ endpoint, apiKey: "" }); } catch (error) { note(messageOf(error), "bad"); return; } }
-          await save("endpoint", endpoint, field);
+          if (endpoint) { try { new GatewayClient({ endpoint, apiKey: "" }); } catch (error) { fail(field, value, messageOf(error)); return; } }
+          await save("endpoint", endpoint, field, value);
           if (endpoint && view.keyElsewhere) note("The saved key is another gateway's, so it isn't sent to this one. Enter this gateway's key.", "bad");
-        } else if (field === "model") await save("model", String(value || "").trim(), field);
-        else if (field === "effort" && /** @type {readonly string[]} */ (EFFORT_LEVELS).includes(value)) await save("effort", value, field);
+        } else if (field === "model") await save("model", String(value || "").trim(), field, value);
+        else if (field === "effort" && /** @type {readonly string[]} */ (EFFORT_LEVELS).includes(value)) await save("effort", value, field, value);
         // Read-only mode: only ever changed here, by you (Solder never turns it on by itself).
-        else if (field === "access" && ["read", "change"].includes(value)) await save("readOnly", value === "read", field);
-        else if (field === "rules") await save("rules", String(value ?? "").trim(), field);
+        else if (field === "access" && ["read", "change"].includes(value)) await save("readOnly", value === "read", field, value);
+        else if (field === "rules") await save("rules", String(value ?? "").trim(), field, value);
         else if (field === "instructionFiles") {
-          await save("instructionFiles", String(value || "").split(/[,\n]/).map((s) => s.trim()).filter(Boolean), field);
+          await save("instructionFiles", String(value || "").split(/[,\n]/).map((s) => s.trim()).filter(Boolean), field, value);
         } else if (field === "promptCaching" && ["auto", "on", "off"].includes(value)) {
-          await save("promptCaching", value, field);
+          await save("promptCaching", value, field, value);
         } else if (field === "compactAt") {
           if (String(value ?? "").trim() === "") {
-            await save("compactAtTokens", undefined, field);
+            await save("compactAtTokens", undefined, field, value);
             return;
           }
           const n = Math.round(Number(value));
-          if (!Number.isFinite(n) || n < 30_000) { note("Compact at needs to be 30,000 tokens or more.", "bad"); return; }
-          await save("compactAtTokens", n, field);
+          if (!Number.isFinite(n) || n < 30_000) { fail(field, value, "Compact at needs to be 30,000 tokens or more."); return; }
+          await save("compactAtTokens", n, field, value);
         } else if (field === "maxRounds") {
           if (String(value ?? "").trim() === "") {
-            await save("maxRounds", undefined, field);
+            await save("maxRounds", undefined, field, value);
             return;
           }
           const n = Math.round(Number(value));
-          if (!Number.isFinite(n) || n < 0 || n > 1000) { note("Max rounds needs to be 0 (unlimited) or between 1 and 1000.", "bad"); return; }
-          await save("maxRounds", n, field);
+          if (!Number.isFinite(n) || n < 0 || n > 1000) { fail(field, value, "Max rounds needs to be 0 (unlimited) or between 1 and 1000."); return; }
+          await save("maxRounds", n, field, value);
         } else if (field === "assistMaxRounds") {
           const n = Math.round(Number(value));
-          if (!Number.isFinite(n) || n < 1 || n > 200) { note("Assist max rounds needs to be between 1 and 200.", "bad"); return; }
-          await save("assistMaxRounds", n, field);
+          if (!Number.isFinite(n) || n < 1 || n > 200) { fail(field, value, "Assist max rounds needs to be between 1 and 200."); return; }
+          await save("assistMaxRounds", n, field, value);
         } else if (field === "assistCarryTokens") {
           const n = Math.round(Number(String(value ?? "").replace(/[,_\s]/g, "")));
-          if (!Number.isFinite(n) || n < 20_000 || n > 900_000) { note("Assist carry-over needs to be between 20,000 and 900,000 tokens.", "bad"); return; }
-          await save("assistCarryTokens", n, field);
-        } else if (field === "docsSearch" && ["keyword", "hybrid"].includes(value)) await save("docsSearch", value, field);
-        else if (field === "embeddingModel") await save("embeddingModel", String(value || "").trim(), field);
+          if (!Number.isFinite(n) || n < 20_000 || n > 900_000) { fail(field, value, "Assist carry-over needs to be between 20,000 and 900,000 tokens."); return; }
+          await save("assistCarryTokens", n, field, value);
+        } else if (field === "docsSearch" && ["keyword", "hybrid"].includes(value)) await save("docsSearch", value, field, value);
+        else if (field === "embeddingModel") await save("embeddingModel", String(value || "").trim(), field, value);
         else if (field === "embeddingsCache") {
           const folder = String(value || "").trim();
-          if (folder && !path.isAbsolute(folder.replace(/^~(?=$|[\\/])/, "C:\\"))) { note("The shared embeddings folder needs a full path, such as \\\\server\\share\\solder-embeddings.", "bad"); return; }
-          await save("embeddingsCache", folder, field);
+          if (folder && !path.isAbsolute(folder.replace(/^~(?=$|[\\/])/, "C:\\"))) { fail(field, value, "The shared embeddings folder needs a full path, such as \\\\server\\share\\solder-embeddings."); return; }
+          await save("embeddingsCache", folder, field, value);
         }
         else if (field === "embedBudget") {
           const raw = String(value ?? "").replace(/[,_\s]/g, "");
           const tokens = Number(raw);
-          if (!raw || !Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { note("A whole number of tokens, from 0 to 100,000,000.", "bad"); return; }
-          if (policy.locked("embedDailyBudget")) { note("Your organization sets this.", "bad"); return; }
+          if (!raw || !Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { fail(field, value, "A whole number of tokens, from 0 to 100,000,000."); return; }
+          if (policy.locked("embedDailyBudget")) { fail(field, value, "Your organization sets this."); return; }
           this.hooks.clearEmbedRaise?.();
-          await save("embedDailyBudget", tokens, field);
+          await save("embedDailyBudget", tokens, field, value);
         }
         else if (field === "embedRate") {
           const raw = String(value ?? "").replace(/[,_\s]/g, "");
           const tokens = Number(raw);
-          if (!raw || !Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { note("A whole number of tokens a minute, from 0 (no limit) to 100,000,000.", "bad"); return; }
-          await save("embedTokensPerMinute", tokens, field);
+          if (!raw || !Number.isInteger(tokens) || tokens < 0 || tokens > 100_000_000) { fail(field, value, "A whole number of tokens a minute, from 0 (no limit) to 100,000,000."); return; }
+          await save("embedTokensPerMinute", tokens, field, value);
         }
         else if (field === "modelFilter") {
           const text = String(value || "").trim();
-          try { if (text) new RegExp(text); } catch { note("That model filter isn't a valid regular expression.", "bad"); return; }
-          await save("modelFilter", text, field);
+          try { if (text) new RegExp(text); } catch { fail(field, value, "That model filter isn't a valid regular expression."); return; }
+          await save("modelFilter", text, field, value);
         } else if (field === "toolModels") {
           const text = String(value || "").trim();
-          try { if (text) new RegExp(text); } catch { note("That Tool models pattern isn't a valid regular expression.", "bad"); return; }
-          await save("toolModels", text, field);
+          try { if (text) new RegExp(text); } catch { fail(field, value, "That Tool models pattern isn't a valid regular expression."); return; }
+          await save("toolModels", text, field, value);
         } else if (field === "assistSessionBlock") {
           const text = String(value || "").trim();
-          if (text && !/^[A-Za-z_][\w.-]{0,63}$/.test(text)) { note("The Assist session block is one name, such as session: letters, digits, _ . and -.", "bad"); return; }
-          await save("assistSessionBlock", text, field);
+          if (text && !/^[A-Za-z_][\w.-]{0,63}$/.test(text)) { fail(field, value, "The Assist session block is one name, such as session: letters, digits, _ . and -."); return; }
+          await save("assistSessionBlock", text, field, value);
         } else if (field === "storageLimit") {
           const n = Number(value);
-          if (!Number.isFinite(n) || n < 0.1) { note("The storage limit needs to be 0.1 GB or more.", "bad"); return; }
-          await save("storageLimitGB", n, field);
+          if (!Number.isFinite(n) || n < 0.1) { fail(field, value, "The storage limit needs to be 0.1 GB or more."); return; }
+          await save("storageLimitGB", n, field, value);
         } else if (field === "scratchFolder") {
           const raw = String(value || "").trim();
           if (raw && !validScratchRoot(raw)) {
-            note("Scratch folder must be a local full path (not a network share or drive root), such as C:\\Work\\scratch.", "bad");
+            fail(field, value, "Scratch folder must be a local full path (not a network share or drive root), such as C:\\Work\\scratch.");
             return;
           }
-          await save("scratchFolder", raw, field);
+          await save("scratchFolder", raw, field, value);
         } else if (field === "automaticMemory" && ["on", "off"].includes(value)) {
-          await save("automaticMemory", value === "on", field);
+          await save("automaticMemory", value === "on", field, value);
         } else if (field === "notifyWhenAway" && ["on", "off"].includes(value)) {
-          await save("notifyWhenAway", value === "on", field);
+          await save("notifyWhenAway", value === "on", field, value);
         } else if (field === "autoPreview" && ["on", "off"].includes(value)) {
-          await save("autoPreview", value === "on", field);
+          await save("autoPreview", value === "on", field, value);
         }
         return;
       }
@@ -346,7 +386,7 @@ class SettingsScreen {
         const key = String(message.key || "").trim();
         await this.key.save(key);
         await this.hooks.refreshModels();
-        Object.assign(view, await this.values(), { saved: "key" });
+        Object.assign(view, await this.values(), { saved: "key", keyDirty: false, validationFailed: false });
         note(key ? "Key saved." : "Key removed.", "ok");
         return;
       }
