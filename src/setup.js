@@ -68,6 +68,8 @@ class SetupWizard {
       endpoint: String(config.get("endpoint", "")), hasKey: !!key, models: [], model: String(config.get("model", "")),
       docs: docsFrom(config.own("docsFolders", [])), rules: String(config.get("rules", "")), skills: this.hooks.skills?.() ?? 0,
       readOnly: readOnly(),
+      maxRounds: Number(config.get("maxRounds", 0)) || 0,
+      assistMaxRounds: Number(config.get("assistMaxRounds", 60)) || 60,
     };
     this.view.step = this.view.steps[0];
     this.changed();

@@ -4039,6 +4039,12 @@ class SolderPanel {
         return;
       }
       case "dismiss": this.errors.delete(this.chat.id); this.post(); return;
+      case "dismissAway":
+        if (typeof message.id === "string" && message.id) {
+          this._removeAwayDone(message.id);
+          this.post();
+        }
+        return;
       case "resume": {
         const chat = this.chat;
         if (this.folderMissing(chat) || this.isChatBusy(chat.id)) return;

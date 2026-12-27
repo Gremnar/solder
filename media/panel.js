@@ -324,8 +324,10 @@
         const shell = SHELL_LANGS.has(lang);
         const previewable = !shell && PREVIEW_LANGS.has(lang);
         out.push(`<pre${shell ? ' class="shell"' : previewable ? ' class="previewable"' : ""}>` +
+          `<div class="code-acts">` +
           `${shell ? `<button class="paste" title="Paste into the terminal, to run it yourself (Enter runs it)">Paste in terminal</button>` : previewable ? `<button class="preview-code" data-lang="${escape(lang)}" title="Render this snippet in Solder Live Preview">Preview</button>` : ""}` +
-          `<button class="copy">Copy</button><button class="save" data-lang="${escape(fence[2])}" title="Save code block to a file">Save</button><code>${escape(body.join("\n"))}</code></pre>`);
+          `<button class="save" data-lang="${escape(fence[2])}" title="Save code block to a file">Save</button><button class="copy">Copy</button>` +
+          `</div><code>${escape(body.join("\n"))}</code></pre>`);
         continue;
       }
       const heading = /^(#{1,4})\s+(.*)$/.exec(line);
@@ -805,7 +807,7 @@
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
     const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch, canTestEmbedding: s.canTestEmbedding,
       promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
-      maxRoundsCustom: !!s.maxRoundsCustom, maxRoundsDefault: s.maxRoundsDefault,
+      maxRoundsCustom: !!s.maxRoundsCustom, maxRoundsDefault: s.maxRoundsDefault, hasScratchFolder: !!s.scratchFolder,
       locked: s.locked, orgDocs: s.orgDocs, docsLocked: s.docsLocked, orgRules: s.orgRules, policyError: s.policyError,
       skillsFolders: s.skillsFolders, orgSkills: s.orgSkills, skillsLocked: s.skillsLocked, skills: s.skills, skillForm: s.skillForm, kinds: s.kinds, instructionsHere: s.instructionsHere,
       model: s.models.some((/** @type {any} */ m) => m.id === s.model) ? "" : s.model });
@@ -977,8 +979,8 @@
         `<div class="hint">The most disk space the backups behind Review and Undo may use. Past it, the oldest go first.</div>` +
         label("Scratch folder (optional)", "scratchFolder", saved("scratchFolder")) +
         `<input class="field" id="sf-scratchFolder" data-field="scratchFolder" spellcheck="false" placeholder="${escape(s.scratchDefault || "Solder's storage folder (default)")}" value="${escape(s.scratchFolder || "")}">` +
-        (s.locked?.scratchFolder ? "" : `<div class="actions"><button data-sact="pickScratchFolder">Browse…</button>` +
-          (s.scratchFolder ? `<button data-sact="clearScratchFolder">Reset to default</button>` : "") + `</div>`) +
+        (s.locked?.scratchFolder ? "" : `<div class="actions-row"><button class="link-button" data-sact="pickScratchFolder">Browse…</button>` +
+          (s.scratchFolder ? ` <button class="link-button" data-sact="clearScratchFolder">Reset to default</button>` : "") + `</div>`) +
         `<div class="hint">Each chat gets its own subfolder here for throwaway scripts, SQL queries or notes outside git (deleted when the chat is deleted). Leave blank for the default, or pick a local folder outside AppData if AppLocker blocks scripts there.</div>`),
     };
     if (!panels[settingsTab]) settingsTab = SETTINGS_TABS[0][0];
@@ -1330,7 +1332,8 @@
           `<thead><tr><th></th><th>Tool</th><th>Assist</th></tr></thead><tbody>` +
           [["Works by", "Using Solder's tools directly", "Writing requests as text for Solder to run"],
             ["Each step", "Faster", "A few seconds more"],
-            ["A long task", "30 steps a message; older results are trimmed to save tokens", "60 steps a message; nothing is trimmed"],
+            ["A long task", (Number(s.maxRounds) > 0 ? `${Number(s.maxRounds)} steps a message` : "Unlimited steps by default") + " (configurable in Settings); caches prompt prefix when supported",
+              `${Number(s.assistMaxRounds) > 0 ? Number(s.assistMaxRounds) : 60} steps a message; nothing is trimmed`],
             ["Effort", "Low to XHigh", "None"],
             ["Your allowance", "Uses it", "Free (depends on gateway)"],
             ["Good for", "Quick, exact changes", "Long work, and when your allowance is low"]]
@@ -1358,7 +1361,7 @@
         `<li><span>Rules</span>${s.rules ? s.rules.split("\n").filter(Boolean).length + " line" + (s.rules.split("\n").filter(Boolean).length === 1 ? "" : "s") : "none"}</li>` +
         `<li><span>Skills</span>${s.skills ? s.skills + " skill" + (s.skills === 1 ? "" : "s") : "none yet"}</li>` +
         `<li><span>Changes</span>${s.readOnly ? "read-only mode" : "on"}</li></ul>` +
-        `<div class="hint">Skills are your instructions for a kind of task, such as how you write PowerShell scripts. The model reads one only when a task needs it. Make one any time in Settings → Your skills.</div>`;
+        `<div class="hint">Skills are your instructions for a kind of task, such as how you write PowerShell scripts. The model reads one only when a task needs it. Make one any time in Settings → Skills.</div>`;
     }
     const fresh = setupShown !== s.step;
     const shake = !!s.error && (fresh || s.error !== setupLast.error || setupLast.busy);
@@ -1966,7 +1969,8 @@
       (state.error.paused ? `<button class="primary" data-action="resume" title="Carry on with another ${escape(String(state.error.message.match(/\d+/)?.[0] || ""))} steps">Continue</button><button class="quiet" data-action="dismiss">Stop here</button>`
         : state.error.resumable ? `<button data-action="resume">Resume</button>` : "")
       : away ? (away.done ? (away.problem ? ICONS.pause : ICONS.check) : `<span class="spinner" aria-hidden="true"></span>`) + `<span class="msg">${escape(awayText)}</span>` +
-        `<button data-open="${escape(away.id)}">${away.done ? "Open it" : "Go back"}</button>` : "";
+        `<button data-open="${escape(away.id)}">${away.done ? "Open it" : "Go back"}</button>` +
+        (away.done ? `<button class="quiet" data-dismiss-away="${escape(away.id)}">Dismiss</button>` : "") : "";
     if (bannerClass + bannerHtml !== shownBanner) {
       shownBanner = bannerClass + bannerHtml;
       const hadFocus = banner.contains(document.activeElement);
@@ -2017,15 +2021,26 @@
     // effort (Assist models take no thinking level)
     $("effort").classList.toggle("hidden", !!state.assist);
     const level = state.effort === "medium" || state.effort === "high" || state.effort === "xhigh" ? state.effort : "low";
-    for (const button of $("effort").querySelectorAll("button")) {
-      button.classList.toggle("active", button.dataset.level === level);
+    const effortLabels = /** @type {Record<string, string>} */ ({ low: "Low", medium: "Medium", high: "High", xhigh: "XHigh" });
+    const effortBtn = /** @type {HTMLButtonElement | null} */ ($("effort-button"));
+    if (effortBtn) {
+      effortBtn.dataset.level = level;
+      effortBtn.disabled = !!locks.effort;
+      effortBtn.title = locks.effort ? "Set by your organization" : `Effort: ${effortLabels[level]}`;
+    }
+    const effortName = $("effort-name");
+    if (effortName) effortName.textContent = effortLabels[level];
+    for (const button of $("effort-menu").querySelectorAll("button")) {
+      const on = button.dataset.level === level;
+      button.classList.toggle("active", on);
       /** @type {HTMLButtonElement} */ (button).disabled = !!locks.effort;
-      button.setAttribute("aria-pressed", String(button.dataset.level === level));
+      button.setAttribute("aria-checked", String(on));
     }
     // send / stop
-    $("send").classList.toggle("hidden", state.busy && !input.value.trim() && !(state.attachments || []).length);
+    const canSend = canSendDraft();
+    $("send").classList.toggle("hidden", state.busy && !canSend);
     $("stop").classList.toggle("hidden", !state.busy);
-    $("send").classList.toggle("idle", !input.value.trim());
+    $("send").classList.toggle("idle", !canSend);
     $("send").title = state.busy ? "Send with the next step (Enter)" : "Send (Enter)";
     // footer
     const { html: footHtml, share } = footerHtml(state);
@@ -3644,9 +3659,21 @@
     announce("Pasted as an attachment");
   });
 
+  /** Whether the current draft or attachments can be sent right now (shared by send(), renderComposer() and autosize()). */
+  function canSendDraft() {
+    if (!state) return false;
+    const text = input.value.trim();
+    const atts = state.attachments || [];
+    if (!text && !atts.length) return false;
+    const note = atts.find((/** @type {any} */ a) => a.knowledge);
+    if (note && waiting.has(note.id)) return false;
+    if (note && state.busy && (!state.noteRun || (!text && atts.length === 1))) return false;
+    return true;
+  }
+
   function send() {
     const text = input.value.trim();
-    if (!state || (!text && !(state.attachments || []).length)) return;
+    if (!canSendDraft()) return;
     // "/name what" for a command we have runs it; anything else that starts with "/" goes as a message.
     const typed = /^\/(\w+)(?:\s+([\s\S]*))?$/.exec(text);
     if (typed && COMMANDS.some((c) => c.name === typed[1].toLowerCase())) {
@@ -3655,8 +3682,6 @@
       return;
     }
     const note = state.attachments?.find((/** @type {any} */ a) => a.knowledge);
-    if (note && waiting.has(note.id)) return;
-    if (note && state.busy && (!state.noteRun || (!text && state.attachments.length === 1))) return;
     const fields = { type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file };
     if (note && !state.busy) {
       if (submitting(state.chat.id)) return;
@@ -3673,8 +3698,9 @@
   function autosize() {
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + "px";
-    if (state) $("send").classList.toggle("hidden", state.busy && !input.value.trim() && !(state.attachments || []).length);
-    $("send").classList.toggle("idle", !input.value.trim());
+    const canSend = canSendDraft();
+    if (state) $("send").classList.toggle("hidden", state.busy && !canSend);
+    $("send").classList.toggle("idle", !canSend);
   }
 
   input.addEventListener("input", () => {
@@ -3716,7 +3742,7 @@
   $("btn-new").addEventListener("click", () => { vscode.postMessage({ type: "new" }); input.focus(); });
 
   /** Each menu and the button that opens it (its chevron turns while it's open). */
-  const OPENERS = { "chat-menu": "chat-title", "more-menu": "btn-more", "model-menu": "model-button", "new-menu": "btn-new-more" };
+  const OPENERS = { "chat-menu": "chat-title", "more-menu": "btn-more", "model-menu": "model-button", "effort-menu": "effort-button", "new-menu": "btn-new-more" };
   /** A menu's items, in order. @param {Element} menu */
   function menuItems(menu) { return /** @type {HTMLElement[]} */ ([...menu.querySelectorAll('[role^="menuitem"]')]); }
   /** Closes the menus; one that had focus gives it back to its button. */
@@ -3767,6 +3793,7 @@
   $("btn-more").addEventListener("click", (e) => { e.stopPropagation(); toggle("more-menu"); });
   $("btn-new-more").addEventListener("click", (e) => { e.stopPropagation(); toggle("new-menu"); });
   $("model-button").addEventListener("click", (e) => { e.stopPropagation(); toggle("model-menu"); });
+  $("effort-button").addEventListener("click", (e) => { e.stopPropagation(); toggle("effort-menu"); });
   for (const [menuId, openerId] of Object.entries(OPENERS)) {
     // the arrows open a menu from its button
     $(openerId).addEventListener("keydown", (event) => {
@@ -3799,7 +3826,7 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-memory],[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-forget-runs],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-memory],[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-dismiss-away],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-forget-runs],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
@@ -3879,6 +3906,7 @@
       vscode.postMessage({ type: "setup", action: d.setup, ...extra });
     } else if (d.pickModel) pickModel(el);
     else if (d.open) { closeMenus(); vscode.postMessage({ type: "open", id: d.open }); }
+    else if (d.dismissAway) { vscode.postMessage({ type: "dismissAway", id: d.dismissAway }); }
     else if (d.fold && d.fold.startsWith("p:")) {
       const key = d.fold.slice(2);
       menuFolds.set(key, el.getAttribute("aria-expanded") !== "true");
@@ -3887,7 +3915,7 @@
     }
     else if (d.fold === "archived") { archivedOpen = !archivedOpen; renderChatMenu(); /** @type {HTMLElement | null} */ ($("chat-menu").querySelector('[data-fold="archived"]'))?.focus(); }
     else if (d.model) { closeMenus(); vscode.postMessage({ type: "model", id: d.model }); }
-    else if (d.level) vscode.postMessage({ type: "effort", level: d.level });
+    else if (d.level) { closeMenus(); vscode.postMessage({ type: "effort", level: d.level }); }
     else if (d.chip) {
       if (d.chip === "selection") {
         offPlace = chipsOn.selection ? editor.place : "";
@@ -3934,17 +3962,17 @@
       const [file, line] = String(d.path).split(/:(\d+)$/);
       vscode.postMessage({ type: "openFile", path: file, line: line ? Number(line) : undefined });
     } else if (el.matches("pre .paste")) {
-      const code = el.parentElement?.querySelector("code")?.textContent || "";
+      const code = el.closest("pre")?.querySelector("code")?.textContent || "";
       vscode.postMessage({ type: "pasteInTerminal", text: code });
       announce("Pasted in the terminal");
     } else if (el.matches("pre .preview-code")) {
-      const code = el.parentElement?.querySelector("code")?.textContent || "";
+      const code = el.closest("pre")?.querySelector("code")?.textContent || "";
       vscode.postMessage({ type: "previewCode", text: code, lang: el.dataset.lang || "html" });
     } else if (el.matches("pre .save")) {
-      const code = el.parentElement?.querySelector("code")?.textContent || "";
+      const code = el.closest("pre")?.querySelector("code")?.textContent || "";
       vscode.postMessage({ type: "saveCode", text: code, lang: el.dataset.lang || "" });
     } else if (el.matches("pre .copy")) {
-      const code = el.parentElement?.querySelector("code")?.textContent || "";
+      const code = el.closest("pre")?.querySelector("code")?.textContent || "";
       navigator.clipboard.writeText(code).then(() => {
         announce("Copied");
         el.textContent = "Copied";

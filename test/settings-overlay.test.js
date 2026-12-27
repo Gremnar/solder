@@ -196,3 +196,23 @@ test("User-invoked editor and chat actions show chat from clean overlays, but pr
   assert.ok(panel.projectsView && panel.projectsView.skillForm, "Projects New skill form preserved");
   assert.equal(sendCalls.length, 2);
 });
+
+test("dismissAway clears the finished-chat banner without switching chats, preserves unread state, and shows subsequent completions", async () => {
+  const active = Object.assign(Engine.newChat(), { title: "Chat B" });
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    chat: active,
+    runs: new Map(),
+    errors: new Map(),
+    unreadChats: new Map([["chat-a", "done"], ["chat-d", "done"]]),
+    awayDone: [{ id: "chat-a", title: "Chat A" }, { id: "chat-d", title: "Chat D" }],
+    post() {},
+  });
+  assert.equal(panel.elsewhere()?.id, "chat-a");
+  await panel.onMessage({ type: "dismissAway", id: "chat-a" });
+  assert.equal(panel.chat, active, "stays on current chat");
+  assert.equal(panel.unreadChats.get("chat-a"), "done", "unread marker preserved for dismissed chat");
+  assert.equal(panel.elsewhere()?.id, "chat-d", "subsequent completion remains visible");
+  await panel.onMessage({ type: "dismissAway", id: "chat-d" });
+  assert.equal(panel.elsewhere(), null);
+  assert.equal(panel.unreadChats.get("chat-d"), "done");
+});

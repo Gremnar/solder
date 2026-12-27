@@ -75,7 +75,7 @@ test("a link's address keeps its underscores and stars: only its label is format
 test("a shell's code block gets Paste in terminal beside Copy; other code doesn't", () => {
   const T = "```";
   const shell = markdown(T + "powershell\nGet-ChildItem\n" + T);
-  assert.match(shell, /<pre class="shell"><button class="paste"[^>]*>Paste in terminal<\/button><button class="copy">Copy<\/button>/);
+  assert.match(shell, /<pre class="shell"><div class="code-acts"><button class="paste"[^>]*>Paste in terminal<\/button><button class="save"[^>]*>Save<\/button><button class="copy">Copy<\/button><\/div>/);
   for (const lang of ["bash", "PS1", "cmd", "console"]) assert.match(markdown(T + lang + "\nx\n" + T), /class="paste"/, lang);
   assert.doesNotMatch(markdown(T + "js\nlet a = 1;\n" + T), /class="paste"/);
   assert.doesNotMatch(markdown(T + "\nplain\n" + T), /class="paste"/, "no language: no guess");
@@ -705,9 +705,9 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
 test("Batch 3 UX: code Save button, Markdown table Copy for Excel + tableToTsv, chatRowHtml dots/snippets, and failedStepLabel", () => {
   const T = "```";
   const jsBlock = markdown(T + "js\nconst x = 1;\n" + T);
-  assert.match(jsBlock, /<button class="copy">Copy<\/button><button class="save" data-lang="js"/);
+  assert.match(jsBlock, /<div class="code-acts"><button class="save" data-lang="js"[^>]*>Save<\/button><button class="copy">Copy<\/button><\/div>/);
   const psBlock = markdown(T + "powershell\nGet-Date\n" + T);
-  assert.match(psBlock, /class="paste"[\s\S]*class="copy"[\s\S]*class="save" data-lang="powershell"/);
+  assert.match(psBlock, /class="code-acts"[\s\S]*class="paste"[\s\S]*class="save" data-lang="powershell"[\s\S]*class="copy"/);
 
   const tbl = markdown("| Name | Value |\n| --- | --- |\n| Alpha | 10 |\n| Beta | 20 |");
   assert.match(tbl, /<div class="table-wrap"><button class="table-copy"[^>]*>Copy for Excel<\/button><table>/);
@@ -1115,11 +1115,11 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
 test("live preview UX: HTML/SVG code blocks get Preview, localhost links route to Integrated Browser, composerBarHtml shows Preview errors & Open localhost", () => {
   // HTML, SVG, and Markdown fenced blocks get Preview button; JS blocks do not
   const htmlBlock = panel.markdown("```html\n<h1>Hi</h1>\n```");
-  assert.match(htmlBlock, /<pre class="previewable"><button class="preview-code" data-lang="html"/);
+  assert.match(htmlBlock, /<pre class="previewable"><div class="code-acts"><button class="preview-code" data-lang="html"/);
   const svgBlock = panel.markdown("```svg\n<svg></svg>\n```");
-  assert.match(svgBlock, /<pre class="previewable"><button class="preview-code" data-lang="svg"/);
+  assert.match(svgBlock, /<pre class="previewable"><div class="code-acts"><button class="preview-code" data-lang="svg"/);
   const mdBlock = panel.markdown("```markdown\n# Title\n```");
-  assert.match(mdBlock, /<pre class="previewable"><button class="preview-code" data-lang="markdown"/);
+  assert.match(mdBlock, /<pre class="previewable"><div class="code-acts"><button class="preview-code" data-lang="markdown"/);
   const jsBlock = panel.markdown("```js\nconsole.log(1)\n```");
   assert.doesNotMatch(jsBlock, /preview-code/);
 
@@ -1421,4 +1421,58 @@ test("run lifecycle step rendering: waiting suppresses Working spinner, running 
   assert.equal(summary({ id: "t2", steps: 1, stopped: 1 }), "1 step · stopped");
   assert.equal(summary({ id: "t3", steps: 3, changes: 1, declined: 1, notRun: 1 }), "3 steps · 1 change · 1 declined · 1 not run");
   assert.equal(summary({ id: "t4", steps: 1, failed: 1 }), "1 step · 1 failed");
+});
+
+test("UI fixes (items 18, 19, 20): Scratch controls update in place, finished banner dismisses, onboarding limits/labels and attachment-only Send", () => {
+  const { elements, onMessage, baseState, posted, clickDocument } = panelSession();
+  const transcript = elements.get("transcript");
+  // Stub querySelector(".settings") so live Settings updates hit the incremental path unless shape changes.
+  transcript.querySelector = (/** @type {string} */ sel) => sel === ".settings" && transcript.innerHTML.includes('class="setup settings') ? {} : null;
+
+  const baseSettings = (/** @type {any} */ more = {}) => ({
+    tab: "advanced", tabSeq: 1, endpoint: "https://example.invalid/v1", hasKey: true, models: [], model: "model-a",
+    docs: [], orgDocs: [], kinds: [], skills: [], skillsFolders: [], orgSkills: [], skillsHome: "skills",
+    scratchDefault: "C:\\default\\scratch", scratchFolder: "", instructionFiles: "AGENTS.md", rules: "", orgRules: "",
+    modelFilter: "", toolModels: "", embeddingModel: "", embeddingsCache: "", effort: "low", promptCaching: "auto",
+    compactAt: 100000, maxRounds: 0, assistMaxRounds: 60, assistCarryTokens: 200000, assistSessionBlock: "",
+    storageLimit: 5, embedBudget: 250000, embedRate: 250000, docsSearch: "keyword", notifyWhenAway: "on",
+    autoPreview: "on", version: "0.12.4", access: "read", locked: {}, ...more,
+  });
+
+  // Item 18: Scratch folder uses actions-row + link-button and toggles Reset to default live without leaving Advanced.
+  onMessage({ data: baseState({ settings: baseSettings({ scratchFolder: "" }) }) });
+  assert.match(transcript.innerHTML, /<div class="actions-row"><button class="link-button" data-sact="pickScratchFolder">Browse…<\/button><\/div>/);
+  assert.doesNotMatch(transcript.innerHTML, /clearScratchFolder/);
+  onMessage({ data: baseState({ settings: baseSettings({ scratchFolder: "C:\\Work\\scratch" }) }) });
+  assert.match(transcript.innerHTML, /<button class="link-button" data-sact="clearScratchFolder">Reset to default<\/button>/);
+  onMessage({ data: baseState({ settings: baseSettings({ scratchFolder: "" }) }) });
+  assert.doesNotMatch(transcript.innerHTML, /clearScratchFolder/);
+
+  // Item 20a: Guided setup shows configured limits (unlimited default + custom) and "Settings → Skills".
+  const setupModels = [{ id: "m-tool", name: "Tool M", assist: false }, { id: "m-assist", name: "Assist M", assist: true }];
+  onMessage({ data: baseState({ setup: { step: "model", steps: ["endpoint", "key", "model", "done"], models: setupModels, model: "m-tool", docs: [], rules: "", maxRounds: 0, assistMaxRounds: 60 } }) });
+  assert.match(transcript.innerHTML, /Unlimited steps by default/);
+  assert.doesNotMatch(transcript.innerHTML, /30 steps a message/);
+  onMessage({ data: baseState({ setup: { step: "model", steps: ["endpoint", "key", "model", "done"], models: setupModels, model: "m-tool", docs: [], rules: "", maxRounds: 25, assistMaxRounds: 45 } }) });
+  assert.match(transcript.innerHTML, /25 steps a message/);
+  assert.match(transcript.innerHTML, /45 steps a message/);
+  onMessage({ data: baseState({ setup: { step: "done", steps: ["endpoint", "key", "model", "done"], endpoint: "https://example.invalid/v1", hasKey: true, models: setupModels, model: "m-tool", docs: [], rules: "", skills: 0, readOnly: true } }) });
+  assert.match(transcript.innerHTML, /Settings → Skills\./);
+  assert.doesNotMatch(transcript.innerHTML, /Your skills/);
+
+  // Item 20b: Attachment-only Send state removes .idle when an attachment exists and restores .idle when removed.
+  elements.get("input").value = "";
+  onMessage({ data: baseState({ attachments: [] }) });
+  assert.equal(elements.get("send").classList.contains("idle"), true, "empty draft with no attachments is idle");
+  onMessage({ data: baseState({ attachments: [{ id: "a1", label: "Pasted", kind: "paste" }] }) });
+  assert.equal(elements.get("send").classList.contains("idle"), false, "attachment-only draft enables Send");
+  onMessage({ data: baseState({ attachments: [] }) });
+  assert.equal(elements.get("send").classList.contains("idle"), true, "removing last attachment restores idle");
+
+  // Item 19: Finished background-chat banner renders Dismiss and posts dismissAway without switching chats.
+  onMessage({ data: baseState({ elsewhere: { id: "bg-1", title: "Background Job", done: true, problem: "", count: 1 } }) });
+  assert.match(elements.get("banner").innerHTML, /data-open="bg-1">Open it<\/button><button class="quiet" data-dismiss-away="bg-1">Dismiss<\/button>/);
+  posted.length = 0;
+  clickDocument({ target: { closest: (/** @type {string} */ sel) => sel.includes("data-dismiss-away") ? { dataset: { dismissAway: "bg-1" }, hasAttribute: () => false, matches: () => false } : null } });
+  assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{ type: "dismissAway", id: "bg-1" }]);
 });
