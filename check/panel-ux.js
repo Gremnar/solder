@@ -132,6 +132,7 @@ function webviewProbeScript(cssText) {
       if (cmd === "ping") {
         reply({ ok: true });
       } else if (cmd === "state") {
+        if (m.paint) await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
         const chips = [...document.querySelectorAll("#chips .chip")].map(c => ({
           chip: c.dataset.chip || "",
           text: (c.textContent || "").trim(),
@@ -160,6 +161,7 @@ function webviewProbeScript(cssText) {
           settingsNotice: (document.getElementById("settings-notice")?.textContent || "").trim(),
           settingsNoticeKind: document.getElementById("settings-notice")?.className || "",
           scratchValue: document.getElementById("sf-scratchFolder")?.value ?? null,
+          rounds: document.getElementById("sf-maxRounds")?.value ?? null,
           chips, queued, users,
           bannerHidden: banner.classList.contains("hidden"),
           bannerText: (banner.querySelector(".msg")?.textContent || "").trim(),
@@ -184,6 +186,7 @@ function webviewProbeScript(cssText) {
         field.dispatchEvent(new Event("change", { bubbles: true }));
         if (cmd === "setFieldAndEnter") field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
         else { field.blur(); document.getElementById("btn-done").click(); }
+        if (m.tab) document.getElementById("stab-" + m.tab).click();
         reply({ ok: true });
       } else if (cmd === "scratchInfo") {
         const browse = transcript.querySelector('[data-sact="pickScratchFolder"]');
@@ -626,7 +629,7 @@ async function main() {
 
       // An error already shown after Enter survives a form rebuild on its own tab. One deliberate Done leaves.
       await probe("setFieldAndEnter", { selector: "#sf-scratchFolder", value: "relative/bad" });
-      await until(async () => (await probe("state")).settingsNotice.includes("local full path"), 3000, 40);
+      await until(async () => (await probe("state", { paint: true })).settingsNotice.includes("local full path"), 3000, 40);
       await probe("click", { selector: "#stab-connection" });
       const otherTab = await probe("state");
       await probe("click", { selector: "#stab-advanced" });
@@ -638,6 +641,18 @@ async function main() {
         && !(await probe("state")).inSettings && !own.workspace.getConfiguration("solder").get("scratchFolder"));
       await panel.settingsScreen.open("advanced");
       await until(async () => (await probe("state")).scratchValue === "", 3000, 40);
+
+      // Switch tabs before the host can reply. Receiving the error on Connection must not count as showing it.
+      await probe("setFieldAndEnter", { selector: "#sf-maxRounds", value: "-1", tab: "connection" });
+      await until(() => !!panel.settingsScreen.view?.rejected.maxRounds, 3000, 40);
+      const hidden = await probe("state", { paint: true });
+      await probe("click", { selector: "#btn-done" });
+      await until(async () => (await probe("state")).rounds === "-1", 3000, 40);
+      const revealed = await probe("state", { paint: true });
+      check("Item 10: Done reveals a previously hidden rejection on its own tab",
+        hidden.rounds === null && !hidden.settingsNotice && revealed.rounds === "-1" && revealed.settingsNotice.includes("Max rounds"));
+      await probe("setFieldAndEnter", { selector: "#sf-maxRounds", value: "0" });
+      await until(async () => !(await probe("state")).settingsNotice, 3000, 40);
 
       // Valid scratch value + immediate Done -> saves and closes Settings cleanly.
       await probe("setFieldAndDone", { selector: "#sf-scratchFolder", value: validScratch });

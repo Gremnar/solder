@@ -43,6 +43,7 @@ class SettingsScreen {
     /** Active Settings tab reported by the webview so the 1.5 s Docs poll only refreshes while Docs is shown. */
     this._activeTab = "connection";
     this._tabSeq = 0;
+    this._validationSeq = 0;
     /** @type {AbortController | null} */
     this._checkController = null;
     /** Serializes field-save mutations so an immediate Done/close waits for pending validation. */
@@ -65,7 +66,7 @@ class SettingsScreen {
     const values = await this.values({ opening: true });
     if (seq !== this._seq) return;
     this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "",
-      rejected: {}, validationSeq: 0, keyDirty: false, ...values, ...extra };
+      rejected: {}, keyDirty: false, ...values, ...extra };
     // Poll ONLY in-memory Docs indexing/embedding progress while Docs is visible; Skills refreshes on open, tab switch,
     // explicit actions, .md save, and window focus instead of polling network shares every 1.5 s.
     clearInterval(this.timer);
@@ -271,18 +272,16 @@ class SettingsScreen {
       return task.finally(() => { if (this._pendingSave === task) this._pendingSave = undefined; });
     }
     if (action === "close") {
-      // Blur and Done can arrive as two separate messages. Only keep the form open
-      // for a rejection the user hadn't seen when they chose Done.
-      const seen = message.validationSeq ?? (this._pendingSave ? -1 : view.validationSeq);
+      // An earlier failure can still be hidden behind a different tab or a later notice.
+      const seen = new Set(message.seenRejections);
       return this.waitForPendingSaves().then(() => {
         if (this.view !== view) return;
-        const unseen = Object.values(view.rejected).find(error => error.seq > seen);
+        const unseen = Object.entries(view.rejected).find(([, error]) => !seen.has(error.seq));
         if (unseen) {
-          if (unseen.tab !== this._activeTab) {
-            this._activeTab = view.tab = unseen.tab;
-            view.tabSeq = ++this._tabSeq;
-            this.changed();
-          }
+          view.reveal = unseen[0];
+          this._activeTab = view.tab = unseen[1].tab;
+          view.tabSeq = ++this._tabSeq;
+          this.changed();
           return;
         }
         this.close();
@@ -300,7 +299,8 @@ class SettingsScreen {
       if (!current()) return;
       view.saved = "";
       const notice = text + " Correct it or choose Done to discard unsaved changes.";
-      view.rejected[field] = { tab, value: String(value ?? ""), notice, seq: ++view.validationSeq };
+      view.reveal = "";
+      view.rejected[field] = { tab, value: String(value ?? ""), notice, seq: ++this._validationSeq };
       this.notice(notice, "bad", tab);
     };
     const changed = () => { if (current()) this.changed(); };

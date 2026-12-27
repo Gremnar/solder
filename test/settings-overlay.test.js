@@ -80,7 +80,7 @@ test("Settings waits for pending validation on Done: invalid value stays visible
   assert.equal(cfgValues.get("scratchFolder"), undefined);
 
   // A deliberate second Done click closes Settings so the user is never trapped.
-  await screen.handle({ action: "close" });
+  await screen.handle({ action: "close", seenRejections: [screen.view.rejected.scratchFolder.seq] });
   assert.equal(screen.view, null);
 
   // Enter already showed the error. Refreshing another tab or saving effort must not erase it.
@@ -89,7 +89,7 @@ test("Settings waits for pending validation on Done: invalid value stays visible
   await screen.handle({ action: "tab", tab: "connection" });
   await screen.handle({ action: "set", field: "effort", value: "high" });
   assert.equal(screen.view.rejected.scratchFolder.value, "relative/bad");
-  await screen.handle({ action: "close", validationSeq: screen.view.validationSeq });
+  await screen.handle({ action: "close", seenRejections: [screen.view.rejected.scratchFolder.seq] });
   assert.equal(screen.view, null);
 
   // An actual save rejection arriving after Done keeps the input available for correction.
@@ -97,7 +97,7 @@ test("Settings waits for pending validation on Done: invalid value stays visible
   const blocked = Promise.withResolvers();
   updateGate = async () => { await blocked.promise; throw new Error("Save failed"); };
   const failed = screen.handle({ action: "set", field: "maxRounds", value: "5" });
-  const done = screen.handle({ action: "close", validationSeq: 0 });
+  const done = screen.handle({ action: "close", seenRejections: [] });
   blocked.resolve();
   await Promise.all([failed, done]);
   assert.equal(screen.view.rejected.maxRounds.value, "5");
@@ -106,6 +106,25 @@ test("Settings waits for pending validation on Done: invalid value stays visible
   await screen.handle({ action: "set", field: "maxRounds", value: "6" });
   assert.deepEqual(screen.view.rejected, {});
   screen.close();
+
+  // A later, visible error does not acknowledge a failed save on a different tab.
+  await screen.open("advanced");
+  const pending = Promise.withResolvers();
+  updateGate = async () => { await pending.promise; throw new Error("Write failed"); };
+  const write = screen.handle({ action: "set", field: "maxRounds", value: "5" });
+  await screen.handle({ action: "tab", tab: "connection" });
+  pending.resolve();
+  await write;
+  updateGate = null;
+  await screen.handle({ action: "set", field: "endpoint", value: "invalid" });
+  const { endpoint, maxRounds } = screen.view.rejected;
+  await screen.handle({ action: "close", seenRejections: [endpoint.seq] });
+  assert.equal(screen.view.tab, "advanced");
+  assert.equal(screen.view.reveal, "maxRounds");
+  assert.equal(maxRounds.value, "5");
+  assert.equal(cfgValues.get("maxRounds"), 6);
+  await screen.handle({ action: "close", seenRejections: [endpoint.seq, maxRounds.seq] });
+  assert.equal(screen.view, null);
 
   // Valid scratch folder with an async save followed immediately by Done waits for save, then closes cleanly.
   await screen.open("advanced");

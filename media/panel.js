@@ -621,7 +621,7 @@
     if (!state.settings || state.setup) clearMemoryPage();
     renderReadOnly();
     // The setup and settings screens draw into the transcript's place: the chat is redrawn whole afterwards.
-    if (!state.settings) pendingKey = null;
+    if (!state.settings) { pendingKey = null; seenRejections.clear(); }
     if (state.setup) { shownParts = []; transcriptCache = ""; awayFromChat = true; renderSetup(); updateToBottom(); return; }
     if (state.settings) { shownParts = []; transcriptCache = ""; awayFromChat = true; shownProjects = ""; shownProjectsShape = ""; renderSettings(); updateToBottom(); return; }
     if (projects) { shownParts = []; transcriptCache = ""; awayFromChat = true; settingsShape = ""; settingsTabShown = ""; renderProjects(); updateToBottom(); return; }
@@ -797,9 +797,16 @@
   let skillFormShown = false;
   // An unsaved key stays only in the password input, including while another tab is shown.
   let pendingKey = /** @type {HTMLInputElement | null} */ (null);
-  // Pointer-down precedes blur validation. A slower click may arrive after the error has already rendered.
-  let doneValidationSeq = 0;
-  $("btn-done").addEventListener("pointerdown", () => { doneValidationSeq = state?.settings?.validationSeq || 0; });
+  const seenRejections = new Set();
+  // Take the snapshot before blur can trigger another save. Keyboard activation has no pointer-down.
+  let beforeBlur = /** @type {number[]} */ ([]);
+  for (const id of ["btn-done", "chat-title"]) $(id).addEventListener("pointerdown", () => { beforeBlur = [...seenRejections]; });
+
+  /** @param {MouseEvent} event */
+  function closeSettings(event) {
+    focusInput = true;
+    vscode.postMessage({ type: "settingsScreen", action: "close", seenRejections: event.detail ? beforeBlur : [...seenRejections] });
+  }
 
   /** @param {HTMLInputElement} el @param {boolean} [rebuilt] */
   function syncSetting(el, rebuilt = false) {
@@ -812,15 +819,30 @@
 
   function renderSettings() {
     const s = state.settings;
+    const reveal = s.reveal && s.tabSeq !== settingsTabSeq;
     // Opened at a particular tab (/settings skills): apply on open or when host bumps tabSeq for an explicit open(tab).
     if (s.tab && SETTINGS_TABS.some(([id]) => id === s.tab) && (!settingsShape || (s.tabSeq && s.tabSeq !== settingsTabSeq))) {
       settingsTab = s.tab;
       if (s.tabSeq) settingsTabSeq = s.tabSeq;
     }
-    const rejected = Object.values(s.rejected || {}).filter(error => error.tab === settingsTab)
-      .sort((a, b) => b.seq - a.seq)[0];
+    const requested = s.rejected?.[s.reveal];
+    const rejected = requested?.tab === settingsTab ? requested : Object.values(s.rejected || {})
+      .filter(error => error.tab === settingsTab).sort((a, b) => b.seq - a.seq)[0];
     const noticeText = rejected?.notice || (!s.noticeTab || s.noticeTab === settingsTab ? s.notice : "") || "";
     const noticeKind = rejected ? "bad" : noticeText ? s.noticeKind : "";
+    function showRejection() {
+      const notice = $("settings-notice");
+      if (!rejected || !notice) return;
+      if (reveal) document.getElementById("sf-" + s.reveal)?.focus({ preventScroll: true });
+      if (!reveal && notice.dataset.rejection === String(rejected.seq)) return;
+      notice.dataset.rejection = String(rejected.seq);
+      transcript.scrollTop = 0;
+      // A tab switch or another failure can remove this notice before the browser paints it.
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (notice.isConnected && notice.dataset.rejection === String(rejected.seq) && notice.textContent === rejected.notice
+            && !document.hidden && notice.offsetHeight) seenRejections.add(rejected.seq);
+      }));
+    }
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
     const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch, canTestEmbedding: s.canTestEmbedding,
       promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
@@ -877,6 +899,7 @@
       const check = /** @type {HTMLButtonElement | null} */ (transcript.querySelector('[data-sact="check"]'));
       syncMemoryPage();
       if (check) { check.disabled = !!s.checking; check.innerHTML = (s.checking ? `<span class="spinner"></span>` : "") + (s.checking ? "Checking…" : "Check connection"); }
+      showRejection();
       return;
     }
     const fresh = !settingsShape;
@@ -1050,6 +1073,7 @@
     // The New skill form, as it opens: the cursor goes to its name.
     if (s.skillForm && !skillFormShown) /** @type {HTMLElement | null} */ (document.getElementById("sf-skillName"))?.focus();
     skillFormShown = !!s.skillForm;
+    showRejection();
   }
 
   /** Settings' New skill form: what's typed goes to the extension, which makes the skill (or says what's wrong). */
@@ -3812,7 +3836,7 @@
   $("chat-title").addEventListener("click", (e) => {
     e.stopPropagation();
     // In Settings the title is "Settings": clicking it closes them (as Done does). In the guided setup it does nothing.
-    if (state?.settings && !state.setup) { focusInput = true; vscode.postMessage({ type: "settingsScreen", action: "close", validationSeq: state.settings.validationSeq }); return; }
+    if (state?.settings && !state.setup) { closeSettings(e); return; }
     if (state?.setup) return;
     // In Projects it goes back: from a project's page to the list, from the list to the chat.
     if (state?.projects) {
@@ -3912,12 +3936,8 @@
     else if (d.starter) { stickToBottom = true; vscode.postMessage({ type: "starter", id: d.starter }); }
     else if (d.sact) {
       if (el.hasAttribute("disabled")) return;
-      if (d.sact === "close") focusInput = true;
-      if (d.sact === "close" && state.projects && !state.settings) { vscode.postMessage({ type: "projectsClose" }); return; }
-      if (d.sact === "close") {
-        vscode.postMessage({ type: "settingsScreen", action: "close", validationSeq: event.detail ? doneValidationSeq : state.settings.validationSeq });
-        return;
-      }
+      if (d.sact === "close" && state.projects && !state.settings) { focusInput = true; vscode.postMessage({ type: "projectsClose" }); return; }
+      if (d.sact === "close") { closeSettings(event); return; }
       if (d.sact === "key") {
         const key = /** @type {HTMLInputElement | null} */ (document.getElementById("settings-key"))?.value ?? "";
         if (key.trim()) { pendingKey = null; vscode.postMessage({ type: "settingsScreen", action: "key", key }); }
