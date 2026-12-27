@@ -19,7 +19,7 @@ class SettingsScreen {
    * @param {import("./key.js").SavedKey} key your key, kept with the gateway it's for
    * @param {{models: () => {id: string, name: string}[], docs: () => any, refreshDocs: () => void, startEmbedding: () => void, stopEmbedding: () => void, raiseEmbedBudget: () => void,
    *          instructions: () => ({folder: string, name: string, found: string[]} | Promise<{folder: string, name: string, found: string[]}>), openInstructions: () => Promise<string>, refreshModels: () => Promise<void>,
-   *          skills: () => (import("./skills.js").Skill[] | Promise<import("./skills.js").Skill[]>), skillsHome: () => string, newSkill: () => Promise<string>, interviewSkill: () => Promise<void>,
+   *          skills: () => (import("./skills.js").Skill[] | Promise<import("./skills.js").Skill[]>), skillsHome: () => (string | Promise<string>), newSkill: () => Promise<string>, interviewSkill: () => Promise<void>,
    *          createSkill: (name: string, when: string) => Promise<{file: string} | {problem: string}>,
    *          deleteSkill: (name: string) => Promise<boolean>, orgSkillsFolders: () => (string[] | Promise<string[]>), policyChanged?: () => void,
    *          testEmbedding: (model: string) => Promise<{dims: number, tokens: number}>, visible?: () => boolean,
@@ -98,10 +98,10 @@ class SettingsScreen {
     const view = this.view;
     if (!view) return;
     const seq = ++this._skillsSeq;
-    const skills = await this.skills();
+    const [skills, skillsHome] = await Promise.all([this.skills(), this.hooks.skillsHome()]);
     if (this.view !== view || seq !== this._skillsSeq) return;
-    if (JSON.stringify(skills) !== JSON.stringify(view.skills)) {
-      view.skills = skills;
+    if (skillsHome !== view.skillsHome || JSON.stringify(skills) !== JSON.stringify(view.skills)) {
+      Object.assign(view, { skills, skillsHome });
       this.changed();
     }
   }
@@ -158,11 +158,12 @@ class SettingsScreen {
     // Never copy a reused or superseded share snapshot over a newer tab refresh.
     const instructionsSeq = opts.instructionsHere === undefined ? ++this._instructionsSeq : -1;
     const skillsSeq = opts.skills === undefined ? ++this._skillsSeq : -1;
-    const [savedKey, keyElsewhere, instructionsHere, skills] = await Promise.all([
+    const [savedKey, keyElsewhere, instructionsHere, skills, skillsHome] = await Promise.all([
       this.key.get(),
       this.key.elsewhere(),
       opts.instructionsHere !== undefined ? opts.instructionsHere : Promise.resolve(this.hooks.instructions()),
       opts.skills !== undefined ? opts.skills : this.skills(),
+      opts.skills !== undefined ? undefined : this.hooks.skillsHome(),
     ]);
     return {
       endpoint: String(config.get("endpoint", "")),
@@ -218,8 +219,8 @@ class SettingsScreen {
       orgDocs: policy.orgDocs(), docsLocked: policy.locked("docsFolders"), orgRules: policy.orgRules, policyError: policy.error,
       version: String(this.context.extension?.packageJSON?.version ?? ""),
       skillsFolders: (config.own("skillsFolders", []) || []).map((/** @type {any} */ item) => String(typeof item === "string" ? item : item?.path ?? "")).filter(Boolean),
-      orgSkills: policy.orgSkills(), skillsLocked: policy.locked("skillsFolders"), ...(opts.opening || skillsSeq === this._skillsSeq ? { skills } : {}), skillsOffered: MAX_SKILLS,
-      skillsHome: this.hooks.skillsHome(),
+      orgSkills: policy.orgSkills(), skillsLocked: policy.locked("skillsFolders"), skillsOffered: MAX_SKILLS,
+      ...(opts.opening || skillsSeq === this._skillsSeq ? { skills, skillsHome } : {}),
     };
   }
 

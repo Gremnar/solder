@@ -63,6 +63,7 @@ function makePanel(root) {
     settingsScreen: { view: null },
     projectsView: null,
     tools: {
+      skillPaths: require("../src/tools.js").WorkspaceTools.prototype.skillPaths,
       root: () => root,
       roots: () => [root],
       rootOf: (/** @type {string} */ full) => full.toLowerCase().startsWith(root.toLowerCase()) ? root : "",
@@ -326,6 +327,7 @@ test("instructionsStatusAsync and listSkillsAsync match sync semantics off the U
   // SettingsScreen: no 1.5s Skills polling, no share rescan on unrelated field save, and stale async refresh discarded on close.
   let instrCalls = 0;
   let skillCalls = 0;
+  let homeCalls = 0;
   let skillGate = /** @type {ReturnType<typeof Promise.withResolvers<any[]>> | null} */ (null);
   const screen = new SettingsScreen(
     /** @type {any} */ ({ globalStorageUri: { fsPath: path.join(root, "storage") }, extension: { packageJSON: { version: "0.12.4" } } }),
@@ -340,7 +342,7 @@ test("instructionsStatusAsync and listSkillsAsync match sync semantics off the U
         if (skillGate) return skillGate.promise;
         return asyncSkills;
       },
-      skillsHome: () => userSkills, newSkill: async () => "", interviewSkill: async () => {},
+      skillsHome: async () => { homeCalls++; return userSkills; }, newSkill: async () => "", interviewSkill: async () => {},
       createSkill: async () => ({ file: "" }), deleteSkill: async () => false,
       orgSkillsFolders: async () => [orgSkills],
       testEmbedding: async () => ({ dims: 1, tokens: 1 }), visible: () => true,
@@ -357,6 +359,8 @@ test("instructionsStatusAsync and listSkillsAsync match sync semantics off the U
   await screen.handle({ action: "set", field: "effort", value: "medium" });
   assert.equal(instrCalls, 1, "unrelated field save reuses instructionsHere");
   assert.equal(skillCalls, 1, "unrelated field save reuses skills");
+  assert.equal(homeCalls, 1, "unrelated field save reuses the skills home");
+  assert.equal(screen.view.skillsHome, userSkills);
 
   // Switching to Skills refreshes once; waiting >1.7s does NOT poll skills again.
   await screen.handle({ action: "tab", tab: "skills" });

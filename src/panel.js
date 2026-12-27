@@ -580,8 +580,8 @@ class SolderPanel {
         .then((pick) => { if (pick) { this.projectsView = null; this.settingsScreen.open("docs"); } });
     };
     this.settingsScreen = new SettingsScreen(context, this.savedKey, { models: () => this.models, docs: () => this.tools.docsState(),
-      skills: () => this.skillsAsync(), skillsHome: () => this.skillsFolder() || DEFAULT_SKILLS(), newSkill: () => this.newSkill(), interviewSkill: () => this.interviewSkill(), createSkill: (/** @type {string} */ name, /** @type {string} */ when) => this.createSkill(name, when),
-      deleteSkill: (/** @type {string} */ name) => this.deleteSkill(name), orgSkillsFolders: () => skillsFoldersAsync(policy.orgSkills()),
+      skills: () => this.skillsAsync(), skillsHome: () => this.skillsHomeAsync(), newSkill: () => this.newSkill(), interviewSkill: () => this.interviewSkill(), createSkill: (/** @type {string} */ name, /** @type {string} */ when) => this.createSkill(name, when),
+      deleteSkill: (/** @type {string} */ name) => this.deleteSkill(name), orgSkillsFolders: () => this.tools.skillPaths(policy.orgSkills()),
       policyChanged: () => { this.policyChanged(); },
       testEmbedding: async (/** @type {string} */ model) => {
         const text = "A test passage from Solder's settings.";
@@ -2453,9 +2453,10 @@ class SolderPanel {
    * @param {string} [project] the folder of the project the chat is in ("" for none)
    * @param {import("./skills.js").Skill[]} [list] the skills (the ones the tools would offer now, otherwise)
    * @param {Record<string, boolean>} [switches] from this prompt's project metadata
+   * @param {string[]} [orgFolders] configured paths when drawing an already loaded page
    */
-  skillSwitches(project = "", list = this.tools.skills(), switches) {
-    const org = this.tools.skillsFolders(policy.orgSkills()).map((folder) => folder.toLowerCase());
+  skillSwitches(project = "", list = this.tools.skills(), switches, orgFolders = this.tools.skillsFolders(policy.orgSkills())) {
+    const org = orgFolders.map((folder) => folder.toLowerCase());
     const off = offNames(solderSettings().get("skillsOff", []));
     const own = project && this.projects.has(project) ? switches ?? projectSwitches(project) : {};
     return list.map((skill) => {
@@ -2654,10 +2655,11 @@ class SolderPanel {
         skills: project.skills.map((skill) => ({ name: skill.name, when: skill.when, text: skill.text, cut: skill.cut, on: true, everywhere: true, problem: skill.problem || "" })),
         switched: Object.keys(project.switches).length };
     } else if (project) {
-      const yours = this.skillSwitches(project.path, project.yours, project.switches);
+      const org = this.tools.skillPaths(policy.orgSkills());
+      const yours = this.skillSwitches(project.path, project.yours, project.switches, org);
       page = { path: project.path, name: project.name, here: !!this.tools.rootOf(project.path), ruleName: names[0] || "AGENTS.md",
         rules: project.rules, skillsLocked: policy.locked("skillsFolders"),
-        skills: this.skillSwitches(project.path, project.skills, project.switches).map(({ skill, on, everywhere }) => ({ name: skill.name, when: skill.when, text: skill.text, cut: skill.cut, on, everywhere,
+        skills: this.skillSwitches(project.path, project.skills, project.switches, org).map(({ skill, on, everywhere }) => ({ name: skill.name, when: skill.when, text: skill.text, cut: skill.cut, on, everywhere,
           problem: skill.problem || (yours.some((item) => item.skill.name.toLowerCase() === skill.name.toLowerCase()) ? "You have a skill of your own with this name, and that one is used." : "") })),
         // Your own skills and your organization's: each can be on or off in this project alone.
         yours: yours.map(({ skill, on, everywhere, org }) => ({ name: skill.name, when: skill.when, problem: skill.problem, on, everywhere, org })),
@@ -3422,10 +3424,16 @@ class SolderPanel {
     return { file };
   }
 
+  /** Display only. Creating a skill still checks the user's current folder at the time of the action. */
+  async skillsHomeAsync() {
+    if (policy.locked("skillsFolders")) return DEFAULT_SKILLS();
+    return (await skillsFoldersAsync(this.ownSkillsFolders()))[0] || DEFAULT_SKILLS();
+  }
+
   /** Skills for Settings (user + organization folders only), read off the UI thread. */
   async skillsAsync() {
-    const folders = await skillsFoldersAsync(solderSettings().get("skillsFolders", []) || []);
-    return listSkillsAsync(folders);
+    // As in tools.skills(), listing each folder already checks that it exists and is readable.
+    return listSkillsAsync(this.tools.skillPaths(solderSettings().get("skillsFolders", [])));
   }
 
   /** Delete one of the user's own skills (to the recycle bin), after asking. @param {string} name */
