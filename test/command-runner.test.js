@@ -668,13 +668,14 @@ test("#12: Windows PowerShell 5.1 captures stdout and stderr without 2>&1 and ne
   const ps51 = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   if (!fs.existsSync(ps51)) return;
   const { root } = fixture(t, {
+    "pwsh.exe": "synthetic PATH entry",
     "emit.cjs": 'console.log("out-line"); console.error("err-line"); process.exit(Number(process.argv[2] || 0));\n',
     "stream.cjs": 'console.log("hit"); setTimeout(() => { console.error("late-stderr"); process.exit(0); }, 150);\n',
   });
   const runPs51 = async (/** @type {string} */ command) => {
-    const plan = commandPlan({ cwd: root, binding: "ps51", env: { ...process.env, PATH: path.dirname(ps51) } }, { command });
+    const plan = commandPlan({ cwd: root, binding: "ps51", env: { ...process.env, PATH: root } }, { command });
     assert.ok(plan);
-    assert.equal(path.basename(plan.program).toLowerCase(), "powershell.exe");
+    assert.equal(plan.program, ps51);
     return executeCommand(plan, new AbortController().signal, 15_000);
   };
   // Native stderr + exit 0 without 2>&1: reliable exit 0 and captures both stdout and stderr.

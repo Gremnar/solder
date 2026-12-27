@@ -1,8 +1,8 @@
 // @ts-check
 "use strict";
 /**
- * General workspace command runner. Runs an approved command via PowerShell on Windows (preferring pwsh.exe
- * when available, else powershell.exe) or /bin/sh elsewhere, preserving the user's real environment.
+ * General workspace command runner. Runs an approved command via Windows PowerShell 5.1
+ * on Windows or /bin/sh elsewhere, preserving the user's real environment.
  * Approvals are UX checkpoints for user control, not an adversarial sandbox.
  */
 const fs = require("node:fs");
@@ -349,24 +349,13 @@ function trustedProgram(name, folders, env = process.env) {
 }
 
 /**
- * Find the shell executable for `run`. On Windows, prefer `pwsh.exe` on PATH, falling back to `powershell.exe`.
+ * Find the shell executable for `run`. Use the system Windows PowerShell 5.1 regardless of PATH.
  * @param {NodeJS.ProcessEnv} env
  */
 function findShell(env = process.env) {
   if (!win) return "/bin/sh";
-  const pathDirs = String(readEnv(env, "PATH") ?? "").split(path.delimiter).map(d => d.trim()).filter(Boolean);
-  for (const exe of ["pwsh.exe", "powershell.exe"]) {
-    for (const dir of pathDirs) {
-      const candidate = path.join(dir, exe);
-      try { if (fs.statSync(candidate).isFile()) return candidate; } catch { /* Missing. */ }
-    }
-    if (exe === "powershell.exe") {
-      const sysRoot = readEnv(env, "SystemRoot") || "C:\\Windows";
-      const fallback = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-      try { if (fs.statSync(fallback).isFile()) return fallback; } catch { /* Missing. */ }
-    }
-  }
-  return "powershell.exe";
+  const sysRoot = readEnv(env, "SystemRoot") || "C:\\Windows";
+  return path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 }
 
 /**
