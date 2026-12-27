@@ -65,7 +65,7 @@ class SettingsScreen {
     const values = await this.values({ opening: true });
     if (seq !== this._seq) return;
     this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "",
-      invalidField: "", invalidValue: "", validationFailed: false, keyDirty: false, ...values, ...extra };
+      rejected: {}, validationSeq: 0, keyDirty: false, ...values, ...extra };
     // Poll ONLY in-memory Docs indexing/embedding progress while Docs is visible; Skills refreshes on open, tab switch,
     // explicit actions, .md save, and window focus instead of polling network shares every 1.5 s.
     clearInterval(this.timer);
@@ -245,9 +245,10 @@ class SettingsScreen {
     });
   }
 
-  /** @param {string} text @param {"ok" | "bad" | ""} [kind] */
-  notice(text, kind = "") {
+  /** @param {string} text @param {"ok" | "bad" | ""} [kind] @param {string} [tab] */
+  notice(text, kind = "", tab = "") {
     if (!this.view) return;
+    this.view.noticeTab = tab;
     this.view.notice = text;
     this.view.noticeKind = kind;
     this.changed();
@@ -262,36 +263,45 @@ class SettingsScreen {
     const action = String(message.action || "");
     if (action === "keyDirty") { view.keyDirty = !!message.dirty; return Promise.resolve(); }
     if (["set", "docsAbout", "clearScratchFolder", "resetCompactAt", "resetMaxRounds", "moveModel", "removeDocs", "removeSkills", "skillSwitch"].includes(action)) {
-      const run = () => this._handleAction(view, message);
+      const tab = this._activeTab;
+      const run = () => this._handleAction(view, message, tab);
       // Start the first save on this click, even if the screen closes before the next microtask.
       const task = this._pendingSave ? this._pendingSave.then(run, run) : run();
       this._pendingSave = task;
       return task.finally(() => { if (this._pendingSave === task) this._pendingSave = undefined; });
     }
-    if (action === "close") return this.waitForPendingSaves().then(() => {
-      if (this.view !== view) return;
-      if (view.validationFailed) {
-        view.validationFailed = false;
-        this.changed();
-        return;
-      }
-      this.close();
-    });
+    if (action === "close") {
+      // Blur and Done can arrive as two separate messages. Only keep the form open
+      // for a rejection the user hadn't seen when they chose Done.
+      const seen = message.validationSeq ?? (this._pendingSave ? -1 : view.validationSeq);
+      return this.waitForPendingSaves().then(() => {
+        if (this.view !== view) return;
+        const unseen = Object.values(view.rejected).find(error => error.seq > seen);
+        if (unseen) {
+          if (unseen.tab !== this._activeTab) {
+            this._activeTab = view.tab = unseen.tab;
+            view.tabSeq = ++this._tabSeq;
+            this.changed();
+          }
+          return;
+        }
+        this.close();
+      });
+    }
     return this._handleAction(view, message);
   }
 
-  /** @param {any} view @param {any} message */
-  async _handleAction(view, message) {
+  /** @param {any} view @param {any} message @param {string} [tab] */
+  async _handleAction(view, message, tab = this._activeTab) {
     const current = () => this.view === view;
     if (!current()) return;
     const note = (/** @type {string} */ text, /** @type {"ok" | "bad" | ""} */ kind = "") => { if (current()) this.notice(text, kind); };
     const fail = (/** @type {string} */ field, /** @type {any} */ value, /** @type {string} */ text) => {
       if (!current()) return;
       view.saved = "";
-      view.invalidField = field;
-      view.invalidValue = String(value ?? "");
-      view.validationFailed = true;
-      this.notice(text, "bad");
+      const notice = text + " Correct it or choose Done to discard unsaved changes.";
+      view.rejected[field] = { tab, value: String(value ?? ""), notice, seq: ++view.validationSeq };
+      this.notice(notice, "bad", tab);
     };
     const changed = () => { if (current()) this.changed(); };
     const action = String(message.action || "");
@@ -317,7 +327,8 @@ class SettingsScreen {
       };
       const nextValues = await this.values(reuse);
       if (!current()) return;
-      Object.assign(view, nextValues, { saved: field, notice: "", noticeKind: "", invalidField: "", invalidValue: "", validationFailed: false });
+      delete view.rejected[field];
+      Object.assign(view, nextValues, { saved: field, notice: "", noticeKind: "", noticeTab: "" });
       changed();
     };
     switch (action) {
@@ -441,7 +452,7 @@ class SettingsScreen {
         await this.hooks.refreshModels();
         const nextValues = await this.values({ instructionsHere: view.instructionsHere, skills: view.skills });
         if (!current()) return;
-        Object.assign(view, nextValues, { saved: "key", keyDirty: false, validationFailed: false });
+        Object.assign(view, nextValues, { saved: "key", keyDirty: false });
         note(key ? "Key saved." : "Key removed.", "ok");
         return;
       }

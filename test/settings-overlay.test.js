@@ -75,13 +75,37 @@ test("Settings waits for pending validation on Done: invalid value stays visible
   assert.ok(screen.view, "Settings stays open after validation failure on Done");
   assert.equal(screen.view.noticeKind, "bad");
   assert.match(screen.view.notice, /local full path/i);
-  assert.equal(screen.view.invalidField, "scratchFolder");
-  assert.equal(screen.view.invalidValue, bad);
+  assert.equal(screen.view.rejected.scratchFolder.tab, "advanced");
+  assert.equal(screen.view.rejected.scratchFolder.value, bad);
   assert.equal(cfgValues.get("scratchFolder"), undefined);
 
   // A deliberate second Done click closes Settings so the user is never trapped.
   await screen.handle({ action: "close" });
   assert.equal(screen.view, null);
+
+  // Enter already showed the error. Refreshing another tab or saving effort must not erase it.
+  await screen.open("advanced");
+  await screen.handle({ action: "set", field: "scratchFolder", value: "relative/bad" });
+  await screen.handle({ action: "tab", tab: "connection" });
+  await screen.handle({ action: "set", field: "effort", value: "high" });
+  assert.equal(screen.view.rejected.scratchFolder.value, "relative/bad");
+  await screen.handle({ action: "close", validationSeq: screen.view.validationSeq });
+  assert.equal(screen.view, null);
+
+  // An actual save rejection arriving after Done keeps the input available for correction.
+  await screen.open("advanced");
+  const blocked = Promise.withResolvers();
+  updateGate = async () => { await blocked.promise; throw new Error("Save failed"); };
+  const failed = screen.handle({ action: "set", field: "maxRounds", value: "5" });
+  const done = screen.handle({ action: "close", validationSeq: 0 });
+  blocked.resolve();
+  await Promise.all([failed, done]);
+  assert.equal(screen.view.rejected.maxRounds.value, "5");
+  assert.match(screen.view.notice, /Save failed/);
+  updateGate = null;
+  await screen.handle({ action: "set", field: "maxRounds", value: "6" });
+  assert.deepEqual(screen.view.rejected, {});
+  screen.close();
 
   // Valid scratch folder with an async save followed immediately by Done waits for save, then closes cleanly.
   await screen.open("advanced");
@@ -223,6 +247,15 @@ test("User-invoked editor and chat actions show chat from clean overlays, but pr
   await panel.fromEditor("explain");
   assert.ok(panel.projectsView && panel.projectsView.skillForm, "Projects New skill form preserved");
   assert.equal(sendCalls.length, 2);
+
+  panel.projectsView = { page: "", noticeKind: "bad", notice: "Project unavailable" };
+  await panel.fromEditor("explain");
+  assert.equal(panel.projectsView, null);
+  await screen.open("connection");
+  screen.notice("Connection check failed", "bad");
+  await panel.fromEditor("explain");
+  assert.equal(screen.view, null);
+  assert.equal(sendCalls.length, 4);
 });
 
 test("dismissAway clears the finished-chat banner without switching chats, preserves unread state, and shows subsequent completions", async () => {

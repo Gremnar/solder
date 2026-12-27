@@ -621,6 +621,7 @@
     if (!state.settings || state.setup) clearMemoryPage();
     renderReadOnly();
     // The setup and settings screens draw into the transcript's place: the chat is redrawn whole afterwards.
+    if (!state.settings) pendingKey = null;
     if (state.setup) { shownParts = []; transcriptCache = ""; awayFromChat = true; renderSetup(); updateToBottom(); return; }
     if (state.settings) { shownParts = []; transcriptCache = ""; awayFromChat = true; shownProjects = ""; shownProjectsShape = ""; renderSettings(); updateToBottom(); return; }
     if (projects) { shownParts = []; transcriptCache = ""; awayFromChat = true; settingsShape = ""; settingsTabShown = ""; renderProjects(); updateToBottom(); return; }
@@ -630,7 +631,6 @@
     if (awayFromChat) { awayFromChat = false; stickToBottom = true; transcriptCache = ""; }
     settingsShape = "";
     settingsTabShown = "";
-    settingsKeyDirty = false;
     setupDraft = null;
     setupShown = "";
     renderTranscript();
@@ -795,7 +795,20 @@
   let settingsTabShown = "";
   let settingsTabSeq = 0;
   let skillFormShown = false;
-  let settingsKeyDirty = false;
+  // An unsaved key stays only in the password input, including while another tab is shown.
+  let pendingKey = /** @type {HTMLInputElement | null} */ (null);
+  // Pointer-down precedes blur validation. A slower click may arrive after the error has already rendered.
+  let doneValidationSeq = 0;
+  $("btn-done").addEventListener("pointerdown", () => { doneValidationSeq = state?.settings?.validationSeq || 0; });
+
+  /** @param {HTMLInputElement} el @param {boolean} [rebuilt] */
+  function syncSetting(el, rebuilt = false) {
+    const field = String(el.dataset.field);
+    const rejected = state.settings.rejected?.[field];
+    const want = String(rejected?.value ?? state.settings[field] ?? "");
+    el.setAttribute("aria-invalid", String(!!rejected));
+    if ((rebuilt || el !== document.activeElement) && el.value !== want) el.value = want;
+  }
 
   function renderSettings() {
     const s = state.settings;
@@ -804,6 +817,10 @@
       settingsTab = s.tab;
       if (s.tabSeq) settingsTabSeq = s.tabSeq;
     }
+    const rejected = Object.values(s.rejected || {}).filter(error => error.tab === settingsTab)
+      .sort((a, b) => b.seq - a.seq)[0];
+    const noticeText = rejected?.notice || (!s.noticeTab || s.noticeTab === settingsTab ? s.notice : "") || "";
+    const noticeKind = rejected ? "bad" : noticeText ? s.noticeKind : "";
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
     const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch, canTestEmbedding: s.canTestEmbedding,
       promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
@@ -819,9 +836,7 @@
     const status = docsStatusText(s.docsStatus);
     if (shape === settingsShape && transcript.querySelector(".settings")) {
       for (const el of /** @type {NodeListOf<HTMLInputElement>} */ (transcript.querySelectorAll("[data-field]"))) {
-        const field = String(el.dataset.field);
-        const want = s.invalidField === field ? String(s.invalidValue ?? "") : String(s[field] ?? "");
-        if (el !== document.activeElement && el.value !== want) el.value = want;
+        syncSetting(el);
       }
       for (const el of /** @type {NodeListOf<HTMLInputElement>} */ (transcript.querySelectorAll("[data-docs-about]"))) {
         const want = s.docs[Number(el.dataset.docsAbout)]?.about ?? "";
@@ -840,7 +855,7 @@
       if (savedNow === "key") {
         const keyEl = /** @type {HTMLInputElement | null} */ ($("settings-key"));
         if (keyEl) keyEl.value = "";
-        settingsKeyDirty = false;
+        pendingKey = null;
       }
       const el = $("docs-status");
       if (el) { el.textContent = status.text; el.className = "status-pill" + (status.busy ? " busy" : ""); }
@@ -852,9 +867,9 @@
       if (shared) { const html = embedSharedHtml(s); if (shared.innerHTML !== html) shared.innerHTML = html; }
       const notice = $("settings-notice");
       if (notice) {
-        const nextText = s.notice || "";
-        const nextClass = "settings-notice " + (s.noticeKind || "");
-        const newBad = s.noticeKind === "bad" && nextText && (notice.textContent !== nextText || notice.className !== nextClass);
+        const nextText = noticeText;
+        const nextClass = "settings-notice " + (noticeKind || "");
+        const newBad = noticeKind === "bad" && nextText && (notice.textContent !== nextText || notice.className !== nextClass);
         notice.textContent = nextText;
         notice.className = nextClass;
         if (newBad) notice.scrollIntoView?.({ block: "nearest" });
@@ -1004,11 +1019,19 @@
       `<div class="settings-top"><div class="stabs" role="tablist" aria-label="Settings">${tabs}</div></div>` +
       `<div id="settings-panel" class="settings-panel${!fresh && settingsTabShown !== settingsTab ? " swap" : ""}" role="tabpanel" aria-labelledby="stab-${settingsTab}">` +
       (s.version ? `<div class="settings-version">Solder ${escape(s.version)}</div>` : "") +
-      `<div id="settings-notice" class="settings-notice ${s.noticeKind || ""}" role="status">${escape(s.notice || "")}</div>` +
+      `<div id="settings-notice" class="settings-notice ${noticeKind || ""}" role="status">${escape(noticeText)}</div>` +
       (s.policyError ? `<div class="settings-notice bad">${escape(s.policyError)}</div>` : "") +
       panels[settingsTab] + `</div></div>`;
     const before = transcript.scrollTop;
-    keepFocus(transcript, () => { transcript.innerHTML = html; });
+    // Restore rejected text via DOM properties, never as raw HTML. A pending key stays in its password field.
+    if (savedNow === "key") pendingKey = null;
+    keepFocus(transcript, () => {
+      transcript.innerHTML = html;
+      if (pendingKey) { pendingKey.remove(); document.getElementById("settings-key")?.replaceWith(pendingKey); }
+      for (const el of /** @type {NodeListOf<HTMLInputElement>} */ (transcript.querySelectorAll("[data-field]"))) {
+        if (s.rejected?.[String(el.dataset.field)]) syncSetting(el, true);
+      }
+    });
     for (const el of /** @type {NodeListOf<HTMLInputElement>} */ (transcript.querySelectorAll("[data-field], [data-sfield]"))) {
       const field = String(el.dataset.field || el.dataset.sfield);
       if (field === "automaticMemory" && s.memoryMissing) {
@@ -1243,8 +1266,8 @@
     const input = /** @type {HTMLInputElement} */ (el);
     if (input.dataset.field) {
       const now = input.value;
-      const before = String(state.settings[input.dataset.field] ?? "");
-      if (now !== before || state.settings.invalidField === input.dataset.field) {
+      const before = String(state.settings.rejected?.[input.dataset.field]?.value ?? state.settings[input.dataset.field] ?? "");
+      if (now !== before) {
         vscode.postMessage({ type: "settingsScreen", action: "set", field: input.dataset.field, value: now });
       }
     } else if (input.dataset.docsAbout !== undefined) {
@@ -1257,8 +1280,8 @@
     const el = /** @type {HTMLInputElement} */ (event.target);
     if (el.id !== "settings-key" || !state?.settings) return;
     const dirty = !!el.value.trim();
-    if (dirty !== settingsKeyDirty) {
-      settingsKeyDirty = dirty;
+    if (dirty !== !!pendingKey) {
+      pendingKey = dirty ? el : null;
       vscode.postMessage({ type: "settingsScreen", action: "keyDirty", dirty });
     }
   });
@@ -3789,7 +3812,7 @@
   $("chat-title").addEventListener("click", (e) => {
     e.stopPropagation();
     // In Settings the title is "Settings": clicking it closes them (as Done does). In the guided setup it does nothing.
-    if (state?.settings && !state.setup) { focusInput = true; vscode.postMessage({ type: "settingsScreen", action: "close" }); return; }
+    if (state?.settings && !state.setup) { focusInput = true; vscode.postMessage({ type: "settingsScreen", action: "close", validationSeq: state.settings.validationSeq }); return; }
     if (state?.setup) return;
     // In Projects it goes back: from a project's page to the list, from the list to the chat.
     if (state?.projects) {
@@ -3891,10 +3914,14 @@
       if (el.hasAttribute("disabled")) return;
       if (d.sact === "close") focusInput = true;
       if (d.sact === "close" && state.projects && !state.settings) { vscode.postMessage({ type: "projectsClose" }); return; }
+      if (d.sact === "close") {
+        vscode.postMessage({ type: "settingsScreen", action: "close", validationSeq: event.detail ? doneValidationSeq : state.settings.validationSeq });
+        return;
+      }
       if (d.sact === "key") {
         const key = /** @type {HTMLInputElement | null} */ (document.getElementById("settings-key"))?.value ?? "";
-        if (key.trim()) { settingsKeyDirty = false; vscode.postMessage({ type: "settingsScreen", action: "key", key }); }
-      } else if (d.sact === "clearKey") { settingsKeyDirty = false; vscode.postMessage({ type: "settingsScreen", action: "key", key: "" }); }
+        if (key.trim()) { pendingKey = null; vscode.postMessage({ type: "settingsScreen", action: "key", key }); }
+      } else if (d.sact === "clearKey") { pendingKey = null; vscode.postMessage({ type: "settingsScreen", action: "key", key: "" }); }
       else if (d.sact === "createSkill") createSkill();
       else vscode.postMessage({ type: "settingsScreen", action: d.sact, index: d.index !== undefined ? Number(d.index) : undefined, name: d.name });
     } else if (d.sfield) vscode.postMessage({ type: "settingsScreen", action: "set", field: d.sfield, value: d.value });

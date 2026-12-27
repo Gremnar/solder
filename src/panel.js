@@ -2531,24 +2531,19 @@ class SolderPanel {
     const setupOpen = !!this.setup?.view;
     const settingsView = this.settingsScreen?.view;
     const projectsView = this.projectsView;
+    const invalid = Object.keys(settingsView?.rejected || {}).length > 0;
     const settingsBlocked = !!settingsView && (
       !!settingsView.skillForm ||
       !!settingsView.checking ||
       !!settingsView.keyDirty ||
-      !!settingsView.invalidField ||
-      !!settingsView.validationFailed ||
-      settingsView.noticeKind === "bad" ||
+      invalid ||
       !!this.knowledge?.memory?.page?.busy
     );
-    const projectsBlocked = !!projectsView && (
-      !!projectsView.skillForm ||
-      projectsView.noticeKind === "bad"
-    );
+    const projectsBlocked = !!projectsView?.skillForm;
     if (setupOpen || settingsBlocked || projectsBlocked) {
       const what = setupOpen ? "Guided setup" : settingsBlocked ? "Settings" : "Projects";
-      const hasError = !!(settingsView?.invalidField || settingsView?.noticeKind === "bad" || projectsView?.noticeKind === "bad");
-      const detail = hasError
-        ? `Fix or dismiss the error in ${what} before running chat actions.`
+      const detail = invalid
+        ? "Correct the rejected setting or choose Done to discard unsaved changes."
         : `Finish or close ${what} before running chat actions.`;
       if (settingsBlocked && typeof this.settingsScreen?.notice === "function" && settingsView.noticeKind !== "bad") {
         this.settingsScreen.notice(detail, "bad");

@@ -176,14 +176,14 @@ function webviewProbeScript(cssText) {
         const el = document.querySelector(m.selector);
         if (el) el.click();
         reply({ clicked: !!el });
-      } else if (cmd === "setFieldAndDone") {
+      } else if (cmd === "setFieldAndDone" || cmd === "setFieldAndEnter") {
         const field = document.querySelector(m.selector);
         if (!field) { reply({ ok: false }); return; }
         field.focus();
         field.value = m.value;
         field.dispatchEvent(new Event("change", { bubbles: true }));
-        field.blur();
-        document.getElementById("btn-done").click();
+        if (cmd === "setFieldAndEnter") field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        else { field.blur(); document.getElementById("btn-done").click(); }
         reply({ ok: true });
       } else if (cmd === "scratchInfo") {
         const browse = transcript.querySelector('[data-sact="pickScratchFolder"]');
@@ -623,6 +623,21 @@ async function main() {
       await probe("click", { selector: '[data-sact="clearScratchFolder"]' });
       await until(async () => !(await probe("scratchInfo")).hasReset, 3000, 40);
       const sCleared = await probe("scratchInfo");
+
+      // An error already shown after Enter survives a form rebuild on its own tab. One deliberate Done leaves.
+      await probe("setFieldAndEnter", { selector: "#sf-scratchFolder", value: "relative/bad" });
+      await until(async () => (await probe("state")).settingsNotice.includes("local full path"), 3000, 40);
+      await probe("click", { selector: "#stab-connection" });
+      const otherTab = await probe("state");
+      await probe("click", { selector: "#stab-advanced" });
+      const restored = await probe("state");
+      await probe("click", { selector: "#btn-done" });
+      await until(async () => !(await probe("state")).inSettings, 3000, 40);
+      check("Item 10: Enter rejection survives a tab change and one deliberate Done discards it",
+        !otherTab.settingsNotice && restored.scratchValue === "relative/bad" && restored.settingsNotice.includes("local full path")
+        && !(await probe("state")).inSettings && !own.workspace.getConfiguration("solder").get("scratchFolder"));
+      await panel.settingsScreen.open("advanced");
+      await until(async () => (await probe("state")).scratchValue === "", 3000, 40);
 
       // Valid scratch value + immediate Done -> saves and closes Settings cleanly.
       await probe("setFieldAndDone", { selector: "#sf-scratchFolder", value: validScratch });
