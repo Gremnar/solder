@@ -157,7 +157,7 @@ function estimate(text) {
  *   changePaths?(paths: string[]): string[],
  *   resolveScope?(paths: string[]): string[] | {error: string},
  *   approvalStamp?(name: string, args: any): unknown,
- *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: unknown, mayStartWorker?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
+ *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: unknown, mayStart?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   memory?: import("./memory.js").MemoryTurn,
@@ -397,6 +397,7 @@ class Engine {
     if (!text.trim()) return;
     this.steers.push({ text: text.trim(), context: extra.context || "", chips: extra.chips || [], restore: extra.restore || [] });
     this.withdrawExecution();
+    for (const id of this.approvals.keys()) this.decide(id, { decision: "withdrawn" });
   }
 
   /** Take back a queued message before it goes: all of it, or null. @param {number} index */
@@ -586,15 +587,10 @@ class Engine {
     // Only ordinary foreground requests have this service. A memory
     // exchange counts as a step, but its private data never enters chat.
     const memory = this.host.memory;
-    let memorySteps = 0;
     const handleMemory = async (/** @type {any} */ step) => {
       if (signal.aborted) throw new Cancelled();
       if (++rounds > maxRounds) throw new Error(TEXTS.notRunLimit);
-      if (!this.steers.length) {
-        if (++memorySteps > 12) throw new Error(TEXTS.notRunLimit);
-        return memory?.operate(step);
-      }
-      memorySteps = 0;
+      if (!this.steers.length) return memory?.operate(step);
       // No durable tool result to carry this steer. Keep it in the same
       // turn so Stop/Resume retains the text and invalidates earlier evidence.
       const { text, content, chips } = this._takeSteer();
@@ -741,7 +737,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, this._lastSentMemoryTools || "", offeredChanges);
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, this._lastSentMemoryTools || 0, offeredChanges);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
@@ -823,7 +819,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
         offeredWorkers && !interrupted, offeredWrites, offeredTests && !interrupted, offeredRun && !interrupted);
       if (signal.aborted) throw new Cancelled();
-      if (chat.messages.slice(firstResult).some(m => !m.meta?.failed)) memory?.noteProgress?.();
+      if (memory && chat.messages.slice(firstResult).some(m => !m.meta?.failed)) memory.noteProgress?.();
       // A finished assignment can exceed the retention cap or fail after it
       // claimed the old thread. Stop offering that ID in the very next request.
       refreshRoster = chat.messages.slice(firstResult).some(m =>
@@ -1283,6 +1279,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (/** @type {any} */ (result).declined && !signal.aborted) {
             // A no from you stops everything after it, a read you declined as much as a change.
             skip = TEXTS.notRun;
+          } else if (this.steers.length) {
+            skip = TEXTS.notRunSteered;
           } else if (result.failed && !isReadOnlyCall(name, parsed.args) && name !== "delegate" && !signal.aborted) {
             // A move or removal that failed stops everything after it. An edit or a write that failed stops only what
             // was built on it.
@@ -1290,7 +1288,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             else dependencies.direct(parsed.args.path);
           }
           if (signal.aborted) skip = TEXTS.notRunStopped;
-          else if (this.steers.length && !skip) skip = TEXTS.notRunSteered;
         }
         if (refused && Object.hasOwn(TOOLS, name) && !READ_ONLY.has(name) && !signal.aborted) {
           // As if it had run and failed: what was built on it is skipped (a reviewer found it went ahead). An edit or write
@@ -1661,6 +1658,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       this.emit({ type: "approval-done", chat: chat.id, id, decision: answer.decision });
       // Stop answers open cards with "decline": that's a stop, not the user saying no.
       if (signal.aborted) return { output: TEXTS.notRunStopped, summary: "Not run: " + label, failed: true };
+      if (answer.decision === "withdrawn" || (answer.decision === "allow" && this.steers.length)) {
+        return { output: TEXTS.notRunSteered, summary: "Not run: " + label, failed: true };
+      }
       note = (answer.note || "").trim();
       // Read-only mode came on while this waited for your answer: Allow doesn't run it.
       if (answer.decision === "allow" && this._readOnlyNow(name, args)) return { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
@@ -1675,7 +1675,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let result;
     try {
       const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, onChange, exactScope,
-        mayStartWorker: () => !this.steers.length });
+        mayStart: () => !this.steers.length });
       // Stop ends the wait for a read-only call at once; mutating calls (including edit subagents) finish unwinding so Undo keeps every backup.
       result = name !== "delegate" && isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;
       if (result === STOPPED) result = { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
@@ -1712,10 +1712,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const suffix = memory ? request.memoryContext ?? memory.context() : "";
     if (memory) request = memory.prepare(request, suffix);
     if (!side && !request.assist) {
-      this._lastSentMemoryTools = (request.tools || [])
-        .map((/** @type {any} */ t) => t?.function?.name)
-        .filter((/** @type {any} */ n) => typeof n === "string" && n.startsWith("memory_"))
-        .join(",");
+      // Keep only schema flags in usage. Private operation names and arguments stay out of saved chats.
+      this._lastSentMemoryTools = MEMORY_TOOLS.reduce((bits, tool, i) =>
+        request.tools?.includes(tool) ? bits | (1 << i) : bits, 0);
     }
     if (request.assist && !side) delete request.memoryContext;
     let uncertainTried = false;
@@ -1887,9 +1886,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * recording `chat.usage.cacheDrops` and emitting `cache-drop` with elapsed idle time for diagnostics.
    * When the outgoing `memory_*` tool list changed between replies, attribute it separately instead of flagging an
    * unexplained cache drop.
-   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run] @param {string} [memoryTools] @param {boolean} [changes]
+   * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run] @param {number} [memoryTools] @param {boolean} [changes]
    */
-  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, memoryTools = "", changes = true) {
+  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, memoryTools = 0, changes = true) {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -1902,11 +1901,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
       && prompt >= prev.prompt * 0.9 && cached < prev.cached * 0.6) {
       const idleMs = Math.max(0, nowMs - (prev.at || nowMs));
-      const prevMemoryTools = typeof prev.memoryTools === "string" ? prev.memoryTools : "";
-      if (prevMemoryTools !== memoryTools) {
+      if (prev.memoryTools !== undefined && prev.memoryTools !== memoryTools) {
+        const names = (/** @type {number} */ bits) => MEMORY_TOOLS.filter((_, i) => bits & (1 << i)).map(t => t.function.name).join(",");
         u.memoryToolCacheDrops = (u.memoryToolCacheDrops || 0) + 1;
         this.emit({ type: "cache-drop-explained", chat: chat.id, reason: "memory-tools",
-          prevMemoryTools, memoryTools, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
+          prevMemoryTools: names(prev.memoryTools), memoryTools: names(memoryTools),
+          prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
       } else {
         u.cacheDrops = (u.cacheDrops || 0) + 1;
         this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
@@ -2031,9 +2031,16 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const warmAsk = `${TEXTS.compaction}\n\n${TEXTS.compactionNoTools}` + (focus ? `\n\n${TEXTS.compactionFocus(focus)}` : "");
           warmMessages.push({ role: "user", content: warmAsk });
           try {
-            const warmTools = this.host.memory?.activeNativeTools?.() ? [...effective.tools, ...MEMORY_TOOLS] : effective.tools;
+            const memory = this.host.memory;
+            const includeMemory = memory?.activeNativeTools?.();
             const warmReply = await this._patient(chat, {
-              model: modelOf(chat, settings), signal, effort: "low", tools: warmTools,
+              model: modelOf(chat, settings), signal, effort: "low",
+              tools: includeMemory ? [...effective.tools, ...MEMORY_TOOLS] : effective.tools,
+              // Like a foreground request, a warm summary may wait through a cooldown.
+              // Fall back to the ordinary summary if consent changes before dispatch.
+              beforeSend: includeMemory ? () => {
+                if (!memory?.activeNativeTools()) throw new Error(TEXTS.targetChanged);
+              } : undefined,
               messages: warmMessages, noUncertainRetry: true,
             }, true, reserve);
             this._spend(chat, warmReply.usage, warmReply.credits, false, true);

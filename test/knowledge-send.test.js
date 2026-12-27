@@ -1485,7 +1485,8 @@ for (const assist of [false, true]) test("memory operations and revocable recall
       }
       const reply = script.shift()?.();
       const session = assist ? { fields: { session_id: "held" } } : null;
-      if (!reply || typeof reply === "string") return { content: reply || "Done.", calls: [], finishReason: "stop", session };
+      if (!reply || typeof reply === "string") return { content: reply || "Done.", calls: [], finishReason: "stop", session,
+        usage: { prompt_tokens: 12000, total_tokens: 12100 } };
       if (assist) {
         const content = "SOLDER_MEMORY|" + JSON.stringify(reply);
         args[1](content.slice(0, 6));

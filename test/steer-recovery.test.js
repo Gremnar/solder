@@ -577,3 +577,36 @@ test("queued follow-up preserves working folder header, path attachment metadata
   await s.panel.sendQueued(s.b, { text: "Cross chat", restore: [{ typed: "Cross chat", chatId: s.a.id, kept: [{ id: "x", kind: "path", full: path.join(s.root, "notes.txt"), name: "notes.txt" }] }] });
   assert.equal(s.replies.length, 7, "mismatched chatId never sends or grants in another chat");
 });
+
+test("a queued selection returns to its own draft if the recipient changed before delivery", async t => {
+  const s = await fixture(t);
+  const run = await s.start();
+  api.window.activeTextEditor = editor(s.root);
+  assert.equal(await s.panel.onMessage({ type: "send", text: STEER, selection: true }), true);
+  s.a.model = "model-b";
+  s.replies[0].settle("answer");
+  await run.completion;
+  await tick();
+  await s.ui.flush();
+  assert.equal(s.panel.runs.size, 0);
+  assert.equal(s.replies.length, 1);
+  assert.equal(s.edits.at(-1)?.text, STEER);
+  assert.ok(s.panel.attachments.some(a => a.text.includes(SELECTED[0])));
+});
+
+test("cache diagnostics distinguish memory tool changes without copying private fields", async t => {
+  const s = await fixture(t);
+  const run = await s.start();
+  const lines = /** @type {string[]} */ ([]);
+  s.panel.log.write = (/** @type {string} */ line) => lines.push(line);
+  s.panel.onEvent({ type: "cache-drop-explained", reason: "memory-tools", prevMemoryTools: "private-marker",
+    memoryTools: "", prompt: 25000, cached: 0, prevPrompt: 24000, prevCached: 23000, idleMs: 1000 }, run);
+  s.panel.statusBar = { show() {} };
+  Object.assign(s.a.usage, { prompt: 25000, memoryToolCacheDrops: 1 });
+  SolderPanel.prototype.updateStatusBar.call(s.panel);
+  s.replies[0].settle("answer");
+  await run.completion;
+  assert.match(lines.join(" "), /cache drop after memory tool change/i);
+  assert.match(s.panel.statusBar.tooltip, /1 cache drop after memory tool change/i);
+  assert.doesNotMatch(lines.join(" ") + s.panel.statusBar.tooltip, /private-marker/);
+});

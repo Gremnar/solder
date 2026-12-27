@@ -363,3 +363,31 @@ test("#22: outgoing memory tool lists stay stable across steers and warm compact
   assert.match(report, /1 cache drop\b/);
   assert.match(report, /1 cache drop after memory tool change/);
 });
+
+test("new memory results keep a long lookup productive while repeated identical hits still pause", async () => {
+  const f = fixture();
+  const state = f.pm.read(f.scope);
+  for (let n = 0; n < 14; n++) f.pm.write(f.scope, state, { next: {
+    topic: "rule-" + n, kind: "Decision", text: "Use format number " + n + ".", source: null, updated: Date.now(),
+  } });
+  const chat = { ...Engine.newChat(), titleSource: /** @type {const} */ ("user") };
+  const question = "Compare the saved rules.";
+  const memory = f.pm.start({ id: chat.id, chat, tools: {} }, question);
+  let steps = 0;
+  const e = new Engine({
+    settings: () => f.settings,
+    host: { memory, systemPrompt: async () => "SYSTEM", save: async () => {}, needsApproval: () => null,
+      runTool: async () => ({ output: "ok", summary: "ok" }) },
+    client: { async reply(req) {
+      req.onDispatch?.();
+      if (!req.tools.some(t => t.function.name === "memory_read") || steps >= 30)
+        return { content: "Compared.", calls: [], finishReason: "stop" };
+      const topic = "rule-" + Math.min(steps++, 13);
+      return { content: "", calls: [{ id: "m" + steps, name: "memory_read", arguments: JSON.stringify({ scope: "project", topic }) }], finishReason: "tool_calls" };
+    } },
+    onEvent: () => {},
+  });
+  await e.ask(chat, question);
+  assert.ok(steps >= 14 && steps < 30, "distinct results are progress, repeated hits are bounded: " + steps);
+  assert.equal(chat.messages.at(-1)?.content, "Compared.");
+});

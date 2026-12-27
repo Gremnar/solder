@@ -366,3 +366,22 @@ test("#15/#23: cached prefix refreshes when switching non-Git -> Git pin without
   await eng.ask(chat, "post-compact plain");
   assert.ok(!requests.at(-1)?.tools.includes("changes"), "new epoch after compaction drops stale changes tool");
 });
+
+test("a steer withdraws a pending file approval before a late Allow can start the change", async () => {
+  const host = fakeHost({ needsApproval: () => "confirm", approval: () => {
+    e.steer("Keep the file.");
+    return { decision: "allow" };
+  } });
+  const events = /** @type {any[]} */ ([]);
+  const calls = [call("r", "remove_item", { path: "keep.js" }), call("w", "write_file", { path: "other.js", content: "test" })];
+  const e = engine(fakeClient([{ calls }, { content: "Kept." }]), host, events);
+  const chat = Engine.newChat();
+  chat.titleSource = "user";
+  await e.ask(chat, "Remove the file.");
+  assert.deepEqual(host.ran, []);
+  assert.equal(events.find(ev => ev.type === "approval-done")?.decision, "withdrawn");
+  assert.equal(events.filter(ev => ev.type === "steer-sent").length, 1);
+  const results = chat.messages.filter(m => m.role === "tool");
+  assert.equal(results.length, 2);
+  assert.ok(results.every(m => m.content.startsWith(TEXTS.notRunSteered)));
+});

@@ -1240,3 +1240,22 @@ test("Details show the requested command without implying a skipped run took pla
   assert.match(posted[0].output, /Test request[\s\S]*price\.test\.cjs[\s\S]*Tests did not run/);
   assert.doesNotMatch(posted[0].output, /Approved for this run/);
 });
+
+test("steering during a folder lock wait skips the queued write before it reaches the provider", async t => {
+  const { a, panel, host, chat } = fixture(t);
+  const release = Promise.withResolvers(), entered = Promise.withResolvers();
+  const held = panel.pathLock.withPaths([a], () => release.promise);
+  const acquire = panel.pathLock.withPaths.bind(panel.pathLock);
+  panel.pathLock.withPaths = (.../** @type {any[]} */ args) => { entered.resolve(); return acquire(...args); };
+  const requests = /** @type {any[]} */ ([]);
+  const engine = new Engine({ host, settings: panel.settings, onEvent() {},
+    client: { async reply(req) { requests.push(req); return reply(requests.length === 1 ? [write] : []); } } });
+  const work = engine.ask(chat, "Write the result.");
+  await entered.promise;
+  engine.steer("Leave it alone.");
+  release.resolve();
+  await Promise.all([held, work]);
+  assert.equal(fs.existsSync(path.join(a, "result.txt")), false);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].messages.at(-1).content, /Not run:.*[\s\S]*Leave it alone/);
+});

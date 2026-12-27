@@ -810,6 +810,8 @@ class MemoryTurn {
     this.memoryMisses = 0;
     /** @type {Set<string>} */
     this.seenMisses = new Set();
+    /** @type {Set<Fact>} */
+    this.lookedUp = new Set();
     this.suspended = false;
     this.finished = false;
     this.interrupted = false;
@@ -828,6 +830,7 @@ class MemoryTurn {
     // stale editor buffer. Never fingerprint a later version at answer time.
     run.tools.observeRead = (/** @type {string} */ full, /** @type {string} */ shown, /** @type {number} */ start, /** @type {string} */ text, /** @type {string} */ output) => {
       if (this.control.aborted || this.steered) return;
+      const previous = this.findSource(shown);
       const shownKey = sourcePathKey(shown);
       for (const existing of [...this.sources.keys()]) {
         if (existing === shown || (shownKey && sourcePathKey(existing) === shownKey)) {
@@ -841,6 +844,7 @@ class MemoryTurn {
         const source = snapshot(scope, full, start, owner.ui.dirty(), text);
         this.sources.set(shown, source);
         this.outputs.set(shown, output);
+        if (previous?.source.hash !== source.hash || previous.output !== output) this.noteProgress(true);
         if (!this.optOut && !this.stale && this.matches.length < 3) {
           const outdated = (/** @type {Fact} */ f) => !f.pinned && f.source?.file === source.file && f.source.hash !== source.hash;
           const fact = this.relevant.find(outdated) || this.state.facts.find(outdated);
@@ -1006,16 +1010,15 @@ class MemoryTurn {
     this.evidence = null;
     this.sources.clear();
     this.outputs.clear();
-    this.memorySteps = 0;
-    this.memoryRejected = 0;
-    this.memoryMisses = 0;
-    this.seenMisses.clear();
-    this.suspended = false;
+    this.lookedUp.clear();
+    this.noteProgress(true);
     this.status = MEMORY.steer;
   }
 
-  /** Fresh workspace tool evidence resets consecutive memory rejections for this turn. */
-  noteProgress() {
+  /** Successful tools break a rejection streak. New evidence also resets the
+   * longer bound on repeated lookups of the same rows. @param {boolean} [fresh] */
+  noteProgress(fresh = false) {
+    if (fresh) this.memorySteps = 0;
     this.memoryRejected = 0;
     this.memoryMisses = 0;
     this.seenMisses.clear();
@@ -1299,16 +1302,18 @@ class MemoryTurn {
   operate(step) {
     this.operated = true;
     this.memorySteps++;
+    const staged = this.staged;
     let result = step.problem || MEMORY.invalid;
     try {
       if (!this.current() || !this.owner.panel.store.currentOnDisk(this.run.id)) result = MEMORY.unavailable;
       else if (!step.problem) result = step.name === "memory_commit" ? this.learn(step.input) : this.lookupRows(step.name, step.input);
     } catch { result = MEMORY.unavailable; }
-    const productive = result.startsWith(MEMORY.found) || result === MEMORY.staged;
-    if (productive) {
-      this.memoryRejected = 0;
-      this.memoryMisses = 0;
-      this.seenMisses.clear();
+    if (result.startsWith(MEMORY.found)) {
+      const fresh = this.requested.some(f => !this.lookedUp.has(f));
+      for (const f of this.requested) this.lookedUp.add(f);
+      this.noteProgress(fresh);
+    } else if (result === MEMORY.staged) {
+      this.noteProgress(this.staged !== staged);
     } else if (result === MEMORY.missing) {
       const sig = digest(JSON.stringify([step.name, step.input]));
       if (!this.seenMisses.has(sig) && this.memoryMisses < MEMORY_DISTINCT_MISSES) {

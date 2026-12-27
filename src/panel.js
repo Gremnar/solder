@@ -980,7 +980,7 @@ class SolderPanel {
         parentChat,
         context: this.workerContext(run, parentChat, baseTools, callId),
         exactScope: ctx.exactScope,
-        mayStart: ctx.mayStartWorker,
+        mayStart: ctx.mayStart,
         eligible: (model, lane) => {
           const s = this.settings();
           return allowsDelegation(parentChat, s) && (!run?.route || run.route === this._client)
@@ -1426,7 +1426,13 @@ class SolderPanel {
           }
           return null;
         };
-        const res = await this.pathLock.withPaths(locks, () => guard() || tools.run(name, args, { ...ctx, guard, revision }), ctx.signal)
+        // Check steering once at admission, never partway through a started save.
+        const res = await this.pathLock.withPaths(locks, () => {
+          if (!ctx.signal?.aborted && locks.length && ctx.mayStart && !ctx.mayStart()) {
+            return { failed: true, output: TEXTS.notRunSteered, summary: "Not run: " + name };
+          }
+          return guard() || tools.run(name, args, { ...ctx, guard, revision });
+        }, ctx.signal)
           .catch((error) => {
             if (ctx.signal?.aborted && error === ctx.signal.reason) return guard();
             throw error;
@@ -1509,7 +1515,7 @@ class SolderPanel {
       // The organisation's rules go after the user's, so they read as the more recent instruction.
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
     if (instructionsOnly) return context;
-    return { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings()),
+    return { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings(tools)),
       skills: this.skillsOffered(project ? project.path : "", tools, project?.switches).map(({ name, path: file, when }) => ({ name, path: file, when })),
       skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: tools.hasGit(),
       scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
@@ -3622,10 +3628,12 @@ class SolderPanel {
           }
         }
         break;
+      case "cache-drop-explained":
       case "cache-drop": {
+        const label = event.type === "cache-drop-explained" ? "Cache drop after memory tool change" : "Cache drop";
         const pct = Math.round((event.cached / Math.max(1, event.prompt)) * 100);
         const prevPct = Math.round((event.prevCached / Math.max(1, event.prevPrompt)) * 100);
-        this.log.write(`Cache drop: ${event.cached.toLocaleString("en-US")}/${event.prompt.toLocaleString("en-US")} cached (${pct}%, prev ${event.prevCached.toLocaleString("en-US")}/${event.prevPrompt.toLocaleString("en-US")} = ${prevPct}%, idle ${formatIdle(event.idleMs)})`);
+        this.log.write(`${label}: ${event.cached.toLocaleString("en-US")}/${event.prompt.toLocaleString("en-US")} cached (${pct}%, prev ${event.prevCached.toLocaleString("en-US")}/${event.prevPrompt.toLocaleString("en-US")} = ${prevPct}%, idle ${formatIdle(event.idleMs)})`);
         break;
       }
       case "busy":
@@ -5025,17 +5033,33 @@ class SolderPanel {
     return { parts, scratch };
   }
 
+  /** @param {any} chat */
+  steerRecipient(chat) {
+    const s = this.settings();
+    const model = this.recipientModel(chat, s);
+    return { model, lane: laneOf(model, s), endpoint: String(solderSettings().get("endpoint", "") || ""),
+      project: String(chat.project || ""), readOnly: !!s.readOnly || !!readOnly() };
+  }
+
   /** A queued message that never went with a step: now as a message of its own in that same chat. @param {any} target @param {any} queued */
   async sendQueued(target, queued) {
     // Deleted between the end of its reply and now: nothing is sent, and there's no box to put it back in.
     if (!target?.id || this.store?.removed?.has(target.id)) return;
     if (this.store?.known?.has(target.id) && this.store.file && !fs.existsSync(this.store.file(target.id))) return;
-    const active = this.runs.get(target.id);
-    if (active) { active.engine.steer(queued.text, { context: queued.context, chips: queued.chips, restore: queued.restore }); this.post(); return; }
     const restoreParts = Array.isArray(queued.restore) ? queued.restore : [];
     // Never deliver or honor attachments across a different chat.
     if (restoreParts.some((part) => part?.chatId && part.chatId !== target.id)) return;
-    if (this.folderMissing(target) || vscode.workspace.isTrusted === false) { this.recoverSteering(target, queued); return; }
+    // A different run may have started while this delivery waited in the event queue.
+    if (this.runs.has(target.id) || this.folderMissing(target) || vscode.workspace.isTrusted === false || policy.error) {
+      this.recoverSteering(target, queued);
+      return;
+    }
+    const recipient = this.steerRecipient(target);
+    if (restoreParts.some(({ recipient: r }) => r && (r.model !== recipient.model || r.endpoint !== recipient.endpoint ||
+        r.project !== recipient.project || r.lane !== recipient.lane || r.readOnly !== recipient.readOnly))) {
+      this.recoverSteering(target, queued);
+      return;
+    }
     const kept = [];
     const seen = new Set();
     for (const part of restoreParts) {
@@ -5047,24 +5071,14 @@ class SolderPanel {
         kept.push(a);
       }
     }
-    if (kept.length) {
-      if (policy.error) { this.recoverSteering(target, queued); return; }
-      const s = this.settings();
-      const curModel = this.recipientModel(target, s);
-      const curEndpoint = String(solderSettings().get("endpoint", "") || "");
-      const curProject = String(target.project || "");
-      const curReadOnly = !!s.readOnly || !!readOnly();
-      const shifted = restoreParts.some((part) => {
-        if (!part?.kept?.length || !part.recipient) return false;
-        const r = part.recipient;
-        return r.endpoint !== curEndpoint || r.project !== curProject || (s.modelLocked && r.model !== curModel) || (r.readOnly === false && curReadOnly);
-      });
-      const missingPath = kept.some((a) => a.kind === "path" && !(a.full && fs.existsSync(a.full)));
-      if (shifted || missingPath) { this.recoverSteering(target, queued); return; }
+    if (kept.some(a => a.kind === "path" && !(a.full && fs.existsSync(a.full)))) {
+      this.recoverSteering(target, queued);
+      return;
     }
     const extraAttached = kept.filter((a) => a.kind === "path" && a.full).map((a) => String(a.full).toLowerCase());
     const run = this.beginRun(target, { extraAttached });
     if (!run) { this.recoverSteering(target, queued); return; }
+    run.recipient = recipient;
     this.errors.delete(target.id);
     const savedNotes = Array.isArray(target.notes) ? [...target.notes] : [];
     const { parts, scratch } = this.turnContextPrefix(target);
@@ -5078,7 +5092,7 @@ class SolderPanel {
     const before = target.messages.length;
     // Refused before it was saved as a message (another window's batch, say): back in the box, as after a Stop.
     const admitted = () => target.messages.slice(before).some((/** @type {any} */ m) => m.role === "user");
-    this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, attachments: kept, ...(scratch ? { scratch } : {}) }))
+    run.completion = this.executeRun(run, () => run.engine.ask(target, queued.text, { context, chips: queued.chips, attachments: kept, ...(scratch ? { scratch } : {}) }))
       .catch(() => {}).finally(() => {
         if (!admitted()) {
           if (savedNotes.length) target.notes = [...savedNotes, ...(target.notes || [])];
@@ -5272,7 +5286,6 @@ class SolderPanel {
       }
       const going = [...(picked ? [picked] : []), ...attached];
       const keptSteer = this.attachments.filter((a) => a.kind !== "image" && !a.visual);
-      const s = this.settings();
       const memoryEligible = message.type === "send" && !knowledge && !coordinate && !inspection && !keptSteer.length && !hasSelection && !route;
       // Kept with it, never sent: if it doesn't go (a Stop, a failure, taken back), this goes back in this chat's box.
       const restore = {
@@ -5282,12 +5295,7 @@ class SolderPanel {
         chatId: chat.id,
         kept: keptSteer,
         memoryEligible,
-        recipient: {
-          model: this.recipientModel(chat, s),
-          endpoint: String(solderSettings().get("endpoint", "") || ""),
-          project: String(chat.project || ""),
-          readOnly: !!s.readOnly || !!readOnly(),
-        },
+        recipient: this.steerRecipient(chat),
       };
       active.engine.steer(text, { ...(going.length ? { context: going.map((part) => part.block).join("\n\n"), chips: going.map((part) => part.chip) } : {}),
         restore: [restore] });
@@ -5454,7 +5462,8 @@ class SolderPanel {
   /** What support needs to know, with nothing private: versions, the shape of the settings, the recent log. */
   diagnostics() {
     const config = solderSettings();
-    const settings = this.settings();
+    const active = this.runs?.get(this.chat.id);
+    const settings = this.settings(active?.tools);
     const docs = this.tools.docsState();
     const skills = this.tools.skills();
     let backups = 0;
@@ -5463,7 +5472,6 @@ class SolderPanel {
     const discountShare = this.cacheDiscount?.state?.value === "on" && Number.isFinite(this.cacheDiscount.state.share)
       ? this.cacheDiscount.state.share : null;
     const liveSystem = systemPrompt(this.promptContext());
-    const active = this.runs?.get(this.chat.id);
     const enabled = this.testPermissions && (active ? this.testsOffered(active) : this.testProgram(this.toolsFor(this.chat)));
     const commands = active ? this.commandsOffered(active) : this.commandsEnabled(this.toolsFor(this.chat));
     const effective = pinnedPrefixOf(this.chat, liveSystem, { ...settings, testRunner: !!enabled, runEnabled: commands });
@@ -6340,7 +6348,8 @@ class SolderPanel {
       (u.cached ? ` (${u.cached.toLocaleString()} cached, ${Math.round(u.cached / Math.max(1, u.prompt) * 100)}%)` : "") +
       ` · Output: ${(u.output || 0).toLocaleString()}` + (u.thinking ? ` (${u.thinking.toLocaleString()} thinking)` : "") +
       (cacheSaved ? `\nCache savings: ~${cacheSaved.toLocaleString()} tokens (~${Math.round(discountShare * 100)}% discount)` : "") +
-      (u.cacheDrops ? `${cacheSaved ? " · " : "\n"}${u.cacheDrops} cache drop${u.cacheDrops === 1 ? "" : "s"}` : "") : "";
+      (u.cacheDrops ? `${cacheSaved ? " · " : "\n"}${u.cacheDrops} cache drop${u.cacheDrops === 1 ? "" : "s"}` : "") +
+      (u.memoryToolCacheDrops ? `\n${u.memoryToolCacheDrops} cache drop${u.memoryToolCacheDrops === 1 ? "" : "s"} after memory tool change` : "") : "";
     this.statusBar.text = `$(symbol-misc) ${!tokens && unbilled ? `${compact(unbilled)} assist` : compact(tokens)}${left}`;
     this.statusBar.tooltip = `Solder: this chat has used ${tokens.toLocaleString()} tokens` +
       (unbilled ? ` on Tool models, and ${unbilled.toLocaleString()} on Assist models (free — depends on your gateway)` : "") +
