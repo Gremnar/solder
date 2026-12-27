@@ -110,6 +110,17 @@ class SavedOtherwise extends ToolError {}
 class UnsavedEdit extends ToolError {}
 class UnverifiedFile extends ToolError {}
 
+/** Only an intact created/copied item can be retried from the local Undo UI. */
+class TrashFailed extends Error {
+  /** @param {string} confirmed @param {boolean} force @param {string} identity */
+  constructor(confirmed, force, identity) {
+    super("Moving the item to the Recycle Bin failed. Check the item and try Undo again.");
+    this.confirmed = confirmed;
+    this.force = force;
+    this.identity = identity;
+  }
+}
+
 /** A missed edit shows at most this many of the file's lines around where it was meant to go. */
 const MISS_LINES = 40;
 /** ... and old_text found in several places, this many of them, with a line either side. */
@@ -2933,9 +2944,9 @@ class WorkspaceTools {
   /**
    * Put a changed file back as it was before the step (or remove one the step created).
    * Without `force: true`, refuses if the file has changed since the step so later work isn't lost silently.
-   * @param {any} change @param {{force?: boolean, confirmed?: string}} [options]
+   * @param {any} change @param {{force?: boolean, confirmed?: string, retry?: TrashFailed, permanent?: boolean}} [options]
    */
-  async undo(change, { force = false, confirmed } = {}) {
+  async undo(change, { force = false, confirmed, retry, permanent = false } = {}) {
     if (change.removed && change.uncertain && fs.existsSync(change.path)) {
       const note = change.backup && fs.existsSync(change.backup) ? " Recover missing items from the backup using Review." : " No backup is available.";
       throw new Error("Removal was interrupted. Existing items were left in place." + note);
@@ -3007,8 +3018,29 @@ class WorkspaceTools {
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
-    if (change.copied) {
-      if (fs.existsSync(change.path)) await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
+    if (change.copied || change.created) {
+      // existsSync also returns false on access errors. Only a confirmed
+      // absence counts as already gone. Never infer success from rejection.
+      if (!vacant(change.path)) {
+        if (retry || permanent) {
+          if (!(retry instanceof TrashFailed) || retry.confirmed !== stamp || this.dirty(change.path)
+            || (permanent && !retry.identity) || (retry.identity && collisionStamp(change.path) !== retry.identity)) {
+            throw new Error("Cannot verify " + change.shown + " for Undo. Check it again.");
+          }
+          verify();
+        }
+        try {
+          await vscode.workspace.fs.delete(uri, { ...(change.copied ? { recursive: true } : {}), useTrash: !permanent });
+        } catch (error) {
+          if (permanent || retry) throw error;
+          verify();
+          if (this.dirty(change.path)) throw error;
+          fs.lstatSync(change.path); // still present and accessible
+          throw new TrashFailed(stamp, force, collisionStamp(change.path));
+        }
+      } else if (retry || permanent) {
+        throw new Error(change.shown + " disappeared while waiting for Undo. Check it again.");
+      }
       removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
@@ -3021,11 +3053,6 @@ class WorkspaceTools {
       }
       fs.mkdirSync(path.dirname(change.path), { recursive: true });
       fs.cpSync(change.backup, change.path, { recursive: true, force: false, errorOnExist: true });
-      return;
-    }
-    if (change.created) {
-      if (fs.existsSync(change.path)) await vscode.workspace.fs.delete(uri, { useTrash: true });
-      removeEmpty(path.dirname(change.path), change.madeFolder);
       return;
     }
     if (!fs.existsSync(change.backup)) throw new Error(BACKUP_GONE);
@@ -5127,4 +5154,4 @@ function validScratchRoot(raw) {
   return full;
 }
 
-module.exports = { savedTextHash: hash, folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, runsPrograms, followedLater, planEdit, withContext, realPath, within, withoutSignatureLines, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };
+module.exports = { savedTextHash: hash, folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, TrashFailed, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, runsPrograms, followedLater, planEdit, withContext, realPath, within, withoutSignatureLines, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };

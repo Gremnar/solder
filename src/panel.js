@@ -36,7 +36,7 @@ const { KnowledgeError } = require("./knowledge.js");
 const { KnowledgeSend } = require("./knowledge-send.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
-const { WorkspaceTools, plainNames, ownFile, validGitRef, realPath, within } = require("./tools.js");
+const { WorkspaceTools, TrashFailed, plainNames, ownFile, validGitRef, realPath, within } = require("./tools.js");
 const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
@@ -339,6 +339,29 @@ const POLICY_MS = 30 * 60_000;
 /** The least time a failed automatic summary's notice stays up before thinking or the reply's words replace it. */
 const COMPACT_NOTICE_MS = 5_000;
 const COMPACT_FAILED_STATUS = "Couldn't summarise the older part of this chat; sending it as it is.";
+
+/** Release the lock for the decision. Only the failed item gets this
+ * choice, even in Undo all. Reacquire and check the original stamp.
+ * @param {SolderPanel} panel @param {any} chat @param {any} change @param {string[]} locks
+ * @param {()=>boolean} current @param {()=>Promise<boolean>} apply */
+async function undoLocked(panel, chat, change, locks, current, apply) {
+  try { return await panel.pathLock.withPaths(locks, apply); }
+  catch (error) {
+    if (!(error instanceof TrashFailed) || !current()) throw error;
+    const buttons = ["Retry Recycle Bin"];
+    if (error.identity) buttons.push("Delete permanently");
+    const detail = change.path + "\n\nThe item may be in use or this drive may not support the Recycle Bin. Retry now or cancel and try Undo later."
+      + (error.identity ? " Permanent deletion bypasses the Recycle Bin and cannot be undone." : "");
+    const pick = await vscode.window.showWarningMessage("Could not move " + change.shown + " to the Recycle Bin.",
+      { modal: true, detail }, ...buttons);
+    if (!pick || !buttons.includes(pick)) return false;
+    return panel.pathLock.withPaths(panel.tools.undoLocks(change), async () => {
+      if (!current() || panel.isChatBusy(chat.id)) return false;
+      await panel.tools.undo(change, { force: error.force, confirmed: error.confirmed, retry: error, permanent: pick === "Delete permanently" });
+      return true;
+    });
+  }
+}
 
 class SolderPanel {
   /** @param {vscode.ExtensionContext} context */
@@ -5371,7 +5394,7 @@ class SolderPanel {
       force = true;
     }
     const locks = this.tools.undoLocks(change);
-    const applied = await this.pathLock.withPaths(locks, async () => {
+    const applied = await undoLocked(this, chat, change, locks, current, async () => {
       if (!current()) return false;
       await this.tools.undo(change, { force, confirmed });
       return true;
@@ -5463,7 +5486,7 @@ class SolderPanel {
       const locks = this.tools.undoLocks(change);
       const touched = locks.some((p) => unwound.has(path.resolve(p).toLowerCase()));
       try {
-        const applied = await this.pathLock.withPaths(locks, async () => {
+        const applied = await undoLocked(this, chat, change, locks, current, async () => {
           // Once this batch has started, finish recording its changes on the source chat.
           if (!done && !current()) return false;
           // A later move or create may just have restored this path. In that
@@ -5475,7 +5498,11 @@ class SolderPanel {
           await this.tools.undo(change, { force: confirmed !== undefined, confirmed });
           return true;
         });
-        if (applied === false) return;
+        if (applied === false) {
+          if (!done) return;
+          problem = "Undo cancelled.";
+          break;
+        }
       } catch (error) { problem = error instanceof Error ? error.message : String(error); break; }
       for (const p of locks) unwound.add(path.resolve(p).toLowerCase());
       if (change?.path) this.preview.onFileChanged(change.path, { bySolder: false }).catch(() => {});

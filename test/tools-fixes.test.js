@@ -1828,6 +1828,81 @@ test("move refuses a destination junction redirected while preparing the parent"
   } finally { api.createDirectory = createDirectory; done(); }
 });
 
+test("Undo retries Trash or deletes only the confirmed copy after rechecking under the lock", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  for (const mode of ["retry", "permanent", "changed", "dirty", "failed"]) {
+    const { top, tools, done } = workspace("trash");
+    const window = vscodeStub.window, api = /** @type {any} */ (vscodeStub.workspace.fs);
+    const original = { ...api };
+    try {
+      fs.writeFileSync(path.join(top, "one"), "original");
+      api.copy = async (/** @type {any} */ from, /** @type {any} */ to) => fs.copyFileSync(from.fsPath, to.fsPath);
+      const { change } = await tools.moveItem({ from: "one", to: "two", copy: true }, chat);
+      const meta = { change, undone: false };
+      const pathLock = new PathLock();
+      const panel = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock, chat: { id: "c1", messages: [{ role: "tool", tool_call_id: "t", meta }] },
+        isChatBusy: () => false, preview: { onFileChanged: async () => {} }, store: { save: async () => {} }, post() {},
+      });
+      const calls = /** @type {boolean[]} */ ([]);
+      api.delete = async (/** @type {any} */ uri, /** @type {any} */ options) => {
+        calls.push(options.useTrash);
+        if (calls.length === 1 || mode === "failed") throw new Error("busy");
+        await original.delete(uri, options);
+      };
+      vscodeStub.window = { showWarningMessage: async (_msg, options, ...buttons) => {
+        assert.ok(options.modal && options.detail.includes(change.path) && buttons.includes("Delete permanently"));
+        if (mode === "changed") {
+          void pathLock.withPaths([change.path], async () => {
+            await new Promise(resolve => setImmediate(resolve));
+            fs.writeFileSync(change.path, "updated");
+          });
+        }
+        if (mode === "dirty") openDoc(change.path).isDirty = true;
+        return mode === "retry" || mode === "failed" ? "Retry Recycle Bin" : "Delete permanently";
+      } };
+      if (mode === "changed" || mode === "dirty" || mode === "failed") {
+        await assert.rejects(panel.undo("t"), /changed while waiting|busy/);
+        assert.ok(!meta.undone && fs.existsSync(change.path));
+        assert.deepEqual(calls, mode === "failed" ? [true, true] : [true]);
+      } else {
+        await panel.undo("t");
+        assert.ok(meta.undone && !fs.existsSync(change.path));
+        assert.deepEqual(calls, [true, mode === "retry"]);
+      }
+    } finally { vscodeStub.window = window; delete api.copy; Object.assign(api, original); done(); }
+  }
+});
+
+test("cancelling a Recycle Bin failure saves earlier Undo all progress and leaves the rest actionable", async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("undo-stop");
+  const window = vscodeStub.window, api = vscodeStub.workspace.fs, remove = api.delete;
+  try {
+    const items = [];
+    for (const name of ["one.txt", "two.txt", "three.txt"]) {
+      const { change } = await tools.writeFile({ path: name, content: name }, chat);
+      items.push({ role: "tool", tool_call_id: name, meta: { change, undone: false } });
+    }
+    const source = { id: "c1", messages: items, notes: [] };
+    let saved = "";
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock(), chat: source,
+      isChatBusy: () => false, preview: { onFileChanged: async () => {} }, store: { save: async () => { saved = JSON.stringify(source); } }, post() {} });
+    api.delete = async (uri, options) => {
+      assert.equal(options.useTrash, true);
+      if (uri.fsPath === path.join(top, "two.txt")) throw new Error("busy");
+      await remove(uri, options);
+    };
+    vscodeStub.window = { showWarningMessage: async (msg) => msg.includes("Undo all") ? "Undo all" : undefined };
+    await panel.undoEntries(source, items.flatMap(item => panel.messageChanges(item)), "this task");
+    assert.deepEqual(JSON.parse(saved).messages.map((/** @type {any} */ m) => m.meta.undone), [true, false, false]);
+    assert.equal(source.notes.length, 1);
+    assert.deepEqual(items.map(m => fs.existsSync(m.meta.change.path)), [false, true, true]);
+  } finally { vscodeStub.window = window; api.delete = remove; done(); }
+});
+
 test("forced move Undo only trashes the exact collision confirmed in the panel", async () => {
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
