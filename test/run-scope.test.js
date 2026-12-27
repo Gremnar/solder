@@ -1289,3 +1289,17 @@ test("steering during a folder lock wait skips the queued write before it reache
   assert.equal(requests.length, 2);
   assert.match(requests[1].messages.at(-1).content, /Not run:.*[\s\S]*Leave it alone/);
 });
+
+test("a steer queued during write preflight still arrives before the file is created", async t => {
+  const { a, panel, host, chat } = fixture(t);
+  const requests = /** @type {any[]} */ ([]);
+  const engine = new Engine({ host, settings: panel.settings, onEvent() {},
+    client: { async reply(req) { requests.push(req); return reply(requests.length === 1 ? [write] : []); } } });
+  t.mock.method(api.workspace.fs, "createDirectory", async () => {
+    setImmediate(() => engine.steer("Keep the original."));
+  });
+  await engine.ask(chat, "Write the result.");
+  assert.equal(fs.existsSync(path.join(a, "result.txt")), false);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].messages.at(-1).content, /Keep the original/);
+});

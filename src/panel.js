@@ -657,7 +657,7 @@ class SolderPanel {
             if (doc?.uri?.scheme !== "file") return;
             this.preview.onFileChanged(doc.uri.fsPath, { bySolder: false }).catch(() => {});
             if (this.settingsScreen?.view) {
-              if (doc.uri.fsPath.toLowerCase().endsWith(".md")) this.settingsScreen.refreshSkills().catch(() => {});
+              if (this.settingsScreen._activeTab === "skills" && doc.uri.fsPath.toLowerCase().endsWith(".md")) this.settingsScreen.refreshSkills().catch(() => {});
               if (this.settingsScreen._activeTab === "rules") this.settingsScreen.refreshInstructions().catch(() => {});
             }
           })] : []),
@@ -693,6 +693,7 @@ class SolderPanel {
         if (["docsFolders", "docsSearch", "embeddingModel", "embeddingsCache", "embedDailyBudget", "embedTokensPerMinute"]
           .some((k) => event.affectsConfiguration(`solder.${k}`))) this.tools.refreshDocs();
         if (event.affectsConfiguration("solder.scratchFolder")) this.useChat(this.chat);
+        if (this.projectsView?.page && ["skillsFolders", "skillsOff", "instructionFiles"].some(k => event.affectsConfiguration("solder." + k))) this.post();
       }),
     );
     // The organisation's policy, read again every so often (Group Policy refreshes about every 90 minutes).
@@ -1454,6 +1455,10 @@ class SolderPanel {
         const guard = () => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
           if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
+          // Check before admission and again after edit preflight yields, never partway through a save.
+          if (locks.length && ctx.mayStart && !ctx.mayStart()) {
+            return { failed: true, output: TEXTS.notRunSteered, summary: "Not run: " + name };
+          }
           if (locks.length && readOnly()) return { failed: true, output: TEXTS.readOnly, summary: "Read-only" };
           if (name === "remove_item" && !ctx.reason) {
             // A missing path never reaches delete, even if it appears while we wait.
@@ -1486,10 +1491,6 @@ class SolderPanel {
         const res = await this.pathLock.withPaths(locks, async () => {
           // Let input queued during preflight run before a fresh locked check.
           if (locks.length) await new Promise(resolve => setImmediate(resolve));
-          // Check steering once at admission, never partway through a started save.
-          if (!ctx.signal?.aborted && locks.length && ctx.mayStart && !ctx.mayStart()) {
-            return { failed: true, output: TEXTS.notRunSteered, summary: "Not run: " + name };
-          }
           return guard() || tools.run(name, args, { ...ctx, guard, revision });
         }, ctx.signal)
           .catch((error) => {
@@ -2934,8 +2935,10 @@ class SolderPanel {
   /** @param {string} folder @param {string} [name] the rules file whose Edit was clicked (one of the instruction file names) */
   async openProjectRules(folder, name = "") {
     if (!this.projects.has(folder)) return;
+    const view = this.projectsView;
     const problem = await this.openInstructions(path.resolve(folder), name);
     this.projectChanged(folder);
+    if (view !== this.projectsView || view?.page !== folder) return;
     if (problem) this.projectNotice(problem, "bad"); else this.post();
   }
 
@@ -2946,11 +2949,12 @@ class SolderPanel {
     // The project's own skills folder: one that's a link leading out of the project isn't written to.
     const into = ownSkillsFolder(path.resolve(folder));
     if (!into) { this.projectNotice("This project's skills folder leads outside the project, so Solder won't add skills there.", "bad"); return; }
+    const view = this.projectsView;
     const made = await this.createSkill(name, when, into);
-    if ("problem" in made) { this.projectNotice(made.problem, "bad"); return; }
-    if (!this.projectsView) return; // Projects closed meanwhile
     this.projectChanged(folder);
-    Object.assign(this.projectsView, { skillForm: false, notice: "", noticeKind: "" });
+    if (view !== this.projectsView || view.page !== folder) return;
+    if ("problem" in made) { this.projectNotice(made.problem, "bad"); return; }
+    Object.assign(view, { skillForm: false, notice: "", noticeKind: "" });
     this.post();
   }
 
@@ -3047,15 +3051,45 @@ class SolderPanel {
     this.post();
   }
 
+  /** Capture the destination before the first slow Explorer stat. @param {vscode.Uri[]} list */
+  async attachFromExplorer(list) {
+    const chat = this.chat;
+    if (!list.length) return;
+    /** @type {Map<string, number>} */
+    const sizes = new Map();
+    const kept = new Array(list.length);
+    let cursor = 0;
+    const workers = Math.min(6, list.length);
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (cursor < list.length) {
+        const i = cursor++;
+        const u = list[i];
+        if (!u?.fsPath) continue;
+        try {
+          const st = await fs.promises.stat(u.fsPath);
+          if (st.isFile()) { kept[i] = u; sizes.set(u.fsPath, st.size); }
+        } catch { /* skip missing or unreadable entries */ }
+      }
+    }));
+    const files = kept.filter(Boolean);
+    if (!files.length) { vscode.window.showInformationMessage("No readable files to attach."); return; }
+    if (chat === this.chat) await vscode.commands.executeCommand("solder.chat.focus");
+    await this.attachFiles(files, sizes, chat);
+    if (chat === this.chat) this.focusInput();
+  }
+
   /**
    * Attach text files (the paperclip): each is read now. One of a size to send goes whole, after your message; a longer
    * one goes by its path, for the model to read the parts it needs (without asking: you attached it). Word, Excel and
    * PowerPoint files go as their text, as read_file reads them. @param {vscode.Uri[]} [given] for the checks
    * @param {Map<string, number>} [prefetchedSizes]
+   * @param {any} [chat] original recipient, even while focus or a pending Settings save waits
    */
-  async attachFiles(given, prefetchedSizes) {
-    if (!(await this.showChat())) return;
-    const chat = this.chat, into = this.attachments;
+  async attachFiles(given, prefetchedSizes, chat = this.chat) {
+    if (chat === this.chat && !(await this.showChat())) return;
+    if (this.store?.removed?.has(chat.id)) return;
+    const into = this.drafts.get(chat.id) || [];
+    this.drafts.set(chat.id, into);
     const picking = this.picking ??= /** @type {Map<any[], number>} */ (new Map());
     picking.set(into, (picking.get(into) || 0) + 1);
     try { await this.pickAttachments(into, given, { chat, sizes: prefetchedSizes }); }

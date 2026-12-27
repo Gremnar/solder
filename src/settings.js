@@ -62,7 +62,7 @@ class SettingsScreen {
     if (await policy.refresh().catch(() => false)) this.hooks.policyChanged?.();
     if (seq !== this._seq) return;
     if (validTab) { this._activeTab = validTab; this._tabSeq++; }
-    const values = await this.values();
+    const values = await this.values({ opening: true });
     if (seq !== this._seq) return;
     this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "",
       invalidField: "", invalidValue: "", validationFailed: false, keyDirty: false, ...values, ...extra };
@@ -137,7 +137,7 @@ class SettingsScreen {
     this.view.kindsListed = (config.get("assistModels", []) || []).length > 0;
   }
 
-  /** @param {{instructionsHere?: any, skills?: any[]}} [opts] */
+  /** @param {{instructionsHere?: any, skills?: any[], opening?: boolean}} [opts] */
   async values(opts = {}) {
     const config = solderSettings();
     // The user's own folders (the organisation's are shown apart, and can't be changed here).
@@ -152,6 +152,9 @@ class SettingsScreen {
     const maxRoundsDefault = 0;
     const maxRoundsConfigured = isConfigured("maxRounds");
     const maxRounds = maxRoundsConfigured ? Number(config.get("maxRounds", 0)) : 0;
+    // Never copy a reused or superseded share snapshot over a newer tab refresh.
+    const instructionsSeq = opts.instructionsHere === undefined ? ++this._instructionsSeq : -1;
+    const skillsSeq = opts.skills === undefined ? ++this._skillsSeq : -1;
     const [savedKey, keyElsewhere, instructionsHere, skills] = await Promise.all([
       this.key.get(),
       this.key.elsewhere(),
@@ -169,7 +172,7 @@ class SettingsScreen {
       rules: String(config.get("rules", "")),
       instructionFiles: (config.get("instructionFiles", ["AGENTS.md"]) || []).join(", "),
       // This workspace's instruction file: where it goes, and whether it's there (it's one you make yourself).
-      instructionsHere,
+      ...(opts.opening || instructionsSeq === this._instructionsSeq ? { instructionsHere } : {}),
       docs: (Array.isArray(raw) ? raw : []).map((item) => typeof item === "string" ? { path: item, about: "" }
         : { path: String(item?.path ?? ""), about: String(item?.about ?? "") }).filter((d) => d.path),
       docsStatus: this.hooks.docs(),
@@ -212,7 +215,7 @@ class SettingsScreen {
       orgDocs: policy.orgDocs(), docsLocked: policy.locked("docsFolders"), orgRules: policy.orgRules, policyError: policy.error,
       version: String(this.context.extension?.packageJSON?.version ?? ""),
       skillsFolders: (config.own("skillsFolders", []) || []).map((/** @type {any} */ item) => String(typeof item === "string" ? item : item?.path ?? "")).filter(Boolean),
-      orgSkills: policy.orgSkills(), skillsLocked: policy.locked("skillsFolders"), skills, skillsOffered: MAX_SKILLS,
+      orgSkills: policy.orgSkills(), skillsLocked: policy.locked("skillsFolders"), ...(opts.opening || skillsSeq === this._skillsSeq ? { skills } : {}), skillsOffered: MAX_SKILLS,
       skillsHome: this.hooks.skillsHome(),
     };
   }
@@ -574,28 +577,24 @@ class SettingsScreen {
         const off = offNames(config.get("skillsOff", [])).filter((name) => name !== key);
         if (skill.on) off.push(key);
         await config.update("skillsOff", off.length ? off : undefined, vscode.ConfigurationTarget.Global);
-        const nextSkills = await this.skills();
         if (!current()) return;
-        Object.assign(view, { skills: nextSkills, notice: "", noticeKind: "" });
+        await this.refreshSkills();
+        if (!current()) return;
+        Object.assign(view, { notice: "", noticeKind: "" });
         changed();
         return;
       }
       case "deleteSkill": {
         if (await this.hooks.deleteSkill(String(message.name || ""))) {
           if (!current()) return;
-          const nextSkills = await this.skills();
-          if (!current()) return;
-          Object.assign(view, { skills: nextSkills });
-          changed();
+          await this.refreshSkills();
         }
         return;
       }
       case "openInstructions": {
         const problem = await this.hooks.openInstructions();
         if (!current()) return;
-        const instructionsHere = await Promise.resolve(this.hooks.instructions());
-        if (!current()) return;
-        Object.assign(view, { instructionsHere });
+        await this.refreshInstructions();
         note(problem, problem ? "bad" : "");
         return;
       }

@@ -133,6 +133,15 @@ test("async attachFiles preserves exact order under out-of-order delays, stays b
   assert.deepEqual((panel.drafts.get(chatA.id) || []).map((/** @type {any} */ a) => a.name), ["first.txt", "pic.png"], "lands in original chat A with Tool model check");
   assert.deepEqual(panel.drafts.get(chatB.id) || [], [], "never leaks into switched chat B");
 
+  // Explorer must capture the draft even before its first stat completes.
+  panel.chat = chatA;
+  panel.drafts.delete(chatA.id);
+  const fromExplorer = panel.attachFromExplorer([vscodeApi.Uri.file(f1)]);
+  panel.chat = chatB;
+  await fromExplorer;
+  assert.equal(panel.drafts.get(chatA.id)[0].name, "first.txt");
+  assert.deepEqual(panel.drafts.get(chatB.id) || [], []);
+
   // 3. Deleting the target chat mid-async-read drops the draft cleanly without notices or resurrection.
   panel.chat = chatA;
   panel.drafts.delete(chatA.id);
@@ -203,9 +212,27 @@ test("sendQueued revalidates path attachments asynchronously without duplicate s
   assert.deepEqual((panel.drafts.get(chatA.id) || []).map((/** @type {any} */ a) => a.name), ["present.log"]);
   assert.ok(infos.some((m) => /missing\.log \(no longer there\)/.test(m)));
 
+  const beginMock = t.mock.method(panel, "beginRun", () => null);
+  for (const change of ["folder", "permissions", "run"]) {
+    panel.drafts.delete(chatA.id);
+    gate = Promise.withResolvers();
+    const pending = panel.sendQueued(chatA, { text: "Wait", restore: [{
+      typed: "Wait", chatId: chatA.id, kept: [atts[0]], attachments: [atts[0]], recipient: panel.steerRecipient(chatA),
+    }] });
+    if (change === "folder") panel.folderOf = () => "new";
+    if (change === "permissions") vscodeApi.workspace.isTrusted = false;
+    if (change === "run") panel.runs.add({ id: chatA.id, chat: chatA, engine: {}, tools: {} });
+    gate.resolve();
+    await pending;
+    assert.equal(beginMock.mock.callCount(), 0, change);
+    assert.equal(panel.drafts.get(chatA.id)[0].name, "present.log", change);
+    panel.folderOf = () => "";
+    vscodeApi.workspace.isTrusted = true;
+    panel.runs = new RunRegistry();
+  }
+
   // 2. Chat deleted while async path revalidation is in flight starts nothing and recovers nothing.
   panel.drafts.delete(chatA.id);
-  const beginMock = t.mock.method(panel, "beginRun");
   gate = Promise.withResolvers();
   const qPromise = panel.sendQueued(chatA, {
     text: "Should drop",
@@ -295,6 +322,19 @@ test("instructionsStatusAsync and listSkillsAsync match sync semantics off the U
   assert.equal(skillCalls, 2, "tab switch to Skills triggers one async refresh");
   await new Promise((r) => setTimeout(r, 1750));
   assert.equal(skillCalls, 2, "idle Skills tab does not poll every 1.5s");
+
+  // A save waiting on key storage must not roll back a newer Skills refresh.
+  const wait = Promise.withResolvers(), started = Promise.withResolvers();
+  const keyRead = t.mock.method(screen.key, "get", async () => { started.resolve(); await wait.promise; return "k"; });
+  const save = screen.handle({ action: "set", field: "effort", value: "high" });
+  await started.promise;
+  skillGate = Promise.withResolvers();
+  skillGate.resolve([]);
+  await screen.refreshSkills();
+  wait.resolve();
+  await save;
+  keyRead.mock.restore();
+  assert.deepEqual(screen.view.skills, []);
 
   // Stale async refresh that resolves after close/reopen does not clobber the newer screen.
   skillGate = Promise.withResolvers();
