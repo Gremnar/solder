@@ -2405,6 +2405,7 @@ class SolderPanel {
     if (!found || found.org) return;
     try { setProjectSwitch(folder, found.skill.name, on === found.everywhere ? null : on); }
     catch (error) { this.projectNotice(error instanceof Error ? error.message : String(error), "bad"); return; }
+    this.projectChanged(folder);
     this.post();
   }
 
@@ -2442,6 +2443,16 @@ class SolderPanel {
     if (!this.projectsView) return;
     Object.assign(this.projectsView, { notice: text, noticeKind: kind });
     this.post();
+  }
+
+  /** Discard any read begun before the change, keeping the visible page
+   * in place while the next post refreshes it. @param {string} folder */
+  projectChanged(folder) {
+    const cache = this._projectPageCache;
+    if (cache?.pending && projectKey(cache.view.page) === projectKey(folder)) {
+      this._projectPageCache = { ...cache, pending: undefined };
+      this._pageRead?.abort();
+    }
   }
 
   /** Read one display snapshot off the extension host. Posts during a read
@@ -2596,7 +2607,7 @@ class SolderPanel {
   /** @param {string} folder @param {string} name */
   renameProjectTo(folder, name) {
     if (!this.projects.has(folder)) return;
-    try { renameProject(folder, name); this.projectNames.clear(); this.projectNotice("Saved.", "ok"); }
+    try { renameProject(folder, name); this.projectNames.clear(); this.projectChanged(folder); this.projectNotice("Saved.", "ok"); }
     catch (error) { this.projectNotice(error instanceof Error ? error.message : String(error), "bad"); }
   }
 
@@ -2816,6 +2827,7 @@ class SolderPanel {
   async openProjectRules(folder, name = "") {
     if (!this.projects.has(folder)) return;
     const problem = await this.openInstructions(path.resolve(folder), name);
+    this.projectChanged(folder);
     if (problem) this.projectNotice(problem, "bad"); else this.post();
   }
 
@@ -2829,6 +2841,7 @@ class SolderPanel {
     const made = await this.createSkill(name, when, into);
     if ("problem" in made) { this.projectNotice(made.problem, "bad"); return; }
     if (!this.projectsView) return; // Projects closed meanwhile
+    this.projectChanged(folder);
     Object.assign(this.projectsView, { skillForm: false, notice: "", noticeKind: "" });
     this.post();
   }
@@ -2842,6 +2855,7 @@ class SolderPanel {
     if (pick !== "Delete") return;
     try { await vscode.workspace.fs.delete(vscode.Uri.file(skill.path), { useTrash: true }); }
     catch { await vscode.workspace.fs.delete(vscode.Uri.file(skill.path), { useTrash: false }); } // no recycle bin there (a share)
+    this.projectChanged(folder);
     this.post();
   }
 
@@ -4097,15 +4111,15 @@ class SolderPanel {
         if (given && !isProject(given)) return;
         return this.addProject(given || undefined);
       }
-      case "projectRename": this._projectPageCache = null; return this.renameProjectTo(String(message.path || ""), String(message.name ?? ""));
-      case "projectRemove": this._projectPageCache = null; return this.removeProject(String(message.path || ""));
+      case "projectRename": return this.renameProjectTo(String(message.path || ""), String(message.name ?? ""));
+      case "projectRemove": return this.removeProject(String(message.path || ""));
       case "projectChat": return this.newProjectChat(String(message.path || ""));
-      case "projectRules": this._projectPageCache = null; return this.openProjectRules(String(message.path || ""), String(message.name || ""));
+      case "projectRules": return this.openProjectRules(String(message.path || ""), String(message.name || ""));
       case "projectSkillForm": if (this.projectsView) { Object.assign(this.projectsView, { skillForm: !!message.open, notice: "", noticeKind: "" }); this.post(); } return;
-      case "projectSkillNew": this._projectPageCache = null; return this.createProjectSkill(String(message.path || ""), String(message.name ?? ""), String(message.when ?? ""));
-      case "projectSkillSwitch": this._projectPageCache = null; return this.switchProjectSkill(String(message.path || ""), String(message.name || ""), !!message.on);
-      case "projectSkillOpen": this._projectPageCache = null; return this.projectSkill(String(message.path || ""), String(message.name || ""), "open");
-      case "projectSkillDelete": this._projectPageCache = null; return this.projectSkill(String(message.path || ""), String(message.name || ""), "delete");
+      case "projectSkillNew": return this.createProjectSkill(String(message.path || ""), String(message.name ?? ""), String(message.when ?? ""));
+      case "projectSkillSwitch": return this.switchProjectSkill(String(message.path || ""), String(message.name || ""), !!message.on);
+      case "projectSkillOpen": return this.projectSkill(String(message.path || ""), String(message.name || ""), "open");
+      case "projectSkillDelete": return this.projectSkill(String(message.path || ""), String(message.name || ""), "delete");
       case "projectExport": await this.exportProject(String(message.path || "")); return;
       case "projectReveal": if (this.projects.has(String(message.path || ""))) await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(String(message.path))); return;
       case "attach": return this.attachFiles();

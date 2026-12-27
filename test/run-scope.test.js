@@ -72,7 +72,7 @@ const reply = (/** @type {any[]} */ calls) => ({ content: "Done", calls, finishR
 
 test("project labels and pages load off the panel, ignore late results and show changed switches", async t => {
   const { a, b, panel } = fixture(t);
-  const { createProject, projectKey, renameProject, setProjectSwitch } = require("../src/projects.js");
+  const { createProject, projectKey, renameProject } = require("../src/projects.js");
   for (const folder of [a, b]) createProject(folder);
   renameProject(a, "First");
   renameProject(b, "Second");
@@ -93,8 +93,9 @@ test("project labels and pages load off the panel, ignore late results and show 
   await Promise.all([first, second, label]);
   assert.equal(shown.name, "Second");
   assert.equal(shown.skills[0].on, true);
-  setProjectSwitch(b, "build", false);
   panel.post();
+  panel.switchProjectSkill(b, "build", false);
+  assert.equal(shown.name, "Second");
   await panel._projectPageCache.pending;
   assert.equal(shown.skills[0].on, false);
 });

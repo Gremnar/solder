@@ -349,7 +349,7 @@ class WorkspaceTools {
         digest.update(JSON.stringify([name, real, String(st.dev), String(st.ino), data.length]));
         digest.update(data);
       }
-      if (file.real && file.real !== target) return null;
+      if ((file.real && file.real !== target) || (rules.length && realPath(full) !== target)) return null;
       return { shown, full: target, bytes, stamp: digest.digest("hex") };
     } catch { return null; }
   }
