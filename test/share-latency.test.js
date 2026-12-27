@@ -162,6 +162,38 @@ test("async attachFiles preserves exact order under out-of-order delays, stays b
   assert.ok(infos.some((m) => /changed while it was being read/.test(m)));
 });
 
+test("a failed Recycle Bin request never retries deletion on a replaced personal or project skill", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "solder-skill-"));
+  const { panel } = makePanel(root);
+  require("../src/projects.js").createProject(root);
+  panel.projects = { has: () => true };
+  const skills = path.join(root, "skills");
+  cfgVals.set("skillsFolders", [skills]);
+  t.after(() => {
+    cfgVals.delete("skillsFolders");
+    delete vscodeApi.workspace.fs;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const personal = path.join(skills, "sample.md");
+  const project = path.join(root, ".solder", "skills", "other.md");
+  for (const file of [personal, project]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "When to use: Testing\n\nExample");
+  }
+  const calls = /** @type {any[]} */ ([]);
+  infos.length = 0;
+  t.mock.method(vscodeApi.window, "showWarningMessage", async () => "Delete");
+  vscodeApi.workspace.fs = { async delete(/** @type {{fsPath: string}} */ { fsPath }, /** @type {{useTrash: boolean}} */ { useTrash }) {
+    calls.push([fsPath, useTrash]);
+    await fs.promises.writeFile(fsPath, "newer revision");
+    throw new Error("Recycle Bin unavailable");
+  } };
+  assert.equal(await panel.deleteSkill("sample"), false);
+  await panel.projectSkill(root, "other", "delete");
+  assert.deepEqual(calls, [[personal, true], [project, true]]);
+  assert.equal(infos.filter(m => /Recycle Bin/.test(m)).length, 2);
+});
+
 test("sendQueued revalidates path attachments asynchronously without duplicate sync checks and honors deletion/recovery", async (t) => {
   infos.length = 0;
   cfgVals.clear();

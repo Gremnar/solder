@@ -106,6 +106,18 @@ async function realFolderPathAsync(target) {
   return fs.promises.realpath(target);
 }
 
+/** Skill deletion only asks for the Recycle Bin. A failed request may already have changed the file.
+ * @param {string} file */
+async function recycleSkill(file) {
+  try {
+    await vscode.workspace.fs.delete(vscode.Uri.file(file), { useTrash: true });
+    return true;
+  } catch {
+    vscode.window.showInformationMessage("Could not move the skill to the Recycle Bin. Check the file before trying again.");
+    return false;
+  }
+}
+
 /** Async variant of `tools.skillsFolders(given)` so Settings UI never stats share folders synchronously. @param {unknown} given */
 async function skillsFoldersAsync(given) {
   const raw = Array.isArray(given) ? given : [];
@@ -2971,8 +2983,7 @@ class SolderPanel {
     if (what === "open") { await vscode.window.showTextDocument(vscode.Uri.file(skill.path), { preview: false }); return; }
     const pick = await vscode.window.showWarningMessage(`Delete the project's skill ${skill.name}?`, { modal: true, detail: `${skill.path} goes to the recycle bin.` }, "Delete");
     if (pick !== "Delete") return;
-    try { await vscode.workspace.fs.delete(vscode.Uri.file(skill.path), { useTrash: true }); }
-    catch { await vscode.workspace.fs.delete(vscode.Uri.file(skill.path), { useTrash: false }); } // no recycle bin there (a share)
+    if (!(await recycleSkill(skill.path))) return;
     this.projectChanged(folder);
     this.post();
   }
@@ -3404,9 +3415,7 @@ class SolderPanel {
     if (org) { vscode.window.showInformationMessage("That skill comes from your organization."); return false; }
     const pick = await vscode.window.showWarningMessage(`Delete the skill ${skill.name}?`, { modal: true, detail: `${skill.path} goes to the recycle bin.` }, "Delete");
     if (pick !== "Delete") return false;
-    try { await vscode.workspace.fs.delete(vscode.Uri.file(skill.path), { useTrash: true }); }
-    catch { await vscode.workspace.fs.delete(vscode.Uri.file(skill.path), { useTrash: false }); } // no recycle bin there (a share)
-    return true;
+    return recycleSkill(skill.path);
   }
 
   /** The instruction files (AGENTS.md by default) at the top of each workspace folder. */
