@@ -156,8 +156,10 @@ class WorkerThreads {
   /** @param {Context} ctx @param {Thread} entry @param {string} key @param {any} [memo] */
   async currentAsync(ctx, entry, key, memo) {
     if (ctx.parent.id !== entry.parent) return false;
-    if (key && key === entry.binding && entry.expires > Date.now()
-      && hasHistory(ctx, entry.id, entry.chain) && await freshAsync(ctx, entry.files, memo)) return true;
+    const live = () => this.entries.get(entry.id) === entry && entry.expires > Date.now() && hasHistory(ctx, entry.id, entry.chain);
+    const current = key && key === entry.binding && live() && await freshAsync(ctx, entry.files, memo);
+    memo?.signal?.throwIfAborted();
+    if (current && live()) return true;
     this.drop(entry.id);
     return false;
   }
@@ -188,14 +190,14 @@ class WorkerThreads {
     const rows = [];
     /** @type {string | undefined} */
     let key;
-    /** @type {{reals: Map<string,string>, walks: Map<string,any>, rules: Map<string,any>} | undefined} */
+    /** @type {{reals: Map<string,string>, walks: Map<string,any>, rules: Map<string,any>, signal?:AbortSignal} | undefined} */
     let memo;
     for (const entry of [...this.entries.values()].reverse()) {
       if (entry.parent !== ctx.parent.id) continue;
       if (entry.scope ? readOnly : hasAssist) { entry.views.length = 0; continue; }
       if (key === undefined) {
         key = await bindingAsync(ctx, step);
-        memo = { reals: new Map(step?.homes || []), walks: new Map(), rules: new Map() };
+        memo = { signal: step?.signal, reals: new Map(step?.homes || []), walks: new Map(), rules: new Map() };
       }
       const alreadyVerified = !!step?.verified?.has(entry.id) && key === step.verifiedKey
         && this.entries.get(entry.id) === entry;
@@ -238,7 +240,7 @@ class WorkerThreads {
     if (view) view.valid = isAsync
       ? async (nextStep) => {
         const now = await bindingAsync(ctx, nextStep);
-        const memo = { reals: new Map(nextStep?.homes || []), walks: new Map(), rules: new Map() };
+        const memo = { signal: nextStep?.signal, reals: new Map(nextStep?.homes || []), walks: new Map(), rules: new Map() };
         const verified = new Set();
         let all = true;
         for (const id of ids) {

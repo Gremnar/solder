@@ -159,7 +159,7 @@ function readSkill(file) {
  * Async variant of `readSkill` for Settings UI paths, sharing the same stat-validated `SKILL_CACHE`.
  * @param {string} file the full path @returns {Promise<Skill>}
  */
-async function readSkillAsync(file) {
+async function readSkillAsync(file, /** @type {AbortSignal|undefined} */ signal = undefined) {
   const name = nameOf(file);
   const key = path.resolve(file).toLowerCase();
   /** @type {Skill} */
@@ -176,6 +176,7 @@ async function readSkillAsync(file) {
     if (cached && cached.mtimeNs === stat.mtimeNs && cached.ctimeNs === stat.ctimeNs && cached.size === stat.size) {
       return { ...cached.skill, path: file };
     }
+    signal?.throwIfAborted();
     raw = await fs.promises.readFile(file);
   } catch (error) {
     SKILL_CACHE.delete(key);
@@ -213,7 +214,7 @@ function listSkills(folders) {
  * bounded concurrency while preserving exact folder priority and alphabetical ordering.
  * @param {string[]} folders full paths @returns {Promise<Skill[]>}
  */
-async function listSkillsAsync(folders) {
+async function listSkillsAsync(folders, /** @type {AbortSignal|undefined} */ signal = undefined) {
   const dirLists = await Promise.all(folders.map(async (folder) => {
     try { return await fs.promises.readdir(folder, { withFileTypes: true }); } catch { return null; }
   }));
@@ -240,7 +241,8 @@ async function listSkillsAsync(folders) {
   await Promise.all(Array.from({ length: workers }, async () => {
     while (cursor < filesToRead.length) {
       const idx = cursor++;
-      found[idx] = await readSkillAsync(filesToRead[idx]);
+      signal?.throwIfAborted();
+      found[idx] = await readSkillAsync(filesToRead[idx], signal);
     }
   }));
   return found;

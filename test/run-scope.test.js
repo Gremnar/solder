@@ -1304,6 +1304,26 @@ test("a steer queued during write preflight still arrives before the file is cre
   assert.match(requests[1].messages.at(-1).content, /Keep the original/);
 });
 
+test("Stop while checking the workspace starts no new prompt reads or requests", async t => {
+  const { root, panel, run, chat, requests } = fixture(t);
+  delete panel.promptContext;
+  panel.onEvent = () => {};
+  const engine = panel.createEngine(run);
+  const stat = fs.promises.stat;
+  const late = [];
+  let stopped = false;
+  t.mock.method(fs.promises, "stat", async (/** @type {any} */ file, /** @type {any} */ options) => {
+    if (stopped) late.push(file);
+    const result = await stat(file, options);
+    if (file === root) { stopped = true; engine.stop(); }
+    return result;
+  });
+  await engine.ask(chat, "Read the project");
+  assert.ok(stopped);
+  assert.deepEqual(late, []);
+  assert.equal(requests.length, 0);
+});
+
 test("promptContextAsync and workerVersionAsync match sync results and detect same-size edits and late rules", async t => {
   const { a, panel, run, chat } = fixture(t);
   delete panel.promptContext;

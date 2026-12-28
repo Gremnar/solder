@@ -715,10 +715,19 @@ test("a panel read resolves once at admission, sees later disk and rule changes,
     const next = await host.runTool("read_file", args, ctx);
     assert.match(next.output, /two/);
     assert.match(next.keep, /new rule/);
-    fs.renameSync(dir, path.join(root, "old"));
     fs.mkdirSync(path.join(top, "outside"));
     fs.writeFileSync(path.join(top, "outside", "a.ps1"), "private");
-    fs.symlinkSync(path.join(top, "outside"), dir, "junction");
+    docs.length = 0;
+    const open = vscodeStub.workspace.openTextDocument;
+    t.mock.method(vscodeStub.workspace, "openTextDocument", async (/** @type {any} */ uri) => {
+      const document = await open(uri);
+      fs.renameSync(dir, path.join(root, "old"));
+      fs.symlinkSync(path.join(top, "outside"), dir, "junction");
+      return document;
+    });
+    const redirected = await host.runTool("read_file", args, ctx);
+    assert.ok(redirected.failed && redirected.output.includes(TEXTS.targetChanged));
+    assert.doesNotMatch(redirected.output, /private/);
     assert.equal((await host.runTool("read_file", args, ctx)).output, TEXTS.targetChanged);
     fs.renameSync(path.join(root, "src"), path.join(root, "moved"));
     fs.mkdirSync(path.join(root, "src"));

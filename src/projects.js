@@ -69,12 +69,12 @@ function ownFile(file, folder, maxBytes = Infinity, /** @type {string|undefined}
 }
 
 /** Async counterpart of `ownFile` for non-blocking prompt context on slow shares. */
-async function ownFileAsync(file, folder, maxBytes = Infinity, /** @type {string|undefined} */ checkedHome = undefined) {
+async function ownFileAsync(file, folder, maxBytes = Infinity, /** @type {string|undefined} */ checkedHome = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
   try {
     const stat = await fs.promises.stat(file);
     if (!stat.isFile() || stat.size > maxBytes) return false;
-    const real = (await realFolderPathAsync(file)).toLowerCase();
-    const home = (checkedHome ?? await realFolderPathAsync(folder)).toLowerCase().replace(/[\\/]+$/, "");
+    const real = (await realFolderPathAsync(file, signal)).toLowerCase();
+    const home = (checkedHome ?? await realFolderPathAsync(folder, signal)).toLowerCase().replace(/[\\/]+$/, "");
     return real.startsWith(home + path.sep);
   } catch { return false; }
 }
@@ -109,9 +109,10 @@ function isProject(folder) {
 
 /** As with realFolderPath, some mapped folders need the JS fallback.
  * @param {string} file */
-async function realFolderPathAsync(file) {
+async function realFolderPathAsync(file, /** @type {AbortSignal|undefined} */ signal = undefined) {
+  signal?.throwIfAborted();
   try { return await fs.promises.realpath(file); }
-  catch { return promisify(fs.realpath)(file); }
+  catch { signal?.throwIfAborted(); return promisify(fs.realpath)(file); }
 }
 
 /** Async version of readName: returns the project's name or null without blocking on slow network shares. @param {string} folder @returns {Promise<string | null>} */
@@ -190,7 +191,7 @@ function projectRules(full, ruleNames, /** @type {string|undefined} */ home = un
 
 /** Async counterpart of `projectRules`, preserving exact ruleNames order with low concurrency.
  * @param {string} full @param {string[]} ruleNames @param {string} [home] */
-async function projectRulesAsync(full, ruleNames, home = undefined) {
+async function projectRulesAsync(full, ruleNames, home = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
   const valid = ruleNames.filter((rule) => /^[^\\/:]+$/.test(rule) && rule !== "." && rule !== "..");
   if (!valid.length) return [];
   /** @type {({name: string, text: string, cut: boolean} | null)[]} */
@@ -199,10 +200,12 @@ async function projectRulesAsync(full, ruleNames, home = undefined) {
   const workers = Math.min(4, valid.length);
   await Promise.all(Array.from({ length: workers }, async () => {
     while (cursor < valid.length) {
+      signal?.throwIfAborted();
       const i = cursor++;
       const rule = valid[i];
       const file = path.join(full, rule);
-      if (!(await ownFileAsync(file, full, Infinity, home))) continue;
+      if (!(await ownFileAsync(file, full, Infinity, home, signal))) continue;
+      signal?.throwIfAborted();
       try {
         const text = (await fs.promises.readFile(file, "utf8")).replace(/^\uFEFF/, "");
         if (text.trim()) out[i] = { name: rule, text: text.slice(0, MAX_RULES_CHARS), cut: text.length > MAX_RULES_CHARS };
@@ -214,13 +217,14 @@ async function projectRulesAsync(full, ruleNames, home = undefined) {
 
 /** Async counterpart of `projectPrompt`: reads metadata and rules concurrently using the verified folder realpath.
  * @param {string} folder @param {string[]} names @param {string} [home] */
-async function projectPromptAsync(folder, names, home = undefined) {
+async function projectPromptAsync(folder, names, home = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
   const full = path.resolve(folder);
   let resolvedHome = home;
   if (!resolvedHome) {
     try { resolvedHome = await realFolderPathAsync(full); } catch { return null; }
   }
-  const [data, rules] = await Promise.all([readDataAsync(full, resolvedHome), projectRulesAsync(full, names, resolvedHome)]);
+  signal?.throwIfAborted();
+  const [data, rules] = await Promise.all([readDataAsync(full, resolvedHome, signal), projectRulesAsync(full, names, resolvedHome, signal)]);
   return data && { path: full, name: label(full, data), switches: switchesFrom(data.skills), rules };
 }
 
@@ -567,10 +571,11 @@ function readData(folder, /** @type {string|undefined} */ home = undefined) {
 }
 
 /** Async counterpart of `readData`. @param {string} folder @returns {Promise<Record<string, any> | null>} */
-async function readDataAsync(folder, /** @type {string|undefined} */ home = undefined) {
+async function readDataAsync(folder, /** @type {string|undefined} */ home = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
   const file = path.join(folder, DIR, FILE);
   try {
-    if (!(await ownFileAsync(file, folder, MAX_PROJECT_FILE_BYTES, home))) return null;
+    if (!(await ownFileAsync(file, folder, MAX_PROJECT_FILE_BYTES, home, signal))) return null;
+    signal?.throwIfAborted();
     const text = await fs.promises.readFile(file, "utf8");
     const data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
     return data && typeof data === "object" && !Array.isArray(data) ? data : null;

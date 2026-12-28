@@ -1040,11 +1040,11 @@ class SolderPanel {
           return hashBind(meta.model, meta.location, step.context);
         }
         const homes = new Map();
-        const ok = meta.location.currentAsync ? await meta.location.currentAsync(homes) : meta.location.current(homes);
+        const ok = meta.location.currentAsync ? await meta.location.currentAsync(homes, step?.signal) : meta.location.current(homes);
         if (!ok) return "";
         const context = this.promptContext !== SolderPanel.prototype.promptContext
           ? this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location: meta.location, homes })
-          : await this.promptContextAsync({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location: meta.location, homes });
+          : await this.promptContextAsync({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location: meta.location, homes }, step);
         if (step) { step.parent = parent; step.tools = tools; step.location = meta.location; step.homes = homes; step.context = context; }
         return hashBind(meta.model, meta.location, context);
       },
@@ -1107,14 +1107,14 @@ class SolderPanel {
               || !!request.assist !== (lane === "assist")) throw new Error(TEXTS.targetChanged);
           } }) },
           host: {
-            systemPrompt: async (/** @type {any} */ c) => systemPrompt({
-              ...(this.promptContext !== SolderPanel.prototype.promptContext ? this.promptContext(c) : await this.promptContextAsync(c)),
+            systemPrompt: async (/** @type {any} */ c, /** @type {any} */ step = undefined) => systemPrompt({
+              ...(this.promptContext !== SolderPanel.prototype.promptContext ? this.promptContext(c) : await this.promptContextAsync(c, false, undefined, step)),
               readOnly: mode === "read" || readOnly(),
               allowDelegate: false,
               subagentPrompt: mode === "edit" ? SUBAGENT.editSystem(shownScope) : SUBAGENT.readSystem,
             }),
-            assistContext: async (/** @type {any} */ c) => ({
-              ...(this.promptContext !== SolderPanel.prototype.promptContext ? this.promptContext(c) : await this.promptContextAsync(c)),
+            assistContext: async (/** @type {any} */ c, /** @type {AbortSignal|undefined} */ signal = undefined) => ({
+              ...(this.promptContext !== SolderPanel.prototype.promptContext ? this.promptContext(c) : await this.promptContextAsync(c, false, undefined, { signal })),
               readOnly: true, scratchFolder: "",
             }),
             runTool: (/** @type {string} */ n, /** @type {any} */ a, /** @type {any} */ c) => subTools.run(n, a, c),
@@ -1506,10 +1506,10 @@ class SolderPanel {
         if (note?.chat === target) note.titleSave = saved;
         await saved;
       },
-      reviewSystem: async (/** @type {any} */ chat) => {
+      reviewSystem: async (/** @type {any} */ chat, /** @type {AbortSignal|undefined} */ signal = undefined) => {
         const { workspace, folders, instructions, rules } = this.promptContext !== SolderPanel.prototype.promptContext
           ? this.promptContext(chat, true)
-          : await this.promptContextAsync(chat, true);
+          : await this.promptContextAsync(chat, true, undefined, { signal });
         return systemPrompt({ workspace, folders, instructions, rules, readOnly: true, allowDelegate: false });
       },
       editScope: (/** @type {string[]} */ paths) => {
@@ -1520,9 +1520,9 @@ class SolderPanel {
         return scope.logical.every(p => tools.singleFile(p)) ? scope : null;
       },
       // The same facts, for an Assist model's introduction (which says them in its own words).
-      assistContext: async (/** @type {any} */ chat) => this.promptContext !== SolderPanel.prototype.promptContext
+      assistContext: async (/** @type {any} */ chat, /** @type {AbortSignal|undefined} */ signal = undefined) => this.promptContext !== SolderPanel.prototype.promptContext
         ? this.promptContext(chat)
-        : await this.promptContextAsync(chat),
+        : await this.promptContextAsync(chat, false, undefined, { signal }),
       // File identity for comparing dependencies only. Permission to edit is
       // checked separately, even when a worker cannot be assigned this path.
       changePaths: (/** @type {string[]} */ paths) => paths.flatMap(raw => {
@@ -1697,27 +1697,32 @@ class SolderPanel {
    * Verifies pinned location, then reads root instructions, project metadata/rules, skills and git presence concurrently.
    * @param {any} [chat] @param {boolean} [instructionsOnly] @param {{location:any, homes:Map<string,string>}} [checked] @param {any} [step] */
   async promptContextAsync(chat = this.chat, instructionsOnly = false, checked = undefined, step = undefined) {
+    const signal = step?.signal;
+    signal?.throwIfAborted();
     const child = this.childRuns.get(chat.id);
     const active = this.runs.get(chat.id)?.tools || child?.tools;
     const location = active?.location || child?.location;
     const tools = active || this.tools;
     const homes = checked && location === checked.location ? checked.homes : new Map();
     if (location && location !== checked?.location) {
-      const ok = location.currentAsync ? await location.currentAsync(homes) : location.current(homes);
+      const ok = location.currentAsync ? await location.currentAsync(homes, signal) : location.current(homes);
       if (!ok) throw new Error(TEXTS.targetChanged);
     }
     const folder = String((location || chat)?.project || "");
     const atRoot = folder && this.tools.roots().some(root => projectKey(root) === projectKey(folder));
     const hasProject = !!(folder && this.projects.has(folder));
     const isReadOnly = readOnly();
+    signal?.throwIfAborted();
     const [instructions, project, rawSkills, writableSkillsFolder, hasGit, orgFolders] = await Promise.all([
-      this.instructionsAsync(homes),
-      hasProject ? projectPromptAsync(folder, atRoot ? [] : this.ruleNames(), homes.get(path.resolve(folder))) : Promise.resolve(null),
-      instructionsOnly ? Promise.resolve(null) : (tools.skillsAsync ? tools.skillsAsync(true, homes) : Promise.resolve(tools.skills(true, homes))),
+      this.instructionsAsync(homes, signal),
+      hasProject ? projectPromptAsync(folder, atRoot ? [] : this.ruleNames(), homes.get(path.resolve(folder)), signal) : Promise.resolve(null),
+      instructionsOnly ? Promise.resolve(null) : (tools.skillsAsync ? tools.skillsAsync(true, homes, signal) : Promise.resolve(tools.skills(true, homes))),
       instructionsOnly || isReadOnly ? Promise.resolve("") : this.skillsFolderAsync(),
-      instructionsOnly ? Promise.resolve(false) : (tools.hasGitAsync ? tools.hasGitAsync() : Promise.resolve(tools.hasGit())),
+      instructionsOnly ? Promise.resolve(false) : (tools.hasGitAsync ? tools.hasGitAsync(signal) : Promise.resolve(tools.hasGit())),
       instructionsOnly ? Promise.resolve([]) : (this.tools.skillsFoldersAsync ? this.tools.skillsFoldersAsync(policy.orgSkills()) : Promise.resolve(this.tools.skillsFolders(policy.orgSkills()))),
     ]);
+    signal?.throwIfAborted();
+    if (location && JSON.stringify(this.tools.roots()) !== JSON.stringify(location.roots)) throw new Error(TEXTS.targetChanged);
     if (project && !atRoot) {
       const root = this.tools.rootOf(project.path);
       for (const rule of project.rules) {
@@ -3615,7 +3620,7 @@ class SolderPanel {
 
   /** Async counterpart of `instructions`, preserving exact root and instruction-name ordering with low concurrency.
    * @param {Map<string,string>} [homes] */
-  async instructionsAsync(homes = undefined) {
+  async instructionsAsync(homes = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
     const roots = this.tools.roots();
     const names = plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"]));
     /** @type {{root: string, name: string}[]} */
@@ -3628,10 +3633,12 @@ class SolderPanel {
     const workers = Math.min(4, jobs.length);
     await Promise.all(Array.from({ length: workers }, async () => {
       while (cursor < jobs.length) {
+        signal?.throwIfAborted();
         const i = cursor++;
         const { root, name } = jobs[i];
         const file = path.join(root, name);
-        if (!(await ownFileAsync(file, root, homes?.get(root)))) continue;
+        if (!(await ownFileAsync(file, root, homes?.get(root), signal))) continue;
+        signal?.throwIfAborted();
         try {
           const text = (await fs.promises.readFile(file, "utf8")).slice(0, 40_000);
           if (text.trim()) out[i] = { path: roots.length > 1 ? `${path.basename(root)}/${name}` : name, text };

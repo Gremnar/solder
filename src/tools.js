@@ -202,7 +202,7 @@ class WorkspaceTools {
     this._gitCache = { key: "", value: false, at: 0 };
     /** Root owner of shared caches, listeners and DocsIndex so `forChat()` clones never duplicate them. */
     this._root = this;
-    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, binding:string, current:(homes?:Map<string,string>,first?:import("node:fs").BigIntStats)=>boolean, currentAsync:(homes?:Map<string,string>)=>Promise<boolean>} | undefined} */
+    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, binding:string, current:(homes?:Map<string,string>,first?:import("node:fs").BigIntStats)=>boolean, currentAsync:(homes?:Map<string,string>,signal?:AbortSignal)=>Promise<boolean>} | undefined} */
     this.location = undefined;
   }
 
@@ -241,15 +241,15 @@ class WorkspaceTools {
           })]);
         } catch { return ""; }
       };
-      const stampAsync = async (/** @type {Map<string,string>|undefined} */ homes = undefined) => {
+      const stampAsync = async (/** @type {Map<string,string>|undefined} */ homes = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) => {
         try {
           if (child.folder && (!base || !roots.some(r => within(base, r)))) return "";
           const [realScratch, entries] = await Promise.all([
-            scratch ? realPathAsync(scratch) : "",
+            scratch ? realPathAsync(scratch, signal) : "",
             Promise.all(folders.map(async (folder) => {
               const [st, real] = await Promise.all([
                 fs.promises.stat(folder, { bigint: true }),
-                resolvedPathAsync(folder, homes),
+                resolvedPathAsync(folder, homes, signal),
               ]);
               if (!st.isDirectory()) throw new Error();
               return [real, String(st.dev), String(st.ino), String(st.birthtimeNs)];
@@ -262,8 +262,9 @@ class WorkspaceTools {
       child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "", binding: bound,
         current: (/** @type {Map<string,string>|undefined} */ homes, /** @type {import("node:fs").BigIntStats|undefined} */ first) =>
           !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp(homes, first) === bound,
-        currentAsync: async (/** @type {Map<string,string>|undefined} */ homes) =>
-          !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && (await stampAsync(homes)) === bound
+        currentAsync: async (/** @type {Map<string,string>|undefined} */ homes, /** @type {AbortSignal|undefined} */ signal = undefined) =>
+          !!bound && !signal?.aborted && JSON.stringify(root.roots()) === JSON.stringify(roots) && (await stampAsync(homes, signal)) === bound
+            && !signal?.aborted
             && JSON.stringify(root.roots()) === JSON.stringify(roots) };
     }
     child.roots = () => [...child.location.roots];
@@ -419,18 +420,20 @@ class WorkspaceTools {
   /** Async counterpart of `workerVersion` for non-blocking roster freshness checks on slow shares.
    * Produces the exact same stamp, full path, bytes and rejection conditions as `workerVersion`.
    * @param {string} raw @param {string} [after] @param {string} [applying]
-   * @param {{reals?: Map<string,string>, walks?: Map<string,any>, rules?: Map<string,Promise<any>>}} [memo] */
+   * @param {{reals?: Map<string,string>, walks?: Map<string,any>, rules?: Map<string,Promise<any>>, signal?: AbortSignal}} [memo] */
   async workerVersionAsync(raw, after, applying, memo) {
     try {
       const reals = memo?.reals || new Map();
-      const file = await this.resolveAsync(raw, reals, memo?.walks);
+      const signal = memo?.signal;
+      const file = await this.resolveAsync(raw, reals, memo?.walks, signal);
+      signal?.throwIfAborted();
       const { full, shown } = file;
       if (file.builtin || (!file.inside && !this.inScratch(full)) || isNetwork(full)) return null;
       const root = this.rootOf(full);
       let realRoot = "";
       if (root) {
         realRoot = reals.get(root) ?? "";
-        if (!realRoot) { realRoot = await realPathAsync(root); reals.set(root, realRoot); }
+        if (!realRoot) { realRoot = await realPathAsync(root, signal); reals.set(root, realRoot); }
       }
       const candidates = root ? workerRuleCandidates(full, root, ruleNames()) : [];
       const inspectRule = async (/** @type {string} */ candidate) => {
@@ -438,30 +441,33 @@ class WorkspaceTools {
         let st;
         try { st = await fs.promises.lstat(candidate, { bigint: true }); }
         catch (err) { if (/** @type {any} */ (err)?.code === "ENOENT") return null; throw err; }
-        if (st.isSymbolicLink()) return (await ownFileAsync(candidate, root, realRoot)) ? "reject" : null;
+        signal?.throwIfAborted();
+        if (st.isSymbolicLink()) return (await ownFileAsync(candidate, root, realRoot, signal)) ? "reject" : null;
         if (!st.isFile()) return null;
-        const real = await realPathAsync(candidate);
+        const real = await realPathAsync(candidate, signal);
         if (!within(real, realRoot)) return null;
         if (st.nlink !== 1n || ((!applying || !sameEditorPath(candidate, applying)) && this.dirty(candidate))
           || Number(st.size) > 512 * 1024) return "reject";
-        const data = await fs.promises.readFile(candidate);
+        signal?.throwIfAborted();
+        const data = await fs.promises.readFile(candidate, { signal });
         return data.length !== Number(st.size) ? "reject" : { name: candidate, real, st, data };
       };
       const inspectMain = async () => {
         const st = await fs.promises.lstat(full, { bigint: true });
         if (!st.isFile() || st.nlink !== 1n || ((!applying || !sameEditorPath(full, applying)) && this.dirty(full))
           || Number(st.size) > 512 * 1024) return null;
-        const data = await fs.promises.readFile(full);
+        signal?.throwIfAborted();
+        const data = await fs.promises.readFile(full, { signal });
         if (data.length !== Number(st.size)) return null;
         if (after) {
           const decoded = decodeText(data);
           if (decoded === null || hash(decoded) !== after) return null;
         }
-        const target = await realPathAsync(full);
+        const target = await realPathAsync(full, signal);
         if (file.real && file.real !== target) return null;
         return { name: full, real: target, st, data };
       };
-      // Inspect the file and its ancestor rule candidates with bounded low concurrency (4).
+      // Inspect the file and its ancestor rule candidates with bounded concurrency.
       const tasks = [
         () => inspectMain(),
         ...candidates.map((candidate) => () => {
@@ -480,6 +486,7 @@ class WorkspaceTools {
       const workers = Math.min(6, tasks.length);
       await Promise.all(Array.from({ length: workers }, async () => {
         while (cursor < tasks.length) {
+          signal?.throwIfAborted();
           const idx = cursor++;
           results[idx] = await tasks[idx]();
         }
@@ -494,6 +501,7 @@ class WorkspaceTools {
         if (results[i]) items.push(results[i]);
       }
       for (const item of items) {
+        if ((!applying || !sameEditorPath(item.name, applying)) && this.dirty(item.name)) return null;
         if ((bytes += item.data.length) > 512 * 1024) return null;
         digest.update(JSON.stringify([item.name, item.real, String(item.st.dev), String(item.st.ino), item.data.length]));
         digest.update(item.data);
@@ -645,13 +653,14 @@ class WorkspaceTools {
   }
 
   /** Async counterpart of `hasGit` for non-blocking prompt construction on slow shares. */
-  async hasGitAsync() {
+  async hasGitAsync(/** @type {AbortSignal|undefined} */ signal = undefined) {
     const roots = this.gitFolders();
     if (!roots.length) return false;
     const key = roots.join("\0").toLowerCase();
     const now = Date.now();
     if (this._gitCache?.key === key && now - this._gitCache.at < 30_000) return this._gitCache.value;
     const has = async (/** @type {string} */ dir) => {
+      signal?.throwIfAborted();
       try { await fs.promises.access(path.join(dir, ".git")); return true; } catch { return false; }
     };
     let found = false;
@@ -689,6 +698,7 @@ class WorkspaceTools {
       }
       if (found) break;
     }
+    signal?.throwIfAborted();
     this._gitCache = { key, value: found, at: Date.now() };
     return found;
   }
@@ -828,7 +838,7 @@ class WorkspaceTools {
 
   /** Async counterpart of `resolve` used by `workerVersionAsync` to avoid stalling the extension host.
    * @param {string} given @param {Map<string, string>} [reals] @param {Map<string, any>} [walks] */
-  async resolveAsync(given, reals = new Map(), walks = undefined) {
+  async resolveAsync(given, reals = new Map(), walks = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
     const root = this.root();
     const raw = String(given ?? "").trim().replace(/^["']|["']$/g, "");
     if (!raw) throw new ToolError(RESULTS.noPath);
@@ -841,13 +851,13 @@ class WorkspaceTools {
     const shared = () => this.referenceFolders().some((folder) => isNetwork(folder) && within(full, folder));
     if (isNetwork(full) && !roots.some((folder) => within(full, folder)) && !shared()) throw new ToolError(RESULTS.networkPath);
     const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
-    if (await networkLinkAsync(full, near, walks) && await networkLinkAsync(full, [...near, ...this.referenceFolders()], walks)) throw new ToolError(RESULTS.networkPath);
+    if (await networkLinkAsync(full, near, walks, signal) && await networkLinkAsync(full, [...near, ...this.referenceFolders()], walks, signal)) throw new ToolError(RESULTS.networkPath);
     /** @type {string | undefined} */
     let realFull;
-    const real = async () => (realFull ??= await realPathAsync(full));
+    const real = async () => (realFull ??= await realPathAsync(full, signal));
     const realOf = async (/** @type {string} */ folder) => {
       let found = reals.get(folder);
-      if (found === undefined) reals.set(folder, found = await realPathAsync(folder));
+      if (found === undefined) reals.set(folder, found = await realPathAsync(folder, signal));
       return found;
     };
     let inside = false;
@@ -991,10 +1001,10 @@ class WorkspaceTools {
     }
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
     const hits = { done: false, found: /** @type {string[]} */ ([]), stat: /** @type {import("vscode").FileStat|undefined} */ (undefined) };
-    const instead = file.builtin ? null : await this.onlyOfName(file, hits);
+    const instead = file.builtin ? null : await this.onlyOfName(file, hits, signal);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (instead) file = instead;
-    await this.mustBeFile(file, hits.done ? hits.found : undefined, hits.stat);
+    await this.mustBeFile(file, hits.done ? hits.found : undefined, hits.stat, signal);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     const head = instead ? RESULTS.readInstead(path.basename(String(args.path).trim().replace(/^["']|["']$/g, "")), file.shown) + "\n" : "";
     const read = await this.readResolved(file, args, chat, signal, hits.stat?.size, ctx);
@@ -1008,7 +1018,7 @@ class WorkspaceTools {
    * When `hits` is given, records the found paths so a subsequent nearby() call reuses them without a second scan.
    * @param {any} file resolve()'s @param {{done: boolean, found: string[], stat?: import("vscode").FileStat}} [hits] @returns {Promise<any>}
    */
-  async onlyOfName(file, hits) {
+  async onlyOfName(file, hits, /** @type {AbortSignal|undefined} */ signal = undefined) {
     if (!file.inside) return null;
     try {
       const stat = await vscode.workspace.fs.stat(file.uri);
@@ -1021,8 +1031,10 @@ class WorkspaceTools {
     const found = [];
     const cap = hits ? NEARBY_MAX + 1 : 2;
     for (const root of this.roots()) {
+      if (signal?.aborted) return null;
       try {
         const uris = await deadline(vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless("**/" + name)), "**/node_modules/**", cap), NEARBY_MS);
+        if (signal?.aborted) return null;
         if (!Array.isArray(uris)) return null; // it didn't answer in time: another file of that name may be there
         for (const uri of uris) {
           if (!found.some((other) => other.toLowerCase() === uri.fsPath.toLowerCase())) found.push(uri.fsPath);
@@ -1040,8 +1052,23 @@ class WorkspaceTools {
     return other;
   }
 
+  /** A file can be redirected while the editor or disk is answering. Compare with admission,
+   * including on providers where only a parent resolves. Never reuse the group's path memo here.
+   * @param {any} file @param {ReadContext} ctx @param {AbortSignal|undefined} signal */
+  async checkRead(file, ctx, signal, checkWorkspace = false) {
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    if (file.builtin || (!ctx.readHomes && !(this.location && file.inside))) return;
+    const [real, current] = await Promise.all([realPathAsync(file.full, signal),
+      checkWorkspace && this.location ? this.location.currentAsync(undefined, signal) : true]);
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    if (!current || real !== file.real || (!file.inside && this.needsApproval("read_file", { path: file.full }, false, file) !== (ctx.reason ?? null))) {
+      throw new ToolError(TEXTS.targetChanged);
+    }
+  }
+
   /** read_file, once the file is known to be there. @param {any} file @param {any} args @param {any} chat @param {AbortSignal} [signal] @param {number} [bytes] */
   async readResolved(file, args, chat, signal, bytes = Infinity, /** @type {ReadContext} */ ctx = {}) {
+    await this.checkRead(file, ctx, signal, true);
     const skill = this.readSkill(file.full, chat);
     if (skill) return skill;
     /** @type {{lineCount: number, lineAt: (index: number) => {text: string}, getText: () => string}} */
@@ -1053,6 +1080,7 @@ class WorkspaceTools {
     const open = small ? vscode.workspace.textDocuments?.find(d => d.uri.scheme === "file" && d.uri.fsPath === file.full) : undefined;
     const version = open?.version;
     const raw = small ? await fs.promises.readFile(file.full, { signal }).catch(() => undefined) : undefined;
+    if (small) await this.checkRead(file, ctx, signal);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     const sqlite = !office && isSqlite(file.full, raw);
     if (office) {
@@ -1081,6 +1109,7 @@ class WorkspaceTools {
       } catch {
         throw new ToolError(RESULTS.notText(file.shown));
       }
+      if (document !== open) await this.checkRead(file, ctx, signal, true);
       if (signal?.aborted) throw new ToolError(RESULTS.stopped);
       // VS Code's copy can be behind the disk without knowing (a network drive's changes often don't reach its
       // watcher): then what's read is the disk's, with nothing written and nothing reloaded. Also decode legacy
@@ -1097,6 +1126,7 @@ class WorkspaceTools {
         document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => fresh };
       }
     }
+    if (office || sqlite) await this.checkRead(file, ctx, signal, true);
     const total = document.lineCount;
     if (args.start_line > total) return { output: RESULTS.pastEnd(file.shown, total), summary: `Read ${file.shown} · past the end` };
     const start = Math.max(1, Math.min(args.start_line || 1, total));
@@ -1225,12 +1255,12 @@ class WorkspaceTools {
   }
 
   /** Async counterpart of `ownProjectSkills`. @param {Map<string,string>} [homes] */
-  async ownProjectSkillsAsync(homes = undefined) {
+  async ownProjectSkillsAsync(homes = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
     if (!this.projectSkills) return false;
     try {
       const project = path.dirname(path.dirname(this.projectSkills));
-      const real = await realPathAsync(this.projectSkills);
-      const home = homes?.get(project) ?? await realPathAsync(project);
+      const real = await realPathAsync(this.projectSkills, signal);
+      const home = homes?.get(project) ?? await realPathAsync(project, signal);
       return real.toLowerCase() !== home.toLowerCase() && within(real, home);
     } catch { return false; }
   }
@@ -1258,11 +1288,12 @@ class WorkspaceTools {
   }
 
   /** Async counterpart of `skills`, using `skills.listSkillsAsync`. @param {boolean} [withProject] @param {Map<string,string>} [homes] */
-  async skillsAsync(withProject = true, homes = undefined) {
+  async skillsAsync(withProject = true, homes = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
     const paths = solderSettings().get("skillsFolders", []) || [];
-    const project = withProject && (await this.ownProjectSkillsAsync(homes)) ? [this.projectSkills] : [];
+    const project = withProject && (await this.ownProjectSkillsAsync(homes, signal)) ? [this.projectSkills] : [];
     const all = this.skillPaths([...(Array.isArray(paths) ? paths : []), ...project]);
-    return all.length ? skills.listSkillsAsync(all) : [];
+    signal?.throwIfAborted();
+    return all.length ? skills.listSkillsAsync(all, signal) : [];
   }
 
   /** The first read in a folder with its own AGENTS.md brings that file along (the nearest one wins). */
@@ -1290,6 +1321,7 @@ class WorkspaceTools {
     }
     if (ctx.prior) await ctx.prior;
     if (signal?.aborted) return "";
+    if (candidates.length || ctx.prior) await this.checkRead(file, ctx, signal);
     const rules = found.filter(rule => !(Array.isArray(chat.agentsSeen) && chat.agentsSeen.includes(rule.key)) && ownFile(rule.file, root));
     const selfKey = file.full.toLowerCase();
     if (rules.some((rule) => rule.key === selfKey)) {
@@ -3659,9 +3691,13 @@ class WorkspaceTools {
   }
 
   /** @param {any} file @param {string[]} [sameName] @param {import("vscode").FileStat} [known] just checked by readFile */
-  async mustBeFile(file, sameName, known) {
+  async mustBeFile(file, sameName, known, /** @type {AbortSignal|undefined} */ signal = undefined) {
     let stat;
-    try { stat = known ?? await vscode.workspace.fs.stat(file.uri); } catch { throw new ToolError(RESULTS.missing(file.shown), await this.nearby(file, sameName)); }
+    try { stat = known ?? await vscode.workspace.fs.stat(file.uri); } catch {
+      if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+      throw new ToolError(RESULTS.missing(file.shown), await this.nearby(file, sameName, signal));
+    }
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (stat.type & vscode.FileType.Directory) throw new ToolError(RESULTS.readFolder(file.shown), folderEntries(file.full));
     if (stat.size > 20 * 1024 * 1024) throw new ToolError(RESULTS.tooLarge(file.shown, Math.round(stat.size / 1048576)));
   }
@@ -3672,12 +3708,13 @@ class WorkspaceTools {
    * @param {any} file @param {string[]} [sameName] already-found same-name candidates from onlyOfName()
    * @returns {Promise<string>} the suggestion, or ""
    */
-  async nearby(file, sameName) {
+  async nearby(file, sameName, /** @type {AbortSignal|undefined} */ signal = undefined) {
     const name = path.basename(file.full);
     if (!name || /[*?[\]{}]/.test(name)) return "";
     const look = async (/** @type {string} */ glob) => {
       const out = [];
       for (const root of this.roots()) {
+        if (signal?.aborted) return [];
         try {
           const found = await deadline(vscode.workspace.findFiles(new vscode.RelativePattern(root, caseless(glob)), "**/node_modules/**", NEARBY_MAX + 1), NEARBY_MS);
           out.push(...(found || []).map((/** @type {any} */ uri) => uri.fsPath));
@@ -4746,14 +4783,15 @@ function resolvedPath(full, homes) {
 }
 
 /** Async counterpart of `realPath`. @param {string} full */
-function realPathAsync(full) {
-  return resolvedPathAsync(full);
+function realPathAsync(full, /** @type {AbortSignal|undefined} */ signal = undefined) {
+  return resolvedPathAsync(full, undefined, signal);
 }
 
 /** Async counterpart of `resolvedPath`. @param {string} full @param {Map<string,string>} [homes] */
-async function resolvedPathAsync(full, homes) {
+async function resolvedPathAsync(full, homes, /** @type {AbortSignal|undefined} */ signal = undefined) {
   const rest = [];
   for (let at = path.resolve(full); ;) {
+    signal?.throwIfAborted();
     try {
       const real = await fs.promises.realpath(at);
       if (!rest.length) homes?.set(full, real);
@@ -4768,7 +4806,7 @@ async function resolvedPathAsync(full, homes) {
 
 /** Async counterpart of `networkLink`, checking path components strictly top-to-bottom so unchecked links are never traversed.
  * @param {string} full @param {string[]} folders @param {Map<string, any>} [walks] */
-async function networkLinkAsync(full, folders, walks) {
+async function networkLinkAsync(full, folders, walks, /** @type {AbortSignal|undefined} */ signal = undefined) {
   const shares = folders.filter(isNetwork);
   /** @type {{parts: Map<string, number | string>, plain: Map<string, Set<string> | null>} | null} */
   let memo = null;
@@ -4780,9 +4818,11 @@ async function networkLinkAsync(full, folders, walks) {
   /** @param {string} dir @returns {Promise<number | string>} */
   const look = async (dir) => {
     let st;
+    signal?.throwIfAborted();
     try { st = await fs.promises.lstat(dir); } catch (err) { return /** @type {any} */ (err)?.code === "ENOENT" ? PART.missing : PART.unknown; }
     if (!st.isSymbolicLink()) return PART.plain;
     let target;
+    signal?.throwIfAborted();
     try { target = linkTarget(path.dirname(dir), await fs.promises.readlink(dir)); } catch { return PART.refused; }
     if (target === "") return PART.volume;
     if (target === null || (isNetwork(target) && !shares.some((share) => within(target, share)))) return PART.refused;
@@ -4926,11 +4966,11 @@ function ownFile(full, folder, /** @type {string|undefined} */ home = undefined)
 
 /** Async counterpart of `ownFile` for non-blocking prompt construction on slow shares.
  * @param {string} full @param {string} folder @param {string} [home] */
-async function ownFileAsync(full, folder, home = undefined) {
+async function ownFileAsync(full, folder, home = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
   try {
     const st = await fs.promises.stat(full);
     if (!st.isFile()) return false;
-    return within(await realPathAsync(full), home ?? await realPathAsync(folder));
+    return within(await realPathAsync(full, signal), home ?? await realPathAsync(folder, signal));
   } catch { return false; }
 }
 
@@ -5354,8 +5394,12 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
  * @param {string} root @param {{fsPath: string}[]} files @param {AbortSignal} [signal]
  */
 async function filesWithin(root, files, signal) {
+  if (signal?.aborted) throw new ToolError(RESULTS.stopped);
   if (!files.length) return [];
-  const resolve = (/** @type {string} */ full) => fs.promises.realpath(full).catch(() => realPath(full));
+  const resolve = (/** @type {string} */ full) => fs.promises.realpath(full).catch(() => {
+    if (signal?.aborted) return "";
+    return realPath(full);
+  });
   const realRoot = resolve(root);
   const requested = new Set(files.map(file => path.basename(file.fsPath)));
   // Only plain files seen by name can skip the individual link check.
@@ -5378,6 +5422,7 @@ async function filesWithin(root, files, signal) {
       let info = folders.get(dir);
       if (!info) folders.set(dir, info = inspect(dir));
       const plain = await info;
+      if (signal?.aborted) throw new ToolError(RESULTS.stopped);
       return plain && (plain.has(path.basename(fsPath)) || within(await resolve(fsPath), await realRoot));
     }));
     safe.push(...batch.filter((_, j) => keep[j]));

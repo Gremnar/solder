@@ -143,15 +143,17 @@ function estimate(text) {
  * @typedef {{output: string, summary: string, failed?: boolean, partial?: boolean, change?: any, changes?: any[], workerTokens?: number, worker?: string, observed?: any, keep?: string, ms?: number, invocation?: {command:string, cwd:string, repeat:boolean, kind?:"run"}}} ToolResult
  *   keep: text that rides with the output but isn't output (a folder's AGENTS.md): never cut away
  * @typedef {{
- *   systemPrompt(chat: Chat): Promise<string>,
+ *   systemPrompt(chat: Chat, step?:any): Promise<string>,
+ *   assistContext?(chat: Chat, signal?:AbortSignal): Promise<any>,
  *   prepareTests?(chat:Chat, args:any): {command:string, cwd:string, allowed:boolean, execute(remember:boolean, signal:AbortSignal, current:()=>boolean):Promise<ToolResult>} | null,
  *   prepareCommand?(chat:Chat, args:any, reportProblem?:(code:string, detail?:string)=>void): {command:string, cwd:string, explanation?:string, allowed:boolean, repeatable:boolean,
  *     execute(remember:boolean, signal:AbortSignal, current:()=>boolean, delivery?:{approved:boolean, started:()=>void}):Promise<ToolResult>} | null,
  *   updateTitle?(id: string, apply: (target: Chat, current: () => boolean) => Promise<void>): Promise<void>,
  *   isRemoved?(id: string): boolean,
- *   reviewSystem?(chat: Chat): Promise<string>,
+ *   reviewSystem?(chat: Chat, signal?:AbortSignal): Promise<string>,
  *   forgetWorkerViews?(chat:Chat):void,
  *   workerRoster?(chat:Chat, readOnly:boolean, prior?:Map<number,string>, view?:{valid?:()=>boolean}): string,
+ *   workerRosterAsync?(chat:Chat, readOnly:boolean, prior?:Map<number,string>, view?:{valid?:(step?:any)=>boolean|Promise<boolean>}, step?:any):Promise<string>,
  *   canResumeWorker?(chat:Chat, args:any, evidence?:string[]): boolean,
  *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
  *   changePaths?(paths: string[]): string[],
@@ -604,7 +606,7 @@ class Engine {
     // Lists are ephemeral. The host can replay an earlier one on a cached
     // request only after it verifies the workers and their current route.
     let roster = "", refreshRoster = true, rosterReadOnly = false;
-    /** @type {{valid?:()=>boolean}} */
+    /** @type {{valid?:(step?:any)=>boolean|Promise<boolean>}} */
     let workerView = {};
     /** @type {Map<number,string>} */
     const prior = new Map();
@@ -669,7 +671,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Ephemeral per-step memo: shares one uninterrupted prompt/location verification between systemPrompt and workerRoster,
         // and is discarded immediately before any re-check after compaction or chat save.
         /** @type {any} */
-        let step = Object.create(null);
+        let step = { signal };
         /** @type {string | null} */
         let liveSystem = needsLive ? await this.host.systemPrompt(chat, step) : null;
         if (signal.aborted) throw new Cancelled();
@@ -702,7 +704,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const compactStatus = await this._compactIfDue(chat, signal, taskStart(chat), {
           ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse, workerTokens: workerTokens + memoryTokens,
         });
-        if (compactStatus !== "skipped") step = undefined;
+        if (compactStatus !== "skipped") step = { signal };
         const ec = epochCacheSettings(chat, settings);
         const cacheOpts = { cacheDiscount: ec.cacheDiscount, lockFold: true };
         if (compactStatus !== "skipped") trim(chat, ec.compactAt, cacheOpts);
@@ -712,7 +714,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (signal.aborted) throw new Cancelled();
         }
         const prefix = this._resolvePrefix(chat, liveSystem ?? "", settings);
-        if (prefix.changed) { await this._save(chat); step = undefined; }
+        if (prefix.changed) { await this._save(chat); step = { signal }; }
         const { system, tools } = executionPrefix(chat, settings, prefix);
         offeredTests = tools.some(tool => tool.function.name === "run_tests");
         offeredRun = tools.some(tool => tool.function.name === "run");
@@ -875,7 +877,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   async _assistStep(chat, model, settings, signal, repairs) {
     // Nothing is trimmed on this lane: its tokens aren't billed, so there's nothing to save by cutting what the model
     // read. A session holds it all anyway; a carry-over takes what fits in its own budget (carryBudget), newest first.
-    const context = (await this.host.assistContext?.(chat)) || { workspace: "" };
+    const context = (await this.host.assistContext?.(chat, signal)) || { workspace: "" };
+    if (signal.aborted) throw new Cancelled();
     const block = String(settings.assistSessionBlock || "").trim();
     const memory = this.host.memory;
     const suffix = memory?.context() || "";
@@ -1381,7 +1384,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             this.emit({ type: "message", chat: chat.id });
           }
           const check = await coordination.review(groupPlan, evidence, signal,
-            () => this.host.reviewSystem ? this.host.reviewSystem(chat) : this.host.systemPrompt(chat),
+            () => this.host.reviewSystem ? this.host.reviewSystem(chat, signal) : this.host.systemPrompt(chat, { signal }),
             (request) => this._reviewOnce(chat, request, groupPlan));
           message.content = recorded + check.body;
           if (groupChips) groupChips[0] = "Coordinate · " + check.status + (evidence.incomplete ? " · evidence gaps" : "");
@@ -1970,7 +1973,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const preservePrefix = ec.cacheDiscount === "on";
     const effectivePre = !assistLane ? pinnedPrefixOf(chat, "", settings) : null;
     const liveSystem = options.system !== undefined ? options.system
-      : (!assistLane && !effectivePre?.pinned ? await this.host.systemPrompt(chat) : "");
+      : (!assistLane && !effectivePre?.pinned ? await this.host.systemPrompt(chat, { signal }) : "");
     const effective = !assistLane ? (effectivePre?.pinned ? effectivePre : pinnedPrefixOf(chat, liveSystem, settings)) : null;
     let tokens = 0; // the chat as it would go, in tokens as estimated (automatic checks only)
     if (!force) {
