@@ -68,6 +68,17 @@ function ownFile(file, folder, maxBytes = Infinity, /** @type {string|undefined}
   } catch { return false; }
 }
 
+/** Async counterpart of `ownFile` for non-blocking prompt context on slow shares. */
+async function ownFileAsync(file, folder, maxBytes = Infinity, /** @type {string|undefined} */ checkedHome = undefined) {
+  try {
+    const stat = await fs.promises.stat(file);
+    if (!stat.isFile() || stat.size > maxBytes) return false;
+    const real = (await realFolderPathAsync(file)).toLowerCase();
+    const home = (checkedHome ?? await realFolderPathAsync(folder)).toLowerCase().replace(/[\\/]+$/, "");
+    return real.startsWith(home + path.sep);
+  } catch { return false; }
+}
+
 /** Refuse to traverse or write `.solder` metadata if `.solder` or `project.json` is a symlink/junction escaping `folder`. */
 function assertSafeProjectDir(/** @type {string} */ folder) {
   const home = realFolderPath(folder).toLowerCase().replace(/[\\/]+$/, "");
@@ -175,6 +186,42 @@ function projectRules(full, ruleNames, /** @type {string|undefined} */ home = un
     } catch { /* unreadable: left out */ }
   }
   return rules;
+}
+
+/** Async counterpart of `projectRules`, preserving exact ruleNames order with low concurrency.
+ * @param {string} full @param {string[]} ruleNames @param {string} [home] */
+async function projectRulesAsync(full, ruleNames, home = undefined) {
+  const valid = ruleNames.filter((rule) => /^[^\\/:]+$/.test(rule) && rule !== "." && rule !== "..");
+  if (!valid.length) return [];
+  /** @type {({name: string, text: string, cut: boolean} | null)[]} */
+  const out = new Array(valid.length).fill(null);
+  let cursor = 0;
+  const workers = Math.min(4, valid.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (cursor < valid.length) {
+      const i = cursor++;
+      const rule = valid[i];
+      const file = path.join(full, rule);
+      if (!(await ownFileAsync(file, full, Infinity, home))) continue;
+      try {
+        const text = (await fs.promises.readFile(file, "utf8")).replace(/^\uFEFF/, "");
+        if (text.trim()) out[i] = { name: rule, text: text.slice(0, MAX_RULES_CHARS), cut: text.length > MAX_RULES_CHARS };
+      } catch { /* unreadable: left out */ }
+    }
+  }));
+  return /** @type {{name: string, text: string, cut: boolean}[]} */ (out.filter(Boolean));
+}
+
+/** Async counterpart of `projectPrompt`: reads metadata and rules concurrently using the verified folder realpath.
+ * @param {string} folder @param {string[]} names @param {string} [home] */
+async function projectPromptAsync(folder, names, home = undefined) {
+  const full = path.resolve(folder);
+  let resolvedHome = home;
+  if (!resolvedHome) {
+    try { resolvedHome = await realFolderPathAsync(full); } catch { return null; }
+  }
+  const [data, rules] = await Promise.all([readDataAsync(full, resolvedHome), projectRulesAsync(full, names, resolvedHome)]);
+  return data && { path: full, name: label(full, data), switches: switchesFrom(data.skills), rules };
 }
 
 /**
@@ -519,6 +566,17 @@ function readData(folder, /** @type {string|undefined} */ home = undefined) {
   } catch { return null; }
 }
 
+/** Async counterpart of `readData`. @param {string} folder @returns {Promise<Record<string, any> | null>} */
+async function readDataAsync(folder, /** @type {string|undefined} */ home = undefined) {
+  const file = path.join(folder, DIR, FILE);
+  try {
+    if (!(await ownFileAsync(file, folder, MAX_PROJECT_FILE_BYTES, home))) return null;
+    const text = await fs.promises.readFile(file, "utf8");
+    const data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : null;
+  } catch { return null; }
+}
+
 /**
  * A project's skill switches: skills switched on or off in this project's chats, whatever they are everywhere else.
  * They're in the project's file, so they travel with it. All they decide is which skills this project's chats are
@@ -560,4 +618,4 @@ function switchesFrom(value) {
 }
 
 module.exports = { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel: readName, projectLabelAsync: readNameAsync, readProject, createProject, renameProject, nearestProject, isProject, nameProblem, projectKey, skillsFolder,
-  projectPrompt, ownSkillsFolder, DIR, MAX_NAME_CHARS };
+  projectPrompt, projectPromptAsync, ownSkillsFolder, DIR, MAX_NAME_CHARS };

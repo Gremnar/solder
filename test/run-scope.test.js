@@ -1303,3 +1303,160 @@ test("a steer queued during write preflight still arrives before the file is cre
   assert.equal(requests.length, 2);
   assert.match(requests[1].messages.at(-1).content, /Keep the original/);
 });
+
+test("promptContextAsync and workerVersionAsync match sync results and detect same-size edits and late rules", async t => {
+  const { a, panel, run, chat } = fixture(t);
+  delete panel.promptContext;
+  panel.tools.docsFolders = () => [];
+  t.mock.method(api.workspace, "getConfiguration", () => ({
+    get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? false : d,
+    inspect: () => ({}),
+  }));
+  const sub = path.join(a, "sub", "nested");
+  fs.mkdirSync(path.join(a, ".solder", "skills"), { recursive: true });
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(a, "AGENTS.md"), "Root guidance");
+  fs.writeFileSync(path.join(a, ".solder", "project.json"), JSON.stringify({ name: "Demo" }));
+  fs.writeFileSync(path.join(a, ".solder", "skills", "ops.md"), "When to use: ops\n\nFollow ops.");
+  fs.writeFileSync(path.join(sub, "item.txt"), "same1");
+  chat.project = a;
+  panel.projects = { has: (/** @type {string} */ p) => p === a, paths: () => [a] };
+  run.tools = panel.toolsFor(chat);
+  const syncCtx = panel.promptContext({ ...chat, agentsSeen: [] });
+  const asyncCtx = await panel.promptContextAsync({ ...chat, agentsSeen: [] });
+  assert.deepEqual(asyncCtx, syncCtx);
+  const vSync = run.tools.workerVersion("sub/nested/item.txt");
+  const vAsync = await run.tools.workerVersionAsync("sub/nested/item.txt");
+  assert.ok(vSync && vAsync);
+  assert.deepEqual(vAsync, vSync);
+  // Same-size disk edit must change stamp.
+  fs.writeFileSync(path.join(sub, "item.txt"), "same2");
+  const vChanged = await run.tools.workerVersionAsync("sub/nested/item.txt");
+  assert.ok(vChanged && vChanged.stamp !== vSync.stamp);
+  // Late ancestor AGENTS.md must also change stamp.
+  fs.writeFileSync(path.join(a, "sub", "AGENTS.md"), "Nested rule");
+  const vLateRule = await run.tools.workerVersionAsync("sub/nested/item.txt");
+  assert.ok(vLateRule && vLateRule.stamp !== vChanged.stamp);
+});
+
+test("request-side step sharing avoids duplicate prompt reads for retained workers while detecting mid-turn staleness", async t => {
+  const { a, panel, run, chat } = fixture(t);
+  delete panel.promptContext;
+  panel.tools.docsFolders = () => [];
+  panel.projects = { has: () => false, paths: () => [] };
+  t.mock.method(api.workspace, "getConfiguration", () => ({
+    get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? false : d,
+    inspect: () => ({}),
+  }));
+  fs.writeFileSync(path.join(a, "AGENTS.md"), "Root note");
+  fs.writeFileSync(path.join(a, "target.txt"), "ver1");
+  fs.writeFileSync(path.join(a, "read.txt"), "hello");
+  const settings = { ...panel.settings(), cacheDiscount: "off", readOnly: false };
+  panel.settings = () => settings;
+  const sent = /** @type {any[]} */ ([]);
+  panel._client = { async reply(/** @type {any} */ req) {
+    req.beforeSend?.();
+    sent.push(req);
+    if (sent.length === 1) {
+      // Mutate the retained worker's file (same byte length) before round 2.
+      fs.writeFileSync(path.join(a, "target.txt"), "ver2");
+      return reply([{ id: "r1", name: "read_file", arguments: JSON.stringify({ path: "read.txt" }) }]);
+    }
+    return reply([]);
+  } };
+  panel.client = () => panel._client;
+  const wctx = panel.workerContext(run, chat, run.tools, "w0");
+  assert.ok(wctx);
+  const job = panel.subagents.threads.start(wctx, undefined, null);
+  assert.ok(job);
+  const before = run.tools.workerVersion("target.txt");
+  assert.ok(before);
+  job.observe("read_file", { path: "target.txt" }, { observed: { path: before.shown } }, before);
+  const wid = job.finish(Engine.newChat(), "reader", "Check target");
+  assert.ok(wid);
+  chat.messages.push(
+    { role: "user", content: "Prior." },
+    { role: "assistant", content: "", tool_calls: [{ id: "w0", type: "function", function: { name: "delegate", arguments: "{}" } }] },
+    { role: "tool", content: "OK", tool_call_id: "w0", meta: { name: "delegate", worker: wid } },
+    { role: "assistant", content: "Done." },
+  );
+  let promptCalls = 0;
+  const origAsync = panel.promptContextAsync.bind(panel);
+  panel.promptContextAsync = async (.../** @type {any[]} */ args) => { promptCalls++; return origAsync(...args); };
+  panel.onEvent = () => {};
+  const engine = panel.createEngine(run);
+  await engine.ask(chat, "Inspect read.txt");
+  assert.equal(sent.length, 2);
+  // One promptContextAsync per round (reused by workerRosterAsync / view.valid), not two.
+  assert.equal(promptCalls, 2);
+  assert.ok(sent[0].messages.at(-1).content.includes(wid));
+  assert.ok(!JSON.stringify(sent[1].messages).includes(wid));
+  assert.equal(panel.subagents.threads.entries.has(wid), false);
+});
+
+test("replyFor avoids duplicate location check on uninterrupted send and rechecks after cooldown or retry", async t => {
+  for (const mode of ["direct", "cooldown", "retry"]) {
+    const { root, panel, run } = fixture(t);
+    const base = path.join(root, "sub");
+    fs.mkdirSync(base);
+    run.tools = panel.toolsFor({ folder: "sub" });
+    let locChecks = 0;
+    const origCurrent = run.tools.location.current;
+    run.tools.location.current = (/** @type {any} */ homes) => { locChecks++; return origCurrent(homes); };
+    const client = /** @type {any} */ (new GatewayClient({ endpoint: "https://example.invalid", apiKey: "", maxRetries: 1 }));
+    panel._client = client;
+    panel.client = () => panel._client;
+    const settings = panel.settings();
+    panel.settings = () => settings;
+    const swap = () => { fs.renameSync(base, path.join(root, "old")); fs.mkdirSync(base); };
+    let attempts = 0;
+    client._streamOnce = async () => {
+      attempts++;
+      if (mode === "retry" && attempts === 1) {
+        throw Object.assign(new GatewayError("busy", { transient: true, status: 503 }), { retryAfterMs: 0 });
+      }
+      return { content: "ok", calls: [], finishReason: "stop" };
+    };
+    if (mode === "cooldown") client._waitCooldown = async () => swap();
+    if (mode === "direct") {
+      await panel.replyFor(run, { stream: true, messages: [{ role: "user", content: "hi" }], model: "model-a" });
+      assert.equal(attempts, 1);
+      assert.equal(locChecks, 1);
+    } else {
+      await assert.rejects(
+        panel.replyFor(run, { stream: true, messages: [{ role: "user", content: "hi" }], model: "model-a", onRetry: mode === "retry" ? swap : undefined }),
+        e => !(e instanceof GatewayError),
+      );
+      assert.equal(attempts, mode === "cooldown" ? 0 : 1);
+      assert.equal(locChecks, 2);
+    }
+  }
+});
+
+test("read-only mode skips writable skillsFolder probes and createEngine keeps hasGit lazy", async t => {
+  const { panel, run, chat } = fixture(t);
+  delete panel.settings;
+  delete panel.promptContext;
+  panel.tools.docsFolders = () => [];
+  panel.projects = { has: () => false, paths: () => [] };
+  t.mock.method(api.workspace, "getConfiguration", () => ({
+    get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? true : d,
+    inspect: () => ({}),
+  }));
+  let gitCalls = 0, skillsFolderCalls = 0;
+  run.tools.hasGit = () => { gitCalls++; return false; };
+  panel.skillsFolder = () => { skillsFolderCalls++; return ""; };
+  panel.skillsFolderAsync = async () => { skillsFolderCalls++; return ""; };
+  const engine = panel.createEngine(run);
+  const snap = engine.settings();
+  assert.equal(gitCalls, 0);
+  assert.equal(snap.hasGit, false);
+  assert.equal(gitCalls, 1);
+  const syncCtx = panel.promptContext(chat);
+  const asyncCtx = await panel.promptContextAsync(chat);
+  assert.equal(syncCtx.readOnly, true);
+  assert.equal(syncCtx.skillsFolder, "");
+  assert.equal(asyncCtx.readOnly, true);
+  assert.equal(asyncCtx.skillsFolder, "");
+  assert.equal(skillsFolderCalls, 0);
+});

@@ -25,9 +25,14 @@ const MAX_BYTES = 2 * 1024 * 1024;
  *  scope:Scope|null, files:Map<string,FileVersion>, views:View[], expires:number, timer:ReturnType<typeof setTimeout>}} Thread
  */
 
-/** @param {Context} ctx */
-function binding(ctx) {
-  try { return ctx.bind(); } catch { return ""; }
+/** @param {Context} ctx @param {any} [step] */
+function binding(ctx, step) {
+  try { return ctx.bind(step); } catch { return ""; }
+}
+
+/** @param {Context & {bindAsync?: (step?: any) => Promise<string>}} ctx @param {any} [step] */
+async function bindingAsync(ctx, step) {
+  try { return ctx.bindAsync ? await ctx.bindAsync(step) : ctx.bind(step); } catch { return ""; }
 }
 
 /** @param {string} root @param {string} file */
@@ -42,14 +47,36 @@ function covered(old, next) {
     inside(root, file) && inside(old.normalized[j], next.normalized[i])));
 }
 
-/** @param {Context} ctx @param {Map<string,FileVersion>} files @param {string} [applying] */
-function fresh(ctx, files, applying) {
+/** @param {Context} ctx @param {Map<string,FileVersion>} files @param {string} [applying] @param {any} [memo] */
+function fresh(ctx, files, applying, memo) {
   try {
+    const shared = memo || { reals: new Map(), walks: new Map(), rules: new Map() };
     for (const [name, old] of files) {
-      const current = ctx.tools.workerVersion(name, undefined, applying);
+      const current = ctx.tools.workerVersion(name, undefined, applying, shared);
       if (!current || current.stamp !== old.stamp) return false;
     }
     return true;
+  } catch { return false; }
+}
+
+/** Async counterpart of `fresh`, sharing one ephemeral resolution/rule memo across one freshness check with low concurrency.
+ * @param {Context} ctx @param {Map<string,FileVersion>} files @param {any} [memo] */
+async function freshAsync(ctx, files, memo) {
+  try {
+    const list = [...files.entries()];
+    if (!list.length) return true;
+    if (typeof ctx.tools.workerVersionAsync !== "function") return fresh(ctx, files, undefined, memo);
+    const shared = memo || { reals: new Map(), walks: new Map(), rules: new Map() };
+    let ok = true, cursor = 0;
+    const workers = Math.min(3, list.length);
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (ok && cursor < list.length) {
+        const [name, old] = list[cursor++];
+        const current = await ctx.tools.workerVersionAsync(name, undefined, undefined, shared);
+        if (!current || current.stamp !== old.stamp) ok = false;
+      }
+    }));
+    return ok;
   } catch { return false; }
 }
 
@@ -117,30 +144,73 @@ class WorkerThreads {
     }
   }
 
-  /** @param {Context} ctx @param {Thread} entry @param {string} key */
-  current(ctx, entry, key) {
+  /** @param {Context} ctx @param {Thread} entry @param {string} key @param {any} [memo] */
+  current(ctx, entry, key, memo) {
     if (ctx.parent.id !== entry.parent) return false;
     if (key && key === entry.binding && entry.expires > Date.now()
-      && hasHistory(ctx, entry.id, entry.chain) && fresh(ctx, entry.files)) return true;
+      && hasHistory(ctx, entry.id, entry.chain) && fresh(ctx, entry.files, undefined, memo)) return true;
+    this.drop(entry.id);
+    return false;
+  }
+
+  /** @param {Context} ctx @param {Thread} entry @param {string} key @param {any} [memo] */
+  async currentAsync(ctx, entry, key, memo) {
+    if (ctx.parent.id !== entry.parent) return false;
+    if (key && key === entry.binding && entry.expires > Date.now()
+      && hasHistory(ctx, entry.id, entry.chain) && await freshAsync(ctx, entry.files, memo)) return true;
     this.drop(entry.id);
     return false;
   }
 
   /** @param {Context} ctx @param {boolean} readOnly @param {boolean} hasAssist
    * @param {Map<number,string>} [prior] Earlier lists on this same cached route.
-   * @param {{valid?:()=>boolean, replayOnly?:boolean}} [view] One parent's current request. */
+   * @param {{valid?:(step?:any)=>boolean|Promise<boolean>, replayOnly?:boolean}} [view] One parent's current request. */
   roster(ctx, readOnly, hasAssist, prior, view) {
     const rows = [];
     let key;
+    const memo = { reals: new Map(), walks: new Map(), rules: new Map() };
     for (const entry of [...this.entries.values()].reverse()) {
       if (entry.parent !== ctx.parent.id) continue;
       if (entry.scope ? readOnly : hasAssist) { entry.views.length = 0; continue; }
       // Other chats and ineligible workers need no project or file reads.
-      if (!this.current(ctx, entry, key ??= binding(ctx))) continue;
+      if (!this.current(ctx, entry, key ??= binding(ctx), memo)) continue;
       rows.push({ id: entry.id, mode: entry.scope ? "edit" : "read", role: entry.role,
         task: entry.task, files: [...entry.files.values()].map(f => f.shown),
         ...(entry.scope ? { paths: entry.scope.shown } : {}) });
     }
+    return this._finishRoster(ctx, rows, readOnly, hasAssist, prior, view, false);
+  }
+
+  /** Async counterpart of `roster`, reusing the current step's prompt/location verification when uninterrupted.
+   * @param {Context & {bindAsync?: (step?: any) => Promise<string>}} ctx @param {boolean} readOnly @param {boolean} hasAssist
+   * @param {Map<number,string>} [prior] @param {{valid?:(step?:any)=>boolean|Promise<boolean>, replayOnly?:boolean}} [view] @param {any} [step] */
+  async rosterAsync(ctx, readOnly, hasAssist, prior, view, step) {
+    const rows = [];
+    /** @type {string | undefined} */
+    let key;
+    /** @type {{reals: Map<string,string>, walks: Map<string,any>, rules: Map<string,any>} | undefined} */
+    let memo;
+    for (const entry of [...this.entries.values()].reverse()) {
+      if (entry.parent !== ctx.parent.id) continue;
+      if (entry.scope ? readOnly : hasAssist) { entry.views.length = 0; continue; }
+      if (key === undefined) {
+        key = await bindingAsync(ctx, step);
+        memo = { reals: new Map(step?.homes || []), walks: new Map(), rules: new Map() };
+      }
+      const alreadyVerified = !!step?.verified?.has(entry.id) && key === step.verifiedKey
+        && this.entries.get(entry.id) === entry;
+      if (!alreadyVerified && !(await this.currentAsync(ctx, entry, key, memo))) continue;
+      rows.push({ id: entry.id, mode: entry.scope ? "edit" : "read", role: entry.role,
+        task: entry.task, files: [...entry.files.values()].map(f => f.shown),
+        ...(entry.scope ? { paths: entry.scope.shown } : {}) });
+    }
+    return this._finishRoster(ctx, rows, readOnly, hasAssist, prior, view, true);
+  }
+
+  /** @param {Context & {bindAsync?: (step?: any) => Promise<string>}} ctx @param {any[]} rows
+   * @param {boolean} readOnly @param {boolean} hasAssist @param {Map<number,string>|undefined} prior
+   * @param {{valid?:(step?:any)=>boolean|Promise<boolean>, replayOnly?:boolean}|undefined} view @param {boolean} isAsync */
+  _finishRoster(ctx, rows, readOnly, hasAssist, prior, view, isAsync) {
     // A loaded transcript can contain old IDs even when this window has no workers.
     if (!rows.length) {
       const messages = ctx.parent.messages;
@@ -165,13 +235,28 @@ class WorkerThreads {
     const ids = rows.map(r => r.id);
     // Recheck the displayed IDs on the next request. A successful sibling
     // can evict a worker or change a file, even during a batch of reads.
-    if (view) view.valid = () => {
-      const now = binding(ctx);
-      return ids.every(id => {
-        const entry = this.entries.get(id);
-        return !!entry && this.current(ctx, entry, now);
-      });
-    };
+    if (view) view.valid = isAsync
+      ? async (nextStep) => {
+        const now = await bindingAsync(ctx, nextStep);
+        const memo = { reals: new Map(nextStep?.homes || []), walks: new Map(), rules: new Map() };
+        const verified = new Set();
+        let all = true;
+        for (const id of ids) {
+          const entry = this.entries.get(id);
+          if (entry && await this.currentAsync(ctx, entry, now, memo)) verified.add(id);
+          else all = false;
+        }
+        if (nextStep) { nextStep.verified = verified; nextStep.verifiedKey = now; }
+        return all;
+      }
+      : () => {
+        const now = binding(ctx);
+        const memo = { reals: new Map(), walks: new Map(), rules: new Map() };
+        return ids.every(id => {
+          const entry = this.entries.get(id);
+          return !!entry && this.current(ctx, entry, now, memo);
+        });
+      };
     if (!prior && view?.replayOnly) return "";
     const text = SUBAGENT.roster(rows);
     if (prior) {

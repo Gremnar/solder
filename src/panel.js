@@ -36,13 +36,13 @@ const { KnowledgeError } = require("./knowledge.js");
 const { KnowledgeSend } = require("./knowledge-send.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
-const { WorkspaceTools, TrashFailed, plainNames, ownFile, validGitRef, realPath, within } = require("./tools.js");
+const { WorkspaceTools, TrashFailed, plainNames, ownFile, ownFileAsync, validGitRef, realPath, within } = require("./tools.js");
 const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
 const { MAX_SKILLS, offered, offNames, switchedOn, listSkillsAsync } = require("./skills.js");
 const { WorkerSlot } = require("./worker.js");
-const { ProjectList, projectPrompt, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
+const { ProjectList, projectPrompt, projectPromptAsync, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel, projectLabelAsync, readProject, createProject, renameProject, nearestProject, isProject, projectKey, skillsFolder, ownSkillsFolder } = require("./projects.js");
 const { documentText, isOffice, decodeText, withoutSignatures, meaningFloor } = require("./docs.js");
 const os = require("node:os");
 /** The pets' names (the panel's own script, media/pet.js, has the pets), and where your choice of one is kept. */
@@ -883,12 +883,12 @@ class SolderPanel {
   replyFor(run, request) {
     const client = this.client();
     if (run && client === this._client) run.route ??= client;
-    const check = () => {
+    const check = (skipLocation = false) => {
       const s = this.settings();
       if (request.signal?.aborted || (run?.route && run.route !== client)
         || (run?.recipient && (this.recipientModel(run.chat, s) !== run.recipient.model ||
           String(solderSettings().get("endpoint", "") || "") !== run.recipient.endpoint))
-        || (run?.tools?.location && !run.tools.location.current())
+        || (!skipLocation && run?.tools?.location && !run.tools.location.current())
         || (s.modelAllowed && !s.modelAllowed(request.model)) || (s.modelLocked && request.model !== s.model)
         || laneOf(request.model, s) !== (request.assist ? "assist" : "tool")
         || (s.readOnly && request.tools?.some((/** @type {any} */ t) => t.function?.name === "write_file"))) {
@@ -896,13 +896,18 @@ class SolderPanel {
       }
       request.beforeSend?.();
     };
-    check();
+    check(false);
     if (run?.visual) request = visualRequest(this, run, client, request);
+    let inSyncDispatch = false;
     const guarded = { ...request, beforeSend: () => {
+      const sync = inSyncDispatch;
+      inSyncDispatch = false;
       if (this.client() !== client) throw new Error(TEXTS.targetChanged);
-      check();
+      check(sync);
     } };
-    return run?.note && !request.worker ? run.note.reply(client, guarded) : client.reply(guarded);
+    if (run?.note && !request.worker) return run.note.reply(client, guarded);
+    inSyncDispatch = true;
+    try { return client.reply(guarded); } finally { inSyncDispatch = false; }
   }
 
   /** Build an isolated `Engine` instance bound to `run`'s scoped host and event handler. @param {any} run */
@@ -919,10 +924,12 @@ class SolderPanel {
         let tests;
         /** @type {boolean | undefined} */
         let commands;
-        return { ...this.settings(run?.tools),
-          get testRunner() { return tests ??= !!panel.testsOffered(run); },
-          get runOffered() { return commands ??= panel.commandsOffered(run, true); },
-          get runEnabled() { return panel.commandsOffered(run); } };
+        const base = this.settings(run?.tools);
+        return Object.defineProperties(base, {
+          testRunner: { enumerable: true, configurable: true, get() { return tests ??= !!panel.testsOffered(run); } },
+          runOffered: { enumerable: true, configurable: true, get() { return commands ??= panel.commandsOffered(run, true); } },
+          runEnabled: { enumerable: true, configurable: true, get() { return panel.commandsOffered(run); } },
+        });
       },
       onEvent: (event) => this.onEvent(event, run),
       compactHolds: this.compactHolds,
@@ -1001,21 +1008,47 @@ class SolderPanel {
   workerContext(run, parent, tools, callId = "", display = false) {
     if (!run || run.note || run.visual || !tools?.workerVersion || !this.subagents?.threads
       || !allowsWorkerHistory(parent, this.settings(), display)) return;
-    return { parent, tools, callId, bind: () => {
+    const metaCheck = () => {
       const s = this.settings();
       const model = s.modelLocked ? s.model : parent.model || s.model;
       const location = tools.location;
-      const homes = new Map();
-      if (!location?.current(homes) || !this._client || (run.route && run.route !== this._client)
+      if (!location || !this._client || (run.route && run.route !== this._client)
         || !allowsWorkerHistory(parent, s, display) || !model || (s.modelAllowed && !s.modelAllowed(model))
-        || laneOf(model, s) !== "tool" || run.note || run.visual) return "";
+        || laneOf(model, s) !== "tool" || run.note || run.visual) return null;
+      return { model, location };
+    };
+    const hashBind = (/** @type {string} */ model, /** @type {any} */ location, /** @type {any} */ context) => {
       if (!workerRoutes.has(this._client)) workerRoutes.set(this._client, crypto.randomUUID());
-      const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location, homes });
       return crypto.createHash("sha256").update(JSON.stringify([
         parent.id, model, workerRoutes.get(this._client), solderSettings().get("endpoint", ""),
         location.binding, location.base, location.project, location.home, tools.scratchDir, context,
       ])).digest("hex");
-    } };
+    };
+    return { parent, tools, callId,
+      bind: () => {
+        const meta = metaCheck();
+        const homes = new Map();
+        if (!meta || !meta.location.current(homes)) return "";
+        const context = this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location: meta.location, homes });
+        return hashBind(meta.model, meta.location, context);
+      },
+      bindAsync: async (/** @type {any} */ step) => {
+        const meta = metaCheck();
+        if (!meta) return "";
+        if (step && step.parent === parent && step.tools === tools && step.location === meta.location && step.context
+          && step.context.readOnly === readOnly() && JSON.stringify(this.tools.roots()) === JSON.stringify(meta.location.roots)) {
+          return hashBind(meta.model, meta.location, step.context);
+        }
+        const homes = new Map();
+        const ok = meta.location.currentAsync ? await meta.location.currentAsync(homes) : meta.location.current(homes);
+        if (!ok) return "";
+        const context = this.promptContext !== SolderPanel.prototype.promptContext
+          ? this.promptContext({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location: meta.location, homes })
+          : await this.promptContextAsync({ ...parent, agentsSeen: [...(parent.agentsSeen || [])] }, false, { location: meta.location, homes });
+        if (step) { step.parent = parent; step.tools = tools; step.location = meta.location; step.homes = homes; step.context = context; }
+        return hashBind(meta.model, meta.location, context);
+      },
+    };
   }
 
   /** Execute a `delegate` tool call as an isolated non-interactive subagent (read Assist-first, edit scoped Tool-lane). */
@@ -1075,12 +1108,15 @@ class SolderPanel {
           } }) },
           host: {
             systemPrompt: async (/** @type {any} */ c) => systemPrompt({
-              ...this.promptContext(c),
+              ...(this.promptContext !== SolderPanel.prototype.promptContext ? this.promptContext(c) : await this.promptContextAsync(c)),
               readOnly: mode === "read" || readOnly(),
               allowDelegate: false,
               subagentPrompt: mode === "edit" ? SUBAGENT.editSystem(shownScope) : SUBAGENT.readSystem,
             }),
-            assistContext: async (/** @type {any} */ c) => ({ ...this.promptContext(c), readOnly: true, scratchFolder: "" }),
+            assistContext: async (/** @type {any} */ c) => ({
+              ...(this.promptContext !== SolderPanel.prototype.promptContext ? this.promptContext(c) : await this.promptContextAsync(c)),
+              readOnly: true, scratchFolder: "",
+            }),
             runTool: (/** @type {string} */ n, /** @type {any} */ a, /** @type {any} */ c) => subTools.run(n, a, c),
             settleEdits: (/** @type {string} */ group) => subTools.settleEdits(group),
             needsApproval: () => null,
@@ -1165,18 +1201,20 @@ class SolderPanel {
    * testRuntime still decides whether tests may be planned. @param {any} run */
   testsOffered(run) {
     if (!run?.interactive || run.testsMoved || this.runs.get(run.id) !== run) return "";
-    return this.testProgram(run.tools);
+    return this.testProgram(run.tools, true);
   }
 
-  /** @param {any} tools */
-  testProgram(tools) {
+  /** @param {any} tools @param {boolean} [request] */
+  testProgram(tools, request = false) {
     try {
       if (!this.testPermissions || !vscode.workspace.isTrusted || vscode.env?.remoteName || policy.error || readOnly()) return "";
       const settings = solderSettings();
       if (policy.problems.some(p => /^(AllowTestRuns|ReadOnly):/.test(p))
         || (policy.locked("allowTestRuns") && settings.get("allowTestRuns", 0) !== 1)) return "";
       const program = settings.inspect("nodeTestRunner")?.globalValue;
-      if (!program || !tools.location?.current()) return "";
+      const location = tools?.location;
+      if (!program || (request ? !location?.binding || JSON.stringify(this.tools.roots()) !== JSON.stringify(location.roots)
+        : !location?.current())) return "";
       const roots = tools.roots();
       if (roots.length !== (vscode.workspace.workspaceFolders || []).length) return "";
       return trustedRuntime(program, [...roots, tools.scratchRoot()]) ? program : "";
@@ -1409,7 +1447,11 @@ class SolderPanel {
         };
       },
       get memory() { return run?.memory; },
-      systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
+      systemPrompt: async (/** @type {any} */ chat, /** @type {any} */ step = undefined) => systemPrompt(
+        this.promptContext !== SolderPanel.prototype.promptContext
+          ? this.promptContext(chat)
+          : await this.promptContextAsync(chat, false, undefined, step)
+      ),
       prepareTests: (/** @type {any} */ chat, /** @type {any} */ args) => this.prepareTests(run, chat, args),
       prepareCommand: (/** @type {any} */ chat, /** @type {any} */ args, /** @type {((code:string, detail?:string)=>void) | undefined} */ reportProblem) =>
         this.prepareCommand(run, chat, args, reportProblem),
@@ -1422,6 +1464,15 @@ class SolderPanel {
         const assist = !s.modelLocked && !!this.laneTarget(chat.model || s.model, "assist", s);
         view.replayOnly = !allowsWorkerHistory(chat, s);
         return this.subagents.threads.roster(ctx, onlyReads, assist, prior, view);
+      },
+      workerRosterAsync: async (/** @type {any} */ chat, /** @type {boolean} */ onlyReads, /** @type {Map<number,string>|undefined} */ prior,
+        /** @type {{valid?:(step?:any)=>boolean|Promise<boolean>, replayOnly?:boolean}} */ view = {}, /** @type {any} */ step = undefined) => {
+        const ctx = this.workerContext(run, chat, tools, "", true);
+        if (!ctx) return "";
+        const s = this.settings();
+        const assist = !s.modelLocked && !!this.laneTarget(chat.model || s.model, "assist", s);
+        view.replayOnly = !allowsWorkerHistory(chat, s);
+        return this.subagents.threads.rosterAsync(ctx, onlyReads, assist, prior, view, step);
       },
       canResumeWorker: (/** @type {any} */ chat, /** @type {any} */ args, /** @type {string[]} */ evidence = []) => {
         const ctx = this.workerContext(run, chat, tools);
@@ -1456,7 +1507,9 @@ class SolderPanel {
         await saved;
       },
       reviewSystem: async (/** @type {any} */ chat) => {
-        const { workspace, folders, instructions, rules } = this.promptContext(chat, true);
+        const { workspace, folders, instructions, rules } = this.promptContext !== SolderPanel.prototype.promptContext
+          ? this.promptContext(chat, true)
+          : await this.promptContextAsync(chat, true);
         return systemPrompt({ workspace, folders, instructions, rules, readOnly: true, allowDelegate: false });
       },
       editScope: (/** @type {string[]} */ paths) => {
@@ -1467,7 +1520,9 @@ class SolderPanel {
         return scope.logical.every(p => tools.singleFile(p)) ? scope : null;
       },
       // The same facts, for an Assist model's introduction (which says them in its own words).
-      assistContext: async (/** @type {any} */ chat) => this.promptContext(chat),
+      assistContext: async (/** @type {any} */ chat) => this.promptContext !== SolderPanel.prototype.promptContext
+        ? this.promptContext(chat)
+        : await this.promptContextAsync(chat),
       // File identity for comparing dependencies only. Permission to edit is
       // checked separately, even when a worker cannot be assigned this path.
       changePaths: (/** @type {string[]} */ paths) => paths.flatMap(raw => {
@@ -1631,10 +1686,57 @@ class SolderPanel {
       // The organisation's rules go after the user's, so they read as the more recent instruction.
       rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
     if (instructionsOnly) return context;
+    const isReadOnly = readOnly();
     return { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings(tools)),
       skills: this.skillsOffered(project ? project.path : "", tools, project?.switches, homes).map(({ name, path: file, when }) => ({ name, path: file, when })),
-      skillsFolder: this.skillsFolder(), readOnly: readOnly(), hasGit: tools.hasGit(),
-      scratchFolder: !readOnly() && chat?.id ? this.tools.scratchPath(chat.id) : "" };
+      skillsFolder: isReadOnly ? "" : this.skillsFolder(), readOnly: isReadOnly, hasGit: tools.hasGit(),
+      scratchFolder: !isReadOnly && chat?.id ? this.tools.scratchPath(chat.id) : "" };
+  }
+
+  /** Non-blocking counterpart of `promptContext` for request preparation on slow shares.
+   * Verifies pinned location, then reads root instructions, project metadata/rules, skills and git presence concurrently.
+   * @param {any} [chat] @param {boolean} [instructionsOnly] @param {{location:any, homes:Map<string,string>}} [checked] @param {any} [step] */
+  async promptContextAsync(chat = this.chat, instructionsOnly = false, checked = undefined, step = undefined) {
+    const child = this.childRuns.get(chat.id);
+    const active = this.runs.get(chat.id)?.tools || child?.tools;
+    const location = active?.location || child?.location;
+    const tools = active || this.tools;
+    const homes = checked && location === checked.location ? checked.homes : new Map();
+    if (location && location !== checked?.location) {
+      const ok = location.currentAsync ? await location.currentAsync(homes) : location.current(homes);
+      if (!ok) throw new Error(TEXTS.targetChanged);
+    }
+    const folder = String((location || chat)?.project || "");
+    const atRoot = folder && this.tools.roots().some(root => projectKey(root) === projectKey(folder));
+    const hasProject = !!(folder && this.projects.has(folder));
+    const isReadOnly = readOnly();
+    const [instructions, project, rawSkills, writableSkillsFolder, hasGit, orgFolders] = await Promise.all([
+      this.instructionsAsync(homes),
+      hasProject ? projectPromptAsync(folder, atRoot ? [] : this.ruleNames(), homes.get(path.resolve(folder))) : Promise.resolve(null),
+      instructionsOnly ? Promise.resolve(null) : (tools.skillsAsync ? tools.skillsAsync(true, homes) : Promise.resolve(tools.skills(true, homes))),
+      instructionsOnly || isReadOnly ? Promise.resolve("") : this.skillsFolderAsync(),
+      instructionsOnly ? Promise.resolve(false) : (tools.hasGitAsync ? tools.hasGitAsync() : Promise.resolve(tools.hasGit())),
+      instructionsOnly ? Promise.resolve([]) : (this.tools.skillsFoldersAsync ? this.tools.skillsFoldersAsync(policy.orgSkills()) : Promise.resolve(this.tools.skillsFolders(policy.orgSkills()))),
+    ]);
+    if (project && !atRoot) {
+      const root = this.tools.rootOf(project.path);
+      for (const rule of project.rules) {
+        const file = path.join(project.path, rule.name);
+        instructions.push({ path: root ? path.relative(root, file).split(path.sep).join("/") : file, text: rule.text });
+        chat.agentsSeen ??= [];
+        if (!chat.agentsSeen.includes(file.toLowerCase())) chat.agentsSeen.push(file.toLowerCase());
+      }
+    }
+    const context = { workspace: this.tools.root(), folders: this.tools.roots(), instructions,
+      rules: [String(solderSettings().get("rules", "") || "").trim(), policy.orgRules].filter(Boolean).join("\n\n") };
+    if (instructionsOnly) return context;
+    const offeredSkills = this.skillSwitches(project ? project.path : "", rawSkills || [], project?.switches, orgFolders)
+      .filter((item) => item.on && offered(item.skill)).slice(0, MAX_SKILLS).map(({ skill: { name, path: file, when } }) => ({ name, path: file, when }));
+    const result = { ...context, docs: this.tools.docsFolders(), allowDelegate: offersDelegation(chat, this.settings(tools)),
+      skills: offeredSkills, skillsFolder: writableSkillsFolder, readOnly: isReadOnly, hasGit,
+      scratchFolder: !isReadOnly && chat?.id ? this.tools.scratchPath(chat.id) : "" };
+    if (step) { step.parent = chat; step.tools = tools; step.location = location; step.homes = homes; step.context = result; }
+    return result;
   }
 
   /**
@@ -3408,6 +3510,14 @@ class SolderPanel {
     return this.tools.skillsFolders(solderSettings().own("skillsFolders", []))[0] ?? "";
   }
 
+  /** Async counterpart of `skillsFolder` for non-blocking prompt construction. */
+  async skillsFolderAsync() {
+    if (policy.locked("skillsFolders")) return "";
+    const own = solderSettings().own("skillsFolders", []);
+    const list = this.tools.skillsFoldersAsync ? await this.tools.skillsFoldersAsync(own) : this.tools.skillsFolders(own);
+    return list[0] ?? "";
+  }
+
   /** The user's own skills folders, as the setting holds them. @returns {string[]} */
   ownSkillsFolders() {
     const own = solderSettings().own("skillsFolders", []);
@@ -3501,6 +3611,34 @@ class SolderPanel {
       }
     }
     return found;
+  }
+
+  /** Async counterpart of `instructions`, preserving exact root and instruction-name ordering with low concurrency.
+   * @param {Map<string,string>} [homes] */
+  async instructionsAsync(homes = undefined) {
+    const roots = this.tools.roots();
+    const names = plainNames(solderSettings().get("instructionFiles", ["AGENTS.md"]));
+    /** @type {{root: string, name: string}[]} */
+    const jobs = [];
+    for (const root of roots) for (const name of names) jobs.push({ root, name });
+    if (!jobs.length) return [];
+    /** @type {({path: string, text: string} | null)[]} */
+    const out = new Array(jobs.length).fill(null);
+    let cursor = 0;
+    const workers = Math.min(4, jobs.length);
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (cursor < jobs.length) {
+        const i = cursor++;
+        const { root, name } = jobs[i];
+        const file = path.join(root, name);
+        if (!(await ownFileAsync(file, root, homes?.get(root)))) continue;
+        try {
+          const text = (await fs.promises.readFile(file, "utf8")).slice(0, 40_000);
+          if (text.trim()) out[i] = { path: roots.length > 1 ? `${path.basename(root)}/${name}` : name, text };
+        } catch { /* not there */ }
+      }
+    }));
+    return /** @type {{path: string, text: string}[]} */ (out.filter(Boolean));
   }
 
   /**
