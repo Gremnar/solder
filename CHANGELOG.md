@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.9 (2026-12-28)
+
+Solder is less likely to interrupt edits to existing files on Windows mapped drives and shared folders when the file contents are unchanged. If VS Code Auto Save has already saved the edit, Solder skips the extra save. If a save fails, Solder keeps text you typed while it was saving.
+
 ## 0.12.8 (2026-12-28)
 
 On some Windows mapped drives and shared folders, Solder could read an existing file but refused to edit it when Windows reported that the path was missing. Edits can now proceed when Solder verifies the same file and folder. When undoing file creation, Solder also checks for a remapped drive before deleting the file.
