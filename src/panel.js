@@ -1577,7 +1577,9 @@ class SolderPanel {
             // Only a clean workspace edit has pre-lock bytes. The editor path
             // confirms a time-only change on a separate handle before applying.
             const now = revision && tools.approvalStamp(name, args, true);
-            if (!now || typeof now !== "object" || now.unverified || now.stamp !== current || now.identity !== revision.identity || now.digest !== revision.digest) {
+            const sameId = now && typeof now === "object" && !now.unverified
+              && (tools.sameRevision ? tools.sameRevision(now, revision, edit) : now.identity === revision.identity);
+            if (!sameId || now.stamp !== current || now.digest !== revision.digest) {
               return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
             }
           }

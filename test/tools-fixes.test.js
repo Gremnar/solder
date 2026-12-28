@@ -2513,16 +2513,43 @@ test("verification fallback preserves link, remap, skew, unstable-stat, zero-ID,
       assert.match(symRes.output, /initial stamp: leaf is a link or not a regular file/);
       assertPrivate(symRes.output, realTop);
 
-      // 1a-ii. Non-allowlisted native realpath errors (EIO, ENOENT) never fall back -> refused immediately.
+      // 1a-ii. Non-allowlisted native realpath error (EIO) never falls back; true deletion during native ENOENT fails closed without creating a file.
       fs.lstatSync = origLstat;
-      for (const code of ["EIO", "ENOENT"]) {
-        fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === fileA
-          ? (() => { throw Object.assign(new Error(code), { code }); })() : origReal(p));
-        const res = await host.runTool("edit_file", symArgs, { chat, stamp: host.approvalStamp("edit_file", symArgs), reason: null });
-        assert.ok(res.failed && res.summary === "No edit applied: a/s.ps1", `${code}: ${res.summary}`);
-        assert.match(res.output, new RegExp(`initial stamp: native path check failed \\(${code}\\)`));
-        assertPrivate(res.output, realTop);
-      }
+      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === fileA
+        ? (() => { throw Object.assign(new Error("EIO"), { code: "EIO" }); })() : origReal(p));
+      const eioRes = await host.runTool("edit_file", symArgs, { chat, stamp: host.approvalStamp("edit_file", symArgs), reason: null });
+      assert.ok(eioRes.failed && eioRes.summary === "No edit applied: a/s.ps1", eioRes.summary);
+      assert.match(eioRes.output, /initial stamp: native path check failed \(EIO\)/);
+      assertPrivate(eioRes.output, realTop);
+
+      // True disappearance between initial stat and native lookup -> lstat sees ENOENT and fails closed.
+      const vanish = path.join(dirA, "vanish.ps1");
+      fs.writeFileSync(vanish, "TOPSECRET old\r\n");
+      let vanishStated = false;
+      fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
+        if (p === vanish && o?.bigint) vanishStated = true;
+        return origStat(p, o);
+      });
+      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => {
+        if (p === vanish && vanishStated) {
+          if (fs.existsSync(vanish)) fs.unlinkSync(vanish);
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        }
+        return origReal(p);
+      });
+      const vArgs = { path: "a/vanish.ps1", old_text: "old", new_text: "new" };
+      const vRes = await host.runTool("edit_file", vArgs, { chat, stamp: host.approvalStamp("edit_file", vArgs), reason: null });
+      fs.statSync = origStat;
+      assert.ok(vRes.failed && vRes.summary === "No edit applied: a/vanish.ps1", vRes.summary);
+      assert.match(vRes.output, /initial stamp: leaf lstat failed \(ENOENT\)/);
+      assert.equal(fs.existsSync(vanish), false, "must not recreate a deleted file");
+      assertPrivate(vRes.output, realTop);
+
+      // Truly missing file before approvalStamp -> normal missing-file refusal.
+      fs.realpathSync.native = origReal;
+      const missArgs = { path: "a/never-existed.ps1", old_text: "old", new_text: "new" };
+      const missRes = await host.runTool("edit_file", missArgs, { chat, stamp: host.approvalStamp("edit_file", missArgs), reason: null });
+      assert.ok(missRes.failed && /doesn't exist/.test(missRes.output) && !fs.existsSync(path.join(dirA, "never-existed.ps1")), missRes.output);
 
       // 1b. Unresolvable parent junction when native realpath fails on both leaf and junction -> refused.
       fs.lstatSync = origLstat;
@@ -2967,6 +2994,232 @@ test("Undo stays bound to the original share destination across unbound panel, r
         delete legacyChange.anchor;
         assert.equal(top.redirected(legacyChange), false);
         assert.equal(escaped, 0, `${form}/${fail}: zero synthetic paths escaped to OS`);
+      } finally {
+        for (const [mod, key, origFn, origNative] of savedFs.reverse()) {
+          if (origNative) origFn.native = origNative;
+          /** @type {any} */ (mod)[key] = origFn;
+        }
+        api.getConfiguration = origConfig;
+        vscodeStub.window = origWindow;
+        fs.rmSync(rootA, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        fs.rmSync(rootB, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+    }
+  }
+});
+
+test("native realpath ENOENT on mapped and UNC nested paths (../ and ./, consistent and transient) recovers safely without weakening deletion or remap guards", { skip: process.platform !== "win32" }, async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { Engine } = require("../src/engine.js");
+  const origStat = fs.statSync, origReal = fs.realpathSync.native, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
+  const api = vscodeStub.workspace, origConfig = api.getConfiguration, origWindow = vscodeStub.window;
+  const FS_PATH_OPS = /^(access|stat|read|write|open|lstat|exists|readdir|realpath|mkdir|unlink|rm|link|symlink|copyFile|rename|opendir|watch|append|utime|lch|ch|truncate|createRead|createWrite)/;
+  const FS_TWO_PATH_OPS = /(symlink|rename|copyFile|^link)/;
+
+  for (const form of /** @type {Array<"mapped"|"unc">} */ (["mapped", "unc"])) {
+    for (const pattern of /** @type {Array<"leaf"|"all"|"transient-odd"|"transient-even">} */ (["leaf", "all", "transient-odd", "transient-even"])) {
+      const rootA = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-enoent-a-")));
+      const rootB = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-enoent-b-")));
+      const storage = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-enoent-s-")));
+      const nested = "nested";
+      fs.mkdirSync(path.join(rootA, nested), { recursive: true });
+      fs.mkdirSync(path.join(rootB, nested), { recursive: true });
+      const backingDrive = rootA.slice(0, 2).toLowerCase();
+      const virtualRoot = form === "mapped" ? "Z:\\proj" : "\\\\unit.invalid\\stub\\proj";
+      const uncRoot = "\\\\unit.invalid\\stub\\proj";
+      const shareRoot = "\\\\unit.invalid\\stub";
+      let activeBacking = rootA;
+      let leafCall = 0;
+      let escaped = 0;
+
+      const normalizeSynthetic = (/** @type {string} */ raw) => {
+        let s = raw.trim().replace(/\//g, "\\");
+        const ext = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(s);
+        if (ext) {
+          if (/^UNC\\/i.test(ext[1])) s = "\\\\" + ext[1].slice(4);
+          else if (/^[a-z]:/i.test(ext[1])) s = ext[1];
+        }
+        return s;
+      };
+      const isSynthetic = (/** @type {any} */ raw) => {
+        if (typeof raw !== "string") return false;
+        const s = raw.trim();
+        return /^(?:[\\/]{2}|\\\?\?\\)/.test(s) || (/^[a-z]:/i.test(s) && s.slice(0, 2).toLowerCase() !== backingDrive);
+      };
+      const mapToBacking = (/** @type {string} */ raw) => {
+        const norm = normalizeSynthetic(raw), low = norm.toLowerCase();
+        for (const pre of [virtualRoot, uncRoot]) {
+          const pLow = pre.toLowerCase();
+          if (low === pLow || low.startsWith(pLow + "\\")) return activeBacking + norm.slice(pre.length);
+        }
+        return null;
+      };
+      const isSyntheticRoot = (/** @type {string} */ raw) => {
+        const low = normalizeSynthetic(raw).toLowerCase().replace(/\\+$/, "");
+        return low === "z:" || low === shareRoot;
+      };
+      const isOutsideProbe = (/** @type {string} */ raw) => {
+        const low = normalizeSynthetic(raw).toLowerCase();
+        return low === "z:\\outside.ps1" || low === `${shareRoot}\\outside.ps1`;
+      };
+
+      /** @type {Array<[any, string, any, any]>} */
+      const savedFs = [];
+      const guardOs = (/** @type {string} */ k, /** @type {any} */ arg) => {
+        if (typeof arg === "number" || arg == null) return;
+        const text = arg instanceof URL ? require("node:url").fileURLToPath(arg) : String(arg);
+        if (isSynthetic(text)) { escaped++; throw new Error(`Synthetic path escaped (${k}): ${text}`); }
+      };
+
+      try {
+        docs.length = 0;
+        hooks.stat = null;
+        for (const mod of [fs, fs.promises]) {
+          for (const key of Object.keys(mod)) {
+            if (!FS_PATH_OPS.test(key) || typeof (/** @type {any} */ (mod))[key] !== "function") continue;
+            const origFn = /** @type {any} */ (mod)[key], origNative = origFn.native;
+            savedFs.push([mod, key, origFn, origNative]);
+            const handleNative = (/** @type {string} */ raw) => {
+              const mapped = mapToBacking(raw);
+              if (mapped !== null) {
+                const st = origStat(mapped);
+                const isLeaf = st.isFile();
+                if (pattern === "all") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+                if (isLeaf) {
+                  leafCall++;
+                  if (pattern === "leaf"
+                    || (pattern === "transient-odd" && leafCall % 2 === 1)
+                    || (pattern === "transient-even" && leafCall % 2 === 0)) {
+                    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+                  }
+                }
+                return uncRoot + mapped.slice(activeBacking.length);
+              }
+              if (isSyntheticRoot(raw) || isOutsideProbe(raw)) {
+                if (pattern === "all" || isOutsideProbe(raw)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+                return shareRoot + "\\";
+              }
+              escaped++;
+              throw new Error(`Unexpected synthetic fallthrough (${key}): ${raw}`);
+            };
+            /** @param {any[]} args */
+            const wrapped = function (...args) {
+              if (key === "realpathSync" || (mod === fs.promises && key === "realpath")) {
+                if (typeof args[0] === "string" && isSynthetic(args[0])) {
+                  try {
+                    const out = handleNative(args[0]);
+                    return mod === fs.promises ? Promise.resolve(out) : out;
+                  } catch (e) {
+                    return mod === fs.promises ? Promise.reject(e) : (() => { throw e; })();
+                  }
+                }
+                guardOs(key, args[0]);
+                return origFn.apply(this, args);
+              }
+              if (typeof args[0] === "string" && isSynthetic(args[0])) {
+                const mapped = mapToBacking(args[0]);
+                if (mapped !== null) args[0] = mapped;
+                else if (isSyntheticRoot(args[0]) || isOutsideProbe(args[0])) {
+                  if (key === "existsSync") return isSyntheticRoot(args[0]);
+                  if (key === "lstatSync" && args[1]?.throwIfNoEntry === false && isOutsideProbe(args[0])) return undefined;
+                  const err = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+                  return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
+                } else {
+                  escaped++;
+                  throw new Error(`Unexpected synthetic fallthrough (${key}): ${args[0]}`);
+                }
+              }
+              if (FS_TWO_PATH_OPS.test(key) && typeof args[1] === "string" && isSynthetic(args[1])) {
+                const mapped = mapToBacking(args[1]);
+                if (mapped === null) { escaped++; throw new Error(`Unexpected synthetic second path (${key}): ${args[1]}`); }
+                args[1] = mapped;
+              }
+              guardOs(key, args[0]);
+              if (FS_TWO_PATH_OPS.test(key)) guardOs(key, args[1]);
+              return origFn.apply(this, args);
+            };
+            if (origNative) {
+              /** @param {any[]} args */
+              wrapped.native = function (...args) {
+                if (typeof args[0] === "string" && isSynthetic(args[0])) return handleNative(args[0]);
+                guardOs(key + ".native", args[0]);
+                return origNative.apply(this, args);
+              };
+            }
+            /** @type {any} */ (mod)[key] = wrapped;
+          }
+        }
+
+        api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+        const top = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: storage }, subscriptions: [] }), { waits: QUICK });
+        top.roots = () => [virtualRoot];
+        /** @type {any} */ (top)._pruned = Date.now();
+        top.problemsAfter = async () => ({ text: "", summary: "" });
+        top.useFolder(nested);
+        const bound = top.forChat({ folder: nested });
+        const c = Engine.newChat();
+        c.folder = nested;
+        const panel = Object.assign(Object.create(SolderPanel.prototype), {
+          tools: top, chat: c, pathLock: new PathLock(), previewRootsFor: () => [],
+          preview: { onFileChanged: async () => false }, isChatBusy: () => false,
+          post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
+        });
+        const host = panel.host({ tools: bound, id: c.id, chat: c, interactive: false });
+
+        // Existing ../test-script.ps1 (parent folder inside workspace) and ./local.ps1 (nested folder) with UTF-8 BOM + CRLF.
+        const parentScript = path.join(rootA, "test-script.ps1");
+        const localScript = path.join(rootA, nested, "local.ps1");
+        origWrite(parentScript, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('Write-Output "v1"\r\n')]));
+        origWrite(localScript, 'Write-Output "nested-1"\r\n');
+
+        // Outside-workspace ../../outside.ps1 must NOT gain free rights (requires approval on mapped, network refused on UNC outside root).
+        if (form === "mapped") {
+          assert.match(String(host.needsApproval("edit_file", { path: "../../outside.ps1", old_text: "a", new_text: "b" })), /outside the workspace/);
+        } else {
+          assert.throws(() => bound.resolve("../../outside.ps1"), /Network paths/);
+        }
+
+        // Edit ../test-script.ps1, overwrite ./local.ps1, create ./created.ps1 -> edit ./created.ps1, and verify Undo.
+        const edParent = { path: "../test-script.ps1", old_text: '"v1"', new_text: '"v2"' };
+        const r1 = await host.runTool("edit_file", edParent, { chat: c, stamp: host.approvalStamp("edit_file", edParent), reason: null });
+        assert.ok(!r1.failed && r1.change, `${form}/${pattern} ../test-script.ps1: ${r1.summary} | ${r1.output}`);
+        assert.match(origRead(parentScript, "utf8"), /"v2"/);
+
+        const wrLocal = { path: "./local.ps1", content: 'Write-Output "nested-2"\r\n' };
+        const r2 = await host.runTool("write_file", wrLocal, { chat: c, stamp: host.approvalStamp("write_file", wrLocal), reason: null });
+        assert.ok(!r2.failed && r2.change, `${form}/${pattern} ./local.ps1: ${r2.summary} | ${r2.output}`);
+        assert.equal(origRead(localScript, "utf8").replace(/\r\n/g, "\n"), 'Write-Output "nested-2"\n');
+
+        const crArgs = { path: "./created.ps1", content: 'Write-Output "c1"\r\n' };
+        const r3 = await host.runTool("write_file", crArgs, { chat: c, stamp: host.approvalStamp("write_file", crArgs), reason: null });
+        assert.ok(!r3.failed && r3.change?.created, `${form}/${pattern} create: ${r3.output}`);
+        const edCr = { path: "./created.ps1", old_text: '"c1"', new_text: '"c2"' };
+        const r4 = await host.runTool("edit_file", edCr, { chat: c, stamp: host.approvalStamp("edit_file", edCr), reason: null });
+        assert.ok(!r4.failed && r4.change, `${form}/${pattern} edit created: ${r4.output}`);
+        assert.equal(origRead(path.join(rootA, nested, "created.ps1"), "utf8"), 'Write-Output "c2"\r\n');
+
+        // Persistent remap to B under all-ENOENT or leaf-ENOENT must catch Undo for BOTH edited and newly created files.
+        if (pattern === "all" || pattern === "leaf") {
+          const parentScriptB = path.join(rootB, "test-script.ps1");
+          const createdB = path.join(rootB, nested, "created.ps1");
+          origWrite(parentScriptB, origRead(parentScript));
+          origWrite(createdB, origRead(path.join(rootA, nested, "created.ps1")));
+          assert.ok(r3.change.anchor && typeof r3.change.anchor.digest === "string", `${form}/${pattern}: created file recorded Undo anchor`);
+          activeBacking = rootB;
+          assert.equal(top.redirected(r1.change), true, `${form}/${pattern}: remap caught on ../test-script.ps1`);
+          assert.equal(top.undoStatus(r1.change), "changed");
+          await assert.rejects(top.undo(r1.change, { force: true }), /points somewhere else/);
+          assert.equal(top.redirected(r3.change), true, `${form}/${pattern}: remap caught on created ./created.ps1`);
+          assert.equal(top.undoStatus(r3.change), "changed");
+          await assert.rejects(top.undo(r3.change, { force: true }), /points somewhere else/);
+          assert.equal(origRead(createdB, "utf8"), 'Write-Output "c2"\r\n', `${form}/${pattern}: createdB preserved`);
+          activeBacking = rootA;
+        }
+        await top.undo(r1.change);
+        assert.match(origRead(parentScript, "utf8"), /"v1"/);
+        assert.equal(escaped, 0, `${form}/${pattern}: zero synthetic paths escaped to OS`);
       } finally {
         for (const [mod, key, origFn, origNative] of savedFs.reverse()) {
           if (origNative) origFn.native = origNative;

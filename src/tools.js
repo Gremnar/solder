@@ -592,6 +592,12 @@ class WorkspaceTools {
     return stamp;
   }
 
+  /** Compare two editRevision identities, reconciling transient Windows native-name fallback without weakening remap checks.
+   * @param {any} a @param {any} b @param {any} [file] */
+  sameRevision(a, b, file) {
+    return sameRevisionIdentity(a, b, file);
+  }
+
   /** @param {any} change */
   undoPaths(change) {
     return [change.path, change.moved && change.from].filter(Boolean);
@@ -4068,15 +4074,21 @@ function statDiffFields(a, b) {
   return diff;
 }
 
-const NATIVE_NAME_FALLBACK = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "ENOTSUP", "UNKNOWN"]);
+const NATIVE_NAME_FALLBACK = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "ENOTSUP", "UNKNOWN", "ENOENT"]);
+
+/** @param {any} error */
+function errorCode(error) {
+  return typeof error?.code === "string" ? error.code.trim().toUpperCase() : "";
+}
 
 /**
  * Bind `full` to its real destination. On the normal path, one native realpath call suffices.
  * Only on Windows when native realpath fails with an allowlisted unsupported/denied driver error
- * (EACCES/EPERM/EINVAL/ENOSYS/ENOTSUP/UNKNOWN) does this fall back to proving the leaf is a regular
- * non-link file anchored beneath either a natively-resolved parent/ancestor or, for inside-workspace
- * files with nonzero file and root IDs and a live workspace binding, a verified plain-directory chain
- * up to `anchorRoot`. Never falls back on EIO/ENOENT, unverified logical paths, or unresolvable links.
+ * (EACCES/EPERM/EINVAL/ENOSYS/ENOTSUP/UNKNOWN/ENOENT) does this fall back to proving via fresh
+ * lstat that the leaf still exists as a regular non-link file with matching identity, anchored
+ * beneath either a natively-resolved parent/ancestor or, for inside-workspace files with nonzero
+ * file and root IDs and a live workspace binding, a verified plain-directory chain up to
+ * `anchorRoot`. Never falls back on EIO, genuine disappearance, unverified paths, or unresolved links.
  * @param {string} full @param {import("node:fs").BigIntStats} fileStat @param {string} [anchorRoot]
  * @param {() => boolean} [scopeCurrent]
  * @returns {string}
@@ -4087,8 +4099,7 @@ function verifiedPathIdentity(full, fileStat, anchorRoot = "", scopeCurrent = un
     const native = fs.realpathSync.native(resolved);
     if (native) return JSON.stringify(["native", native]);
   } catch (error) {
-    const code = typeof (/** @type {any} */ (error)?.code) === "string" ? /** @type {any} */ (error).code.trim().toUpperCase() : "";
-    if (process.platform !== "win32" || !NATIVE_NAME_FALLBACK.has(code)) {
+    if (process.platform !== "win32" || !NATIVE_NAME_FALLBACK.has(errorCode(error))) {
       throw verificationError("native path check failed", error);
     }
   }
@@ -4131,6 +4142,7 @@ function verifiedPathIdentity(full, fileStat, anchorRoot = "", scopeCurrent = un
       } catch (error) {
         if (error instanceof VerificationError) throw error;
         if (lst?.isSymbolicLink()) throw verificationError("link target could not be verified", error);
+        if (!NATIVE_NAME_FALLBACK.has(errorCode(error))) throw verificationError("native path check failed", error);
       }
     }
     if (lst) {
@@ -4153,6 +4165,78 @@ function verifiedPathIdentity(full, fileStat, anchorRoot = "", scopeCurrent = un
     at = path.dirname(at);
   }
   throw verificationError("path depth limit exceeded");
+}
+
+/** Re-verify a recorded plain non-link directory chain and leaf identity right now.
+ * @param {string} full @param {string} rootKey @param {Array<[string, string[]]>} segments
+ * @param {string} dev @param {string} ino @param {string} birth */
+function verifyPlainChain(full, rootKey, segments, dev, ino, birth) {
+  if (!Array.isArray(segments) || !segments.length) return false;
+  const resolved = path.resolve(full);
+  try {
+    const leaf = fs.lstatSync(resolved, { bigint: true });
+    if (!leaf.isFile() || leaf.isSymbolicLink()) return false;
+    if (String(leaf.dev) !== dev || String(leaf.ino) !== ino || String(leaf.birthtimeNs) !== birth) return false;
+    /** @param {import("node:fs").BigIntStats} st */
+    const dirId = (st) => [String(st.dev), String(st.ino), String(st.birthtimeNs)];
+    let at = path.dirname(resolved);
+    for (let i = 0; i < segments.length; i++) {
+      const [wantName, wantId] = segments[i];
+      const last = i === segments.length - 1;
+      if (last) {
+        if (at.toLowerCase() !== rootKey) return false;
+        const rootSt = fs.statSync(at, { bigint: true });
+        if (!rootSt.isDirectory() || !rootSt.ino) return false;
+        if (wantName !== rootKey || JSON.stringify(dirId(rootSt)) !== JSON.stringify(wantId)) return false;
+        return true;
+      }
+      const lst = fs.lstatSync(at, { bigint: true });
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+      if ((path.basename(at) || at) !== wantName || JSON.stringify(dirId(lst)) !== JSON.stringify(wantId)) return false;
+      const up = path.dirname(at);
+      if (up === at) return false;
+      at = up;
+    }
+  } catch { return false; }
+  return false;
+}
+
+/** Compare two revision identities. Identical strings pass in O(1); when a provider
+ * transiently returns ENOENT/fallback on some native realpath calls only, reconcile
+ * native/anchor-native by exact canonical destination path or anchor-plain by freshly
+ * re-verifying the recorded non-link directory chain and nonzero file/root IDs.
+ * @param {{identity: string}} a @param {{identity: string}} b
+ * @param {{scopeCurrent?: () => boolean}} [file] */
+function sameRevisionIdentity(a, b, file) {
+  if (!a || !b) return false;
+  if (a.identity === b.identity) return true;
+  if (process.platform !== "win32") return false;
+  try {
+    const [fullA, rawPathA, devA, inoA, birthA] = JSON.parse(a.identity);
+    const [fullB, rawPathB, devB, inoB, birthB] = JSON.parse(b.identity);
+    if (fullA !== fullB || devA !== devB || inoA !== inoB || birthA !== birthB) return false;
+    const pa = JSON.parse(rawPathA), pb = JSON.parse(rawPathB);
+    /** @param {any} p */
+    const canonical = (p) => p[0] === "native" ? p[1] : p[0] === "anchor-native" ? path.join(p[1], p[2]) : "";
+    const ca = canonical(pa), cb = canonical(pb);
+    if (ca && cb) {
+      if (ca !== cb) return false;
+      if (pa[0] === "anchor-native" && pb[0] === "anchor-native" && pa[1] === pb[1]) {
+        return JSON.stringify(pa[3]) === JSON.stringify(pb[3]) && JSON.stringify(pa[4]) === JSON.stringify(pb[4]);
+      }
+      return true;
+    }
+    const plain = pa[0] === "anchor-plain" ? pa : pb[0] === "anchor-plain" ? pb : null;
+    const otherTarget = plain === pa ? cb : ca;
+    if (!plain || !otherTarget || inoA === "0") return false;
+    if (file?.scopeCurrent && !file.scopeCurrent()) return false;
+    if (!verifyPlainChain(fullA, plain[1], plain[3], devA, inoA, birthA)) return false;
+    try {
+      const nativeRoot = fs.realpathSync.native(plain[1]);
+      if (nativeRoot && !within(otherTarget, nativeRoot)) return false;
+    } catch { /* root may still deny native realpath */ }
+    return true;
+  } catch { return false; }
 }
 
 /** Compute a durable, privacy-safe directory-chain anchor (depth + sha256 digest)
@@ -4187,8 +4271,8 @@ function directoryAnchor(full, anchorRoot) {
           const payload = JSON.stringify(["native", nativeDir, path.relative(at, resolved).toLowerCase(), dirId(targetSt), segments]);
           return { depth, digest: crypto.createHash("sha256").update(payload).digest("hex") };
         }
-      } catch {
-        if (lst?.isSymbolicLink()) return null;
+      } catch (error) {
+        if (lst?.isSymbolicLink() || !NATIVE_NAME_FALLBACK.has(errorCode(error))) return null;
       }
     }
     if (lst) {
@@ -4222,7 +4306,8 @@ function anchorRootAtDepth(full, depth) {
   return at;
 }
 
-/** Record a fallback directory anchor only when Windows native realpath is unavailable on commit.
+/** Record a fallback directory anchor only when Windows native realpath is unavailable on commit
+ * for an existing regular non-link file.
  * @param {string} full @param {string} anchorRoot */
 function destinationAnchor(full, anchorRoot) {
   if (process.platform !== "win32" || !anchorRoot) return null;
@@ -4230,8 +4315,11 @@ function destinationAnchor(full, anchorRoot) {
   try {
     if (fs.realpathSync.native(resolved)) return null;
   } catch (error) {
-    const code = typeof (/** @type {any} */ (error)?.code) === "string" ? /** @type {any} */ (error).code.trim().toUpperCase() : "";
-    if (!NATIVE_NAME_FALLBACK.has(code)) return null;
+    if (!NATIVE_NAME_FALLBACK.has(errorCode(error))) return null;
+    try {
+      const leaf = fs.lstatSync(resolved, { bigint: true });
+      if (!leaf.isFile() || leaf.isSymbolicLink()) return null;
+    } catch { return null; }
   }
   return directoryAnchor(resolved, anchorRoot);
 }
@@ -4283,7 +4371,9 @@ function editRevision(file, { initial, raw, reopen, stage = "", strict = false }
         if (!timeOnly || strict || !st.ino) fail("metadata changed during read: " + diff.join("/"));
         // One-time SMB metadata cache refresh on read: verify path BEFORE confirming read + ending stat.
         const real2 = verifiedPathIdentity(file.full, end, file.anchorRoot || "", file.scopeCurrent);
-        if (real2 !== real) fail("file identity or path changed during read");
+        const id1 = { identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]) };
+        const id2 = { identity: JSON.stringify([file.full, real2, String(end.dev), String(end.ino), String(end.birthtimeNs)]) };
+        if (!sameRevisionIdentity(id1, id2, file)) fail("file identity or path changed during read");
         let raw2, end2;
         try { raw2 = fs.readFileSync(file.full); } catch (error) { fail("read failed", error); }
         try { end2 = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
@@ -4400,7 +4490,7 @@ function replaceClosedBytes(full, expected, next) {
 async function applyTextEdit(edit, file, document, revision, ctx, current) {
   const stop = (/** @type {string} */ detail = "") => new UnverifiedFile(RESULTS.unverified(file.shown, detail), detail);
   const matches = (/** @type {ReturnType<typeof editRevision>} */ a, /** @type {ReturnType<typeof editRevision>} */ b) =>
-    a.identity === b.identity && a.digest === b.digest;
+    a.digest === b.digest && sameRevisionIdentity(a, b, file);
   const mismatchDetail = (/** @type {ReturnType<typeof editRevision>} */ expected, /** @type {ReturnType<typeof editRevision>} */ actual) =>
     expected.digest !== actual.digest ? "pre-apply: file contents changed" : "pre-apply: file identity or path changed";
   const confirm = async (/** @type {ReturnType<typeof editRevision>} */ sample) => {

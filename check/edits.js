@@ -345,18 +345,25 @@ async function main() {
     const prevReadOnly = solderCfg.get("readOnly");
     await solderCfg.update("readOnly", false, vscode.ConfigurationTarget.Global);
     try {
-      for (const mode of ["leaf-eacces", "leaf-einval", "all-eacces"]) {
+      for (const mode of ["leaf-eacces", "leaf-einval", "leaf-enoent", "all-eacces", "all-enoent", "transient-enoent"]) {
         const psName = `share-${mode}.ps1`;
         const psFile = path.join(ws, psName);
         fs.writeFileSync(psFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Host 'one'\r\n")]));
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(psFile));
+        let leafHits = 0;
         fs.realpathSync.native = (p) => {
           const low = String(p).toLowerCase();
-          if (mode === "all-eacces" && (low === ws.toLowerCase() || low.startsWith(ws.toLowerCase() + "\\"))) {
-            throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+          if ((mode === "all-eacces" || mode === "all-enoent") && (low === ws.toLowerCase() || low.startsWith(ws.toLowerCase() + "\\"))) {
+            const code = mode === "all-enoent" ? "ENOENT" : "EACCES";
+            throw Object.assign(new Error(code), { code });
           }
-          if (mode !== "all-eacces" && low === psFile.toLowerCase()) {
-            throw Object.assign(new Error(mode), { code: mode === "leaf-eacces" ? "EACCES" : "EINVAL" });
+          if (low === psFile.toLowerCase()) {
+            leafHits++;
+            if (mode === "leaf-eacces") throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+            if (mode === "leaf-einval") throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+            if (mode === "leaf-enoent" || (mode === "transient-enoent" && leafHits % 2 === 1)) {
+              throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+            }
           }
           return origReal(p);
         };
@@ -371,6 +378,73 @@ async function main() {
         check(`N (${mode}): real VS Code Undo restores original .ps1`, !doc.isDirty
           && diskUndo.subarray(3).toString("utf8") === "Write-Host 'one'\r\n", diskUndo.toString("utf8"));
       }
+      // Full Tool & Assist create -> edit -> overwrite -> read-back -> Undo roundtrip under native ENOENT + true deletion control.
+      const { Engine } = require(path.join(REPO, "src", "engine.js"));
+      for (const lane of ["tool", "assist"]) {
+        const createdName = `enoent-${lane}.ps1`;
+        const createdFull = path.join(ws, createdName);
+        fs.realpathSync.native = (p) => String(p).toLowerCase() === createdFull.toLowerCase()
+          ? (() => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); })() : origReal(p);
+        const script = lane === "tool" ? [
+          { calls: [{ id: "e1", name: "write_file", arguments: JSON.stringify({ path: createdName, content: "Write-Output 'v1'\r\n" }) }] },
+          { calls: [{ id: "e2", name: "edit_file", arguments: JSON.stringify({ path: createdName, old_text: "'v1'", new_text: "'v2'" }) }] },
+          { calls: [{ id: "e3", name: "write_file", arguments: JSON.stringify({ path: createdName, content: "Write-Output 'v3'\r\n" }) }] },
+          { calls: [{ id: "e4", name: "read_file", arguments: JSON.stringify({ path: createdName }) }] },
+          { content: "Done." },
+        ] : [
+          { content: "```tool\n" + JSON.stringify({ tool: "write_file", path: createdName, content: "Write-Output 'v1'\r\n" }) + "\n```" },
+          { content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: createdName, old_text: "'v1'", new_text: "'v2'" }) + "\n```" },
+          { content: "```tool\n" + JSON.stringify({ tool: "write_file", path: createdName, content: "Write-Output 'v3'\r\n" }) + "\n```" },
+          { content: "```tool\n" + JSON.stringify({ tool: "read_file", path: createdName }) + "\n```" },
+          { content: "Done." },
+        ];
+        const eng = new Engine({
+          client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
+          host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: ws }), save: async () => {} },
+          retryDelays: [0, 0],
+          settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 8 }),
+          onEvent: () => {},
+        });
+        const c = Engine.newChat();
+        await eng.ask(c, "roundtrip");
+        const steps = c.messages.filter((m) => m.role === "tool");
+        const readOut = steps[3]?.content || "";
+        const okRound = steps.length === 4 && steps.every((s) => !s.meta?.failed)
+          && fs.readFileSync(createdFull, "utf8") === "Write-Output 'v3'\r\n" && /'v3'/.test(readOut);
+        check(`N (${lane} ENOENT roundtrip): real VS Code create -> edit -> overwrite -> read_file succeeds`, okRound,
+          JSON.stringify(steps.map((s) => s.meta?.summary)));
+        if (steps[2]?.meta?.change) await tools.undo(steps[2].meta.change);
+        if (steps[1]?.meta?.change) await tools.undo(steps[1].meta.change);
+        check(`N (${lane} ENOENT roundtrip): real VS Code Undo restores v1`,
+          fs.readFileSync(createdFull, "utf8") === "Write-Output 'v1'\r\n", fs.readFileSync(createdFull, "utf8"));
+      }
+      // True disappearance between initial stat and native ENOENT must fail closed without creating a file.
+      {
+        const goneName = "enoent-vanish.ps1";
+        const goneFull = path.join(ws, goneName);
+        fs.writeFileSync(goneFull, "Write-Output 'gone'\r\n");
+        const origStat = fs.statSync;
+        let stated = false;
+        fs.statSync = (p, o) => {
+          if (String(p).toLowerCase() === goneFull.toLowerCase() && o?.bigint) stated = true;
+          return origStat(p, o);
+        };
+        fs.realpathSync.native = (p) => {
+          if (String(p).toLowerCase() === goneFull.toLowerCase() && stated) {
+            if (fs.existsSync(goneFull)) fs.unlinkSync(goneFull);
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          }
+          return origReal(p);
+        };
+        try {
+          const gArgs = { path: goneName, old_text: "'gone'", new_text: "'bad'" };
+          const gRes = await host.runTool("edit_file", gArgs, { chat, stamp: host.approvalStamp("edit_file", gArgs), reason: null, signal: AbortSignal.timeout(30000) });
+          check("N (true deletion): real VS Code refuses vanished file during native ENOENT without recreating it",
+            gRes.failed && gRes.summary === `No edit applied: ${goneName}`
+            && /initial stamp: leaf lstat failed \(ENOENT\)/.test(gRes.output) && !fs.existsSync(goneFull),
+            `${gRes.summary} | ${gRes.output}`);
+        } finally { fs.statSync = origStat; }
+      }
       // EIO must never fall back: fails closed in initial stamp with No edit applied + privacy-safe code.
       const eioFile = path.join(ws, "share-eio.ps1");
       fs.writeFileSync(eioFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Host 'one'\r\n")]));
@@ -383,11 +457,10 @@ async function main() {
         && /initial stamp: native path check failed \(EIO\)/.test(eioRes.output)
         && !eioRes.output.includes(ws), `${eioRes.summary} | ${eioRes.output}`);
       // Late same-size external writer (preserving mtime) during post-apply native lookup MUST be caught before save
-      // across normal, replacement, leaf-fallback, and Undo in both Tool and Assist lanes.
-      const { Engine } = require(path.join(REPO, "src", "engine.js"));
+      // across normal, replacement, leaf-fallback (EACCES and ENOENT), and Undo in both Tool and Assist lanes.
       const fixedTime = new Date(1750840200000);
       for (const lane of ["tool", "assist"]) {
-        for (const mode of ["late", "replace", "fallback-late"]) {
+        for (const mode of ["late", "replace", "fallback-late", "fallback-enoent"]) {
           const name = `writer-${lane}-${mode}.ps1`;
           const full = path.join(ws, name);
           fs.writeFileSync(full, 'Write-Output "old"\r\n');
@@ -403,6 +476,7 @@ async function main() {
                 fs.utimesSync(full, fixedTime, fixedTime);
               }
               if (mode === "fallback-late") throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+              if (mode === "fallback-enoent") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
             }
             return origReal(p);
           };
