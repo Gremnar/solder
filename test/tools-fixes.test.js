@@ -2632,3 +2632,240 @@ test("verification fallback preserves link, remap, skew, unstable-stat, zero-ID,
     }
   }
 });
+
+test("Undo stays bound to the original share destination across unbound panel, reload, batch and forced Undo", { skip: process.platform !== "win32" }, async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { Engine } = require("../src/engine.js");
+  const origStat = fs.statSync, origReal = fs.realpathSync.native, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
+  const api = vscodeStub.workspace, origConfig = api.getConfiguration, origWindow = vscodeStub.window;
+  const FS_PATH_OPS = /^(access|stat|read|write|open|lstat|exists|readdir|realpath|mkdir|unlink|rm|link|symlink|copyFile|rename|opendir|watch|append|utime|lch|ch|truncate|createRead|createWrite)/;
+  const FS_TWO_PATH_OPS = /(symlink|rename|copyFile|^link)/;
+
+  for (const form of /** @type {Array<"mapped"|"unc">} */ (["mapped", "unc"])) {
+    for (const fail of /** @type {Array<"all"|"leaf">} */ (["all", "leaf"])) {
+      const rootA = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-a-")));
+      const rootB = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-b-")));
+      const storage = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-s-")));
+      const nested = path.join("team", "scripts");
+      fs.mkdirSync(path.join(rootA, nested), { recursive: true });
+      fs.mkdirSync(path.join(rootB, nested), { recursive: true });
+      const backingDrive = rootA.slice(0, 2).toLowerCase();
+      const virtualRoot = form === "mapped" ? "Z:\\Project" : "\\\\unit.invalid\\stub\\Project";
+      const uncRoot = "\\\\unit.invalid\\stub\\Project";
+      const shareRoot = "\\\\unit.invalid\\stub";
+      let activeBacking = rootA;
+      let escaped = 0;
+
+      const normalizeSynthetic = (/** @type {string} */ raw) => {
+        let s = raw.trim().replace(/\//g, "\\");
+        const ext = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(s);
+        if (ext) {
+          if (/^UNC\\/i.test(ext[1])) s = "\\\\" + ext[1].slice(4);
+          else if (/^[a-z]:/i.test(ext[1])) s = ext[1];
+        }
+        return s;
+      };
+      const isSynthetic = (/** @type {any} */ raw) => {
+        if (typeof raw !== "string") return false;
+        const s = raw.trim();
+        return /^(?:[\\/]{2}|\\\?\?\\)/.test(s) || (/^[a-z]:/i.test(s) && s.slice(0, 2).toLowerCase() !== backingDrive);
+      };
+      const mapToBacking = (/** @type {string} */ raw) => {
+        const norm = normalizeSynthetic(raw), low = norm.toLowerCase();
+        for (const pre of [virtualRoot, uncRoot]) {
+          const pLow = pre.toLowerCase();
+          if (low === pLow || low.startsWith(pLow + "\\")) return activeBacking + norm.slice(pre.length);
+        }
+        return null;
+      };
+      const isSyntheticRoot = (/** @type {string} */ raw) => {
+        const low = normalizeSynthetic(raw).toLowerCase().replace(/\\+$/, "");
+        return low === "z:" || low === shareRoot;
+      };
+
+      /** @type {Array<[any, string, any, any]>} */
+      const savedFs = [];
+      const guardOs = (/** @type {string} */ k, /** @type {any} */ arg) => {
+        if (typeof arg === "number" || arg == null) return;
+        const text = arg instanceof URL ? require("node:url").fileURLToPath(arg) : String(arg);
+        if (isSynthetic(text)) { escaped++; throw new Error(`Synthetic path escaped (${k}): ${text}`); }
+      };
+
+      try {
+        docs.length = 0;
+        hooks.stat = null;
+        for (const mod of [fs, fs.promises]) {
+          for (const key of Object.keys(mod)) {
+            if (!FS_PATH_OPS.test(key) || typeof (/** @type {any} */ (mod))[key] !== "function") continue;
+            const origFn = /** @type {any} */ (mod)[key], origNative = origFn.native;
+            savedFs.push([mod, key, origFn, origNative]);
+            const handleNative = (/** @type {string} */ raw) => {
+              const mapped = mapToBacking(raw);
+              if (mapped !== null) {
+                const isLeaf = origStat(mapped).isFile();
+                if (fail === "all" || (fail === "leaf" && isLeaf)) {
+                  throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+                }
+                return uncRoot + mapped.slice(activeBacking.length);
+              }
+              if (isSyntheticRoot(raw)) {
+                if (fail === "all") throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+                return shareRoot + "\\";
+              }
+              escaped++;
+              throw new Error(`Unexpected synthetic fallthrough (${key}): ${raw}`);
+            };
+            /** @param {any[]} args */
+            const wrapped = function (...args) {
+              if (key === "realpathSync" || (mod === fs.promises && key === "realpath")) {
+                if (typeof args[0] === "string" && isSynthetic(args[0])) {
+                  try {
+                    const out = handleNative(args[0]);
+                    return mod === fs.promises ? Promise.resolve(out) : out;
+                  } catch (e) {
+                    return mod === fs.promises ? Promise.reject(e) : (() => { throw e; })();
+                  }
+                }
+                guardOs(key, args[0]);
+                return origFn.apply(this, args);
+              }
+              if (typeof args[0] === "string" && isSynthetic(args[0])) {
+                const mapped = mapToBacking(args[0]);
+                if (mapped !== null) args[0] = mapped;
+                else if (isSyntheticRoot(args[0])) {
+                  if (key === "existsSync") return true;
+                  const err = Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+                  return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
+                } else {
+                  escaped++;
+                  throw new Error(`Unexpected synthetic fallthrough (${key}): ${args[0]}`);
+                }
+              }
+              if (FS_TWO_PATH_OPS.test(key) && typeof args[1] === "string" && isSynthetic(args[1])) {
+                const mapped = mapToBacking(args[1]);
+                if (mapped === null) { escaped++; throw new Error(`Unexpected synthetic second path (${key}): ${args[1]}`); }
+                args[1] = mapped;
+              }
+              guardOs(key, args[0]);
+              if (FS_TWO_PATH_OPS.test(key)) guardOs(key, args[1]);
+              return origFn.apply(this, args);
+            };
+            if (origNative) {
+              /** @param {any[]} args */
+              wrapped.native = function (...args) {
+                if (typeof args[0] === "string" && isSynthetic(args[0])) return handleNative(args[0]);
+                guardOs(key + ".native", args[0]);
+                return origNative.apply(this, args);
+              };
+            }
+            /** @type {any} */ (mod)[key] = wrapped;
+          }
+        }
+
+        api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+        const top = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: storage }, subscriptions: [] }), { waits: QUICK });
+        top.roots = () => [virtualRoot];
+        /** @type {any} */ (top)._pruned = Date.now();
+        top.problemsAfter = async () => ({ text: "", summary: "" });
+        top.useFolder(nested);
+        const bound = top.forChat({ folder: nested });
+        const c = Engine.newChat();
+        c.folder = nested;
+
+        const fileA = path.join(rootA, nested, "file.ps1");
+        const fileB = path.join(rootB, nested, "file.ps1");
+        origWrite(fileA, 'Write-Output "old"\r\n');
+        const createdA = path.join(rootA, nested, "new.ps1");
+        const createdB = path.join(rootB, nested, "new.ps1");
+
+        // Edit existing file AND create new file through bound forChat tools.
+        const unboundPanel = Object.assign(Object.create(SolderPanel.prototype), {
+          tools: top, chat: c, pathLock: new PathLock(), previewRootsFor: () => [],
+          preview: { onFileChanged: async () => false }, isChatBusy: () => false,
+          post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
+        });
+        const h = unboundPanel.host({ tools: bound, id: c.id, chat: c, interactive: false });
+        const editArgs = { path: "file.ps1", old_text: '"old"', new_text: '"new"' };
+        const edited = await h.runTool("edit_file", editArgs, { chat: c, stamp: h.approvalStamp("edit_file", editArgs), reason: null });
+        assert.ok(!edited.failed && edited.change, edited.output);
+        const createArgs = { path: "new.ps1", content: 'Write-Output "created"\r\n' };
+        const created = await h.runTool("write_file", createArgs, { chat: c, stamp: h.approvalStamp("write_file", createArgs), reason: null });
+        assert.ok(!created.failed && created.change, created.output);
+
+        // Anchor is compact and privacy-safe (depth + sha256 hex only, no raw paths or IDs).
+        assert.equal(typeof edited.change.anchor?.depth, "number");
+        assert.match(String(edited.change.anchor?.digest), /^[0-9a-f]{64}$/);
+        assert.deepEqual(Object.keys(edited.change.anchor).sort(), ["depth", "digest"]);
+
+        // Simulate reload: fresh JSON-cloned chat + fresh unbound panel.tools, closed docs.
+        const reloadedChat = JSON.parse(JSON.stringify({
+          id: c.id, folder: nested,
+          messages: [
+            { role: "user", content: "edit" },
+            { role: "tool", tool_call_id: "t1", content: "ok", meta: { change: edited.change, summary: edited.summary, undone: false } },
+            { role: "tool", tool_call_id: "t2", content: "ok", meta: { change: created.change, summary: created.summary, undone: false } },
+          ],
+        }));
+        const reloadedPanel = Object.assign(Object.create(SolderPanel.prototype), {
+          tools: top, chat: reloadedChat, pathLock: new PathLock(), previewRootsFor: () => [],
+          preview: { onFileChanged: async () => false }, isChatBusy: () => false,
+          post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
+        });
+
+        // Remap same drive/UNC spelling to B with identical saved bytes but distinct root & dir IDs.
+        docs.length = 0;
+        origWrite(fileB, 'Write-Output "new"\r\n');
+        origWrite(createdB, 'Write-Output "created"\r\n');
+        activeBacking = rootB;
+
+        assert.equal(top.redirected(reloadedChat.messages[1].meta.change), true, `${form}/${fail}: redirected on edit`);
+        assert.equal(top.undoStatus(reloadedChat.messages[1].meta.change), "changed", `${form}/${fail}: undoStatus on edit`);
+        assert.equal(top.redirected(reloadedChat.messages[2].meta.change), true, `${form}/${fail}: redirected on create`);
+
+        // Unbound step Undo, forced step Undo, and batch Undo all MUST refuse without touching B.
+        let prompts = 0;
+        vscodeStub.window = { showWarningMessage: async () => { prompts++; return "Undo anyway"; } };
+        await assert.rejects(reloadedPanel.undo("t1"), /points somewhere else/);
+        assert.equal(prompts, 1);
+        assert.equal(reloadedChat.messages[1].meta.undone, false);
+        assert.equal(origRead(fileB, "utf8"), 'Write-Output "new"\r\n');
+
+        const warnings = [];
+        vscodeStub.window = { showWarningMessage: async (/** @type {string} */ msg) => { warnings.push(msg); return "Undo all anyway"; } };
+        await reloadedPanel.undoTask(0);
+        assert.ok(warnings.some((w) => /Solder undid 0 of 2 changes, then stopped:.*points somewhere else/.test(w)), JSON.stringify(warnings));
+        assert.equal(reloadedChat.messages[1].meta.undone, false);
+        assert.equal(reloadedChat.messages[2].meta.undone, false);
+        assert.equal(origRead(fileB, "utf8"), 'Write-Output "new"\r\n');
+        assert.equal(origRead(createdB, "utf8"), 'Write-Output "created"\r\n');
+        await assert.rejects(top.undo(reloadedChat.messages[1].meta.change, { force: true }), /points somewhere else/);
+
+        // Back on original share A: ordinary step Undo and older records without anchor work cleanly.
+        activeBacking = rootA;
+        docs.length = 0;
+        assert.equal(top.redirected(reloadedChat.messages[1].meta.change), false, `${form}/${fail}: not redirected on A`);
+        assert.equal(top.undoStatus(reloadedChat.messages[1].meta.change), "", `${form}/${fail}: clean status on A`);
+        await reloadedPanel.undo("t1");
+        assert.equal(reloadedChat.messages[1].meta.undone, true);
+        assert.equal(origRead(fileA, "utf8"), 'Write-Output "old"\r\n');
+
+        // Legacy change without anchor field remains compatible.
+        const legacyChange = { ...edited.change };
+        delete legacyChange.anchor;
+        assert.equal(top.redirected(legacyChange), false);
+        assert.equal(escaped, 0, `${form}/${fail}: zero synthetic paths escaped to OS`);
+      } finally {
+        for (const [mod, key, origFn, origNative] of savedFs.reverse()) {
+          if (origNative) origFn.native = origNative;
+          /** @type {any} */ (mod)[key] = origFn;
+        }
+        api.getConfiguration = origConfig;
+        vscodeStub.window = origWindow;
+        fs.rmSync(rootA, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        fs.rmSync(rootB, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+    }
+  }
+});

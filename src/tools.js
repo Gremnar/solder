@@ -447,7 +447,19 @@ class WorkspaceTools {
 
   /** @param {any} change */
   redirected(change) {
-    return change.targets && this.undoPaths(change).some((full, i) => realPath(full) !== change.targets[i]);
+    if (change.targets && this.undoPaths(change).some((full, i) => realPath(full) !== change.targets[i])) return true;
+    if (change.anchor) {
+      const { depth, digest } = change.anchor;
+      if (typeof digest !== "string" || !digest) return true;
+      try {
+        const leaf = fs.lstatSync(change.path, { bigint: true, throwIfNoEntry: false });
+        if (leaf?.isSymbolicLink()) return true;
+      } catch { return true; }
+      const root = anchorRootAtDepth(change.path, depth);
+      const now = root ? directoryAnchor(change.path, root) : null;
+      if (!now || now.digest !== digest) return true;
+    }
+    return false;
   }
 
   /** Bind a forced move to the displaced entry before the confirmation dialog.
@@ -2407,10 +2419,19 @@ class WorkspaceTools {
     if (blocked) throw new ToolError(blocked.output);
     if (ctx.signal?.aborted || this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
     this.openTarget(change.path);
+    const anchorRoot = this.rootOf(change.path);
     change.targets = [realPath(change.path)];
+    if (!change.created) {
+      const anchor = destinationAnchor(change.path, anchorRoot);
+      if (anchor) change.anchor = anchor;
+    }
     let saved;
     try {
       saved = await apply();
+      if (!change.anchor) {
+        const anchor = destinationAnchor(change.path, anchorRoot);
+        if (anchor) change.anchor = anchor;
+      }
       change.after = hash(saved);
       change.afterCode = hash(stripSignatureBlock(saved));
     } catch (error) {
@@ -3762,6 +3783,87 @@ function verifiedPathIdentity(full, fileStat, anchorRoot = "", scopeCurrent = un
     at = path.dirname(at);
   }
   throw verificationError("path depth limit exceeded");
+}
+
+/** Compute a durable, privacy-safe directory-chain anchor (depth + sha256 digest)
+ * for Undo destination verification when native realpath is unavailable on Windows.
+ * @param {string} full @param {string} anchorRoot
+ * @returns {{depth: number, digest: string} | null}
+ */
+function directoryAnchor(full, anchorRoot) {
+  const resolved = path.resolve(full);
+  const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
+  if (!trustedRoot) return null;
+  const trustedKey = trustedRoot.toLowerCase();
+  /** @param {import("node:fs").BigIntStats} st */
+  const dirId = (st) => [String(st.dev), String(st.ino), String(st.birthtimeNs)];
+  /** @type {Array<[string, string[]]>} */
+  const segments = [];
+  let at = path.dirname(resolved);
+  for (let depth = 0; depth < 128; depth++) {
+    const atKey = at.toLowerCase();
+    const isTrustedRoot = atKey === trustedKey;
+    let lst = null;
+    if (!isTrustedRoot) {
+      try { lst = fs.lstatSync(at, { bigint: true }); } catch { return null; }
+    }
+    const tryNative = depth === 0 || (lst && lst.isSymbolicLink()) || isTrustedRoot;
+    if (tryNative) {
+      try {
+        const nativeDir = fs.realpathSync.native(at);
+        if (nativeDir) {
+          const targetSt = lst && !lst.isSymbolicLink() ? lst : fs.statSync(at, { bigint: true });
+          if (!targetSt.isDirectory()) return null;
+          const payload = JSON.stringify(["native", nativeDir, path.relative(at, resolved).toLowerCase(), dirId(targetSt), segments]);
+          return { depth, digest: crypto.createHash("sha256").update(payload).digest("hex") };
+        }
+      } catch {
+        if (lst?.isSymbolicLink()) return null;
+      }
+    }
+    if (lst) {
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      segments.push([path.basename(at) || at, dirId(lst)]);
+    } else {
+      let rootSt;
+      try { rootSt = fs.statSync(at, { bigint: true }); } catch { return null; }
+      if (!rootSt.isDirectory() || !rootSt.ino) return null;
+      segments.push([atKey, dirId(rootSt)]);
+      const payload = JSON.stringify(["plain", atKey, path.relative(at, resolved).toLowerCase(), segments]);
+      return { depth, digest: crypto.createHash("sha256").update(payload).digest("hex") };
+    }
+    const up = path.dirname(at);
+    if (up === at) return null;
+    at = up;
+  }
+  return null;
+}
+
+/** Walk `depth` parent folders up from `path.dirname(full)` to reconstruct the recorded anchor root.
+ * @param {string} full @param {number} depth */
+function anchorRootAtDepth(full, depth) {
+  if (!Number.isInteger(depth) || depth < 0 || depth >= 128) return "";
+  let at = path.dirname(path.resolve(full));
+  for (let i = 0; i < depth; i++) {
+    const up = path.dirname(at);
+    if (up === at) return "";
+    at = up;
+  }
+  return at;
+}
+
+/** Record a fallback directory anchor only when Windows native realpath is unavailable on commit.
+ * @param {string} full @param {string} anchorRoot */
+function destinationAnchor(full, anchorRoot) {
+  if (process.platform !== "win32" || !anchorRoot) return null;
+  const resolved = path.resolve(full);
+  try {
+    if (fs.realpathSync.native(resolved)) return null;
+  } catch (error) {
+    const code = typeof (/** @type {any} */ (error)?.code) === "string" ? /** @type {any} */ (error).code.trim().toUpperCase() : "";
+    if (!NATIVE_NAME_FALLBACK.has(code)) return null;
+  }
+  return directoryAnchor(resolved, anchorRoot);
 }
 
 /** Bind raw bytes to the file and verified destination. Verify the opened handle
