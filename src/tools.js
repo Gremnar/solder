@@ -588,7 +588,19 @@ class WorkspaceTools {
 
   /** @param {any} change */
   redirected(change) {
-    return !!change.targets && this.undoPaths(change).some((full, i) => !sameTargetPath(realPath(full), change.targets[i], full));
+    if (change.targets && this.undoPaths(change).some((full, i) => realPath(full) !== change.targets[i])) return true;
+    if (change.anchor) {
+      const { depth, digest } = change.anchor;
+      if (typeof digest !== "string" || !digest) return true;
+      try {
+        const leaf = fs.lstatSync(change.path, { bigint: true, throwIfNoEntry: false });
+        if (leaf?.isSymbolicLink()) return true;
+      } catch { return true; }
+      const root = anchorRootAtDepth(change.path, depth);
+      const now = root ? directoryAnchor(change.path, root) : null;
+      if (!now || now.digest !== digest) return true;
+    }
+    return false;
   }
 
   /** Bind a forced move to the displaced entry before the confirmation dialog.
@@ -802,7 +814,15 @@ class WorkspaceTools {
     // The path's real path once, and each folder's once, however many folders it's compared with.
     /** @type {string | undefined} */
     let realFull;
-    const real = () => realFull ??= realPath(full);
+    let leafNative = false;
+    const real = () => {
+      if (realFull === undefined) {
+        const leafHomes = new Map();
+        realFull = resolvedPath(full, leafHomes);
+        leafNative = leafHomes.has(full);
+      }
+      return realFull;
+    };
     const realOf = (/** @type {string} */ folder) => {
       let found = reals.get(folder);
       if (found === undefined) reals.set(folder, found = realPath(folder));
@@ -820,7 +840,7 @@ class WorkspaceTools {
       if (isNetwork(real()) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
         .some((folder) => within(real(), realOf(folder)))) throw new ToolError(RESULTS.networkPath);
     }
-    return { uri: vscode.Uri.file(full), full, inside, real: realFull, shown: this.shown(full), builtin: false,
+    return { uri: vscode.Uri.file(full), full, inside, real: realFull, leafNative, shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
   }
 
@@ -2749,8 +2769,9 @@ class WorkspaceTools {
   // File operations are recorded before optional diagnostics. A provider may reject after
   // changing the file. Retain the backup in that case and require confirmation to restore.
   /** @param {any} ctx @param {any} change @param {string | undefined} diskBefore
-   * @param {(markMutating: () => void) => Promise<string>} apply @param {string} before @param {string} [resolvedTarget] */
-  async commitText(ctx, change, diskBefore, apply, before, resolvedTarget) {
+   * @param {(markMutating: () => void) => Promise<string>} apply @param {string} before
+   * @param {string} [resolvedTarget] @param {boolean} [leafNative] */
+  async commitText(ctx, change, diskBefore, apply, before, resolvedTarget, leafNative = false) {
     // Process queued Stop and editor changes before the final synchronous
     // checks. Never yield between those checks and starting the write.
     await new Promise(resolve => setImmediate(resolve));
@@ -2759,6 +2780,12 @@ class WorkspaceTools {
     if (ctx.signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
     this.openTarget(change.path);
     change.targets = [resolvedTarget ?? realPath(change.path)];
+    const anchorRoot = this.rootOf(change.path);
+    const recordAnchor = () => {
+      if (change.anchor || !anchorRoot) return;
+      const anchor = destinationAnchor(change.path, anchorRoot, !change.created && !!leafNative);
+      if (anchor) change.anchor = anchor;
+    };
     let mutating = false;
     let saved;
     try {
@@ -2773,11 +2800,13 @@ class WorkspaceTools {
       if (change.created && /** @type {any} */ (error)?.code === "EEXIST") throw new ToolError(TEXTS.targetChanged);
       if (error instanceof UnsavedEdit) {
         change.uncertain = true;
+        recordAnchor();
         await ctx.onChange?.(change);
         return { failed: true, change, output: error.message, summary: "Check unsaved edit: " + change.shown };
       }
       if (error instanceof SaveUncertain || error instanceof SavedOtherwise) {
         change.uncertain = true;
+        recordAnchor();
         await ctx.onChange?.(change);
         return { failed: true, change, output: RESULTS.checkSave(change.shown), summary: "Check file: " + change.shown };
       }
@@ -2789,9 +2818,11 @@ class WorkspaceTools {
         throw error;
       }
       change.uncertain = true;
+      recordAnchor();
       await ctx.onChange?.(change);
       return { failed: true, change, output: RESULTS.checkSave(change.shown), summary: "Check file: " + change.shown };
     }
+    recordAnchor();
     // Only a successful commit supplies text evidence. It never goes on the Undo record.
     await ctx.onChange?.(change, SIGNED.test(before) || SIGNED.test(saved) ? undefined : { before, after: saved });
     return null;
@@ -2822,7 +2853,7 @@ class WorkspaceTools {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
       return applyAndSaveText(edit, file, document, text, next, diskBefore, change, ctx, () => this.openTarget(file.full), markMutating);
-    }, text, file.real);
+    }, text, file.real, file.leafNative);
     if (uncertain) return uncertain;
     const removed = lineCount(old);
     const added = lineCount(replaced);
@@ -2947,7 +2978,7 @@ class WorkspaceTools {
       markMutating();
       fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
       return content;
-    }, previous, file.real);
+    }, previous, file.real, file.leafNative);
     if (uncertain) return uncertain;
     if (!exists) await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
     const lines = lineCount(content);
@@ -4031,6 +4062,95 @@ function sameTargetPath(a, b, full) {
   return false;
 }
 
+/** Windows native final-path error codes where Undo records a fallback directory anchor. */
+const UNDO_NATIVE_FALLBACK = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "ENOTSUP", "UNKNOWN", "ENOENT"]);
+
+/** Compute a durable, privacy-safe directory-chain anchor (depth + sha256 digest)
+ * for Undo destination verification when native realpath is unavailable on Windows.
+ * Matches the 0.12.8 stored `change.anchor` format so existing records remain valid.
+ * @param {string} full @param {string} anchorRoot
+ * @returns {{depth: number, digest: string} | null}
+ */
+function directoryAnchor(full, anchorRoot) {
+  const resolved = path.resolve(full);
+  const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
+  if (!trustedRoot) return null;
+  const trustedKey = trustedRoot.toLowerCase();
+  /** @param {import("node:fs").BigIntStats} st */
+  const dirId = (st) => [String(st.dev), String(st.ino), String(st.birthtimeNs)];
+  /** @type {Array<[string, string[]]>} */
+  const segments = [];
+  let at = path.dirname(resolved);
+  for (let depth = 0; depth < 128; depth++) {
+    const atKey = at.toLowerCase();
+    const isTrustedRoot = atKey === trustedKey;
+    let lst = null;
+    if (!isTrustedRoot) {
+      try { lst = fs.lstatSync(at, { bigint: true }); } catch { return null; }
+    }
+    const tryNative = depth === 0 || (lst && lst.isSymbolicLink()) || isTrustedRoot;
+    if (tryNative) {
+      try {
+        const nativeDir = fs.realpathSync.native(at);
+        if (nativeDir) {
+          const targetSt = lst && !lst.isSymbolicLink() ? lst : fs.statSync(at, { bigint: true });
+          if (!targetSt.isDirectory()) return null;
+          const payload = JSON.stringify(["native", nativeDir, path.relative(at, resolved).toLowerCase(), dirId(targetSt), segments]);
+          return { depth, digest: crypto.createHash("sha256").update(payload).digest("hex") };
+        }
+      } catch (error) {
+        if (lst?.isSymbolicLink() || !UNDO_NATIVE_FALLBACK.has(/** @type {any} */ (error)?.code || "")) return null;
+      }
+    }
+    if (lst) {
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      segments.push([path.basename(at) || at, dirId(lst)]);
+    } else {
+      let rootSt;
+      try { rootSt = fs.statSync(at, { bigint: true }); } catch { return null; }
+      if (!rootSt.isDirectory() || !rootSt.ino) return null;
+      segments.push([atKey, dirId(rootSt)]);
+      const payload = JSON.stringify(["plain", atKey, path.relative(at, resolved).toLowerCase(), segments]);
+      return { depth, digest: crypto.createHash("sha256").update(payload).digest("hex") };
+    }
+    const up = path.dirname(at);
+    if (up === at) return null;
+    at = up;
+  }
+  return null;
+}
+
+/** Walk `depth` parent folders up from `path.dirname(full)` to reconstruct the recorded anchor root.
+ * @param {string} full @param {number} depth */
+function anchorRootAtDepth(full, depth) {
+  if (!Number.isInteger(depth) || depth < 0 || depth >= 128) return "";
+  let at = path.dirname(path.resolve(full));
+  for (let i = 0; i < depth; i++) {
+    const up = path.dirname(at);
+    if (up === at) return "";
+    at = up;
+  }
+  return at;
+}
+
+/** Record an Undo-only fallback directory anchor when Windows native realpath was unavailable
+ * for an existing or newly created regular non-link file. Never blocks edits or creates.
+ * @param {string} full @param {string} anchorRoot @param {boolean} [leafNative] */
+function destinationAnchor(full, anchorRoot, leafNative = false) {
+  if (process.platform !== "win32" || !anchorRoot || leafNative) return null;
+  const resolved = path.resolve(full);
+  try {
+    if (fs.realpathSync.native(resolved)) return null;
+  } catch (error) {
+    if (!UNDO_NATIVE_FALLBACK.has(/** @type {any} */ (error)?.code || "")) return null;
+    try {
+      const leaf = fs.lstatSync(resolved, { bigint: true });
+      if (!leaf.isFile() || leaf.isSymbolicLink()) return null;
+    } catch { return null; }
+  }
+  return directoryAnchor(resolved, anchorRoot);
+}
+
 /** Read a file's actual bytes through a freshly opened handle, bypassing path-read caches,
  * native final-path lookups, timestamps and provider-specific file IDs.
  * @param {string} full @returns {Buffer} */
@@ -4252,6 +4372,11 @@ async function applyAndSaveText(edit, file, document, was, expected, diskBefore,
   if (hash(applied) !== hash(expected)) {
     throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
+  // Run scope/admission checks BEFORE the final disk-byte sample so no slow filesystem
+  // walk sits between the final byte comparison and document.save().
+  if ((file.scopeCurrent && !file.scopeCurrent()) || (ctx.checkAdmission && !ctx.checkAdmission())) {
+    throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+  }
   if (diskBefore !== undefined) {
     let postRaw;
     try { postRaw = readHandleBytes(file.full); }
@@ -4260,10 +4385,8 @@ async function applyAndSaveText(edit, file, document, was, expected, diskBefore,
       throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
     }
   }
-  const admitted = !ctx.signal?.aborted && current() === document
-    && (!file.scopeCurrent || file.scopeCurrent())
-    && (!ctx.checkAdmission || ctx.checkAdmission());
-  if (!admitted) {
+  if (ctx.signal?.aborted || document.isClosed || current() !== document
+    || document.version !== appliedVersion || document.getText() !== applied) {
     throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
 

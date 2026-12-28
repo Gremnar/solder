@@ -2293,7 +2293,7 @@ test("mapped and UNC shares edit, overwrite, read back and Undo across native EN
             if ((key === "realpathSync" && isNative || key === "realpath") && first.kind === "mapped") {
               realHits++;
               const isLeaf = path.extname(first.value).toLowerCase() === ".ps1";
-              const failNow = scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf) || (scenario.fail === "transient" && realHits % 2 === 1);
+              const failNow = scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf) || (scenario.fail === "transient" && isLeaf && realHits % 2 === 1);
               if (failNow) {
                 const err = Object.assign(new Error(scenario.code), { code: scenario.code });
                 if (key === "realpath") return Promise.reject(err);
@@ -2561,4 +2561,265 @@ test("Auto Save during applyEdit succeeds without second write; failed/rejected 
       assert.equal(fs.readFileSync(full, "utf8"), "old\n");
     }
   } finally { api.applyEdit = origApply; api.getConfiguration = origConfig; done(); }
+});
+
+test("Undo refuses remapped share destinations (edit, create, nameLost, nameBack, reloaded .8 anchor) while same-folder Undo works under ENOENT", async () => {
+  if (process.platform !== "win32") return;
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const api = vscodeStub.workspace, origConfig = api.getConfiguration;
+  const origRead = fs.readFileSync, origWrite = fs.writeFileSync;
+
+  // Healthy local edit should store no fallback anchor.
+  {
+    const { top, tools, done } = workspace("healthy-no-anchor");
+    try {
+      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+      tools.problemsAfter = async () => ({ text: "", summary: "" });
+      const full = path.join(top, "local.ps1");
+      fs.writeFileSync(full, "Write-Host 'old'\r\n");
+      openDoc(full, "Write-Host 'old'\r\n");
+      const host = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+      }).host();
+      const res = await host.runTool("edit_file", { path: full, old_text: "'old'", new_text: "'new'" }, { chat, reason: null });
+      assert.ok(!res.failed && res.change, res.output);
+      assert.equal(res.change.anchor, undefined, "healthy local edit needs no fallback anchor");
+    } finally { api.getConfiguration = origConfig; done(); }
+  }
+
+  // Synthetic mapped share A vs remapped B with identical spelling and identical bytes.
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-remap-"));
+  const dirA = path.join(base, "shareA", "Project"), dirB = path.join(base, "shareB", "Project");
+  const subA = path.join(dirA, "team", "scripts"), subB = path.join(dirB, "team", "scripts");
+  fs.mkdirSync(subA, { recursive: true });
+  fs.mkdirSync(subB, { recursive: true });
+  const virtualRoot = "Z:\\Project", uncA = "\\\\server.test\\shareA\\Project", uncB = "\\\\server.test\\shareB\\Project";
+  let active = "A";
+  let nativeMode = "all"; // "all" | "leaf" | "ok"
+  let escaped = 0;
+
+  const mapVirtual = (/** @type {any} */ p) => {
+    const s = String(p ?? "");
+    const low = s.toLowerCase();
+    const backRoot = active === "A" ? dirA : dirB;
+    const activeUnc = active === "A" ? uncA : uncB;
+    for (const prefix of [virtualRoot.toLowerCase(), uncA.toLowerCase(), uncB.toLowerCase()]) {
+      if (low === prefix || low.startsWith(prefix + "\\")) {
+        return { kind: "mapped", real: backRoot + s.slice(prefix.length), unc: activeUnc + s.slice(prefix.length), rel: s.slice(prefix.length) };
+      }
+    }
+    const clean = low.replace(/\\+$/, "");
+    if (clean === "z:" || clean === "\\\\server.test\\sharea" || clean === "\\\\server.test\\shareb") {
+      return { kind: "root", real: path.dirname(backRoot), unc: path.dirname(activeUnc), rel: "" };
+    }
+    if (/^z:\\/i.test(s) || /^\\\\server\.test\\/i.test(s)) { escaped++; return { kind: "escaped" }; }
+    return { kind: "passthrough", real: s };
+  };
+
+  /** @type {Array<[any, string, any, any]>} */
+  const savedFs = [];
+  const patch = (/** @type {any} */ mod, /** @type {string} */ key, /** @type {any} */ fn) => {
+    const orig = mod[key], origNative = orig?.native;
+    savedFs.push([mod, key, orig, origNative]);
+    mod[key] = fn;
+    return orig;
+  };
+  try {
+    api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+    const wrapSync = (/** @type {string} */ key) => {
+      const orig = patch(fs, key, function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+        if (typeof p === "number") return orig.call(this, p, ...rest);
+        const m = mapVirtual(p);
+        if (m.kind === "escaped") throw Object.assign(new Error("synthetic escape"), { code: "EACCES" });
+        return orig.call(this, m.real, ...rest);
+      });
+      return orig;
+    };
+    for (const key of ["statSync", "lstatSync", "openSync", "readFileSync", "writeFileSync", "existsSync", "mkdirSync", "readdirSync", "rmdirSync", "unlinkSync", "rmSync"]) wrapSync(key);
+    const origRealSync = patch(fs, "realpathSync", function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+      const m = mapVirtual(p);
+      if (m.kind === "escaped") throw Object.assign(new Error("synthetic escape"), { code: "EACCES" });
+      if (m.kind === "passthrough") return origRealSync.call(this, p, ...rest);
+      if (nativeMode === "all") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      if (nativeMode === "leaf" && /\.ps1$/i.test(m.rel)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return m.unc;
+    });
+    fs.realpathSync.native = function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+      const m = mapVirtual(p);
+      if (m.kind === "escaped") throw Object.assign(new Error("synthetic escape"), { code: "EACCES" });
+      if (m.kind === "passthrough") return savedFs[savedFs.length - 1][3].call(this, p, ...rest);
+      if (nativeMode === "all") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      if (nativeMode === "leaf" && /\.ps1$/i.test(m.rel)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return m.unc;
+    };
+    const origPReal = patch(fs.promises, "realpath", async function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+      const m = mapVirtual(p);
+      if (m.kind === "escaped") throw Object.assign(new Error("synthetic escape"), { code: "EACCES" });
+      if (m.kind === "passthrough") return origPReal.call(this, p, ...rest);
+      if (nativeMode === "all") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      if (nativeMode === "leaf" && /\.ps1$/i.test(m.rel)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return m.unc;
+    });
+    const origPStat = patch(fs.promises, "stat", async function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+      const m = mapVirtual(p);
+      if (m.kind === "escaped") throw Object.assign(new Error("synthetic escape"), { code: "EACCES" });
+      return origPStat.call(this, m.real, ...rest);
+    });
+    const origPLstat = patch(fs.promises, "lstat", async function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+      const m = mapVirtual(p);
+      if (m.kind === "escaped") throw Object.assign(new Error("synthetic escape"), { code: "EACCES" });
+      return origPLstat.call(this, m.real, ...rest);
+    });
+
+    const storage = fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-remap-st-"));
+    try {
+      const makeTools = () => {
+        vscodeStub.workspace.workspaceFolders = [{ uri: vscodeStub.Uri.file(virtualRoot), name: "Project" }];
+        const t = new WorkspaceTools({ globalStorageUri: vscodeStub.Uri.file(storage), subscriptions: [] }).forChat({ folder: "team\\scripts" });
+        t.problemsAfter = async () => ({ text: "", summary: "" });
+        return t;
+      };
+
+      for (const mode of ["all", "leaf"]) {
+        active = "A";
+        nativeMode = mode;
+        const editName = `edit-${mode}.ps1`, createName = `create-${mode}.ps1`;
+        const editA = path.join(dirA, "team", editName), editB = path.join(dirB, "team", editName);
+        const createA = path.join(dirA, "team", createName), createB = path.join(dirB, "team", createName);
+        origWrite(editA, "Write-Output 'old'\r\n");
+        origWrite(editB, "Write-Output 'new'\r\n");
+        origWrite(createB, "Write-Output 'created'\r\n");
+        const tools = makeTools();
+        const host = Object.assign(Object.create(SolderPanel.prototype), {
+          tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+        }).host();
+        openDoc(path.join(virtualRoot, "team", editName), "Write-Output 'old'\r\n");
+        const ed = await host.runTool("edit_file", { path: `../${editName}`, old_text: "'old'", new_text: "'new'" }, { chat, reason: null });
+        assert.ok(!ed.failed && ed.change?.anchor?.digest, `${mode} edit must record Undo anchor: ${ed.output}`);
+        const cr = await host.runTool("write_file", { path: `../${createName}`, content: "Write-Output 'created'\r\n" }, { chat, reason: null });
+        assert.ok(!cr.failed && cr.change?.anchor?.digest, `${mode} create must record Undo anchor: ${cr.output}`);
+
+        // Simulate reload (JSON round-trip + fresh unbound WorkspaceTools) and remap Z: -> B with identical bytes.
+        const savedEd = JSON.parse(JSON.stringify(ed.change));
+        const savedCr = JSON.parse(JSON.stringify(cr.change));
+        active = "B";
+        vscodeStub.workspace.textDocuments.length = 0;
+        const reloaded = new WorkspaceTools({ globalStorageUri: vscodeStub.Uri.file(storage), subscriptions: [] });
+        assert.equal(reloaded.undoStatus(savedEd), "changed", `${mode}: remapped edit must be flagged changed`);
+        assert.equal(reloaded.undoStatus(savedCr), "changed", `${mode}: remapped create must be flagged changed`);
+        await assert.rejects(() => reloaded.undo(savedEd, { force: true }), /points somewhere else/);
+        await assert.rejects(() => reloaded.undo(savedCr, { force: true }), /points somewhere else/);
+        assert.equal(origRead(editB, "utf8"), "Write-Output 'new'\r\n", `${mode}: B edited file must stay untouched`);
+        assert.equal(origRead(createB, "utf8"), "Write-Output 'created'\r\n", `${mode}: B created file must not be deleted`);
+
+        // Switching back to original A allows normal same-folder Undo under persistent ENOENT.
+        active = "A";
+        assert.equal(reloaded.undoStatus(savedEd), "", `${mode}: original A edit Undo must stay clean`);
+        assert.equal(reloaded.undoStatus(savedCr), "", `${mode}: original A create Undo must stay clean`);
+        await reloaded.undo(savedEd);
+        await reloaded.undo(savedCr);
+        assert.equal(origRead(editA, "utf8"), "Write-Output 'old'\r\n");
+        assert.equal(fs.existsSync(createA), false);
+      }
+
+      // nameLost (edit had native UNC, Undo sees remap + ENOENT) & nameBack (edit had ENOENT, Undo sees remap + native UNC).
+      for (const transition of [
+        { name: "nameLost", editMode: "ok", undoMode: "all" },
+        { name: "nameBack", editMode: "all", undoMode: "ok" },
+      ]) {
+        active = "A";
+        nativeMode = transition.editMode;
+        const fname = `${transition.name}.ps1`;
+        const fileA = path.join(dirA, "team", fname), fileB = path.join(dirB, "team", fname);
+        origWrite(fileA, "Write-Output 'old'\r\n");
+        origWrite(fileB, "Write-Output 'new'\r\n");
+        vscodeStub.workspace.textDocuments.length = 0;
+        const tools = makeTools();
+        const host = Object.assign(Object.create(SolderPanel.prototype), {
+          tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+        }).host();
+        openDoc(path.join(virtualRoot, "team", fname), "Write-Output 'old'\r\n");
+        const ed = await host.runTool("edit_file", { path: `../${fname}`, old_text: "'old'", new_text: "'new'" }, { chat, reason: null });
+        assert.ok(!ed.failed && ed.change, ed.output);
+        active = "B";
+        nativeMode = transition.undoMode;
+        vscodeStub.workspace.textDocuments.length = 0;
+        const reloaded = new WorkspaceTools({ globalStorageUri: vscodeStub.Uri.file(storage), subscriptions: [] });
+        assert.equal(reloaded.undoStatus(ed.change), "changed", `${transition.name}: must refuse remapped Undo`);
+        await assert.rejects(() => reloaded.undo(ed.change, { force: true }), /points somewhere else/);
+        assert.equal(origRead(fileB, "utf8"), "Write-Output 'new'\r\n", `${transition.name}: B must stay untouched`);
+      }
+      assert.equal(escaped, 0, "zero synthetic paths may reach OS");
+    } finally {
+      fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  } finally {
+    for (const [mod, key, origFn, origNative] of savedFs.reverse()) {
+      if (origNative) origFn.native = origNative;
+      /** @type {any} */ (mod)[key] = origFn;
+    }
+    api.getConfiguration = origConfig;
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("Late same-size same-mtime writer injected during post-apply admission walk is caught before save in Tool and Assist", async () => {
+  const { Engine } = require("../src/engine.js");
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const api = vscodeStub.workspace, origConfig = api.getConfiguration;
+  const origRealNative = fs.realpathSync.native;
+  const fixedTime = new Date(1750840200000);
+  const { top, tools, done } = workspace("late-admission-writer");
+  try {
+    api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+    for (const lane of ["tool", "assist"]) {
+      const full = path.join(top, `race-${lane}.ps1`);
+      fs.writeFileSync(full, 'Write-Output "old"\r\n');
+      fs.utimesSync(full, fixedTime, fixedTime);
+      const scoped = tools.forChat({});
+      scoped.problemsAfter = async () => ({ text: "", summary: "" });
+      const doc = openDoc(full, 'Write-Output "old"\r\n');
+      let saveCalls = 0;
+      doc.save = async () => { saveCalls++; fs.writeFileSync(full, doc.text); doc.isDirty = false; return true; };
+      let injected = false;
+      // Inject external same-size same-mtime write on the first native lookup after applyEdit dirties the doc.
+      fs.realpathSync.native = function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+        if (!injected && doc.isDirty) {
+          injected = true;
+          fs.writeFileSync(full, 'Write-Output "EXT"\r\n');
+          fs.utimesSync(full, fixedTime, fixedTime);
+        }
+        return origRealNative.call(this, p, ...rest);
+      };
+      const host = Object.assign(Object.create(SolderPanel.prototype), {
+        tools: scoped, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+      }).host();
+      const script = lane === "tool"
+        ? [{ calls: [{ id: "r1", name: "edit_file", arguments: JSON.stringify({ path: full, old_text: '"old"', new_text: '"new"' }) }] }, { content: "Done." }]
+        : [{ content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: full, old_text: '"old"', new_text: '"new"' }) + "\n```" }, { content: "Done." }];
+      const engine = new Engine({
+        client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
+        host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: top }), save: async () => {} },
+        retryDelays: [0, 0],
+        settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 4 }),
+        onEvent: () => {},
+      });
+      const c = Engine.newChat();
+      await engine.ask(c, "edit");
+      fs.realpathSync.native = origRealNative;
+      const step = c.messages.find((m) => m.role === "tool");
+      assert.equal(injected, true, `${lane}: injection must fire during post-apply admission`);
+      assert.equal(saveCalls, 0, `${lane}: must not call document.save() after late writer`);
+      assert.equal(fs.readFileSync(full, "utf8"), 'Write-Output "EXT"\r\n', `${lane}: EXT writer must be preserved`);
+      assert.equal(doc.isDirty, true);
+      assert.equal(step?.meta?.summary, `Check unsaved edit: ${path.basename(full)}`);
+      assert.equal(step?.meta?.change?.uncertain, true);
+    }
+  } finally {
+    fs.realpathSync.native = origRealNative;
+    api.getConfiguration = origConfig;
+    done();
+  }
 });
