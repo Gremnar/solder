@@ -331,4 +331,60 @@ async function main() {
   check("S5: problems checks after saves are timed per language, with no file names", /\btypescript \d+ checks?, \d+ to the full wait \(\d+ ms\)/.test(times)
     && !/[\\/]|\.ts\b/.test(times), times);
   log("NOTE", "problems checks after saves: " + times);
+
+  // N. Real VS Code edit/save/Undo under Windows native realpath failures (leaf-only EACCES/EINVAL and whole-root EACCES),
+  // plus hard fail-closed on EIO through the real SolderPanel.host approvalStamp path.
+  if (process.platform === "win32") {
+    const { SolderPanel } = require(path.join(REPO, "src", "panel.js"));
+    const { PathLock } = require(path.join(REPO, "src", "runs.js"));
+    const host = Object.assign(Object.create(SolderPanel.prototype), {
+      tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+    }).host();
+    const origReal = fs.realpathSync.native;
+    const solderCfg = vscode.workspace.getConfiguration("solder");
+    const prevReadOnly = solderCfg.get("readOnly");
+    await solderCfg.update("readOnly", false, vscode.ConfigurationTarget.Global);
+    try {
+      for (const mode of ["leaf-eacces", "leaf-einval", "all-eacces"]) {
+        const psName = `share-${mode}.ps1`;
+        const psFile = path.join(ws, psName);
+        fs.writeFileSync(psFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Host 'one'\r\n")]));
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(psFile));
+        fs.realpathSync.native = (p) => {
+          const low = String(p).toLowerCase();
+          if (mode === "all-eacces" && (low === ws.toLowerCase() || low.startsWith(ws.toLowerCase() + "\\"))) {
+            throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+          }
+          if (mode !== "all-eacces" && low === psFile.toLowerCase()) {
+            throw Object.assign(new Error(mode), { code: mode === "leaf-eacces" ? "EACCES" : "EINVAL" });
+          }
+          return origReal(p);
+        };
+        const args = { path: psName, old_text: "'one'", new_text: "'two'" };
+        const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null, signal: AbortSignal.timeout(30000) });
+        const diskAfter = fs.readFileSync(psFile);
+        const editedOk = !res.failed && !doc.isDirty && diskAfter[0] === 0xef && diskAfter[1] === 0xbb && diskAfter[2] === 0xbf
+          && diskAfter.subarray(3).toString("utf8") === "Write-Host 'two'\r\n";
+        check(`N (${mode}): real VS Code edit saves BOM+CRLF .ps1 through verified anchor`, editedOk, res.output);
+        if (res.change) await tools.undo(res.change);
+        const diskUndo = fs.readFileSync(psFile);
+        check(`N (${mode}): real VS Code Undo restores original .ps1`, !doc.isDirty
+          && diskUndo.subarray(3).toString("utf8") === "Write-Host 'one'\r\n", diskUndo.toString("utf8"));
+      }
+      // EIO must never fall back: fails closed in initial stamp with No edit applied + privacy-safe code.
+      const eioFile = path.join(ws, "share-eio.ps1");
+      fs.writeFileSync(eioFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Host 'one'\r\n")]));
+      fs.realpathSync.native = (p) => String(p).toLowerCase() === eioFile.toLowerCase()
+        ? (() => { throw Object.assign(new Error("EIO " + ws), { code: "EIO" }); })() : origReal(p);
+      const eioArgs = { path: "share-eio.ps1", old_text: "'one'", new_text: "'bad'" };
+      const eioRes = await host.runTool("edit_file", eioArgs, { chat, stamp: host.approvalStamp("edit_file", eioArgs), reason: null, signal: AbortSignal.timeout(30000) });
+      check("N (EIO): real VS Code refuses non-allowlisted native realpath error with privacy-safe label",
+        eioRes.failed && eioRes.summary === "No edit applied: share-eio.ps1"
+        && /initial stamp: native path check failed \(EIO\)/.test(eioRes.output)
+        && !eioRes.output.includes(ws), `${eioRes.summary} | ${eioRes.output}`);
+    } finally {
+      fs.realpathSync.native = origReal;
+      await solderCfg.update("readOnly", prevReadOnly, vscode.ConfigurationTarget.Global);
+    }
+  }
 }

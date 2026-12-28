@@ -108,7 +108,21 @@ class ToolError extends Error {
 class SavedOtherwise extends ToolError {}
 /** The versioned edit ran but Solder stopped before requesting a save. */
 class UnsavedEdit extends ToolError {}
-class UnverifiedFile extends ToolError {}
+class UnverifiedFile extends ToolError {
+  /** @param {string} message @param {string} [reason] */
+  constructor(message, reason = "") {
+    super(message);
+    this.reason = reason;
+  }
+}
+/** Internal privacy-safe verification refusal reason (never leaks paths or OS text). */
+class VerificationError extends Error {
+  /** @param {string} reason */
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
+  }
+}
 
 /** Only an intact created/copied item can be retried from the local Undo UI. */
 class TrashFailed extends Error {
@@ -403,10 +417,19 @@ class WorkspaceTools {
         const file = edit;
         if (file.inside && !file.builtin && file.full === paths[0]) {
           const st = fs.statSync(file.full, { bigint: true });
-          if (st.isFile() && st.ino && st.size <= 5 * 1024 * 1024) return { stamp, ...editRevision(file, { initial: st }) };
+          if (st.isFile() && st.ino && st.size <= 5 * 1024 * 1024) {
+            const rev = editRevision(file, { initial: st, stage: "initial stamp" });
+            const currentStamp = rev.settled ? this.targetStamp(paths, name === "remove_item", true) : stamp;
+            return { stamp: currentStamp, ...rev };
+          }
         }
       } catch (error) {
-        if (!notFoundError(error)) return null; // an inconsistent read cannot grant a write
+        if (!notFoundError(error)) {
+          const detail = error instanceof UnverifiedFile && error.reason
+            ? error.reason
+            : "initial stamp: stat failed" + codeSuffix(error);
+          return { unverified: detail }; // an inconsistent read cannot grant a write
+        }
       }
     }
     return stamp;
@@ -593,7 +616,9 @@ class WorkspaceTools {
       return found;
     };
     // Inside means inside one of the workspace's folders once links are followed: a link in it can point anywhere.
-    const inside = !!root && roots.some((folder) => within(full, folder) && within(real(), realOf(folder)));
+    const home = root ? roots.filter((folder) => within(full, folder) && within(real(), realOf(folder)))
+      .sort((a, b) => b.length - a.length)[0] ?? "" : "";
+    const inside = !!home;
     if (!inside && isNetwork(full) && !shared()) throw new ToolError(RESULTS.networkPath);
     if (!inside) {
       // Where a path really is can still be a network path that no link showed (a link to a mapped drive's letter).
@@ -602,7 +627,7 @@ class WorkspaceTools {
       if (isNetwork(real()) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
         .some((folder) => within(real(), realOf(folder)))) throw new ToolError(RESULTS.networkPath);
     }
-    return { uri: vscode.Uri.file(full), full, inside, real: realFull, shown: this.shown(full), builtin: false,
+    return { uri: vscode.Uri.file(full), full, inside, ...(home ? { anchorRoot: home } : {}), real: realFull, shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
   }
 
@@ -2417,7 +2442,9 @@ class WorkspaceTools {
     const file = this.resolve(args.path);
     const stamp = this.targetStamp([file.full], false, false, ctx.revision?.digest);
     const { document, text, old, found, revision } = await this.plannedEdit(args, ctx.signal, file);
-    if (ctx.revision && revision?.digest !== ctx.revision.digest) throw new ToolError(RESULTS.unverified(file.shown));
+    if (ctx.revision && revision?.digest !== ctx.revision.digest) {
+      throw new ToolError(RESULTS.unverified(file.shown, revision ? "editor sync: contents changed after initial check" : "editor sync: editor became dirty after initial check"));
+    }
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = this.rulesFirst(file, chat);
     if (rules) return rules;
@@ -2502,7 +2529,9 @@ class WorkspaceTools {
     let revision = open ? await freshen(open, file, ctx.signal) : undefined;
     // #5: a file that isn't open is read as its encoding says (UTF-16 included), so its backup is its text.
     const raw = exists && !open ? fs.readFileSync(file.full) : null;
-    if (ctx.revision && (raw ? hashBytes(raw) : revision?.digest) !== ctx.revision.digest) throw new ToolError(RESULTS.unverified(file.shown));
+    if (ctx.revision && (raw ? hashBytes(raw) : revision?.digest) !== ctx.revision.digest) {
+      throw new ToolError(RESULTS.unverified(file.shown, raw || revision ? "pre-write: contents changed after initial check" : "pre-write: editor became dirty after initial check"));
+    }
     const previous = exists ? (open ? open.getText() : decodeText(/** @type {Buffer} */ (raw))) : "";
     if (previous === null) throw new ToolError(RESULTS.notText(file.shown)); // a binary file: no text to keep for Undo
     if (exists && hash(previous) === hash(content)) return { unchanged: hash(previous), output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
@@ -2521,7 +2550,9 @@ class WorkspaceTools {
       open = await vscode.workspace.openTextDocument(file.uri);
       if (!sameEditorPath(open.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
       revision = await freshen(open, file, ctx.signal);
-      if (!revision || revision.digest !== hashBytes(/** @type {Buffer} */ (raw))) throw new ToolError(RESULTS.unverified(file.shown));
+      if (!revision || revision.digest !== hashBytes(/** @type {Buffer} */ (raw))) {
+        throw new ToolError(RESULTS.unverified(file.shown, revision ? "editor sync: contents changed while opening" : "editor sync: editor became dirty while opening"));
+      }
       if (open.isDirty || hash(open.getText()) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
     }
     if (open) keepsText(open, content);
@@ -3154,7 +3185,8 @@ class WorkspaceTools {
     const already = this.openTarget(change.path);
     const document = await vscode.workspace.openTextDocument(already?.uri || uri);
     if (!sameEditorPath(document.uri.fsPath, change.path)) throw new ToolError(TEXTS.targetChanged);
-    const file = { full: change.path, shown: change.shown };
+    const file = { full: change.path, shown: change.shown, anchorRoot: this.rootOf(change.path),
+      ...(this.location ? { scopeCurrent: this.location.current } : {}) };
     const revision = await freshen(document, file);
     verify();
     const now = document.getText();
@@ -3620,30 +3652,186 @@ function diskTextIfNewer(document, full) {
   return hash(disk) === hash(document.getText()) ? null : disk;
 }
 
-/** Bind raw bytes to the file and resolved name. Verify the opened handle
- * against the path before and after applying and when confirming a timestamp change.
- * @param {{full:string, shown:string}} file
- * @param {{initial?: import("node:fs").BigIntStats, raw?: Buffer, reopen?: boolean}} [options] */
-function editRevision(file, { initial, raw, reopen } = {}) {
+/** Sanitize a Node/libuv error code for privacy-safe diagnostics (no paths or OS messages). @param {any} error */
+function codeSuffix(error) {
+  const code = typeof error?.code === "string" ? error.code.trim().toUpperCase() : "";
+  return /^[A-Z0-9_]{1,24}$/.test(code) ? ` (${code})` : "";
+}
+
+/** @param {string} reason @param {any} [error] */
+function verificationError(reason, error) {
+  return new VerificationError(reason + (error ? codeSuffix(error) : ""));
+}
+
+/** Which stat fields disagreed between two BigIntStats snapshots, in fixed order.
+ * @param {import("node:fs").BigIntStats} a @param {import("node:fs").BigIntStats} b */
+function statDiffFields(a, b) {
+  /** @type {string[]} */
+  const diff = [];
+  if (a.dev !== b.dev) diff.push("dev");
+  if (a.ino !== b.ino) diff.push("ino");
+  if (a.size !== b.size) diff.push("size");
+  if (a.birthtimeNs !== b.birthtimeNs) diff.push("birthtime");
+  if (a.mtimeNs !== b.mtimeNs) diff.push("mtime");
+  if (a.ctimeNs !== b.ctimeNs) diff.push("ctime");
+  return diff;
+}
+
+const NATIVE_NAME_FALLBACK = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "ENOTSUP", "UNKNOWN"]);
+
+/**
+ * Bind `full` to its real destination. On the normal path, one native realpath call suffices.
+ * Only on Windows when native realpath fails with an allowlisted unsupported/denied driver error
+ * (EACCES/EPERM/EINVAL/ENOSYS/ENOTSUP/UNKNOWN) does this fall back to proving the leaf is a regular
+ * non-link file anchored beneath either a natively-resolved parent/ancestor or, for inside-workspace
+ * files with nonzero file and root IDs and a live workspace binding, a verified plain-directory chain
+ * up to `anchorRoot`. Never falls back on EIO/ENOENT, unverified logical paths, or unresolvable links.
+ * @param {string} full @param {import("node:fs").BigIntStats} fileStat @param {string} [anchorRoot]
+ * @param {() => boolean} [scopeCurrent]
+ * @returns {string}
+ */
+function verifiedPathIdentity(full, fileStat, anchorRoot = "", scopeCurrent = undefined) {
+  const resolved = path.resolve(full);
   try {
-    const st = initial ?? fs.statSync(file.full, { bigint: true });
-    if (!st.isFile()) throw new Error();
-    const real = fs.realpathSync.native(file.full);
-    const same = (/** @type {import("node:fs").BigIntStats} */ other) => st.ino === other.ino && st.dev === other.dev
-      && st.birthtimeNs === other.birthtimeNs && st.mtimeNs === other.mtimeNs && st.ctimeNs === other.ctimeNs && st.size === other.size;
-    if (reopen) {
-      const fd = fs.openSync(file.full, "r");
-      try {
-        if (!same(fs.fstatSync(fd, { bigint: true }))) throw new Error();
-        raw = fs.readFileSync(fd);
-      } finally { fs.closeSync(fd); }
+    const native = fs.realpathSync.native(resolved);
+    if (native) return JSON.stringify(["native", native]);
+  } catch (error) {
+    const code = typeof (/** @type {any} */ (error)?.code) === "string" ? /** @type {any} */ (error).code.trim().toUpperCase() : "";
+    if (process.platform !== "win32" || !NATIVE_NAME_FALLBACK.has(code)) {
+      throw verificationError("native path check failed", error);
     }
-    raw ??= fs.readFileSync(file.full);
-    const end = fs.statSync(file.full, { bigint: true });
-    if (!same(end) || BigInt(raw.length) !== end.size) throw new Error();
+  }
+
+  let leaf;
+  try { leaf = fs.lstatSync(resolved, { bigint: true }); }
+  catch (error) { throw verificationError("leaf lstat failed", error); }
+  if (!leaf.isFile() || leaf.isSymbolicLink()) throw verificationError("leaf is a link or not a regular file");
+  if (leaf.dev !== fileStat.dev || leaf.ino !== fileStat.ino || leaf.birthtimeNs !== fileStat.birthtimeNs) {
+    throw verificationError("leaf and stat identity disagreed: " + statDiffFields(leaf, fileStat).join("/"));
+  }
+
+  /** @param {import("node:fs").BigIntStats} st */
+  const dirId = (st) => [String(st.dev), String(st.ino), String(st.birthtimeNs)];
+  const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
+  const stopDir = trustedRoot || path.parse(resolved).root;
+  const stopKey = stopDir.toLowerCase();
+  const trustedKey = trustedRoot.toLowerCase();
+  /** @type {Array<[string, string[]]>} */
+  const segments = [];
+  let at = path.dirname(resolved);
+  for (let depth = 0; depth < 128; depth++) {
+    const atKey = at.toLowerCase();
+    const atStop = atKey === stopKey || path.dirname(at) === at;
+    const isTrustedRoot = !!trustedRoot && atKey === trustedKey;
+    let lst = null;
+    if (!isTrustedRoot) {
+      try { lst = fs.lstatSync(at, { bigint: true }); }
+      catch (error) { throw verificationError("parent lstat failed", error); }
+    }
+    const tryNative = depth === 0 || (lst && lst.isSymbolicLink()) || atStop;
+    if (tryNative) {
+      try {
+        const nativeDir = fs.realpathSync.native(at);
+        if (nativeDir) {
+          const targetSt = lst && !lst.isSymbolicLink() ? lst : fs.statSync(at, { bigint: true });
+          if (!targetSt.isDirectory()) throw verificationError("anchor is not a directory");
+          return JSON.stringify(["anchor-native", nativeDir, path.relative(at, resolved), dirId(targetSt), segments]);
+        }
+      } catch (error) {
+        if (error instanceof VerificationError) throw error;
+        if (lst?.isSymbolicLink()) throw verificationError("link target could not be verified", error);
+      }
+    }
+    if (lst) {
+      if (lst.isSymbolicLink()) throw verificationError("link target could not be verified");
+      if (!lst.isDirectory()) throw verificationError("parent is not a directory");
+      segments.push([path.basename(at) || at, dirId(lst)]);
+    } else {
+      let rootSt;
+      try { rootSt = fs.statSync(at, { bigint: true }); }
+      catch (error) { throw verificationError("anchor stat failed", error); }
+      if (!rootSt.isDirectory()) throw verificationError("anchor is not a directory");
+      if (scopeCurrent && !scopeCurrent()) throw verificationError("workspace root binding changed");
+      if (!fileStat.ino || !rootSt.ino) throw verificationError("no native anchor and zero file ID");
+      segments.push([atKey, dirId(rootSt)]);
+      return JSON.stringify(["anchor-plain", atKey, path.relative(at, resolved), segments]);
+    }
+    if (atStop || path.dirname(at) === at) {
+      throw verificationError("no native anchor outside workspace");
+    }
+    at = path.dirname(at);
+  }
+  throw verificationError("path depth limit exceeded");
+}
+
+/** Bind raw bytes to the file and verified destination. Verify the opened handle
+ * against the path before and after applying and when confirming a timestamp change.
+ * @param {{full:string, shown:string, anchorRoot?:string, scopeCurrent?: () => boolean}} file
+ * @param {{initial?: import("node:fs").BigIntStats, raw?: Buffer, reopen?: boolean, stage?: string, strict?: boolean}} [options] */
+function editRevision(file, { initial, raw, reopen, stage = "", strict = false } = {}) {
+  const fail = (/** @type {string} */ reason, /** @type {any} */ error = undefined) => {
+    const text = reason + (error ? codeSuffix(error) : "");
+    const detail = stage ? `${stage}: ${text}` : text;
+    throw new UnverifiedFile(RESULTS.unverified(file.shown, detail), detail);
+  };
+  try {
+    /** @type {import("node:fs").BigIntStats} */
+    let st;
+    let settled = false;
+    if (reopen) {
+      let fd;
+      try { fd = fs.openSync(file.full, "r"); } catch (error) { fail("open failed", error); }
+      try {
+        try { st = fs.fstatSync(/** @type {number} */ (fd), { bigint: true }); } catch (error) { fail("handle stat failed", error); }
+        if (!st.isFile()) fail("not a regular file");
+        if (initial) {
+          const initDiff = statDiffFields(initial, st);
+          if (initDiff.length) fail("path and handle metadata disagreed: " + initDiff.join("/"));
+        }
+        try { raw = fs.readFileSync(/** @type {number} */ (fd)); } catch (error) { fail("read failed", error); }
+      } finally { fs.closeSync(/** @type {number} */ (fd)); }
+      let end;
+      try { end = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
+      if (BigInt(/** @type {Buffer} */ (raw).length) !== st.size || BigInt(/** @type {Buffer} */ (raw).length) !== end.size) {
+        fail("size disagreed with bytes read");
+      }
+      const diff = statDiffFields(st, end);
+      if (diff.length) fail("path and handle metadata disagreed: " + diff.join("/"));
+    } else {
+      try { st = initial ?? fs.statSync(file.full, { bigint: true }); } catch (error) { fail("stat failed", error); }
+      if (!st.isFile()) fail("not a regular file");
+      if (raw === undefined) {
+        try { raw = fs.readFileSync(file.full); } catch (error) { fail("read failed", error); }
+      }
+      let end;
+      try { end = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
+      if (BigInt(raw.length) !== end.size) fail("size disagreed with bytes read");
+      const diff = statDiffFields(st, end);
+      if (diff.length) {
+        const timeOnly = diff.every((field) => field === "birthtime" || field === "mtime" || field === "ctime");
+        if (!timeOnly || strict || !st.ino) fail("metadata changed during read: " + diff.join("/"));
+        // One-time SMB metadata cache refresh on read: confirm bytes and metadata are now stable.
+        let raw2, end2;
+        try { raw2 = fs.readFileSync(file.full); } catch (error) { fail("read failed", error); }
+        try { end2 = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
+        if (!raw2.equals(raw)) fail("file contents changed during read");
+        if (BigInt(raw2.length) !== end2.size) fail("size disagreed with bytes read");
+        if (statDiffFields(end, end2).length || end2.dev !== st.dev || end2.ino !== st.ino) {
+          fail("metadata changed during read: " + diff.join("/"));
+        }
+        st = end2;
+        raw = raw2;
+        settled = true;
+      }
+    }
+    const real = verifiedPathIdentity(file.full, st, file.anchorRoot || "", file.scopeCurrent);
     return { identified: !!st.ino, identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]),
-      time: String(st.mtimeNs) + "/" + st.ctimeNs, digest: hashBytes(raw) };
-  } catch { throw new UnverifiedFile(RESULTS.unverified(file.shown)); }
+      time: String(st.mtimeNs) + "/" + st.ctimeNs, digest: hashBytes(/** @type {Buffer} */ (raw)), ...(settled ? { settled: true } : {}) };
+  } catch (error) {
+    if (error instanceof UnverifiedFile) throw error;
+    if (error instanceof VerificationError) fail(error.reason);
+    fail("verification failed", error);
+  }
 }
 
 /** A clean editor can lag behind disk. Give the watcher time to catch up. Never
@@ -3666,14 +3854,16 @@ async function freshen(document, file, signal) {
   const isBehind = async () => {
     if (document.isDirty) return false;
     let stat;
-    try { stat = fs.statSync(file.full, { bigint: true }); } catch { throw new UnverifiedFile(RESULTS.unverified(file.shown)); }
+    try { stat = fs.statSync(file.full, { bigint: true }); }
+    catch (error) { throw new UnverifiedFile(RESULTS.unverified(file.shown, "editor sync: stat failed" + codeSuffix(error))); }
     const stamp = [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join("/");
     if (stamp !== diskSnap?.stamp) {
       let raw;
-      try { raw = fs.readFileSync(file.full); } catch { throw new UnverifiedFile(RESULTS.unverified(file.shown)); }
-      const revision = editRevision(file, { initial: stat, raw });
+      try { raw = fs.readFileSync(file.full); }
+      catch (error) { throw new UnverifiedFile(RESULTS.unverified(file.shown, "editor sync: read failed" + codeSuffix(error))); }
+      const revision = editRevision(file, { initial: stat, raw, stage: "editor sync" });
       const decoded = await decode(raw);
-      if (decoded === null) throw new UnverifiedFile(RESULTS.unverified(file.shown));
+      if (decoded === null) throw new UnverifiedFile(RESULTS.unverified(file.shown, "editor sync: unsupported encoding or binary contents"));
       diskSnap = { stamp, raw, digest: hash(decoded), revision };
     }
     const ver = typeof document.version === "number" ? document.version : -1;
@@ -3735,30 +3925,35 @@ function replaceClosedBytes(full, expected, next) {
  * @param {ReturnType<typeof editRevision> | undefined} revision @param {any} ctx
  * @param {() => vscode.TextDocument | undefined} current */
 async function applyTextEdit(edit, file, document, revision, ctx, current) {
-  const stop = () => new UnverifiedFile(RESULTS.unverified(file.shown));
+  const stop = (/** @type {string} */ detail = "") => new UnverifiedFile(RESULTS.unverified(file.shown, detail), detail);
   const matches = (/** @type {ReturnType<typeof editRevision>} */ a, /** @type {ReturnType<typeof editRevision>} */ b) =>
     a.identity === b.identity && a.digest === b.digest;
+  const mismatchDetail = (/** @type {ReturnType<typeof editRevision>} */ expected, /** @type {ReturnType<typeof editRevision>} */ actual) =>
+    expected.digest !== actual.digest ? "pre-apply: file contents changed" : "pre-apply: file identity or path changed";
   const confirm = async (/** @type {ReturnType<typeof editRevision>} */ sample) => {
     // Zero IDs can agree on an unchanged file, but can't prove that only its times changed.
-    if (!sample.identified || !revision || ctx.strict) throw stop();
+    if (!sample.identified) throw stop("pre-apply: timestamp changed on zero-ID file");
+    if (!revision) throw stop("pre-apply: timestamp changed without baseline");
+    if (ctx.strict) throw stop("pre-apply: timestamp changed during strict restore");
     const version = document.version;
     await new Promise(resolve => setTimeout(resolve, 50));
     if (ctx.signal?.aborted) throw new UnverifiedFile(TEXTS.notRunStopped);
-    const again = editRevision(file, { reopen: true });
-    if (!matches(sample, again) || sample.time !== again.time || document.isClosed ||
-      document.version !== version || current() !== document) throw stop();
+    const again = editRevision(file, { reopen: true, stage: "confirm handle", strict: true });
+    if (!matches(sample, again) || sample.time !== again.time) throw stop("pre-apply: file kept changing during confirmation");
+    if (document.isClosed || document.version !== version || current() !== document) throw stop("pre-apply: editor changed during confirmation");
   };
   // Don't authorize a clean editor from repeated path reads alone. This
   // replaces the pre-apply read, with no extra wait on a stable file.
-  const before = editRevision(file, { reopen: true });
-  if (revision && !matches(revision, before) || ctx.revision && !matches(ctx.revision, before)) throw stop();
+  const before = editRevision(file, { reopen: true, stage: "pre-apply handle", strict: !!ctx.strict });
+  if (revision && !matches(revision, before)) throw stop(mismatchDetail(revision, before));
+  if (ctx.revision && !matches(ctx.revision, before)) throw stop(mismatchDetail(ctx.revision, before));
   if (revision && (revision.time !== before.time || ctx.revision && ctx.revision.time !== before.time)) {
     await confirm(before);
-    if (ctx.guard?.() || document.isDirty) throw stop();
+    if (ctx.guard?.() || document.isDirty) throw stop("pre-apply: edit guard or editor state changed");
   }
   if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
   try {
-    const after = editRevision(file, { reopen: true });
+    const after = editRevision(file, { reopen: true, stage: "post-apply handle", strict: !!ctx.strict });
     if (!matches(before, after)) throw stop();
     if (after.time !== before.time) await confirm(after);
     if (document.isClosed || current() !== document || ctx.signal?.aborted) throw stop();

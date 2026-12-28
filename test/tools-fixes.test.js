@@ -2065,3 +2065,402 @@ test("forced directory collision tolerates a rename but detects a nested edit", 
     } finally { api.rename = rename; done(); }
   }
 });
+
+test("mapped and UNC shares recover from native realpath errors across Tool, Assist, multi-file, encodings, dirty approvals and Undo", { skip: process.platform !== "win32" }, async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { Engine } = require("../src/engine.js");
+  const origStat = fs.statSync, origLstat = fs.lstatSync, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
+  const origOpen = fs.openSync, origReal = fs.realpathSync.native, origMkdir = fs.mkdirSync, origExists = fs.existsSync;
+  const api = vscodeStub.workspace, origConfig = api.getConfiguration;
+  const origSave = openDoc;
+  void origSave;
+
+  // Normal local path must not invoke lstat fallback during edit verification.
+  {
+    const { top, tools, done } = workspace("normal-local");
+    let lstats = 0;
+    try {
+      const file = path.join(fs.realpathSync.native(top), "local.ps1");
+      fs.writeFileSync(file, "Write-Host 'local'\r\n");
+      tools.roots = () => [fs.realpathSync.native(top)];
+      tools.problemsAfter = async () => ({ text: "", summary: "" });
+      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+      const host = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+      }).host();
+      fs.lstatSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
+        if (o?.bigint && typeof p === "string" && p.toLowerCase() === file.toLowerCase()) lstats++;
+        return origLstat(p, o);
+      });
+      const args = { path: "local.ps1", old_text: "local", new_text: "updated" };
+      const stamp = host.approvalStamp("edit_file", args);
+      const res = await host.runTool("edit_file", args, { chat, stamp, reason: null });
+      assert.ok(!res.failed, res.output);
+      assert.equal(origRead(file, "utf8"), "Write-Host 'updated'\r\n");
+      assert.equal(lstats, 0, "editRevision fallback lstat never runs on the normal path");
+    } finally { fs.lstatSync = origLstat; api.getConfiguration = origConfig; done(); }
+  }
+
+  for (const scenario of [
+    { kind: "mapped-leaf-eacces", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EACCES" },
+    { kind: "mapped-leaf-einval", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EINVAL" },
+    { kind: "mapped-all-eacces", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "all", code: "EACCES" },
+    { kind: "mapped-all-enosys", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "all", code: "ENOSYS" },
+    { kind: "unc-leaf-einval", root: "\\\\server\\share\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EINVAL" },
+    { kind: "unc-all-eacces", root: "\\\\server\\share\\proj", unc: "\\\\server\\share\\proj", fail: "all", code: "EACCES" },
+  ]) {
+    const backing = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-share-")));
+    const subBacking = path.join(backing, "sub");
+    fs.mkdirSync(subBacking, { recursive: true });
+    const virtualRoot = scenario.root;
+    const toReal = (/** @type {any} */ p) => {
+      if (typeof p !== "string") return p;
+      const low = p.toLowerCase();
+      if (low === virtualRoot.toLowerCase() || low.startsWith(virtualRoot.toLowerCase() + "\\")) {
+        return backing + p.slice(virtualRoot.length);
+      }
+      if (low === scenario.unc.toLowerCase() || low.startsWith(scenario.unc.toLowerCase() + "\\")) {
+        return backing + p.slice(scenario.unc.length);
+      }
+      return p;
+    };
+    const isVirtual = (/** @type {any} */ p) => typeof p === "string"
+      && (p.toLowerCase() === virtualRoot.toLowerCase() || p.toLowerCase().startsWith(virtualRoot.toLowerCase() + "\\")
+        || p.toLowerCase() === scenario.unc.toLowerCase() || p.toLowerCase().startsWith(scenario.unc.toLowerCase() + "\\"));
+    try {
+      docs.length = 0;
+      hooks.stat = null;
+      fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => origStat(toReal(p), o));
+      fs.lstatSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => origLstat(toReal(p), o));
+      fs.readFileSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any[]} */ ...a) => origRead(typeof p === "string" ? toReal(p) : p, ...a));
+      fs.writeFileSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any[]} */ ...a) => origWrite(typeof p === "string" ? toReal(p) : p, ...a));
+      fs.openSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any[]} */ ...a) => origOpen(toReal(p), ...a));
+      fs.mkdirSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => origMkdir(toReal(p), o));
+      fs.existsSync = /** @type {any} */ ((/** @type {any} */ p) => origExists(toReal(p)));
+      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => {
+        if (isVirtual(p)) {
+          const mapped = toReal(p);
+          const isLeaf = origStat(mapped).isFile();
+          if (scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf)) {
+            throw Object.assign(new Error("native realpath refused"), { code: scenario.code });
+          }
+          return scenario.unc + mapped.slice(backing.length);
+        }
+        return origReal(p);
+      });
+      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+      const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(backing, ".store") }, subscriptions: [] }), { waits: QUICK });
+      tools.roots = () => [virtualRoot];
+      /** @type {any} */ (tools)._pruned = Date.now();
+      tools.problemsAfter = async () => ({ text: "", summary: "" });
+      const host = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+      }).host();
+
+      // 1. Existing PowerShell files with UTF-8 BOM + CRLF, UTF-16 LE BOM, and Windows-1252.
+      origWrite(path.join(subBacking, "bom.ps1"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Host 'one'\r\n")]));
+      origWrite(path.join(subBacking, "u16.ps1"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("Write-Host 'utf16'\r\n", "utf16le")]));
+      origWrite(path.join(subBacking, "legacy.ps1"), Buffer.from("Write-Host 'caf\xe9'\r\n", "latin1"));
+      // 2. Multi-file + recently created file -> immediate second edit in Tool lane, then Assist lane.
+      for (const lane of /** @type {Array<"tool"|"assist">} */ (["tool", "assist"])) {
+        const createdName = `sub/fresh-${lane}.ps1`;
+        const script = lane === "tool" ? [
+          { calls: [
+            { id: "c1", name: "write_file", arguments: JSON.stringify({ path: createdName, content: "Write-Host 'v1'\r\n" }) },
+            { id: "c2", name: "edit_file", arguments: JSON.stringify({ path: "sub/bom.ps1", old_text: "'one'", new_text: "'two'" }) },
+          ] },
+          { calls: [
+            { id: "c3", name: "edit_file", arguments: JSON.stringify({ path: createdName, old_text: "v1", new_text: "v2" }) },
+            { id: "c4", name: "write_file", arguments: JSON.stringify({ path: "sub/legacy.ps1", content: "Write-Host 'cr\xe8me'\r\n" }) },
+          ] },
+          { content: "Done." },
+        ] : [
+          { content: "```tool\n" + JSON.stringify({ tool: "write_file", path: createdName, content: "Write-Host 'v1'\r\n" }) + "\n```" },
+          { content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: createdName, old_text: "v1", new_text: "v2" }) + "\n```" },
+          { content: "Done." },
+        ];
+        const client = {
+          async reply() {
+            const next = script.shift();
+            if (!next) throw new Error("no more scripted replies");
+            return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...next };
+          },
+        };
+        const engine = new Engine({
+          client: /** @type {any} */ (client),
+          host: /** @type {any} */ ({
+            ...host,
+            systemPrompt: async () => "sys",
+            assistContext: async () => ({ workspace: virtualRoot }),
+            save: async () => {},
+          }),
+          retryDelays: [0, 0],
+          settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 6 }),
+          onEvent: () => {},
+        });
+        const c = Engine.newChat();
+        await engine.ask(c, "update scripts");
+        assert.equal(origRead(path.join(subBacking, `fresh-${lane}.ps1`), "utf8"), "Write-Host 'v2'\r\n", `${scenario.kind} ${lane}`);
+        if (lane === "tool") {
+          assert.match(origRead(path.join(subBacking, "bom.ps1"), "utf8"), /'two'/);
+          assert.ok(origRead(path.join(subBacking, "legacy.ps1")).equals(Buffer.from("Write-Host 'cr\xe8me'\r\n", "latin1")));
+        }
+      }
+      // 3. UTF-16 LE open editor + Undo.
+      const u16Virtual = path.join(virtualRoot, "sub", "u16.ps1");
+      const u16Doc = openDoc(u16Virtual, "Write-Host 'utf16'\r\n");
+      const u16Args = { path: "sub/u16.ps1", old_text: "utf16", new_text: "updated16" };
+      const u16Res = await host.runTool("edit_file", u16Args, { chat, stamp: host.approvalStamp("edit_file", u16Args), reason: null });
+      assert.ok(!u16Res.failed && !u16Doc.isDirty, `${scenario.kind}: ${u16Res.output}`);
+      assert.equal(origRead(path.join(subBacking, "u16.ps1"), "utf8"), "Write-Host 'updated16'\r\n");
+      await tools.undo(u16Res.change);
+      assert.equal(origRead(path.join(subBacking, "u16.ps1"), "utf8"), "Write-Host 'utf16'\r\n");
+      // 4. Dirty editor requires approval card, then applies once approved.
+      const dirtyVirtual = path.join(virtualRoot, "sub", "dirty.ps1");
+      origWrite(path.join(subBacking, "dirty.ps1"), "Write-Host 'disk'\r\n");
+      const dirtyDoc = openDoc(dirtyVirtual, "Write-Host 'typed'\r\n");
+      dirtyDoc.isDirty = true;
+      const dirtyArgs = { path: "sub/dirty.ps1", old_text: "typed", new_text: "approved" };
+      const dirtyReason = host.needsApproval("edit_file", dirtyArgs);
+      assert.match(String(dirtyReason), /unsaved/);
+      const dirtyRes = await host.runTool("edit_file", dirtyArgs, { chat, stamp: host.approvalStamp("edit_file", dirtyArgs), reason: dirtyReason });
+      assert.ok(!dirtyRes.failed && !dirtyDoc.isDirty, `${scenario.kind}: ${dirtyRes.output}`);
+      assert.equal(origRead(path.join(subBacking, "dirty.ps1"), "utf8"), "Write-Host 'approved'\r\n");
+    } finally {
+      fs.statSync = origStat; fs.lstatSync = origLstat; fs.readFileSync = origRead; fs.writeFileSync = origWrite;
+      fs.openSync = origOpen; fs.mkdirSync = origMkdir; fs.existsSync = origExists; fs.realpathSync.native = origReal;
+      api.getConfiguration = origConfig;
+      fs.rmSync(backing, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }
+});
+
+test("verification fallback preserves link, remap, skew, unstable-stat, zero-ID, writer and I/O guards with privacy-safe diagnostics", { skip: process.platform !== "win32" }, async () => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const origStat = fs.statSync, origLstat = fs.lstatSync, origRead = fs.readFileSync, origFstat = fs.fstatSync;
+  const origReal = fs.realpathSync.native;
+  const api = vscodeStub.workspace, origConfig = api.getConfiguration, origApply = api.applyEdit;
+
+  const assertPrivate = (/** @type {string} */ out, /** @type {string} */ top, /** @type {string} */ secret = "TOPSECRET") => {
+    assert.ok(!out.includes(top), `must not leak full path: ${out}`);
+    assert.ok(!out.includes(secret), `must not leak file text: ${out}`);
+    assert.ok(!/\bat\s+\S+:\d+/.test(out), `must not leak stack trace: ${out}`);
+  };
+
+  // 1. Symlink leaf and unresolvable junction refused; resolvable junction catches mid-edit remap even with identical bytes.
+  {
+    const { top, tools, done } = workspace("link-guards");
+    const realTop = fs.realpathSync.native(top);
+    try {
+      tools.roots = () => [realTop];
+      tools.problemsAfter = async () => ({ text: "", summary: "" });
+      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+      const host = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+      }).host();
+      const dirA = path.join(realTop, "a"), dirB = path.join(realTop, "b"), junc = path.join(realTop, "junc");
+      fs.mkdirSync(dirA); fs.mkdirSync(dirB);
+      fs.symlinkSync(dirA, junc, "junction");
+      const fileA = path.join(dirA, "s.ps1"), fileB = path.join(dirB, "s.ps1"), jFile = path.join(junc, "s.ps1");
+      fs.writeFileSync(fileA, "TOPSECRET old\r\n");
+      fs.writeFileSync(fileB, "TOPSECRET old\r\n");
+
+      // 1a. Simulated symlink leaf (in-workspace target) when native realpath fails -> refused in initial stamp.
+      const origReadlink = fs.readlinkSync;
+      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === fileA ? (() => { throw Object.assign(new Error("EINVAL"), { code: "EINVAL" }); })() : origReal(p));
+      fs.readlinkSync = /** @type {any} */ ((/** @type {any} */ p) => p === fileA ? fileB : origReadlink(p));
+      fs.lstatSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
+        const st = origLstat(p, o);
+        if (p === fileA) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { isFile: () => false, isSymbolicLink: () => true });
+        return st;
+      });
+      const symArgs = { path: "a/s.ps1", old_text: "old", new_text: "new" };
+      const symRes = await host.runTool("edit_file", symArgs, { chat, stamp: host.approvalStamp("edit_file", symArgs), reason: null });
+      fs.readlinkSync = origReadlink;
+      assert.ok(symRes.failed && symRes.summary === "No edit applied: a/s.ps1", symRes.summary);
+      assert.match(symRes.output, /initial stamp: leaf is a link or not a regular file/);
+      assertPrivate(symRes.output, realTop);
+
+      // 1a-ii. Non-allowlisted native realpath errors (EIO, ENOENT) never fall back -> refused immediately.
+      fs.lstatSync = origLstat;
+      for (const code of ["EIO", "ENOENT"]) {
+        fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === fileA
+          ? (() => { throw Object.assign(new Error(code), { code }); })() : origReal(p));
+        const res = await host.runTool("edit_file", symArgs, { chat, stamp: host.approvalStamp("edit_file", symArgs), reason: null });
+        assert.ok(res.failed && res.summary === "No edit applied: a/s.ps1", `${code}: ${res.summary}`);
+        assert.match(res.output, new RegExp(`initial stamp: native path check failed \\(${code}\\)`));
+        assertPrivate(res.output, realTop);
+      }
+
+      // 1b. Unresolvable parent junction when native realpath fails on both leaf and junction -> refused.
+      fs.lstatSync = origLstat;
+      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => (p === jFile || p === junc)
+        ? (() => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); })() : origReal(p));
+      const jArgs = { path: "junc/s.ps1", old_text: "old", new_text: "new" };
+      const jUnres = await host.runTool("edit_file", jArgs, { chat, stamp: host.approvalStamp("edit_file", jArgs), reason: null });
+      assert.ok(jUnres.failed && jUnres.summary === "No edit applied: junc/s.ps1", jUnres.summary);
+      assert.match(jUnres.output, /initial stamp: link target could not be verified \(EACCES\)/);
+      assertPrivate(jUnres.output, realTop);
+
+      // 1c. Leaf-only failure on resolvable junction: retargeting junction mid-edit with identical bytes is caught before save.
+      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === jFile
+        ? (() => { throw Object.assign(new Error("EINVAL"), { code: "EINVAL" }); })() : origReal(p));
+      const jStamp = host.approvalStamp("edit_file", jArgs);
+      assert.ok(jStamp && typeof jStamp === "object" && !jStamp.unverified);
+      let swapped = false;
+      const openDocOrig = api.openTextDocument;
+      api.openTextDocument = async (/** @type {any} */ u) => {
+        const d = await openDocOrig(u);
+        if (!swapped) {
+          swapped = true;
+          fs.unlinkSync(junc);
+          fs.symlinkSync(dirB, junc, "junction");
+        }
+        return d;
+      };
+      try {
+        const remapped = await host.runTool("edit_file", jArgs, { chat, stamp: jStamp, reason: null });
+        assert.ok(remapped.failed, remapped.output);
+        assert.equal(origRead(fileA, "utf8"), "TOPSECRET old\r\n");
+        assert.equal(origRead(fileB, "utf8"), "TOPSECRET old\r\n");
+      } finally { api.openTextDocument = openDocOrig; }
+    } finally {
+      fs.lstatSync = origLstat; fs.realpathSync.native = origReal; api.getConfiguration = origConfig; done();
+    }
+  }
+
+  // 2. Path-vs-fstat skew on every checked field (dev/ino/size/birthtime/mtime/ctime), unstable stat-on-read vs one-time refresh,
+  //    wholly unsupported zero-ID + no-native-realpath, and genuine I/O/stat errors.
+  {
+    const { top, tools, done } = workspace("diag-guards");
+    const realTop = fs.realpathSync.native(top);
+    try {
+      tools.roots = () => [realTop];
+      tools.problemsAfter = async () => ({ text: "", summary: "" });
+      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+      const host = Object.assign(Object.create(SolderPanel.prototype), {
+        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+      }).host();
+      const target = path.join(realTop, "target.ps1");
+      fs.writeFileSync(target, "TOPSECRET one\r\n");
+
+      // 2a. Path-vs-fstat skew for each field produces distinct stage + field diagnostics.
+      for (const [field, mutate] of /** @type {Array<[string, (st: any) => void]>} */ ([
+        ["dev", (st) => { st.dev += 1n; }],
+        ["ino", (st) => { st.ino += 1n; }],
+        ["size", (st) => { st.size += 1n; }],
+        ["birthtime", (st) => { st.birthtimeNs += 1000n; }],
+        ["mtime", (st) => { st.mtimeNs += 1000n; }],
+        ["ctime", (st) => { st.ctimeNs += 1000n; }],
+      ])) {
+        docs.length = 0;
+        fs.fstatSync = /** @type {any} */ ((/** @type {number} */ fd, /** @type {any} */ o) => {
+          const st = origFstat(fd, o);
+          if (o?.bigint) mutate(st);
+          return st;
+        });
+        const args = { path: "target.ps1", old_text: "one", new_text: "two" };
+        const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null });
+        fs.fstatSync = origFstat;
+        assert.ok(res.failed && !res.change, field);
+        assert.match(res.output, field === "size" ? /pre-apply handle: size disagreed with bytes read/ : new RegExp(`pre-apply handle: path and handle metadata disagreed: ${field}`));
+        assertPrivate(res.output, realTop);
+        assert.equal(origRead(target, "utf8"), "TOPSECRET one\r\n");
+      }
+
+      // 2b. Genuine stat/read I/O errors fail closed with exact stage + errno.
+      for (const [where, code] of /** @type {Array<["stat"|"read", string]>} */ ([["stat", "EACCES"], ["read", "EIO"]])) {
+        if (where === "stat") {
+          fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
+            if (p === target && o?.bigint) throw Object.assign(new Error("denied " + realTop), { code });
+            return origStat(p, o);
+          });
+        } else {
+          fs.readFileSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any[]} */ ...a) => {
+            if (p === target) throw Object.assign(new Error("io " + realTop), { code });
+            return origRead(p, ...a);
+          });
+        }
+        const args = { path: "target.ps1", old_text: "one", new_text: "two" };
+        const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null });
+        fs.statSync = origStat; fs.readFileSync = origRead;
+        assert.ok(res.failed && res.summary === "No edit applied: target.ps1", res.summary);
+        assert.match(res.output, new RegExp(`initial stamp: ${where} failed \\(${code}\\)`));
+        assertPrivate(res.output, realTop);
+      }
+
+      // 2c. Persistent unstable stat-on-read (mtime or ino) refused; one-time SMB cache refresh with identical bytes settles safely.
+      for (const mode of ["unstable-mtime", "unstable-ino", "one-time-refresh"]) {
+        docs.length = 0;
+        fs.writeFileSync(target, "TOPSECRET one\r\n");
+        let n = 0;
+        fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
+          const st = origStat(p, o);
+          if (p === target && o?.bigint) {
+            n++;
+            if (mode === "unstable-mtime") st.mtimeNs += BigInt(n) * 1000n;
+            if (mode === "unstable-ino") st.ino += BigInt(n);
+            if (mode === "one-time-refresh" && n === 1) st.mtimeNs -= 5000n;
+          }
+          return st;
+        });
+        const args = { path: "target.ps1", old_text: "one", new_text: "settled" };
+        const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null });
+        fs.statSync = origStat;
+        if (mode === "one-time-refresh") {
+          assert.ok(!res.failed, res.output);
+          assert.equal(origRead(target, "utf8"), "TOPSECRET settled\r\n");
+        } else {
+          assert.ok(res.failed && res.summary === "No edit applied: target.ps1", `${mode}: ${res.summary}`);
+          assert.match(res.output, new RegExp(`initial stamp: metadata changed during read: ${mode === "unstable-mtime" ? "mtime" : "ino"}`));
+          assertPrivate(res.output, realTop);
+        }
+      }
+
+      // 2d. Wholly unsupported metadata (zero-ID + NO native anchor at all) MUST refuse; zero-ID WITH native parent anchor allows stable edit and refuses touch.
+      docs.length = 0;
+      fs.writeFileSync(target, "TOPSECRET old\r\n");
+      const zero = (/** @type {any} */ st) => { st.ino = typeof st.ino === "bigint" ? 0n : 0; st.dev = typeof st.dev === "bigint" ? 0n : 0; return st; };
+      fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => zero(origStat(p, o)));
+      fs.lstatSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => zero(origLstat(p, o)));
+      fs.fstatSync = /** @type {any} */ ((/** @type {number} */ fd, /** @type {any} */ o) => zero(origFstat(fd, o)));
+      fs.realpathSync.native = /** @type {any} */ (() => { throw Object.assign(new Error("ENOSYS"), { code: "ENOSYS" }); });
+      const zArgs = { path: "target.ps1", old_text: "old", new_text: "new" };
+      const zNoAnchor = await host.runTool("edit_file", zArgs, { chat, stamp: host.approvalStamp("edit_file", zArgs), reason: null });
+      assert.ok(zNoAnchor.failed && !zNoAnchor.change, zNoAnchor.output);
+      assert.match(zNoAnchor.output, /editor sync: no native anchor and zero file ID/);
+      assertPrivate(zNoAnchor.output, realTop);
+      assert.equal(origRead(target, "utf8"), "TOPSECRET old\r\n");
+
+      // With native parent anchor (leaf-only ENOSYS), stable zero-ID edit succeeds, while timestamp change is refused.
+      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === target
+        ? (() => { throw Object.assign(new Error("ENOSYS"), { code: "ENOSYS" }); })() : origReal(p));
+      const zOk = await host.runTool("edit_file", zArgs, { chat, stamp: host.approvalStamp("edit_file", zArgs), reason: null });
+      assert.ok(!zOk.failed, zOk.output);
+      assert.equal(origRead(target, "utf8"), "TOPSECRET new\r\n");
+
+      // Timestamp change during pre-apply on zero-ID file -> refused with clear zero-ID diagnostic.
+      docs.length = 0;
+      const touchDoc = openDoc(target, "TOPSECRET new\r\n");
+      const origStatWrap = fs.statSync;
+      let seenFreshen = 0;
+      fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
+        const st = origStatWrap(p, o);
+        if (p === target && o?.bigint) {
+          seenFreshen++;
+          if (seenFreshen <= 2) st.mtimeNs -= 5000n;
+        }
+        return st;
+      });
+      const zTouch = await tools.run("edit_file", { path: "target.ps1", old_text: "new", new_text: "newer" }, { chat });
+      assert.ok(zTouch.failed && !zTouch.change && !touchDoc.isDirty, zTouch.output);
+      assert.match(zTouch.output, /pre-apply: timestamp changed on zero-ID file/);
+      assertPrivate(zTouch.output, realTop);
+    } finally {
+      fs.statSync = origStat; fs.lstatSync = origLstat; fs.fstatSync = origFstat; fs.readFileSync = origRead;
+      fs.realpathSync.native = origReal; api.getConfiguration = origConfig; api.applyEdit = origApply; done();
+    }
+  }
+});

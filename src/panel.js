@@ -1463,7 +1463,7 @@ class SolderPanel {
         if (name === "delegate") return await this.runSubagentFor(run, args, ctx);
         const locks = tools.lockPaths(name, args);
         const stamp = ctx.stamp === undefined ? tools.approvalStamp(name, args, true) : ctx.stamp;
-        const revision = stamp && typeof stamp === "object" ? stamp : undefined;
+        const revision = stamp && typeof stamp === "object" && !stamp.unverified ? stamp : undefined;
         const guard = () => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
           if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
@@ -1481,9 +1481,9 @@ class SolderPanel {
             }
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
           }
-          if (stamp === null && (name === "edit_file" || name === "write_file")) {
+          if ((stamp === null || stamp?.unverified) && (name === "edit_file" || name === "write_file")) {
             const shown = tools.resolve(args.path).shown;
-            return { failed: true, output: RESULTS.unverified(shown), summary: "No edit applied: " + shown };
+            return { failed: true, output: RESULTS.unverified(shown, stamp?.unverified || ""), summary: "No edit applied: " + shown };
           }
           const edit = tools.editTarget?.(name, args);
           if (tools.needsApproval(name, args, false, edit) !== (ctx.reason ?? null)) {
@@ -1494,7 +1494,7 @@ class SolderPanel {
             // Only a clean workspace edit has pre-lock bytes. The editor path
             // confirms a time-only change on a separate handle before applying.
             const now = revision && tools.approvalStamp(name, args, true);
-            if (!now || typeof now !== "object" || now.stamp !== current || now.identity !== revision.identity || now.digest !== revision.digest) {
+            if (!now || typeof now !== "object" || now.unverified || now.stamp !== current || now.identity !== revision.identity || now.digest !== revision.digest) {
               return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
             }
           }
