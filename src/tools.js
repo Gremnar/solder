@@ -202,7 +202,7 @@ class WorkspaceTools {
     this._gitCache = { key: "", value: false, at: 0 };
     /** Root owner of shared caches, listeners and DocsIndex so `forChat()` clones never duplicate them. */
     this._root = this;
-    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, current:(homes?:Map<string,string>)=>boolean} | undefined} */
+    /** @type {{base:string, roots:string[], folder:string, project:string, home:string, current:(homes?:Map<string,string>,first?:import("node:fs").BigIntStats)=>boolean} | undefined} */
     this.location = undefined;
   }
 
@@ -229,11 +229,11 @@ class WorkspaceTools {
       const base = main && child.folder ? path.resolve(main, child.folder) : main;
       const folders = [...new Set([...roots, ...(base ? [base] : [])])];
       const scratch = child.scratchDir;
-      const stamp = (/** @type {Map<string,string>|undefined} */ homes = undefined) => {
+      const stamp = (/** @type {Map<string,string>|undefined} */ homes = undefined, /** @type {import("node:fs").BigIntStats|undefined} */ first = undefined) => {
         try {
           if (child.folder && (!base || !roots.some(r => within(base, r)))) return "";
           return JSON.stringify([scratch && realPath(scratch), folders.map(folder => {
-            const st = fs.statSync(folder, { bigint: true });
+            const st = folder === main && first ? first : fs.statSync(folder, { bigint: true });
             if (!st.isDirectory()) throw new Error();
             // Only a successful native resolution can serve as a prompt's
             // ownership check. Never save a guessed or missing path.
@@ -243,8 +243,8 @@ class WorkspaceTools {
       };
       const bound = stamp();
       child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "", binding: bound,
-        current: (/** @type {Map<string,string>|undefined} */ homes) =>
-          !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp(homes) === bound };
+        current: (/** @type {Map<string,string>|undefined} */ homes, /** @type {import("node:fs").BigIntStats|undefined} */ first) =>
+          !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp(homes, first) === bound };
     }
     child.roots = () => [...child.location.roots];
     child._pendingProblems = new Map();
@@ -599,7 +599,7 @@ class WorkspaceTools {
 
   /** @param {string} given @param {Map<string, string>} [reals] the configured folders' real paths, looked up once in
    * one call (problems() resolves many files in one go); a new lookup each time otherwise
-   * @param {Map<string, any>} [walks] that one call's memo of the links on the way (see networkLink) */
+   * @param {Map<string, any>|Set<string>} [walks] that one call's memo of the links on the way (see networkLink) */
   resolve(given, reals = new Map(), walks = undefined) {
     const root = this.root();
     const raw = String(given ?? "").trim().replace(/^["']|["']$/g, "");
@@ -648,7 +648,7 @@ class WorkspaceTools {
    * that can make programs run (git's and VS Code's), or to what the model follows in later chats (the rules files
    * and a project's .solder folder); reading outside the workspace and your docs folders.
    */
-  needsApproval(/** @type {string} */ name, /** @type {any} */ args, scope = false, /** @type {any} */ edit = undefined) {
+  needsApproval(/** @type {string} */ name, /** @type {any} */ args, scope = false, /** @type {any} */ resolved = undefined) {
     if (name === "move_item") {
       // Anything that leaves the workspace (and isn't in this chat's scratch folder), or lands outside both, is asked about.
       let from, to;
@@ -668,7 +668,7 @@ class WorkspaceTools {
     if (name === "read_file" || name === "symbols" || name === "problems" || name === "search") {
       if (!args.path || (name === "search" && args.docs)) return null;
       let file;
-      try { file = this.resolve(args.path); } catch { return null; }
+      try { file = resolved || this.resolve(args.path); } catch { return null; }
       if (file.builtin || file.inside || this.inScratch(file.full) || this.inReferenceFolder(file.full)) return null;
       // A file you attached to a message yourself (too long to send whole): reading or searching it is what you asked for.
       if ((name === "read_file" || name === "search") && this.attached.has(file.full.toLowerCase())) return null;
@@ -681,7 +681,7 @@ class WorkspaceTools {
       return target.inside ? null : "It runs git in a folder outside the workspace folder.";
     }
     let target;
-    try { target = edit || this.resolve(args.path); } catch { return null; }
+    try { target = resolved || this.resolve(args.path); } catch { return null; }
     if (target.builtin) return null; // write/edit/remove refuse builtin read-only reference directly
     if (name === "remove_item") {
       let what = "It deletes this file";
@@ -730,7 +730,7 @@ class WorkspaceTools {
   async run(name, args, ctx) {
     try {
       switch (name) {
-        case "read_file": return await this.readFile(args, ctx.chat, ctx.signal);
+        case "read_file": return await this.readFile(args, ctx.chat, ctx.signal, ctx);
         // The folder rules of the files a search or symbols result names come with it (a few at most).
         case "symbols": return await this.withFolderRules(await this.symbols(args, ctx.signal), ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
         case "changes": return await this.changes(args, ctx.signal);
@@ -754,15 +754,22 @@ class WorkspaceTools {
 
   // ------------------------------------------------------------------ read_file --
 
-  async readFile(/** @type {any} */ args, /** @type {any} */ chat, /** @type {AbortSignal | undefined} */ signal = undefined) {
-    let file = this.resolve(args.path);
+  /** @typedef {{readHomes?:Map<string,string>, readFile?:any, reason?:string|null, rules?:Map<string, Promise<boolean>>, prior?:Promise<any>}} ReadContext */
+  async readFile(/** @type {any} */ args, /** @type {any} */ chat, /** @type {AbortSignal | undefined} */ signal = undefined,
+    /** @type {ReadContext} */ ctx = {}) {
+    let file = ctx.readFile ?? this.resolve(args.path, ctx.readHomes);
+    if (ctx.readHomes && this.needsApproval("read_file", args, false, file) !== (ctx.reason ?? null)) {
+      return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
+    }
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
-    const hits = { done: false, found: /** @type {string[]} */ ([]), stat: undefined };
+    const hits = { done: false, found: /** @type {string[]} */ ([]), stat: /** @type {import("vscode").FileStat|undefined} */ (undefined) };
     const instead = file.builtin ? null : await this.onlyOfName(file, hits);
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (instead) file = instead;
     await this.mustBeFile(file, hits.done ? hits.found : undefined, hits.stat);
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     const head = instead ? RESULTS.readInstead(path.basename(String(args.path).trim().replace(/^["']|["']$/g, "")), file.shown) + "\n" : "";
-    const read = await this.readResolved(file, args, chat, signal);
+    const read = await this.readResolved(file, args, chat, signal, hits.stat?.size, ctx);
     return head ? { ...read, output: head + read.output } : read;
   }
 
@@ -805,19 +812,28 @@ class WorkspaceTools {
     return other;
   }
 
-  /** read_file, once the file is known to be there. @param {any} file @param {any} args @param {any} chat @param {AbortSignal} [signal] */
-  async readResolved(file, args, chat, signal) {
+  /** read_file, once the file is known to be there. @param {any} file @param {any} args @param {any} chat @param {AbortSignal} [signal] @param {number} [bytes] */
+  async readResolved(file, args, chat, signal, bytes = Infinity, /** @type {ReadContext} */ ctx = {}) {
     const skill = this.readSkill(file.full, chat);
     if (skill) return skill;
     /** @type {{lineCount: number, lineAt: (index: number) => {text: string}, getText: () => string}} */
     let document;
-    if (isOffice(file.full)) {
+    const office = isOffice(file.full);
+    // Small files: read the header off-host. For an already open document this is also the fresh
+    // disk copy. Never use it across opening a new editor, which may take time or see a later save.
+    const small = !office && bytes <= 256 * 1024;
+    const open = small ? vscode.workspace.textDocuments?.find(d => d.uri.scheme === "file" && d.uri.fsPath === file.full) : undefined;
+    const version = open?.version;
+    const raw = small ? await fs.promises.readFile(file.full, { signal }).catch(() => undefined) : undefined;
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    const sqlite = !office && isSqlite(file.full, raw);
+    if (office) {
       // Word, Excel and PowerPoint as the docs index reads them, parsed off-host so large zips never stall VS Code.
       const text = await documentText(file.full, { offload: true, signal }).catch(() => null);
       if (text === null) throw new ToolError(RESULTS.notText(file.shown));
       const all = text.split(/\r\n|\r|\n/);
       document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => text };
-    } else if (isSqlite(file.full)) {
+    } else if (sqlite) {
       // SQLite databases inspected read-only off the extension host with a bounded deadline.
       /** @type {string | null} */
       let text;
@@ -833,14 +849,15 @@ class WorkspaceTools {
       document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => text };
     } else {
       try {
-        document = await vscode.workspace.openTextDocument(file.uri);
+        document = open && !open.isClosed ? open : await vscode.workspace.openTextDocument(file.uri);
       } catch {
         throw new ToolError(RESULTS.notText(file.shown));
       }
+      if (signal?.aborted) throw new ToolError(RESULTS.stopped);
       // VS Code's copy can be behind the disk without knowing (a network drive's changes often don't reach its
       // watcher): then what's read is the disk's, with nothing written and nothing reloaded. Also decode legacy
       // Windows-1252 files cleanly if VS Code opened them as UTF-8 with replacement glyphs.
-      let fresh = diskTextIfNewer(/** @type {any} */ (document), file.full);
+      let fresh = diskTextIfNewer(/** @type {any} */ (document), file.full, open === document && open.version === version ? raw : undefined);
       if (fresh === null && !/** @type {any} */ (document).isDirty && document.getText().includes("\uFFFD")) {
         try {
           const raw = fs.readFileSync(file.full);
@@ -904,12 +921,14 @@ class WorkspaceTools {
     }
     const partial = start > 1 || end < total;
     let output = (partial ? RESULTS.readPart(start, end, total) + "\n" : "") + lines.join("\n");
-    if (!document.getText().length) output = RESULTS.readEmpty;
+    const text = document.getText();
+    if (!text.length) output = RESULTS.readEmpty;
     // A folder's AGENTS.md rides along as `keep`, so it stays when this result is later cut (skip if Stop already fired).
-    const agents = signal?.aborted ? "" : this.nestedAgents(file, chat);
-    if (!isOffice(file.full) && !isSqlite(file.full)) this.observeRead?.(file.full, file.shown, start, document.getText(), output);
+    const agents = await this.nestedAgents(file, chat, signal, ctx);
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    if (!office && !sqlite) this.observeRead?.(file.full, file.shown, start, text, output);
     return { output, observed: { path: file.shown, start, end, total, partial, clipped,
-      extracted: isOffice(file.full) || isSqlite(file.full) }, summary: `Read ${file.shown}` + (partial ? ` · lines ${start}–${end} of ${total}` : ` · ${total} lines`),
+      extracted: office || sqlite }, summary: `Read ${file.shown}` + (partial ? ` · lines ${start}–${end} of ${total}` : ` · ${total} lines`),
       ...(agents ? { keep: agents } : {}) };
   }
 
@@ -920,9 +939,15 @@ class WorkspaceTools {
    * @param {string} full @param {any} chat @returns {{output: string, summary: string, keep?: string, observed?: any} | null}
    */
   readSkill(full, chat) {
-    const real = realPath(full);
-    if (!skills.isSkill(this.skillsFolders().map(realPath), real)) return null;
-    const skill = skills.readSkill(real);
+    // Avoid walking project metadata on each script read. Test the resolved
+    // name, since a link to a skill need not have the same extension.
+    const real = this.projectSkills ? realPath(full) : "";
+    if (real && !skills.isSkillFile(path.basename(real))) return null;
+    const folders = this.skillsFolders();
+    if (!folders.length) return null;
+    const target = real || realPath(full);
+    if (!skills.isSkill(folders.map(realPath), target)) return null;
+    const skill = skills.readSkill(target);
     if (!skill.text) return null;
     const keep = RESULTS.skillText(skill.name, skill.when, skill.text);
     const since = chat?.compaction?.through ?? 0;
@@ -983,11 +1008,31 @@ class WorkspaceTools {
   }
 
   /** The first read in a folder with its own AGENTS.md brings that file along (the nearest one wins). */
-  nestedAgents(/** @type {any} */ file, /** @type {any} */ chat) {
+  async nestedAgents(/** @type {any} */ file, /** @type {any} */ chat, /** @type {AbortSignal|undefined} */ signal = undefined,
+    /** @type {ReadContext} */ ctx = {}) {
     const root = this.rootOf(file.full);
     if (!file.inside || !root || !chat) return "";
     // Reading a rules file directly already returns its content: mark it seen without duplicating it into keep.
-    const rules = folderRules(file.full, root, ruleNames());
+    // A read never resends rules the chat already holds. Still probe every
+    // unseen name, including files missing on an earlier read.
+    const candidates = ruleCandidates(file.full, root, ruleNames(), undefined, new Set(Array.isArray(chat.agentsSeen) ? chat.agentsSeen : []));
+    // Probe in small groups off-host. Keep ownership checks and reading together after the last await.
+    const found = [];
+    for (let i = 0; i < candidates.length; i += 4) {
+      if (signal?.aborted) return "";
+      const group = candidates.slice(i, i + 4);
+      const exists = await Promise.all(group.map(({ file }) => {
+        const pending = ctx.rules?.get(file);
+        if (pending) return pending;
+        const probe = fs.promises.stat(file).then(st => st.isFile(), () => false).finally(() => ctx.rules?.delete(file));
+        ctx.rules?.set(file, probe);
+        return probe;
+      }));
+      found.push(...group.filter((_, j) => exists[j]));
+    }
+    if (ctx.prior) await ctx.prior;
+    if (signal?.aborted) return "";
+    const rules = found.filter(rule => !(Array.isArray(chat.agentsSeen) && chat.agentsSeen.includes(rule.key)) && ownFile(rule.file, root));
     const selfKey = file.full.toLowerCase();
     if (rules.some((rule) => rule.key === selfKey)) {
       chat.agentsSeen = Array.isArray(chat.agentsSeen) ? chat.agentsSeen : [];
@@ -3663,12 +3708,12 @@ function parseNumstat(text) {
  * have unsaved changes, or it isn't text we can compare: another encoding, where VS Code is trusted). Compared as text,
  * the way Undo's check is: VS Code evens out mixed line endings when it opens a file (a script signed after it was
  * saved with LF has CRLF in its signature), and drops the BOM, so bytes never match.
- * @param {{isDirty: boolean, getText: () => string}} document @param {string} full @returns {string | null}
+ * @param {{isDirty: boolean, getText: () => string}} document @param {string} full @param {Buffer} [bytes] @returns {string | null}
  */
-function diskTextIfNewer(document, full) {
+function diskTextIfNewer(document, full, bytes) {
   if (document.isDirty) return null;
   let disk;
-  try { disk = decodeText(fs.readFileSync(full)); } catch { return null; }
+  try { disk = decodeText(bytes ?? fs.readFileSync(full)); } catch { return null; }
   if (disk === null || disk.includes("\uFFFD")) return null;
   return hash(disk) === hash(document.getText()) ? null : disk;
 }
@@ -4454,13 +4499,15 @@ const PART = { plain: 0, missing: 1, unknown: 2, refused: 3, volume: 4 };
  * `walks` is one problems() call's memo, never kept past it: each part is looked at once for all the files below it,
  * and a file's own entry is told by its folder's listing, read once. It changes how often a part is looked at, never
  * what comes of it: a part that couldn't be looked at isn't known to be a link, as without it, and the real path decides.
- * @param {string} full @param {string[]} folders @param {Map<string, any>} [walks]
+ * A Set instead covers only plain ancestors during one synchronous group of reads. Never list an entire folder
+ * to check a handful of files, or remember a link, missing entry or error for another read.
+ * @param {string} full @param {string[]} folders @param {Map<string, any>|Set<string>} [walks]
  */
 function networkLink(full, folders, walks) {
   const shares = folders.filter(isNetwork);
   /** @type {{parts: Map<string, number | string>, plain: Map<string, Set<string> | null>} | null} */
   let memo = null;
-  if (walks) {
+  if (walks instanceof Map) {
     const key = folders.join("\n");
     memo = walks.get(key) ?? null;
     if (!memo) walks.set(key, memo = { parts: new Map(), plain: new Map() });
@@ -4479,6 +4526,12 @@ function networkLink(full, folders, walks) {
   };
   /** @param {string} dir @param {boolean} last @returns {number | string} */
   const seen = (dir, last) => {
+    if (!last && walks instanceof Set) {
+      if (walks.has(dir)) return PART.plain;
+      const kind = look(dir);
+      if (kind === PART.plain) walks.add(dir);
+      return kind;
+    }
     if (!memo) return look(dir);
     if (last) {
       // The folder's own entries: any reparse point is listed as a link, so a name listed as written as a plain file
@@ -4554,9 +4607,15 @@ function ruleNames() {
  * the workspace folder, not including it (its own are in the system prompt). Nearest first. A folder's own file only
  * (ownFile): a link by that name to elsewhere isn't used. The path itself needn't exist (a new file).
  * @param {string} full @param {string} root @param {string[]} names @param {Set<string>} [checked] ancestors already collected for this result
+ * @param {Set<string>} [seen] rules already delivered to this chat (reads only)
  * @returns {{key: string, file: string, shown: string}[]}
  */
-function folderRules(full, root, names, checked) {
+function folderRules(full, root, names, checked, seen) {
+  return ruleCandidates(full, root, names, checked, seen).filter(rule => ownFile(rule.file, root));
+}
+
+/** @param {string} full @param {string} root @param {string[]} names @param {Set<string>} [checked] @param {Set<string>} [seen] */
+function ruleCandidates(full, root, names, checked, seen) {
   /** @type {{key: string, file: string, shown: string}[]} */
   const out = [];
   let folder = path.dirname(full);
@@ -4567,7 +4626,8 @@ function folderRules(full, root, names, checked) {
     checked?.add(folder);
     for (const name of names) {
       const file = path.join(folder, name);
-      if (ownFile(file, root)) out.push({ key: file.toLowerCase(), file, shown: path.relative(root, file).split(path.sep).join("/") });
+      if (seen?.has(file.toLowerCase())) continue;
+      out.push({ key: file.toLowerCase(), file, shown: path.relative(root, file).split(path.sep).join("/") });
     }
     const up = path.dirname(folder);
     if (up === folder) break;
@@ -4943,13 +5003,14 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
 async function filesWithin(root, files, signal) {
   if (!files.length) return [];
   const resolve = (/** @type {string} */ full) => fs.promises.realpath(full).catch(() => realPath(full));
-  const realRoot = await resolve(root);
+  const realRoot = resolve(root);
   const requested = new Set(files.map(file => path.basename(file.fsPath)));
   // Only plain files seen by name can skip the individual link check.
   // A failed listing still permits files whose own real paths check out.
   const inspect = async (/** @type {string} */ dir) => {
-    const [real, list] = await Promise.all([resolve(dir), fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [])]);
-    if (!within(real, realRoot)) return null;
+    const [home, real, list] = await Promise.all([realRoot, dir === root ? realRoot : resolve(dir),
+      fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [])]);
+    if (!within(real, home)) return null;
     return new Set(list.filter(entry => entry.isFile() && requested.has(entry.name)).map(entry => entry.name));
   };
   /** @type {Map<string, Promise<Set<string> | null>>} */
@@ -4964,7 +5025,7 @@ async function filesWithin(root, files, signal) {
       let info = folders.get(dir);
       if (!info) folders.set(dir, info = inspect(dir));
       const plain = await info;
-      return plain && (plain.has(path.basename(fsPath)) || within(await resolve(fsPath), realRoot));
+      return plain && (plain.has(path.basename(fsPath)) || within(await resolve(fsPath), await realRoot));
     }));
     safe.push(...batch.filter((_, j) => keep[j]));
   }

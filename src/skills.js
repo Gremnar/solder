@@ -288,4 +288,4 @@ function switchedOn(name, off, own) {
   return typeof mine === "boolean" ? mine : !off.includes(key);
 }
 
-module.exports = { offered, offNames, switchedOn, parse, readSkill, readSkillAsync, listSkills, listSkillsAsync, isSkill, nameOf, MAX_SKILLS, MAX_WHEN_CHARS, MAX_SKILL_CHARS, MAX_FILE_BYTES };
+module.exports = { offered, offNames, switchedOn, parse, readSkill, readSkillAsync, listSkills, listSkillsAsync, isSkillFile, isSkill, nameOf, MAX_SKILLS, MAX_WHEN_CHARS, MAX_SKILL_CHARS, MAX_FILE_BYTES };

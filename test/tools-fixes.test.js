@@ -260,7 +260,7 @@ test("git status: every merge conflict pair is a conflict, not added or deleted"
     ["added.js", "added (staged)"], ["gone.js", "deleted"]]);
 });
 
-test("a workspace that is a drive root still brings a subfolder's AGENTS.md along", (t) => {
+test("a workspace that is a drive root still brings a subfolder's AGENTS.md along", async (t) => {
   if (process.platform !== "win32") { t.skip("drive roots are Windows'"); return; }
   const { top, tools, done } = workspace("driveroot");
   try {
@@ -270,7 +270,7 @@ test("a workspace that is a drive root still brings a subfolder's AGENTS.md alon
     fs.writeFileSync(path.join(sub, "AGENTS.md"), "Sub folder rule: tabs only.");
     fs.writeFileSync(path.join(sub, "f.js"), "x\n");
     tools.roots = () => [drive];
-    const notes = tools.nestedAgents({ full: path.join(sub, "f.js"), inside: true }, { agentsSeen: [] });
+    const notes = await tools.nestedAgents({ full: path.join(sub, "f.js"), inside: true }, { agentsSeen: [] });
     assert.match(notes, /Sub folder rule: tabs only\./);
   } finally { done(); }
 });
@@ -686,6 +686,75 @@ test("exclusive create, provider rejection, diagnostics failure and shared fork 
     await tools.undo(retained[1]);
     assert.equal(fs.readFileSync(file, "utf8"), "rep");
   } finally { api.createDirectory = mkdir; vscodeStub.workspace.applyEdit = apply; done(); }
+});
+
+test("a panel read resolves once at admission, sees later disk and rule changes, and refuses a redirected folder", async t => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("read");
+  try {
+    const root = path.join(top, "project"), dir = path.join(root, "src", "lib"), file = path.join(dir, "a.ps1");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, "one");
+    tools.roots = () => [root];
+    const scoped = tools.forChat({ folder: "src" });
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock() });
+    const host = panel.host({ tools: scoped });
+    const args = { path: "lib/a.ps1" }, ctx = { chat: { messages: [] }, signal: new AbortController().signal };
+    const native = fs.realpathSync.native;
+    let resolutions = 0;
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => {
+      if (p === file) resolutions++;
+      return native(p);
+    });
+    assert.equal(host.needsApproval("read_file", args), null);
+    assert.match((await host.runTool("read_file", args, ctx)).output, /one/);
+    assert.ok(resolutions <= 2, "one decision and one fresh admission");
+    fs.writeFileSync(file, "two");
+    fs.writeFileSync(path.join(dir, "AGENTS.md"), "new rule");
+    const next = await host.runTool("read_file", args, ctx);
+    assert.match(next.output, /two/);
+    assert.match(next.keep, /new rule/);
+    fs.renameSync(dir, path.join(root, "old"));
+    fs.mkdirSync(path.join(top, "outside"));
+    fs.writeFileSync(path.join(top, "outside", "a.ps1"), "private");
+    fs.symlinkSync(path.join(top, "outside"), dir, "junction");
+    assert.equal((await host.runTool("read_file", args, ctx)).output, TEXTS.targetChanged);
+    fs.renameSync(path.join(root, "src"), path.join(root, "moved"));
+    fs.mkdirSync(path.join(root, "src"));
+    assert.equal((await host.runTool("find_files", { glob: "." }, ctx)).output, TEXTS.targetChanged);
+  } finally { done(); }
+});
+
+test("parallel panel reads give the first result its folder rules even when the second file opens first", { timeout: 4000 }, async t => {
+  const { Engine } = require("../src/engine.js");
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("reads");
+  try {
+    const folder = path.join(top, "src");
+    fs.mkdirSync(folder);
+    for (const name of ["a.ps1", "b.ps1", "AGENTS.md"]) fs.writeFileSync(path.join(folder, name), name);
+    const second = Promise.withResolvers();
+    const open = vscodeStub.workspace.openTextDocument;
+    t.mock.method(vscodeStub.workspace, "openTextDocument", async (/** @type {any} */ uri) => {
+      if (uri.fsPath.endsWith("a.ps1")) await second.promise;
+      const doc = await open(uri);
+      second.resolve();
+      return doc;
+    });
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { pathLock: new PathLock() });
+    const host = panel.host({ tools: tools.forChat({ folder: "src" }) });
+    const chat = Engine.newChat();
+    const calls = ["a", "b"].map(id => ({ id, name: "read_file", arguments: JSON.stringify({ path: id + ".ps1" }) }));
+    const engine = new Engine({ host: { ...host, systemPrompt: async () => "", save: async () => {}, workerRoster: () => "" },
+      client: { reply: async () => ({ content: "", calls: calls.splice(0) }) },
+      settings: () => ({ model: "model-a", compactAt: 100000, maxRounds: 0 }), onEvent() {} });
+    await engine.ask(chat, "Read both");
+    const [a, b] = chat.messages.filter(m => m.role === "tool");
+    assert.match(a.content, /a\.ps1[\s\S]*AGENTS\.md/);
+    assert.equal(b.content, "1\tb.ps1");
+  } finally { done(); }
 });
 
 test("read ranges and capped searches report observed limits with no source text", async () => {
