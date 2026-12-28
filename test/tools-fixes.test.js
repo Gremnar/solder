@@ -735,6 +735,40 @@ test("a panel read resolves once at admission, sees later disk and rule changes,
   } finally { done(); }
 });
 
+for (const listing of [false, true]) test(`${listing ? "Listing" : "Warm read"} refuses a replacement workspace at the same path while waiting`, async t => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("replacement");
+  try {
+    const root = path.join(top, "workspace"), file = path.join(root, "a.ps1");
+    const replace = () => {
+      fs.renameSync(root, path.join(top, "old"));
+      fs.mkdirSync(root);
+      fs.writeFileSync(file, "replacement");
+      fs.writeFileSync(path.join(root, "replacement.ps1"), "");
+    };
+    tools.roots = () => [root];
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock() });
+    const read = fs.promises.readFile;
+    fs.mkdirSync(root);
+    fs.writeFileSync(file, "original");
+    const host = panel.host({ tools: tools.forChat({}) });
+    const ctx = { chat: { messages: [] }, signal: new AbortController().signal };
+    assert.match((await host.runTool("read_file", { path: "a.ps1" }, ctx)).output, /original/);
+    if (listing) t.mock.method(vscodeStub.workspace, "findFiles", async () => {
+      replace();
+      return [vscodeStub.Uri.file(path.join(root, "replacement.ps1"))];
+    });
+    else t.mock.method(fs.promises, "readFile", async (/** @type {any} */ name, /** @type {any} */ opts) => {
+      if (name === file) replace();
+      return read(name, opts);
+    });
+    const result = listing ? await host.runTool("find_files", { glob: "*.ps1" }, ctx) : await host.runTool("read_file", { path: "a.ps1" }, ctx);
+    assert.ok(result.failed && result.output.includes(TEXTS.targetChanged), result.output);
+    assert.doesNotMatch(result.output, /replacement/);
+  } finally { done(); }
+});
+
 test("parallel panel reads give the first result its folder rules even when the second file opens first", { timeout: 4000 }, async t => {
   const { Engine } = require("../src/engine.js");
   const { SolderPanel } = require("../src/panel.js");

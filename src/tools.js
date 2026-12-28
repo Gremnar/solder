@@ -259,13 +259,28 @@ class WorkspaceTools {
         } catch { return ""; }
       };
       const bound = stamp();
+      const currentAsync = async (/** @type {Map<string,string>|undefined} */ homes, /** @type {AbortSignal|undefined} */ signal) =>
+        !!bound && !signal?.aborted && JSON.stringify(root.roots()) === JSON.stringify(roots) && (await stampAsync(homes, signal)) === bound
+          && !signal?.aborted && JSON.stringify(root.roots()) === JSON.stringify(roots);
+      /** @type {WeakMap<AbortSignal, Promise<boolean>>} */
+      const queued = new WeakMap();
       child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "", binding: bound,
         current: (/** @type {Map<string,string>|undefined} */ homes, /** @type {import("node:fs").BigIntStats|undefined} */ first) =>
           !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp(homes, first) === bound,
-        currentAsync: async (/** @type {Map<string,string>|undefined} */ homes, /** @type {AbortSignal|undefined} */ signal = undefined) =>
-          !!bound && !signal?.aborted && JSON.stringify(root.roots()) === JSON.stringify(roots) && (await stampAsync(homes, signal)) === bound
-            && !signal?.aborted
-            && JSON.stringify(root.roots()) === JSON.stringify(roots) };
+        currentAsync: (/** @type {Map<string,string>|undefined} */ homes, /** @type {AbortSignal|undefined} */ signal = undefined) => {
+          if (homes || !signal) return currentAsync(homes, signal);
+          // Readers ready together may share the next workspace lookup. Detach before the
+          // first syscall so a later reader never inherits an in-flight or completed check.
+          let next = queued.get(signal);
+          if (!next) {
+            next = new Promise(resolve => setImmediate(resolve)).then(() => {
+              queued.delete(signal);
+              return currentAsync(undefined, signal);
+            });
+            queued.set(signal, next);
+          }
+          return next;
+        } };
     }
     child.roots = () => [...child.location.roots];
     child._pendingProblems = new Map();
@@ -1001,6 +1016,9 @@ class WorkspaceTools {
     }
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
     const hits = { done: false, found: /** @type {string[]} */ ([]), stat: /** @type {import("vscode").FileStat|undefined} */ (undefined) };
+    // Finish the group's synchronous admissions first so peers can start their stats together.
+    if (ctx.rules) await Promise.resolve();
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     const instead = file.builtin ? null : await this.onlyOfName(file, hits, signal);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (instead) file = instead;
@@ -1055,11 +1073,11 @@ class WorkspaceTools {
   /** A file can be redirected while the editor or disk is answering. Compare with admission,
    * including on providers where only a parent resolves. Never reuse the group's path memo here.
    * @param {any} file @param {ReadContext} ctx @param {AbortSignal|undefined} signal */
-  async checkRead(file, ctx, signal, checkWorkspace = false) {
+  async checkRead(file, ctx, signal) {
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (file.builtin || (!ctx.readHomes && !(this.location && file.inside))) return;
     const [real, current] = await Promise.all([realPathAsync(file.full, signal),
-      checkWorkspace && this.location ? this.location.currentAsync(undefined, signal) : true]);
+      this.location ? this.location.currentAsync(undefined, signal) : true]);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (!current || real !== file.real || (!file.inside && this.needsApproval("read_file", { path: file.full }, false, file) !== (ctx.reason ?? null))) {
       throw new ToolError(TEXTS.targetChanged);
@@ -1068,7 +1086,7 @@ class WorkspaceTools {
 
   /** read_file, once the file is known to be there. @param {any} file @param {any} args @param {any} chat @param {AbortSignal} [signal] @param {number} [bytes] */
   async readResolved(file, args, chat, signal, bytes = Infinity, /** @type {ReadContext} */ ctx = {}) {
-    await this.checkRead(file, ctx, signal, true);
+    await this.checkRead(file, ctx, signal);
     const skill = this.readSkill(file.full, chat);
     if (skill) return skill;
     /** @type {{lineCount: number, lineAt: (index: number) => {text: string}, getText: () => string}} */
@@ -1080,9 +1098,12 @@ class WorkspaceTools {
     const open = small ? vscode.workspace.textDocuments?.find(d => d.uri.scheme === "file" && d.uri.fsPath === file.full) : undefined;
     const version = open?.version;
     const raw = small ? await fs.promises.readFile(file.full, { signal }).catch(() => undefined) : undefined;
-    if (small) await this.checkRead(file, ctx, signal);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    // Recheck before any fallback disk access or opening an editor. An open document and
+    // a successful text read need only the final check below.
+    if (small && !raw) await this.checkRead(file, ctx, signal);
     const sqlite = !office && isSqlite(file.full, raw);
+    if (raw && (sqlite || !open || open.isClosed)) await this.checkRead(file, ctx, signal);
     if (office) {
       // Word, Excel and PowerPoint as the docs index reads them, parsed off-host so large zips never stall VS Code.
       const text = await documentText(file.full, { offload: true, signal }).catch(() => null);
@@ -1109,8 +1130,12 @@ class WorkspaceTools {
       } catch {
         throw new ToolError(RESULTS.notText(file.shown));
       }
-      if (document !== open) await this.checkRead(file, ctx, signal, true);
-      if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    }
+    // Probe only metadata until every wait (including an earlier read's rule claim) is over.
+    // Revalidate both the file and the pinned folders before consuming bytes or reading rules.
+    const rules = await this.probeRules(file, chat, signal, ctx);
+    await this.checkRead(file, ctx, signal);
+    if (!office && !sqlite) {
       // VS Code's copy can be behind the disk without knowing (a network drive's changes often don't reach its
       // watcher): then what's read is the disk's, with nothing written and nothing reloaded. Also decode legacy
       // Windows-1252 files cleanly if VS Code opened them as UTF-8 with replacement glyphs.
@@ -1126,7 +1151,6 @@ class WorkspaceTools {
         document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => fresh };
       }
     }
-    if (office || sqlite) await this.checkRead(file, ctx, signal, true);
     const total = document.lineCount;
     if (args.start_line > total) return { output: RESULTS.pastEnd(file.shown, total), summary: `Read ${file.shown} · past the end` };
     const start = Math.max(1, Math.min(args.start_line || 1, total));
@@ -1182,7 +1206,7 @@ class WorkspaceTools {
     const text = document.getText();
     if (!text.length) output = RESULTS.readEmpty;
     // A folder's AGENTS.md rides along as `keep`, so it stays when this result is later cut (skip if Stop already fired).
-    const agents = await this.nestedAgents(file, chat, signal, ctx);
+    const agents = await this.nestedAgents(file, chat, rules);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (!office && !sqlite) this.observeRead?.(file.full, file.shown, start, text, output);
     return { output, observed: { path: file.shown, start, end, total, partial, clipped,
@@ -1296,11 +1320,10 @@ class WorkspaceTools {
     return all.length ? skills.listSkillsAsync(all, signal) : [];
   }
 
-  /** The first read in a folder with its own AGENTS.md brings that file along (the nearest one wins). */
-  async nestedAgents(/** @type {any} */ file, /** @type {any} */ chat, /** @type {AbortSignal|undefined} */ signal = undefined,
+  async probeRules(/** @type {any} */ file, /** @type {any} */ chat, /** @type {AbortSignal|undefined} */ signal = undefined,
     /** @type {ReadContext} */ ctx = {}) {
     const root = this.rootOf(file.full);
-    if (!file.inside || !root || !chat) return "";
+    if (!file.inside || !root || !chat) return [];
     // Reading a rules file directly already returns its content: mark it seen without duplicating it into keep.
     // A read never resends rules the chat already holds. Still probe every
     // unseen name, including files missing on an earlier read.
@@ -1308,7 +1331,7 @@ class WorkspaceTools {
     // Probe in small groups off-host. Keep ownership checks and reading together after the last await.
     const found = [];
     for (let i = 0; i < candidates.length; i += 4) {
-      if (signal?.aborted) return "";
+      if (signal?.aborted) return [];
       const group = candidates.slice(i, i + 4);
       const exists = await Promise.all(group.map(({ file }) => {
         const pending = ctx.rules?.get(file);
@@ -1320,8 +1343,14 @@ class WorkspaceTools {
       found.push(...group.filter((_, j) => exists[j]));
     }
     if (ctx.prior) await ctx.prior;
-    if (signal?.aborted) return "";
-    if (candidates.length || ctx.prior) await this.checkRead(file, ctx, signal);
+    return found;
+  }
+
+  /** The first read in a folder with its own AGENTS.md brings that file along (the nearest one wins). */
+  async nestedAgents(/** @type {any} */ file, /** @type {any} */ chat, /** @type {ReturnType<typeof ruleCandidates>|undefined} */ probes = undefined) {
+    const root = this.rootOf(file.full);
+    if (!file.inside || !root || !chat) return "";
+    const found = probes ?? await this.probeRules(file, chat);
     const rules = found.filter(rule => !(Array.isArray(chat.agentsSeen) && chat.agentsSeen.includes(rule.key)) && ownFile(rule.file, root));
     const selfKey = file.full.toLowerCase();
     if (rules.some((rule) => rule.key === selfKey)) {
@@ -2726,6 +2755,7 @@ class WorkspaceTools {
       }
       if (direct.length > MAX_FOUND) break;
     }
+    if (this.location && !await this.location.currentAsync(undefined, signal)) throw new ToolError(TEXTS.targetChanged);
     const uris = direct.length ? direct : nested;
     const shown = uris.map((uri) => this.shown(uri.fsPath)).sort((a, b) => a.localeCompare(b));
     if (!shown.length) return { output: RESULTS.noFiles(args.glob), summary: `Found no ${args.glob}` };
