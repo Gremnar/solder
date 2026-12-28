@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.8 (2026-12-28)
+
+On some Windows mapped drives and shared folders, Solder could read an existing file but refused to edit it when Windows reported that the path was missing. Edits can now proceed when Solder verifies the same file and folder. When undoing file creation, Solder also checks for a remapped drive before deleting the file.
+
 ## 0.12.7 (2026-12-28)
 
 - **Edits on Windows shared folders.** If Windows can't report the full path of an existing file, edits and **Undo** can still proceed when Solder can verify the file, its contents and its folder. If verification fails, the step gives a more specific reason.
