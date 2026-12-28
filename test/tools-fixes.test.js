@@ -2774,48 +2774,54 @@ test("Late same-size same-mtime writer injected during post-apply admission walk
   const { top, tools, done } = workspace("late-admission-writer");
   try {
     api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+    const otherFull = path.join(top, "other-tab.ps1");
+    fs.writeFileSync(otherFull, "Write-Output 'other'\r\n");
     for (const lane of ["tool", "assist"]) {
-      const full = path.join(top, `race-${lane}.ps1`);
-      fs.writeFileSync(full, 'Write-Output "old"\r\n');
-      fs.utimesSync(full, fixedTime, fixedTime);
-      const scoped = tools.forChat({});
-      scoped.problemsAfter = async () => ({ text: "", summary: "" });
-      const doc = openDoc(full, 'Write-Output "old"\r\n');
-      let saveCalls = 0;
-      doc.save = async () => { saveCalls++; fs.writeFileSync(full, doc.text); doc.isDirty = false; return true; };
-      let injected = false;
-      // Inject external same-size same-mtime write on the first native lookup after applyEdit dirties the doc.
-      fs.realpathSync.native = function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
-        if (!injected && doc.isDirty) {
-          injected = true;
-          fs.writeFileSync(full, 'Write-Output "EXT"\r\n');
-          fs.utimesSync(full, fixedTime, fixedTime);
-        }
-        return origRealNative.call(this, p, ...rest);
-      };
-      const host = Object.assign(Object.create(SolderPanel.prototype), {
-        tools: scoped, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
-      }).host();
-      const script = lane === "tool"
-        ? [{ calls: [{ id: "r1", name: "edit_file", arguments: JSON.stringify({ path: full, old_text: '"old"', new_text: '"new"' }) }] }, { content: "Done." }]
-        : [{ content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: full, old_text: '"old"', new_text: '"new"' }) + "\n```" }, { content: "Done." }];
-      const engine = new Engine({
-        client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
-        host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: top }), save: async () => {} },
-        retryDelays: [0, 0],
-        settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 4 }),
-        onEvent: () => {},
-      });
-      const c = Engine.newChat();
-      await engine.ask(c, "edit");
-      fs.realpathSync.native = origRealNative;
-      const step = c.messages.find((m) => m.role === "tool");
-      assert.equal(injected, true, `${lane}: injection must fire during post-apply admission`);
-      assert.equal(saveCalls, 0, `${lane}: must not call document.save() after late writer`);
-      assert.equal(fs.readFileSync(full, "utf8"), 'Write-Output "EXT"\r\n', `${lane}: EXT writer must be preserved`);
-      assert.equal(doc.isDirty, true);
-      assert.equal(step?.meta?.summary, `Check unsaved edit: ${path.basename(full)}`);
-      assert.equal(step?.meta?.change?.uncertain, true);
+      for (const trigger of ["scope", "otherTab"]) {
+        const full = path.join(top, `race-${lane}-${trigger}.ps1`);
+        fs.writeFileSync(full, 'Write-Output "old"\r\n');
+        fs.utimesSync(full, fixedTime, fixedTime);
+        vscodeStub.workspace.textDocuments.length = 0;
+        openDoc(otherFull, "Write-Output 'other'\r\n");
+        const doc = openDoc(full, 'Write-Output "old"\r\n');
+        const scoped = tools.forChat({});
+        scoped.problemsAfter = async () => ({ text: "", summary: "" });
+        let saveCalls = 0;
+        doc.save = async () => { saveCalls++; fs.writeFileSync(full, doc.text); doc.isDirty = false; return true; };
+        let injected = false;
+        // Inject external same-size same-mtime write on post-apply scope lookup or unrelated open tab lookup.
+        fs.realpathSync.native = function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+          if (!injected && doc.isDirty && (trigger === "scope" || String(p).toLowerCase() === otherFull.toLowerCase())) {
+            injected = true;
+            fs.writeFileSync(full, 'Write-Output "EXT"\r\n');
+            fs.utimesSync(full, fixedTime, fixedTime);
+          }
+          return origRealNative.call(this, p, ...rest);
+        };
+        const host = Object.assign(Object.create(SolderPanel.prototype), {
+          tools: scoped, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+        }).host();
+        const script = lane === "tool"
+          ? [{ calls: [{ id: "r1", name: "edit_file", arguments: JSON.stringify({ path: full, old_text: '"old"', new_text: '"new"' }) }] }, { content: "Done." }]
+          : [{ content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: full, old_text: '"old"', new_text: '"new"' }) + "\n```" }, { content: "Done." }];
+        const engine = new Engine({
+          client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
+          host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: top }), save: async () => {} },
+          retryDelays: [0, 0],
+          settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 4 }),
+          onEvent: () => {},
+        });
+        const c = Engine.newChat();
+        await engine.ask(c, "edit");
+        fs.realpathSync.native = origRealNative;
+        const step = c.messages.find((m) => m.role === "tool");
+        assert.equal(injected, true, `${lane}/${trigger}: injection must fire during post-apply check`);
+        assert.equal(saveCalls, 0, `${lane}/${trigger}: must not call document.save() after late writer`);
+        assert.equal(fs.readFileSync(full, "utf8"), 'Write-Output "EXT"\r\n', `${lane}/${trigger}: EXT writer must be preserved`);
+        assert.equal(doc.isDirty, true);
+        assert.equal(step?.meta?.summary, `Check unsaved edit: ${path.basename(full)}`);
+        assert.equal(step?.meta?.change?.uncertain, true);
+      }
     }
   } finally {
     fs.realpathSync.native = origRealNative;

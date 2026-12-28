@@ -4372,9 +4372,10 @@ async function applyAndSaveText(edit, file, document, was, expected, diskBefore,
   if (hash(applied) !== hash(expected)) {
     throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
-  // Run scope/admission checks BEFORE the final disk-byte sample so no slow filesystem
-  // walk sits between the final byte comparison and document.save().
-  if ((file.scopeCurrent && !file.scopeCurrent()) || (ctx.checkAdmission && !ctx.checkAdmission())) {
+  // Run scope, admission and open-target checks BEFORE the final disk-byte sample so no
+  // filesystem walk sits between the final byte comparison and document.save().
+  if ((file.scopeCurrent && !file.scopeCurrent()) || (ctx.checkAdmission && !ctx.checkAdmission())
+    || current() !== document) {
     throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
   if (diskBefore !== undefined) {
@@ -4385,7 +4386,8 @@ async function applyAndSaveText(edit, file, document, was, expected, diskBefore,
       throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
     }
   }
-  if (ctx.signal?.aborted || document.isClosed || current() !== document
+  // Keep only pure in-memory Stop and document state checks after the final handle read.
+  if (ctx.signal?.aborted || document.isClosed || !document.isDirty
     || document.version !== appliedVersion || document.getText() !== applied) {
     throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
