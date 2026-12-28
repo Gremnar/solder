@@ -3234,3 +3234,155 @@ test("native realpath ENOENT on mapped and UNC nested paths (../ and ./, consist
     }
   }
 });
+
+test("mixed anchor-plain recovery proves before handle read and stale birthtimeNs settles", async () => {
+  if (process.platform !== "win32") return;
+  const origStat = fs.statSync, origReal = fs.realpathSync.native, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
+  const api = vscodeStub.workspace;
+  const origConfig = api.getConfiguration, origWindow = vscodeStub.window;
+  const ws = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-recov-")));
+  const storage = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-recov-s-")));
+  const fixedTime = new Date(1750840200000);
+  const oldText = 'Write-Output "old"\r\n';
+  const nextText = 'Write-Output "new"\r\n';
+  const extText = 'Write-Output "EXT"\r\n';
+  let fsDuringSameRev = 0;
+
+  try {
+    api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? false : d });
+    vscodeStub.window = { ...origWindow, visibleTextEditors: [], activeTextEditor: undefined };
+    const top = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: storage }, subscriptions: [] }), { waits: QUICK });
+    top.roots = () => [ws];
+    /** @type {any} */ (top)._pruned = Date.now();
+    top.problemsAfter = async () => ({ text: "", summary: "" });
+    const { SolderPanel } = require("../src/panel.js");
+    const { PathLock } = require("../src/runs.js");
+    const { Engine } = require("../src/engine.js");
+
+    // 1. Mixed anchor-plain -> native recovery on dirty editor: clean passes, late EXT write during
+    // leaf lookup OR provePlainMatches root lookup is caught before save, and native -> anchor-plain refuses.
+    for (const lane of /** @type {Array<"tool"|"assist">} */ (["tool", "assist"])) {
+      for (const when of /** @type {Array<"none"|"beforeHandle"|"reconcile"|"downgrade">} */ (["none", "beforeHandle", "reconcile", "downgrade"])) {
+        docs.length = 0;
+        hooks.stat = null;
+        const name = `mix-${lane}-${when}.ps1`;
+        const full = path.join(ws, name);
+        origWrite(full, oldText);
+        fs.utimesSync(full, fixedTime, fixedTime);
+        const init = origStat(full, { bigint: true });
+        openDoc(full, oldText);
+        let injected = 0;
+        const fullLow = full.toLowerCase(), wsLow = ws.toLowerCase();
+
+        fs.realpathSync.native = (/** @type {any} */ p) => {
+          const stack = new Error().stack || "";
+          if (stack.includes("sameRevisionIdentity")) fsDuringSameRev++;
+          const low = String(p).toLowerCase();
+          const dirty = !!docs[0]?.isDirty;
+          if (when === "downgrade") {
+            if (dirty && (low === fullLow || low === wsLow)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+            return origReal(p);
+          }
+          if (low === fullLow) {
+            if (dirty) {
+              if (when === "beforeHandle" && !injected) {
+                injected++;
+                origWrite(full, extText);
+                fs.utimesSync(full, fixedTime, fixedTime);
+              }
+              return origReal(p);
+            }
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          }
+          if (low === wsLow) {
+            if (dirty && stack.includes("provePlainMatches")) {
+              if (when === "reconcile" && !injected) {
+                injected++;
+                origWrite(full, extText);
+                fs.utimesSync(full, fixedTime, fixedTime);
+              }
+              return origReal(p);
+            }
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          }
+          return origReal(p);
+        };
+
+        const c = Engine.newChat();
+        const panel = Object.assign(Object.create(SolderPanel.prototype), {
+          tools: top, chat: c, pathLock: new PathLock(), previewRootsFor: () => [],
+          preview: { onFileChanged: async () => false }, isChatBusy: () => false,
+          post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
+        });
+        const host = panel.host({ tools: top, id: c.id, chat: c, interactive: false });
+        const script = lane === "tool"
+          ? [{ calls: [{ id: "m1", name: "edit_file", arguments: JSON.stringify({ path: name, old_text: '"old"', new_text: '"new"' }) }] }, { content: "Done." }]
+          : [{ content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: name, old_text: '"old"', new_text: '"new"' }) + "\n```" }, { content: "Done." }];
+        const eng = new Engine({
+          client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
+          host: { ...host, askApproval: async () => { throw new Error("unexpected approval"); }, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: ws }), save: async () => {} },
+          retryDelays: [0, 0],
+          settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 4 }),
+          onEvent: () => {},
+        });
+        await eng.ask(c, "edit");
+        fs.realpathSync.native = origReal;
+        const step = c.messages.find((m) => m.role === "tool");
+        const disk = origRead(full, "utf8");
+        if (when === "none") {
+          assert.equal(disk, nextText, `${lane}/none saved`);
+          assert.equal(docs[0]?.isDirty, false);
+        } else if (when === "downgrade") {
+          assert.equal(disk, oldText, `${lane}/downgrade preserved original`);
+          assert.equal(docs[0]?.isDirty, true);
+          assert.equal(step?.meta?.summary, `Check unsaved edit: ${name}`);
+        } else {
+          assert.equal(injected, 1, `${lane}/${when} injected`);
+          const afterSt = origStat(full, { bigint: true });
+          assert.equal(afterSt.ino, init.ino);
+          assert.equal(afterSt.size, init.size);
+          assert.equal(afterSt.mtimeNs, init.mtimeNs);
+          assert.equal(disk, extText, `${lane}/${when} preserved EXT`);
+          assert.equal(docs[0]?.isDirty, true, `${lane}/${when} left dirty`);
+          assert.equal(step?.meta?.summary, `Check unsaved edit: ${name}`);
+          assert.equal(step?.meta?.change?.uncertain, true);
+        }
+      }
+    }
+    assert.equal(fsDuringSameRev, 0, "sameRevisionIdentity must perform zero filesystem calls");
+
+    // 2. One stale birthtimeNs on first BigInt statSync settles cleanly when path and bytes are stable.
+    docs.length = 0;
+    const birthFile = path.join(ws, "birth-refresh.ps1");
+    origWrite(birthFile, oldText);
+    openDoc(birthFile, oldText);
+    let birthStale = true;
+    fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ opts) => {
+      const st = origStat(p, opts);
+      if (birthStale && opts?.bigint && String(p).toLowerCase() === birthFile.toLowerCase()) {
+        birthStale = false;
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { birthtimeNs: st.birthtimeNs - 5_000_000_000n });
+      }
+      return st;
+    });
+    const c2 = Engine.newChat();
+    const panel2 = Object.assign(Object.create(SolderPanel.prototype), {
+      tools: top, chat: c2, pathLock: new PathLock(), previewRootsFor: () => [],
+      preview: { onFileChanged: async () => false }, isChatBusy: () => false,
+      post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
+    });
+    const host2 = panel2.host({ tools: top, id: c2.id, chat: c2, interactive: false });
+    const bArgs = { path: "birth-refresh.ps1", old_text: '"old"', new_text: '"new"' };
+    const bRes = await host2.runTool("edit_file", bArgs, { chat: c2, stamp: host2.approvalStamp("edit_file", bArgs), reason: null });
+    fs.statSync = origStat;
+    assert.ok(!bRes.failed && bRes.change, `birthRefresh settled: ${bRes.summary} | ${bRes.output}`);
+    assert.equal(origRead(birthFile, "utf8"), nextText);
+  } finally {
+    fs.statSync = origStat;
+    fs.realpathSync.native = origReal;
+    api.getConfiguration = origConfig;
+    vscodeStub.window = origWindow;
+    fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

@@ -556,8 +556,8 @@ class WorkspaceTools {
 
   /** Only an ordinary, already permitted parent edit may read bytes before waiting
    * on the lock. Cards, workers awaiting scope checks and dirty files stay strict.
-   * @param {string} name @param {any} args @param {boolean} [direct] @param {any} [edit] */
-  approvalStamp(name, args, direct = false, edit = this.editTarget(name, args)) {
+   * @param {string} name @param {any} args @param {boolean} [direct] @param {any} [edit] @param {any} [baseline] */
+  approvalStamp(name, args, direct = false, edit = this.editTarget(name, args), baseline = undefined) {
     if (name === "move_item") {
       try {
         const from = this.resolve(args.from).full;
@@ -575,7 +575,7 @@ class WorkspaceTools {
         if (file.inside && !file.builtin && file.full === paths[0]) {
           const st = fs.statSync(file.full, { bigint: true });
           if (st.isFile() && st.ino && st.size <= 5 * 1024 * 1024) {
-            const rev = editRevision(file, { initial: st, stage: "initial stamp" });
+            const rev = editRevision(file, { initial: st, stage: "initial stamp", baseline: baseline ? [baseline] : undefined });
             const currentStamp = rev.settled ? this.targetStamp(paths, name === "remove_item", true) : stamp;
             return { stamp: currentStamp, ...rev };
           }
@@ -592,10 +592,10 @@ class WorkspaceTools {
     return stamp;
   }
 
-  /** Compare two editRevision identities, reconciling transient Windows native-name fallback without weakening remap checks.
-   * @param {any} a @param {any} b @param {any} [file] */
-  sameRevision(a, b, file) {
-    return sameRevisionIdentity(a, b, file);
+  /** Pure comparison of two editRevision identities (no filesystem I/O).
+   * @param {any} a @param {any} b */
+  sameRevision(a, b) {
+    return sameRevisionIdentity(a, b);
   }
 
   /** @param {any} change */
@@ -4201,41 +4201,84 @@ function verifyPlainChain(full, rootKey, segments, dev, ino, birth) {
   return false;
 }
 
-/** Compare two revision identities. Identical strings pass in O(1); when a provider
- * transiently returns ENOENT/fallback on some native realpath calls only, reconcile
- * native/anchor-native by exact canonical destination path or anchor-plain by freshly
- * re-verifying the recorded non-link directory chain and nonzero file/root IDs.
- * @param {{identity: string}} a @param {{identity: string}} b
- * @param {{scopeCurrent?: () => boolean}} [file] */
-function sameRevisionIdentity(a, b, file) {
+/** Pure, side-effect-free comparison of two verifiedPathIdentity strings (no filesystem I/O).
+ * Identical strings pass in O(1); on Windows, also reconciles native <-> anchor-native
+ * (or two anchor-natives at different depths) when both prove the same canonical native path.
+ * @param {string} rawA @param {string} rawB */
+function samePathIdentity(rawA, rawB) {
+  if (rawA === rawB) return true;
+  if (process.platform !== "win32") return false;
+  try {
+    const pa = JSON.parse(rawA), pb = JSON.parse(rawB);
+    /** @param {any} p */
+    const canonical = (p) => p[0] === "native" ? p[1] : p[0] === "anchor-native" ? path.join(p[1], p[2]) : "";
+    const ca = canonical(pa), cb = canonical(pb);
+    if (!ca || !cb || ca.toLowerCase() !== cb.toLowerCase()) return false;
+    if (pa[0] === "anchor-native" && pb[0] === "anchor-native" && pa[1].toLowerCase() === pb[1].toLowerCase()) {
+      return JSON.stringify(pa[3]) === JSON.stringify(pb[3]) && JSON.stringify(pa[4]) === JSON.stringify(pb[4]);
+    }
+    return true;
+  } catch { return false; }
+}
+
+/** Before opening/reading the handle or file bytes, prove whether a newly native/anchor-native
+ * path identity matches any prior anchor-plain baseline revision. Runs ONLY on Windows when a
+ * baseline used anchor-plain and the current lookup recovered to native/anchor-native, keeping
+ * all post-sample identity comparisons strictly pure with zero extra calls on healthy paths.
+ * @param {{full:string, scopeCurrent?: () => boolean}} file
+ * @param {import("node:fs").BigIntStats} st @param {string} real
+ * @param {Array<{identity?: string} | undefined>} [baselines]
+ * @returns {string[] | undefined} */
+function provePlainMatches(file, st, real, baselines) {
+  if (process.platform !== "win32" || !baselines?.length || !st.ino) return undefined;
+  let curCanonical = "";
+  try {
+    const cur = JSON.parse(real);
+    curCanonical = cur[0] === "native" ? cur[1] : cur[0] === "anchor-native" ? path.join(cur[1], cur[2]) : "";
+  } catch { return undefined; }
+  if (!curCanonical) return undefined;
+  const dev = String(st.dev), ino = String(st.ino), birth = String(st.birthtimeNs);
+  /** @type {Set<string>} */
+  const seen = new Set();
+  /** @type {string[]} */
+  const matched = [];
+  for (const base of baselines) {
+    const id = base?.identity;
+    if (!id || seen.has(id) || !id.includes("anchor-plain")) continue;
+    seen.add(id);
+    try {
+      const [fullA, rawPathA, devA, inoA, birthA] = JSON.parse(id);
+      if (fullA !== file.full || devA !== dev || inoA !== ino || birthA !== birth || inoA === "0") continue;
+      const plain = JSON.parse(rawPathA);
+      if (plain[0] !== "anchor-plain") continue;
+      if (file.scopeCurrent && !file.scopeCurrent()) continue;
+      if (!verifyPlainChain(file.full, plain[1], plain[3], devA, inoA, birthA)) continue;
+      try {
+        const nativeRoot = fs.realpathSync.native(plain[1]);
+        if (nativeRoot && !within(curCanonical, nativeRoot)) continue;
+      } catch (error) {
+        if (!NATIVE_NAME_FALLBACK.has(errorCode(error))) continue;
+      }
+      matched.push(id);
+    } catch { /* ignore unparseable baseline */ }
+  }
+  return matched.length ? matched : undefined;
+}
+
+/** Pure, side-effect-free comparison of two editRevision identities (zero filesystem I/O).
+ * Identical strings pass in O(1); reconciles native <-> anchor-native by canonical path,
+ * and honors anchor-plain -> native/anchor-native proofs collected BEFORE the handle read.
+ * @param {{identity: string, matched?: string[]}} a @param {{identity: string, matched?: string[]}} b */
+function sameRevisionIdentity(a, b) {
   if (!a || !b) return false;
   if (a.identity === b.identity) return true;
+  if (b.matched?.includes(a.identity) || a.matched?.includes(b.identity)) return true;
   if (process.platform !== "win32") return false;
   try {
     const [fullA, rawPathA, devA, inoA, birthA] = JSON.parse(a.identity);
     const [fullB, rawPathB, devB, inoB, birthB] = JSON.parse(b.identity);
     if (fullA !== fullB || devA !== devB || inoA !== inoB || birthA !== birthB) return false;
-    const pa = JSON.parse(rawPathA), pb = JSON.parse(rawPathB);
-    /** @param {any} p */
-    const canonical = (p) => p[0] === "native" ? p[1] : p[0] === "anchor-native" ? path.join(p[1], p[2]) : "";
-    const ca = canonical(pa), cb = canonical(pb);
-    if (ca && cb) {
-      if (ca !== cb) return false;
-      if (pa[0] === "anchor-native" && pb[0] === "anchor-native" && pa[1] === pb[1]) {
-        return JSON.stringify(pa[3]) === JSON.stringify(pb[3]) && JSON.stringify(pa[4]) === JSON.stringify(pb[4]);
-      }
-      return true;
-    }
-    const plain = pa[0] === "anchor-plain" ? pa : pb[0] === "anchor-plain" ? pb : null;
-    const otherTarget = plain === pa ? cb : ca;
-    if (!plain || !otherTarget || inoA === "0") return false;
-    if (file?.scopeCurrent && !file.scopeCurrent()) return false;
-    if (!verifyPlainChain(fullA, plain[1], plain[3], devA, inoA, birthA)) return false;
-    try {
-      const nativeRoot = fs.realpathSync.native(plain[1]);
-      if (nativeRoot && !within(otherTarget, nativeRoot)) return false;
-    } catch { /* root may still deny native realpath */ }
-    return true;
+    return samePathIdentity(rawPathA, rawPathB);
   } catch { return false; }
 }
 
@@ -4326,11 +4369,12 @@ function destinationAnchor(full, anchorRoot) {
 
 /** Bind raw bytes to the file and verified destination. Verify the opened handle
  * against the path before and after applying and when confirming a timestamp change.
- * Always resolve the path identity BEFORE opening/reading the handle and taking the
- * ending path stat so no network lookup follows the final byte and metadata evidence.
+ * Always resolve the path identity (and any mixed anchor-plain baseline proof) BEFORE
+ * opening/reading the handle and taking the ending path stat so no network lookup
+ * follows the final byte and metadata evidence.
  * @param {{full:string, shown:string, anchorRoot?:string, scopeCurrent?: () => boolean}} file
- * @param {{initial?: import("node:fs").BigIntStats, raw?: Buffer, reopen?: boolean, stage?: string, strict?: boolean}} [options] */
-function editRevision(file, { initial, raw, reopen, stage = "", strict = false } = {}) {
+ * @param {{initial?: import("node:fs").BigIntStats, raw?: Buffer, reopen?: boolean, stage?: string, strict?: boolean, baseline?: Array<{identity?: string} | undefined>}} [options] */
+function editRevision(file, { initial, raw, reopen, stage = "", strict = false, baseline = undefined } = {}) {
   const fail = (/** @type {string} */ reason, /** @type {any} */ error = undefined) => {
     const text = reason + (error ? codeSuffix(error) : "");
     const detail = stage ? `${stage}: ${text}` : text;
@@ -4342,6 +4386,7 @@ function editRevision(file, { initial, raw, reopen, stage = "", strict = false }
     try { st = initial ?? fs.statSync(file.full, { bigint: true }); } catch (error) { fail("stat failed", error); }
     if (!st.isFile()) fail("not a regular file");
     let real = verifiedPathIdentity(file.full, st, file.anchorRoot || "", file.scopeCurrent);
+    let matched = provePlainMatches(file, st, real, baseline);
     let settled = false;
     if (reopen) {
       let fd;
@@ -4371,9 +4416,7 @@ function editRevision(file, { initial, raw, reopen, stage = "", strict = false }
         if (!timeOnly || strict || !st.ino) fail("metadata changed during read: " + diff.join("/"));
         // One-time SMB metadata cache refresh on read: verify path BEFORE confirming read + ending stat.
         const real2 = verifiedPathIdentity(file.full, end, file.anchorRoot || "", file.scopeCurrent);
-        const id1 = { identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]) };
-        const id2 = { identity: JSON.stringify([file.full, real2, String(end.dev), String(end.ino), String(end.birthtimeNs)]) };
-        if (!sameRevisionIdentity(id1, id2, file)) fail("file identity or path changed during read");
+        if (!samePathIdentity(real, real2)) fail("file identity or path changed during read");
         let raw2, end2;
         try { raw2 = fs.readFileSync(file.full); } catch (error) { fail("read failed", error); }
         try { end2 = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
@@ -4385,11 +4428,13 @@ function editRevision(file, { initial, raw, reopen, stage = "", strict = false }
         st = end2;
         real = real2;
         raw = raw2;
+        matched = undefined;
         settled = true;
       }
     }
     return { identified: !!st.ino, identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]),
-      time: String(st.mtimeNs) + "/" + st.ctimeNs, digest: hashBytes(/** @type {Buffer} */ (raw)), ...(settled ? { settled: true } : {}) };
+      time: String(st.mtimeNs) + "/" + st.ctimeNs, digest: hashBytes(/** @type {Buffer} */ (raw)),
+      ...(matched ? { matched } : {}), ...(settled ? { settled: true } : {}) };
   } catch (error) {
     if (error instanceof UnverifiedFile) throw error;
     if (error instanceof VerificationError) fail(error.reason);
@@ -4490,7 +4535,7 @@ function replaceClosedBytes(full, expected, next) {
 async function applyTextEdit(edit, file, document, revision, ctx, current) {
   const stop = (/** @type {string} */ detail = "") => new UnverifiedFile(RESULTS.unverified(file.shown, detail), detail);
   const matches = (/** @type {ReturnType<typeof editRevision>} */ a, /** @type {ReturnType<typeof editRevision>} */ b) =>
-    a.digest === b.digest && sameRevisionIdentity(a, b, file);
+    a.digest === b.digest && sameRevisionIdentity(a, b);
   const mismatchDetail = (/** @type {ReturnType<typeof editRevision>} */ expected, /** @type {ReturnType<typeof editRevision>} */ actual) =>
     expected.digest !== actual.digest ? "pre-apply: file contents changed" : "pre-apply: file identity or path changed";
   const confirm = async (/** @type {ReturnType<typeof editRevision>} */ sample) => {
@@ -4501,13 +4546,13 @@ async function applyTextEdit(edit, file, document, revision, ctx, current) {
     const version = document.version;
     await new Promise(resolve => setTimeout(resolve, 50));
     if (ctx.signal?.aborted) throw new UnverifiedFile(TEXTS.notRunStopped);
-    const again = editRevision(file, { reopen: true, stage: "confirm handle", strict: true });
+    const again = editRevision(file, { reopen: true, stage: "confirm handle", strict: true, baseline: [sample] });
     if (!matches(sample, again) || sample.time !== again.time) throw stop("pre-apply: file kept changing during confirmation");
     if (document.isClosed || document.version !== version || current() !== document) throw stop("pre-apply: editor changed during confirmation");
   };
   // Don't authorize a clean editor from repeated path reads alone. This
   // replaces the pre-apply read, with no extra wait on a stable file.
-  const before = editRevision(file, { reopen: true, stage: "pre-apply handle", strict: !!ctx.strict });
+  const before = editRevision(file, { reopen: true, stage: "pre-apply handle", strict: !!ctx.strict, baseline: [revision, ctx.revision] });
   if (revision && !matches(revision, before)) throw stop(mismatchDetail(revision, before));
   if (ctx.revision && !matches(ctx.revision, before)) throw stop(mismatchDetail(ctx.revision, before));
   if (revision && (revision.time !== before.time || ctx.revision && ctx.revision.time !== before.time)) {
@@ -4516,7 +4561,7 @@ async function applyTextEdit(edit, file, document, revision, ctx, current) {
   }
   if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
   try {
-    const after = editRevision(file, { reopen: true, stage: "post-apply handle", strict: !!ctx.strict });
+    const after = editRevision(file, { reopen: true, stage: "post-apply handle", strict: !!ctx.strict, baseline: [before] });
     if (!matches(before, after)) throw stop();
     if (after.time !== before.time) await confirm(after);
     if (document.isClosed || current() !== document || ctx.signal?.aborted) throw stop();

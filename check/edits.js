@@ -457,10 +457,10 @@ async function main() {
         && /initial stamp: native path check failed \(EIO\)/.test(eioRes.output)
         && !eioRes.output.includes(ws), `${eioRes.summary} | ${eioRes.output}`);
       // Late same-size external writer (preserving mtime) during post-apply native lookup MUST be caught before save
-      // across normal, replacement, leaf-fallback (EACCES and ENOENT), and Undo in both Tool and Assist lanes.
+      // across normal, replacement, leaf-fallback (EACCES and ENOENT), mixed anchor-plain recovery, and Undo in both Tool and Assist lanes.
       const fixedTime = new Date(1750840200000);
       for (const lane of ["tool", "assist"]) {
-        for (const mode of ["late", "replace", "fallback-late", "fallback-enoent"]) {
+        for (const mode of ["late", "replace", "fallback-late", "fallback-enoent", "recover-clean", "recover-reconcile"]) {
           const name = `writer-${lane}-${mode}.ps1`;
           const full = path.join(ws, name);
           fs.writeFileSync(full, 'Write-Output "old"\r\n');
@@ -468,7 +468,26 @@ async function main() {
           const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(full));
           let injected = false;
           fs.realpathSync.native = (p) => {
-            if (String(p).toLowerCase() === full.toLowerCase()) {
+            const low = String(p).toLowerCase();
+            if (mode === "recover-clean" || mode === "recover-reconcile") {
+              if (low === full.toLowerCase()) {
+                if (doc.isDirty) return origReal(p);
+                throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+              }
+              if (low === ws.toLowerCase()) {
+                if (doc.isDirty && (new Error().stack || "").includes("provePlainMatches")) {
+                  if (mode === "recover-reconcile" && !injected) {
+                    injected = true;
+                    fs.writeFileSync(full, 'Write-Output "EXT"\r\n');
+                    fs.utimesSync(full, fixedTime, fixedTime);
+                  }
+                  return origReal(p);
+                }
+                throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+              }
+              return origReal(p);
+            }
+            if (low === full.toLowerCase()) {
               if (!injected && doc.isDirty) {
                 injected = true;
                 if (mode === "replace") fs.renameSync(full, full + ".prev");
@@ -495,6 +514,12 @@ async function main() {
           fs.realpathSync.native = origReal;
           const step = c.messages.find((m) => m.role === "tool");
           const disk = fs.readFileSync(full, "utf8");
+          if (mode === "recover-clean") {
+            check(`N (${lane} ${mode}): real VS Code saves cleanly when anchor-plain recovers to native`,
+              !doc.isDirty && disk === 'Write-Output "new"\r\n' && !step?.meta?.failed,
+              JSON.stringify({ dirty: doc.isDirty, disk, summary: step?.meta?.summary }));
+            continue;
+          }
           const ok = injected && doc.isDirty && disk === 'Write-Output "EXT"\r\n'
             && doc.getText() === 'Write-Output "new"\r\n'
             && step?.meta?.summary === `Check unsaved edit: ${name}` && !!step?.meta?.change?.uncertain;
