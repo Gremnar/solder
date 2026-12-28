@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.7 (2026-12-28)
+
+- **Edits on Windows shared folders.** If Windows can't report the full path of an existing file, edits and **Undo** can still proceed when Solder can verify the file, its contents and its folder. If verification fails, the step gives a more specific reason.
+- **Faster reads and listings.** Solder skips repeated checks when reading small files together or listing a folder. **Stop** stays responsive while checks are pending, and Solder rechecks the selected folder before returning results.
+
 ## 0.12.6 (2026-12-27)
 
 The updated guide follows a CSV export bug in Ledger from a read-only question through steering the chat, approving a test command and reviewing the fix. The guide includes 15 current screenshots, with new views of command approval and memory settings.
