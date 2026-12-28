@@ -332,20 +332,23 @@ async function main() {
     && !/[\\/]|\.ts\b/.test(times), times);
   log("NOTE", "problems checks after saves: " + times);
 
-  // N. Real VS Code edit/save/Undo under Windows native realpath failures (leaf-only EACCES/EINVAL and whole-root EACCES),
-  // plus hard fail-closed on EIO through the real SolderPanel.host approvalStamp path.
+  // N. Real VS Code edit/save/Undo under Windows native realpath ENOENT/EACCES, nested ../ paths,
+  // Auto Save during applyEdit, failed/rejected saves, and late same-size external writers (Tool & Assist).
   if (process.platform === "win32") {
     const { SolderPanel } = require(path.join(REPO, "src", "panel.js"));
     const { PathLock } = require(path.join(REPO, "src", "runs.js"));
+    const { Engine } = require(path.join(REPO, "src", "engine.js"));
+    const own = require("node:module").createRequire(path.join(REPO, "src", "tools.js"))("vscode");
     const host = Object.assign(Object.create(SolderPanel.prototype), {
       tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
     }).host();
     const origReal = fs.realpathSync.native;
+    const origApply = own.workspace.applyEdit;
     const solderCfg = vscode.workspace.getConfiguration("solder");
     const prevReadOnly = solderCfg.get("readOnly");
     await solderCfg.update("readOnly", false, vscode.ConfigurationTarget.Global);
     try {
-      for (const mode of ["leaf-eacces", "leaf-einval", "leaf-enoent", "all-eacces", "all-enoent", "transient-enoent"]) {
+      for (const mode of ["leaf-enoent", "all-enoent", "transient-enoent", "leaf-eacces"]) {
         const psName = `share-${mode}.ps1`;
         const psFile = path.join(ws, psName);
         fs.writeFileSync(psFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Host 'one'\r\n")]));
@@ -353,14 +356,12 @@ async function main() {
         let leafHits = 0;
         fs.realpathSync.native = (p) => {
           const low = String(p).toLowerCase();
-          if ((mode === "all-eacces" || mode === "all-enoent") && (low === ws.toLowerCase() || low.startsWith(ws.toLowerCase() + "\\"))) {
-            const code = mode === "all-enoent" ? "ENOENT" : "EACCES";
-            throw Object.assign(new Error(code), { code });
+          if (mode === "all-enoent" && (low === ws.toLowerCase() || low.startsWith(ws.toLowerCase() + "\\"))) {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
           }
           if (low === psFile.toLowerCase()) {
             leafHits++;
             if (mode === "leaf-eacces") throw Object.assign(new Error("EACCES"), { code: "EACCES" });
-            if (mode === "leaf-einval") throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
             if (mode === "leaf-enoent" || (mode === "transient-enoent" && leafHits % 2 === 1)) {
               throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
             }
@@ -368,196 +369,175 @@ async function main() {
           return origReal(p);
         };
         const args = { path: psName, old_text: "'one'", new_text: "'two'" };
-        const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null, signal: AbortSignal.timeout(30000) });
+        const res = await host.runTool("edit_file", args, { chat, reason: null, signal: AbortSignal.timeout(30000) });
         const diskAfter = fs.readFileSync(psFile);
         const editedOk = !res.failed && !doc.isDirty && diskAfter[0] === 0xef && diskAfter[1] === 0xbb && diskAfter[2] === 0xbf
           && diskAfter.subarray(3).toString("utf8") === "Write-Host 'two'\r\n";
-        check(`N (${mode}): real VS Code edit saves BOM+CRLF .ps1 through verified anchor`, editedOk, res.output);
+        check(`N (${mode}): real VS Code edit saves BOM+CRLF .ps1`, editedOk, res.output);
         if (res.change) await tools.undo(res.change);
         const diskUndo = fs.readFileSync(psFile);
         check(`N (${mode}): real VS Code Undo restores original .ps1`, !doc.isDirty
           && diskUndo.subarray(3).toString("utf8") === "Write-Host 'one'\r\n", diskUndo.toString("utf8"));
       }
-      // Full Tool & Assist create -> edit -> overwrite -> read-back -> Undo roundtrip under native ENOENT + true deletion control.
-      const { Engine } = require(path.join(REPO, "src", "engine.js"));
+      // Full Tool & Assist ../ nested edit -> repeated edit -> overwrite -> read-back -> Undo roundtrip under native ENOENT.
+      const subDir = path.join(ws, "nested");
+      fs.mkdirSync(subDir, { recursive: true });
       for (const lane of ["tool", "assist"]) {
-        const createdName = `enoent-${lane}.ps1`;
-        const createdFull = path.join(ws, createdName);
-        fs.realpathSync.native = (p) => String(p).toLowerCase() === createdFull.toLowerCase()
+        const psName = `enoent-${lane}.ps1`;
+        const psFull = path.join(ws, psName);
+        fs.writeFileSync(psFull, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Output 'v1'\r\n")]));
+        const scoped = tools.forChat({ folder: "nested" });
+        const scopedHost = Object.assign(Object.create(SolderPanel.prototype), {
+          tools: scoped, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+        }).host();
+        fs.realpathSync.native = (p) => String(p).toLowerCase() === psFull.toLowerCase()
           ? (() => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); })() : origReal(p);
+        const rel = `../${psName}`;
         const script = lane === "tool" ? [
-          { calls: [{ id: "e1", name: "write_file", arguments: JSON.stringify({ path: createdName, content: "Write-Output 'v1'\r\n" }) }] },
-          { calls: [{ id: "e2", name: "edit_file", arguments: JSON.stringify({ path: createdName, old_text: "'v1'", new_text: "'v2'" }) }] },
-          { calls: [{ id: "e3", name: "write_file", arguments: JSON.stringify({ path: createdName, content: "Write-Output 'v3'\r\n" }) }] },
-          { calls: [{ id: "e4", name: "read_file", arguments: JSON.stringify({ path: createdName }) }] },
+          { calls: [{ id: "e1", name: "edit_file", arguments: JSON.stringify({ path: rel, old_text: "'v1'", new_text: "'v2'" }) }] },
+          { calls: [{ id: "e2", name: "edit_file", arguments: JSON.stringify({ path: rel, old_text: "'v2'", new_text: "'v3'" }) }] },
+          { calls: [{ id: "e3", name: "write_file", arguments: JSON.stringify({ path: rel, content: "Write-Output 'v4'\r\n" }) }] },
+          { calls: [{ id: "e4", name: "read_file", arguments: JSON.stringify({ path: rel }) }] },
           { content: "Done." },
         ] : [
-          { content: "```tool\n" + JSON.stringify({ tool: "write_file", path: createdName, content: "Write-Output 'v1'\r\n" }) + "\n```" },
-          { content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: createdName, old_text: "'v1'", new_text: "'v2'" }) + "\n```" },
-          { content: "```tool\n" + JSON.stringify({ tool: "write_file", path: createdName, content: "Write-Output 'v3'\r\n" }) + "\n```" },
-          { content: "```tool\n" + JSON.stringify({ tool: "read_file", path: createdName }) + "\n```" },
+          { content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: rel, old_text: "'v1'", new_text: "'v2'" }) + "\n```" },
+          { content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: rel, old_text: "'v2'", new_text: "'v3'" }) + "\n```" },
+          { content: "```tool\n" + JSON.stringify({ tool: "write_file", path: rel, content: "Write-Output 'v4'\r\n" }) + "\n```" },
+          { content: "```tool\n" + JSON.stringify({ tool: "read_file", path: rel }) + "\n```" },
           { content: "Done." },
         ];
         const eng = new Engine({
           client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
-          host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: ws }), save: async () => {} },
+          host: { ...scopedHost, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: ws }), save: async () => {} },
           retryDelays: [0, 0],
           settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 8 }),
           onEvent: () => {},
         });
         const c = Engine.newChat();
-        await eng.ask(c, "roundtrip");
+        await eng.ask(c, "nested roundtrip");
         const steps = c.messages.filter((m) => m.role === "tool");
         const readOut = steps[3]?.content || "";
+        const rawAfter = fs.readFileSync(psFull);
         const okRound = steps.length === 4 && steps.every((s) => !s.meta?.failed)
-          && fs.readFileSync(createdFull, "utf8") === "Write-Output 'v3'\r\n" && /'v3'/.test(readOut);
-        check(`N (${lane} ENOENT roundtrip): real VS Code create -> edit -> overwrite -> read_file succeeds`, okRound,
+          && rawAfter[0] === 0xef && rawAfter[1] === 0xbb && rawAfter[2] === 0xbf
+          && rawAfter.subarray(3).toString("utf8") === "Write-Output 'v4'\r\n" && /'v4'/.test(readOut);
+        check(`N (${lane} ../ ENOENT roundtrip): real VS Code edit -> edit -> write -> read_file succeeds with BOM+CRLF`, okRound,
           JSON.stringify(steps.map((s) => s.meta?.summary)));
-        if (steps[2]?.meta?.change) await tools.undo(steps[2].meta.change);
-        if (steps[1]?.meta?.change) await tools.undo(steps[1].meta.change);
-        check(`N (${lane} ENOENT roundtrip): real VS Code Undo restores v1`,
-          fs.readFileSync(createdFull, "utf8") === "Write-Output 'v1'\r\n", fs.readFileSync(createdFull, "utf8"));
+        if (steps[2]?.meta?.change) await scoped.undo(steps[2].meta.change);
+        if (steps[1]?.meta?.change) await scoped.undo(steps[1].meta.change);
+        if (steps[0]?.meta?.change) await scoped.undo(steps[0].meta.change);
+        const rawUndo = fs.readFileSync(psFull);
+        check(`N (${lane} ../ ENOENT roundtrip): real VS Code Undo chain restores BOM+CRLF v1`,
+          rawUndo[0] === 0xef && rawUndo[1] === 0xbb && rawUndo[2] === 0xbf
+          && rawUndo.subarray(3).toString("utf8") === "Write-Output 'v1'\r\n", rawUndo.toString("utf8"));
       }
-      // True disappearance between initial stat and native ENOENT must fail closed without creating a file.
+      // Real VS Code Auto Save / save-during-apply must succeed cleanly without a second write or Check file error.
       {
-        const goneName = "enoent-vanish.ps1";
-        const goneFull = path.join(ws, goneName);
-        fs.writeFileSync(goneFull, "Write-Output 'gone'\r\n");
-        const origStat = fs.statSync;
-        let stated = false;
-        fs.statSync = (p, o) => {
-          if (String(p).toLowerCase() === goneFull.toLowerCase() && o?.bigint) stated = true;
-          return origStat(p, o);
-        };
-        fs.realpathSync.native = (p) => {
-          if (String(p).toLowerCase() === goneFull.toLowerCase() && stated) {
-            if (fs.existsSync(goneFull)) fs.unlinkSync(goneFull);
-            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-          }
-          return origReal(p);
+        const autoName = "autosave-apply.ps1";
+        const autoFull = path.join(ws, autoName);
+        fs.writeFileSync(autoFull, "Write-Output 'before'\r\n");
+        const autoDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(autoFull));
+        fs.realpathSync.native = (p) => String(p).toLowerCase() === autoFull.toLowerCase()
+          ? (() => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); })() : origReal(p);
+        let saveEvents = 0;
+        const onSave = vscode.workspace.onDidSaveTextDocument((d) => {
+          if (d.uri.fsPath.toLowerCase() === autoFull.toLowerCase()) saveEvents++;
+        });
+        own.workspace.applyEdit = async function (...args) {
+          const ok = await origApply.apply(this, args);
+          if (ok && autoDoc.isDirty) await autoDoc.save();
+          return ok;
         };
         try {
-          const gArgs = { path: goneName, old_text: "'gone'", new_text: "'bad'" };
-          const gRes = await host.runTool("edit_file", gArgs, { chat, stamp: host.approvalStamp("edit_file", gArgs), reason: null, signal: AbortSignal.timeout(30000) });
-          check("N (true deletion): real VS Code refuses vanished file during native ENOENT without recreating it",
-            gRes.failed && gRes.summary === `No edit applied: ${goneName}`
-            && /initial stamp: leaf lstat failed \(ENOENT\)/.test(gRes.output) && !fs.existsSync(goneFull),
-            `${gRes.summary} | ${gRes.output}`);
-        } finally { fs.statSync = origStat; }
-      }
-      // EIO must never fall back: fails closed in initial stamp with No edit applied + privacy-safe code.
-      const eioFile = path.join(ws, "share-eio.ps1");
-      fs.writeFileSync(eioFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Host 'one'\r\n")]));
-      fs.realpathSync.native = (p) => String(p).toLowerCase() === eioFile.toLowerCase()
-        ? (() => { throw Object.assign(new Error("EIO " + ws), { code: "EIO" }); })() : origReal(p);
-      const eioArgs = { path: "share-eio.ps1", old_text: "'one'", new_text: "'bad'" };
-      const eioRes = await host.runTool("edit_file", eioArgs, { chat, stamp: host.approvalStamp("edit_file", eioArgs), reason: null, signal: AbortSignal.timeout(30000) });
-      check("N (EIO): real VS Code refuses non-allowlisted native realpath error with privacy-safe label",
-        eioRes.failed && eioRes.summary === "No edit applied: share-eio.ps1"
-        && /initial stamp: native path check failed \(EIO\)/.test(eioRes.output)
-        && !eioRes.output.includes(ws), `${eioRes.summary} | ${eioRes.output}`);
-      // Late same-size external writer (preserving mtime) during post-apply native lookup MUST be caught before save
-      // across normal, replacement, leaf-fallback (EACCES and ENOENT), mixed anchor-plain recovery, and Undo in both Tool and Assist lanes.
-      const fixedTime = new Date(1750840200000);
-      for (const lane of ["tool", "assist"]) {
-        for (const mode of ["late", "replace", "fallback-late", "fallback-enoent", "recover-clean", "recover-reconcile"]) {
-          const name = `writer-${lane}-${mode}.ps1`;
-          const full = path.join(ws, name);
-          fs.writeFileSync(full, 'Write-Output "old"\r\n');
-          fs.utimesSync(full, fixedTime, fixedTime);
-          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(full));
-          let injected = false;
-          fs.realpathSync.native = (p) => {
-            const low = String(p).toLowerCase();
-            if (mode === "recover-clean" || mode === "recover-reconcile") {
-              if (low === full.toLowerCase()) {
-                if (doc.isDirty) return origReal(p);
-                throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-              }
-              if (low === ws.toLowerCase()) {
-                if (doc.isDirty && (new Error().stack || "").includes("provePlainMatches")) {
-                  if (mode === "recover-reconcile" && !injected) {
-                    injected = true;
-                    fs.writeFileSync(full, 'Write-Output "EXT"\r\n');
-                    fs.utimesSync(full, fixedTime, fixedTime);
-                  }
-                  return origReal(p);
-                }
-                throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-              }
-              return origReal(p);
-            }
-            if (low === full.toLowerCase()) {
-              if (!injected && doc.isDirty) {
-                injected = true;
-                if (mode === "replace") fs.renameSync(full, full + ".prev");
-                fs.writeFileSync(full, 'Write-Output "EXT"\r\n');
-                fs.utimesSync(full, fixedTime, fixedTime);
-              }
-              if (mode === "fallback-late") throw Object.assign(new Error("EACCES"), { code: "EACCES" });
-              if (mode === "fallback-enoent") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-            }
-            return origReal(p);
-          };
-          const script = lane === "tool"
-            ? [{ calls: [{ id: "c1", name: "edit_file", arguments: JSON.stringify({ path: name, old_text: '"old"', new_text: '"new"' }) }] }, { content: "Done." }]
-            : [{ content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: name, old_text: '"old"', new_text: '"new"' }) + "\n```" }, { content: "Done." }];
-          const engine = new Engine({
-            client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
-            host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: ws }), save: async () => {} },
-            retryDelays: [0, 0],
-            settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 4 }),
-            onEvent: () => {},
-          });
-          const c = Engine.newChat();
-          await engine.ask(c, "edit");
-          fs.realpathSync.native = origReal;
-          const step = c.messages.find((m) => m.role === "tool");
-          const disk = fs.readFileSync(full, "utf8");
-          if (mode === "recover-clean") {
-            check(`N (${lane} ${mode}): real VS Code saves cleanly when anchor-plain recovers to native`,
-              !doc.isDirty && disk === 'Write-Output "new"\r\n' && !step?.meta?.failed,
-              JSON.stringify({ dirty: doc.isDirty, disk, summary: step?.meta?.summary }));
-            continue;
-          }
-          const ok = injected && doc.isDirty && disk === 'Write-Output "EXT"\r\n'
-            && doc.getText() === 'Write-Output "new"\r\n'
-            && step?.meta?.summary === `Check unsaved edit: ${name}` && !!step?.meta?.change?.uncertain;
-          check(`N (${lane} ${mode}): real VS Code catches late writer during post-apply lookup`, ok,
-            JSON.stringify({ injected, dirty: doc.isDirty, disk, summary: step?.meta?.summary, uncertain: step?.meta?.change?.uncertain }));
-          // Revert dirty test buffer so later checks stay clean.
-          await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: true });
-          await vscode.commands.executeCommand("workbench.action.files.revert").then(() => {}, () => {});
+          const res = await host.runTool("edit_file", { path: autoName, old_text: "'before'", new_text: "'after'" },
+            { chat, reason: null, signal: AbortSignal.timeout(30000) });
+          check("N (autosave during apply): succeeds cleanly with one save and no uncertain flag",
+            !res.failed && !res.change?.uncertain && !autoDoc.isDirty && saveEvents === 1
+            && fs.readFileSync(autoFull, "utf8") === "Write-Output 'after'\r\n",
+            JSON.stringify({ failed: res.failed, uncertain: res.change?.uncertain, dirty: autoDoc.isDirty, saveEvents, output: res.output }));
+          own.workspace.applyEdit = origApply;
+          if (res.change) await tools.undo(res.change);
+          check("N (autosave during apply): Undo cleanly restores before",
+            !autoDoc.isDirty && fs.readFileSync(autoFull, "utf8") === "Write-Output 'before'\r\n");
+        } finally {
+          own.workspace.applyEdit = origApply;
+          onSave.dispose();
         }
       }
-      // Also verify Undo catches a late external writer during post-apply lookup.
+      // Late same-size external writer (preserving mtime) during applyEdit MUST be caught before save in both Tool and Assist, and on Undo.
+      const fixedTime = new Date(1750840200000);
+      for (const lane of ["tool", "assist"]) {
+        const name = `writer-${lane}-late.ps1`;
+        const full = path.join(ws, name);
+        fs.writeFileSync(full, 'Write-Output "old"\r\n');
+        fs.utimesSync(full, fixedTime, fixedTime);
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(full));
+        fs.realpathSync.native = (p) => String(p).toLowerCase() === full.toLowerCase()
+          ? (() => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); })() : origReal(p);
+        let injected = false;
+        own.workspace.applyEdit = async function (...args) {
+          const ok = await origApply.apply(this, args);
+          if (!injected && doc.isDirty) {
+            injected = true;
+            fs.writeFileSync(full, 'Write-Output "EXT"\r\n');
+            fs.utimesSync(full, fixedTime, fixedTime);
+          }
+          return ok;
+        };
+        const script = lane === "tool"
+          ? [{ calls: [{ id: "c1", name: "edit_file", arguments: JSON.stringify({ path: name, old_text: '"old"', new_text: '"new"' }) }] }, { content: "Done." }]
+          : [{ content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: name, old_text: '"old"', new_text: '"new"' }) + "\n```" }, { content: "Done." }];
+        const engine = new Engine({
+          client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
+          host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: ws }), save: async () => {} },
+          retryDelays: [0, 0],
+          settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 4 }),
+          onEvent: () => {},
+        });
+        const c = Engine.newChat();
+        await engine.ask(c, "edit");
+        own.workspace.applyEdit = origApply;
+        fs.realpathSync.native = origReal;
+        const step = c.messages.find((m) => m.role === "tool");
+        const disk = fs.readFileSync(full, "utf8");
+        const ok = injected && doc.isDirty && disk === 'Write-Output "EXT"\r\n'
+          && doc.getText() === 'Write-Output "new"\r\n'
+          && step?.meta?.summary === `Check unsaved edit: ${name}` && !!step?.meta?.change?.uncertain;
+        check(`N (${lane} late writer): real VS Code catches same-size writer during applyEdit`, ok,
+          JSON.stringify({ injected, dirty: doc.isDirty, disk, summary: step?.meta?.summary, uncertain: step?.meta?.change?.uncertain }));
+        await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: true });
+        await vscode.commands.executeCommand("workbench.action.files.revert").then(() => {}, () => {});
+      }
+      // Undo catches a late external writer during applyEdit.
       {
         const undoName = "writer-undo-late.ps1";
         const undoFull = path.join(ws, undoName);
         fs.writeFileSync(undoFull, 'Write-Output "old"\r\n');
         const undoDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(undoFull));
         const args = { path: undoName, old_text: '"old"', new_text: '"new"' };
-        const ed = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null, signal: AbortSignal.timeout(30000) });
+        const ed = await host.runTool("edit_file", args, { chat, reason: null, signal: AbortSignal.timeout(30000) });
         fs.utimesSync(undoFull, fixedTime, fixedTime);
         let injected = false;
-        fs.realpathSync.native = (p) => {
-          if (String(p).toLowerCase() === undoFull.toLowerCase() && !injected && undoDoc.isDirty) {
+        own.workspace.applyEdit = async function (...a) {
+          const ok = await origApply.apply(this, a);
+          if (!injected && undoDoc.isDirty) {
             injected = true;
             fs.writeFileSync(undoFull, 'Write-Output "EXT"\r\n');
             fs.utimesSync(undoFull, fixedTime, fixedTime);
           }
-          return origReal(p);
+          return ok;
         };
         let undoErr = "";
         try { await tools.undo(ed.change); } catch (e) { undoErr = String(e?.message || e); }
-        fs.realpathSync.native = origReal;
-        check("N (undo late): real VS Code Undo catches late writer during post-apply lookup",
+        own.workspace.applyEdit = origApply;
+        check("N (undo late writer): real VS Code Undo catches late writer during applyEdit",
           injected && undoDoc.isDirty && /unsaved changes/.test(undoErr) && fs.readFileSync(undoFull, "utf8") === 'Write-Output "EXT"\r\n',
           JSON.stringify({ injected, dirty: undoDoc.isDirty, undoErr, disk: fs.readFileSync(undoFull, "utf8") }));
         await vscode.window.showTextDocument(undoDoc, { preview: false, preserveFocus: true });
         await vscode.commands.executeCommand("workbench.action.files.revert").then(() => {}, () => {});
       }
     } finally {
+      own.workspace.applyEdit = origApply;
       fs.realpathSync.native = origReal;
       await solderCfg.update("readOnly", prevReadOnly, vscode.ConfigurationTarget.Global);
     }

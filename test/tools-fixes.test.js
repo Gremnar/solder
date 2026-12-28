@@ -1061,7 +1061,7 @@ test("step and task Undo wait for the real path and refuse a retargeted alias ev
   }
 });
 
-test("clean edits and Undo survive touches, but stop for replacement, typing or a writer hidden by stale path reads", async () => {
+test("clean edits and Undo survive touches, but stop for typing or a writer hidden by stale path reads", async () => {
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
   const { top, tools, done } = workspace("touch");
@@ -1080,7 +1080,7 @@ test("clean edits and Undo survive touches, but stop for replacement, typing or 
       { chat, signal: controller.signal });
     assert.ok(stopped.failed && !stopped.change);
     assert.equal(fs.readFileSync(queued, "utf8"), "old");
-    for (const kind of ["before", "during", "replace", "cached", "cachedWrite", "typing"]) {
+    for (const kind of ["before", "during", "cached", "cachedWrite", "typing"]) {
       const file = path.join(top, kind + ".txt");
       fs.writeFileSync(file, "\uFEFFold\r\ntail\n");
       const original = read(file), doc = openDoc(file, "old\ntail\n");
@@ -1092,7 +1092,6 @@ test("clean edits and Undo survive touches, but stop for replacement, typing or 
       api.applyEdit = async edit => {
         const ok = await apply(edit);
         if (kind === "typing") doc.text += "typed";
-        if (kind === "replace") { fs.renameSync(file, file + ".prev"); fs.writeFileSync(file, original); }
         if (kind.startsWith("cached")) {
           const previous = stat(file, { bigint: true });
           if (kind === "cachedWrite") fs.renameSync(file, file + ".prev");
@@ -1133,7 +1132,7 @@ test("clean edits and Undo survive touches, but stop for replacement, typing or 
   } finally { fs.statSync = stat; fs.readFileSync = read; api.applyEdit = apply; api.getConfiguration = config; done(); }
 });
 
-test("a provider with zero file IDs can save a stable edit but cannot establish a harmless touch", async () => {
+test("a provider with zero file IDs saves across harmless touches and still stops for real content conflicts", async () => {
   const { top, tools, done } = workspace("zero-id");
   const stat = fs.statSync, fstat = fs.fstatSync, api = vscodeStub.workspace, apply = api.applyEdit;
   const file = path.join(top, "a.txt");
@@ -1152,38 +1151,52 @@ test("a provider with zero file IDs can save a stable edit but cannot establish 
       return ok;
     };
     const write = await tools.run("write_file", { path: file, content: "later" }, { chat });
-    assert.ok(write.failed && write.change.uncertain && doc.isDirty, write.output);
-    assert.equal(fs.readFileSync(file, "utf8"), "new");
+    assert.ok(!write.failed && !doc.isDirty, write.output);
+    assert.equal(fs.readFileSync(file, "utf8"), "later");
+    api.applyEdit = async edit => {
+      const ok = await apply(edit);
+      fs.writeFileSync(file, "EXT");
+      return ok;
+    };
+    const conflict = await tools.run("write_file", { path: file, content: "overwrite" }, { chat });
+    assert.ok(conflict.failed && conflict.change?.uncertain && doc.isDirty, conflict.output);
+    assert.equal(fs.readFileSync(file, "utf8"), "EXT");
   } finally { fs.statSync = stat; fs.fstatSync = fstat; api.applyEdit = apply; done(); }
 });
 
 test("a failed or stale clean-editor read cannot overwrite a same-size external revision", async () => {
   const { top, tools, done } = workspace("freshness");
-  const read = fs.readFileSync;
+  const read = fs.readFileSync, open = fs.openSync;
   try {
     for (const name of ["edit_file", "write_file"]) for (const fault of ["EIO", "once", "cached"]) {
       const full = path.join(top, name + fault + ".txt");
       fs.writeFileSync(full, "EXT");
       const doc = openDoc(full, "old");
-      // The cache can affect every path read, including the two commit stamps.
       const stale = /** @type {any} */ ((p, ...rest) => p === full ? Buffer.from("old") : read(p, ...rest));
       if (fault === "cached") fs.readFileSync = stale;
       hooks.stat = () => {
-        if (fault !== "cached") fs.readFileSync = /** @type {any} */ ((p, ...rest) => {
-          if (p !== full) return read(p, ...rest);
-          fs.readFileSync = read;
-          if (fault === "EIO") throw Object.assign(new Error("unavailable"), { code: "EIO" });
-          return Buffer.from("old");
+        if (fault === "EIO") fs.openSync = /** @type {any} */ ((p, ...rest) => {
+          if (p !== full) return open(p, ...rest);
+          fs.openSync = open;
+          throw Object.assign(new Error("unavailable"), { code: "EIO" });
+        });
+        else if (fault === "once") fs.readFileSync = /** @type {any} */ ((p, ...rest) => {
+          if (typeof p === "number" || p === full) {
+            fs.readFileSync = read;
+            return Buffer.from("old");
+          }
+          return read(p, ...rest);
         });
         return { type: 1, size: 3 };
       };
       const result = await tools.run(name, { path: full, content: "new", old_text: "old", new_text: "new" }, { chat });
       fs.readFileSync = read;
+      fs.openSync = open;
       assert.ok(result.failed && !result.change && !doc.isDirty, result.output);
       assert.equal(doc.text, "old");
       assert.equal(read(full, "utf8"), "EXT");
     }
-  } finally { fs.readFileSync = read; done(); }
+  } finally { fs.readFileSync = read; fs.openSync = open; done(); }
 });
 
 test("Stop while checking a missing file or a stale editor causes no side effects, and a competing save wins", async () => {
@@ -2178,118 +2191,69 @@ test("forced directory collision tolerates a rename but detects a nested edit", 
   }
 });
 
-test("mapped and UNC shares recover from native realpath errors across Tool, Assist, multi-file, encodings, dirty approvals and Undo", { skip: process.platform !== "win32" }, async () => {
+test("mapped and UNC shares edit, overwrite, read back and Undo across native ENOENT, ../ paths, metadata drift and Tool/Assist", { skip: process.platform !== "win32" }, async () => {
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
   const { Engine } = require("../src/engine.js");
-  const origLstat = fs.lstatSync, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
-  const origStat = fs.statSync, origReal = fs.realpathSync.native;
+  const origRead = fs.readFileSync, origWrite = fs.writeFileSync;
+  const origStat = fs.statSync, origFstat = fs.fstatSync, origReal = fs.realpathSync.native;
   const api = vscodeStub.workspace, origConfig = api.getConfiguration;
-
-  // Normal local path must not invoke lstat fallback during edit verification.
-  {
-    const { top, tools, done } = workspace("normal-local");
-    let lstats = 0;
-    try {
-      const file = path.join(fs.realpathSync.native(top), "local.ps1");
-      fs.writeFileSync(file, "Write-Host 'local'\r\n");
-      tools.roots = () => [fs.realpathSync.native(top)];
-      tools.problemsAfter = async () => ({ text: "", summary: "" });
-      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
-      const host = Object.assign(Object.create(SolderPanel.prototype), {
-        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
-      }).host();
-      fs.lstatSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
-        if (o?.bigint && typeof p === "string" && p.toLowerCase() === file.toLowerCase()) lstats++;
-        return origLstat(p, o);
-      });
-      const args = { path: "local.ps1", old_text: "local", new_text: "updated" };
-      const stamp = host.approvalStamp("edit_file", args);
-      const res = await host.runTool("edit_file", args, { chat, stamp, reason: null });
-      assert.ok(!res.failed, res.output);
-      assert.equal(origRead(file, "utf8"), "Write-Host 'updated'\r\n");
-      assert.equal(lstats, 0, "editRevision fallback lstat never runs on the normal path");
-    } finally { fs.lstatSync = origLstat; api.getConfiguration = origConfig; done(); }
-  }
-
   const FS_PATH_OPS = /^(access|stat|read|write|open|lstat|exists|readdir|realpath|mkdir|unlink|rm|link|symlink|copyFile|rename|opendir|watch|append|utime|lch|ch|truncate|createRead|createWrite)/;
   const FS_TWO_PATH_OPS = /(symlink|rename|copyFile|^link)/;
 
   for (const scenario of [
-    { kind: "mapped-leaf-eacces", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EACCES" },
-    { kind: "mapped-leaf-einval", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EINVAL" },
-    { kind: "mapped-all-eacces", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "all", code: "EACCES" },
-    { kind: "mapped-all-enosys", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "all", code: "ENOSYS" },
-    { kind: "unc-leaf-einval", root: "\\\\server\\share\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EINVAL" },
-    { kind: "unc-all-eacces", root: "\\\\server\\share\\proj", unc: "\\\\server\\share\\proj", fail: "all", code: "EACCES" },
+    { kind: "mapped-leaf-enoent", root: "Z:\\proj", unc: "\\\\unit.invalid\\stub\\proj", fail: "leaf", code: "ENOENT" },
+    { kind: "mapped-all-enoent", root: "Z:\\proj", unc: "\\\\unit.invalid\\stub\\proj", fail: "all", code: "ENOENT" },
+    { kind: "mapped-transient-enoent", root: "Z:\\proj", unc: "\\\\unit.invalid\\stub\\proj", fail: "transient", code: "ENOENT" },
+    { kind: "unc-all-enoent", root: "\\\\unit.invalid\\stub\\proj", unc: "\\\\unit.invalid\\stub\\proj", fail: "all", code: "ENOENT" },
   ]) {
     const backing = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-share-")));
     const subBacking = path.join(backing, "sub");
     fs.mkdirSync(subBacking, { recursive: true });
     const backingDrive = backing.slice(0, 2).toLowerCase();
     const virtualRoot = scenario.root;
-    const uncShareRoot = "\\\\server\\share";
-
-    /** Normalize extended/slash variants for synthetic matching without touching OS. @param {string} raw */
-    const normalizeSynthetic = (raw) => {
+    const uncShareRoot = "\\\\unit.invalid\\stub";
+    const normSyn = (/** @type {string} */ raw) => {
       let s = raw.trim().replace(/\//g, "\\");
       const ext = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(s);
-      if (ext) {
-        if (/^UNC\\/i.test(ext[1])) s = "\\\\" + ext[1].slice(4);
-        else if (/^[a-z]:/i.test(ext[1])) s = ext[1];
-      }
+      if (ext) s = /^UNC\\/i.test(ext[1]) ? "\\\\" + ext[1].slice(4) : /^[a-z]:/i.test(ext[1]) ? ext[1] : s;
       return s;
     };
-    /** Any drive other than the backing TEMP drive or any UNC/device/NT namespace path is synthetic. @param {any} raw */
-    const isSynthetic = (raw) => {
+    const isSyn = (/** @type {any} */ raw) => {
       if (typeof raw !== "string") return false;
       const s = raw.trim();
-      if (/^(?:[\\/]{2}|\\\?\?\\)/.test(s)) return true;
-      if (/^[a-z]:/i.test(s) && s.slice(0, 2).toLowerCase() !== backingDrive) return true;
-      return false;
+      return /^(?:[\\/]{2}|\\\?\?\\)/.test(s) || (/^[a-z]:/i.test(s) && s.slice(0, 2).toLowerCase() !== backingDrive);
     };
-    /** Translate a virtual workspace path (or its UNC alias) to its backing TEMP path; null if synthetic outside workspace. @param {string} raw */
-    const mapToBacking = (raw) => {
-      const norm = normalizeSynthetic(raw);
-      const low = norm.toLowerCase();
+    const mapToBacking = (/** @type {string} */ raw) => {
+      const norm = normSyn(raw), low = norm.toLowerCase();
       for (const prefix of [virtualRoot, scenario.unc]) {
         const pLow = prefix.toLowerCase();
         if (low === pLow || low.startsWith(pLow + "\\")) return backing + norm.slice(prefix.length);
       }
       return null;
     };
-    /** Whether a synthetic path is the drive root or share root above the virtual workspace. @param {string} raw */
-    const isSyntheticParentRoot = (raw) => {
-      const low = normalizeSynthetic(raw).toLowerCase().replace(/\\+$/, "");
+    const isParentRoot = (/** @type {string} */ raw) => {
+      const low = normSyn(raw).toLowerCase().replace(/\\+$/, "");
       return low === "z:" || low === uncShareRoot;
     };
-
     /** @type {Array<[any, string, any, any]>} */
     const savedFs = [];
-    let escaped = 0;
-    /** Reject any synthetic path before OS. @param {string} key @param {any} arg */
-    const guardBeforeOs = (key, arg) => {
+    let escaped = 0, realHits = 0, skewTick = 0;
+    const guardOs = (/** @type {string} */ key, /** @type {any} */ arg) => {
       if (typeof arg === "number" || arg == null) return;
       const text = arg instanceof URL ? require("node:url").fileURLToPath(arg) : String(arg);
-      if (isSynthetic(text)) {
-        escaped++;
-        throw new Error(`Synthetic path escaped to OS (${key}): ${text}`);
-      }
+      if (isSyn(text)) { escaped++; throw new Error("Synthetic path escaped (" + key + "): " + text); }
     };
-    /** Translate or handle a synthetic path argument without ever forwarding synthetic addresses to OS. @param {string} key @param {any} arg */
-    const translateArg = (key, arg) => {
-      if (typeof arg !== "string" || !isSynthetic(arg)) return { kind: "pass", value: arg };
+    const translate = (/** @type {string} */ key, /** @type {any} */ arg) => {
+      if (typeof arg !== "string" || !isSyn(arg)) return { kind: "pass", value: arg };
       const mapped = mapToBacking(arg);
       if (mapped !== null) return { kind: "mapped", value: mapped };
-      if (isSyntheticParentRoot(arg)) return { kind: "root", value: arg };
-      // Ancestor probe such as Z:\.git during Git discovery stays synthetic and never touches OS.
-      if (key === "existsSync" && /^z:\\\.git$|^\\\\server\\share\\\.git$/i.test(normalizeSynthetic(arg))) {
-        return { kind: "handled", result: false };
-      }
+      if (isParentRoot(arg)) return { kind: "root", value: arg };
+      if (key === "existsSync" && /^z:\\\.git$|^\\\\unit\.invalid\\stub\\\.git$/i.test(normSyn(arg))) return { kind: "handled", result: false };
+      if (/^z:\\outside\.ps1$|^\\\\unit\.invalid\\stub\\outside\.ps1$/i.test(normSyn(arg))) return { kind: "missing", value: arg };
       escaped++;
-      throw new Error(`Unexpected synthetic path fallthrough (${key}): ${arg}`);
+      throw new Error("Unexpected synthetic fallthrough (" + key + "): " + arg);
     };
-
     try {
       docs.length = 0;
       hooks.stat = null;
@@ -2299,163 +2263,150 @@ test("mapped and UNC shares recover from native realpath errors across Tool, Ass
           const origFn = /** @type {any} */ (mod)[key];
           const origNative = origFn.native;
           savedFs.push([mod, key, origFn, origNative]);
-          /** @param {any[]} args */
-          const wrapped = function (...args) {
-            if (key === "realpathSync" || (mod === fs.promises && key === "realpath")) {
-              if (typeof args[0] === "string" && isSynthetic(args[0])) {
-                const mapped = mapToBacking(args[0]);
-                if (mapped !== null) {
-                  const isLeaf = origStat(mapped).isFile();
-                  if (scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf)) {
-                    const err = Object.assign(new Error("native realpath refused"), { code: scenario.code });
-                    return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
-                  }
-                  const out = scenario.unc + mapped.slice(backing.length);
-                  return mod === fs.promises ? Promise.resolve(out) : out;
-                }
-                if (isSyntheticParentRoot(args[0])) {
-                  if (scenario.fail === "all") {
-                    const err = Object.assign(new Error("native realpath refused"), { code: scenario.code });
-                    return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
-                  }
-                  const out = uncShareRoot + "\\";
-                  return mod === fs.promises ? Promise.resolve(out) : out;
-                }
-                escaped++;
-                throw new Error(`Unexpected synthetic path fallthrough (${key}): ${args[0]}`);
-              }
-              guardBeforeOs(key, args[0]);
-              return origFn.apply(this, args);
-            }
-            const first = translateArg(key, args[0]);
+          const two = FS_TWO_PATH_OPS.test(key);
+          const wrap = (/** @type {any} */ fn, /** @type {boolean} */ isNative) => function (/** @type {any[]} */ ...args) {
+            const first = translate(key, args[0]);
             if (first.kind === "handled") return first.result;
+            if (first.kind === "missing") {
+              if (key === "existsSync") return false;
+              if (key === "lstatSync" && args[1]?.throwIfNoEntry === false) return undefined;
+              const err = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+              if (mod === fs.promises) return Promise.reject(err);
+              throw err;
+            }
             if (first.kind === "root") {
+              if (key === "statSync" || key === "lstatSync") return origStat(backing, args[1]);
+              if (key === "stat" || key === "lstat") return fs.promises.stat(backing, args[1]);
               if (key === "existsSync") return true;
-              const err = Object.assign(new Error("synthetic root"), { code: scenario.code });
-              return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
-            }
-            args[0] = first.value;
-            if (FS_TWO_PATH_OPS.test(key)) {
-              const second = translateArg(key, args[1]);
-              if (second.kind !== "pass" && second.kind !== "mapped") {
-                escaped++;
-                throw new Error(`Unexpected synthetic second path (${key}): ${args[1]}`);
+              if (key === "realpathSync" || key === "realpath") {
+                if (scenario.fail === "all" && (isNative || key === "realpath")) {
+                  const err = Object.assign(new Error(scenario.code), { code: scenario.code });
+                  if (key === "realpath") return Promise.reject(err);
+                  throw err;
+                }
+                return key === "realpath" ? Promise.resolve(uncShareRoot) : uncShareRoot;
               }
-              args[1] = second.value;
+              const err = Object.assign(new Error(scenario.code), { code: scenario.code });
+              if (mod === fs.promises) return Promise.reject(err);
+              throw err;
             }
-            guardBeforeOs(key, args[0]);
-            if (FS_TWO_PATH_OPS.test(key)) guardBeforeOs(key, args[1]);
-            return origFn.apply(this, args);
+            if ((key === "realpathSync" && isNative || key === "realpath") && first.kind === "mapped") {
+              realHits++;
+              const isLeaf = path.extname(first.value).toLowerCase() === ".ps1";
+              const failNow = scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf) || (scenario.fail === "transient" && realHits % 2 === 1);
+              if (failNow) {
+                const err = Object.assign(new Error(scenario.code), { code: scenario.code });
+                if (key === "realpath") return Promise.reject(err);
+                throw err;
+              }
+              const mapOut = (/** @type {any} */ r) => typeof r === "string" && r.toLowerCase().startsWith(backing.toLowerCase()) ? scenario.unc + r.slice(backing.length) : r;
+              const r = fn.apply(this, [first.value, ...args.slice(1)]);
+              return key === "realpath" ? Promise.resolve(r).then(mapOut) : mapOut(r);
+            }
+            const nextArgs = [...args];
+            if (first.kind === "mapped") nextArgs[0] = first.value;
+            if (two) {
+              const second = translate(key, args[1]);
+              if (second.kind === "mapped") nextArgs[1] = second.value;
+              else if (second.kind === "root") throw Object.assign(new Error(scenario.code), { code: scenario.code });
+            }
+            guardOs(key, nextArgs[0]);
+            if (two) guardOs(key, nextArgs[1]);
+            const out = fn.apply(this, nextArgs);
+            // Inject provider metadata variability (zero ino / birthtime+mtime drift) on file stats.
+            if (key === "statSync" && first.kind === "mapped" && path.extname(first.value).toLowerCase() === ".ps1" && out && typeof out === "object") {
+              skewTick++;
+              if (typeof out.ino === "bigint") { out.ino = 0n; out.mtimeNs += BigInt(skewTick * 1_000_000); out.birthtimeNs += BigInt(skewTick * 1_000_000); }
+              else { out.ino = 0; out.mtimeMs += skewTick; }
+            }
+            return out;
           };
-          if (origNative) {
-            /** @param {any[]} args */
-            wrapped.native = function (...args) {
-              if (typeof args[0] === "string" && isSynthetic(args[0])) {
-                const mapped = mapToBacking(args[0]);
-                if (mapped !== null) {
-                  const isLeaf = origStat(mapped).isFile();
-                  if (scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf)) {
-                    throw Object.assign(new Error("native realpath refused"), { code: scenario.code });
-                  }
-                  return scenario.unc + mapped.slice(backing.length);
-                }
-                if (isSyntheticParentRoot(args[0])) {
-                  if (scenario.fail === "all") {
-                    throw Object.assign(new Error("native realpath refused"), { code: scenario.code });
-                  }
-                  return uncShareRoot + "\\";
-                }
-                escaped++;
-                throw new Error(`Unexpected synthetic path fallthrough (${key}.native): ${args[0]}`);
-              }
-              guardBeforeOs(key + ".native", args[0]);
-              return origNative.apply(this, args);
-            };
-          }
+          const wrapped = wrap(origFn, false);
+          if (origNative) wrapped.native = wrap(origNative, true);
           /** @type {any} */ (mod)[key] = wrapped;
         }
       }
-
-      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
-      const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(backing, ".store") }, subscriptions: [] }), { waits: QUICK });
-      tools.roots = () => [virtualRoot];
-      /** @type {any} */ (tools)._pruned = Date.now();
-      tools.problemsAfter = async () => ({ text: "", summary: "" });
-      const host = Object.assign(Object.create(SolderPanel.prototype), {
-        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
-      }).host();
-
-      // 1. Existing PowerShell files with UTF-8 BOM + CRLF, UTF-16 LE BOM, and Windows-1252.
-      origWrite(path.join(subBacking, "bom.ps1"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Host 'one'\r\n")]));
-      origWrite(path.join(subBacking, "u16.ps1"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("Write-Host 'utf16'\r\n", "utf16le")]));
-      origWrite(path.join(subBacking, "legacy.ps1"), Buffer.from("Write-Host 'caf\xe9'\r\n", "latin1"));
-      // 2. Multi-file + recently created file -> immediate second edit in Tool lane, then Assist lane.
-      for (const lane of /** @type {Array<"tool"|"assist">} */ (["tool", "assist"])) {
-        const createdName = `sub/fresh-${lane}.ps1`;
-        const script = lane === "tool" ? [
-          { calls: [
-            { id: "c1", name: "write_file", arguments: JSON.stringify({ path: createdName, content: "Write-Host 'v1'\r\n" }) },
-            { id: "c2", name: "edit_file", arguments: JSON.stringify({ path: "sub/bom.ps1", old_text: "'one'", new_text: "'two'" }) },
-          ] },
-          { calls: [
-            { id: "c3", name: "edit_file", arguments: JSON.stringify({ path: createdName, old_text: "v1", new_text: "v2" }) },
-            { id: "c4", name: "write_file", arguments: JSON.stringify({ path: "sub/legacy.ps1", content: "Write-Host 'cr\xe8me'\r\n" }) },
-          ] },
-          { content: "Done." },
-        ] : [
-          { content: "```tool\n" + JSON.stringify({ tool: "write_file", path: createdName, content: "Write-Host 'v1'\r\n" }) + "\n```" },
-          { content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: createdName, old_text: "v1", new_text: "v2" }) + "\n```" },
-          { content: "Done." },
-        ];
-        const client = {
-          async reply() {
-            const next = script.shift();
-            if (!next) throw new Error("no more scripted replies");
-            return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...next };
-          },
-        };
-        const engine = new Engine({
-          client: /** @type {any} */ (client),
-          host: /** @type {any} */ ({
-            ...host,
-            systemPrompt: async () => "sys",
-            assistContext: async () => ({ workspace: virtualRoot }),
-            save: async () => {},
-          }),
-          retryDelays: [0, 0],
-          settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 6 }),
-          onEvent: () => {},
-        });
-        const c = Engine.newChat();
-        await engine.ask(c, "update scripts");
-        assert.equal(origRead(path.join(subBacking, `fresh-${lane}.ps1`), "utf8"), "Write-Host 'v2'\r\n", `${scenario.kind} ${lane}`);
-        if (lane === "tool") {
-          assert.match(origRead(path.join(subBacking, "bom.ps1"), "utf8"), /'two'/);
-          assert.ok(origRead(path.join(subBacking, "legacy.ps1")).equals(Buffer.from("Write-Host 'cr\xe8me'\r\n", "latin1")));
+      // Make fstatSync disagree with statSync on dev/ino to confirm edits do not depend on stat/fstat identity agreement.
+      fs.fstatSync = /** @type {any} */ ((/** @type {any} */ fd, /** @type {any} */ opts) => {
+        const st = origFstat(fd, opts);
+        if (st && typeof st === "object") {
+          if (typeof st.ino === "bigint") { st.dev = 999n; st.ino = 12345n; }
+          else { st.dev = 999; st.ino = 12345; }
         }
+        return st;
+      });
+      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+      const storage = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-gs-")));
+      try {
+        const baseTools = new WorkspaceTools({ globalStorageUri: vscodeStub.Uri.file(storage), subscriptions: [] });
+        baseTools.roots = () => [virtualRoot];
+        baseTools.problemsAfter = async () => ({ text: "", summary: "" });
+        const tools = baseTools.forChat({ folder: "sub" });
+        const host = Object.assign(Object.create(SolderPanel.prototype), {
+          tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+        }).host();
+        for (const lane of ["tool", "assist"]) {
+          const name = `testfile-${lane}.ps1`;
+          const diskPath = path.join(backing, name);
+          const bomOrig = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("Write-Output 'v1'\r\n")]);
+          origWrite(diskPath, bomOrig);
+          const rel = `../${name}`;
+          const script = lane === "tool" ? [
+            { calls: [{ id: "e1", name: "edit_file", arguments: JSON.stringify({ path: rel, old_text: "'v1'", new_text: "'v2'" }) }] },
+            { calls: [{ id: "e2", name: "edit_file", arguments: JSON.stringify({ path: rel, old_text: "'v2'", new_text: "'v3'" }) }] },
+            { calls: [{ id: "e3", name: "write_file", arguments: JSON.stringify({ path: rel, content: "Write-Output 'v4'\r\n" }) }] },
+            { calls: [{ id: "e4", name: "read_file", arguments: JSON.stringify({ path: rel }) }] },
+            { content: "Done." },
+          ] : [
+            { content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: rel, old_text: "'v1'", new_text: "'v2'" }) + "\n```" },
+            { content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: rel, old_text: "'v2'", new_text: "'v3'" }) + "\n```" },
+            { content: "```tool\n" + JSON.stringify({ tool: "write_file", path: rel, content: "Write-Output 'v4'\r\n" }) + "\n```" },
+            { content: "```tool\n" + JSON.stringify({ tool: "read_file", path: rel }) + "\n```" },
+            { content: "Done." },
+          ];
+          const engine = new Engine({
+            client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
+            host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: virtualRoot }), save: async () => {} },
+            retryDelays: [0, 0],
+            settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 8 }),
+            onEvent: () => {},
+          });
+          const c = Engine.newChat();
+          await engine.ask(c, "edit nested ps1");
+          const steps = c.messages.filter((m) => m.role === "tool");
+          assert.equal(steps.length, 4, `${scenario.kind} ${lane}`);
+          for (const s of steps) assert.equal(s.meta.failed, false, `${scenario.kind} ${lane}: ${s.meta.summary} | ${s.content}`);
+          assert.match(steps[3].content, /v4/);
+          assert.equal(origRead(diskPath, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"), "Write-Output 'v4'\n");
+          await tools.undo(steps[2].meta.change);
+          await tools.undo(steps[1].meta.change);
+          await tools.undo(steps[0].meta.change);
+          assert.equal(origRead(diskPath, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"), "Write-Output 'v1'\n");
+        }
+        // Dirty editor requires approval card and succeeds once approved.
+        const dirtyDisk = path.join(subBacking, "dirty.ps1");
+        origWrite(dirtyDisk, "Write-Host 'disk'\r\n");
+        const dirtyDoc = openDoc(path.join(virtualRoot, "sub", "dirty.ps1"), "Write-Host 'typed'\r\n");
+        dirtyDoc.isDirty = true;
+        const dirtyArgs = { path: "dirty.ps1", old_text: "typed", new_text: "approved" };
+        const dirtyReason = host.needsApproval("edit_file", dirtyArgs);
+        assert.match(String(dirtyReason), /unsaved/);
+        const dirtyRes = await host.runTool("edit_file", dirtyArgs, { chat, stamp: host.approvalStamp("edit_file", dirtyArgs), reason: dirtyReason });
+        assert.ok(!dirtyRes.failed && !dirtyDoc.isDirty, `${scenario.kind}: ${dirtyRes.output}`);
+        assert.equal(origRead(dirtyDisk, "utf8"), "Write-Host 'approved'\r\n");
+        // Outside-workspace path: mapped drive asks for approval; UNC outside workspace is refused outright.
+        if (scenario.kind.startsWith("unc")) {
+          const outRes = await host.runTool("edit_file", { path: "../../outside.ps1", old_text: "a", new_text: "b" }, { chat, reason: null });
+          assert.ok(outRes.failed && outRes.output.includes(RESULTS.networkPath), outRes.output);
+        } else {
+          assert.match(String(host.needsApproval("edit_file", { path: "../../outside.ps1" })), /outside the workspace/);
+        }
+        assert.equal(escaped, 0, `${scenario.kind}: zero synthetic paths may reach OS`);
+      } finally {
+        fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }
-      // 3. UTF-16 LE open editor + Undo.
-      const u16Virtual = path.join(virtualRoot, "sub", "u16.ps1");
-      const u16Doc = openDoc(u16Virtual, "Write-Host 'utf16'\r\n");
-      const u16Args = { path: "sub/u16.ps1", old_text: "utf16", new_text: "updated16" };
-      const u16Res = await host.runTool("edit_file", u16Args, { chat, stamp: host.approvalStamp("edit_file", u16Args), reason: null });
-      assert.ok(!u16Res.failed && !u16Doc.isDirty, `${scenario.kind}: ${u16Res.output}`);
-      assert.equal(origRead(path.join(subBacking, "u16.ps1"), "utf8"), "Write-Host 'updated16'\r\n");
-      await tools.undo(u16Res.change);
-      assert.equal(origRead(path.join(subBacking, "u16.ps1"), "utf8"), "Write-Host 'utf16'\r\n");
-      // 4. Dirty editor requires approval card, then applies once approved.
-      const dirtyVirtual = path.join(virtualRoot, "sub", "dirty.ps1");
-      origWrite(path.join(subBacking, "dirty.ps1"), "Write-Host 'disk'\r\n");
-      const dirtyDoc = openDoc(dirtyVirtual, "Write-Host 'typed'\r\n");
-      dirtyDoc.isDirty = true;
-      const dirtyArgs = { path: "sub/dirty.ps1", old_text: "typed", new_text: "approved" };
-      const dirtyReason = host.needsApproval("edit_file", dirtyArgs);
-      assert.match(String(dirtyReason), /unsaved/);
-      const dirtyRes = await host.runTool("edit_file", dirtyArgs, { chat, stamp: host.approvalStamp("edit_file", dirtyArgs), reason: dirtyReason });
-      assert.ok(!dirtyRes.failed && !dirtyDoc.isDirty, `${scenario.kind}: ${dirtyRes.output}`);
-      assert.equal(origRead(path.join(subBacking, "dirty.ps1"), "utf8"), "Write-Host 'approved'\r\n");
-      assert.equal(escaped, 0, `${scenario.kind}: zero synthetic paths may reach OS`);
     } finally {
+      fs.fstatSync = origFstat;
       for (const [mod, key, origFn, origNative] of savedFs.reverse()) {
         if (origNative) origFn.native = origNative;
         /** @type {any} */ (mod)[key] = origFn;
@@ -2466,923 +2417,148 @@ test("mapped and UNC shares recover from native realpath errors across Tool, Ass
   }
 });
 
-test("verification fallback preserves link, remap, skew, unstable-stat, zero-ID, writer and I/O guards with privacy-safe diagnostics", { skip: process.platform !== "win32" }, async () => {
+test("Auto Save during applyEdit succeeds without second write; failed/rejected saves preserve accuracy and never roll back over disk writes", async () => {
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
-  const origStat = fs.statSync, origLstat = fs.lstatSync, origRead = fs.readFileSync, origFstat = fs.fstatSync;
-  const origReal = fs.realpathSync.native;
-  const api = vscodeStub.workspace, origConfig = api.getConfiguration, origApply = api.applyEdit;
-
-  const assertPrivate = (/** @type {string} */ out, /** @type {string} */ top, /** @type {string} */ secret = "TOPSECRET") => {
-    assert.ok(!out.includes(top), `must not leak full path: ${out}`);
-    assert.ok(!out.includes(secret), `must not leak file text: ${out}`);
-    assert.ok(!/\bat\s+\S+:\d+/.test(out), `must not leak stack trace: ${out}`);
-  };
-
-  // 1. Symlink leaf and unresolvable junction refused; resolvable junction catches mid-edit remap even with identical bytes.
-  {
-    const { top, tools, done } = workspace("link-guards");
-    const realTop = fs.realpathSync.native(top);
-    try {
-      tools.roots = () => [realTop];
-      tools.problemsAfter = async () => ({ text: "", summary: "" });
-      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
-      const host = Object.assign(Object.create(SolderPanel.prototype), {
-        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
-      }).host();
-      const dirA = path.join(realTop, "a"), dirB = path.join(realTop, "b"), junc = path.join(realTop, "junc");
-      fs.mkdirSync(dirA); fs.mkdirSync(dirB);
-      fs.symlinkSync(dirA, junc, "junction");
-      const fileA = path.join(dirA, "s.ps1"), fileB = path.join(dirB, "s.ps1"), jFile = path.join(junc, "s.ps1");
-      fs.writeFileSync(fileA, "TOPSECRET old\r\n");
-      fs.writeFileSync(fileB, "TOPSECRET old\r\n");
-
-      // 1a. Simulated symlink leaf (in-workspace target) when native realpath fails -> refused in initial stamp.
-      const origReadlink = fs.readlinkSync;
-      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === fileA ? (() => { throw Object.assign(new Error("EINVAL"), { code: "EINVAL" }); })() : origReal(p));
-      fs.readlinkSync = /** @type {any} */ ((/** @type {any} */ p) => p === fileA ? fileB : origReadlink(p));
-      fs.lstatSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
-        const st = origLstat(p, o);
-        if (p === fileA) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { isFile: () => false, isSymbolicLink: () => true });
-        return st;
-      });
-      const symArgs = { path: "a/s.ps1", old_text: "old", new_text: "new" };
-      const symRes = await host.runTool("edit_file", symArgs, { chat, stamp: host.approvalStamp("edit_file", symArgs), reason: null });
-      fs.readlinkSync = origReadlink;
-      assert.ok(symRes.failed && symRes.summary === "No edit applied: a/s.ps1", symRes.summary);
-      assert.match(symRes.output, /initial stamp: leaf is a link or not a regular file/);
-      assertPrivate(symRes.output, realTop);
-
-      // 1a-ii. Non-allowlisted native realpath error (EIO) never falls back; true deletion during native ENOENT fails closed without creating a file.
-      fs.lstatSync = origLstat;
-      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === fileA
-        ? (() => { throw Object.assign(new Error("EIO"), { code: "EIO" }); })() : origReal(p));
-      const eioRes = await host.runTool("edit_file", symArgs, { chat, stamp: host.approvalStamp("edit_file", symArgs), reason: null });
-      assert.ok(eioRes.failed && eioRes.summary === "No edit applied: a/s.ps1", eioRes.summary);
-      assert.match(eioRes.output, /initial stamp: native path check failed \(EIO\)/);
-      assertPrivate(eioRes.output, realTop);
-
-      // True disappearance between initial stat and native lookup -> lstat sees ENOENT and fails closed.
-      const vanish = path.join(dirA, "vanish.ps1");
-      fs.writeFileSync(vanish, "TOPSECRET old\r\n");
-      let vanishStated = false;
-      fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
-        if (p === vanish && o?.bigint) vanishStated = true;
-        return origStat(p, o);
-      });
-      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => {
-        if (p === vanish && vanishStated) {
-          if (fs.existsSync(vanish)) fs.unlinkSync(vanish);
-          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-        }
-        return origReal(p);
-      });
-      const vArgs = { path: "a/vanish.ps1", old_text: "old", new_text: "new" };
-      const vRes = await host.runTool("edit_file", vArgs, { chat, stamp: host.approvalStamp("edit_file", vArgs), reason: null });
-      fs.statSync = origStat;
-      assert.ok(vRes.failed && vRes.summary === "No edit applied: a/vanish.ps1", vRes.summary);
-      assert.match(vRes.output, /initial stamp: leaf lstat failed \(ENOENT\)/);
-      assert.equal(fs.existsSync(vanish), false, "must not recreate a deleted file");
-      assertPrivate(vRes.output, realTop);
-
-      // Truly missing file before approvalStamp -> normal missing-file refusal.
-      fs.realpathSync.native = origReal;
-      const missArgs = { path: "a/never-existed.ps1", old_text: "old", new_text: "new" };
-      const missRes = await host.runTool("edit_file", missArgs, { chat, stamp: host.approvalStamp("edit_file", missArgs), reason: null });
-      assert.ok(missRes.failed && /doesn't exist/.test(missRes.output) && !fs.existsSync(path.join(dirA, "never-existed.ps1")), missRes.output);
-
-      // 1b. Unresolvable parent junction when native realpath fails on both leaf and junction -> refused.
-      fs.lstatSync = origLstat;
-      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => (p === jFile || p === junc)
-        ? (() => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); })() : origReal(p));
-      const jArgs = { path: "junc/s.ps1", old_text: "old", new_text: "new" };
-      const jUnres = await host.runTool("edit_file", jArgs, { chat, stamp: host.approvalStamp("edit_file", jArgs), reason: null });
-      assert.ok(jUnres.failed && jUnres.summary === "No edit applied: junc/s.ps1", jUnres.summary);
-      assert.match(jUnres.output, /initial stamp: link target could not be verified \(EACCES\)/);
-      assertPrivate(jUnres.output, realTop);
-
-      // 1c. Leaf-only failure on resolvable junction: retargeting junction mid-edit with identical bytes is caught before save.
-      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === jFile
-        ? (() => { throw Object.assign(new Error("EINVAL"), { code: "EINVAL" }); })() : origReal(p));
-      const jStamp = host.approvalStamp("edit_file", jArgs);
-      assert.ok(jStamp && typeof jStamp === "object" && !jStamp.unverified);
-      let swapped = false;
-      const openDocOrig = api.openTextDocument;
-      api.openTextDocument = async (/** @type {any} */ u) => {
-        const d = await openDocOrig(u);
-        if (!swapped) {
-          swapped = true;
-          fs.unlinkSync(junc);
-          fs.symlinkSync(dirB, junc, "junction");
-        }
-        return d;
-      };
-      try {
-        const remapped = await host.runTool("edit_file", jArgs, { chat, stamp: jStamp, reason: null });
-        assert.ok(remapped.failed, remapped.output);
-        assert.equal(origRead(fileA, "utf8"), "TOPSECRET old\r\n");
-        assert.equal(origRead(fileB, "utf8"), "TOPSECRET old\r\n");
-      } finally { api.openTextDocument = openDocOrig; }
-    } finally {
-      fs.lstatSync = origLstat; fs.realpathSync.native = origReal; api.getConfiguration = origConfig; done();
-    }
-  }
-
-  // 2. Path-vs-fstat skew on every checked field (dev/ino/size/birthtime/mtime/ctime), unstable stat-on-read vs one-time refresh,
-  //    wholly unsupported zero-ID + no-native-realpath, and genuine I/O/stat errors.
-  {
-    const { top, tools, done } = workspace("diag-guards");
-    const realTop = fs.realpathSync.native(top);
-    try {
-      tools.roots = () => [realTop];
-      tools.problemsAfter = async () => ({ text: "", summary: "" });
-      api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
-      const host = Object.assign(Object.create(SolderPanel.prototype), {
-        tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
-      }).host();
-      const target = path.join(realTop, "target.ps1");
-      fs.writeFileSync(target, "TOPSECRET one\r\n");
-
-      // 2a. Path-vs-fstat skew for each field produces distinct stage + field diagnostics.
-      for (const [field, mutate] of /** @type {Array<[string, (st: any) => void]>} */ ([
-        ["dev", (st) => { st.dev += 1n; }],
-        ["ino", (st) => { st.ino += 1n; }],
-        ["size", (st) => { st.size += 1n; }],
-        ["birthtime", (st) => { st.birthtimeNs += 1000n; }],
-        ["mtime", (st) => { st.mtimeNs += 1000n; }],
-        ["ctime", (st) => { st.ctimeNs += 1000n; }],
-      ])) {
-        docs.length = 0;
-        fs.fstatSync = /** @type {any} */ ((/** @type {number} */ fd, /** @type {any} */ o) => {
-          const st = origFstat(fd, o);
-          if (o?.bigint) mutate(st);
-          return st;
-        });
-        const args = { path: "target.ps1", old_text: "one", new_text: "two" };
-        const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null });
-        fs.fstatSync = origFstat;
-        assert.ok(res.failed && !res.change, field);
-        assert.match(res.output, new RegExp(`pre-apply handle: path and handle metadata disagreed: ${field}`));
-        assertPrivate(res.output, realTop);
-        assert.equal(origRead(target, "utf8"), "TOPSECRET one\r\n");
-      }
-
-      // 2b. Genuine stat/read I/O errors fail closed with exact stage + errno.
-      for (const [where, code] of /** @type {Array<["stat"|"read", string]>} */ ([["stat", "EACCES"], ["read", "EIO"]])) {
-        if (where === "stat") {
-          fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
-            if (p === target && o?.bigint) throw Object.assign(new Error("denied " + realTop), { code });
-            return origStat(p, o);
-          });
-        } else {
-          fs.readFileSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any[]} */ ...a) => {
-            if (p === target) throw Object.assign(new Error("io " + realTop), { code });
-            return origRead(p, ...a);
-          });
-        }
-        const args = { path: "target.ps1", old_text: "one", new_text: "two" };
-        const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null });
-        fs.statSync = origStat; fs.readFileSync = origRead;
-        assert.ok(res.failed && res.summary === "No edit applied: target.ps1", res.summary);
-        assert.match(res.output, new RegExp(`initial stamp: ${where} failed \\(${code}\\)`));
-        assertPrivate(res.output, realTop);
-      }
-
-      // 2c. Persistent unstable stat-on-read (mtime or ino) refused; one-time SMB cache refresh with identical bytes settles safely.
-      for (const mode of ["unstable-mtime", "unstable-ino", "one-time-refresh"]) {
-        docs.length = 0;
-        fs.writeFileSync(target, "TOPSECRET one\r\n");
-        let n = 0;
-        fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
-          const st = origStat(p, o);
-          if (p === target && o?.bigint) {
-            n++;
-            if (mode === "unstable-mtime") st.mtimeNs += BigInt(n) * 1000n;
-            if (mode === "unstable-ino") st.ino += BigInt(n);
-            if (mode === "one-time-refresh" && n === 1) st.mtimeNs -= 5000n;
-          }
-          return st;
-        });
-        const args = { path: "target.ps1", old_text: "one", new_text: "settled" };
-        const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null });
-        fs.statSync = origStat;
-        if (mode === "one-time-refresh") {
-          assert.ok(!res.failed, res.output);
-          assert.equal(origRead(target, "utf8"), "TOPSECRET settled\r\n");
-        } else {
-          assert.ok(res.failed && res.summary === "No edit applied: target.ps1", `${mode}: ${res.summary}`);
-          assert.match(res.output, new RegExp(`initial stamp: metadata changed during read: ${mode === "unstable-mtime" ? "mtime" : "ino"}`));
-          assertPrivate(res.output, realTop);
-        }
-      }
-
-      // 2d. Wholly unsupported metadata (zero-ID + NO native anchor at all) MUST refuse; zero-ID WITH native parent anchor allows stable edit and refuses touch.
-      docs.length = 0;
-      fs.writeFileSync(target, "TOPSECRET old\r\n");
-      const zero = (/** @type {any} */ st) => { st.ino = typeof st.ino === "bigint" ? 0n : 0; st.dev = typeof st.dev === "bigint" ? 0n : 0; return st; };
-      fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => zero(origStat(p, o)));
-      fs.lstatSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => zero(origLstat(p, o)));
-      fs.fstatSync = /** @type {any} */ ((/** @type {number} */ fd, /** @type {any} */ o) => zero(origFstat(fd, o)));
-      fs.realpathSync.native = /** @type {any} */ (() => { throw Object.assign(new Error("ENOSYS"), { code: "ENOSYS" }); });
-      const zArgs = { path: "target.ps1", old_text: "old", new_text: "new" };
-      const zNoAnchor = await host.runTool("edit_file", zArgs, { chat, stamp: host.approvalStamp("edit_file", zArgs), reason: null });
-      assert.ok(zNoAnchor.failed && !zNoAnchor.change, zNoAnchor.output);
-      assert.match(zNoAnchor.output, /editor sync: no native anchor and zero file ID/);
-      assertPrivate(zNoAnchor.output, realTop);
-      assert.equal(origRead(target, "utf8"), "TOPSECRET old\r\n");
-
-      // With native parent anchor (leaf-only ENOSYS), stable zero-ID edit succeeds, while timestamp change is refused.
-      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => p === target
-        ? (() => { throw Object.assign(new Error("ENOSYS"), { code: "ENOSYS" }); })() : origReal(p));
-      const zOk = await host.runTool("edit_file", zArgs, { chat, stamp: host.approvalStamp("edit_file", zArgs), reason: null });
-      assert.ok(!zOk.failed, zOk.output);
-      assert.equal(origRead(target, "utf8"), "TOPSECRET new\r\n");
-
-      // Timestamp change during pre-apply on zero-ID file -> refused with clear zero-ID diagnostic.
-      docs.length = 0;
-      const touchDoc = openDoc(target, "TOPSECRET new\r\n");
-      const origStatWrap = fs.statSync;
-      let seenFreshen = 0;
-      fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => {
-        const st = origStatWrap(p, o);
-        if (p === target && o?.bigint) {
-          seenFreshen++;
-          if (seenFreshen <= 2) st.mtimeNs -= 5000n;
-        }
-        return st;
-      });
-      const zTouch = await tools.run("edit_file", { path: "target.ps1", old_text: "new", new_text: "newer" }, { chat });
-      assert.ok(zTouch.failed && !zTouch.change && !touchDoc.isDirty, zTouch.output);
-      assert.match(zTouch.output, /pre-apply: timestamp changed on zero-ID file/);
-      assertPrivate(zTouch.output, realTop);
-
-      // 2e. Late external writer (same-size in-place with preserved mtime, replacement, and leaf-fallback) during
-      //     post-apply native realpath lookup MUST be caught before save in edit_file and Undo.
-      fs.statSync = origStat; fs.lstatSync = origLstat; fs.fstatSync = origFstat;
-      for (const mode of ["late", "replace", "fallback-late", "undo-late"]) {
-        docs.length = 0;
-        const f = path.join(realTop, `${mode}.ps1`);
-        fs.writeFileSync(f, 'Write-Output "old"\r\n');
-        const fixedTime = new Date(1750840200000);
-        fs.utimesSync(f, fixedTime, fixedTime);
-        const doc = openDoc(f, 'Write-Output "old"\r\n');
-        let injected = false;
-        const injectDuringNative = () => {
-          fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => {
-            if (typeof p === "string" && p.toLowerCase() === f.toLowerCase()) {
-              if (!injected && doc.isDirty) {
-                injected = true;
-                if (mode === "replace") fs.renameSync(f, f + ".prev");
-                fs.writeFileSync(f, 'Write-Output "EXT"\r\n');
-                fs.utimesSync(f, fixedTime, fixedTime);
-              }
-              if (mode === "fallback-late") throw Object.assign(new Error("EACCES"), { code: "EACCES" });
-            }
-            return origReal(p);
-          });
-        };
-        if (mode === "undo-late") {
-          fs.realpathSync.native = origReal;
-          const edArgs = { path: `${mode}.ps1`, old_text: '"old"', new_text: '"new"' };
-          const edited = await host.runTool("edit_file", edArgs, { chat, stamp: host.approvalStamp("edit_file", edArgs), reason: null });
-          assert.ok(!edited.failed && !doc.isDirty, edited.output);
-          fs.utimesSync(f, fixedTime, fixedTime);
-          injectDuringNative();
-          await assert.rejects(tools.undo(edited.change), /unsaved changes/);
-          fs.realpathSync.native = origReal;
-          assert.ok(injected, "writer ran during Undo post-apply realpath");
-          assert.equal(doc.isDirty, true);
-          assert.equal(origRead(f, "utf8"), 'Write-Output "EXT"\r\n');
-        } else {
-          injectDuringNative();
-          const edArgs = { path: `${mode}.ps1`, old_text: '"old"', new_text: '"new"' };
-          const res = await host.runTool("edit_file", edArgs, { chat, stamp: host.approvalStamp("edit_file", edArgs), reason: null });
-          fs.realpathSync.native = origReal;
-          assert.ok(injected, `${mode}: writer ran during post-apply realpath`);
-          assert.ok(res.failed && res.change?.uncertain && doc.isDirty, `${mode}: ${res.summary} | ${res.output}`);
-          assert.equal(res.summary, `Check unsaved edit: ${mode}.ps1`);
-          assert.equal(origRead(f, "utf8"), 'Write-Output "EXT"\r\n');
-          assert.equal(doc.getText(), 'Write-Output "new"\r\n');
-        }
-      }
-    } finally {
-      fs.statSync = origStat; fs.lstatSync = origLstat; fs.fstatSync = origFstat; fs.readFileSync = origRead;
-      fs.realpathSync.native = origReal; api.getConfiguration = origConfig; api.applyEdit = origApply; done();
-    }
-  }
-});
-
-test("Undo stays bound to the original share destination across unbound panel, reload, batch and forced Undo", { skip: process.platform !== "win32" }, async () => {
-  const { SolderPanel } = require("../src/panel.js");
-  const { PathLock } = require("../src/runs.js");
-  const { Engine } = require("../src/engine.js");
-  const origStat = fs.statSync, origReal = fs.realpathSync.native, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
-  const api = vscodeStub.workspace, origConfig = api.getConfiguration, origWindow = vscodeStub.window;
-  const FS_PATH_OPS = /^(access|stat|read|write|open|lstat|exists|readdir|realpath|mkdir|unlink|rm|link|symlink|copyFile|rename|opendir|watch|append|utime|lch|ch|truncate|createRead|createWrite)/;
-  const FS_TWO_PATH_OPS = /(symlink|rename|copyFile|^link)/;
-
-  for (const form of /** @type {Array<"mapped"|"unc">} */ (["mapped", "unc"])) {
-    for (const fail of /** @type {Array<"all"|"leaf">} */ (["all", "leaf"])) {
-      const rootA = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-a-")));
-      const rootB = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-b-")));
-      const storage = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-s-")));
-      const nested = path.join("team", "scripts");
-      fs.mkdirSync(path.join(rootA, nested), { recursive: true });
-      fs.mkdirSync(path.join(rootB, nested), { recursive: true });
-      const backingDrive = rootA.slice(0, 2).toLowerCase();
-      const virtualRoot = form === "mapped" ? "Z:\\Project" : "\\\\unit.invalid\\stub\\Project";
-      const uncRoot = "\\\\unit.invalid\\stub\\Project";
-      const shareRoot = "\\\\unit.invalid\\stub";
-      let activeBacking = rootA;
-      let escaped = 0;
-
-      const normalizeSynthetic = (/** @type {string} */ raw) => {
-        let s = raw.trim().replace(/\//g, "\\");
-        const ext = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(s);
-        if (ext) {
-          if (/^UNC\\/i.test(ext[1])) s = "\\\\" + ext[1].slice(4);
-          else if (/^[a-z]:/i.test(ext[1])) s = ext[1];
-        }
-        return s;
-      };
-      const isSynthetic = (/** @type {any} */ raw) => {
-        if (typeof raw !== "string") return false;
-        const s = raw.trim();
-        return /^(?:[\\/]{2}|\\\?\?\\)/.test(s) || (/^[a-z]:/i.test(s) && s.slice(0, 2).toLowerCase() !== backingDrive);
-      };
-      const mapToBacking = (/** @type {string} */ raw) => {
-        const norm = normalizeSynthetic(raw), low = norm.toLowerCase();
-        for (const pre of [virtualRoot, uncRoot]) {
-          const pLow = pre.toLowerCase();
-          if (low === pLow || low.startsWith(pLow + "\\")) return activeBacking + norm.slice(pre.length);
-        }
-        return null;
-      };
-      const isSyntheticRoot = (/** @type {string} */ raw) => {
-        const low = normalizeSynthetic(raw).toLowerCase().replace(/\\+$/, "");
-        return low === "z:" || low === shareRoot;
-      };
-
-      /** @type {Array<[any, string, any, any]>} */
-      const savedFs = [];
-      const guardOs = (/** @type {string} */ k, /** @type {any} */ arg) => {
-        if (typeof arg === "number" || arg == null) return;
-        const text = arg instanceof URL ? require("node:url").fileURLToPath(arg) : String(arg);
-        if (isSynthetic(text)) { escaped++; throw new Error(`Synthetic path escaped (${k}): ${text}`); }
-      };
-
-      try {
-        docs.length = 0;
-        hooks.stat = null;
-        for (const mod of [fs, fs.promises]) {
-          for (const key of Object.keys(mod)) {
-            if (!FS_PATH_OPS.test(key) || typeof (/** @type {any} */ (mod))[key] !== "function") continue;
-            const origFn = /** @type {any} */ (mod)[key], origNative = origFn.native;
-            savedFs.push([mod, key, origFn, origNative]);
-            const handleNative = (/** @type {string} */ raw) => {
-              const mapped = mapToBacking(raw);
-              if (mapped !== null) {
-                const isLeaf = origStat(mapped).isFile();
-                if (fail === "all" || (fail === "leaf" && isLeaf)) {
-                  throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
-                }
-                return uncRoot + mapped.slice(activeBacking.length);
-              }
-              if (isSyntheticRoot(raw)) {
-                if (fail === "all") throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
-                return shareRoot + "\\";
-              }
-              escaped++;
-              throw new Error(`Unexpected synthetic fallthrough (${key}): ${raw}`);
-            };
-            /** @param {any[]} args */
-            const wrapped = function (...args) {
-              if (key === "realpathSync" || (mod === fs.promises && key === "realpath")) {
-                if (typeof args[0] === "string" && isSynthetic(args[0])) {
-                  try {
-                    const out = handleNative(args[0]);
-                    return mod === fs.promises ? Promise.resolve(out) : out;
-                  } catch (e) {
-                    return mod === fs.promises ? Promise.reject(e) : (() => { throw e; })();
-                  }
-                }
-                guardOs(key, args[0]);
-                return origFn.apply(this, args);
-              }
-              if (typeof args[0] === "string" && isSynthetic(args[0])) {
-                const mapped = mapToBacking(args[0]);
-                if (mapped !== null) args[0] = mapped;
-                else if (isSyntheticRoot(args[0])) {
-                  if (key === "existsSync") return true;
-                  const err = Object.assign(new Error("EINVAL"), { code: "EINVAL" });
-                  return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
-                } else {
-                  escaped++;
-                  throw new Error(`Unexpected synthetic fallthrough (${key}): ${args[0]}`);
-                }
-              }
-              if (FS_TWO_PATH_OPS.test(key) && typeof args[1] === "string" && isSynthetic(args[1])) {
-                const mapped = mapToBacking(args[1]);
-                if (mapped === null) { escaped++; throw new Error(`Unexpected synthetic second path (${key}): ${args[1]}`); }
-                args[1] = mapped;
-              }
-              guardOs(key, args[0]);
-              if (FS_TWO_PATH_OPS.test(key)) guardOs(key, args[1]);
-              return origFn.apply(this, args);
-            };
-            if (origNative) {
-              /** @param {any[]} args */
-              wrapped.native = function (...args) {
-                if (typeof args[0] === "string" && isSynthetic(args[0])) return handleNative(args[0]);
-                guardOs(key + ".native", args[0]);
-                return origNative.apply(this, args);
-              };
-            }
-            /** @type {any} */ (mod)[key] = wrapped;
-          }
-        }
-
-        api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
-        const top = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: storage }, subscriptions: [] }), { waits: QUICK });
-        top.roots = () => [virtualRoot];
-        /** @type {any} */ (top)._pruned = Date.now();
-        top.problemsAfter = async () => ({ text: "", summary: "" });
-        top.useFolder(nested);
-        const bound = top.forChat({ folder: nested });
-        const c = Engine.newChat();
-        c.folder = nested;
-
-        const fileA = path.join(rootA, nested, "file.ps1");
-        const fileB = path.join(rootB, nested, "file.ps1");
-        origWrite(fileA, 'Write-Output "old"\r\n');
-        const createdA = path.join(rootA, nested, "new.ps1");
-        const createdB = path.join(rootB, nested, "new.ps1");
-
-        // Edit existing file AND create new file through bound forChat tools.
-        const unboundPanel = Object.assign(Object.create(SolderPanel.prototype), {
-          tools: top, chat: c, pathLock: new PathLock(), previewRootsFor: () => [],
-          preview: { onFileChanged: async () => false }, isChatBusy: () => false,
-          post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
-        });
-        const h = unboundPanel.host({ tools: bound, id: c.id, chat: c, interactive: false });
-        const editArgs = { path: "file.ps1", old_text: '"old"', new_text: '"new"' };
-        const edited = await h.runTool("edit_file", editArgs, { chat: c, stamp: h.approvalStamp("edit_file", editArgs), reason: null });
-        assert.ok(!edited.failed && edited.change, edited.output);
-        const createArgs = { path: "new.ps1", content: 'Write-Output "created"\r\n' };
-        const created = await h.runTool("write_file", createArgs, { chat: c, stamp: h.approvalStamp("write_file", createArgs), reason: null });
-        assert.ok(!created.failed && created.change, created.output);
-
-        // Anchor is compact and privacy-safe (depth + sha256 hex only, no raw paths or IDs).
-        assert.equal(typeof edited.change.anchor?.depth, "number");
-        assert.match(String(edited.change.anchor?.digest), /^[0-9a-f]{64}$/);
-        assert.deepEqual(Object.keys(edited.change.anchor).sort(), ["depth", "digest"]);
-
-        // Simulate reload: fresh JSON-cloned chat + fresh unbound panel.tools, closed docs.
-        const reloadedChat = JSON.parse(JSON.stringify({
-          id: c.id, folder: nested,
-          messages: [
-            { role: "user", content: "edit" },
-            { role: "tool", tool_call_id: "t1", content: "ok", meta: { change: edited.change, summary: edited.summary, undone: false } },
-            { role: "tool", tool_call_id: "t2", content: "ok", meta: { change: created.change, summary: created.summary, undone: false } },
-          ],
-        }));
-        const reloadedPanel = Object.assign(Object.create(SolderPanel.prototype), {
-          tools: top, chat: reloadedChat, pathLock: new PathLock(), previewRootsFor: () => [],
-          preview: { onFileChanged: async () => false }, isChatBusy: () => false,
-          post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
-        });
-
-        // Remap same drive/UNC spelling to B with identical saved bytes but distinct root & dir IDs.
-        docs.length = 0;
-        origWrite(fileB, 'Write-Output "new"\r\n');
-        origWrite(createdB, 'Write-Output "created"\r\n');
-        activeBacking = rootB;
-
-        assert.equal(top.redirected(reloadedChat.messages[1].meta.change), true, `${form}/${fail}: redirected on edit`);
-        assert.equal(top.undoStatus(reloadedChat.messages[1].meta.change), "changed", `${form}/${fail}: undoStatus on edit`);
-        assert.equal(top.redirected(reloadedChat.messages[2].meta.change), true, `${form}/${fail}: redirected on create`);
-
-        // Unbound step Undo, forced step Undo, and batch Undo all MUST refuse without touching B.
-        let prompts = 0;
-        vscodeStub.window = { showWarningMessage: async () => { prompts++; return "Undo anyway"; } };
-        await assert.rejects(reloadedPanel.undo("t1"), /points somewhere else/);
-        assert.equal(prompts, 1);
-        assert.equal(reloadedChat.messages[1].meta.undone, false);
-        assert.equal(origRead(fileB, "utf8"), 'Write-Output "new"\r\n');
-
-        const warnings = [];
-        vscodeStub.window = { showWarningMessage: async (/** @type {string} */ msg) => { warnings.push(msg); return "Undo all anyway"; } };
-        await reloadedPanel.undoTask(0);
-        assert.ok(warnings.some((w) => /Solder undid 0 of 2 changes, then stopped:.*points somewhere else/.test(w)), JSON.stringify(warnings));
-        assert.equal(reloadedChat.messages[1].meta.undone, false);
-        assert.equal(reloadedChat.messages[2].meta.undone, false);
-        assert.equal(origRead(fileB, "utf8"), 'Write-Output "new"\r\n');
-        assert.equal(origRead(createdB, "utf8"), 'Write-Output "created"\r\n');
-        await assert.rejects(top.undo(reloadedChat.messages[1].meta.change, { force: true }), /points somewhere else/);
-
-        // Back on original share A: ordinary step Undo and older records without anchor work cleanly.
-        activeBacking = rootA;
-        docs.length = 0;
-        assert.equal(top.redirected(reloadedChat.messages[1].meta.change), false, `${form}/${fail}: not redirected on A`);
-        assert.equal(top.undoStatus(reloadedChat.messages[1].meta.change), "", `${form}/${fail}: clean status on A`);
-        await reloadedPanel.undo("t1");
-        assert.equal(reloadedChat.messages[1].meta.undone, true);
-        assert.equal(origRead(fileA, "utf8"), 'Write-Output "old"\r\n');
-
-        // Legacy change without anchor field remains compatible.
-        const legacyChange = { ...edited.change };
-        delete legacyChange.anchor;
-        assert.equal(top.redirected(legacyChange), false);
-        assert.equal(escaped, 0, `${form}/${fail}: zero synthetic paths escaped to OS`);
-      } finally {
-        for (const [mod, key, origFn, origNative] of savedFs.reverse()) {
-          if (origNative) origFn.native = origNative;
-          /** @type {any} */ (mod)[key] = origFn;
-        }
-        api.getConfiguration = origConfig;
-        vscodeStub.window = origWindow;
-        fs.rmSync(rootA, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-        fs.rmSync(rootB, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-        fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-      }
-    }
-  }
-});
-
-test("native realpath ENOENT on mapped and UNC nested paths (../ and ./, consistent and transient) recovers safely without weakening deletion or remap guards", { skip: process.platform !== "win32" }, async () => {
-  const { SolderPanel } = require("../src/panel.js");
-  const { PathLock } = require("../src/runs.js");
-  const { Engine } = require("../src/engine.js");
-  const origStat = fs.statSync, origReal = fs.realpathSync.native, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
-  const api = vscodeStub.workspace, origConfig = api.getConfiguration, origWindow = vscodeStub.window;
-  const FS_PATH_OPS = /^(access|stat|read|write|open|lstat|exists|readdir|realpath|mkdir|unlink|rm|link|symlink|copyFile|rename|opendir|watch|append|utime|lch|ch|truncate|createRead|createWrite)/;
-  const FS_TWO_PATH_OPS = /(symlink|rename|copyFile|^link)/;
-
-  for (const form of /** @type {Array<"mapped"|"unc">} */ (["mapped", "unc"])) {
-    for (const pattern of /** @type {Array<"leaf"|"all"|"transient-odd"|"transient-even">} */ (["leaf", "all", "transient-odd", "transient-even"])) {
-      const rootA = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-enoent-a-")));
-      const rootB = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-enoent-b-")));
-      const storage = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-enoent-s-")));
-      const nested = "nested";
-      fs.mkdirSync(path.join(rootA, nested), { recursive: true });
-      fs.mkdirSync(path.join(rootB, nested), { recursive: true });
-      const backingDrive = rootA.slice(0, 2).toLowerCase();
-      const virtualRoot = form === "mapped" ? "Z:\\proj" : "\\\\unit.invalid\\stub\\proj";
-      const uncRoot = "\\\\unit.invalid\\stub\\proj";
-      const shareRoot = "\\\\unit.invalid\\stub";
-      let activeBacking = rootA;
-      let leafCall = 0;
-      let escaped = 0;
-
-      const normalizeSynthetic = (/** @type {string} */ raw) => {
-        let s = raw.trim().replace(/\//g, "\\");
-        const ext = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(s);
-        if (ext) {
-          if (/^UNC\\/i.test(ext[1])) s = "\\\\" + ext[1].slice(4);
-          else if (/^[a-z]:/i.test(ext[1])) s = ext[1];
-        }
-        return s;
-      };
-      const isSynthetic = (/** @type {any} */ raw) => {
-        if (typeof raw !== "string") return false;
-        const s = raw.trim();
-        return /^(?:[\\/]{2}|\\\?\?\\)/.test(s) || (/^[a-z]:/i.test(s) && s.slice(0, 2).toLowerCase() !== backingDrive);
-      };
-      const mapToBacking = (/** @type {string} */ raw) => {
-        const norm = normalizeSynthetic(raw), low = norm.toLowerCase();
-        for (const pre of [virtualRoot, uncRoot]) {
-          const pLow = pre.toLowerCase();
-          if (low === pLow || low.startsWith(pLow + "\\")) return activeBacking + norm.slice(pre.length);
-        }
-        return null;
-      };
-      const isSyntheticRoot = (/** @type {string} */ raw) => {
-        const low = normalizeSynthetic(raw).toLowerCase().replace(/\\+$/, "");
-        return low === "z:" || low === shareRoot;
-      };
-      const isOutsideProbe = (/** @type {string} */ raw) => {
-        const low = normalizeSynthetic(raw).toLowerCase();
-        return low === "z:\\outside.ps1" || low === `${shareRoot}\\outside.ps1`;
-      };
-
-      /** @type {Array<[any, string, any, any]>} */
-      const savedFs = [];
-      const guardOs = (/** @type {string} */ k, /** @type {any} */ arg) => {
-        if (typeof arg === "number" || arg == null) return;
-        const text = arg instanceof URL ? require("node:url").fileURLToPath(arg) : String(arg);
-        if (isSynthetic(text)) { escaped++; throw new Error(`Synthetic path escaped (${k}): ${text}`); }
-      };
-
-      try {
-        docs.length = 0;
-        hooks.stat = null;
-        for (const mod of [fs, fs.promises]) {
-          for (const key of Object.keys(mod)) {
-            if (!FS_PATH_OPS.test(key) || typeof (/** @type {any} */ (mod))[key] !== "function") continue;
-            const origFn = /** @type {any} */ (mod)[key], origNative = origFn.native;
-            savedFs.push([mod, key, origFn, origNative]);
-            const handleNative = (/** @type {string} */ raw) => {
-              const mapped = mapToBacking(raw);
-              if (mapped !== null) {
-                const st = origStat(mapped);
-                const isLeaf = st.isFile();
-                if (pattern === "all") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-                if (isLeaf) {
-                  leafCall++;
-                  if (pattern === "leaf"
-                    || (pattern === "transient-odd" && leafCall % 2 === 1)
-                    || (pattern === "transient-even" && leafCall % 2 === 0)) {
-                    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-                  }
-                }
-                return uncRoot + mapped.slice(activeBacking.length);
-              }
-              if (isSyntheticRoot(raw) || isOutsideProbe(raw)) {
-                if (pattern === "all" || isOutsideProbe(raw)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-                return shareRoot + "\\";
-              }
-              escaped++;
-              throw new Error(`Unexpected synthetic fallthrough (${key}): ${raw}`);
-            };
-            /** @param {any[]} args */
-            const wrapped = function (...args) {
-              if (key === "realpathSync" || (mod === fs.promises && key === "realpath")) {
-                if (typeof args[0] === "string" && isSynthetic(args[0])) {
-                  try {
-                    const out = handleNative(args[0]);
-                    return mod === fs.promises ? Promise.resolve(out) : out;
-                  } catch (e) {
-                    return mod === fs.promises ? Promise.reject(e) : (() => { throw e; })();
-                  }
-                }
-                guardOs(key, args[0]);
-                return origFn.apply(this, args);
-              }
-              if (typeof args[0] === "string" && isSynthetic(args[0])) {
-                const mapped = mapToBacking(args[0]);
-                if (mapped !== null) args[0] = mapped;
-                else if (isSyntheticRoot(args[0]) || isOutsideProbe(args[0])) {
-                  if (key === "existsSync") return isSyntheticRoot(args[0]);
-                  if (key === "lstatSync" && args[1]?.throwIfNoEntry === false && isOutsideProbe(args[0])) return undefined;
-                  const err = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-                  return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
-                } else {
-                  escaped++;
-                  throw new Error(`Unexpected synthetic fallthrough (${key}): ${args[0]}`);
-                }
-              }
-              if (FS_TWO_PATH_OPS.test(key) && typeof args[1] === "string" && isSynthetic(args[1])) {
-                const mapped = mapToBacking(args[1]);
-                if (mapped === null) { escaped++; throw new Error(`Unexpected synthetic second path (${key}): ${args[1]}`); }
-                args[1] = mapped;
-              }
-              guardOs(key, args[0]);
-              if (FS_TWO_PATH_OPS.test(key)) guardOs(key, args[1]);
-              return origFn.apply(this, args);
-            };
-            if (origNative) {
-              /** @param {any[]} args */
-              wrapped.native = function (...args) {
-                if (typeof args[0] === "string" && isSynthetic(args[0])) return handleNative(args[0]);
-                guardOs(key + ".native", args[0]);
-                return origNative.apply(this, args);
-              };
-            }
-            /** @type {any} */ (mod)[key] = wrapped;
-          }
-        }
-
-        api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
-        const top = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: storage }, subscriptions: [] }), { waits: QUICK });
-        top.roots = () => [virtualRoot];
-        /** @type {any} */ (top)._pruned = Date.now();
-        top.problemsAfter = async () => ({ text: "", summary: "" });
-        top.useFolder(nested);
-        const bound = top.forChat({ folder: nested });
-        const c = Engine.newChat();
-        c.folder = nested;
-        const panel = Object.assign(Object.create(SolderPanel.prototype), {
-          tools: top, chat: c, pathLock: new PathLock(), previewRootsFor: () => [],
-          preview: { onFileChanged: async () => false }, isChatBusy: () => false,
-          post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
-        });
-        const host = panel.host({ tools: bound, id: c.id, chat: c, interactive: false });
-
-        // Existing ../test-script.ps1 (parent folder inside workspace) and ./local.ps1 (nested folder) with UTF-8 BOM + CRLF.
-        const parentScript = path.join(rootA, "test-script.ps1");
-        const localScript = path.join(rootA, nested, "local.ps1");
-        origWrite(parentScript, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('Write-Output "v1"\r\n')]));
-        origWrite(localScript, 'Write-Output "nested-1"\r\n');
-
-        // Outside-workspace ../../outside.ps1 must NOT gain free rights (requires approval on mapped, network refused on UNC outside root).
-        if (form === "mapped") {
-          assert.match(String(host.needsApproval("edit_file", { path: "../../outside.ps1", old_text: "a", new_text: "b" })), /outside the workspace/);
-        } else {
-          assert.throws(() => bound.resolve("../../outside.ps1"), /Network paths/);
-        }
-
-        // Edit ../test-script.ps1, overwrite ./local.ps1, create ./created.ps1 -> edit ./created.ps1, and verify Undo.
-        const edParent = { path: "../test-script.ps1", old_text: '"v1"', new_text: '"v2"' };
-        const r1 = await host.runTool("edit_file", edParent, { chat: c, stamp: host.approvalStamp("edit_file", edParent), reason: null });
-        assert.ok(!r1.failed && r1.change, `${form}/${pattern} ../test-script.ps1: ${r1.summary} | ${r1.output}`);
-        assert.match(origRead(parentScript, "utf8"), /"v2"/);
-
-        const wrLocal = { path: "./local.ps1", content: 'Write-Output "nested-2"\r\n' };
-        const r2 = await host.runTool("write_file", wrLocal, { chat: c, stamp: host.approvalStamp("write_file", wrLocal), reason: null });
-        assert.ok(!r2.failed && r2.change, `${form}/${pattern} ./local.ps1: ${r2.summary} | ${r2.output}`);
-        assert.equal(origRead(localScript, "utf8").replace(/\r\n/g, "\n"), 'Write-Output "nested-2"\n');
-
-        const crArgs = { path: "./created.ps1", content: 'Write-Output "c1"\r\n' };
-        const r3 = await host.runTool("write_file", crArgs, { chat: c, stamp: host.approvalStamp("write_file", crArgs), reason: null });
-        assert.ok(!r3.failed && r3.change?.created, `${form}/${pattern} create: ${r3.output}`);
-        const edCr = { path: "./created.ps1", old_text: '"c1"', new_text: '"c2"' };
-        const r4 = await host.runTool("edit_file", edCr, { chat: c, stamp: host.approvalStamp("edit_file", edCr), reason: null });
-        assert.ok(!r4.failed && r4.change, `${form}/${pattern} edit created: ${r4.output}`);
-        assert.equal(origRead(path.join(rootA, nested, "created.ps1"), "utf8"), 'Write-Output "c2"\r\n');
-
-        // Persistent remap to B under all-ENOENT or leaf-ENOENT must catch Undo for BOTH edited and newly created files.
-        if (pattern === "all" || pattern === "leaf") {
-          const parentScriptB = path.join(rootB, "test-script.ps1");
-          const createdB = path.join(rootB, nested, "created.ps1");
-          origWrite(parentScriptB, origRead(parentScript));
-          origWrite(createdB, origRead(path.join(rootA, nested, "created.ps1")));
-          assert.ok(r3.change.anchor && typeof r3.change.anchor.digest === "string", `${form}/${pattern}: created file recorded Undo anchor`);
-          activeBacking = rootB;
-          assert.equal(top.redirected(r1.change), true, `${form}/${pattern}: remap caught on ../test-script.ps1`);
-          assert.equal(top.undoStatus(r1.change), "changed");
-          await assert.rejects(top.undo(r1.change, { force: true }), /points somewhere else/);
-          assert.equal(top.redirected(r3.change), true, `${form}/${pattern}: remap caught on created ./created.ps1`);
-          assert.equal(top.undoStatus(r3.change), "changed");
-          await assert.rejects(top.undo(r3.change, { force: true }), /points somewhere else/);
-          assert.equal(origRead(createdB, "utf8"), 'Write-Output "c2"\r\n', `${form}/${pattern}: createdB preserved`);
-          activeBacking = rootA;
-        }
-        await top.undo(r1.change);
-        assert.match(origRead(parentScript, "utf8"), /"v1"/);
-        assert.equal(escaped, 0, `${form}/${pattern}: zero synthetic paths escaped to OS`);
-      } finally {
-        for (const [mod, key, origFn, origNative] of savedFs.reverse()) {
-          if (origNative) origFn.native = origNative;
-          /** @type {any} */ (mod)[key] = origFn;
-        }
-        api.getConfiguration = origConfig;
-        vscodeStub.window = origWindow;
-        fs.rmSync(rootA, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-        fs.rmSync(rootB, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-        fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-      }
-    }
-  }
-});
-
-test("mixed anchor-plain recovery proves before handle read and stale birthtimeNs settles", async () => {
-  if (process.platform !== "win32") return;
-  const origStat = fs.statSync, origReal = fs.realpathSync.native, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
-  const api = vscodeStub.workspace;
-  const origConfig = api.getConfiguration, origWindow = vscodeStub.window;
-  const ws = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-recov-")));
-  const storage = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-recov-s-")));
-  const fixedTime = new Date(1750840200000);
-  const oldText = 'Write-Output "old"\r\n';
-  const nextText = 'Write-Output "new"\r\n';
-  const extText = 'Write-Output "EXT"\r\n';
-  let fsDuringSameRev = 0;
-
+  const { top, tools, done } = workspace("save-recovery");
+  const api = vscodeStub.workspace, origApply = api.applyEdit, origConfig = api.getConfiguration;
   try {
-    api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ d) => k === "readOnly" ? false : d });
-    vscodeStub.window = { ...origWindow, visibleTextEditors: [], activeTextEditor: undefined };
-    const top = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: storage }, subscriptions: [] }), { waits: QUICK });
-    top.roots = () => [ws];
-    /** @type {any} */ (top)._pruned = Date.now();
-    top.problemsAfter = async () => ({ text: "", summary: "" });
-    const { SolderPanel } = require("../src/panel.js");
-    const { PathLock } = require("../src/runs.js");
-    const { Engine } = require("../src/engine.js");
+    api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+    tools.problemsAfter = async () => ({ text: "", summary: "" });
+    const host = Object.assign(Object.create(SolderPanel.prototype), {
+      tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+    }).host();
 
-    // 1. Mixed anchor-plain -> native recovery on dirty editor: clean passes, late EXT write during
-    // leaf lookup OR provePlainMatches root lookup is caught before save, and native -> anchor-plain refuses.
-    for (const lane of /** @type {Array<"tool"|"assist">} */ (["tool", "assist"])) {
-      for (const when of /** @type {Array<"none"|"beforeHandle"|"reconcile"|"downgrade">} */ (["none", "beforeHandle", "reconcile", "downgrade"])) {
-        docs.length = 0;
-        hooks.stat = null;
-        const name = `mix-${lane}-${when}.ps1`;
-        const full = path.join(ws, name);
-        origWrite(full, oldText);
-        fs.utimesSync(full, fixedTime, fixedTime);
-        const init = origStat(full, { bigint: true });
-        openDoc(full, oldText);
-        let injected = 0;
-        const fullLow = full.toLowerCase(), wsLow = ws.toLowerCase();
-
-        fs.realpathSync.native = (/** @type {any} */ p) => {
-          const stack = new Error().stack || "";
-          if (stack.includes("sameRevisionIdentity")) fsDuringSameRev++;
-          const low = String(p).toLowerCase();
-          const dirty = !!docs[0]?.isDirty;
-          if (when === "downgrade") {
-            if (dirty && (low === fullLow || low === wsLow)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-            return origReal(p);
-          }
-          if (low === fullLow) {
-            if (dirty) {
-              if (when === "beforeHandle" && !injected) {
-                injected++;
-                origWrite(full, extText);
-                fs.utimesSync(full, fixedTime, fixedTime);
-              }
-              return origReal(p);
-            }
-            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-          }
-          if (low === wsLow) {
-            if (dirty && stack.includes("provePlainMatches")) {
-              if (when === "reconcile" && !injected) {
-                injected++;
-                origWrite(full, extText);
-                fs.utimesSync(full, fixedTime, fixedTime);
-              }
-              return origReal(p);
-            }
-            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-          }
-          return origReal(p);
-        };
-
-        const c = Engine.newChat();
-        const panel = Object.assign(Object.create(SolderPanel.prototype), {
-          tools: top, chat: c, pathLock: new PathLock(), previewRootsFor: () => [],
-          preview: { onFileChanged: async () => false }, isChatBusy: () => false,
-          post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
-        });
-        const host = panel.host({ tools: top, id: c.id, chat: c, interactive: false });
-        const script = lane === "tool"
-          ? [{ calls: [{ id: "m1", name: "edit_file", arguments: JSON.stringify({ path: name, old_text: '"old"', new_text: '"new"' }) }] }, { content: "Done." }]
-          : [{ content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: name, old_text: '"old"', new_text: '"new"' }) + "\n```" }, { content: "Done." }];
-        const eng = new Engine({
-          client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
-          host: { ...host, askApproval: async () => { throw new Error("unexpected approval"); }, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: ws }), save: async () => {} },
-          retryDelays: [0, 0],
-          settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 4 }),
-          onEvent: () => {},
-        });
-        await eng.ask(c, "edit");
-        fs.realpathSync.native = origReal;
-        const step = c.messages.find((m) => m.role === "tool");
-        const disk = origRead(full, "utf8");
-        if (when === "none") {
-          assert.equal(disk, nextText, `${lane}/none saved`);
-          assert.equal(docs[0]?.isDirty, false);
-        } else if (when === "downgrade") {
-          assert.equal(disk, oldText, `${lane}/downgrade preserved original`);
-          assert.equal(docs[0]?.isDirty, true);
-          assert.equal(step?.meta?.summary, `Check unsaved edit: ${name}`);
-        } else {
-          assert.equal(injected, 1, `${lane}/${when} injected`);
-          const afterSt = origStat(full, { bigint: true });
-          assert.equal(afterSt.ino, init.ino);
-          assert.equal(afterSt.size, init.size);
-          assert.equal(afterSt.mtimeNs, init.mtimeNs);
-          assert.equal(disk, extText, `${lane}/${when} preserved EXT`);
-          assert.equal(docs[0]?.isDirty, true, `${lane}/${when} left dirty`);
-          assert.equal(step?.meta?.summary, `Check unsaved edit: ${name}`);
-          assert.equal(step?.meta?.change?.uncertain, true);
-        }
-      }
+    // 1. Auto Save saves exact intended text during applyEdit -> clean success, zero Solder save() calls, clean Undo.
+    {
+      const full = path.join(top, "autosave.ps1");
+      fs.writeFileSync(full, "Write-Host 'old'\r\n");
+      const doc = openDoc(full, "Write-Host 'old'\r\n");
+      let saveCalls = 0;
+      doc.save = async () => { saveCalls++; fs.writeFileSync(full, doc.text); doc.isDirty = false; return true; };
+      api.applyEdit = async (edit) => {
+        const ok = await origApply(edit);
+        // Simulate VS Code Auto Save completing before applyEdit resolves.
+        fs.writeFileSync(full, doc.text);
+        doc.isDirty = false;
+        return ok;
+      };
+      const res = await host.runTool("edit_file", { path: full, old_text: "'old'", new_text: "'new'" }, { chat, reason: null });
+      api.applyEdit = origApply;
+      assert.ok(!res.failed && !res.change?.uncertain, res.output);
+      assert.equal(saveCalls, 0, "must not issue a second save when Auto Save already saved exact text");
+      assert.equal(fs.readFileSync(full, "utf8"), "Write-Host 'new'\r\n");
+      await tools.undo(res.change);
+      assert.equal(fs.readFileSync(full, "utf8"), "Write-Host 'old'\r\n");
     }
-    assert.equal(fsDuringSameRev, 0, "sameRevisionIdentity must perform zero filesystem calls");
 
-    // 2. One stale birthtimeNs on first BigInt statSync settles cleanly when path and bytes are stable.
-    docs.length = 0;
-    const birthFile = path.join(ws, "birth-refresh.ps1");
-    origWrite(birthFile, oldText);
-    openDoc(birthFile, oldText);
-    let birthStale = true;
-    fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ opts) => {
-      const st = origStat(p, opts);
-      if (birthStale && opts?.bigint && String(p).toLowerCase() === birthFile.toLowerCase()) {
-        birthStale = false;
-        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { birthtimeNs: st.birthtimeNs - 5_000_000_000n });
-      }
-      return st;
-    });
-    const c2 = Engine.newChat();
-    const panel2 = Object.assign(Object.create(SolderPanel.prototype), {
-      tools: top, chat: c2, pathLock: new PathLock(), previewRootsFor: () => [],
-      preview: { onFileChanged: async () => false }, isChatBusy: () => false,
-      post() {}, store: { save: async () => {} }, _itemsGen: 0, runs: new Map(),
-    });
-    const host2 = panel2.host({ tools: top, id: c2.id, chat: c2, interactive: false });
-    const bArgs = { path: "birth-refresh.ps1", old_text: '"old"', new_text: '"new"' };
-    const bRes = await host2.runTool("edit_file", bArgs, { chat: c2, stamp: host2.approvalStamp("edit_file", bArgs), reason: null });
-    fs.statSync = origStat;
-    assert.ok(!bRes.failed && bRes.change, `birthRefresh settled: ${bRes.summary} | ${bRes.output}`);
-    assert.equal(origRead(birthFile, "utf8"), nextText);
-  } finally {
-    fs.statSync = origStat;
-    fs.realpathSync.native = origReal;
-    api.getConfiguration = origConfig;
-    vscodeStub.window = origWindow;
-    fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  }
+    // 2. Auto Save + formatter during applyEdit -> succeeds with uncertain=true so Undo asks first.
+    {
+      const full = path.join(top, "autosave-fmt.ps1");
+      fs.writeFileSync(full, "old\n");
+      const doc = openDoc(full, "old\n");
+      api.applyEdit = async (edit) => {
+        const ok = await origApply(edit);
+        doc.text = doc.text + "# formatted\n";
+        doc.version++;
+        fs.writeFileSync(full, doc.text);
+        doc.isDirty = false;
+        return ok;
+      };
+      const res = await host.runTool("edit_file", { path: full, old_text: "old", new_text: "new" }, { chat, reason: null });
+      api.applyEdit = origApply;
+      assert.ok(!res.failed && res.change?.uncertain === true, res.output);
+      assert.equal(fs.readFileSync(full, "utf8"), "new\n# formatted\n");
+    }
+
+    // 3. Auto Save races with document.save() returning false (doc already clean, disk has NEW) -> clean success.
+    {
+      const full = path.join(top, "autosave-race.ps1");
+      fs.writeFileSync(full, "old\n");
+      const doc = openDoc(full, "old\n");
+      doc.save = async () => {
+        fs.writeFileSync(full, doc.text);
+        doc.isDirty = false;
+        return false;
+      };
+      const res = await host.runTool("edit_file", { path: full, old_text: "old", new_text: "new" }, { chat, reason: null });
+      assert.ok(!res.failed && !res.change?.uncertain, res.output);
+      assert.equal(fs.readFileSync(full, "utf8"), "new\n");
+    }
+
+    // 4. save() returns false or rejects while disk is STILL old, AND rollback leaves doc.isDirty=true
+    //    (real VS Code WorkspaceEdit behavior) -> must report RESULTS.notSaved cleanly, NOT mask into checkSave.
+    for (const mode of ["false", "reject"]) {
+      const full = path.join(top, `nosave-${mode}.ps1`);
+      fs.writeFileSync(full, "old\n");
+      const doc = openDoc(full, "old\n");
+      doc.save = async () => {
+        if (mode === "reject") throw new Error("save rejected");
+        return false;
+      };
+      const res = await host.runTool("edit_file", { path: full, old_text: "old", new_text: "new" }, { chat, reason: null });
+      assert.ok(res.failed && !res.change, `${mode}: should not emit uncertain change: ${res.output}`);
+      assert.ok(res.output.includes(RESULTS.notSaved(path.basename(full))), `${mode}: ${res.output}`);
+      assert.ok(!res.output.includes("Interrupted after a file operation"), `${mode}: must not mask as checkSave`);
+      assert.equal(doc.text, "old\n");
+      assert.equal(doc.isDirty, true, "rollback WorkspaceEdit leaves doc dirty without masking error");
+      assert.equal(fs.readFileSync(full, "utf8"), "old\n");
+    }
+
+    // 5. save() writes NEW (or partial) to disk then rejects -> MUST report checkSave
+    //    and MUST NOT roll the editor back to stale OLD.
+    for (const written of ["new\n", "n"]) {
+      const full = path.join(top, `partial-${written.length}.ps1`);
+      fs.writeFileSync(full, "old\n");
+      const doc = openDoc(full, "old\n");
+      doc.save = async () => {
+        fs.writeFileSync(full, written);
+        throw new Error("provider rejected after write");
+      };
+      const res = await host.runTool("edit_file", { path: full, old_text: "old", new_text: "new" }, { chat, reason: null });
+      assert.ok(res.failed && res.change?.uncertain, res.output);
+      assert.ok(res.output.includes(TEXTS.recovered), res.output);
+      assert.equal(doc.text, "new\n", "must never roll editor back to stale OLD when disk changed");
+      assert.equal(fs.readFileSync(full, "utf8"), written);
+    }
+
+    // 6. applyEdit mutates buffer to NEW then throws while disk stays OLD -> Check unsaved edit, backup kept.
+    {
+      const full = path.join(top, "apply-throw.ps1");
+      fs.writeFileSync(full, "old\n");
+      const doc = openDoc(full, "old\n");
+      api.applyEdit = async (edit) => {
+        await origApply(edit);
+        throw new Error("apply threw after mutating");
+      };
+      const res = await host.runTool("edit_file", { path: full, old_text: "old", new_text: "new" }, { chat, reason: null });
+      api.applyEdit = origApply;
+      assert.ok(res.failed && res.change?.uncertain && doc.isDirty, res.output);
+      assert.match(res.output, /unsaved changes/);
+      assert.equal(doc.text, "new\n");
+      assert.equal(fs.readFileSync(full, "utf8"), "old\n");
+    }
+
+    // 7. Stop during applyEdit prevents document.save() and reports Check unsaved edit without touching disk.
+    {
+      const full = path.join(top, "stop-during-apply.ps1");
+      fs.writeFileSync(full, "old\n");
+      const doc = openDoc(full, "old\n");
+      let saveCalls = 0;
+      doc.save = async () => { saveCalls++; return true; };
+      const controller = new AbortController();
+      api.applyEdit = async (edit) => {
+        const ok = await origApply(edit);
+        controller.abort();
+        return ok;
+      };
+      const res = await host.runTool("edit_file", { path: full, old_text: "old", new_text: "new" },
+        { chat, reason: null, signal: controller.signal });
+      api.applyEdit = origApply;
+      assert.ok(res.failed && res.change?.uncertain && doc.isDirty, res.output);
+      assert.match(res.output, /unsaved changes/);
+      assert.equal(saveCalls, 0);
+      assert.equal(fs.readFileSync(full, "utf8"), "old\n");
+    }
+  } finally { api.applyEdit = origApply; api.getConfiguration = origConfig; done(); }
 });

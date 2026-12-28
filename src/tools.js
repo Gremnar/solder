@@ -106,23 +106,12 @@ class ToolError extends Error {
 
 /** A save that went through, but the disk doesn't hold the text it was given: a commit to check, never one undone. */
 class SavedOtherwise extends ToolError {}
-/** The versioned edit ran but Solder stopped before requesting a save. */
+/** The versioned edit ran but Solder stopped before requesting a save (or rollback failed). */
 class UnsavedEdit extends ToolError {}
-class UnverifiedFile extends ToolError {
-  /** @param {string} message @param {string} [reason] */
-  constructor(message, reason = "") {
-    super(message);
-    this.reason = reason;
-  }
-}
-/** Internal privacy-safe verification refusal reason (never leaks paths or OS text). */
-class VerificationError extends Error {
-  /** @param {string} reason */
-  constructor(reason) {
-    super(reason);
-    this.reason = reason;
-  }
-}
+/** A failed/rejected save where disk was confirmed unchanged and the editor text was rolled back cleanly. */
+class SaveReverted extends ToolError {}
+/** A failed/rejected save or unexpected post-apply state where disk changed or could not be confirmed unchanged. */
+class SaveUncertain extends ToolError {}
 
 /** Only an intact created/copied item can be retried from the local Undo UI. */
 class TrashFailed extends Error {
@@ -259,14 +248,27 @@ class WorkspaceTools {
         } catch { return ""; }
       };
       const bound = stamp();
+      const sameBound = (/** @type {string} */ now) => {
+        if (!bound || !now) return false;
+        if (now === bound) return true;
+        if (process.platform !== "win32") return false;
+        try {
+          const a = JSON.parse(bound), b = JSON.parse(now);
+          if (a[0] !== b[0] || !Array.isArray(a[1]) || !Array.isArray(b[1]) || a[1].length !== b[1].length) return false;
+          return a[1].every((/** @type {any[]} */ ea, /** @type {number} */ i) => {
+            const eb = b[1][i];
+            return eb && sameTargetPath(ea[0], eb[0], folders[i]) && ea[1] === eb[1] && ea[2] === eb[2] && ea[3] === eb[3];
+          });
+        } catch { return false; }
+      };
       const currentAsync = async (/** @type {Map<string,string>|undefined} */ homes, /** @type {AbortSignal|undefined} */ signal) =>
-        !!bound && !signal?.aborted && JSON.stringify(root.roots()) === JSON.stringify(roots) && (await stampAsync(homes, signal)) === bound
+        !!bound && !signal?.aborted && JSON.stringify(root.roots()) === JSON.stringify(roots) && sameBound(await stampAsync(homes, signal))
           && !signal?.aborted && JSON.stringify(root.roots()) === JSON.stringify(roots);
       /** @type {WeakMap<AbortSignal, Promise<boolean>>} */
       const queued = new WeakMap();
       child.location = { base, roots, folder: child.folder, project: scope.project || "", home: scope.home || "", binding: bound,
         current: (/** @type {Map<string,string>|undefined} */ homes, /** @type {import("node:fs").BigIntStats|undefined} */ first) =>
-          !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && stamp(homes, first) === bound,
+          !!bound && JSON.stringify(root.roots()) === JSON.stringify(roots) && sameBound(stamp(homes, first)),
         currentAsync: (/** @type {Map<string,string>|undefined} */ homes, /** @type {AbortSignal|undefined} */ signal = undefined) => {
           if (homes || !signal) return currentAsync(homes, signal);
           // Readers ready together may share the next workspace lookup. Detach before the
@@ -525,22 +527,26 @@ class WorkspaceTools {
     } catch { return null; }
   }
 
-  /** Bind a decision to the resolved disk targets and unsaved editor versions.
-   * Use only metadata while deciding whether to ask, without reading file contents.
-   * @param {string[]} paths @param {boolean} [trees] @param {boolean} [metadataOnly]
-   * @param {string} [initialDigest] Already read for a single clean edit. Commit and recovery always read again. */
-  targetStamp(paths, trees = false, metadataOnly = false, initialDigest) {
+  /** Bind a decision to target paths and unsaved editor versions.
+   * File edits compare actual bytes via a fresh handle (independent of timestamps, file IDs, or native realpath);
+   * move/remove/folder checks use metadata only so large trees are not hashed.
+   * @param {string[]} paths @param {boolean} [trees] @param {boolean} [metadataOnly] */
+  targetStamp(paths, trees = false, metadataOnly = false) {
     return JSON.stringify(paths.map((full) => {
       const dirty = this.editors(full, true)
         .map((d) => [d.uri.fsPath, d.version, hash(d.getText())]);
       let disk;
       try {
         const st = fs.statSync(full);
-        disk = !metadataOnly && st.isFile() && st.size <= 5 * 1024 * 1024
-          ? [st.dev, st.ino, initialDigest ?? hashBytes(fs.readFileSync(full))]
-          : [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, trees && st.isDirectory() ? treeStamp(full, metadataOnly) : ""];
+        if (!metadataOnly) {
+          disk = st.isFile()
+            ? (st.size <= 5 * 1024 * 1024 ? ["f", hashBytes(readHandleBytes(full))] : ["s", st.size])
+            : ["d", trees && st.isDirectory() ? treeStamp(full, false) : ""];
+        } else {
+          disk = [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, trees && st.isDirectory() ? treeStamp(full, true) : ""];
+        }
       } catch (error) { disk = /** @type {any} */ (error).code; }
-      return [full, realPath(full), disk, dirty];
+      return [full, metadataOnly ? realPath(full) : "", disk, dirty];
     }));
   }
 
@@ -554,10 +560,9 @@ class WorkspaceTools {
     return undefined;
   }
 
-  /** Only an ordinary, already permitted parent edit may read bytes before waiting
-   * on the lock. Cards, workers awaiting scope checks and dirty files stay strict.
-   * @param {string} name @param {any} args @param {boolean} [direct] @param {any} [edit] @param {any} [baseline] */
-  approvalStamp(name, args, direct = false, edit = this.editTarget(name, args), baseline = undefined) {
+  /** Bind an approval card or queued worker check to the target's state.
+   * @param {string} name @param {any} args @param {any} [edit] */
+  approvalStamp(name, args, edit = this.editTarget(name, args)) {
     if (name === "move_item") {
       try {
         const from = this.resolve(args.from).full;
@@ -566,36 +571,9 @@ class WorkspaceTools {
         return this.targetStamp([from, into ? path.join(to, path.basename(from)) : to], false, true);
       } catch { /* invalid paths fail in moveItem */ }
     }
-    const paths = this.lockPaths(name, args, edit);
-    const stamp = this.targetStamp(paths, name === "remove_item", true);
-    if (direct && paths.length && (name === "edit_file" || name === "write_file")
-      && edit && !this.needsApproval(name, args, false, edit) && (!this.location || this.location.current())) {
-      try {
-        const file = edit;
-        if (file.inside && !file.builtin && file.full === paths[0]) {
-          const st = fs.statSync(file.full, { bigint: true });
-          if (st.isFile() && st.ino && st.size <= 5 * 1024 * 1024) {
-            const rev = editRevision(file, { initial: st, stage: "initial stamp", baseline: baseline ? [baseline] : undefined });
-            const currentStamp = rev.settled ? this.targetStamp(paths, name === "remove_item", true) : stamp;
-            return { stamp: currentStamp, ...rev };
-          }
-        }
-      } catch (error) {
-        if (!notFoundError(error)) {
-          const detail = error instanceof UnverifiedFile && error.reason
-            ? error.reason
-            : "initial stamp: stat failed" + codeSuffix(error);
-          return { unverified: detail }; // an inconsistent read cannot grant a write
-        }
-      }
-    }
-    return stamp;
-  }
-
-  /** Pure comparison of two editRevision identities (no filesystem I/O).
-   * @param {any} a @param {any} b */
-  sameRevision(a, b) {
-    return sameRevisionIdentity(a, b);
+    const metadataOnly = name !== "edit_file" && name !== "write_file";
+    const paths = metadataOnly ? this.lockPaths(name, args, edit) : (edit?.full && !edit.builtin ? [edit.full] : []);
+    return this.targetStamp(paths, name === "remove_item", metadataOnly);
   }
 
   /** @param {any} change */
@@ -610,25 +588,14 @@ class WorkspaceTools {
 
   /** @param {any} change */
   redirected(change) {
-    if (change.targets && this.undoPaths(change).some((full, i) => realPath(full) !== change.targets[i])) return true;
-    if (change.anchor) {
-      const { depth, digest } = change.anchor;
-      if (typeof digest !== "string" || !digest) return true;
-      try {
-        const leaf = fs.lstatSync(change.path, { bigint: true, throwIfNoEntry: false });
-        if (leaf?.isSymbolicLink()) return true;
-      } catch { return true; }
-      const root = anchorRootAtDepth(change.path, depth);
-      const now = root ? directoryAnchor(change.path, root) : null;
-      if (!now || now.digest !== digest) return true;
-    }
-    return false;
+    return !!change.targets && this.undoPaths(change).some((full, i) => !sameTargetPath(realPath(full), change.targets[i], full));
   }
 
   /** Bind a forced move to the displaced entry before the confirmation dialog.
    * @param {any} change @param {string} [collision] */
   undoStamp(change, collision = change.moved && !this.redirected(change) ? collisionStamp(change.from) : "") {
-    const stamp = this.targetStamp(this.undoPaths(change), true, true);
+    const metadataOnly = !!(change.moved || change.removed || change.folder);
+    const stamp = this.targetStamp(this.undoPaths(change), true, metadataOnly);
     return change.moved ? JSON.stringify([stamp, collision]) : stamp;
   }
 
@@ -853,7 +820,7 @@ class WorkspaceTools {
       if (isNetwork(real()) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
         .some((folder) => within(real(), realOf(folder)))) throw new ToolError(RESULTS.networkPath);
     }
-    return { uri: vscode.Uri.file(full), full, inside, ...(home ? { anchorRoot: home } : {}), real: realFull, shown: this.shown(full), builtin: false,
+    return { uri: vscode.Uri.file(full), full, inside, real: realFull, shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
   }
 
@@ -1085,7 +1052,7 @@ class WorkspaceTools {
     const [real, current] = await Promise.all([realPathAsync(file.full, signal),
       this.location ? this.location.currentAsync(undefined, signal) : true]);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
-    if (!current || real !== file.real || (!file.inside && this.needsApproval("read_file", { path: file.full }, false, file) !== (ctx.reason ?? null))) {
+    if (!current || !sameTargetPath(real, file.real, file.full) || (!file.inside && this.needsApproval("read_file", { path: file.full }, false, file) !== (ctx.reason ?? null))) {
       throw new ToolError(TEXTS.targetChanged);
     }
   }
@@ -2781,41 +2748,48 @@ class WorkspaceTools {
 
   // File operations are recorded before optional diagnostics. A provider may reject after
   // changing the file. Retain the backup in that case and require confirmation to restore.
-  /** @param {any} ctx @param {any} change @param {string} stamp @param {() => Promise<string>} apply @param {string} before */
-  async commitText(ctx, change, stamp, apply, before) {
+  /** @param {any} ctx @param {any} change @param {string | undefined} diskBefore
+   * @param {(markMutating: () => void) => Promise<string>} apply @param {string} before @param {string} [resolvedTarget] */
+  async commitText(ctx, change, diskBefore, apply, before, resolvedTarget) {
     // Process queued Stop and editor changes before the final synchronous
     // checks. Never yield between those checks and starting the write.
     await new Promise(resolve => setImmediate(resolve));
     const blocked = ctx.guard?.();
     if (blocked) throw new ToolError(blocked.output);
-    if (ctx.signal?.aborted || this.targetStamp([change.path]) !== stamp) throw new ToolError(TEXTS.targetChanged);
+    if (ctx.signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
     this.openTarget(change.path);
-    const anchorRoot = this.rootOf(change.path);
-    change.targets = [realPath(change.path)];
-    if (!change.created) {
-      const anchor = destinationAnchor(change.path, anchorRoot);
-      if (anchor) change.anchor = anchor;
-    }
+    change.targets = [resolvedTarget ?? realPath(change.path)];
+    let mutating = false;
     let saved;
     try {
-      saved = await apply();
-      if (!change.anchor) {
-        const anchor = destinationAnchor(change.path, anchorRoot);
-        if (anchor) change.anchor = anchor;
-      }
+      saved = await apply(() => { mutating = true; });
       change.after = hash(saved);
       change.afterCode = hash(stripSignatureBlock(saved));
     } catch (error) {
-      if (error instanceof UnverifiedFile) throw error;
+      if (!mutating || error instanceof SaveReverted) {
+        if (!(error instanceof ToolError)) throw new ToolError(RESULTS.notWritable(change.shown));
+        throw error;
+      }
       if (change.created && /** @type {any} */ (error)?.code === "EEXIST") throw new ToolError(TEXTS.targetChanged);
-      // A save that lost text may have written the very bytes that were there: it happened all the same.
-      if (this.targetStamp([change.path]) === stamp && !(error instanceof SavedOtherwise)) {
+      if (error instanceof UnsavedEdit) {
+        change.uncertain = true;
+        await ctx.onChange?.(change);
+        return { failed: true, change, output: error.message, summary: "Check unsaved edit: " + change.shown };
+      }
+      if (error instanceof SaveUncertain || error instanceof SavedOtherwise) {
+        change.uncertain = true;
+        await ctx.onChange?.(change);
+        return { failed: true, change, output: RESULTS.checkSave(change.shown), summary: "Check file: " + change.shown };
+      }
+      // Unexpected error after mutation started: compare actual disk bytes (not timestamps, IDs or dirty version).
+      const diskNow = safeReadDigest(change.path);
+      const diskSame = diskBefore !== undefined ? diskNow === diskBefore : (change.created ? diskNow === undefined : false);
+      if (diskSame) {
         if (!(error instanceof ToolError)) throw new ToolError(RESULTS.notWritable(change.shown));
         throw error;
       }
       change.uncertain = true;
       await ctx.onChange?.(change);
-      if (error instanceof UnsavedEdit) return { failed: true, change, output: error.message, summary: "Check unsaved edit: " + change.shown };
       return { failed: true, change, output: RESULTS.checkSave(change.shown), summary: "Check file: " + change.shown };
     }
     // Only a successful commit supplies text evidence. It never goes on the Undo record.
@@ -2831,12 +2805,8 @@ class WorkspaceTools {
    * (then the problems check waits for that last edit, against the file as it was before the first)
    */
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
-    const file = this.resolve(args.path);
-    const stamp = this.targetStamp([file.full], false, false, ctx.revision?.digest);
-    const { document, text, old, found, revision } = await this.plannedEdit(args, ctx.signal, file);
-    if (ctx.revision && revision?.digest !== ctx.revision.digest) {
-      throw new ToolError(RESULTS.unverified(file.shown, revision ? "editor sync: contents changed after initial check" : "editor sync: editor became dirty after initial check"));
-    }
+    const file = ctx.resolved || this.resolve(args.path);
+    const { document, text, old, found, diskBefore } = await this.plannedEdit(args, ctx.signal, file);
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = this.rulesFirst(file, chat);
     if (rules) return rules;
@@ -2847,13 +2817,12 @@ class WorkspaceTools {
     const before = this.baseline(file, hint);
     const backup = await this.backup(chat, file, text);
     const change = { path: file.full, shown: file.shown, backup, created: false, after: "", afterCode: "" };
-    const uncertain = await this.commitText(ctx, change, stamp, async () => {
+    const uncertain = await this.commitText(ctx, change, diskBefore, async (markMutating) => {
       if (document.getText() !== text || document.isClosed) throw new ToolError(TEXTS.targetChanged);
       const edit = new vscode.WorkspaceEdit();
       edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
-      await applyTextEdit(edit, file, document, revision, ctx, () => this.openTarget(file.full));
-      return committedAs(document, file, await saveOrRevert(document, file, text, next, change, ctx.checkAdmission), next);
-    }, text);
+      return applyAndSaveText(edit, file, document, text, next, diskBefore, change, ctx, () => this.openTarget(file.full), markMutating);
+    }, text, file.real);
     if (uncertain) return uncertain;
     const removed = lineCount(old);
     const added = lineCount(replaced);
@@ -2883,10 +2852,10 @@ class WorkspaceTools {
     const already = this.openTarget(file.full);
     const document = await vscode.workspace.openTextDocument(already?.uri || file.uri);
     if (!sameEditorPath(document.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
-    const revision = await freshen(document, file, signal);
+    const diskBefore = await freshen(document, file, signal);
     const text = document.getText();
     const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-    return { file, document, text, eol, revision, ...planEdit(file.shown, text, args, eol) };
+    return { file, document, text, eol, diskBefore, ...planEdit(file.shown, text, args, eol) };
   }
 
   /** An edit's result, once it's made. */
@@ -2901,8 +2870,7 @@ class WorkspaceTools {
 
   /** @param {any} args @param {any} chat @param {{group: string, more: boolean}} [hint] as editFile's */
   async writeFile(args, chat, hint, /** @type {any} */ ctx = {}) {
-    const file = this.resolve(args.path);
-    const stamp = this.targetStamp([file.full], false, false, ctx.revision?.digest);
+    const file = ctx.resolved || this.resolve(args.path);
     this.assertNotBuiltin(file);
     const content = String(args.content);
     let exists = false;
@@ -2918,12 +2886,10 @@ class WorkspaceTools {
     }
     let open = this.openTarget(file.full);
     // VS Code's copy made the disk's first (as an edit does): the backup, and the "unchanged" check, are of what's there.
-    let revision = open ? await freshen(open, file, ctx.signal) : undefined;
+    let diskBefore = open ? await freshen(open, file, ctx.signal) : undefined;
     // #5: a file that isn't open is read as its encoding says (UTF-16 included), so its backup is its text.
-    const raw = exists && !open ? fs.readFileSync(file.full) : null;
-    if (ctx.revision && (raw ? hashBytes(raw) : revision?.digest) !== ctx.revision.digest) {
-      throw new ToolError(RESULTS.unverified(file.shown, raw || revision ? "pre-write: contents changed after initial check" : "pre-write: editor became dirty after initial check"));
-    }
+    const raw = exists && !open ? readHandleBytes(file.full) : null;
+    if (raw) diskBefore = hashBytes(raw);
     const previous = exists ? (open ? open.getText() : decodeText(/** @type {Buffer} */ (raw))) : "";
     if (previous === null) throw new ToolError(RESULTS.notText(file.shown)); // a binary file: no text to keep for Undo
     if (exists && hash(previous) === hash(content)) return { unchanged: hash(previous), output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
@@ -2941,11 +2907,13 @@ class WorkspaceTools {
     if (exists && !open && !legacy) {
       open = await vscode.workspace.openTextDocument(file.uri);
       if (!sameEditorPath(open.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
-      revision = await freshen(open, file, ctx.signal);
-      if (!revision || revision.digest !== hashBytes(/** @type {Buffer} */ (raw))) {
-        throw new ToolError(RESULTS.unverified(file.shown, revision ? "editor sync: contents changed while opening" : "editor sync: editor became dirty while opening"));
+      if (open.isDirty) throw new ToolError(TEXTS.targetChanged);
+      if (legacyEncodingOf(open) || hash(open.getText()) !== hash(previous)) {
+        const freshDigest = await freshen(open, file, ctx.signal);
+        if (freshDigest !== diskBefore || open.isDirty || hash(open.getText()) !== hash(previous)) {
+          throw new ToolError(TEXTS.targetChanged);
+        }
       }
-      if (open.isDirty || hash(open.getText()) !== hash(previous)) throw new ToolError(TEXTS.targetChanged);
     }
     if (open) keepsText(open, content);
     const backup = exists ? await this.backup(chat, file, previous) : "";
@@ -2956,16 +2924,16 @@ class WorkspaceTools {
     if (!exists) {
       const blocked = ctx.guard?.();
       if (blocked) return blocked;
-      if (ctx.signal?.aborted || this.targetStamp([file.full]) !== stamp) throw new ToolError(TEXTS.targetChanged);
+      if (ctx.signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
       try { await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(file.full))); }
       catch { throw new ToolError(RESULTS.notWritable(file.shown)); }
     }
     const change = { path: file.full, shown: file.shown, backup, created: !exists, madeFolder, after: "", afterCode: "" };
-    const uncertain = await this.commitText(ctx, change, stamp, async () => {
+    const uncertain = await this.commitText(ctx, change, diskBefore, async (markMutating) => {
       if (legacy && replacement) {
         Object.assign(change, { windows1252: true, bytesAfter: hashBytes(replacement) });
         if (this.openTarget(file.full)) throw new ToolError(TEXTS.targetChanged);
-        replaceClosedBytes(file.full, legacy, replacement);
+        replaceClosedBytes(file.full, legacy, replacement, markMutating);
         return content;
       }
       if (open) {
@@ -2974,12 +2942,12 @@ class WorkspaceTools {
         const edit = new vscode.WorkspaceEdit();
         const next = toEol(content, open.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
         edit.replace(open.uri, new vscode.Range(open.positionAt(0), open.positionAt(current.length)), next);
-        await applyTextEdit(edit, file, open, revision, ctx, () => this.openTarget(file.full));
-        return committedAs(open, file, await saveOrRevert(open, file, current, next, change, ctx.checkAdmission), next);
+        return applyAndSaveText(edit, file, open, current, next, diskBefore, change, ctx, () => this.openTarget(file.full), markMutating);
       }
+      markMutating();
       fs.writeFileSync(file.full, content, { flag: "wx", encoding: "utf8" });
       return content;
-    }, previous);
+    }, previous, file.real);
     if (uncertain) return uncertain;
     if (!exists) await vscode.workspace.openTextDocument(file.uri).then(() => {}, () => {}); // lets language servers look
     const lines = lineCount(content);
@@ -3577,16 +3545,14 @@ class WorkspaceTools {
     const already = this.openTarget(change.path);
     const document = await vscode.workspace.openTextDocument(already?.uri || uri);
     if (!sameEditorPath(document.uri.fsPath, change.path)) throw new ToolError(TEXTS.targetChanged);
-    const file = { full: change.path, shown: change.shown, anchorRoot: this.rootOf(change.path),
+    const file = { full: change.path, shown: change.shown,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
-    const revision = await freshen(document, file);
+    const diskBefore = await freshen(document, file);
     verify();
     const now = document.getText();
     const edit = new vscode.WorkspaceEdit();
     edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(now.length)), text);
-    // A forced restore must stay bound to the exact revision confirmed by the user.
-    await applyTextEdit(edit, file, document, revision, { strict: force || confirmed !== undefined }, () => this.openTarget(change.path));
-    await saveOrRevert(document, file, now, text);
+    await applyAndSaveText(edit, file, document, now, text, diskBefore, null, {}, () => this.openTarget(change.path));
   }
 
   /** Where every chat's backups live (one folder per chat). */
@@ -4049,430 +4015,70 @@ function diskTextIfNewer(document, full, bytes) {
   return hash(disk) === hash(document.getText()) ? null : disk;
 }
 
-/** Sanitize a Node/libuv error code for privacy-safe diagnostics (no paths or OS messages). @param {any} error */
-function codeSuffix(error) {
-  const code = typeof error?.code === "string" ? error.code.trim().toUpperCase() : "";
-  return /^[A-Z0-9_]{1,24}$/.test(code) ? ` (${code})` : "";
-}
-
-/** @param {string} reason @param {any} [error] */
-function verificationError(reason, error) {
-  return new VerificationError(reason + (error ? codeSuffix(error) : ""));
-}
-
-/** Which stat fields disagreed between two BigIntStats snapshots, in fixed order.
- * @param {import("node:fs").BigIntStats} a @param {import("node:fs").BigIntStats} b */
-function statDiffFields(a, b) {
-  /** @type {string[]} */
-  const diff = [];
-  if (a.dev !== b.dev) diff.push("dev");
-  if (a.ino !== b.ino) diff.push("ino");
-  if (a.size !== b.size) diff.push("size");
-  if (a.birthtimeNs !== b.birthtimeNs) diff.push("birthtime");
-  if (a.mtimeNs !== b.mtimeNs) diff.push("mtime");
-  if (a.ctimeNs !== b.ctimeNs) diff.push("ctime");
-  return diff;
-}
-
-const NATIVE_NAME_FALLBACK = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "ENOTSUP", "UNKNOWN", "ENOENT"]);
-
-/** @param {any} error */
-function errorCode(error) {
-  return typeof error?.code === "string" ? error.code.trim().toUpperCase() : "";
-}
-
-/**
- * Bind `full` to its real destination. On the normal path, one native realpath call suffices.
- * Only on Windows when native realpath fails with an allowlisted unsupported/denied driver error
- * (EACCES/EPERM/EINVAL/ENOSYS/ENOTSUP/UNKNOWN/ENOENT) does this fall back to proving via fresh
- * lstat that the leaf still exists as a regular non-link file with matching identity, anchored
- * beneath either a natively-resolved parent/ancestor or, for inside-workspace files with nonzero
- * file and root IDs and a live workspace binding, a verified plain-directory chain up to
- * `anchorRoot`. Never falls back on EIO, genuine disappearance, unverified paths, or unresolved links.
- * @param {string} full @param {import("node:fs").BigIntStats} fileStat @param {string} [anchorRoot]
- * @param {() => boolean} [scopeCurrent]
- * @returns {string}
- */
-function verifiedPathIdentity(full, fileStat, anchorRoot = "", scopeCurrent = undefined) {
-  const resolved = path.resolve(full);
-  try {
-    const native = fs.realpathSync.native(resolved);
-    if (native) return JSON.stringify(["native", native]);
-  } catch (error) {
-    if (process.platform !== "win32" || !NATIVE_NAME_FALLBACK.has(errorCode(error))) {
-      throw verificationError("native path check failed", error);
-    }
+/** Whether two resolved paths for the same logical `full` represent the same target
+ * (tolerating transient Windows mapped-drive <-> UNC fallback when native realpath fails).
+ * @param {string} a @param {string} b @param {string} full */
+function sameTargetPath(a, b, full) {
+  if (a === b) return true;
+  if (process.platform !== "win32") return false;
+  const la = a.toLowerCase(), lb = b.toLowerCase();
+  if (la === lb) return true;
+  const lf = path.resolve(full).toLowerCase();
+  if (/^[a-z]:\\/.test(lf)) {
+    if (la === lf && isNetwork(b)) return true;
+    if (lb === lf && isNetwork(a)) return true;
   }
-
-  let leaf;
-  try { leaf = fs.lstatSync(resolved, { bigint: true }); }
-  catch (error) { throw verificationError("leaf lstat failed", error); }
-  if (!leaf.isFile() || leaf.isSymbolicLink()) throw verificationError("leaf is a link or not a regular file");
-  if (leaf.dev !== fileStat.dev || leaf.ino !== fileStat.ino || leaf.birthtimeNs !== fileStat.birthtimeNs) {
-    throw verificationError("leaf and stat identity disagreed: " + statDiffFields(leaf, fileStat).join("/"));
-  }
-
-  /** @param {import("node:fs").BigIntStats} st */
-  const dirId = (st) => [String(st.dev), String(st.ino), String(st.birthtimeNs)];
-  const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
-  const stopDir = trustedRoot || path.parse(resolved).root;
-  const stopKey = stopDir.toLowerCase();
-  const trustedKey = trustedRoot.toLowerCase();
-  /** @type {Array<[string, string[]]>} */
-  const segments = [];
-  let at = path.dirname(resolved);
-  for (let depth = 0; depth < 128; depth++) {
-    const atKey = at.toLowerCase();
-    const atStop = atKey === stopKey || path.dirname(at) === at;
-    const isTrustedRoot = !!trustedRoot && atKey === trustedKey;
-    let lst = null;
-    if (!isTrustedRoot) {
-      try { lst = fs.lstatSync(at, { bigint: true }); }
-      catch (error) { throw verificationError("parent lstat failed", error); }
-    }
-    const tryNative = depth === 0 || (lst && lst.isSymbolicLink()) || atStop;
-    if (tryNative) {
-      try {
-        const nativeDir = fs.realpathSync.native(at);
-        if (nativeDir) {
-          const targetSt = lst && !lst.isSymbolicLink() ? lst : fs.statSync(at, { bigint: true });
-          if (!targetSt.isDirectory()) throw verificationError("anchor is not a directory");
-          return JSON.stringify(["anchor-native", nativeDir, path.relative(at, resolved), dirId(targetSt), segments]);
-        }
-      } catch (error) {
-        if (error instanceof VerificationError) throw error;
-        if (lst?.isSymbolicLink()) throw verificationError("link target could not be verified", error);
-        if (!NATIVE_NAME_FALLBACK.has(errorCode(error))) throw verificationError("native path check failed", error);
-      }
-    }
-    if (lst) {
-      if (lst.isSymbolicLink()) throw verificationError("link target could not be verified");
-      if (!lst.isDirectory()) throw verificationError("parent is not a directory");
-      segments.push([path.basename(at) || at, dirId(lst)]);
-    } else {
-      let rootSt;
-      try { rootSt = fs.statSync(at, { bigint: true }); }
-      catch (error) { throw verificationError("anchor stat failed", error); }
-      if (!rootSt.isDirectory()) throw verificationError("anchor is not a directory");
-      if (scopeCurrent && !scopeCurrent()) throw verificationError("workspace root binding changed");
-      if (!fileStat.ino || !rootSt.ino) throw verificationError("no native anchor and zero file ID");
-      segments.push([atKey, dirId(rootSt)]);
-      return JSON.stringify(["anchor-plain", atKey, path.relative(at, resolved), segments]);
-    }
-    if (atStop || path.dirname(at) === at) {
-      throw verificationError("no native anchor outside workspace");
-    }
-    at = path.dirname(at);
-  }
-  throw verificationError("path depth limit exceeded");
-}
-
-/** Re-verify a recorded plain non-link directory chain and leaf identity right now.
- * @param {string} full @param {string} rootKey @param {Array<[string, string[]]>} segments
- * @param {string} dev @param {string} ino @param {string} birth */
-function verifyPlainChain(full, rootKey, segments, dev, ino, birth) {
-  if (!Array.isArray(segments) || !segments.length) return false;
-  const resolved = path.resolve(full);
-  try {
-    const leaf = fs.lstatSync(resolved, { bigint: true });
-    if (!leaf.isFile() || leaf.isSymbolicLink()) return false;
-    if (String(leaf.dev) !== dev || String(leaf.ino) !== ino || String(leaf.birthtimeNs) !== birth) return false;
-    /** @param {import("node:fs").BigIntStats} st */
-    const dirId = (st) => [String(st.dev), String(st.ino), String(st.birthtimeNs)];
-    let at = path.dirname(resolved);
-    for (let i = 0; i < segments.length; i++) {
-      const [wantName, wantId] = segments[i];
-      const last = i === segments.length - 1;
-      if (last) {
-        if (at.toLowerCase() !== rootKey) return false;
-        const rootSt = fs.statSync(at, { bigint: true });
-        if (!rootSt.isDirectory() || !rootSt.ino) return false;
-        if (wantName !== rootKey || JSON.stringify(dirId(rootSt)) !== JSON.stringify(wantId)) return false;
-        return true;
-      }
-      const lst = fs.lstatSync(at, { bigint: true });
-      if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
-      if ((path.basename(at) || at) !== wantName || JSON.stringify(dirId(lst)) !== JSON.stringify(wantId)) return false;
-      const up = path.dirname(at);
-      if (up === at) return false;
-      at = up;
-    }
-  } catch { return false; }
   return false;
 }
 
-/** Pure, side-effect-free comparison of two verifiedPathIdentity strings (no filesystem I/O).
- * Identical strings pass in O(1); on Windows, also reconciles native <-> anchor-native
- * (or two anchor-natives at different depths) when both prove the same canonical native path.
- * @param {string} rawA @param {string} rawB */
-function samePathIdentity(rawA, rawB) {
-  if (rawA === rawB) return true;
-  if (process.platform !== "win32") return false;
-  try {
-    const pa = JSON.parse(rawA), pb = JSON.parse(rawB);
-    /** @param {any} p */
-    const canonical = (p) => p[0] === "native" ? p[1] : p[0] === "anchor-native" ? path.join(p[1], p[2]) : "";
-    const ca = canonical(pa), cb = canonical(pb);
-    if (!ca || !cb || ca.toLowerCase() !== cb.toLowerCase()) return false;
-    if (pa[0] === "anchor-native" && pb[0] === "anchor-native" && pa[1].toLowerCase() === pb[1].toLowerCase()) {
-      return JSON.stringify(pa[3]) === JSON.stringify(pb[3]) && JSON.stringify(pa[4]) === JSON.stringify(pb[4]);
-    }
-    return true;
-  } catch { return false; }
+/** Read a file's actual bytes through a freshly opened handle, bypassing path-read caches,
+ * native final-path lookups, timestamps and provider-specific file IDs.
+ * @param {string} full @returns {Buffer} */
+function readHandleBytes(full) {
+  const fd = fs.openSync(full, "r");
+  try { return fs.readFileSync(fd); }
+  finally { fs.closeSync(fd); }
 }
 
-/** Before opening/reading the handle or file bytes, prove whether a newly native/anchor-native
- * path identity matches any prior anchor-plain baseline revision. Runs ONLY on Windows when a
- * baseline used anchor-plain and the current lookup recovered to native/anchor-native, keeping
- * all post-sample identity comparisons strictly pure with zero extra calls on healthy paths.
- * @param {{full:string, scopeCurrent?: () => boolean}} file
- * @param {import("node:fs").BigIntStats} st @param {string} real
- * @param {Array<{identity?: string} | undefined>} [baselines]
- * @returns {string[] | undefined} */
-function provePlainMatches(file, st, real, baselines) {
-  if (process.platform !== "win32" || !baselines?.length || !st.ino) return undefined;
-  let curCanonical = "";
-  try {
-    const cur = JSON.parse(real);
-    curCanonical = cur[0] === "native" ? cur[1] : cur[0] === "anchor-native" ? path.join(cur[1], cur[2]) : "";
-  } catch { return undefined; }
-  if (!curCanonical) return undefined;
-  const dev = String(st.dev), ino = String(st.ino), birth = String(st.birthtimeNs);
-  /** @type {Set<string>} */
-  const seen = new Set();
-  /** @type {string[]} */
-  const matched = [];
-  for (const base of baselines) {
-    const id = base?.identity;
-    if (!id || seen.has(id) || !id.includes("anchor-plain")) continue;
-    seen.add(id);
-    try {
-      const [fullA, rawPathA, devA, inoA, birthA] = JSON.parse(id);
-      if (fullA !== file.full || devA !== dev || inoA !== ino || birthA !== birth || inoA === "0") continue;
-      const plain = JSON.parse(rawPathA);
-      if (plain[0] !== "anchor-plain") continue;
-      if (file.scopeCurrent && !file.scopeCurrent()) continue;
-      if (!verifyPlainChain(file.full, plain[1], plain[3], devA, inoA, birthA)) continue;
-      try {
-        const nativeRoot = fs.realpathSync.native(plain[1]);
-        if (nativeRoot && !within(curCanonical, nativeRoot)) continue;
-      } catch (error) {
-        if (!NATIVE_NAME_FALLBACK.has(errorCode(error))) continue;
-      }
-      matched.push(id);
-    } catch { /* ignore unparseable baseline */ }
+/** Read a file's SHA-256 byte digest through a fresh handle, or undefined if missing/unreadable.
+ * @param {string} full @returns {string | undefined} */
+function safeReadDigest(full) {
+  try { return hashBytes(readHandleBytes(full)); }
+  catch { return undefined; }
+}
+
+/** Decode raw disk bytes in the document's encoding (or Solder's UTF-8/UTF-16/1252 decoder).
+ * @param {any} document @param {Buffer} raw @returns {Promise<string | null>} */
+async function decodeForDocument(document, raw) {
+  const encoding = legacyEncodingOf(document);
+  const api = /** @type {any} */ (vscode.workspace);
+  if (encoding && encoding !== "windows1252") {
+    try { return typeof api.decode === "function" ? String(await api.decode(raw, { encoding })) : null; }
+    catch { return null; }
   }
-  return matched.length ? matched : undefined;
-}
-
-/** Pure, side-effect-free comparison of two editRevision identities (zero filesystem I/O).
- * Identical strings pass in O(1); reconciles native <-> anchor-native by canonical path,
- * and honors anchor-plain -> native/anchor-native proofs collected BEFORE the handle read.
- * @param {{identity: string, matched?: string[]}} a @param {{identity: string, matched?: string[]}} b */
-function sameRevisionIdentity(a, b) {
-  if (!a || !b) return false;
-  if (a.identity === b.identity) return true;
-  if (b.matched?.includes(a.identity) || a.matched?.includes(b.identity)) return true;
-  if (process.platform !== "win32") return false;
-  try {
-    const [fullA, rawPathA, devA, inoA, birthA] = JSON.parse(a.identity);
-    const [fullB, rawPathB, devB, inoB, birthB] = JSON.parse(b.identity);
-    if (fullA !== fullB || devA !== devB || inoA !== inoB || birthA !== birthB) return false;
-    return samePathIdentity(rawPathA, rawPathB);
-  } catch { return false; }
-}
-
-/** Compute a durable, privacy-safe directory-chain anchor (depth + sha256 digest)
- * for Undo destination verification when native realpath is unavailable on Windows.
- * @param {string} full @param {string} anchorRoot
- * @returns {{depth: number, digest: string} | null}
- */
-function directoryAnchor(full, anchorRoot) {
-  const resolved = path.resolve(full);
-  const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
-  if (!trustedRoot) return null;
-  const trustedKey = trustedRoot.toLowerCase();
-  /** @param {import("node:fs").BigIntStats} st */
-  const dirId = (st) => [String(st.dev), String(st.ino), String(st.birthtimeNs)];
-  /** @type {Array<[string, string[]]>} */
-  const segments = [];
-  let at = path.dirname(resolved);
-  for (let depth = 0; depth < 128; depth++) {
-    const atKey = at.toLowerCase();
-    const isTrustedRoot = atKey === trustedKey;
-    let lst = null;
-    if (!isTrustedRoot) {
-      try { lst = fs.lstatSync(at, { bigint: true }); } catch { return null; }
-    }
-    const tryNative = depth === 0 || (lst && lst.isSymbolicLink()) || isTrustedRoot;
-    if (tryNative) {
-      try {
-        const nativeDir = fs.realpathSync.native(at);
-        if (nativeDir) {
-          const targetSt = lst && !lst.isSymbolicLink() ? lst : fs.statSync(at, { bigint: true });
-          if (!targetSt.isDirectory()) return null;
-          const payload = JSON.stringify(["native", nativeDir, path.relative(at, resolved).toLowerCase(), dirId(targetSt), segments]);
-          return { depth, digest: crypto.createHash("sha256").update(payload).digest("hex") };
-        }
-      } catch (error) {
-        if (lst?.isSymbolicLink() || !NATIVE_NAME_FALLBACK.has(errorCode(error))) return null;
-      }
-    }
-    if (lst) {
-      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
-      segments.push([path.basename(at) || at, dirId(lst)]);
-    } else {
-      let rootSt;
-      try { rootSt = fs.statSync(at, { bigint: true }); } catch { return null; }
-      if (!rootSt.isDirectory() || !rootSt.ino) return null;
-      segments.push([atKey, dirId(rootSt)]);
-      const payload = JSON.stringify(["plain", atKey, path.relative(at, resolved).toLowerCase(), segments]);
-      return { depth, digest: crypto.createHash("sha256").update(payload).digest("hex") };
-    }
-    const up = path.dirname(at);
-    if (up === at) return null;
-    at = up;
-  }
-  return null;
-}
-
-/** Walk `depth` parent folders up from `path.dirname(full)` to reconstruct the recorded anchor root.
- * @param {string} full @param {number} depth */
-function anchorRootAtDepth(full, depth) {
-  if (!Number.isInteger(depth) || depth < 0 || depth >= 128) return "";
-  let at = path.dirname(path.resolve(full));
-  for (let i = 0; i < depth; i++) {
-    const up = path.dirname(at);
-    if (up === at) return "";
-    at = up;
-  }
-  return at;
-}
-
-/** Record a fallback directory anchor only when Windows native realpath is unavailable on commit
- * for an existing regular non-link file.
- * @param {string} full @param {string} anchorRoot */
-function destinationAnchor(full, anchorRoot) {
-  if (process.platform !== "win32" || !anchorRoot) return null;
-  const resolved = path.resolve(full);
-  try {
-    if (fs.realpathSync.native(resolved)) return null;
-  } catch (error) {
-    if (!NATIVE_NAME_FALLBACK.has(errorCode(error))) return null;
-    try {
-      const leaf = fs.lstatSync(resolved, { bigint: true });
-      if (!leaf.isFile() || leaf.isSymbolicLink()) return null;
-    } catch { return null; }
-  }
-  return directoryAnchor(resolved, anchorRoot);
-}
-
-/** Bind raw bytes to the file and verified destination. Verify the opened handle
- * against the path before and after applying and when confirming a timestamp change.
- * Always resolve the path identity (and any mixed anchor-plain baseline proof) BEFORE
- * opening/reading the handle and taking the ending path stat so no network lookup
- * follows the final byte and metadata evidence.
- * @param {{full:string, shown:string, anchorRoot?:string, scopeCurrent?: () => boolean}} file
- * @param {{initial?: import("node:fs").BigIntStats, raw?: Buffer, reopen?: boolean, stage?: string, strict?: boolean, baseline?: Array<{identity?: string} | undefined>}} [options] */
-function editRevision(file, { initial, raw, reopen, stage = "", strict = false, baseline = undefined } = {}) {
-  const fail = (/** @type {string} */ reason, /** @type {any} */ error = undefined) => {
-    const text = reason + (error ? codeSuffix(error) : "");
-    const detail = stage ? `${stage}: ${text}` : text;
-    throw new UnverifiedFile(RESULTS.unverified(file.shown, detail), detail);
-  };
-  try {
-    /** @type {import("node:fs").BigIntStats} */
-    let st;
-    try { st = initial ?? fs.statSync(file.full, { bigint: true }); } catch (error) { fail("stat failed", error); }
-    if (!st.isFile()) fail("not a regular file");
-    let real = verifiedPathIdentity(file.full, st, file.anchorRoot || "", file.scopeCurrent);
-    let matched = provePlainMatches(file, st, real, baseline);
-    let settled = false;
-    if (reopen) {
-      let fd;
-      try { fd = fs.openSync(file.full, "r"); } catch (error) { fail("open failed", error); }
-      try {
-        let fstat;
-        try { fstat = fs.fstatSync(/** @type {number} */ (fd), { bigint: true }); } catch (error) { fail("handle stat failed", error); }
-        const fdiff = statDiffFields(st, fstat);
-        if (fdiff.length) fail("path and handle metadata disagreed: " + fdiff.join("/"));
-        try { raw = fs.readFileSync(/** @type {number} */ (fd)); } catch (error) { fail("read failed", error); }
-      } finally { fs.closeSync(/** @type {number} */ (fd)); }
-      let end;
-      try { end = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
-      const diff = statDiffFields(st, end);
-      if (diff.length) fail("path and handle metadata disagreed: " + diff.join("/"));
-      if (BigInt(/** @type {Buffer} */ (raw).length) !== end.size) fail("size disagreed with bytes read");
-    } else {
-      if (raw === undefined) {
-        try { raw = fs.readFileSync(file.full); } catch (error) { fail("read failed", error); }
-      }
-      let end;
-      try { end = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
-      if (BigInt(raw.length) !== end.size) fail("size disagreed with bytes read");
-      const diff = statDiffFields(st, end);
-      if (diff.length) {
-        const timeOnly = diff.every((field) => field === "birthtime" || field === "mtime" || field === "ctime");
-        if (!timeOnly || strict || !st.ino) fail("metadata changed during read: " + diff.join("/"));
-        // One-time SMB metadata cache refresh on read: verify path BEFORE confirming read + ending stat.
-        const real2 = verifiedPathIdentity(file.full, end, file.anchorRoot || "", file.scopeCurrent);
-        if (!samePathIdentity(real, real2)) fail("file identity or path changed during read");
-        let raw2, end2;
-        try { raw2 = fs.readFileSync(file.full); } catch (error) { fail("read failed", error); }
-        try { end2 = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
-        if (!raw2.equals(raw)) fail("file contents changed during read");
-        if (BigInt(raw2.length) !== end2.size) fail("size disagreed with bytes read");
-        if (statDiffFields(end, end2).length || end2.dev !== st.dev || end2.ino !== st.ino) {
-          fail("metadata changed during read: " + diff.join("/"));
-        }
-        st = end2;
-        real = real2;
-        raw = raw2;
-        matched = undefined;
-        settled = true;
-      }
-    }
-    return { identified: !!st.ino, identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]),
-      time: String(st.mtimeNs) + "/" + st.ctimeNs, digest: hashBytes(/** @type {Buffer} */ (raw)),
-      ...(matched ? { matched } : {}), ...(settled ? { settled: true } : {}) };
-  } catch (error) {
-    if (error instanceof UnverifiedFile) throw error;
-    if (error instanceof VerificationError) fail(error.reason);
-    fail("verification failed", error);
-  }
+  return decodeText(raw);
 }
 
 /** A clean editor can lag behind disk. Give the watcher time to catch up. Never
  * write a disk snapshot back to trigger a reload, even when the watcher fails.
- * @param {vscode.TextDocument} document @param {any} file @param {AbortSignal} [signal] */
+ * Reads actual bytes through a fresh handle and returns their SHA-256 digest (undefined when dirty).
+ * @param {vscode.TextDocument} document @param {any} file @param {AbortSignal} [signal]
+ * @returns {Promise<string | undefined>} */
 async function freshen(document, file, signal) {
-  /** @type {{stamp: string, raw: Buffer, digest: string, revision: ReturnType<typeof editRevision>} | undefined} */
+  /** @type {{raw: Buffer, digest: string, bytesDigest: string} | undefined} */
   let diskSnap;
   let docVer = -1;
   let docDigest = "";
-  // A document VS Code keeps in another legacy encoding than Windows-1252 is read in that encoding, by VS Code: Solder's
-  // own decoder would take its letters for others. An unavailable comparison cannot authorize a save.
-  const encoding = legacyEncodingOf(document);
-  const api = /** @type {any} */ (vscode.workspace);
-  const own = encoding && encoding !== "windows1252";
-  const decode = async (/** @type {Buffer} */ raw) => {
-    if (!own) return decodeText(raw);
-    try { return typeof api.decode === "function" ? String(await api.decode(raw, { encoding })) : null; } catch { return null; }
-  };
-  const isBehind = async () => {
+  const isBehind = async (first = false) => {
     if (document.isDirty) return false;
-    let stat;
-    try { stat = fs.statSync(file.full, { bigint: true }); }
-    catch (error) { throw new UnverifiedFile(RESULTS.unverified(file.shown, "editor sync: stat failed" + codeSuffix(error))); }
-    const stamp = [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join("/");
-    if (stamp !== diskSnap?.stamp) {
-      let raw;
-      try { raw = fs.readFileSync(file.full); }
-      catch (error) { throw new UnverifiedFile(RESULTS.unverified(file.shown, "editor sync: read failed" + codeSuffix(error))); }
-      const revision = editRevision(file, { initial: stat, raw, stage: "editor sync" });
-      const decoded = await decode(raw);
-      if (decoded === null) throw new UnverifiedFile(RESULTS.unverified(file.shown, "editor sync: unsupported encoding or binary contents"));
-      diskSnap = { stamp, raw, digest: hash(decoded), revision };
+    let raw;
+    try { raw = readHandleBytes(file.full); }
+    catch { throw new ToolError(RESULTS.unverified(file.shown)); }
+    const bytesDigest = hashBytes(raw);
+    if (first || bytesDigest !== diskSnap?.bytesDigest) {
+      const decoded = await decodeForDocument(document, raw);
+      if (decoded === null) throw new ToolError(RESULTS.unverified(file.shown));
+      diskSnap = { raw, digest: hash(decoded), bytesDigest };
     }
     const ver = typeof document.version === "number" ? document.version : -1;
     if (ver < 0 || ver !== docVer) {
@@ -4484,7 +4090,7 @@ async function freshen(document, file, signal) {
   };
   for (let waited = 0; waited <= 500; waited += 50) {
     if (signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
-    if (!await isBehind()) return document.isDirty ? undefined : diskSnap?.revision;
+    if (!await isBehind(waited === 0)) return document.isDirty ? undefined : diskSnap?.bytesDigest;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new ToolError(RESULTS.changedOnDisk(file.shown));
@@ -4508,14 +4114,13 @@ function hashBytes(data) {
 
 /** Compare and write on the same handle without truncating on open or
  * yielding between verification and dispatch. @param {string} full
- * @param {Buffer} expected @param {Buffer} next */
-function replaceClosedBytes(full, expected, next) {
+ * @param {Buffer} expected @param {Buffer} next @param {() => void} [markMutating] */
+function replaceClosedBytes(full, expected, next, markMutating) {
   const fd = fs.openSync(full, "r+");
   try {
     const current = fs.readFileSync(fd);
-    const opened = fs.fstatSync(fd, { bigint: true });
-    const target = fs.statSync(full, { bigint: true });
-    if (!current.equals(expected) || opened.dev !== target.dev || opened.ino !== target.ino) throw new ToolError(TEXTS.targetChanged);
+    if (!current.equals(expected)) throw new ToolError(TEXTS.targetChanged);
+    markMutating?.();
     let offset = 0;
     while (offset < next.length) {
       const written = fs.writeSync(fd, next, offset, next.length - offset, offset);
@@ -4523,52 +4128,8 @@ function replaceClosedBytes(full, expected, next) {
       offset += written;
     }
     fs.ftruncateSync(fd, next.length);
-    if (!fs.readFileSync(full).equals(next)) throw new ToolError(TEXTS.targetChanged);
+    if (!readHandleBytes(full).equals(next)) throw new ToolError(TEXTS.targetChanged);
   } finally { fs.closeSync(fd); }
-}
-
-/** Compare with the actual bytes freshen decoded. Only a time-only difference
- * earns one more observation. Never repeat the edit or save.
- * @param {vscode.WorkspaceEdit} edit @param {any} file @param {vscode.TextDocument} document
- * @param {ReturnType<typeof editRevision> | undefined} revision @param {any} ctx
- * @param {() => vscode.TextDocument | undefined} current */
-async function applyTextEdit(edit, file, document, revision, ctx, current) {
-  const stop = (/** @type {string} */ detail = "") => new UnverifiedFile(RESULTS.unverified(file.shown, detail), detail);
-  const matches = (/** @type {ReturnType<typeof editRevision>} */ a, /** @type {ReturnType<typeof editRevision>} */ b) =>
-    a.digest === b.digest && sameRevisionIdentity(a, b);
-  const mismatchDetail = (/** @type {ReturnType<typeof editRevision>} */ expected, /** @type {ReturnType<typeof editRevision>} */ actual) =>
-    expected.digest !== actual.digest ? "pre-apply: file contents changed" : "pre-apply: file identity or path changed";
-  const confirm = async (/** @type {ReturnType<typeof editRevision>} */ sample) => {
-    // Zero IDs can agree on an unchanged file, but can't prove that only its times changed.
-    if (!sample.identified) throw stop("pre-apply: timestamp changed on zero-ID file");
-    if (!revision) throw stop("pre-apply: timestamp changed without baseline");
-    if (ctx.strict) throw stop("pre-apply: timestamp changed during strict restore");
-    const version = document.version;
-    await new Promise(resolve => setTimeout(resolve, 50));
-    if (ctx.signal?.aborted) throw new UnverifiedFile(TEXTS.notRunStopped);
-    const again = editRevision(file, { reopen: true, stage: "confirm handle", strict: true, baseline: [sample] });
-    if (!matches(sample, again) || sample.time !== again.time) throw stop("pre-apply: file kept changing during confirmation");
-    if (document.isClosed || document.version !== version || current() !== document) throw stop("pre-apply: editor changed during confirmation");
-  };
-  // Don't authorize a clean editor from repeated path reads alone. This
-  // replaces the pre-apply read, with no extra wait on a stable file.
-  const before = editRevision(file, { reopen: true, stage: "pre-apply handle", strict: !!ctx.strict, baseline: [revision, ctx.revision] });
-  if (revision && !matches(revision, before)) throw stop(mismatchDetail(revision, before));
-  if (ctx.revision && !matches(ctx.revision, before)) throw stop(mismatchDetail(ctx.revision, before));
-  if (revision && (revision.time !== before.time || ctx.revision && ctx.revision.time !== before.time)) {
-    await confirm(before);
-    if (ctx.guard?.() || document.isDirty) throw stop("pre-apply: edit guard or editor state changed");
-  }
-  if (!await vscode.workspace.applyEdit(edit)) throw new ToolError(RESULTS.notApplied(file.shown));
-  try {
-    const after = editRevision(file, { reopen: true, stage: "post-apply handle", strict: !!ctx.strict, baseline: [before] });
-    if (!matches(before, after)) throw stop();
-    if (after.time !== before.time) await confirm(after);
-    if (document.isClosed || current() !== document || ctx.signal?.aborted) throw stop();
-  } catch {
-    if (document.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
-    throw new ToolError(RESULTS.checkSave(file.shown));
-  }
 }
 
 /** The encoding VS Code keeps an open document in, when it's a legacy one (not UTF-8 or UTF-16), else "".
@@ -4604,7 +4165,7 @@ async function committedAs(document, file, saved, expected) {
   const want = encoding === "windows1252" ? encodeWindows1252(given) : null;
   let same = false;
   try {
-    const raw = fs.readFileSync(file.full);
+    const raw = readHandleBytes(file.full);
     same = encoding === "windows1252" ? !!want && lines(want.toString("latin1")) === lines(raw.toString("latin1"))
       : hash(await api.decode(raw, { encoding })) === hash(given);
   } catch { /* the save happened: what it wrote can't be read back, so it's one to check */ }
@@ -4612,42 +4173,153 @@ async function committedAs(document, file, saved, expected) {
   return saved;
 }
 
-/** Save, or put the editor back as it was and say so: never revert over concurrent user typing after applyEdit. */
-async function saveOrRevert(/** @type {vscode.TextDocument} */ document, /** @type {any} */ file,
-  /** @type {string} */ was, /** @type {string} */ expected, /** @type {any} */ change = null,
-  /** @type {(() => boolean) | undefined} */ checkAdmission = undefined) {
+/**
+ * Apply a versioned WorkspaceEdit to an open document and save it, comparing actual disk bytes
+ * through a fresh handle rather than timestamps, file IDs, or native canonical names:
+ * - Verifies unchanged disk bytes before applyEdit (clean docs) and before document.save().
+ * - Recognizes when VS Code Auto Save already cleanly saved during applyEdit (or right as
+ *   document.save() returned false) without issuing a second write.
+ * - Never rolls the editor back to stale old text when a failed/rejected save may have touched disk.
+ * - Preserves concurrent user typing and external writes.
+ * @param {vscode.WorkspaceEdit} edit @param {any} file @param {vscode.TextDocument} document
+ * @param {string} was @param {string} expected @param {string | undefined} diskBefore
+ * @param {any} change @param {any} ctx @param {() => vscode.TextDocument | undefined} current
+ * @param {() => void} [markMutating] @returns {Promise<string>}
+ */
+async function applyAndSaveText(edit, file, document, was, expected, diskBefore, change, ctx, current, markMutating) {
+  // 1. Pre-apply verification (zero side effects if anything disagrees before applyEdit).
+  if (ctx.signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
+  if (document.isClosed || document.getText() !== was) throw new ToolError(TEXTS.targetChanged);
+  if (diskBefore !== undefined) {
+    let preRaw;
+    try { preRaw = readHandleBytes(file.full); }
+    catch { throw new ToolError(RESULTS.unverified(file.shown)); }
+    if (hashBytes(preRaw) !== diskBefore) throw new ToolError(RESULTS.unverified(file.shown));
+  }
+
+  // 2. Apply the versioned edit in VS Code.
+  markMutating?.();
+  let appliedOk = false;
+  try {
+    appliedOk = !!(await vscode.workspace.applyEdit(edit));
+  } catch (error) {
+    const diskNow = safeReadDigest(file.full);
+    if (diskBefore !== undefined && diskNow === diskBefore && !document.isClosed && document.isDirty && document.getText() !== was) {
+      throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+    }
+    throw error;
+  }
+  if (!appliedOk) {
+    if (!document.isClosed && document.isDirty && document.getText() !== was) {
+      const diskNow = safeReadDigest(file.full);
+      if (diskBefore !== undefined && diskNow === diskBefore) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+      throw new SaveUncertain(RESULTS.checkSave(file.shown));
+    }
+    throw new ToolError(RESULTS.notApplied(file.shown));
+  }
+
+  /** Verify a clean document matches disk (e.g. saved by VS Code Auto Save) without a second write. */
+  const verifyCleanSaved = async () => {
+    let diskRaw;
+    try { diskRaw = readHandleBytes(file.full); }
+    catch { throw new SaveUncertain(RESULTS.checkSave(file.shown)); }
+    const decoded = await decodeForDocument(document, diskRaw);
+    const docText = document.getText();
+    if (decoded === null || hash(decoded) !== hash(docText)) {
+      throw new SaveUncertain(RESULTS.checkSave(file.shown));
+    }
+    if (hash(docText) !== hash(expected)) {
+      // Only treat a formatted/transformed save as committed if disk actually changed from diskBefore.
+      if (diskBefore !== undefined && hashBytes(diskRaw) === diskBefore) {
+        throw new SaveUncertain(RESULTS.checkSave(file.shown));
+      }
+      if (change) change.uncertain = true;
+    }
+    return committedAs(document, file, docText, expected);
+  };
+
+  // 3. Post-apply checks before calling document.save().
+  if (document.isClosed) {
+    const diskNow = safeReadDigest(file.full);
+    if (diskBefore !== undefined && diskNow === diskBefore) throw new SaveReverted(RESULTS.notSaved(file.shown));
+    throw new SaveUncertain(RESULTS.checkSave(file.shown));
+  }
+  // VS Code Auto Save (or an on-change save participant) may have already saved cleanly during applyEdit.
+  if (!document.isDirty) return verifyCleanSaved();
+
   const appliedVersion = document.version;
   const applied = document.getText();
   if (hash(applied) !== hash(expected)) {
-    if (document.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
-    throw new ToolError(RESULTS.checkSave(file.shown));
+    throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
-  const admitted = (!file.scopeCurrent || file.scopeCurrent()) && (!checkAdmission || checkAdmission());
-  const saved = admitted && await document.save().then((ok) => ok, () => false);
-  const changed = document.version !== appliedVersion || document.getText() !== applied;
-  if (saved && !document.isDirty) {
-    // A formatter and a second user save are indistinguishable here. Record
-    // the saved contents, but ask before undoing a different revision.
-    if (change && hash(document.getText()) !== hash(expected)) change.uncertain = true;
-    return document.getText();
-  }
-  if (saved && changed) {
-    // Hash the committed bytes, never the newer dirty buffer.
-    const disk = decodeText(fs.readFileSync(file.full));
-    if (disk !== null) {
-      if (change && hash(disk) !== hash(expected)) change.uncertain = true;
-      return disk;
+  if (diskBefore !== undefined) {
+    let postRaw;
+    try { postRaw = readHandleBytes(file.full); }
+    catch { throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown)); }
+    if (hashBytes(postRaw) !== diskBefore) {
+      throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
     }
   }
-  if (!changed && !document.isClosed) {
-    const back = new vscode.WorkspaceEdit();
-    back.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(applied.length)), was);
-    await vscode.workspace.applyEdit(back);
+  const admitted = !ctx.signal?.aborted && current() === document
+    && (!file.scopeCurrent || file.scopeCurrent())
+    && (!ctx.checkAdmission || ctx.checkAdmission());
+  if (!admitted) {
+    throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
-  if (!admitted && document.isDirty && !document.isClosed) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
-  // Undo has no commitText wrapper to flag a failed save that may have reached disk.
-  if (!change) throw new ToolError(RESULTS.checkSave(file.shown));
-  throw new ToolError(RESULTS.notSaved(file.shown));
+
+  // 4. Request VS Code to save. Capture baseline digest for pre-dirty docs so a failed save can detect partial writes.
+  const saveBaseline = diskBefore ?? safeReadDigest(file.full);
+  let saved = false;
+  let saveError = null;
+  try {
+    saved = !!(await document.save());
+  } catch (error) {
+    saveError = error;
+    saved = false;
+  }
+  const changed = document.version !== appliedVersion || document.getText() !== applied;
+  if (saved && !document.isDirty) {
+    // Authoritative clean VS Code save (zero extra disk reads for UTF-8/UTF-16).
+    if (change && hash(document.getText()) !== hash(expected)) change.uncertain = true;
+    return committedAs(document, file, document.getText(), expected);
+  }
+  if (saved && changed) {
+    // Save succeeded while the user typed newer unsaved text: record committed disk bytes, keep user typing intact.
+    let disk = null;
+    try { disk = await decodeForDocument(document, readHandleBytes(file.full)); } catch { disk = null; }
+    if (disk !== null) {
+      if (change && hash(disk) !== hash(expected)) change.uncertain = true;
+      return committedAs(document, file, disk, expected);
+    }
+    throw new SaveUncertain(RESULTS.checkSave(file.shown));
+  }
+  // document.save() returned false without rejecting because Auto Save already saved the document cleanly.
+  if (!saveError && !document.isDirty && !document.isClosed) {
+    return verifyCleanSaved();
+  }
+
+  // Save failed or rejected: confirm disk is untouched BEFORE considering any editor rollback.
+  const diskAfter = safeReadDigest(file.full);
+  const diskUnchanged = saveBaseline !== undefined && diskAfter !== undefined && diskAfter === saveBaseline;
+  if (!diskUnchanged) {
+    // Disk changed (or could not be verified unchanged): never roll the editor back to stale old text.
+    throw new SaveUncertain(RESULTS.checkSave(file.shown));
+  }
+  if (changed) {
+    // Disk is untouched, but user typed during the failed save: never revert over user typing.
+    if (!change) throw new ToolError(RESULTS.notSaved(file.shown));
+    throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+  }
+  if (!document.isClosed) {
+    let reverted = false;
+    try {
+      const back = new vscode.WorkspaceEdit();
+      back.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(applied.length)), was);
+      reverted = !!(await vscode.workspace.applyEdit(back));
+    } catch { reverted = false; }
+    if (!reverted) throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
+  }
+  throw new SaveReverted(RESULTS.notSaved(file.shown));
 }
 
 /**

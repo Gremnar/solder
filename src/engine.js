@@ -158,8 +158,8 @@ function estimate(text) {
  *   editScope?(paths: string[]): {logical:string[], normalized:string[]} | null,
  *   changePaths?(paths: string[]): string[],
  *   resolveScope?(paths: string[]): string[] | {error: string},
- *   approvalStamp?(name: string, args: any): unknown,
- *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: unknown, mayStart?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
+ *   approvalStamp?(name: string, args: any): string,
+ *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, mayStart?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   prepareReads?(): Promise<(start: () => Promise<ToolResult>) => Promise<ToolResult>>,
@@ -1682,8 +1682,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     /** @type {(change: any, snapshot?: {before:string, after:string}) => Promise<void>} */ onChange,
     /** @type {(import("./coordination.js").Scope & {model:string}) | undefined} */ exactScope = undefined,
     /** @type {string | null | undefined} */ readReason = undefined) {
-    const stamp = this.host.approvalStamp?.(name, args);
     const reason = name === "read_file" && readReason !== undefined ? readReason : this.host.needsApproval(name, args);
+    const stamp = reason || name === "move_item" || name === "remove_item" ? this.host.approvalStamp?.(name, args) : undefined;
     let note = "";
     if (reason) {
       const asked = Date.now();
