@@ -3766,6 +3766,8 @@ function verifiedPathIdentity(full, fileStat, anchorRoot = "", scopeCurrent = un
 
 /** Bind raw bytes to the file and verified destination. Verify the opened handle
  * against the path before and after applying and when confirming a timestamp change.
+ * Always resolve the path identity BEFORE opening/reading the handle and taking the
+ * ending path stat so no network lookup follows the final byte and metadata evidence.
  * @param {{full:string, shown:string, anchorRoot?:string, scopeCurrent?: () => boolean}} file
  * @param {{initial?: import("node:fs").BigIntStats, raw?: Buffer, reopen?: boolean, stage?: string, strict?: boolean}} [options] */
 function editRevision(file, { initial, raw, reopen, stage = "", strict = false } = {}) {
@@ -3777,29 +3779,26 @@ function editRevision(file, { initial, raw, reopen, stage = "", strict = false }
   try {
     /** @type {import("node:fs").BigIntStats} */
     let st;
+    try { st = initial ?? fs.statSync(file.full, { bigint: true }); } catch (error) { fail("stat failed", error); }
+    if (!st.isFile()) fail("not a regular file");
+    let real = verifiedPathIdentity(file.full, st, file.anchorRoot || "", file.scopeCurrent);
     let settled = false;
     if (reopen) {
       let fd;
       try { fd = fs.openSync(file.full, "r"); } catch (error) { fail("open failed", error); }
       try {
-        try { st = fs.fstatSync(/** @type {number} */ (fd), { bigint: true }); } catch (error) { fail("handle stat failed", error); }
-        if (!st.isFile()) fail("not a regular file");
-        if (initial) {
-          const initDiff = statDiffFields(initial, st);
-          if (initDiff.length) fail("path and handle metadata disagreed: " + initDiff.join("/"));
-        }
+        let fstat;
+        try { fstat = fs.fstatSync(/** @type {number} */ (fd), { bigint: true }); } catch (error) { fail("handle stat failed", error); }
+        const fdiff = statDiffFields(st, fstat);
+        if (fdiff.length) fail("path and handle metadata disagreed: " + fdiff.join("/"));
         try { raw = fs.readFileSync(/** @type {number} */ (fd)); } catch (error) { fail("read failed", error); }
       } finally { fs.closeSync(/** @type {number} */ (fd)); }
       let end;
       try { end = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
-      if (BigInt(/** @type {Buffer} */ (raw).length) !== st.size || BigInt(/** @type {Buffer} */ (raw).length) !== end.size) {
-        fail("size disagreed with bytes read");
-      }
       const diff = statDiffFields(st, end);
       if (diff.length) fail("path and handle metadata disagreed: " + diff.join("/"));
+      if (BigInt(/** @type {Buffer} */ (raw).length) !== end.size) fail("size disagreed with bytes read");
     } else {
-      try { st = initial ?? fs.statSync(file.full, { bigint: true }); } catch (error) { fail("stat failed", error); }
-      if (!st.isFile()) fail("not a regular file");
       if (raw === undefined) {
         try { raw = fs.readFileSync(file.full); } catch (error) { fail("read failed", error); }
       }
@@ -3810,7 +3809,9 @@ function editRevision(file, { initial, raw, reopen, stage = "", strict = false }
       if (diff.length) {
         const timeOnly = diff.every((field) => field === "birthtime" || field === "mtime" || field === "ctime");
         if (!timeOnly || strict || !st.ino) fail("metadata changed during read: " + diff.join("/"));
-        // One-time SMB metadata cache refresh on read: confirm bytes and metadata are now stable.
+        // One-time SMB metadata cache refresh on read: verify path BEFORE confirming read + ending stat.
+        const real2 = verifiedPathIdentity(file.full, end, file.anchorRoot || "", file.scopeCurrent);
+        if (real2 !== real) fail("file identity or path changed during read");
         let raw2, end2;
         try { raw2 = fs.readFileSync(file.full); } catch (error) { fail("read failed", error); }
         try { end2 = fs.statSync(file.full, { bigint: true }); } catch (error) { fail("post-read stat failed", error); }
@@ -3820,11 +3821,11 @@ function editRevision(file, { initial, raw, reopen, stage = "", strict = false }
           fail("metadata changed during read: " + diff.join("/"));
         }
         st = end2;
+        real = real2;
         raw = raw2;
         settled = true;
       }
     }
-    const real = verifiedPathIdentity(file.full, st, file.anchorRoot || "", file.scopeCurrent);
     return { identified: !!st.ino, identity: JSON.stringify([file.full, real, String(st.dev), String(st.ino), String(st.birthtimeNs)]),
       time: String(st.mtimeNs) + "/" + st.ctimeNs, digest: hashBytes(/** @type {Buffer} */ (raw)), ...(settled ? { settled: true } : {}) };
   } catch (error) {

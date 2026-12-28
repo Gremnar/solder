@@ -2483,7 +2483,7 @@ test("verification fallback preserves link, remap, skew, unstable-stat, zero-ID,
         const res = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null });
         fs.fstatSync = origFstat;
         assert.ok(res.failed && !res.change, field);
-        assert.match(res.output, field === "size" ? /pre-apply handle: size disagreed with bytes read/ : new RegExp(`pre-apply handle: path and handle metadata disagreed: ${field}`));
+        assert.match(res.output, new RegExp(`pre-apply handle: path and handle metadata disagreed: ${field}`));
         assertPrivate(res.output, realTop);
         assert.equal(origRead(target, "utf8"), "TOPSECRET one\r\n");
       }
@@ -2576,6 +2576,56 @@ test("verification fallback preserves link, remap, skew, unstable-stat, zero-ID,
       assert.ok(zTouch.failed && !zTouch.change && !touchDoc.isDirty, zTouch.output);
       assert.match(zTouch.output, /pre-apply: timestamp changed on zero-ID file/);
       assertPrivate(zTouch.output, realTop);
+
+      // 2e. Late external writer (same-size in-place with preserved mtime, replacement, and leaf-fallback) during
+      //     post-apply native realpath lookup MUST be caught before save in edit_file and Undo.
+      fs.statSync = origStat; fs.lstatSync = origLstat; fs.fstatSync = origFstat;
+      for (const mode of ["late", "replace", "fallback-late", "undo-late"]) {
+        docs.length = 0;
+        const f = path.join(realTop, `${mode}.ps1`);
+        fs.writeFileSync(f, 'Write-Output "old"\r\n');
+        const fixedTime = new Date(1750840200000);
+        fs.utimesSync(f, fixedTime, fixedTime);
+        const doc = openDoc(f, 'Write-Output "old"\r\n');
+        let injected = false;
+        const injectDuringNative = () => {
+          fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => {
+            if (typeof p === "string" && p.toLowerCase() === f.toLowerCase()) {
+              if (!injected && doc.isDirty) {
+                injected = true;
+                if (mode === "replace") fs.renameSync(f, f + ".prev");
+                fs.writeFileSync(f, 'Write-Output "EXT"\r\n');
+                fs.utimesSync(f, fixedTime, fixedTime);
+              }
+              if (mode === "fallback-late") throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+            }
+            return origReal(p);
+          });
+        };
+        if (mode === "undo-late") {
+          fs.realpathSync.native = origReal;
+          const edArgs = { path: `${mode}.ps1`, old_text: '"old"', new_text: '"new"' };
+          const edited = await host.runTool("edit_file", edArgs, { chat, stamp: host.approvalStamp("edit_file", edArgs), reason: null });
+          assert.ok(!edited.failed && !doc.isDirty, edited.output);
+          fs.utimesSync(f, fixedTime, fixedTime);
+          injectDuringNative();
+          await assert.rejects(tools.undo(edited.change), /unsaved changes/);
+          fs.realpathSync.native = origReal;
+          assert.ok(injected, "writer ran during Undo post-apply realpath");
+          assert.equal(doc.isDirty, true);
+          assert.equal(origRead(f, "utf8"), 'Write-Output "EXT"\r\n');
+        } else {
+          injectDuringNative();
+          const edArgs = { path: `${mode}.ps1`, old_text: '"old"', new_text: '"new"' };
+          const res = await host.runTool("edit_file", edArgs, { chat, stamp: host.approvalStamp("edit_file", edArgs), reason: null });
+          fs.realpathSync.native = origReal;
+          assert.ok(injected, `${mode}: writer ran during post-apply realpath`);
+          assert.ok(res.failed && res.change?.uncertain && doc.isDirty, `${mode}: ${res.summary} | ${res.output}`);
+          assert.equal(res.summary, `Check unsaved edit: ${mode}.ps1`);
+          assert.equal(origRead(f, "utf8"), 'Write-Output "EXT"\r\n');
+          assert.equal(doc.getText(), 'Write-Output "new"\r\n');
+        }
+      }
     } finally {
       fs.statSync = origStat; fs.lstatSync = origLstat; fs.fstatSync = origFstat; fs.readFileSync = origRead;
       fs.realpathSync.native = origReal; api.getConfiguration = origConfig; api.applyEdit = origApply; done();

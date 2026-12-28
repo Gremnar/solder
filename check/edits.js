@@ -382,6 +382,82 @@ async function main() {
         eioRes.failed && eioRes.summary === "No edit applied: share-eio.ps1"
         && /initial stamp: native path check failed \(EIO\)/.test(eioRes.output)
         && !eioRes.output.includes(ws), `${eioRes.summary} | ${eioRes.output}`);
+      // Late same-size external writer (preserving mtime) during post-apply native lookup MUST be caught before save
+      // across normal, replacement, leaf-fallback, and Undo in both Tool and Assist lanes.
+      const { Engine } = require(path.join(REPO, "src", "engine.js"));
+      const fixedTime = new Date(1750840200000);
+      for (const lane of ["tool", "assist"]) {
+        for (const mode of ["late", "replace", "fallback-late"]) {
+          const name = `writer-${lane}-${mode}.ps1`;
+          const full = path.join(ws, name);
+          fs.writeFileSync(full, 'Write-Output "old"\r\n');
+          fs.utimesSync(full, fixedTime, fixedTime);
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(full));
+          let injected = false;
+          fs.realpathSync.native = (p) => {
+            if (String(p).toLowerCase() === full.toLowerCase()) {
+              if (!injected && doc.isDirty) {
+                injected = true;
+                if (mode === "replace") fs.renameSync(full, full + ".prev");
+                fs.writeFileSync(full, 'Write-Output "EXT"\r\n');
+                fs.utimesSync(full, fixedTime, fixedTime);
+              }
+              if (mode === "fallback-late") throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+            }
+            return origReal(p);
+          };
+          const script = lane === "tool"
+            ? [{ calls: [{ id: "c1", name: "edit_file", arguments: JSON.stringify({ path: name, old_text: '"old"', new_text: '"new"' }) }] }, { content: "Done." }]
+            : [{ content: "```tool\n" + JSON.stringify({ tool: "edit_file", path: name, old_text: '"old"', new_text: '"new"' }) + "\n```" }, { content: "Done." }];
+          const engine = new Engine({
+            client: { async reply() { return { content: "", calls: [], finishReason: "stop", usage: { total_tokens: 10 }, credits: null, ...(script.shift() || { content: "Done." }) }; } },
+            host: { ...host, systemPrompt: async () => "sys", assistContext: async () => ({ workspace: ws }), save: async () => {} },
+            retryDelays: [0, 0],
+            settings: () => ({ model: "model-a", assistModels: lane === "assist" ? ["model-a"] : [], compactAt: 100_000, maxRounds: 4 }),
+            onEvent: () => {},
+          });
+          const c = Engine.newChat();
+          await engine.ask(c, "edit");
+          fs.realpathSync.native = origReal;
+          const step = c.messages.find((m) => m.role === "tool");
+          const disk = fs.readFileSync(full, "utf8");
+          const ok = injected && doc.isDirty && disk === 'Write-Output "EXT"\r\n'
+            && doc.getText() === 'Write-Output "new"\r\n'
+            && step?.meta?.summary === `Check unsaved edit: ${name}` && !!step?.meta?.change?.uncertain;
+          check(`N (${lane} ${mode}): real VS Code catches late writer during post-apply lookup`, ok,
+            JSON.stringify({ injected, dirty: doc.isDirty, disk, summary: step?.meta?.summary, uncertain: step?.meta?.change?.uncertain }));
+          // Revert dirty test buffer so later checks stay clean.
+          await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: true });
+          await vscode.commands.executeCommand("workbench.action.files.revert").then(() => {}, () => {});
+        }
+      }
+      // Also verify Undo catches a late external writer during post-apply lookup.
+      {
+        const undoName = "writer-undo-late.ps1";
+        const undoFull = path.join(ws, undoName);
+        fs.writeFileSync(undoFull, 'Write-Output "old"\r\n');
+        const undoDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(undoFull));
+        const args = { path: undoName, old_text: '"old"', new_text: '"new"' };
+        const ed = await host.runTool("edit_file", args, { chat, stamp: host.approvalStamp("edit_file", args), reason: null, signal: AbortSignal.timeout(30000) });
+        fs.utimesSync(undoFull, fixedTime, fixedTime);
+        let injected = false;
+        fs.realpathSync.native = (p) => {
+          if (String(p).toLowerCase() === undoFull.toLowerCase() && !injected && undoDoc.isDirty) {
+            injected = true;
+            fs.writeFileSync(undoFull, 'Write-Output "EXT"\r\n');
+            fs.utimesSync(undoFull, fixedTime, fixedTime);
+          }
+          return origReal(p);
+        };
+        let undoErr = "";
+        try { await tools.undo(ed.change); } catch (e) { undoErr = String(e?.message || e); }
+        fs.realpathSync.native = origReal;
+        check("N (undo late): real VS Code Undo catches late writer during post-apply lookup",
+          injected && undoDoc.isDirty && /unsaved changes/.test(undoErr) && fs.readFileSync(undoFull, "utf8") === 'Write-Output "EXT"\r\n',
+          JSON.stringify({ injected, dirty: undoDoc.isDirty, undoErr, disk: fs.readFileSync(undoFull, "utf8") }));
+        await vscode.window.showTextDocument(undoDoc, { preview: false, preserveFocus: true });
+        await vscode.commands.executeCommand("workbench.action.files.revert").then(() => {}, () => {});
+      }
     } finally {
       fs.realpathSync.native = origReal;
       await solderCfg.update("readOnly", prevReadOnly, vscode.ConfigurationTarget.Global);
