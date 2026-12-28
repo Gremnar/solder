@@ -2070,11 +2070,9 @@ test("mapped and UNC shares recover from native realpath errors across Tool, Ass
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
   const { Engine } = require("../src/engine.js");
-  const origStat = fs.statSync, origLstat = fs.lstatSync, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
-  const origOpen = fs.openSync, origReal = fs.realpathSync.native, origMkdir = fs.mkdirSync, origExists = fs.existsSync;
+  const origLstat = fs.lstatSync, origRead = fs.readFileSync, origWrite = fs.writeFileSync;
+  const origStat = fs.statSync, origReal = fs.realpathSync.native;
   const api = vscodeStub.workspace, origConfig = api.getConfiguration;
-  const origSave = openDoc;
-  void origSave;
 
   // Normal local path must not invoke lstat fallback during edit verification.
   {
@@ -2102,6 +2100,9 @@ test("mapped and UNC shares recover from native realpath errors across Tool, Ass
     } finally { fs.lstatSync = origLstat; api.getConfiguration = origConfig; done(); }
   }
 
+  const FS_PATH_OPS = /^(access|stat|read|write|open|lstat|exists|readdir|realpath|mkdir|unlink|rm|link|symlink|copyFile|rename|opendir|watch|append|utime|lch|ch|truncate|createRead|createWrite)/;
+  const FS_TWO_PATH_OPS = /(symlink|rename|copyFile|^link)/;
+
   for (const scenario of [
     { kind: "mapped-leaf-eacces", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EACCES" },
     { kind: "mapped-leaf-einval", root: "Z:\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EINVAL" },
@@ -2110,45 +2111,159 @@ test("mapped and UNC shares recover from native realpath errors across Tool, Ass
     { kind: "unc-leaf-einval", root: "\\\\server\\share\\proj", unc: "\\\\server\\share\\proj", fail: "leaf", code: "EINVAL" },
     { kind: "unc-all-eacces", root: "\\\\server\\share\\proj", unc: "\\\\server\\share\\proj", fail: "all", code: "EACCES" },
   ]) {
-    const backing = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-share-")));
+    const backing = origReal(fs.mkdtempSync(path.join(os.tmpdir(), "solder-share-")));
     const subBacking = path.join(backing, "sub");
     fs.mkdirSync(subBacking, { recursive: true });
+    const backingDrive = backing.slice(0, 2).toLowerCase();
     const virtualRoot = scenario.root;
-    const toReal = (/** @type {any} */ p) => {
-      if (typeof p !== "string") return p;
-      const low = p.toLowerCase();
-      if (low === virtualRoot.toLowerCase() || low.startsWith(virtualRoot.toLowerCase() + "\\")) {
-        return backing + p.slice(virtualRoot.length);
+    const uncShareRoot = "\\\\server\\share";
+
+    /** Normalize extended/slash variants for synthetic matching without touching OS. @param {string} raw */
+    const normalizeSynthetic = (raw) => {
+      let s = raw.trim().replace(/\//g, "\\");
+      const ext = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(s);
+      if (ext) {
+        if (/^UNC\\/i.test(ext[1])) s = "\\\\" + ext[1].slice(4);
+        else if (/^[a-z]:/i.test(ext[1])) s = ext[1];
       }
-      if (low === scenario.unc.toLowerCase() || low.startsWith(scenario.unc.toLowerCase() + "\\")) {
-        return backing + p.slice(scenario.unc.length);
-      }
-      return p;
+      return s;
     };
-    const isVirtual = (/** @type {any} */ p) => typeof p === "string"
-      && (p.toLowerCase() === virtualRoot.toLowerCase() || p.toLowerCase().startsWith(virtualRoot.toLowerCase() + "\\")
-        || p.toLowerCase() === scenario.unc.toLowerCase() || p.toLowerCase().startsWith(scenario.unc.toLowerCase() + "\\"));
+    /** Any drive other than the backing TEMP drive or any UNC/device/NT namespace path is synthetic. @param {any} raw */
+    const isSynthetic = (raw) => {
+      if (typeof raw !== "string") return false;
+      const s = raw.trim();
+      if (/^(?:[\\/]{2}|\\\?\?\\)/.test(s)) return true;
+      if (/^[a-z]:/i.test(s) && s.slice(0, 2).toLowerCase() !== backingDrive) return true;
+      return false;
+    };
+    /** Translate a virtual workspace path (or its UNC alias) to its backing TEMP path; null if synthetic outside workspace. @param {string} raw */
+    const mapToBacking = (raw) => {
+      const norm = normalizeSynthetic(raw);
+      const low = norm.toLowerCase();
+      for (const prefix of [virtualRoot, scenario.unc]) {
+        const pLow = prefix.toLowerCase();
+        if (low === pLow || low.startsWith(pLow + "\\")) return backing + norm.slice(prefix.length);
+      }
+      return null;
+    };
+    /** Whether a synthetic path is the drive root or share root above the virtual workspace. @param {string} raw */
+    const isSyntheticParentRoot = (raw) => {
+      const low = normalizeSynthetic(raw).toLowerCase().replace(/\\+$/, "");
+      return low === "z:" || low === uncShareRoot;
+    };
+
+    /** @type {Array<[any, string, any, any]>} */
+    const savedFs = [];
+    let escaped = 0;
+    /** Reject any synthetic path before OS. @param {string} key @param {any} arg */
+    const guardBeforeOs = (key, arg) => {
+      if (typeof arg === "number" || arg == null) return;
+      const text = arg instanceof URL ? require("node:url").fileURLToPath(arg) : String(arg);
+      if (isSynthetic(text)) {
+        escaped++;
+        throw new Error(`Synthetic path escaped to OS (${key}): ${text}`);
+      }
+    };
+    /** Translate or handle a synthetic path argument without ever forwarding synthetic addresses to OS. @param {string} key @param {any} arg */
+    const translateArg = (key, arg) => {
+      if (typeof arg !== "string" || !isSynthetic(arg)) return { kind: "pass", value: arg };
+      const mapped = mapToBacking(arg);
+      if (mapped !== null) return { kind: "mapped", value: mapped };
+      if (isSyntheticParentRoot(arg)) return { kind: "root", value: arg };
+      // Ancestor probe such as Z:\.git during Git discovery stays synthetic and never touches OS.
+      if (key === "existsSync" && /^z:\\\.git$|^\\\\server\\share\\\.git$/i.test(normalizeSynthetic(arg))) {
+        return { kind: "handled", result: false };
+      }
+      escaped++;
+      throw new Error(`Unexpected synthetic path fallthrough (${key}): ${arg}`);
+    };
+
     try {
       docs.length = 0;
       hooks.stat = null;
-      fs.statSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => origStat(toReal(p), o));
-      fs.lstatSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => origLstat(toReal(p), o));
-      fs.readFileSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any[]} */ ...a) => origRead(typeof p === "string" ? toReal(p) : p, ...a));
-      fs.writeFileSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any[]} */ ...a) => origWrite(typeof p === "string" ? toReal(p) : p, ...a));
-      fs.openSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any[]} */ ...a) => origOpen(toReal(p), ...a));
-      fs.mkdirSync = /** @type {any} */ ((/** @type {any} */ p, /** @type {any} */ o) => origMkdir(toReal(p), o));
-      fs.existsSync = /** @type {any} */ ((/** @type {any} */ p) => origExists(toReal(p)));
-      fs.realpathSync.native = /** @type {any} */ ((/** @type {any} */ p) => {
-        if (isVirtual(p)) {
-          const mapped = toReal(p);
-          const isLeaf = origStat(mapped).isFile();
-          if (scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf)) {
-            throw Object.assign(new Error("native realpath refused"), { code: scenario.code });
+      for (const mod of [fs, fs.promises]) {
+        for (const key of Object.keys(mod)) {
+          if (!FS_PATH_OPS.test(key) || typeof (/** @type {any} */ (mod))[key] !== "function") continue;
+          const origFn = /** @type {any} */ (mod)[key];
+          const origNative = origFn.native;
+          savedFs.push([mod, key, origFn, origNative]);
+          /** @param {any[]} args */
+          const wrapped = function (...args) {
+            if (key === "realpathSync" || (mod === fs.promises && key === "realpath")) {
+              if (typeof args[0] === "string" && isSynthetic(args[0])) {
+                const mapped = mapToBacking(args[0]);
+                if (mapped !== null) {
+                  const isLeaf = origStat(mapped).isFile();
+                  if (scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf)) {
+                    const err = Object.assign(new Error("native realpath refused"), { code: scenario.code });
+                    return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
+                  }
+                  const out = scenario.unc + mapped.slice(backing.length);
+                  return mod === fs.promises ? Promise.resolve(out) : out;
+                }
+                if (isSyntheticParentRoot(args[0])) {
+                  if (scenario.fail === "all") {
+                    const err = Object.assign(new Error("native realpath refused"), { code: scenario.code });
+                    return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
+                  }
+                  const out = uncShareRoot + "\\";
+                  return mod === fs.promises ? Promise.resolve(out) : out;
+                }
+                escaped++;
+                throw new Error(`Unexpected synthetic path fallthrough (${key}): ${args[0]}`);
+              }
+              guardBeforeOs(key, args[0]);
+              return origFn.apply(this, args);
+            }
+            const first = translateArg(key, args[0]);
+            if (first.kind === "handled") return first.result;
+            if (first.kind === "root") {
+              if (key === "existsSync") return true;
+              const err = Object.assign(new Error("synthetic root"), { code: scenario.code });
+              return mod === fs.promises ? Promise.reject(err) : (() => { throw err; })();
+            }
+            args[0] = first.value;
+            if (FS_TWO_PATH_OPS.test(key)) {
+              const second = translateArg(key, args[1]);
+              if (second.kind !== "pass" && second.kind !== "mapped") {
+                escaped++;
+                throw new Error(`Unexpected synthetic second path (${key}): ${args[1]}`);
+              }
+              args[1] = second.value;
+            }
+            guardBeforeOs(key, args[0]);
+            if (FS_TWO_PATH_OPS.test(key)) guardBeforeOs(key, args[1]);
+            return origFn.apply(this, args);
+          };
+          if (origNative) {
+            /** @param {any[]} args */
+            wrapped.native = function (...args) {
+              if (typeof args[0] === "string" && isSynthetic(args[0])) {
+                const mapped = mapToBacking(args[0]);
+                if (mapped !== null) {
+                  const isLeaf = origStat(mapped).isFile();
+                  if (scenario.fail === "all" || (scenario.fail === "leaf" && isLeaf)) {
+                    throw Object.assign(new Error("native realpath refused"), { code: scenario.code });
+                  }
+                  return scenario.unc + mapped.slice(backing.length);
+                }
+                if (isSyntheticParentRoot(args[0])) {
+                  if (scenario.fail === "all") {
+                    throw Object.assign(new Error("native realpath refused"), { code: scenario.code });
+                  }
+                  return uncShareRoot + "\\";
+                }
+                escaped++;
+                throw new Error(`Unexpected synthetic path fallthrough (${key}.native): ${args[0]}`);
+              }
+              guardBeforeOs(key + ".native", args[0]);
+              return origNative.apply(this, args);
+            };
           }
-          return scenario.unc + mapped.slice(backing.length);
+          /** @type {any} */ (mod)[key] = wrapped;
         }
-        return origReal(p);
-      });
+      }
+
       api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
       const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(backing, ".store") }, subscriptions: [] }), { waits: QUICK });
       tools.roots = () => [virtualRoot];
@@ -2227,9 +2342,12 @@ test("mapped and UNC shares recover from native realpath errors across Tool, Ass
       const dirtyRes = await host.runTool("edit_file", dirtyArgs, { chat, stamp: host.approvalStamp("edit_file", dirtyArgs), reason: dirtyReason });
       assert.ok(!dirtyRes.failed && !dirtyDoc.isDirty, `${scenario.kind}: ${dirtyRes.output}`);
       assert.equal(origRead(path.join(subBacking, "dirty.ps1"), "utf8"), "Write-Host 'approved'\r\n");
+      assert.equal(escaped, 0, `${scenario.kind}: zero synthetic paths may reach OS`);
     } finally {
-      fs.statSync = origStat; fs.lstatSync = origLstat; fs.readFileSync = origRead; fs.writeFileSync = origWrite;
-      fs.openSync = origOpen; fs.mkdirSync = origMkdir; fs.existsSync = origExists; fs.realpathSync.native = origReal;
+      for (const [mod, key, origFn, origNative] of savedFs.reverse()) {
+        if (origNative) origFn.native = origNative;
+        /** @type {any} */ (mod)[key] = origFn;
+      }
       api.getConfiguration = origConfig;
       fs.rmSync(backing, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
