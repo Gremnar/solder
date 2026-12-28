@@ -688,6 +688,44 @@ test("exclusive create, provider rejection, diagnostics failure and shared fork 
   } finally { api.createDirectory = mkdir; vscodeStub.workspace.applyEdit = apply; done(); }
 });
 
+test("a panel read resolves once at admission, sees later disk and rule changes, and refuses a redirected folder", async t => {
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const { top, tools, done } = workspace("read");
+  try {
+    const root = path.join(top, "project"), dir = path.join(root, "src", "lib"), file = path.join(dir, "a.ps1");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, "one");
+    tools.roots = () => [root];
+    const scoped = tools.forChat({ folder: "src" });
+    const panel = Object.assign(Object.create(SolderPanel.prototype), { tools, pathLock: new PathLock() });
+    const host = panel.host({ tools: scoped });
+    const args = { path: "lib/a.ps1" }, ctx = { chat: { messages: [] }, signal: new AbortController().signal };
+    const native = fs.realpathSync.native;
+    let resolutions = 0;
+    t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => {
+      if (p === file) resolutions++;
+      return native(p);
+    });
+    assert.equal(host.needsApproval("read_file", args), null);
+    assert.match((await host.runTool("read_file", args, ctx)).output, /one/);
+    assert.ok(resolutions <= 2, "one decision and one fresh admission");
+    fs.writeFileSync(file, "two");
+    fs.writeFileSync(path.join(dir, "AGENTS.md"), "new rule");
+    const next = await host.runTool("read_file", args, ctx);
+    assert.match(next.output, /two/);
+    assert.match(next.keep, /new rule/);
+    fs.renameSync(dir, path.join(root, "old"));
+    fs.mkdirSync(path.join(top, "outside"));
+    fs.writeFileSync(path.join(top, "outside", "a.ps1"), "private");
+    fs.symlinkSync(path.join(top, "outside"), dir, "junction");
+    assert.equal((await host.runTool("read_file", args, ctx)).output, TEXTS.targetChanged);
+    fs.renameSync(path.join(root, "src"), path.join(root, "moved"));
+    fs.mkdirSync(path.join(root, "src"));
+    assert.equal((await host.runTool("find_files", { glob: "." }, ctx)).output, TEXTS.targetChanged);
+  } finally { done(); }
+});
+
 test("read ranges and capped searches report observed limits with no source text", async () => {
   const { top, tools, done } = workspace("coverage");
   try {

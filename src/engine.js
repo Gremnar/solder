@@ -167,7 +167,7 @@ function estimate(text) {
  * }} Host
  *   imageUrl: a stored attachment or this run's Preview frame as a data URL, or null when it's gone
  * @typedef {{model: string, effort?: string, compactAt: number, maxRounds: number, assistMaxRounds?: number, assistCarryTokens?: number, modelAllowed?: ((id: string) => boolean) | null,
- *            isSubagent?: boolean, testRunner?: boolean, runEnabled?: boolean, readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
+ *            isSubagent?: boolean, testRunner?: boolean, runOffered?: boolean, runEnabled?: boolean, readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
  *   assistTwinOf: a Tool model's Assist twin on offer ("" for none): it writes summaries and titles, free of the allowance
  *   readOnly: Solder's read-only mode: the tools that change files are neither offered nor run
  */
@@ -1134,7 +1134,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           editScopes.push(curPaths);
         }
         prints.add(print);
-        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at));
+        // together just checked this read, synchronously. Admission still
+        // rechecks the path, including after any approval wait.
+        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null);
         work.catch(() => {}); // awaited in its turn; never an unhandled rejection if that turn doesn't come
         ahead.set(at, work);
         running++;
@@ -1278,10 +1280,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           // This one first (they start in the order asked), then the looks that follow it, to run beside it.
           const started = ahead.get(index);
           if (name === "delegate") attemptedWorker = true;
-          const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index));
+          const readReason = !started && name === "read_file" ? this.host.needsApproval(name, parsed.args) : undefined;
+          const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason);
           ahead.set(index, work);
           work.catch(() => {});
-          if (started || together(index)) startAhead(index);
+          if (started || (readReason !== undefined ? !readReason : together(index))) startAhead(index);
           if (started) this.emit({ type: "running", chat: chat.id, id: call.id, label }); // the one now waited for
           result = await work;
           if (/** @type {any} */ (result).declined && !signal.aborted) {
@@ -1652,9 +1655,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   async _runOne(/** @type {Chat} */ chat, /** @type {string} */ id, /** @type {string} */ name, /** @type {any} */ args,
     /** @type {string} */ label, /** @type {AbortSignal} */ signal, /** @type {{group: string, more: boolean} | undefined} */ edit,
     /** @type {(change: any, snapshot?: {before:string, after:string}) => Promise<void>} */ onChange,
-    /** @type {(import("./coordination.js").Scope & {model:string}) | undefined} */ exactScope = undefined) {
+    /** @type {(import("./coordination.js").Scope & {model:string}) | undefined} */ exactScope = undefined,
+    /** @type {string | null | undefined} */ readReason = undefined) {
     const stamp = this.host.approvalStamp?.(name, args);
-    const reason = this.host.needsApproval(name, args);
+    const reason = name === "read_file" && readReason !== undefined ? readReason : this.host.needsApproval(name, args);
     let note = "";
     if (reason) {
       const asked = Date.now();
@@ -3256,7 +3260,7 @@ function taskRefusal(chat, name, label) {
  * @template {{system:string, tools:any[]}} T @param {Chat} chat @param {any} settings @param {T} prefix */
 function executionPrefix(chat, settings, prefix) {
   const offer = offersExecution(chat, settings);
-  const tests = settings?.testRunner === true && offer, run = settings?.runEnabled === true && offer;
+  const tests = offer && settings?.testRunner === true, run = offer && (settings?.runOffered ?? settings?.runEnabled) === true;
   const system = run ? runSystem(prefix.system, tests) : tests && testSystem(prefix.system);
   return system ? { ...prefix, system, tools: [...prefix.tools, ...(tests ? [TESTS.tool] : []), ...(run ? [RUN.tool(tests)] : [])] } : prefix;
 }

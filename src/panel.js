@@ -921,7 +921,8 @@ class SolderPanel {
         let commands;
         return { ...this.settings(run?.tools),
           get testRunner() { return tests ??= !!panel.testsOffered(run); },
-          get runEnabled() { return commands ??= panel.commandsOffered(run); } };
+          get runOffered() { return commands ??= panel.commandsOffered(run, true); },
+          get runEnabled() { return panel.commandsOffered(run); } };
       },
       onEvent: (event) => this.onEvent(event, run),
       compactHolds: this.compactHolds,
@@ -1273,10 +1274,11 @@ class SolderPanel {
   }
 
   /** Whether this run's requests offer `run`: as commandsAllowed, but the same for every turn of the chat (see
-   * testsOffered). commandsAllowed still decides whether a command may be planned. @param {any} run @returns {boolean} */
-  commandsOffered(run) {
+   * testsOffered). commandsAllowed still decides whether a command may be planned.
+   * @param {any} run @param {boolean} [request] @returns {boolean} */
+  commandsOffered(run, request = false) {
     if (!run?.interactive || run.testsMoved || this.runs.get(run.id) !== run) return false;
-    return this.commandsEnabled(run.tools);
+    return this.commandsEnabled(run.tools, request);
   }
 
   /**
@@ -1285,15 +1287,20 @@ class SolderPanel {
    * any other value, one that won't read, or a policy that can't be read turns it off). The retired
    * `solder.enableRun` is neither read nor written, at any scope. Being offered is not being allowed: each command
    * still needs its card, or this chat's remembered exact repeat.
-   * @param {any} tools @returns {boolean}
+   * @param {any} tools @param {boolean} [request] @returns {boolean}
    */
-  commandsEnabled(tools) {
+  commandsEnabled(tools, request = false) {
     try {
       if (!this.runPermissions || !vscode.workspace.isTrusted || vscode.env?.remoteName || policy.error || readOnly()) return false;
       const settings = solderSettings();
       if (policy.problems.some(p => /^(AllowRun|AllowTestRuns|ReadOnly):/.test(p))
         || ["allowRun", "allowTestRuns"].some(name => policy.locked(name) && settings.get(name, 0) !== 1)) return false;
-      if (!tools?.location?.current()) return false;
+      // A request estimate and its schema don't need their own disk probes.
+      // replyFor checks the full binding before handing off and again on
+      // every send. Planning, execution and diagnostics still check here.
+      const location = tools?.location;
+      if (request ? !location?.binding || JSON.stringify(this.tools.roots()) !== JSON.stringify(location.roots)
+        : !location?.current()) return false;
       const roots = tools.roots();
       return roots.length > 0 && roots.length === (vscode.workspace.workspaceFolders || []).length;
     } catch { return false; }
@@ -1459,14 +1466,18 @@ class SolderPanel {
       },
       approvalStamp: (/** @type {string} */ name, /** @type {any} */ args) => tools.approvalStamp(name, args, true),
       runTool: async (/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) => {
-        if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
+        // These calls never acquire a path lock. Check the pinned folders once,
+        // immediately at admission, and use those roots for this resolution only.
+        const lookup = name === "read_file" || name === "find_files";
+        if (!lookup && tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
         if (name === "delegate") return await this.runSubagentFor(run, args, ctx);
         const locks = tools.lockPaths(name, args);
         const stamp = ctx.stamp === undefined ? tools.approvalStamp(name, args, true) : ctx.stamp;
         const revision = stamp && typeof stamp === "object" ? stamp : undefined;
+        const readHomes = name === "read_file" ? new Map() : undefined;
         const guard = () => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
-          if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
+          if (tools.location && !tools.location.current(readHomes)) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
           // Check before admission and again after edit preflight yields, never partway through a save.
           if (locks.length && ctx.mayStart && !ctx.mayStart()) {
             return { failed: true, output: TEXTS.notRunSteered, summary: "Not run: " + name };
@@ -1486,7 +1497,8 @@ class SolderPanel {
             return { failed: true, output: RESULTS.unverified(shown), summary: "No edit applied: " + shown };
           }
           const edit = tools.editTarget?.(name, args);
-          if (tools.needsApproval(name, args, false, edit) !== (ctx.reason ?? null)) {
+          // read_file makes this check on the very file it is about to stat.
+          if (!readHomes && tools.needsApproval(name, args, false, edit) !== (ctx.reason ?? null)) {
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
           }
           const current = tools.approvalStamp(name, args, false, edit);
@@ -1502,8 +1514,8 @@ class SolderPanel {
         };
         const res = await this.pathLock.withPaths(locks, async () => {
           // Let input queued during preflight run before a fresh locked check.
-          if (locks.length) await new Promise(resolve => setImmediate(resolve));
-          return guard() || tools.run(name, args, { ...ctx, guard, revision });
+          if (locks.length || lookup) await new Promise(resolve => setImmediate(resolve));
+          return guard() || tools.run(name, args, { ...ctx, guard, revision, readHomes });
         }, ctx.signal)
           .catch((error) => {
             if (ctx.signal?.aborted && error === ctx.signal.reason) return guard();
