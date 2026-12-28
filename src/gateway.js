@@ -280,18 +280,27 @@ class GatewayClient {
   }
 
   /** Wait out an active per-model HTTP 429 cooldown before sending a sibling request, without spending a retry slot.
+   *  Returns undefined synchronously when no cooldown is active so attempt 0 avoids an unnecessary microtask break.
    *  @param {string} model @param {(info: {waitMs: number, status: number, attempt: number}) => void} onRetry @param {AbortSignal | undefined} signal */
-  async _waitCooldown(model, onRetry, signal) {
-    for (;;) {
-      const until = this._cooldowns.get(model) || 0;
-      const waitMs = until - Date.now();
-      if (waitMs < 50) {
-        if (until && waitMs <= 0) this._cooldowns.delete(model);
-        return;
-      }
-      onRetry({ waitMs, status: 429, attempt: 0 });
-      await sleep(waitMs, signal);
+  _waitCooldown(model, onRetry, signal) {
+    const until = this._cooldowns.get(model) || 0;
+    const initialWait = until - Date.now();
+    if (initialWait < 50) {
+      if (until && initialWait <= 0) this._cooldowns.delete(model);
+      return;
     }
+    return (async () => {
+      for (;;) {
+        const cur = this._cooldowns.get(model) || 0;
+        const waitMs = cur - Date.now();
+        if (waitMs < 50) {
+          if (cur && waitMs <= 0) this._cooldowns.delete(model);
+          return;
+        }
+        onRetry({ waitMs, status: 429, attempt: 0 });
+        await sleep(waitMs, signal);
+      }
+    })();
   }
 
   /** Record a reactive per-model cooldown expiry from a transient HTTP 429 backoff wait. @param {string} model @param {number} waitMs */
@@ -355,7 +364,8 @@ class GatewayClient {
     const retries = background ? 0 : assist && session ? Math.min(this.maxRetries, 1) : this.maxRetries;
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw new Cancelled();
-      await this._waitCooldown(model, onRetry, signal);
+      const cooldown = this._waitCooldown(model, onRetry, signal);
+      if (cooldown) await cooldown;
       // Last synchronous gate for both transports on EVERY attempt. A queued
       // request may have outlived the policy, client or scope that admitted it.
       if (signal?.aborted) throw new Cancelled();

@@ -660,46 +660,58 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Skip fetching liveSystem mid-turn when a valid cachePrefix is already pinned and no new user message awaits a delta.
         const imgFn = (/** @type {any} */ image) => (this.host.imageUrl ? this.host.imageUrl(image) : null);
         const lastMsg = chat.messages[chat.messages.length - 1];
-        const needsLive = !pinnedPrefixOf(chat, "", settings).pinned
+        const hasPinned = epochCacheSettings(chat, settings).cacheDiscount === "on" && !!(/** @type {any} */ (chat)).cachePrefix
+          && pinnedPrefixOf(chat, "", settings).pinned;
+        const needsLive = !hasPinned
           || (lastMsg?.role === "user" && !lastMsg?.meta?.systemUpdate);
         const workersBeforeCompaction = offersDelegation(chat, settings);
+        // Ephemeral per-step memo: shares one uninterrupted prompt/location verification between systemPrompt and workerRoster,
+        // and is discarded immediately before any re-check after compaction or chat save.
+        /** @type {any} */
+        let step = Object.create(null);
         /** @type {string | null} */
-        let liveSystem = needsLive ? await this.host.systemPrompt(chat) : null;
+        let liveSystem = needsLive ? await this.host.systemPrompt(chat, step) : null;
+        if (signal.aborted) throw new Cancelled();
         /** @type {{messages?: any[], system?: string, cacheDiscount?: string | null}} */
         const reuse = {};
         const onlyReads = !!settings.readOnly || this._turnReadOnly(chat);
-        const refresh = (/** @type {boolean} */ offered) => {
+        const refresh = async (/** @type {boolean} */ offered) => {
           prior.clear();
           rosterReadOnly = onlyReads;
           refreshRoster = false;
           const cached = epochCacheSettings(chat, settings).cacheDiscount === "on";
           workerView = {};
           if (offered && allowsWorkerHistory(chat, this.settings(), true)) {
-            roster = this.host.workerRoster?.(chat, onlyReads, cached ? prior : undefined, workerView) || "";
+            roster = (this.host.workerRosterAsync
+              ? await this.host.workerRosterAsync(chat, onlyReads, cached ? prior : undefined, workerView, step)
+              : this.host.workerRoster?.(chat, onlyReads, cached ? prior : undefined, workerView)) || "";
           } else {
             roster = "";
             this.host.forgetWorkerViews?.(chat);
           }
         };
         if (refreshRoster || lastMsg?.role === "user" || onlyReads !== rosterReadOnly
-          || !workersBeforeCompaction || workerView.valid?.() === false) {
-          refresh(workersBeforeCompaction);
+          || !workersBeforeCompaction || (await workerView.valid?.(step)) === false) {
+          await refresh(workersBeforeCompaction);
         }
+        if (signal.aborted) throw new Cancelled();
         let workerTokens = roster ? estimate("\n\n" + roster) : 0;
         for (const text of prior.values()) workerTokens += estimate("\n\n" + text);
         const memoryTokens = memory ? Math.ceil(memory.estimateChars() / CHARS_PER_TOKEN) : 0;
         const compactStatus = await this._compactIfDue(chat, signal, taskStart(chat), {
           ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse, workerTokens: workerTokens + memoryTokens,
         });
+        if (compactStatus !== "skipped") step = undefined;
         const ec = epochCacheSettings(chat, settings);
         const cacheOpts = { cacheDiscount: ec.cacheDiscount, lockFold: true };
         if (compactStatus !== "skipped") trim(chat, ec.compactAt, cacheOpts);
         if ((liveSystem === null && !pinnedPrefixOf(chat, "", settings).pinned)
           || workersBeforeCompaction !== offersDelegation(chat, settings)) {
-          liveSystem = await this.host.systemPrompt(chat);
+          liveSystem = await this.host.systemPrompt(chat, step);
+          if (signal.aborted) throw new Cancelled();
         }
         const prefix = this._resolvePrefix(chat, liveSystem ?? "", settings);
-        if (prefix.changed) await this._save(chat);
+        if (prefix.changed) { await this._save(chat); step = undefined; }
         const { system, tools } = executionPrefix(chat, settings, prefix);
         offeredTests = tools.some(tool => tool.function.name === "run_tests");
         offeredRun = tools.some(tool => tool.function.name === "run");
@@ -709,8 +721,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // What an Assist carry-over left out (assist.js carryFit) is sent here: every kept text goes on this lane.
         if (chat.assist?.leftOut) delete chat.assist.leftOut;
         // Compaction can release the receipt identifying a worker.
-        if (!offeredWorkers || !allowsWorkerHistory(chat, this.settings(), true)) refresh(false);
-        else if (compactStatus !== "skipped" || !workersBeforeCompaction) refresh(true);
+        if (!offeredWorkers || !allowsWorkerHistory(chat, this.settings(), true)) await refresh(false);
+        else if (compactStatus !== "skipped" || !workersBeforeCompaction) await refresh(true);
         const messages = !prior.size && compactStatus === "skipped" && !prefix.changed && reuse.messages
           && reuse.system === system && reuse.cacheDiscount === cacheOpts.cacheDiscount
           ? reuse.messages
