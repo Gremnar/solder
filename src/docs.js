@@ -200,8 +200,9 @@ const SQLITE_SAMPLE_ROWS = 5;
 const SQLITE_MAX_TABLES = 60;
 const SQLITE_MAX_CELL_CHARS = 200;
 
-/** Whether `full` begins with the SQLite 3 magic header (independent of extension). @param {string} full */
-function isSqlite(full) {
+/** Whether `full` begins with the SQLite 3 magic header (independent of extension). @param {string} full @param {Buffer} [bytes] */
+function isSqlite(full, bytes) {
+  if (bytes) return bytes.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER);
   let fd = -1;
   try {
     fd = fs.openSync(full, "r");

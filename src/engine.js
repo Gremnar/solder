@@ -160,6 +160,7 @@ function estimate(text) {
  *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: unknown, mayStart?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
+ *   prepareReads?(): Promise<(start: () => Promise<ToolResult>) => Promise<ToolResult>>,
  *   memory?: import("./memory.js").MemoryTurn,
  *   save(chat: Chat): Promise<void>,
  *   inspectChanges?(changes: any[], signal: AbortSignal): Promise<{content: string, image: any} | null>,
@@ -1280,13 +1281,22 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           // This one first (they start in the order asked), then the looks that follow it, to run beside it.
           const started = ahead.get(index);
           if (name === "delegate") attemptedWorker = true;
-          const readReason = !started && name === "read_file" ? this.host.needsApproval(name, parsed.args) : undefined;
-          const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason);
-          ahead.set(index, work);
-          work.catch(() => {});
-          if (started || (readReason !== undefined ? !readReason : together(index))) startAhead(index);
-          if (started) this.emit({ type: "running", chat: chat.id, id: call.id, label }); // the one now waited for
-          result = await work;
+          const start = () => {
+            const readReason = !started && name === "read_file" ? this.host.needsApproval(name, parsed.args) : undefined;
+            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason);
+            ahead.set(index, work);
+            work.catch(() => {});
+            if (started || (readReason !== undefined ? !readReason : together(index))) startAhead(index);
+            if (started) this.emit({ type: "running", chat: chat.id, id: call.id, label }); // the one now waited for
+            return work;
+          };
+          if (!started && this.host.prepareReads && (name === "read_file" || name === "find_files")) {
+            // Yield before the decision. Stop can finish even if the first folder lookup stalls.
+            const launch = await untilStopped(this.host.prepareReads(), signal);
+            if (signal.aborted) result = { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
+            else if (this.steers.length) result = { output: TEXTS.notRunSteered, summary: "Not run: " + label, failed: true };
+            else result = await launch(start);
+          } else result = await start();
           if (/** @type {any} */ (result).declined && !signal.aborted) {
             // A no from you stops everything after it, a read you declined as much as a change.
             skip = TEXTS.notRun;

@@ -646,7 +646,7 @@ test("asked first: a rules file or a project folder reached through a link or a 
   }
 });
 
-test("an instruction file is read only when it's the workspace's own: a link out of it (or a folder by that name) isn't", (t) => {
+test("an instruction file is read only when it's the workspace's own: a link out of it (or a folder by that name) isn't", async (t) => {
   const { WorkspaceTools, ownFile } = require("../src/tools.js");
   const top = fs.mkdtempSync(path.join(os.tmpdir(), "solder-agents-"));
   try {
@@ -671,7 +671,7 @@ test("an instruction file is read only when it's the workspace's own: a link out
     const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, "store") }, subscriptions: [] }));
     tools.roots = () => [ws];
     const chat = { agentsSeen: [] };
-    const notes = tools.nestedAgents({ full: path.join(ws, "lib", "deep", "x.js"), inside: true }, chat);
+    const notes = await tools.nestedAgents({ full: path.join(ws, "lib", "deep", "x.js"), inside: true }, chat);
     assert.match(notes, /lib rules/);
     assert.ok(!notes.includes("secret instructions"), "the link's target isn't read");
     assert.equal(chat.agentsSeen.length, 1, "only the folder's own file counts as seen");
@@ -876,7 +876,7 @@ test("namedPaths parses outline headers; nestedAgents avoids self-duplication; r
     tools.roots = () => [top];
     const chat = { agentsSeen: [] };
     const deepFile = path.join(top, "sub", "deep", "AGENTS.md");
-    const notes = tools.nestedAgents({ full: deepFile, inside: true }, chat);
+    const notes = await tools.nestedAgents({ full: deepFile, inside: true }, chat);
     assert.ok(!notes.includes("deep rules"), "reading deep/AGENTS.md does not duplicate itself into keep");
     assert.ok(notes.includes("parent rules"), "parent folder rules still attach");
     assert.ok(chat.agentsSeen.includes(deepFile.toLowerCase()), "self rules file is marked seen");

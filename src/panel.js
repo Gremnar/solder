@@ -1393,7 +1393,21 @@ class SolderPanel {
 
   host(/** @type {any} */ run = null) {
     const tools = run?.tools || this.tools;
+    /** @type {{homes:Map<string,string>, plain:Set<string>, current:boolean, files:Map<any,any>, rules:Map<string, Promise<boolean>>, prior?:Promise<any>}|undefined} */
+    let reads;
     return {
+      // Start with the first pin's stat off-host. Resolve the live roots and paths together, then
+      // discard the checks before any promise continues (including an approval or another group).
+      prepareReads: async () => {
+        const first = tools.location?.roots?.[0];
+        const stat = first && await fs.promises.stat(first, { bigint: true }).catch(() => undefined);
+        return (/** @type {() => Promise<any>} */ start) => {
+          const homes = new Map();
+          const current = !tools.location || tools.location.current(homes, stat);
+          reads = { homes, plain: new Set(), current, files: new Map(), rules: new Map() };
+          try { return start(); } finally { reads = undefined; }
+        };
+      },
       get memory() { return run?.memory; },
       systemPrompt: async (/** @type {any} */ chat) => systemPrompt(this.promptContext(chat)),
       prepareTests: (/** @type {any} */ chat, /** @type {any} */ args) => this.prepareTests(run, chat, args),
@@ -1474,10 +1488,12 @@ class SolderPanel {
         const locks = tools.lockPaths(name, args);
         const stamp = ctx.stamp === undefined ? tools.approvalStamp(name, args, true) : ctx.stamp;
         const revision = stamp && typeof stamp === "object" ? stamp : undefined;
-        const readHomes = name === "read_file" ? new Map() : undefined;
+        const readHomes = name === "read_file" ? reads?.homes ?? new Map() : undefined;
         const guard = () => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
-          if (tools.location && !tools.location.current(readHomes)) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
+          if (tools.location && !(lookup && reads ? reads.current : tools.location.current(readHomes))) {
+            return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
+          }
           // Check before admission and again after edit preflight yields, never partway through a save.
           if (locks.length && ctx.mayStart && !ctx.mayStart()) {
             return { failed: true, output: TEXTS.notRunSteered, summary: "Not run: " + name };
@@ -1514,8 +1530,14 @@ class SolderPanel {
         };
         const res = await this.pathLock.withPaths(locks, async () => {
           // Let input queued during preflight run before a fresh locked check.
-          if (locks.length || lookup) await new Promise(resolve => setImmediate(resolve));
-          return guard() || tools.run(name, args, { ...ctx, guard, revision, readHomes });
+          if (locks.length || (lookup && !reads)) await new Promise(resolve => setImmediate(resolve));
+          const denied = guard();
+          if (denied) return denied;
+          if (name !== "read_file" || !reads) return tools.run(name, args, { ...ctx, guard, revision, readHomes });
+          // Probe in parallel, but attach each new rule to the first successful read in request order.
+          const work = tools.run(name, args, { ...ctx, readHomes, readFile: reads.files.get(args), rules: reads.rules, prior: reads.prior });
+          reads.prior = Promise.allSettled([reads.prior, work]);
+          return work;
         }, ctx.signal)
           .catch((error) => {
             if (ctx.signal?.aborted && error === ctx.signal.reason) return guard();
@@ -1560,7 +1582,14 @@ class SolderPanel {
         return res;
       },
       settleEdits: (/** @type {string} */ group) => tools.settleEdits(group),
-      needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => tools.needsApproval(name, args),
+      needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => {
+        if (!reads || name !== "read_file") return tools.needsApproval(name, args);
+        if (!reads.current) return null;
+        let file;
+        try { file = tools.resolve(args.path, reads.homes, reads.plain); } catch { return null; }
+        if (file.inside) reads.files.set(args, file);
+        return tools.needsApproval(name, args, false, file);
+      },
       save: (/** @type {any} */ chat) => run?.note ? run.note.save(chat) : this.store.save(chat),
       get inspectChanges() { return run?.visual?.inspectChanges.bind(run.visual); },
       imageUrl: (/** @type {any} */ image) => {
