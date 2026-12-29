@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.10 (2026-12-28)
+
+- **Tool progress.** When tools run together, you can see each one finish while the others are still running. If you expand a result during the batch, it updates to show the final output.
+- **Automatic memory.** A refresh that leaves the Memory page unchanged no longer interrupts **Enable** or its confirmation.
+- **Windows mapped drives.** Memory can now use some readable folders when Windows cannot report their full path but Solder can verify the share above them. If verification fails in a workspace with several folders, Solder points to the affected folder by its position in VS Code Explorer.
+
 ## 0.12.9 (2026-12-28)
 
 Solder is less likely to interrupt edits to existing files on Windows mapped drives and shared folders when the file contents are unchanged. If VS Code Auto Save has already saved the edit, Solder skips the extra save. If a save fails, Solder keeps text you typed while it was saving.
