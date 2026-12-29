@@ -73,8 +73,9 @@ function sharePath(full) {
 /** A mapped DFS folder can fail native resolution below a known share.
  * Use a confirmed UNC ancestor plus plain directory entries only. Never
  * invent a target from a drive letter or open a server named by a link.
- * @param {string} full @param {string} boundary */
-function canonical(full, boundary = "", multiRoot = false) {
+ * @param {string} full @param {string} boundary @param {boolean} multiRoot
+ * @param {Map<string,string>} [targets] Already resolved in this scope check only. */
+function canonical(full, boundary = "", multiRoot = false, targets) {
   if (!boundary) {
     try { return local(fs.realpathSync.native(local(full))); }
     catch (error) {
@@ -85,25 +86,33 @@ function canonical(full, boundary = "", multiRoot = false) {
   let current = full;
   try {
     for (;;) {
-      let real = "";
+      let real = "", plainOnly = false;
       try { real = fs.realpathSync.native(current); }
       catch (error) {
-        // Some redirectors cannot produce a final name. Missing files,
-        // disconnected drives and ordinary IO errors must stay unavailable.
-        if (!["EPERM", "EINVAL", "UNKNOWN", "ENOTSUP"].includes(/** @type {any} */ (error).code)) break;
+        // A redirector can report a missing final name even on a readable share.
+        // Still require a plain entry and a confirmed UNC ancestor.
+        const code = /** @type {any} */ (error).code;
+        plainOnly = ["ENOENT", "EACCES", "ENOSYS"].includes(code);
+        if (plainOnly) {
+          if (path.dirname(current) === current || !candidate(boundary, full)) break;
+        } else if (!["EPERM", "EINVAL", "UNKNOWN", "ENOTSUP"].includes(code)) break;
       }
       const unc = sharePath(real);
       if (unc) return path.join(unc, path.relative(current, full));
       const drive = real.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "");
       if (/^[a-z]:\\/i.test(drive) && current === full && !sharePath(full)) return local(drive);
-      if (fs.lstatSync(current).isSymbolicLink()) {
-        if (!candidate(current, boundary)) break;
+      const entry = fs.lstatSync(current);
+      if (entry.isSymbolicLink()) {
+        if (plainOnly || !candidate(current, boundary)) break;
         const link = sharePath(fs.readlinkSync(current));
         if (link) return path.join(link, path.relative(current, full));
         break;
       }
+      if (plainOnly && !entry.isDirectory() && !(current === full && entry.isFile())) break;
       const parent = path.dirname(current);
       if (parent === current) break;
+      const known = targets?.get(parent);
+      if (known && sharePath(known)) return path.join(known, path.relative(parent, full));
       current = parent;
     }
   } catch { /* unavailable */ }
@@ -136,7 +145,7 @@ function scopes({ roots, chat, storage, trusted, remote, shares = false }, autom
     if (known) return known;
     const boundary = listed.filter(r => candidate(r, full)).sort((a, b) => b.length - a.length)[0];
     if (!boundary && shares) throw new KnowledgeError(unavailable);
-    const target = canonical(full, shares ? boundary : "", multiRoot(full));
+    const target = canonical(full, shares ? boundary : "", multiRoot(full), targets);
     targets.set(full, target);
     return target;
   };
@@ -186,8 +195,10 @@ function scopes({ roots, chat, storage, trusted, remote, shares = false }, autom
     // A fresh list fails closed even when another window removed the list or it is unreadable.
     const item = new ProjectList(path.join(storage, "projects.json")).items.find((i) =>
       spelling(i.path) === spelling(project) && resolve(workspacePath(i.path)) === resolve(project));
+    // The marker and its folder must use the same namespace even if only one has a native name.
     if (!item || owner(project) !== owner(working) || !candidate(project, working)
-        || !inside(resolve(project), resolve(working)) || !isProject(project)) throw new KnowledgeError(unavailable);
+        || !inside(resolve(project), resolve(working)) || !isProject(project, sharePath(resolve(project)) ? resolve : undefined))
+      throw new KnowledgeError(unavailable);
     added = item.added;
   } else if (!working && chat.home) owner(home);
   const workspace = working && !project ? owner(working) : "";

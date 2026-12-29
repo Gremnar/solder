@@ -58,12 +58,12 @@ function realFolderPath(target) {
 }
 
 /** A file that really is in the folder (links followed), so a link by a rule file's name can't bring in another file. */
-function ownFile(file, folder, maxBytes = Infinity, /** @type {string|undefined} */ checkedHome = undefined) {
+function ownFile(file, folder, maxBytes = Infinity, /** @type {string|undefined} */ checkedHome = undefined, resolve = realFolderPath) {
   try {
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size > maxBytes) return false;
-    const real = realFolderPath(file).toLowerCase();
-    const home = (checkedHome ?? realFolderPath(folder)).toLowerCase().replace(/[\\/]+$/, "");
+    const real = resolve(file).toLowerCase();
+    const home = (checkedHome ?? resolve(folder)).toLowerCase().replace(/[\\/]+$/, "");
     return real.startsWith(home + path.sep);
   } catch { return false; }
 }
@@ -103,8 +103,8 @@ function assertSafeProjectDir(/** @type {string} */ folder) {
 }
 
 /** Whether a folder is a project (it has a readable .solder\project.json). @param {string} folder */
-function isProject(folder) {
-  return readName(folder) !== null;
+function isProject(folder, resolve = realFolderPath) {
+  return readData(folder, undefined, resolve) !== null;
 }
 
 /** As with realFolderPath, some mapped folders need the JS fallback.
@@ -560,10 +560,10 @@ const MAX_SWITCH_NAME = 200;
  * What's in a project's file, as an object: null when the folder isn't a project (no file, not the folder's own, too
  * big, or not an object). @param {string} folder @returns {Record<string, any> | null}
  */
-function readData(folder, /** @type {string|undefined} */ home = undefined) {
+function readData(folder, /** @type {string|undefined} */ home = undefined, resolve = realFolderPath) {
   const file = path.join(folder, DIR, FILE);
   try {
-    if (!ownFile(file, folder, MAX_PROJECT_FILE_BYTES, home)) return null;
+    if (!ownFile(file, folder, MAX_PROJECT_FILE_BYTES, home, resolve)) return null;
     const text = fs.readFileSync(file, "utf8");
     const data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
     return data && typeof data === "object" && !Array.isArray(data) ? data : null;

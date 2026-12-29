@@ -395,7 +395,10 @@ class ProjectMemory {
         throw new KnowledgeError(CHANGED);
       selection?.check();
     };
-    current();
+    // The page just synced the chat and checked this binding. Keep its grant
+    // and row checks, without walking the share twice more before any await.
+    if (selection) selection.check();
+    else current();
     const state = !selection ? this.read(target) : this.ui.store.withDB(db => selection.ref
       ? rows.read(db, target.key, valid, undefined, selection.ref) : rows.settings(db, target.key, valid));
     const local = personal ? this.ui.store.withDB(db => rows.settings(db, scope.key, valid)) : state;
@@ -443,7 +446,8 @@ class ProjectMemory {
       : await win.showQuickPick(options, { title, placeHolder: "Search memories to inspect, " + (enabled ? "correct " : "") + "or forget (" + state.facts.length + ")", matchOnDetail: true });
     if (!row && selection) throw new KnowledgeError(CHANGED);
     if (!row) return;
-    current();
+    if (selection) selection.check();
+    else current();
     if (!("fact" in row) && row.action === "settings") return p.settingsScreen.open("memory");
     if (!("fact" in row) && row.action === "pause") {
       local.exclude = !local.exclude;
@@ -1307,7 +1311,7 @@ class MemoryTurn {
     let result = step.problem || MEMORY.invalid;
     try {
       if (!this.current() || !this.owner.panel.store.currentOnDisk(this.run.id)) result = MEMORY.unavailable;
-      else if (!step.problem) result = step.name === "memory_commit" ? this.learn(step.input) : this.lookupRows(step.name, step.input);
+      else if (!step.problem) result = step.name === "memory_commit" ? this.learn(step.input, true) : this.lookupRows(step.name, step.input);
     } catch { result = MEMORY.unavailable; }
     if (result.startsWith(MEMORY.found)) {
       const fresh = this.requested.some(f => !this.lookedUp.has(f));
@@ -1356,8 +1360,8 @@ class MemoryTurn {
   }
 
   /** Both the final-answer shortcut and explicit calls stage through here.
-   * @param {any} input */
-  learn(input) {
+   * @param {any} input @param {boolean} checked Caller just checked the scope and grants synchronously. */
+  learn(input, checked = false) {
     if (this.steered) return MEMORY.steer;
     if (this.optOut || !input) return MEMORY.invalid;
     const { action, scope, ref, path: file, text, evidence } = input;
@@ -1376,7 +1380,7 @@ class MemoryTurn {
     const old = ref && this.issued.get(ref);
     const topic = old?.topic || input.topic;
     if (!create && (!old || !state.facts.includes(old))) return MEMORY.conflict;
-    if (!this.current(false, old ? [old] : [])) return MEMORY.conflict;
+    if ((!checked || !create) && !this.current(false, old ? [old] : [])) return MEMORY.conflict;
     if (old?.pinned) return MEMORY.protected;
     const existing = state.facts.find(f => f.topic === topic);
     const sentence = this.question.split(/(?<=[.!])\s+/, 1)[0];
@@ -1431,6 +1435,8 @@ class MemoryTurn {
     if (!this.receipt || this.optOut || this.finished || this.control.aborted) return;
     this.finished = true;
     const proposed = this.proposal !== undefined || this.edit || this.status;
+    // A recall-only turn without a reviewer has no receipt change or clock to commit.
+    if (!proposed && !this.reviewer) return;
     if (!interruption && this.steered) interruption = "message changed";
     if (interruption || this.interrupted || !this.done) {
       if (!proposed) return;
@@ -1441,7 +1447,7 @@ class MemoryTurn {
     try {
       if (!this.current() || !this.owner.panel.store.currentOnDisk(this.run.id)) throw new KnowledgeError(CHANGED);
       if (this.proposal !== undefined) {
-        try { this.status = this.learn(this.proposal); } catch { this.status = MEMORY.invalid; }
+        try { this.status = this.learn(this.proposal, true); } catch { this.status = MEMORY.invalid; }
       }
       const { edit } = this;
       if (proposed && !edit) this.evidence = null;

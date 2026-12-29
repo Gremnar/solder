@@ -997,11 +997,12 @@ test("desktop shares keep grants, decisions and pending notes bound to the curre
   // A disposable folder stands in for a drive. Even the file IDs stay identical on remap.
   const drive = chat.home, server = "storage.invalid", share = "\\\\" + server + "\\one\\ws";
   const native = fs.realpathSync.native, stat = fs.statSync;
-  let target = share;
+  let target = share, missingName = true;
   t.mock.method(fs.realpathSync, "native", (/** @type {string} */ file) => {
     if (file === "q:\\") return target;
     if (file === drive || file.startsWith(drive + "\\")) {
       if (!target) throw new Error("offline");
+      if (missingName && file === path.join(drive, "origin")) throw Object.assign(new Error("no final name"), { code: "ENOENT" });
       return "\\\\?\\UNC\\" + target.slice(2) + file.slice(drive.length);
     }
     if (file.startsWith("\\\\")) return file;
@@ -1022,7 +1023,12 @@ test("desktop shares keep grants, decisions and pending notes bound to the curre
   open();
   const page = await browse();
   assert.ok(!page.ready && page.token);
+  // The readable working folder sometimes has a final name, sometimes only its parent does.
+  missingName = false;
+  // A focus refresh reached the host, but its reply hasn't reached the Enable button yet.
+  await browse({ token: page.token });
   assert.ok((await browse({ token: page.token, action: "toggle" })).ready);
+  missingName = true;
   await ask("Use tabs for ledger exports.", "Decision|ledger-format|Ledger exports use tabs.");
   open(share, server);
   assert.equal(memory.page.brain(settings).mode, "ready");
@@ -1053,6 +1059,11 @@ test("desktop shares keep grants, decisions and pending notes bound to the curre
   assert.match((await browse()).error, /reconnect/);
   target = share;
   assert.equal((await browse()).items[0].text, "Ledger exports use tabs.");
+  // A listed project has a separate scope. Only its marker has a native final name.
+  open();
+  panel.chat.project = path.join(drive, "origin");
+  const project = await browse();
+  assert.ok(project.token && !project.ready && !project.items.length);
 });
 
 test("Personal keeps a folder pause across master and level changes without granting another gateway", async t => {
@@ -1138,7 +1149,8 @@ test("Memory browses one scoped page, rechecks prompts and keeps inspection and 
   assert.ok(recent.more);
   assert.equal(recent.items[0].topic, "ledger-13");
   assert.ok(!JSON.stringify(recent).includes(marker));
-  assert.equal((await browse({ offset: 10 })).items.length, 4);
+  assert.equal((await browse({ token: recent.token, offset: 10 })).items.length, 4);
+  assert.match((await browse({ token: recent.token, action: "forget", index: 0 })).error, /changed/);
   assert.deepEqual((await browse({ personal: true })).items, []);
   const search = await browse({ query: "FORMAT 5" });
   assert.deepEqual(search.items.map((/** @type {any} */ i) => i.topic), ["ledger-5"]);

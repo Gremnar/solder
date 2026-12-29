@@ -3,6 +3,7 @@
 // The webview sees one page of automatic memories on request. Row identities,
 // grant revisions and the scope binding stay here, outside chat and webview state.
 const { randomUUID } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
 const path = require("node:path");
 const { KnowledgeError } = require("./knowledge.js");
 const rows = require("./memory-store.js");
@@ -171,7 +172,6 @@ class MemoryPage {
         return rows.read(db, key, this.valid, undefined, page);
       });
       const facts = result?.facts || [], damaged = result?.damaged || [];
-      const token = randomUUID();
       let embedding;
       try { if (ready) embedding = this.memory.search.config(state.endpoint); } catch { /* unavailable */ }
       const review = state.reviewModel;
@@ -181,11 +181,16 @@ class MemoryPage {
         reviewer = "Paused";
         try { if (ready && !clash && this.memory.candidates().includes(review)) reviewer = review; } catch { /* unavailable */ }
       }
-      this.selection = { token, binding: scope.binding, recipient: route?.recipient, grants: levels.map(l => l.state.rev), personal,
+      // A click can overtake a focus refresh's reply. Keep the visible token
+      // only when that same page still authorizes exactly the same actions.
+      const selection = { token: old?.token ?? "", binding: scope.binding, recipient: route?.recipient, grants: levels.map(l => l.state.rev), personal,
         refs: [...facts.map(f => ({ id: String(f.id), rev: String(f.rev) })), ...damaged.map(ref => ({ ...ref, damaged: true }))] };
+      if (action || this.busy || !old || message.token !== old.token || !isDeepStrictEqual(old, selection))
+        selection.token = randomUUID();
+      this.selection = selection;
       this.status = status;
       const folder = path.basename(scope.folder) || path.parse(scope.folder).root.toUpperCase();
-      reply({ token, folder, origin: route?.origin, connect, pause, blocked, ready,
+      reply({ token: selection.token, folder, origin: route?.origin, connect, pause, blocked, ready,
         levels: levels.map(l => ({ on: l.on, label: l.label })), excluded: !!levels[0].state.exclude,
         meaning: state.meaning ? (state.meaning === embedding?.grant ? embedding?.model : "Paused") : "",
         review: reviewer,
