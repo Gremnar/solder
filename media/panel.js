@@ -630,6 +630,10 @@
   let brainActivePage = /** @type {any} */ (null);
   let brainEditing = false;
   let brainTimeline = /** @type {any[]} */ ([]);
+  let brainTimelineIssues = /** @type {[string, string][]} */ ([]);
+  let brainTimelineNextStart = /** @type {number | null} */ (null);
+  let brainTimelineTotal = 0;
+  let brainLoadError = "";
   let brainMaintItems = /** @type {any[]} */ ([]);
 
   function clearMemoryPage() {
@@ -637,6 +641,7 @@
     brainContext = "";
     brainActivePage = null;
     brainEditing = false;
+    brainLoadError = "";
   }
 
   /** @param {string} action @param {Record<string, any>} [extra] */
@@ -707,6 +712,22 @@
       postBrainUI("read", { id: el.dataset.id || "" });
       return;
     }
+    if (act === "readRev") {
+      brainSubTab = "pages";
+      brainEditing = false;
+      postBrainUI("read", { id: el.dataset.id || "", revision: el.dataset.rev || "" });
+      return;
+    }
+    if (act === "moreTimeline") {
+      if (brainTimelineNextStart !== null) postBrainUI("timeline", { start: brainTimelineNextStart });
+      return;
+    }
+    if (act === "retryOverview") {
+      brainLoadError = "";
+      postBrainUI("overview", { scope: brainScope, query: brainQuery });
+      drawBrainUI();
+      return;
+    }
     if (act === "back") {
       brainActivePage = null;
       brainEditing = false;
@@ -736,6 +757,8 @@
       const scope = /** @type {HTMLSelectElement | null} */ ($("brain-ed-scope"))?.value || brainActivePage?.scope || "global";
       const summary = /** @type {HTMLInputElement | null} */ ($("brain-ed-summary"))?.value || "";
       const body = /** @type {HTMLTextAreaElement | null} */ ($("brain-ed-body"))?.value || "";
+      // Preserve typed draft in memory so a validation error (e.g. duplicate title) does not wipe user input.
+      brainActivePage = { ...(brainActivePage || {}), title, category, scope, summary, body };
       postBrainUI("save", { id: brainActivePage?.id || "", revision: brainActivePage?.revision || "", title, category, scope, summary, body });
       return;
     }
@@ -758,11 +781,15 @@
     if (!msg.ok && msg.error) {
       brainNotice = String(msg.error);
       brainNoticeKind = "bad";
+      if (!brainOverview && (msg.action === "overview" || msg.action === "list")) {
+        brainLoadError = String(msg.error);
+      }
       drawBrainUI();
       return;
     }
     if (msg.notice) { brainNotice = String(msg.notice); brainNoticeKind = "ok"; }
     if (msg.action === "overview" || msg.action === "list") {
+      brainLoadError = "";
       brainOverview = msg;
     } else if (msg.action === "read") {
       brainActivePage = msg.page;
@@ -776,7 +803,11 @@
       brainEditing = false;
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
     } else if (msg.action === "timeline") {
-      brainTimeline = msg.timeline || [];
+      const items = msg.timeline || [];
+      brainTimeline = msg.start > 0 ? [...brainTimeline, ...items] : items;
+      brainTimelineIssues = msg.issues || [];
+      brainTimelineTotal = Number(msg.total || brainTimeline.length);
+      brainTimelineNextStart = msg.nextStart ?? null;
     } else if (msg.action === "restore") {
       brainActivePage = msg.page;
       brainSubTab = "pages";
@@ -797,7 +828,9 @@
     if (!root || !state?.settings) return;
     const ov = brainOverview;
     if (!ov) {
-      root.innerHTML = `<div class="hint">Loading Brain…</div>`;
+      root.innerHTML = brainLoadError
+        ? `<div class="settings-notice bad">${escape(brainLoadError)}</div><div class="brain-banner-acts"><button class="link-button" data-brain="retryOverview">Retry</button></div>`
+        : `<div class="hint">Loading Brain…</div>`;
       return;
     }
     const ro = !!ov.readOnly;
@@ -869,12 +902,21 @@
           (rows ? `<ul>${rows}</ul>` : `<div class="hint">${brainQuery ? "No matching Brain pages." : "No Brain pages yet. Create one with + New or let Solder save durable knowledge."}</div>`);
       }
     } else if (brainSubTab === "timeline") {
+      const issuesHtml = brainTimelineIssues.length
+        ? `<div class="brain-banner"><b>Brain issues (${brainTimelineIssues.length})</b><ul>` +
+          brainTimelineIssues.map(([where, what]) => `<li><span class="memory-text">${escape(what)}</span> <span class="grey">${escape(where)}</span></li>`).join("") +
+          `</ul></div>`
+        : "";
       const rows = brainTimeline.map((/** @type {any} */ item) =>
         `<li><div class="memory-row"><b>${escape(item.title)}</b><span class="brain-pill${item.isConflict || item.quarantined ? " warn" : ""}">${escape(item.action)}</span></div>` +
         `<div class="memory-links"><span>${escape(item.scope)}</span><time>${escape(String(item.updated_at || "").slice(0, 19).replace("T", " "))}</time>` +
+        `<button class="link" data-brain="readRev" data-id="${escape(item.id)}" data-rev="${escape(item.revision)}">Inspect</button>` +
         (!ro ? `<button class="link" data-brain="restore" data-id="${escape(item.id)}" data-rev="${escape(item.revision)}" data-expected="${escape(item.current_revision || "")}">Restore</button>` : "") + `</div>` +
         (item.summary ? `<div class="memory-text">${escape(item.summary)}</div>` : "") + `</li>`).join("");
-      bodyHtml = rows ? `<ul>${rows}</ul>` : `<div class="hint">No revisions recorded yet.</div>`;
+      const moreHtml = brainTimelineNextStart !== null
+        ? `<div class="brain-banner-acts"><button class="link-button" data-brain="moreTimeline">Load more (${brainTimeline.length} of ${brainTimelineTotal})</button></div>`
+        : "";
+      bodyHtml = issuesHtml + (rows ? `<ul>${rows}</ul>` : `<div class="hint">No revisions recorded yet.</div>`) + moreHtml;
     } else {
       const rows = brainMaintItems.map((/** @type {any} */ it) =>
         `<li><div class="memory-row"><b>${escape(it.kind)}</b><span class="brain-pill">${escape(it.scope)}</span></div>` +
@@ -952,6 +994,7 @@
     }
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
     const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch, canTestEmbedding: s.canTestEmbedding,
+      automaticMemory: s.automaticMemory, brainFolder: s.brainFolder, brainRecall: s.brainRecall, brainAutoReview: s.brainAutoReview, brainEmbed: s.brainEmbed,
       promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
       maxRoundsCustom: !!s.maxRoundsCustom, maxRoundsDefault: s.maxRoundsDefault, hasScratchFolder: !!s.scratchFolder,
       locked: s.locked, orgDocs: s.orgDocs, docsLocked: s.docsLocked, orgRules: s.orgRules, policyError: s.policyError,
@@ -1319,7 +1362,7 @@
             `<button class="link-button wide idea" data-sact="interviewSkill">I have an idea for a skill, but I don't know how to write it</button>` +
             `<div class="hint">Solder asks you a few questions, shows you a draft, and saves it once you're happy with it.</div>`) +
       `<div class="hint">A skill is your instructions for a kind of task. The model sees each skill's name and when to use it, and reads the whole skill before a task it covers.` +
-      (s.skillsLocked ? "" : ` New skills are saved in ${escape(s.skillsHome)}.`) + `</div>` +
+      (s.skillsLocked || !s.skillsHome ? "" : ` New skills are saved in ${escape(s.skillsHome)}.`) + `</div>` +
       (folders ? `<div class="field-label"><span>Skills folders</span></div><div class="docs">${folders}</div>` : "");
   }
 

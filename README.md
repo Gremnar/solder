@@ -355,7 +355,9 @@ The table covers Solder’s panel and VS Code’s user settings.
 | **Assist models**, **Tool models** | list of chat-only models or a pattern for Tool models. A nonempty list takes precedence. See [model types](#tool-models-and-assist-models). |
 | **Assist session block** | gateway response field that holds an [Assist session](#assist-models-in-detail) |
 | **Read only** | on by default. See [Read-only mode](#read-only-mode). |
-| **Automatic memory** (`solder.automaticMemory`) | off by default. Resumes separately approved [project and personal memory](#try-automatic-memory) when enabled. |
+| **Automatic memory** (`solder.automaticMemory`) | off by default. Enables [Brain memory](#brain-memory) (versioned Markdown pages, contextual recall, and optional maintenance). |
+| **Brain folder** (`solder.brainFolder`) | optional folder for Brain pages (defaults to local Solder storage; can point at a shared Alloy Brain folder). |
+| **Brain recall / auto-review / meaning search** (`solder.brainRecall`, `solder.brainAutoReview`, `solder.brainEmbed`) | controls for automatic mid-chat recall, unbilled Assist maintenance, and opt-in Brain vector search in **Settings → Memory**. |
 | **Notify when away** | alerts for approvals, completed replies and failures when the panel is hidden or VS Code loses focus |
 | **Auto-open Live Preview** | open supported HTML, SVG and Markdown after edits |
 | **Effort** | default thinking level for Tool chats |

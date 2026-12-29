@@ -350,15 +350,42 @@ class Brain {
     });
   }
 
-  /** Revalidate retained replay groups against live wiki state on disk.
+  /** Revalidate retained replay groups against live wiki heads on disk (0 FS calls when empty).
    * @param {string} chatId @param {{chatId?: string, projectId?: string}} [context] */
   revalidateReplay(chatId, context = {}) {
-    const visiblePages = this.wiki.pages({ chatId: context.chatId || chatId, projectId: context.projectId });
-    const byId = new Map(visiblePages.map((p) => [p.id, p]));
+    const entry = this.replay.chats.get(chatId);
+    if (!entry || !entry.groups.length) return { changed: false, evictedIds: [] };
+    /** @type {Set<string>} */
+    const ids = new Set();
+    for (const g of entry.groups) for (const r of g.rows) ids.add(r.id);
+    if (!ids.size) return { changed: false, evictedIds: [] };
+    const heads = this.wiki.headsForIds(ids, { chatId: context.chatId || chatId, projectId: context.projectId });
     return this.replay.revalidate(chatId, (pageId) => {
-      const p = byId.get(pageId);
+      const p = heads.get(pageId);
       return p ? recallVersion(p) : null;
     });
+  }
+
+  /**
+   * Verify an immutable prepared-request version snapshot (`Map<pageId, [revision, digest]>`)
+   * directly against live heads on disk (0 FS calls when snapshot is empty).
+   * @param {Map<string, [string, string]> | null | undefined} versions
+   * @param {{chatId?: string, projectId?: string}} [context]
+   * @returns {{ok: boolean, changedIds: string[]}}
+   */
+  checkVersions(versions, context = {}) {
+    if (!versions || !versions.size) return { ok: true, changedIds: [] };
+    const heads = this.wiki.headsForIds(versions.keys(), { chatId: context.chatId, projectId: context.projectId });
+    /** @type {string[]} */
+    const changedIds = [];
+    for (const [pageId, expected] of versions.entries()) {
+      const head = heads.get(pageId);
+      const live = head ? recallVersion(head) : null;
+      if (!live || live[0] !== expected[0] || live[1] !== expected[1]) {
+        changedIds.push(pageId);
+      }
+    }
+    return { ok: changedIds.length === 0, changedIds };
   }
 
   /**
@@ -472,8 +499,30 @@ class Brain {
 
       const sourceStart = Math.max(0, Number.isInteger(args.source_start) ? args.source_start : 0);
       const allSources = Array.isArray(safe.sources) ? safe.sources : [];
-      const sourcesChunk = allSources.slice(sourceStart, sourceStart + READ_SOURCES_CHUNK);
-      const nextSourceStart = sourceStart + READ_SOURCES_CHUNK < allSources.length ? sourceStart + READ_SOURCES_CHUNK : null;
+      const MAX_READ_SOURCES_CHARS = 12_000;
+      /** @type {any[]} */
+      const sourcesChunk = [];
+      let srcChars = 2;
+      let nextIdx = sourceStart;
+      while (nextIdx < allSources.length && sourcesChunk.length < READ_SOURCES_CHUNK) {
+        let entry = allSources[nextIdx];
+        let encoded = JSON.stringify(entry);
+        if (encoded.length > MAX_READ_SOURCES_CHARS) {
+          // Clip an oversized single source so pagination always makes forward progress under output caps.
+          entry = {
+            ...(entry?.chat_id ? { chat_id: entry.chat_id } : {}),
+            ...(entry?.digest ? { digest: entry.digest } : {}),
+            ...(entry?.title ? { title: String(entry.title).slice(0, 500) } : {}),
+            clipped: true,
+          };
+          encoded = JSON.stringify(entry);
+        }
+        if (sourcesChunk.length > 0 && srcChars + encoded.length + 1 > MAX_READ_SOURCES_CHARS) break;
+        sourcesChunk.push(entry);
+        srcChars += encoded.length + 1;
+        nextIdx++;
+      }
+      const nextSourceStart = nextIdx < allSources.length ? nextIdx : null;
 
       return {
         ...safe,
@@ -494,7 +543,9 @@ class Brain {
         if (!args.id || !args.revision) throw new Error("Archiving requires id and revision.");
         const archived = this.wiki.archive(args.id, args.revision, {
           chatId: context.chatId,
+          projectId: context.projectId,
           sources: context.sources,
+          enforceScope: true,
           signal: context.signal,
         });
         if (context.chatId) this.replay.evictPage(context.chatId, archived.id);
@@ -512,6 +563,7 @@ class Brain {
         chatId: context.chatId,
         projectId: context.projectId,
         sources: context.sources,
+        enforceScope: true,
         signal: context.signal,
       });
       if (context.chatId) this.replay.evictPage(context.chatId, saved.id);

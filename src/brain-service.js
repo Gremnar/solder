@@ -10,10 +10,36 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { Brain, exportLegacyKnowledge, importLegacyPersonalToWiki } = require("./brain.js");
 const { digest, resolveLinks } = require("./brain-wiki.js");
-const { formatEvidence, recallVersion } = require("./brain-recall.js");
-const { parseProposal, MAX_MANUAL_BATCH } = require("./brain-queue.js");
-const { logicalProject } = require("./projects.js");
+const { formatEvidence } = require("./brain-recall.js");
+const { parseProposal, verifyAnchors, MAX_MANUAL_BATCH } = require("./brain-queue.js");
+const { deterministicProjectId } = require("./projects.js");
 const { laneOf } = require("./lanes.js");
+
+const MAX_UI_EXCERPTS = 256;
+
+/** @param {string} a @param {string} b */
+function pathsOverlap(a, b) {
+  const pa = path.resolve(a).replace(/[\\/]+$/, "").toLowerCase();
+  const pb = path.resolve(b).replace(/[\\/]+$/, "").toLowerCase();
+  if (pa === pb) return true;
+  const sep = path.sep.toLowerCase();
+  return pa.startsWith(pb + sep) || pb.startsWith(pa + sep);
+}
+
+/**
+ * Reject selecting a custom `brainFolder` that equals, contains, or lies inside `<globalStorage>`
+ * (unless it is the exact default `<globalStorage>/brain` path).
+ * @param {string} candidate @param {string} storageDir
+ */
+function validateBrainFolderOverlap(candidate, storageDir) {
+  const full = path.resolve(String(candidate || "").trim());
+  const storage = path.resolve(String(storageDir || "").trim());
+  const defaultBrain = path.join(storage, "brain").toLowerCase();
+  if (full.toLowerCase() === defaultBrain) return;
+  if (pathsOverlap(full, storage)) {
+    throw new Error("Brain folder cannot be the same as, inside, or a parent of Solder's local storage folder.");
+  }
+}
 
 /** @param {string} model @returns {boolean} */
 function defaultEmbeddingAllowed(model) {
@@ -89,6 +115,7 @@ class BrainService {
     this._brain = /** @type {Brain | null} */ (null);
     this._brainKey = "";
     this._revision = 0;
+    this._generation = 1;
     this._reviewing = false;
     /** @type {AbortController | null} */
     this._reviewAbort = null;
@@ -98,6 +125,8 @@ class BrainService {
     this._turnRows = new Map();
     /** @type {Map<string, Map<string, [string, string]>>} In-flight current-turn versions by chatId */
     this._turnVersions = new Map();
+    /** @type {Map<string, string>} Strictly transient UI chip excerpts (never persisted to chat JSON/forks) */
+    this._uiExcerpts = new Map();
   }
 
   get storageDir() {
@@ -130,6 +159,7 @@ class BrainService {
   brain() {
     const s = this.panel.settings?.() || {};
     const folder = this.brainFolder;
+    validateBrainFolderOverlap(folder, this.storageDir);
     const ep = String(s.endpoint || "").trim();
     const embedModel = String(s.embeddingModel || "").trim();
     const floor = Number(s.meaningFloor || 0);
@@ -147,7 +177,10 @@ class BrainService {
         meaningFloor: floor,
       });
       this._brainKey = key;
-      if (prev) prev.replay.bumpGeneration();
+      if (prev) {
+        prev.replay.bumpGeneration();
+        this._generation++;
+      }
     }
     return this._brain;
   }
@@ -160,12 +193,29 @@ class BrainService {
     this._brainKey = "";
     this._turnRows.clear();
     this._turnVersions.clear();
+    this._generation++;
     this._revision++;
+  }
+
+  /** Clear saved endpoint & embedding consent (called by `forgetGrants`). */
+  clearConsent() {
+    const state = loadLocalState(this.storageDir);
+    if (state.consentedEndpointHash || state.embedConsentedHash) {
+      state.consentedEndpointHash = "";
+      state.embedConsentedHash = "";
+      saveLocalState(this.storageDir, state);
+    }
+    this.reset();
   }
 
   cancelReview() {
     if (this._idleTimer) { clearTimeout(this._idleTimer); this._idleTimer = null; }
     if (this._reviewAbort) { this._reviewAbort.abort(); this._reviewAbort = null; }
+  }
+
+  /** Called after an active chat run leaves `panel.runs` so deferred idle review arms cleanly. */
+  onRunFinished() {
+    this.scheduleIdleReview();
   }
 
   /** Clear replay cache for one chat (on edit, delete, fork, model switch). @param {string} chatId */
@@ -176,14 +226,48 @@ class BrainService {
     this._turnVersions.delete(chatId);
   }
 
-  /** Logical project metadata for a chat (pure JSON read, zero workspace-folder path checks). @param {any} chat */
+  /**
+   * Logical project metadata for a chat strictly from local `projects.json` metadata.
+   * Performs ZERO workspace filesystem I/O and never writes on inspection.
+   * @param {any} chat
+   */
   projectContext(chat) {
     const chatId = String(chat?.id || "");
-    const proj = chat?.project ? logicalProject(chat.project) : null;
+    const folder = typeof chat?.project === "string" ? chat.project.trim() : "";
+    if (!folder) return { chatId, projectId: "", projectTitle: "" };
+    const fromList = typeof this.panel.projects?.identity === "function"
+      ? this.panel.projects.identity(folder)
+      : null;
+    if (fromList) {
+      return { chatId, projectId: fromList.id, projectTitle: fromList.title };
+    }
+    const full = path.resolve(folder);
     return {
       chatId,
-      projectId: proj?.id || "",
-      projectTitle: proj?.title || "",
+      projectId: deterministicProjectId(full),
+      projectTitle: path.basename(full) || "Project",
+    };
+  }
+
+  /** Store a transient UI excerpt in memory (never written to chat JSON or forks). */
+  _rememberUiExcerpt(/** @type {string} */ chatId, /** @type {number} */ turnIndex, /** @type {string} */ pageId, /** @type {string} */ excerpt) {
+    const key = `${chatId}\0${turnIndex}\0${pageId}`;
+    if (this._uiExcerpts.size >= MAX_UI_EXCERPTS) {
+      const oldest = this._uiExcerpts.keys().next().value;
+      if (oldest !== undefined) this._uiExcerpts.delete(oldest);
+    }
+    this._uiExcerpts.set(key, excerpt);
+  }
+
+  /** Attach strictly transient in-memory excerpts to a persisted `meta.brainRecall` receipt for live UI chips.
+   * @param {string} chatId @param {number} turnIndex @param {any} receipt */
+  enrichRecallReceipt(chatId, turnIndex, receipt) {
+    if (!receipt || !Array.isArray(receipt.pages)) return receipt;
+    return {
+      pages: receipt.pages.map((/** @type {any} */ p) => {
+        const excerpt = this._uiExcerpts.get(`${chatId}\0${turnIndex}\0${p.id}`);
+        return excerpt ? { ...p, excerpt } : { id: p.id, title: p.title, scope: p.scope, reason: p.reason };
+      }),
     };
   }
 
@@ -197,9 +281,11 @@ class BrainService {
   /** Record gateway endpoint consent locally (never in brainFolder). @param {string} [endpoint] */
   grantEndpointConsent(endpoint = this.endpoint) {
     if (!endpoint) return false;
+    validateBrainFolderOverlap(this.brainFolder, this.storageDir);
     const state = loadLocalState(this.storageDir);
     state.consentedEndpointHash = digest(endpoint);
     saveLocalState(this.storageDir, state);
+    this._generation++;
     this._revision++;
     return true;
   }
@@ -271,16 +357,46 @@ class BrainService {
     return loadLocalState(this.storageDir).embedConsentedHash === grantHash;
   }
 
-  /** Embed a batch of strings through Solder's gateway client. @param {string[]} texts */
-  async _embedTexts(texts) {
+  /** Embed a batch of strings through Solder's gateway client with shared embedding budget accounting.
+   * @param {string[]} texts @param {AbortSignal} [signal] */
+  async _embedTexts(texts, signal) {
     const s = this.panel.settings?.() || {};
     const model = String(s.embeddingModel || "").trim();
-    const client = this.panel.client?.();
-    if (!client || typeof client.embed !== "function" || !model) {
-      throw new Error("Embeddings client is unavailable.");
+    if (!model) throw new Error("Choose an embeddings model in Settings -> Docs / RAG.");
+    const tools = this.panel.tools;
+    let settle = null;
+    let estimate = Math.max(1, Math.ceil(texts.reduce((n, t) => n + String(t || "").length, 0) / 4));
+    if (tools && typeof tools.embedBudget === "function" && typeof tools.embedFree === "function") {
+      let locked = false;
+      try { locked = require("./config.js").policy.locked("embedDailyBudget"); } catch { locked = false; }
+      const budget = tools.embedFree() && !locked ? null : tools.embedBudget();
+      if (budget && typeof budget.reserveSearch === "function") {
+        settle = budget.reserveSearch(tools.embedBudgetSetting(), estimate, locked);
+        if (!settle) throw new Error("Not enough daily embedding budget left. Raise Daily budget in Settings -> Docs / RAG.");
+      }
     }
-    const res = await client.embed(model, texts);
-    return Array.isArray(res) ? res : (res?.vectors || res?.embeddings || []);
+    let used = 0;
+    try {
+      let res;
+      if (tools && typeof tools.embedder === "function") {
+        res = await tools.embedder(model, texts, signal, true);
+      } else {
+        const client = this.panel.client?.();
+        if (!client || typeof client.embed !== "function") {
+          throw new Error("Embeddings client is unavailable.");
+        }
+        res = await client.embed({ model, input: texts, signal, once: true });
+      }
+      const tokens = Number(res?.tokens);
+      used = Number.isSafeInteger(tokens) && tokens > 0 ? tokens : estimate;
+      return Array.isArray(res) ? res : (res?.vectors || res?.embeddings || []);
+    } catch (err) {
+      const billed = Number(/** @type {any} */ (err)?.tokens);
+      if (Number.isSafeInteger(billed) && billed > 0) used = billed;
+      throw err;
+    } finally {
+      settle?.(used);
+    }
   }
 
   /** Fast header indicator state: reads local `brain-queue.sqlite` only (NEVER scans `brainFolder`). */
@@ -338,21 +454,23 @@ class BrainService {
     this.panel.flashBrain?.(label);
   }
 
-  /** Active Brain capabilities for a chat/turn. @param {any} chat */
-  active(chat) {
+  /** Active Brain capabilities for a chat/turn. @param {any} chat @param {{readOnlyTurn?: boolean}} [opts] */
+  active(chat, opts = {}) {
     const s = this.panel.settings?.() || {};
     if (!this.enabled || !this.endpoint || !this.hasEndpointConsent()) {
-      return { enabled: false, readOnly: true, recallEnabled: false, mode: "off", accessKey: "", brainIntro: "", pcNote: "" };
+      return { enabled: false, readOnly: true, recallEnabled: false, mode: "off", accessKey: "", generation: this._generation, brainIntro: "", pcNote: "" };
     }
-    const ro = s.readOnly !== false;
+    const ro = s.readOnly !== false || !!opts.readOnlyTurn;
     const b = this.brain();
     const ctx = this.projectContext(chat);
+    const modelId = String(chat?.model || s.model || "");
     return {
       enabled: true,
       readOnly: ro,
       recallEnabled: s.brainRecall !== false,
       mode: ro ? "read" : "write",
-      accessKey: `${this.brainFolder}\0${this.endpointHash}\0${ro ? "r" : "w"}\0${ctx.projectId}\0${this.canEmbed() ? s.embeddingModel : ""}`,
+      generation: this._generation,
+      accessKey: `${this.brainFolder}\0${this.endpointHash}\0${modelId}\0${ro ? "r" : "w"}\0${ctx.projectId}\0${this.canEmbed() ? s.embeddingModel : ""}`,
       brainIntro: b.introduction({ readOnly: ro }),
       pcNote: b.pcContext(),
     };
@@ -361,15 +479,15 @@ class BrainService {
   /** Return Engine-ready host adapter for Brain tools, recall, replay, revalidation, and triggers. */
   engineAdapter() {
     return {
-      active: (/** @type {any} */ chat) => this.active(chat),
+      active: (/** @type {any} */ chat, /** @type {{readOnlyTurn?: boolean}} */ opts = {}) => this.active(chat, opts),
 
-      toolDefinitions: (/** @type {any} */ chat) => {
-        const st = this.active(chat);
+      toolDefinitions: (/** @type {any} */ chat, /** @type {{readOnlyTurn?: boolean}} */ opts = {}) => {
+        const st = this.active(chat, opts);
         return st.enabled ? this.brain().toolDefinitions({ readOnly: st.readOnly }) : [];
       },
 
-      recall: async (/** @type {any} */ chat, /** @type {number} */ turnIndex, /** @type {string} */ text) => {
-        const st = this.active(chat);
+      recall: async (/** @type {any} */ chat, /** @type {number} */ turnIndex, /** @type {string} */ text, /** @type {{readOnlyTurn?: boolean}} */ opts = {}) => {
+        const st = this.active(chat, opts);
         if (!st.enabled || !st.recallEnabled) return null;
         const b = this.brain();
         const ctx = this.projectContext(chat);
@@ -380,27 +498,38 @@ class BrainService {
         this._turnRows.set(chat.id, res.rows);
         this._turnVersions.set(chat.id, res.versions);
         if (res.rows.length) {
+          for (const r of res.rows) {
+            this._rememberUiExcerpt(chat.id, turnIndex, r.id, r.excerpt);
+          }
           this.flash(`Recalled ${res.rows.length}`);
         }
         return {
           rows: res.rows,
           versions: res.versions,
+          // Never persist literal recalled excerpts in chat JSON / forks; UI chips enrich transiently in memory.
           receipt: res.rows.length ? {
             pages: res.rows.map((r) => ({
               id: r.id,
               title: r.title,
               scope: r.scope,
               reason: r.reason,
-              excerpt: r.excerpt,
             })),
           } : null,
         };
       },
 
-      applyToolReplay: (/** @type {any} */ chat, /** @type {any[]} */ cleanMessages, /** @type {number} */ currentTurnIndex) => {
-        const st = this.active(chat);
-        if (!st.enabled) return { messages: cleanMessages, injectedTurns: [], bytesUsed: 0 };
+      applyToolReplay: (/** @type {any} */ chat, /** @type {any[]} */ cleanMessages, /** @type {number} */ currentTurnIndex, /** @type {{readOnlyTurn?: boolean}} */ opts = {}) => {
+        const st = this.active(chat, opts);
+        if (!st.enabled) {
+          return {
+            messages: cleanMessages,
+            injectedTurns: [],
+            bytesUsed: 0,
+            snapshot: { generation: this._generation, accessKey: "", readOnly: true, readOnlyTurn: !!opts.readOnlyTurn, chatId: String(chat?.id || ""), projectId: "", versions: new Map(), recallUsed: false, brainEnabled: false },
+          };
+        }
         const b = this.brain();
+        const ctx = this.projectContext(chat);
         const rows = this._turnRows.get(chat.id) || [];
         const versions = this._turnVersions.get(chat.id);
         const compaction = chat?.compaction?.through || 0;
@@ -409,37 +538,109 @@ class BrainService {
           compaction,
           newVersions: versions,
         });
-        // Clear pending newRows after recording them on currentTurnIndex so subsequent steps replay cleanly
+        // Clear pending newRows after recording them on currentTurnIndex; subsequent steps in the same turn
+        // replay currentTurnIndex's recorded group automatically via BrainReplay.applyToolReplay().
         if (rows.length) {
           this._turnRows.delete(chat.id);
           this._turnVersions.delete(chat.id);
         }
-        return res;
+        const snapVersions = new Map(res.versions || []);
+        return {
+          ...res,
+          snapshot: {
+            generation: this._generation,
+            accessKey: st.accessKey,
+            readOnly: st.readOnly,
+            readOnlyTurn: !!opts.readOnlyTurn,
+            chatId: ctx.chatId,
+            projectId: ctx.projectId,
+            versions: snapVersions,
+            recallUsed: snapVersions.size > 0,
+            brainEnabled: true,
+          },
+        };
       },
 
-      assistEvidence: (/** @type {any} */ chat, /** @type {boolean} */ stateful) => {
-        const st = this.active(chat);
-        if (!st.enabled) return "";
+      prepareAssistEvidence: (/** @type {any} */ chat, /** @type {boolean} */ stateful, /** @type {{readOnlyTurn?: boolean}} */ opts = {}) => {
+        const st = this.active(chat, opts);
+        const ctx = this.projectContext(chat);
+        if (!st.enabled) {
+          return {
+            suffix: "",
+            rows: [],
+            snapshot: { generation: this._generation, accessKey: "", readOnly: true, readOnlyTurn: !!opts.readOnlyTurn, chatId: ctx.chatId, projectId: ctx.projectId, versions: new Map(), recallUsed: false, brainEnabled: false },
+          };
+        }
         const rows = this._turnRows.get(chat.id) || [];
-        if (!rows.length) return "";
+        const versions = this._turnVersions.get(chat.id);
         const b = this.brain();
         const compaction = chat?.compaction?.through || 0;
-        const chosen = stateful
-          ? b.replay.filterAssistHeld(chat.id, rows, { accessKey: st.accessKey, compaction })
-          : rows;
-        const versions = this._turnVersions.get(chat.id);
-        if (chosen.length && versions) {
-          b.replay.record(chat.id, Math.max(0, (chat.messages?.length || 1) - 1), chosen, versions, {
+        const chosen = rows.length
+          ? (stateful ? b.replay.selectAssistRows(chat.id, rows, { accessKey: st.accessKey, compaction }) : rows)
+          : [];
+        /** @type {Map<string, [string, string]>} */
+        const snapVersions = new Map();
+        if (versions) {
+          for (const r of chosen) {
+            const v = versions.get(r.id);
+            if (v) snapVersions.set(r.id, v);
+          }
+        }
+        return {
+          suffix: chosen.length ? formatEvidence(chosen) : "",
+          rows: chosen,
+          snapshot: {
+            generation: this._generation,
             accessKey: st.accessKey,
+            readOnly: st.readOnly,
+            readOnlyTurn: !!opts.readOnlyTurn,
+            chatId: ctx.chatId,
+            projectId: ctx.projectId,
             compaction,
-          });
+            versions: snapVersions,
+            recallUsed: snapVersions.size > 0,
+            brainEnabled: true,
+          },
+        };
+      },
+
+      commitAssistEvidence: (/** @type {any} */ chat, /** @type {any[]} */ rows, /** @type {any} */ snapshot) => {
+        if (!chat?.id) return;
+        const b = this._brain;
+        if (b && Array.isArray(rows) && rows.length && snapshot?.brainEnabled) {
+          const meta = { accessKey: snapshot.accessKey, compaction: snapshot.compaction || 0 };
+          b.replay.markAssistHeld(chat.id, rows, meta);
+          if (snapshot.versions?.size) {
+            b.replay.record(chat.id, Math.max(0, (chat.messages?.length || 1) - 1), rows, snapshot.versions, meta);
+          }
         }
         this._turnRows.delete(chat.id);
         this._turnVersions.delete(chat.id);
-        return formatEvidence(chosen);
       },
 
-      revalidate: (/** @type {any} */ chat) => {
+      // Backward-compatible shorthand for unit tests
+      assistEvidence: (/** @type {any} */ chat, /** @type {boolean} */ stateful) => {
+        const prepared = this.engineAdapter().prepareAssistEvidence(chat, stateful);
+        if (prepared.rows.length) this.engineAdapter().commitAssistEvidence(chat, prepared.rows, prepared.snapshot);
+        return prepared.suffix;
+      },
+
+      revalidate: (/** @type {any} */ chat, /** @type {any} */ snapshot = null) => {
+        if (snapshot) {
+          if (!snapshot.brainEnabled && !snapshot.recallUsed) return;
+          if (snapshot.generation !== this._generation) {
+            throw new Error(RECALLED_CHANGED_ERROR);
+          }
+          const st = this.active(chat, { readOnlyTurn: snapshot.readOnlyTurn });
+          if (!st.enabled || st.accessKey !== snapshot.accessKey || st.readOnly !== snapshot.readOnly) {
+            throw new Error(RECALLED_CHANGED_ERROR);
+          }
+          if (snapshot.versions && snapshot.versions.size > 0) {
+            const check = this.brain().checkVersions(snapshot.versions, { chatId: snapshot.chatId, projectId: snapshot.projectId });
+            if (!check.ok) throw new Error(RECALLED_CHANGED_ERROR);
+          }
+          return;
+        }
         const st = this.active(chat);
         if (!st.enabled) return;
         const ctx = this.projectContext(chat);
@@ -449,15 +650,15 @@ class BrainService {
         }
       },
 
-      runTool: async (/** @type {any} */ chat, /** @type {string} */ name, /** @type {any} */ args, /** @type {AbortSignal} */ signal) => {
-        const st = this.active(chat);
+      runTool: async (/** @type {any} */ chat, /** @type {string} */ name, /** @type {any} */ args, /** @type {AbortSignal} */ signal, /** @type {{readOnlyTurn?: boolean}} */ opts = {}) => {
+        const st = this.active(chat, opts);
         if (!st.enabled) {
           return { output: "Brain is not enabled in this chat.", summary: `${name}: unavailable`, failed: true };
         }
         const b = this.brain();
         const ctx = this.projectContext(chat);
         const embedQuery = this.canEmbed()
-          ? async (/** @type {string} */ q) => (await this._embedTexts([q]))[0]
+          ? async (/** @type {string} */ q) => (await this._embedTexts([q], signal))[0]
           : undefined;
         const chats = name === "recall_history" ? this._historyChats(chat) : undefined;
         try {
@@ -491,8 +692,8 @@ class BrainService {
         }
       },
 
-      onTurnComplete: (/** @type {any} */ chat, /** @type {{compacted?: boolean}} */ info = {}) => {
-        const st = this.active(chat);
+      onTurnComplete: (/** @type {any} */ chat, /** @type {{compacted?: boolean, readOnlyTurn?: boolean}} */ info = {}) => {
+        const st = this.active(chat, { readOnlyTurn: info.readOnlyTurn });
         if (!st.enabled || st.readOnly) return;
         const b = this.brain();
         const ctx = this.projectContext(chat);
@@ -512,6 +713,15 @@ class BrainService {
     };
   }
 
+  /** Load a persisted chat by ID from `panel.store` (`store.load` with `store.open` fallback for doubles). @param {string} id */
+  _loadChatFromStore(id) {
+    const store = this.panel.store;
+    if (!store || !id) return null;
+    if (typeof store.load === "function") return store.load(id);
+    if (typeof store.open === "function") return store.open(id);
+    return null;
+  }
+
   /** Collect chats for `recall_history` (current chat + saved chats from store). @param {any} activeChat */
   _historyChats(activeChat) {
     const out = [];
@@ -525,7 +735,7 @@ class BrainService {
       try {
         for (const summary of store.all().slice(0, 50)) {
           if (seen.has(summary.id)) continue;
-          const loaded = typeof store.open === "function" ? store.open(summary.id) : null;
+          const loaded = this._loadChatFromStore(summary.id);
           if (loaded) { seen.add(summary.id); out.push(loaded); }
         }
       } catch { /* ignore unreadable store entries */ }
@@ -557,7 +767,7 @@ class BrainService {
     }, IDLE_DELAY_MS);
   }
 
-  /** Process one pending review item using an unbilled Assist model (`attempts < 2`). */
+  /** Process one pending auto-eligible review item using an unbilled Assist model (`attempts < 2`). */
   async runIdleReview() {
     const s = this.panel.settings?.() || {};
     if (!this.enabled || s.readOnly || s.brainAutoReview === false || !this.hasEndpointConsent()) return false;
@@ -567,6 +777,8 @@ class BrainService {
     if (!assists.length) return false;
 
     const model = assists[0];
+    const pinnedEndpoint = this.endpoint;
+    const pinnedGen = this._generation;
     const b = this.brain();
     const grant = { grantId: `auto:${this.endpointHash}:${model}`, model, endpointHash: this.endpointHash };
     b.queue.setAssistGrant(grant);
@@ -577,7 +789,13 @@ class BrainService {
     const controller = this._reviewAbort = new AbortController();
     const timer = setTimeout(() => controller.abort(), REVIEW_TIMEOUT_MS);
     try {
-      const outcome = await this._executeReviewItem(item, { model, assist: true, signal: controller.signal });
+      const outcome = await this._executeReviewItem(item, {
+        model,
+        assist: true,
+        signal: controller.signal,
+        pinnedEndpoint,
+        pinnedGeneration: pinnedGen,
+      });
       if (outcome.committed) this.flash("Reviewed");
       this._revision++;
       this.panel.post?.();
@@ -592,13 +810,16 @@ class BrainService {
   /**
    * Manual `Start maintenance`: process up to 8 queued items.
    * Prefers an unbilled Assist model; if only a billed Tool model is available, requires single-use
-   * confirmation token before running.
+   * confirmation token bound to `(endpoint, model, itemIds, generation)`.
    */
   async startManualMaintenance() {
     if (!this.enabled) throw new Error("Turn on Automatic memory first.");
     if (this.readOnly) throw new Error("Brain maintenance is unavailable in read-only mode.");
+    if (this._reviewing) throw new Error("Brain maintenance is already running.");
     if (!(await this.ensureEndpointConsent(true))) throw new Error("Gateway confirmation is required.");
 
+    const pinnedEndpoint = this.endpoint;
+    const pinnedGen = this._generation;
     const b = this.brain();
     const pending = b.queue.list({ status: "pending", limit: MAX_MANUAL_BATCH });
     if (!pending.length) return { processed: 0, committed: 0, skipped: 0, notice: "No queued maintenance items." };
@@ -611,28 +832,40 @@ class BrainService {
       model = String(this.panel.chat?.model || s.model || "").trim();
       if (!model) throw new Error("Select a model in Connection settings first.");
       const ids = pending.map((p) => p.id);
-      const { token } = b.queue.createApprovalToken(ids);
+      const binding = { endpoint: pinnedEndpoint, model, generation: pinnedGen };
+      const { token } = b.queue.createApprovalToken(ids, binding);
       const answer = await this.api.window.showWarningMessage(
         `Run Brain maintenance on ${model}?`,
         {
           modal: true,
-          detail: `No unbilled Assist model is available. Running ${pending.length} queued maintenance item${pending.length === 1 ? "" : "s"} will use ${model} at ${originOf(this.endpoint)}, which may be billed.`,
+          detail: `No unbilled Assist model is available. Running ${pending.length} queued maintenance item${pending.length === 1 ? "" : "s"} will use ${model} at ${originOf(pinnedEndpoint)}, which may be billed.`,
         },
         "Run maintenance"
       );
-      if (answer !== "Run maintenance" || !b.queue.consumeApprovalToken(token, ids)) {
+      const currentBinding = { endpoint: this.endpoint, model, generation: this._generation };
+      if (answer !== "Run maintenance" || !this.enabled || this.readOnly || !this.hasEndpointConsent()
+          || !b.queue.consumeApprovalToken(token, ids, currentBinding)) {
         return { processed: 0, committed: 0, skipped: pending.length, notice: "Maintenance cancelled." };
       }
     }
 
+    if (this._reviewing) throw new Error("Brain maintenance is already running.");
     let processed = 0, committed = 0, skipped = 0;
     this._reviewing = true;
     const controller = this._reviewAbort = new AbortController();
     try {
       for (const item of pending) {
-        if (controller.signal.aborted) break;
+        if (controller.signal.aborted || this._generation !== pinnedGen || this.endpoint !== pinnedEndpoint || !this.enabled || this.readOnly || !this.hasEndpointConsent()) {
+          break;
+        }
         processed++;
-        const outcome = await this._executeReviewItem(item, { model, assist, signal: controller.signal });
+        const outcome = await this._executeReviewItem(item, {
+          model,
+          assist,
+          signal: controller.signal,
+          pinnedEndpoint,
+          pinnedGeneration: pinnedGen,
+        });
         if (outcome.committed) committed++;
         else skipped++;
       }
@@ -651,14 +884,27 @@ class BrainService {
     };
   }
 
-  /** Execute one queued review item against `model` with strict JSON validation and atomic commit reservation.
-   * @param {Record<string, any>} item @param {{model: string, assist: boolean, signal: AbortSignal}} opts */
-  async _executeReviewItem(item, { model, assist, signal }) {
+  /** Execute one queued review item against `model` with strict JSON validation, endpoint/consent pinning,
+   * and atomic commit reservation inside the wiki write lock.
+   * @param {Record<string, any>} item
+   * @param {{model: string, assist: boolean, signal: AbortSignal, pinnedEndpoint: string, pinnedGeneration: number}} opts */
+  async _executeReviewItem(item, { model, assist, signal, pinnedEndpoint, pinnedGeneration }) {
+    const assertActive = () => {
+      if (signal.aborted) throw new Error("Maintenance cancelled.");
+      if (!this.enabled || this.readOnly) throw new Error("Brain is no longer writable.");
+      if (this.endpoint !== pinnedEndpoint || !this.hasEndpointConsent()) throw new Error("Gateway endpoint or consent changed.");
+      if (this._generation !== pinnedGeneration) throw new Error("Brain configuration changed during maintenance.");
+    };
+    try { assertActive(); } catch (err) {
+      return { committed: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+
     const b = this.brain();
     const activeCtx = this.projectContext(this.panel.chat);
-    const chatMessages = item.chat_id && this.panel.chat?.id === item.chat_id
+    const loadChatMessages = () => (item.chat_id && this.panel.chat?.id === item.chat_id
       ? (this.panel.chat.messages || [])
-      : (this.panel.store?.open?.(item.chat_id)?.messages || []);
+      : (this._loadChatFromStore(item.chat_id)?.messages || []));
+    const chatMessages = loadChatMessages();
     const built = b.queue.buildEvidence(item, {
       messages: chatMessages,
       activeProjectId: activeCtx.projectId,
@@ -668,25 +914,35 @@ class BrainService {
       b.queue.stop(item.id);
       return { committed: false, reason: built.vetoReason };
     }
+
     const content = MAINTENANCE_PROMPT + "\n\nEvidence:\n" + JSON.stringify(built.evidence);
     let reply;
     try {
+      assertActive();
       reply = await this.panel.replyFor(null, {
         model,
         assist,
         stream: false,
         background: true,
         signal,
+        beforeSend: () => assertActive(),
+        beforeAttempt: () => assertActive(),
         messages: [{ role: "user", content }],
       });
     } catch (err) {
       b.queue.recordError(item.id, err instanceof Error ? err.message : String(err));
       return { committed: false, reason: "Model request failed." };
     }
+
+    try { assertActive(); } catch (err) {
+      return { committed: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+
     const parsed = parseProposal(reply?.content || "", {
       wiki: b.wiki,
       chatId: item.chat_id,
       projectId: item.project_id,
+      allowedScopes: new Set([item.scope]),
     });
     if (!parsed.ok) {
       b.queue.recordError(item.id, parsed.error || "Invalid proposal.");
@@ -697,27 +953,70 @@ class BrainService {
       return { committed: false, reason: "No changes needed." };
     }
     const edit = parsed.changes[0];
-    const reserve = b.queue.reserveCommit(item.id, edit.id || "new", edit.revision || "");
-    if (!reserve.reserved) return { committed: false, reason: reserve.reason };
+    const resolvedScope = edit.scope || item.scope;
+    if (resolvedScope !== item.scope) {
+      b.queue.recordError(item.id, `Proposal scope ${resolvedScope} does not match review scope ${item.scope}.`);
+      return { committed: false, reason: "Proposal scope mismatch." };
+    }
+    const resolvedOwner = resolvedScope === "global"
+      ? ""
+      : resolvedScope === "project"
+        ? String(item.project_id || item.owner || "")
+        : String(item.chat_id || item.owner || "");
+
+    let reserved = false;
+    const onBeforeCommit = () => {
+      // Re-verify active writable state, consent, generation, cancellation, and anchors INSIDE the wiki write lock.
+      assertActive();
+      if (item.scope !== "global" && item.kind !== "lint") {
+        const anchors = b.queue.anchorsOf(item.id);
+        if (anchors.length && !verifyAnchors(anchors, loadChatMessages())) {
+          throw new Error("Chat messages changed before commit.");
+        }
+      }
+      const res = b.queue.reserveCommit(item.id, edit.id || "new", edit.revision || "");
+      if (!res.reserved) throw new Error(res.reason || "Commit already reserved.");
+      reserved = true;
+    };
+    const onCommitError = () => {
+      if (reserved) {
+        try { b.queue.releaseCommit(item.id); } catch { /* ignore */ }
+        reserved = false;
+      }
+    };
+
     try {
+      const liveBrain = this.brain();
       const saved = edit.action === "archive"
-        ? b.wiki.archive(edit.id, edit.revision, { chatId: item.chat_id })
-        : b.wiki.save({
+        ? liveBrain.wiki.archive(edit.id, edit.revision, {
+          chatId: item.chat_id,
+          projectId: item.project_id,
+          enforceScope: true,
+          onBeforeCommit,
+          onCommitError,
+          signal,
+        })
+        : liveBrain.wiki.save({
           id: edit.id,
           expected: edit.revision,
           title: edit.title,
           body: edit.body,
           category: edit.category,
           summary: edit.summary,
-          scope: edit.scope || item.scope,
-          owner: item.scope === "global" ? "" : item.owner,
+          scope: resolvedScope,
+          owner: resolvedOwner,
           chatId: item.chat_id,
           projectId: item.project_id,
+          enforceScope: true,
+          onBeforeCommit,
+          onCommitError,
+          signal,
         });
       b.queue.finalizeCommit(item.id, saved.revision);
-      b.replay.evictPageEverywhere(saved.id);
+      liveBrain.replay.evictPageEverywhere(saved.id);
       return { committed: true, revision: saved.revision };
     } catch (err) {
+      onCommitError();
       b.queue.recordError(item.id, err instanceof Error ? err.message : String(err));
       return { committed: false, reason: err instanceof Error ? err.message : String(err) };
     }
@@ -793,13 +1092,22 @@ class BrainService {
       }
 
       if (action === "read") {
-        const page = b.wiki.read(String(message.id || ""), { allScopes: true, withCurrent: true, chatId: ctx.chatId, projectId: ctx.projectId });
+        const page = b.wiki.read(String(message.id || ""), {
+          revision: message.revision ? String(message.revision) : undefined,
+          allScopes: true,
+          withCurrent: true,
+          chatId: ctx.chatId,
+          projectId: ctx.projectId,
+        });
         if (!page) { post({ ok: false, error: "Page not found." }); return; }
         post({
           ok: true,
           page: {
             id: page.id,
             revision: page.revision,
+            current_revision: page.current_revision,
+            isConflict: !!page.is_conflict,
+            action: page.action,
             title: page.title,
             category: page.category,
             scope: page.scope,
@@ -847,7 +1155,10 @@ class BrainService {
       }
 
       if (action === "timeline") {
-        const items = b.wiki.history({ allScopes: true }).slice(0, 100).map((r) => ({
+        const start = Math.max(0, Number.isInteger(message.start) ? message.start : 0);
+        const limit = Math.max(1, Math.min(200, Number.isInteger(message.limit) ? message.limit : 100));
+        const all = b.wiki.history({ allScopes: true });
+        const items = all.slice(start, start + limit).map((r) => ({
           id: r.id,
           revision: r.revision,
           current_revision: r.current_revision,
@@ -859,7 +1170,14 @@ class BrainService {
           quarantined: !!r.quarantined,
           isConflict: !!r.is_conflict || String(r.action || "").startsWith("Conflict"),
         }));
-        post({ ok: true, timeline: items, issues: [...b.wiki.issues.entries()] });
+        post({
+          ok: true,
+          timeline: items,
+          total: all.length,
+          start,
+          nextStart: start + limit < all.length ? start + limit : null,
+          issues: [...b.wiki.issues.entries()],
+        });
         return;
       }
 
@@ -997,4 +1315,5 @@ module.exports = {
   MAINTENANCE_PROMPT,
   loadLocalState,
   saveLocalState,
+  validateBrainFolderOverlap,
 };

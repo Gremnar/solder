@@ -16,7 +16,7 @@ Run `node check/run.js commands` from standalone Node.js for the general command
 
 ```
 node check/run.js              every check
-node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, knowledge, visual, testing, commands, responsiveness, panel-ux)
+node check/run.js skills       one of them (policy, edits, group1, problems, symbols, skills, readonly, messages, setup, stale, projects, hardening, terminal, preview, fixes, coordination, brain, visual, testing, commands, responsiveness, panel-ux)
 node check/run.js --keep       keep the logs and the throwaway folders
 ```
 
@@ -26,9 +26,7 @@ node check/run.js --keep       keep the logs and the throwaway folders
   extensions folder and home folder, and removes it afterwards. Your own settings, chats and skills aren't read or
   changed. The skills check deletes one test skill the way Settings does, so that file lands in the recycle bin.
 - **No gateway:** nothing here connects anywhere. What the model would be sent is checked, not sent.
-- **Project knowledge** opens two isolated VS Code windows on the same two-root workspace. They share a
-  synthetic Solder store so the second window can forget a pending decision and delete a chat before Send.
-  Scripted replies and embeddings exercise automatic recall, scope controls and inspection of a question’s matches.
+- **Brain (`brain`)** verifies `node:sqlite` FTS5 and `fts5vocab` inside VS Code's Extension Host, exercises **Settings → Memory** page CRUD, archive, and Timeline restore, checks ephemeral `<brain_evidence>` contextual recall + UI chip on a scripted turn, and confirms persistence across panel restart.
 - **How a check works:** VS Code loads the extension from this repo (`--extensionDevelopmentPath`) and runs the
   check's file in its extension host (`--extensionTestsPath`). The file writes `PASS` and `FAIL` lines to a log, and
   `run.js` reads it. Prompts VS Code would show (input boxes, confirmations) are answered by the check.

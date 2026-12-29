@@ -1686,7 +1686,8 @@ async function listFiles(root, late) {
     let entries;
     try { entries = await fs.promises.readdir(folder, { withFileTypes: true }); }
     catch (error) { if (folder === root || !gone(error)) failed.push(folder); continue; }
-    // A cache (build output, a browser's data): nothing in it is a document.
+    // Skip cache directories and Alloy/Solder Brain wiki folders (spec §1.1: never index archived pages or log.md).
+    if (entries.some((entry) => entry.isFile() && entry.name.toLowerCase() === ".alloy-wiki")) continue;
     if (folder !== root && entries.some((entry) => entry.isFile() && entry.name.toLowerCase() === CACHE_TAG)) continue;
     for (const entry of entries) {
       const full = path.join(folder, entry.name);

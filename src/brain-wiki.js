@@ -18,8 +18,11 @@
  *   - Zero workspace-folder or mapped-drive path verification: only validates <brainFolder>.
  */
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
+
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
 
 const MARKER_FILE = ".alloy-wiki";
 const MARKER_TEXT = "Versioned knowledge. Use Brain search.\n";
@@ -38,7 +41,7 @@ const MAX_SOURCES = 100;
 
 const LOCK_TIMEOUT_MS = 15_000;
 const LOCK_POLL_MS = 25;
-const STALE_LOCK_MS = 30_000;
+const FOREIGN_STALE_LOCK_MS = 60_000;
 const REPLACE_RETRIES = 10;
 
 const ID_RE = /^[0-9a-f]{32}$/;
@@ -61,16 +64,24 @@ function digest(data) {
   return crypto.createHash("sha256").update(data).digest("hex");
 }
 
-/** Collapse ASCII/Unicode whitespace like Python `" ".join(s.split())` and optionally clip.
+/** Count Unicode code points (matching Python `len(str)`). @param {unknown} text */
+function codePointLen(text) {
+  return Array.from(String(text ?? "")).length;
+}
+
+/** Collapse ASCII/Unicode whitespace like Python `" ".join(s.split())` and optionally clip by code points.
  * @param {unknown} text @param {number} [limit] */
 function clean(text, limit = 0) {
   const joined = String(text ?? "").trim().split(/\s+/).filter(Boolean).join(" ");
-  return limit > 0 ? joined.slice(0, limit) : joined;
+  if (limit <= 0) return joined;
+  const cps = Array.from(joined);
+  return cps.length > limit ? cps.slice(0, limit).join("") : joined;
 }
 
-/** @param {string} text */
+/** Unicode-aware casefold matching Python `.casefold()` for title uniqueness (including `ß` -> `ss`).
+ * @param {string} text */
 function casefold(text) {
-  return String(text ?? "").toLowerCase();
+  return String(text ?? "").replace(/[ßẞ]/g, "ss").toLowerCase();
 }
 
 /** @param {string} body */
@@ -80,11 +91,15 @@ function firstParagraph(body) {
   return clean(para.replace(/^[# ]+/, ""), MAX_SUMMARY);
 }
 
-/** UTC ISO-8601 timestamp with seconds precision and `+00:00` offset (matches Python isoformat).
- * @param {Date | number} [when] */
-function isoTimestamp(when = Date.now()) {
+/** UTC ISO-8601 timestamp with `+00:00` offset (preserving fractional seconds when requested).
+ * @param {Date | number} [when] @param {{preserveMs?: boolean}} [opts] */
+function isoTimestamp(when = Date.now(), opts = {}) {
   const d = when instanceof Date ? when : new Date(when);
-  return d.toISOString().replace(/\.\d{3}Z$/, "+00:00");
+  const iso = d.toISOString();
+  if (opts.preserveMs) {
+    return iso.replace(/\.000Z$/, "+00:00").replace(/Z$/, "+00:00");
+  }
+  return iso.replace(/\.\d{3}Z$/, "+00:00");
 }
 
 /** Check for lone UTF-16 surrogates (rejected by Python UTF-8 JSON encode). @param {string} text */
@@ -347,12 +362,20 @@ function serializeRevision(page) {
   return text;
 }
 
-/** Format quarantine recovery token matching Python `json.dumps(sorted(head_states))`.
+/** Serialize a JSON string with Python `json.dumps(..., ensure_ascii=True)` escaping.
+ * @param {string} text */
+function pyJsonString(text) {
+  return JSON.stringify(text).replace(/[^\x00-\x7f]/g, (ch) =>
+    "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
+  );
+}
+
+/** Format quarantine recovery token matching Python `json.dumps(sorted(head_states), ensure_ascii=True)`.
  * @param {string} pageId @param {[string, number, bigint, bigint][]} headStates */
 function recoveryToken(pageId, headStates) {
   const sorted = [...headStates].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const serialized = "[" + sorted.map(([name, size, mtimeNs, ctimeNs]) =>
-    `[${JSON.stringify(name)}, ${size}, ${mtimeNs.toString()}, ${ctimeNs.toString()}]`
+    `[${pyJsonString(name)}, ${size}, ${mtimeNs.toString()}, ${ctimeNs.toString()}]`
   ).join(", ") + "]";
   return "recovery-" + digest(pageId + serialized);
 }
@@ -391,11 +414,16 @@ function publishNew(dst, text) {
       if (code === "EEXIST") throw err;
       if (code === "ENOSYS" || code === "EPERM" || code === "EXDEV") {
         const fd = fs.openSync(dst, "wx");
+        let ok = false;
         try {
           fs.writeFileSync(fd, Buffer.from(text, "utf8"));
           fs.fsyncSync(fd);
+          ok = true;
         } finally {
-          fs.closeSync(fd);
+          try { fs.closeSync(fd); } catch { /* ignore */ }
+          if (!ok) {
+            try { fs.unlinkSync(dst); } catch { /* best effort cleanup of partial file */ }
+          }
         }
         return;
       }
@@ -588,7 +616,8 @@ class BrainWiki {
     const lockPath = path.join(this.wikiDir, WRITE_LOCK_FILE);
     const deadline = Date.now() + LOCK_TIMEOUT_MS;
     const token = crypto.randomBytes(8).toString("hex");
-    const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token });
+    const host = os.hostname();
+    const payload = JSON.stringify({ pid: process.pid, host, at: Date.now(), token });
 
     let acquired = false;
     while (!acquired) {
@@ -603,26 +632,37 @@ class BrainWiki {
         acquired = true;
       } catch (err) {
         const code = /** @type {any} */ (err)?.code;
-        if (code !== "EEXIST" && code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") throw err;
-        // Stale-lock recovery (dead PID or expired lock)
+        // Fail fast on permission/read-only/missing errors instead of looping.
+        if (code !== "EEXIST" && code !== "EBUSY") throw err;
+        // Stale-lock recovery: never reclaim a live same-PID lock; check PID liveness only on the same host.
+        let retriedUnlink = false;
         try {
           const st = fs.statSync(lockPath);
           const age = Date.now() - st.mtimeMs;
-          let stale = age > STALE_LOCK_MS;
-          if (!stale && age > 1_000) {
-            try {
-              const info = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-              if (info && typeof info.pid === "number" && !pidAlive(info.pid)) stale = true;
-            } catch { /* ignore unreadable lock file */ }
+          let info = null;
+          try { info = JSON.parse(fs.readFileSync(lockPath, "utf8")); } catch { info = null; }
+          const sameHost = !!(info && typeof info.host === "string" && info.host === host);
+          const sameProcess = sameHost && typeof info.pid === "number" && info.pid === process.pid;
+          let stale = false;
+          if (!sameProcess) {
+            if (sameHost && typeof info.pid === "number" && age > 1_000) {
+              stale = !pidAlive(info.pid);
+            } else if (age >= FOREIGN_STALE_LOCK_MS) {
+              stale = true;
+            }
           }
           if (stale) {
-            try { fs.unlinkSync(lockPath); continue; } catch { /* raced with another process */ }
+            try { fs.unlinkSync(lockPath); retriedUnlink = true; } catch { /* raced with another process */ }
           }
-        } catch { /* lock disappeared, retry immediately */ continue; }
+        } catch (statErr) {
+          const sc = /** @type {any} */ (statErr)?.code;
+          if (sc === "ENOENT") retriedUnlink = true;
+        }
         if (Date.now() >= deadline) {
           throw new Error("The Brain is busy. Retry the save shortly.");
         }
-        sleepSync(LOCK_POLL_MS);
+        if (retriedUnlink) continue;
+        sleepSync(Math.min(LOCK_POLL_MS, Math.max(1, deadline - Date.now())));
       }
     }
 
@@ -652,9 +692,9 @@ class BrainWiki {
     }
     let raw;
     try {
-      raw = fs.readFileSync(filePath, "utf8");
+      raw = UTF8_FATAL.decode(fs.readFileSync(filePath));
     } catch {
-      if (recordIssues) this.issues.set(filePath, "Unreadable revision file.");
+      if (recordIssues) this.issues.set(filePath, "Unreadable or invalid UTF-8 revision file.");
       return null;
     }
     if (hasLoneSurrogate(raw)) {
@@ -747,7 +787,7 @@ class BrainWiki {
     }
     for (const entry of entries) {
       const name = entry.name;
-      if (name.length < 12 || !/^[0-9]{8}/.test(name) || !name.toLowerCase().endsWith(".md")) continue;
+      if (name.length < 11 || !/^[0-9]{8}/.test(name) || !name.toLowerCase().endsWith(".md")) continue;
       const full = path.join(folderPath, name);
       const lst = lstatOrNull(full);
       if (!lst || lst.isSymbolicLink() || !lst.isFile()) continue;
@@ -845,7 +885,7 @@ class BrainWiki {
           owner_title: "",
           summary: clean(body.slice(0, 180).replace(/^[# ]+/, ""), MAX_SUMMARY),
           action: "Imported",
-          updated_at: isoTimestamp(st.mtimeMs),
+          updated_at: isoTimestamp(st.mtimeMs, { preserveMs: true }),
           chat_id: "",
           message: null,
           sources: [{ title: full }],
@@ -876,7 +916,7 @@ class BrainWiki {
       const folder = path.join(this.wikiDir, id);
       if (!isRegularDir(folder)) return false;
       for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-        if (entry.name.length >= 12 && /^[0-9]{8}/.test(entry.name) && entry.name.toLowerCase().endsWith(".md")) {
+        if (entry.name.length >= 11 && /^[0-9]{8}/.test(entry.name) && entry.name.toLowerCase().endsWith(".md")) {
           return true;
         }
       }
@@ -884,6 +924,66 @@ class BrainWiki {
     } catch {
       return true;
     }
+  }
+
+  /**
+   * Targeted head-only lookup for specific page IDs (used by pre-request revalidation).
+   * Performs 0 filesystem calls when `ids` is empty and reads ONLY the highest-sequence head file
+   * of each requested managed page (never parsing historical revisions or scanning unrelated pages).
+   * @param {Iterable<string>} ids @param {{chatId?: string, projectId?: string, allScopes?: boolean}} [opts]
+   * @returns {Map<string, Record<string, any>>}
+   */
+  headsForIds(ids, opts = {}) {
+    /** @type {Map<string, Record<string, any>>} */
+    const out = new Map();
+    const list = [...new Set(ids)].filter((id) => typeof id === "string" && ID_RE.test(id));
+    if (!list.length) return out;
+
+    /** @type {string[]} */
+    const maybeLegacy = [];
+    for (const id of list) {
+      const folderPath = path.join(this.wikiDir, id);
+      if (!isRegularDir(folderPath)) {
+        maybeLegacy.push(id);
+        continue;
+      }
+      let entries;
+      try { entries = fs.readdirSync(folderPath, { withFileTypes: true }); } catch { continue; }
+      /** @type {{name: string, full: string, seq: number}[]} */
+      let headCandidates = [];
+      let highest = -1;
+      for (const entry of entries) {
+        const name = entry.name;
+        if (name.length < 11 || !/^[0-9]{8}/.test(name) || !name.toLowerCase().endsWith(".md")) continue;
+        const seq = Number(name.slice(0, 8));
+        if (seq < highest) continue;
+        const full = path.join(folderPath, name);
+        const lst = lstatOrNull(full);
+        if (!lst || lst.isSymbolicLink() || !lst.isFile()) continue;
+        if (seq > highest) {
+          highest = seq;
+          headCandidates = [{ name, full, seq }];
+        } else {
+          headCandidates.push({ name, full, seq });
+        }
+      }
+      if (headCandidates.length !== 1) continue;
+      const head = this._readFile(headCandidates[0].full, id, false);
+      if (!head || head.is_conflict || head.action === "Archived") continue;
+      if (!opts.allScopes && !visible(head, opts.chatId, opts.projectId)) continue;
+      out.set(id, head);
+    }
+
+    if (maybeLegacy.length) {
+      const legacy = this._legacy();
+      for (const id of maybeLegacy) {
+        const leg = legacy.get(id);
+        if (!leg) continue;
+        if (!opts.allScopes && !visible(leg, opts.chatId, opts.projectId)) continue;
+        out.set(id, leg);
+      }
+    }
+    return out;
   }
 
   /** Scan all managed wiki folders + legacy notes and detect post-import legacy drift. */
@@ -1028,7 +1128,8 @@ class BrainWiki {
    *   id?: string, revision?: string, expected?: string, title?: string, body?: string,
    *   category?: string, scope?: string, owner?: string, owner_title?: string, summary?: string,
    *   action?: "Archived" | "", chatId?: string, projectId?: string, sources?: Record<string, any>[],
-   *   signal?: AbortSignal
+   *   enforceScope?: boolean, onBeforeCommit?: (info: {pageId: string, expected: string, nextRevision: string, scope: string, owner: string}) => void,
+   *   onCommitError?: (err: unknown) => void, signal?: AbortSignal
    * }} input
    */
   save(input) {
@@ -1040,7 +1141,7 @@ class BrainWiki {
       }
       const expected = input.expected ?? input.revision ?? "";
       const isExisting = !!input.id;
-      const pageId = isExisting ? String(input.id) : crypto.randomBytes(16).toString("hex");
+      const pageId = isExisting ? String(input.id) : crypto.randomUUID().replace(/-/g, "");
       if (!ID_RE.test(pageId)) throw new Error("Invalid page ID.");
 
       const existingScan = managed.get(pageId);
@@ -1066,6 +1167,10 @@ class BrainWiki {
           highest = 0;
           importingLegacy = true;
         } else {
+          throw new Error("Page not found.");
+        }
+        // Enforce logical scope visibility inside the write lock for model mutations.
+        if (input.enforceScope && !visible(old, input.chatId, input.projectId)) {
           throw new Error("Page not found.");
         }
         if (expected && expected !== old.revision) {
@@ -1113,7 +1218,7 @@ class BrainWiki {
         ? old.body
         : String(input.body ?? "").replace(/\r\n?/g, "\n").trim();
       if (!body) throw new Error("Page body cannot be empty.");
-      if (!actionOverride && body.length > MAX_BODY) {
+      if (!actionOverride && codePointLen(body) > MAX_BODY) {
         throw new Error(`Page body exceeds ${MAX_BODY} characters.`);
       }
 
@@ -1143,6 +1248,14 @@ class BrainWiki {
       const message = Number.isInteger(origin?.message) ? origin.message : null;
       const now = isoTimestamp();
 
+      const nextNum = (importingLegacy ? 1 : highest) + 1;
+      const rev = revisionId(pageId, nextNum);
+
+      // Run optional caller hook inside the write lock immediately before publishing (e.g. consent/commit reservation).
+      if (typeof input.onBeforeCommit === "function") {
+        input.onBeforeCommit({ pageId, expected: old?.revision || "", nextRevision: rev, scope, owner });
+      }
+
       const folder = path.join(this.wikiDir, pageId);
       /** @type {Record<string, any>[]} */
       const written = [];
@@ -1170,17 +1283,15 @@ class BrainWiki {
         try {
           publishNew(path.join(folder, impRev + ".md"), impText);
         } catch (err) {
+          input.onCommitError?.(err);
           if (/** @type {any} */ (err)?.code === "EEXIST") {
             throw new Error("The page changed. Read it again before editing.");
           }
           throw err;
         }
         written.push(importedPage);
-        highest = 1;
       }
 
-      const nextNum = highest + 1;
-      const rev = revisionId(pageId, nextNum);
       const action = actionOverride || (old ? "Updated" : "Created");
       const newPage = {
         id: pageId,
@@ -1202,6 +1313,7 @@ class BrainWiki {
       try {
         publishNew(path.join(folder, rev + ".md"), text);
       } catch (err) {
+        input.onCommitError?.(err);
         if (/** @type {any} */ (err)?.code === "EEXIST") {
           throw new Error("The page changed. Read it again before editing.");
         }
@@ -1221,7 +1333,8 @@ class BrainWiki {
 
   /**
    * Soft-delete a page by appending an `Archived` revision.
-   * @param {string} id @param {string} revision @param {{chatId?: string, sources?: Record<string, any>[], signal?: AbortSignal}} [opts]
+   * @param {string} id @param {string} revision
+   * @param {{chatId?: string, projectId?: string, sources?: Record<string, any>[], enforceScope?: boolean, onBeforeCommit?: any, onCommitError?: any, signal?: AbortSignal}} [opts]
    */
   archive(id, revision, opts = {}) {
     return this.save({
@@ -1229,29 +1342,46 @@ class BrainWiki {
       expected: revision,
       action: "Archived",
       chatId: opts.chatId,
+      projectId: opts.projectId,
       sources: opts.sources,
+      enforceScope: opts.enforceScope,
+      onBeforeCommit: opts.onBeforeCommit,
+      onCommitError: opts.onCommitError,
       signal: opts.signal,
     });
   }
 
   /**
    * Timeline restore: appends a new `Restored` revision at `highest + 1` from any prior or conflict revision.
+   * Performs ONE single scan inside the write lock for both `expected` verification and `highest + 1` numbering.
    * @param {string} id @param {string} revision
    * @param {{title?: string, expected?: string, signal?: AbortSignal}} [opts]
    */
   restore(id, revision, opts = {}) {
     return this._withWriteLock(() => {
-      const original = this.read(id, { revision, allScopes: true, withCurrent: true });
+      if (typeof id !== "string" || !ID_RE.test(id)) throw new Error("Revision not found.");
+      const { managed, legacy } = this._scanAll();
+      const scan = managed.get(id);
+      /** @type {Record<string, any> | null} */
+      let original = null;
+      let currentRevision = "";
+      let scopeConflict = false;
+      if (scan) {
+        currentRevision = scan.recovery;
+        scopeConflict = scan.scopeConflict;
+        original = scan.revisions.find((r) => r.revision === revision) || null;
+      } else if (legacy.has(id) && revision === "legacy") {
+        original = legacy.get(id) || null;
+        currentRevision = "legacy";
+      }
       if (!original) throw new Error("Revision not found.");
-      if (original.scope_conflict) {
+      if (scopeConflict) {
         throw new Error("Cannot restore: revisions in this page folder disagree on scope or owner.");
       }
       const explicitExpected = opts.expected ?? "";
-      if (explicitExpected && explicitExpected !== original.current_revision) {
+      if (explicitExpected && explicitExpected !== currentRevision) {
         throw new Error("The page changed. Reload Timeline before restoring.");
       }
-      const { managed, legacy } = this._scanAll();
-      const scan = managed.get(id);
       if (scan?.current && (scan.current.scope !== original.scope || scan.current.owner !== original.owner)) {
         throw new Error("Cannot restore across different scopes or owners.");
       }

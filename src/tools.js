@@ -789,8 +789,12 @@ class WorkspaceTools {
       const rel = path.relative(root, path.resolve(candidate));
       if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
       const parts = rel.split(path.sep);
-      if (parts[0].toLowerCase() === "wiki") {
+      const top = parts[0].toLowerCase();
+      if (top === "wiki") {
         throw new ToolError("Brain wiki files are managed through brain_page and cannot be edited directly.");
+      }
+      if (top === "facts" || top === "sessions") {
+        throw new ToolError("Legacy Brain notes in facts/ and sessions/ are read-only and cannot be edited directly.");
       }
       if (parts.length === 1 && /^aboutme.*\.md$/i.test(parts[0])) {
         throw new ToolError("About Me files in the Brain folder are protected and cannot be edited by tools.");

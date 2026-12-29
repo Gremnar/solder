@@ -263,10 +263,10 @@ test("Marker _managed() validation, exclusive publishNew EEXIST race, stale lock
   assert.throws(() => publishNew(target, "second\n"), (err) => /** @type {any} */ (err)?.code === "EEXIST");
   assert.equal(fs.readFileSync(target, "utf8"), "first\n");
 
-  // Stale .alloy-write.tmp lock recovery
+  // Stale .alloy-write.tmp lock recovery (foreign/dead host aged > 60s)
   const lockFile = path.join(validRoot, "wiki", WRITE_LOCK_FILE);
-  fs.writeFileSync(lockFile, JSON.stringify({ pid: 999999, at: Date.now() - 60_000 }), "utf8");
-  const past = new Date(Date.now() - 60_000);
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: 999999, host: "other-host", at: Date.now() - 90_000 }), "utf8");
+  const past = new Date(Date.now() - 90_000);
   fs.utimesSync(lockFile, past, past);
   const saved = goodWiki.save({ title: "After Stale Lock", body: "Recovered cleanly.", scope: "global" });
   assert.equal(saved.title, "After Stale Lock");
@@ -279,4 +279,73 @@ test("Marker _managed() validation, exclusive publishNew EEXIST race, stale lock
   assert.equal(isProtectedPath(validRoot, path.join(validRoot, "aboutme-custom.md")), true);
   goodWiki.setUp();
   assert.equal(fs.readFileSync(aboutPath, "utf8"), "User standing notes.\n");
+});
+
+test("Wire edge cases: UTF-8 fatal decode, numeric-prefix damaged head, non-ASCII recovery hash, casefold ß, UUIDv4, lock & wx cleanup", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const wiki = new BrainWiki(dir);
+
+  // 1. UUIDv4 page ID + German casefold uniqueness (Straße === STRASSE) + astral code-point length
+  const p1 = wiki.save({ title: "Hauptstraße", body: "😀".repeat(20_000), scope: "global" });
+  assert.equal(p1.id[12], "4", "new page ID is UUIDv4 hex");
+  assert.throws(() => wiki.save({ title: "HAUPTSTRASSE", body: "Dup.", scope: "global" }), /already exists/);
+
+  // 2. Invalid UTF-8 (0xff) at head is rejected as damaged (never treated as live)
+  const badRev = revisionId(p1.id, 2);
+  const badPath = path.join(dir, "wiki", p1.id, `${badRev}.md`);
+  fs.writeFileSync(badPath, Buffer.concat([
+    Buffer.from(`<!-- alloy {"id":"${p1.id}","revision":"${badRev}","title":"Bad","category":"K","scope":"global","owner":"","owner_title":"","summary":"s","action":"Updated","updated_at":"2026-01-01T00:00:00+00:00","chat_id":"","message":null,"sources":[]} -->\n`, "utf8"),
+    Buffer.from([0xff, 0xfe, 0x0a]),
+  ]));
+  assert.equal(wiki.read(p1.id, { allScopes: true }), null, "invalid UTF-8 head refuses live read");
+  fs.unlinkSync(badPath);
+
+  // 3. Numeric-prefix 00000003.md (11 chars) is recognized at sequence 3 and fails as damaged head
+  const shortPath = path.join(dir, "wiki", p1.id, "00000003.md");
+  fs.writeFileSync(shortPath, "corrupt\n", "utf8");
+  assert.equal(wiki.read(p1.id, { allScopes: true }), null, "00000003.md marks head damaged instead of being ignored");
+  fs.unlinkSync(shortPath);
+
+  // 4. Non-ASCII conflict filename recovery hash uses Python ensure_ascii (\uXXXX) escaping
+  const conflictName = `${p1.revision} copie \u00e9.md`;
+  const conflictPath = path.join(dir, "wiki", p1.id, conflictName);
+  fs.copyFileSync(path.join(dir, "wiki", p1.id, `${p1.revision}.md`), conflictPath);
+  const hist = wiki.history({ id: p1.id, allScopes: true });
+  const st1 = fs.statSync(path.join(dir, "wiki", p1.id, `${p1.revision}.md`), { bigint: true });
+  const st2 = fs.statSync(conflictPath, { bigint: true });
+  const pyExpected = "recovery-" + require("node:crypto").createHash("sha256").update(
+    p1.id + `[["${p1.revision} copie \\u00e9.md", ${Number(st2.size)}, ${st2.mtimeNs}, ${st2.ctimeNs}], ["${p1.revision}.md", ${Number(st1.size)}, ${st1.mtimeNs}, ${st1.ctimeNs}]]`
+  ).digest("hex");
+  assert.equal(hist[0].current_revision, pyExpected);
+
+  // 5. wx fallback partial-write failure cleans up the partial destination file
+  const origLink = fs.linkSync;
+  const origWrite = fs.writeFileSync;
+  const wxDst = path.join(dir, "wx-fail.md");
+  /** @type {any} */ (fs).linkSync = () => { const e = new Error("EPERM"); /** @type {any} */ (e).code = "EPERM"; throw e; };
+  let writeCount = 0;
+  /** @type {any} */ (fs).writeFileSync = function (...args) {
+    writeCount++;
+    if (writeCount === 2) { const e = new Error("EIO"); /** @type {any} */ (e).code = "EIO"; throw e; }
+    return origWrite.apply(fs, args);
+  };
+  try {
+    assert.throws(() => publishNew(wxDst, "body\n"), /EIO/);
+    assert.equal(fs.existsSync(wxDst), false, "failed wx fallback unlinks partial destination");
+  } finally {
+    /** @type {any} */ (fs).linkSync = origLink;
+    /** @type {any} */ (fs).writeFileSync = origWrite;
+  }
+
+  // 6. Lock refuses to reclaim a live same-PID lock even when aged > 30s (fails fast on AbortSignal)
+  const lockFile = path.join(dir, "wiki", WRITE_LOCK_FILE);
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, host: os.hostname(), at: Date.now() - 40_000, token: "live" }), "utf8");
+  const oldTime = new Date(Date.now() - 40_000);
+  fs.utimesSync(lockFile, oldTime, oldTime);
+  const ac = new AbortController();
+  ac.abort();
+  assert.throws(() => wiki.save({ title: "Blocked", body: "No.", scope: "global", signal: ac.signal }), /cancelled/i);
+  assert.equal(fs.existsSync(lockFile), true, "live same-PID lock was not reclaimed");
+  fs.unlinkSync(lockFile);
 });

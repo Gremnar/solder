@@ -31,7 +31,7 @@ const { testPlan, trustedRuntime, executeTests, TestPermissions } = require("./t
 const commandRunner = require("./command-runner.js");
 const { TESTS, RUN, systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
-const { BrainService } = require("./brain-service.js");
+const { BrainService, validateBrainFolderOverlap } = require("./brain-service.js");
 const { BrainWiki } = require("./brain-wiki.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
@@ -589,6 +589,7 @@ class SolderPanel {
       onBrainEnabled: async () => { await this.brainService.ensureEndpointConsent(true); this.memoryChanged(); },
       confirmBrainEmbed: () => this.brainService.confirmEmbedConsent(),
       validateBrainFolder: (/** @type {string} */ folder) => {
+        validateBrainFolderOverlap(folder, this.context.globalStorageUri.fsPath);
         const w = new BrainWiki(folder, { writable: !readOnly() });
         w._managed(true);
       },
@@ -967,6 +968,7 @@ class SolderPanel {
       this.runs.delete(run.id, run);
       if (this.chat?.id === run.id) this._clearLiveTimer();
       this.post();
+      this.brainService?.onRunFinished?.();
     }
   }
 
@@ -1264,6 +1266,7 @@ class SolderPanel {
   forgetGrants(id) {
     this.testPermissions?.forget(id);
     this.forgetCommandGrants(id);
+    this.brainService?.clearChat?.(id);
   }
 
   /** Forget also covers repeat consent waiting for a folder. A single explicit run keeps its approval.
@@ -6618,8 +6621,11 @@ class SolderPanel {
         flat.push({ kind: "note", key: "n" + index, text: "Older messages were summarised here to save tokens.", summary: this.chat.compaction.summary || "", turn });
       }
       if (message.role === "user") {
+        const recallReceipt = showMemory && message.meta?.brainRecall
+          ? (this.brainService?.enrichRecallReceipt?.(this.chat.id, index, message.meta.brainRecall) ?? message.meta.brainRecall)
+          : null;
         flat.push({ kind: "user", key: "u" + index, text: message.meta?.typed ?? message.content, chips: message.meta?.chips || [],
-          brainRecall: showMemory && message.meta?.brainRecall ? message.meta.brainRecall : null, resume: !!message.meta?.resume, turn,
+          brainRecall: recallReceipt, resume: !!message.meta?.resume, turn,
           index, changeable: !message.meta?.resume && !(this.chat.compaction && index < this.chat.compaction.through) });
       } else if (message.role === "assistant") {
         if (message.content?.trim()) flat.push({ kind: "answer", text: message.content, incomplete: !!message.meta?.incomplete, turn });

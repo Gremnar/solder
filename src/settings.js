@@ -63,7 +63,7 @@ class SettingsScreen {
     if (await policy.refresh().catch(() => false)) this.hooks.policyChanged?.();
     if (seq !== this._seq) return;
     if (validTab) { this._activeTab = validTab; this._tabSeq++; }
-    const values = await this.values({ opening: true });
+    const values = await this.values({ opening: true, skipWorkspace: this._activeTab === "memory" });
     if (seq !== this._seq) return;
     this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "",
       rejected: {}, keyDirty: false, ...values, ...extra };
@@ -124,7 +124,7 @@ class SettingsScreen {
   async refreshPolicy() {
     if (!this.view) return;
     const seq = this._seq;
-    const values = await this.values();
+    const values = await this.values({ skipWorkspace: this._activeTab === "memory" });
     if (!this.view || seq !== this._seq) return;
     Object.assign(this.view, values);
   }
@@ -141,7 +141,7 @@ class SettingsScreen {
     this.view.kindsListed = (config.get("assistModels", []) || []).length > 0;
   }
 
-  /** @param {{instructionsHere?: any, skills?: any[], opening?: boolean}} [opts] */
+  /** @param {{instructionsHere?: any, skills?: any[], opening?: boolean, skipWorkspace?: boolean}} [opts] */
   async values(opts = {}) {
     const config = solderSettings();
     // The user's own folders (the organisation's are shown apart, and can't be changed here).
@@ -157,14 +157,19 @@ class SettingsScreen {
     const maxRoundsConfigured = isConfigured("maxRounds");
     const maxRounds = maxRoundsConfigured ? Number(config.get("maxRounds", 0)) : 0;
     // Never copy a reused or superseded share snapshot over a newer tab refresh.
-    const instructionsSeq = opts.instructionsHere === undefined ? ++this._instructionsSeq : -1;
-    const skillsSeq = opts.skills === undefined ? ++this._skillsSeq : -1;
+    // Skip workspace filesystem probes when opening/refreshing Settings -> Memory so an offline mapped root never stalls Memory.
+    const skipWs = !!opts.skipWorkspace;
+    const instructionsSeq = !skipWs && opts.instructionsHere === undefined ? ++this._instructionsSeq : -1;
+    const skillsSeq = !skipWs && opts.skills === undefined ? ++this._skillsSeq : -1;
     const [savedKey, keyElsewhere, instructionsHere, skills, skillsHome] = await Promise.all([
       this.key.get(),
       this.key.elsewhere(),
-      opts.instructionsHere !== undefined ? opts.instructionsHere : Promise.resolve(this.hooks.instructions()),
-      opts.skills !== undefined ? opts.skills : this.skills(),
-      opts.skills !== undefined ? undefined : this.hooks.skillsHome(),
+      skipWs ? (this.view?.instructionsHere ?? null)
+        : (opts.instructionsHere !== undefined ? opts.instructionsHere : Promise.resolve(this.hooks.instructions())),
+      skipWs ? (this.view?.skills ?? [])
+        : (opts.skills !== undefined ? opts.skills : this.skills()),
+      skipWs ? (this.view?.skillsHome ?? "")
+        : (opts.skills !== undefined ? undefined : this.hooks.skillsHome()),
     ]);
     return {
       endpoint: String(config.get("endpoint", "")),
@@ -330,7 +335,7 @@ class SettingsScreen {
         ...(name === "instructionFiles" ? {} : { instructionsHere: view.instructionsHere }),
         ...(name === "skillsFolders" || name === "skillsOff" ? {} : { skills: view.skills }),
       };
-      const nextValues = await this.values(reuse);
+      const nextValues = await this.values({ ...reuse, skipWorkspace: this._activeTab === "memory" });
       if (!current()) return;
       delete view.rejected[field];
       Object.assign(view, nextValues, { saved: field, notice: "", noticeKind: "", noticeTab: "" });

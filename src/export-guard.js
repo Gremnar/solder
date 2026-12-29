@@ -61,7 +61,8 @@ async function exportGuard(folder, target, storage, options = {}) {
     const rel = path.relative(brainRoot, path.resolve(candidate));
     if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
     const parts = rel.split(path.sep);
-    if (parts[0].toLowerCase() === "wiki") return true;
+    const top = parts[0].toLowerCase();
+    if (top === "wiki" || top === "facts" || top === "sessions") return true;
     if (parts.length === 1 && /^aboutme.*\.md$/i.test(parts[0])) return true;
     return false;
   };

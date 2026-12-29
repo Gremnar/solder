@@ -16,9 +16,11 @@ const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { Engine } = require("../src/engine.js");
 const { systemPrompt } = require("../src/prompt.js");
-const { BrainService, RECALLED_CHANGED_ERROR } = require("../src/brain-service.js");
-const { logicalProject, createProject } = require("../src/projects.js");
+const { BrainService, RECALLED_CHANGED_ERROR, validateBrainFolderOverlap } = require("../src/brain-service.js");
+const { ProjectList, logicalProject, createProject } = require("../src/projects.js");
 const { exportGuard } = require("../src/export-guard.js");
+const { DocsIndex } = require("../src/docs.js");
+const { parseProposal } = require("../src/brain-queue.js");
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "solder-brain-int-"));
@@ -71,7 +73,8 @@ function makeServiceFixture(t, opts = {}) {
     post: () => {},
     flashBrain: (/** @type {string} */ label) => posted.push({ type: "brainFlash", label }),
     replyFor: opts.replyFor || (async () => ({ content: '{"changes": []}', calls: [] })),
-    store: { all: () => [], open: () => null },
+    store: opts.store || { all: () => [], load: () => null },
+    projects: opts.projects || new ProjectList(path.join(storage, "projects.json")),
   };
   const service = new BrainService(api, panel);
   service.grantEndpointConsent(settingsObj.endpoint);
@@ -220,34 +223,43 @@ test("Maintenance Assist auto-review, manual Start Tool billing confirmation, le
     answers: ["Run maintenance"],
     replyFor: async () => ({
       content: JSON.stringify({
-        changes: [{ action: "save", title: "Maintained Page", body: "Captured by maintenance review.", scope: "global" }],
+        changes: [{ action: "save", title: "Maintained Page", body: "Captured by maintenance review.", scope: "chat" }],
       }),
       calls: [],
     }),
   });
 
-  // Queue a review item and run automatic unbilled Assist IdleReview
+  // Queue a manual item and verify IdleReview NEVER runs manual-only items, while auto-eligible fifth_turn items run
   f.chat.messages.push({ role: "user", content: "Use UTF-8." });
-  f.service.brain().queue.queueManual({ chatId: f.chat.id, reason: "Capture decision", messages: f.chat.messages });
+  f.service.brain().queue.queueManual({ chatId: f.chat.id, reason: "Manual only", messages: f.chat.messages });
+  assert.equal(await f.service.runIdleReview(), false, "IdleReview must never run manual-only items");
+
+  f.service.brain().queue.queueFifthTurn({ chatId: f.chat.id, completedUserTurns: 5, messages: f.chat.messages });
   const committed = await f.service.runIdleReview();
   assert.equal(committed, true);
   assert.ok(f.service.brain().wiki.pages({ allScopes: true }).some((p) => p.title === "Maintained Page"));
 
-  // Manual Start with no Assist models prompts for billed Tool model confirmation
+  // Manual Start with no Assist models prompts for billed Tool model confirmation (processes the queued manual item)
   f.panel.models = [{ id: "model-tool", name: "Tool" }];
-  f.chat.messages.push({ role: "user", content: "Use LF." });
-  f.service.brain().queue.queueManual({ chatId: f.chat.id, reason: "Second review", messages: f.chat.messages });
   const manualRes = await f.service.startManualMaintenance();
   assert.equal(manualRes.processed, 1);
   assert.ok(f.warnings.some((w) => w.includes("model-tool")));
 
-  // Logical project UUID persisted lazily in .solder/project.json with zero realpathSync checks
+  // Logical project UUID: ProjectList stores UUIDs in local projects.json (zero workspace I/O);
+  // logicalProject is read-only by default and preserves generated UUID when data.id is empty.
   const projDir = path.join(f.dir, "my-proj");
   fs.mkdirSync(projDir, { recursive: true });
   createProject(projDir, "My Proj");
-  const lp1 = logicalProject(projDir);
-  const lp2 = logicalProject(projDir);
-  assert.ok(lp1 && lp2 && lp1.id === lp2.id && lp1.title === "My Proj");
+  const projJsonPath = path.join(projDir, ".solder", "project.json");
+  const rawProj = JSON.parse(fs.readFileSync(projJsonPath, "utf8"));
+  rawProj.id = "";
+  fs.writeFileSync(projJsonPath, JSON.stringify(rawProj, null, 2), "utf8");
+  const mtimeBefore = fs.statSync(projJsonPath).mtimeMs;
+  const lpRo = logicalProject(projDir);
+  assert.ok(lpRo && lpRo.id);
+  assert.equal(fs.statSync(projJsonPath).mtimeMs, mtimeBefore, "logicalProject never writes on inspection");
+  const lpWr = logicalProject(projDir, { write: true });
+  assert.ok(lpWr && lpWr.id && JSON.parse(fs.readFileSync(projJsonPath, "utf8")).id === lpWr.id, "empty id never overwrites generated UUID");
 
   // Legacy knowledge.sqlite banner import leaves knowledge.sqlite untouched
   const legacyDb = path.join(f.storage, "knowledge.sqlite");
@@ -268,11 +280,218 @@ test("Maintenance Assist auto-review, manual Start Tool billing confirmation, le
   assert.equal(f.posted.at(-1).imported, 1);
   assert.equal(fs.existsSync(legacyDb), true);
 
-  // exportGuard protects brainFolder wiki/ and top-level aboutme*.md if user points brainFolder inside a project
+  // exportGuard protects brainFolder wiki/, facts/, sessions/, and top-level aboutme*.md
   const insideBrain = path.join(projDir, "my-brain");
   fs.mkdirSync(path.join(insideBrain, "wiki"), { recursive: true });
+  fs.mkdirSync(path.join(insideBrain, "facts"), { recursive: true });
+  fs.mkdirSync(path.join(insideBrain, "sessions"), { recursive: true });
   fs.writeFileSync(path.join(insideBrain, "aboutme.md"), "Private standing notes.\n");
+  fs.writeFileSync(path.join(insideBrain, "facts", "old.md"), "# Old\nLegacy fact.\n");
   const guard = await exportGuard(projDir, path.join(f.dir, "out.zip"), f.storage, { brain: insideBrain });
   assert.equal(await guard.exclude(path.join(insideBrain, "wiki")), true);
+  assert.equal(await guard.exclude(path.join(insideBrain, "facts")), true);
+  assert.equal(await guard.exclude(path.join(insideBrain, "sessions")), true);
   await assert.rejects(() => guard.read(path.join(insideBrain, "aboutme.md"), 1024));
+});
+
+test("Review P1/P2 regressions: readOnlyTurn, zero persisted excerpts, snapshot guard, mixed batch, image+multi-step replay, scope lock, embed, DocsIndex, pagination", async (t) => {
+  const f = makeServiceFixture(t);
+  const b = f.service.brain();
+  const seeded = b.wiki.save({
+    title: "Secret Checksum",
+    summary: "Port checksum note",
+    body: "MARKER_NO_PERSIST checksum runs on port 9443.",
+    scope: "global",
+  });
+  const foreignPage = b.wiki.save({
+    title: "Other Project Page",
+    body: "Belongs to another project.",
+    scope: "project",
+    owner: "other-project-uuid",
+  });
+  const adapter = f.service.engineAdapter();
+
+  // 1. /plan & /review (readOnlyTurn) narrow brain_page and block save/archive/queue_brain_maintenance
+  const roTurnDefs = adapter.toolDefinitions(f.chat, { readOnlyTurn: true });
+  assert.deepEqual(roTurnDefs.map((d) => d.function.name), ["brain_page", "recall_history"]);
+  assert.deepEqual(roTurnDefs[0].function.parameters.properties.action.enum, ["index", "search", "read"]);
+
+  // 2. Foreign-scope model mutations refused inside write lock
+  await assert.rejects(
+    () => b.dispatchTool("brain_page", { action: "archive", id: foreignPage.id, revision: foreignPage.revision }, { chatId: f.chat.id, projectId: "my-project-uuid" }),
+    /Page not found/
+  );
+  await assert.rejects(
+    () => b.dispatchTool("brain_page", { action: "save", id: foreignPage.id, revision: foreignPage.revision, title: "Hijack", body: "No." }, { chatId: f.chat.id, projectId: "my-project-uuid" }),
+    /Page not found/
+  );
+  assert.ok(b.wiki.read(foreignPage.id, { allScopes: true }), "foreign project page stays untouched");
+
+  // 3. Mixed batch (read_file + brain_page(index) + recall_history + queue_brain_maintenance),
+  //    multi-step Tool replay keeping <brain_evidence> across step 2, zero persisted excerpts, and readOnlyTurn blocking save
+  const reqs = /** @type {any[]} */ ([]);
+  const workspaceCalls = /** @type {string[]} */ ([]);
+  let step = 0;
+  const host = {
+    brain: adapter,
+    systemPrompt: async (/** @type {any} */ ch) => systemPrompt({ workspace: "C:\\work", brainIntro: adapter.active(ch).brainIntro }),
+    needsApproval: () => null,
+    runTool: async (/** @type {string} */ name) => { workspaceCalls.push(name); return { output: "file contents", summary: "Read file" }; },
+    save: async () => {},
+  };
+  const engine = new Engine({
+    host,
+    settings: () => f.panel.settings(),
+    client: {
+      reply: async (/** @type {any} */ req) => {
+        req.beforeSend?.();
+        req.beforeAttempt?.();
+        reqs.push(req);
+        step++;
+        if (step === 1) {
+          return {
+            content: "",
+            calls: [
+              { id: "r1", name: "read_file", arguments: JSON.stringify({ path: "a.js" }) },
+              { id: "b1", name: "brain_page", arguments: JSON.stringify({ action: "index" }) },
+              { id: "h1", name: "recall_history", arguments: JSON.stringify({ query: "port" }) },
+              { id: "q1", name: "queue_brain_maintenance", arguments: JSON.stringify({ reason: "Check later" }) },
+            ],
+            finishReason: "tool_calls",
+          };
+        }
+        return { content: "All done.", calls: [], finishReason: "stop" };
+      },
+    },
+    onEvent: () => {},
+  });
+  await engine.ask(f.chat, "Check port 9443 checksum");
+  assert.equal(reqs.length, 2, "mixed batch completes follow-up without 'args is not defined'");
+  assert.deepEqual(workspaceCalls, ["read_file"], "Brain tools never dispatched to workspace look-ahead");
+  assert.ok(reqs[0].messages[1].content.includes("MARKER_NO_PERSIST"), "step 1 receives <brain_evidence>");
+  assert.ok(reqs[1].messages[1].content.includes("MARKER_NO_PERSIST"), "step 2 preserves <brain_evidence> across multi-step turn");
+  assert.ok(!JSON.stringify(f.chat.messages).includes("MARKER_NO_PERSIST"), "literal excerpt never persisted in chat JSON");
+  assert.ok(!JSON.stringify(Engine.fork(f.chat)).includes("MARKER_NO_PERSIST"), "literal excerpt never copied into forks");
+  const enriched = f.service.enrichRecallReceipt(f.chat.id, 0, f.chat.messages[0].meta.brainRecall);
+  assert.ok(enriched.pages[0].excerpt.includes("MARKER_NO_PERSIST"), "transient UI enrichment supplies chip excerpt");
+
+  // 4. Prepared request immutable snapshot catches reset/archive AFTER assembly BEFORE beforeSend
+  const snapChat = { ...Engine.newChat(), titleSource: "user" };
+  await adapter.recall(snapChat, 0, "port 9443 checksum");
+  const assembled = adapter.applyToolReplay(snapChat, [{ role: "system", content: "s" }, { role: "user", content: "port 9443" }], 1);
+  f.service.reset();
+  assert.throws(() => adapter.revalidate(snapChat, assembled.snapshot), (err) => err.message === RECALLED_CHANGED_ERROR);
+
+  // 5. Multipart image user message preserves image_url parts (never coerced to [object Object])
+  const imgChat = { ...Engine.newChat(), titleSource: "user" };
+  await adapter.recall(imgChat, 0, "port 9443 checksum");
+  const cleanMulti = [
+    { role: "system", content: "sys" },
+    { role: "user", content: [{ type: "text", text: "Look at port 9443" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] },
+  ];
+  const multiOut = adapter.applyToolReplay(imgChat, cleanMulti, 1);
+  assert.ok(Array.isArray(multiOut.messages[1].content), "multipart array preserved");
+  assert.equal(multiOut.messages[1].content[1].type, "image_url");
+  assert.ok(multiOut.messages[1].content[0].text.includes("<brain_evidence>"));
+  assert.ok(!cleanMulti[1].content[0].text.includes("<brain_evidence>"), "original array not mutated");
+
+  // 6. Assist held seeding & 502 cold carry-over re-delivers full evidence
+  const aChat = { ...Engine.newChat(), model: "model-assist", titleSource: "user" };
+  const aSent = /** @type {any[]} */ ([]);
+  let aCall = 0;
+  const aEngine = new Engine({
+    host: { ...host, assistContext: async () => ({ workspace: "C:\\work", readOnly: false }) },
+    settings: () => f.panel.settings(),
+    client: {
+      reply: async (/** @type {any} */ req) => {
+        req.beforeSend?.();
+        aSent.push({ stateful: !!req.session, content: req.messages[0].content });
+        aCall++;
+        if (aCall === 3) {
+          const e = /** @type {any} */ (new Error("502"));
+          e.status = 502;
+          throw e;
+        }
+        return { content: "OK.", calls: [], finishReason: "stop", session: { fields: { session: "s1" } } };
+      },
+    },
+    onEvent: () => {},
+  });
+  await aEngine.ask(aChat, "What runs on port 9443?");
+  await aEngine.ask(aChat, "What runs on port 9443?");
+  await aEngine.ask(aChat, "What runs on port 9443?");
+  assert.equal(aSent[0].content.includes("MARKER_NO_PERSIST"), true, "fresh Assist delivers evidence");
+  assert.equal(aSent[1].content.includes("MARKER_NO_PERSIST"), false, "stateful Assist suppresses already-held passage");
+  assert.equal(aSent[2].content.includes("MARKER_NO_PERSIST"), false, "502 failed stateful attempt filtered held passage");
+  assert.equal(aSent[3].content.includes("MARKER_NO_PERSIST"), true, "502 cold carry-over re-delivers full evidence");
+
+  // 7. Maintenance endpoint change during confirmation & late commit after Read-Only/reset refused; reservation released on duplicate-title failure
+  const mChat = { ...Engine.newChat(), titleSource: "user" };
+  mChat.messages.push({ role: "user", content: "Save decision." });
+  const mFix = makeServiceFixture(t, {
+    answers: ["Run maintenance"],
+    replyFor: async () => {
+      // Simulate Read-Only activation + reset while model was responding
+      mFix.settingsObj.readOnly = true;
+      mFix.service.reset();
+      return { content: JSON.stringify({ changes: [{ action: "save", title: "Late Commit", body: "Must not write.", scope: "chat" }] }), calls: [] };
+    },
+  });
+  mFix.panel.chat = mChat;
+  mFix.panel.models = [{ id: "model-tool", name: "Tool" }];
+  mFix.service.brain().queue.queueManual({ chatId: mChat.id, scope: "chat", reason: "Late commit test", messages: mChat.messages });
+  const lateRes = await mFix.service.startManualMaintenance();
+  assert.equal(lateRes.committed, 0, "late response after reset/Read-Only refuses commit");
+  assert.ok(!mFix.service.brain().wiki.pages({ allScopes: true }).some((p) => p.title === "Late Commit"));
+
+  // Duplicate-title rejection releases review_commit reservation so a corrected retry commits cleanly,
+  // and project-scoped review proposing chat scope is rejected.
+  const dupChat = { ...Engine.newChat(), titleSource: "user" };
+  dupChat.messages.push({ role: "user", content: "Save unique note." });
+  let dupAttempt = 0;
+  const dupFix = makeServiceFixture(t, {
+    replyFor: async () => {
+      dupAttempt++;
+      if (dupAttempt === 1) {
+        return { content: JSON.stringify({ changes: [{ action: "save", title: "Existing Note", body: "Collision.", scope: "chat" }] }), calls: [] };
+      }
+      return { content: JSON.stringify({ changes: [{ action: "save", title: "Unique Note", body: "Recovered after retry.", scope: "chat" }] }), calls: [] };
+    },
+  });
+  dupFix.panel.chat = dupChat;
+  dupFix.service.brain().wiki.save({ title: "Existing Note", body: "Original.", scope: "chat", owner: dupChat.id, chatId: dupChat.id });
+  dupFix.service.brain().queue.queueFifthTurn({ chatId: dupChat.id, completedUserTurns: 5, messages: dupChat.messages });
+  assert.equal(await dupFix.service.runIdleReview(), false, "duplicate-title failure does not commit");
+  assert.equal(await dupFix.service.runIdleReview(), true, "released reservation allows corrected retry to commit");
+  assert.ok(dupFix.service.brain().wiki.pages({ allScopes: true }).some((p) => p.title === "Unique Note"));
+
+  // 8. client.embed receives single options object; store.load loads inactive chats; unknown proposal fields rejected
+  let embedArg = null;
+  f.settingsObj.embeddingModel = "embed-a";
+  f.panel.client = () => ({ embed: async (/** @type {any} */ arg) => { embedArg = arg; return { vectors: [[1, 0]], tokens: 5 }; } });
+  await f.service._embedTexts(["hello world"]);
+  assert.deepEqual(embedArg?.input, ["hello world"]);
+  assert.equal(embedArg?.model, "embed-a");
+  assert.equal(parseProposal(JSON.stringify({ changes: [{ action: "save", title: "T", body: "B", extraField: 1 }] })).ok, false);
+
+  // 9. Storage overlap rejected BEFORE writing state/consent; brain_page(read) paginates large sources under 12 KB
+  assert.throws(() => validateBrainFolderOverlap(path.dirname(f.storage), f.storage), /local storage/);
+  assert.throws(() => validateBrainFolderOverlap(path.join(f.storage, "sub"), f.storage), /local storage/);
+  const manySources = Array.from({ length: 20 }, (_, i) => ({ title: `source-${i}-${"x".repeat(2500)}` }));
+  const bigSrcPage = b.wiki.save({ title: "Big Sources", body: "Body.", scope: "global", sources: manySources });
+  const readOut = await b.dispatchTool("brain_page", { action: "read", id: bigSrcPage.id }, { chatId: f.chat.id });
+  assert.ok(JSON.stringify(readOut).length < 20_000, "brain_page(read) paginates oversized sources well under output caps");
+  assert.ok(readOut.next_source_start !== null && readOut.next_source_start > 0);
+
+  // 10. DocsIndex skips folders containing .alloy-wiki (archived Brain pages and log.md never leak into DocsIndex.search)
+  const archivedPage = b.wiki.save({ title: "Archived Secret", body: "UNIQUE_ARCHIVED_BRAIN_TOKEN_991", scope: "global" });
+  b.wiki.archive(archivedPage.id, archivedPage.revision);
+  const docsIdx = new DocsIndex(path.join(f.dir, "docs.sqlite"));
+  try {
+    await docsIdx.refresh([f.brainFolder]);
+    const docHits = await docsIdx.search("UNIQUE_ARCHIVED_BRAIN_TOKEN_991");
+    assert.equal((docHits?.hits || docHits || []).length, 0, "DocsIndex never indexes .alloy-wiki directories");
+  } finally {
+    docsIdx.close();
+  }
 });

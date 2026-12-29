@@ -438,7 +438,11 @@ class ProjectList {
       const seen = new Set();
       this.items = (Array.isArray(data?.projects) ? data.projects : [])
         .filter((/** @type {any} */ item) => item && typeof item.path === "string" && item.path.trim() && path.isAbsolute(item.path))
-        .map((/** @type {any} */ item) => ({ path: path.resolve(item.path), added: Number(item.added) || 0 }))
+        .map((/** @type {any} */ item) => ({
+          path: path.resolve(item.path),
+          added: Number(item.added) || 0,
+          ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {}),
+        }))
         .filter((/** @type {any} */ item) => !seen.has(projectKey(item.path)) && seen.add(projectKey(item.path)));
       this.text = text;
     } catch { /* not a list: as this window has it */ }
@@ -537,10 +541,28 @@ class ProjectList {
       this._sync(true);
       const key = projectKey(folder);
       if (!folder || this.items.some((item) => projectKey(item.path) === key)) return false;
-      const next = [...this.items, { path: path.resolve(folder), added: Date.now() }];
+      const next = [...this.items, { path: path.resolve(folder), added: Date.now(), id: crypto.randomUUID() }];
       this._saveItems(next);
       return true;
     });
+  }
+
+  /**
+   * Read-only logical identity for a project folder strictly from local `projects.json` metadata.
+   * Performs ZERO workspace filesystem I/O and NEVER writes on inspection.
+   * @param {string} folder @returns {{id: string, title: string} | null}
+   */
+  identity(folder) {
+    if (typeof folder !== "string" || !folder.trim()) return null;
+    this._sync();
+    const full = path.resolve(folder);
+    const key = projectKey(full);
+    const entry = /** @type {any} */ (this.items.find((item) => projectKey(item.path) === key));
+    const title = path.basename(full) || "Project";
+    if (entry && typeof entry.id === "string" && entry.id.trim()) {
+      return { id: entry.id.trim(), title };
+    }
+    return { id: deterministicProjectId(full), title };
   }
 
   /** Off the list (the folder and its files are left as they are). @param {string} folder */
@@ -623,12 +645,17 @@ function switchesFrom(value) {
   return out;
 }
 
+/** Deterministic logical ID fallback for a project path (zero workspace filesystem I/O). @param {string} folder */
+function deterministicProjectId(folder) {
+  return crypto.createHash("sha256").update("project:" + projectKey(folder)).digest("hex").slice(0, 32);
+}
+
 /**
- * Stable logical project UUID stored inside `.solder/project.json` (lazily added if absent).
- * Pure JSON metadata read/write — zero `realpathSync` or mapped-drive/SMB checks.
- * @param {string} folder @returns {{id: string, title: string} | null}
+ * Stable logical project UUID from `.solder/project.json` (read-only by default; never writes on inspection).
+ * Pure JSON metadata — zero `realpathSync` or mapped-drive/SMB checks.
+ * @param {string} folder @param {{write?: boolean}} [opts] @returns {{id: string, title: string} | null}
  */
-function logicalProject(folder) {
+function logicalProject(folder, opts = {}) {
   if (typeof folder !== "string" || !folder.trim()) return null;
   const full = path.resolve(folder);
   const file = path.join(full, DIR, FILE);
@@ -642,9 +669,12 @@ function logicalProject(folder) {
   if (typeof data.id === "string" && data.id.trim()) {
     return { id: data.id.trim(), title };
   }
+  if (!opts.write) {
+    return { id: deterministicProjectId(full), title };
+  }
   const id = crypto.randomUUID();
   try {
-    const next = { id, ...data };
+    const next = { ...data, id };
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
     try { fs.renameSync(tmp, file); } catch (err) {
@@ -652,11 +682,10 @@ function logicalProject(folder) {
       throw err;
     }
   } catch {
-    // Read-only project folder: fall back to deterministic logical ID without touching disk
-    return { id: crypto.createHash("sha256").update(projectKey(full)).digest("hex").slice(0, 32), title };
+    return { id: deterministicProjectId(full), title };
   }
   return { id, title };
 }
 
 module.exports = { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel: readName, projectLabelAsync: readNameAsync, readProject, createProject, renameProject, nearestProject, isProject, nameProblem, projectKey, skillsFolder,
-  projectPrompt, projectPromptAsync, ownSkillsFolder, logicalProject, DIR, MAX_NAME_CHARS };
+  projectPrompt, projectPromptAsync, ownSkillsFolder, logicalProject, deterministicProjectId, DIR, MAX_NAME_CHARS };

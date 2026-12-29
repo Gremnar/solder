@@ -338,7 +338,7 @@ class Engine {
       this.emit({ type: "message", chat: chat.id });
       await this._save(chat);
       if (this.host.brain && !this.settings().isSubagent && !extra.visualFrame) {
-        const recalled = await this.host.brain.recall(chat, turnIdx, extra.typed ?? text, signal);
+        const recalled = await this.host.brain.recall(chat, turnIdx, extra.typed ?? text, { readOnlyTurn: !!extra.readOnlyTurn });
         if (recalled?.receipt) {
           meta.brainRecall = recalled.receipt;
           await this._save(chat);
@@ -704,7 +704,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           liveSystem = await this.host.systemPrompt(chat, step);
           if (signal.aborted) throw new Cancelled();
         }
-        const brainMode = !settings.isSubagent ? (this.host.brain?.active(chat)?.mode || "off") : "off";
+        const readOnlyTurn = this._turnReadOnly(chat);
+        const brainMode = !settings.isSubagent ? (this.host.brain?.active(chat, { readOnlyTurn })?.mode || "off") : "off";
         const effectiveSettings = { ...settings, brainMode };
         const prefix = this._resolvePrefix(chat, liveSystem ?? "", effectiveSettings);
         if (prefix.changed) { await this._save(chat); step = { signal }; }
@@ -725,14 +726,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           : outbound(chat, system, imgFn, { ...cacheOpts, prior });
         const made = breakdown(chat, system, tools, { ...cacheOpts, imageUrl: imgFn }); // what goes out
         for (const text of prior.values()) made.kept += 2 + text.length;
+        /** @type {any} */
+        let brainSnapshot = null;
         if (this.host.brain && !settings.isSubagent) {
           let lastUserIdx = -1;
           for (let i = messages.length - 1; i >= 0; i--) {
             if (messages[i].role === "user") { lastUserIdx = i; break; }
           }
           if (lastUserIdx >= 0) {
-            const replayed = this.host.brain.applyToolReplay(chat, messages, lastUserIdx);
+            const replayed = this.host.brain.applyToolReplay(chat, messages, lastUserIdx, { readOnlyTurn });
             messages = replayed.messages;
+            brainSnapshot = replayed.snapshot || null;
             made.kept += replayed.bytesUsed || 0;
           }
         }
@@ -746,7 +750,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         }
         this.emit({ type: "thinking", chat: chat.id });
         reply = await this._patient(chat, { model, messages, tools,
-          effort: this._turnEffort(chat, settings), signal });
+          effort: this._turnEffort(chat, settings), signal, brainSnapshot });
         // The server's count over our estimate, so compaction triggers on real tokens (code runs about 30% over).
         const sentEstimate = estimateMessages(messages) + estimate(JSON.stringify(tools));
         if (reply.usage?.prompt_tokens > 0 && sentEstimate > 0) {
@@ -811,7 +815,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         await this._save(chat);
         if (!owned) this._workedSaved = true;
         this.emit({ type: "message", chat: chat.id });
-        if (!atLimit && !settings.isSubagent) this.host.brain?.onTurnComplete?.(chat, { compacted: didCompact });
+        if (!atLimit && !settings.isSubagent) this.host.brain?.onTurnComplete?.(chat, { compacted: didCompact, readOnlyTurn: this._turnReadOnly(chat) });
         this.emit({ type: "done", chat: chat.id, ...(atLimit ? { limit: maxRounds } : {}) });
         this._title(chat);
         return;
@@ -879,24 +883,29 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const context = (await this.host.assistContext?.(chat, signal)) || { workspace: "" };
     if (signal.aborted) throw new Cancelled();
     const block = String(settings.assistSessionBlock || "").trim();
-    const brainActive = !settings.isSubagent ? this.host.brain?.active(chat) : null;
+    const readOnlyTurn = this._turnReadOnly(chat);
+    const brainActive = !settings.isSubagent ? this.host.brain?.active(chat, { readOnlyTurn }) : null;
     const assistCtx = brainActive?.enabled
-      ? { ...context, brainTools: true, brainIntro: brainActive.brainIntro, pcNote: brainActive.pcNote }
+      ? { ...context, readOnly: context.readOnly || readOnlyTurn, brainTools: true, brainIntro: brainActive.brainIntro, pcNote: brainActive.pcNote }
       : context;
     let plan = sessionPlan(chat, model, settings, assistCtx, resultText);
-    const brainSuffix = brainActive?.enabled ? (this.host.brain.assistEvidence(chat, plan.kind === "stateful") || "") : "";
-    const wireMessages = (/** @type {any} */ p) => brainSuffix
-      ? [{ ...p.messages[0], content: String(p.messages[0].content || "") + brainSuffix }]
-      : p.messages;
     // An idle (>12h) or small (<15k tok) Assist session that answers 502 is carried over immediately without a 6-12s retry.
     const fastFail = (/** @type {any} */ p) => p.kind === "stateful"
       && (Date.now() - (chat.assist?.usedAt || 0) >= 12 * 3600_000 || estimateMessages(chat.messages) < 15_000);
     // Whether this request has been handed to the connection: a Stop before that leaves the session as it was.
     let dispatched = false;
+    /** @type {{suffix: string, rows: any[], snapshot: any}} */
+    let lastPrepared = { suffix: "", rows: [], snapshot: null };
     const send = (/** @type {any} */ p) => {
       dispatched = false;
-      return this._patient(chat, { model, messages: wireMessages(p), assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p),
-        noUncertainRetry: p.kind === "stateful", signal, onDispatch: () => { dispatched = true; } });
+      lastPrepared = brainActive?.enabled && this.host.brain?.prepareAssistEvidence
+        ? this.host.brain.prepareAssistEvidence(chat, p.kind === "stateful", { readOnlyTurn })
+        : { suffix: brainActive?.enabled ? (this.host.brain?.assistEvidence?.(chat, p.kind === "stateful") || "") : "", rows: [], snapshot: null };
+      const outMessages = lastPrepared.suffix
+        ? [{ ...p.messages[0], content: String(p.messages[0].content || "") + lastPrepared.suffix }]
+        : p.messages;
+      return this._patient(chat, { model, messages: outMessages, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p),
+        noUncertainRetry: p.kind === "stateful", signal, brainSnapshot: lastPrepared.snapshot, onDispatch: () => { dispatched = true; } });
     };
     this.emit({ type: "thinking", chat: chat.id, assistKind: plan.kind });
     /** @type {any} */
@@ -929,12 +938,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       plan = sessionPlan(chat, model, settings, assistCtx, resultText);
       try { reply = await send(plan); } catch (again) { cut(again); throw again; }
     }
+    // Seed Assist held passages ONLY after delivery succeeds (so 502 cold carry-over receives full evidence).
+    this.host.brain?.commitAssistEvidence?.(chat, lastPrepared.rows, lastPrepared.snapshot);
     // What actually went out (without ephemeral <brain_evidence>), kept beside what's shown.
     if (plan.single && (plan.kind === "fresh" || plan.messages[0].content !== (plan.single.meta?.sent ?? plan.single.content))) {
       plan.single.meta = { ...plan.single.meta, sent: plan.messages[0].content };
     }
     const u = /** @type {any} */ (chat.usage);
-    const sent = plan.messages.reduce((sum, m) => sum + estimate(m.content), Math.ceil(brainSuffix.length / CHARS_PER_TOKEN));
+    const sent = plan.messages.reduce((sum, m) => sum + estimate(m.content), Math.ceil(lastPrepared.suffix.length / CHARS_PER_TOKEN));
     const held = plan.kind === "stateful" ? (Number.isFinite(u.assistContext) ? u.assistContext : estimateMessages(chat.messages)) : 0;
     const prompt = Math.max(reply.usage?.prompt_tokens || 0, held + sent);
     const completion = Math.max(reply.usage?.completion_tokens || 0, estimate(reply.content));
@@ -1138,14 +1149,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const name = calls[at].function.name;
       const parsed = parsedAll[at];
       if (!within[at] || parsed.problem) return false;
-      if (name === "brain_page") {
-    const act = String(args.action || "");
-    const detail = args.title || args.query || args.id || "";
-    return `brain_page ${act}${detail ? " · " + String(detail).slice(0, 60) : ""}`.trim();
-  }
-  if (name === "recall_history") return `recall_history ${String(args.query || "").slice(0, 60)}`.trim();
-  if (name === "queue_brain_maintenance") return "queue_brain_maintenance";
-  if (name === "delegate") {
+      if (BRAIN_TOOL_NAMES.has(name)) return false;
+      if (name === "delegate") {
         if (this.steers.length || !offeredWorkers || !this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && automatic.decision.get(at) !== "run")) return false;
         if (delegateMode(parsed.args) === "edit") return offeredWrites && !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
         return true;
@@ -1274,7 +1279,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             }
           }
         } else if (BRAIN_TOOL_NAMES.has(name)) {
-          const brainActive = !this.settings().isSubagent ? this.host.brain?.active(chat) : null;
+          const readOnlyTurn = this._turnReadOnly(chat);
+          const brainActive = !this.settings().isSubagent ? this.host.brain?.active(chat, { readOnlyTurn }) : null;
           if (!brainActive?.enabled) {
             result = { output: "Brain is not enabled in this chat.", summary: "Not run: " + label, failed: true };
           } else if (this.steers.length) {
@@ -1282,14 +1288,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             result = { output: skip, summary: "Not run: " + label, failed: true };
           } else if (parsed.problem) {
             result = { output: parsed.problem, summary: "Not run: " + label, failed: true };
-          } else if (!isReadOnlyCall(name, parsed.args) && (brainActive.readOnly || this._readOnlyNow(name, parsed.args))) {
+          } else if (!isReadOnlyCall(name, parsed.args) && this._readOnlyNow(name, parsed.args)) {
             result = { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
-          } else if (!isReadOnlyCall(name, parsed.args) && this._turnReadOnlyNow(name, chat, parsed.args)) {
+          } else if (!isReadOnlyCall(name, parsed.args) && (readOnlyTurn || this._turnReadOnlyNow(name, chat, parsed.args))) {
             result = { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
           } else {
             const began = Date.now();
             this.emit({ type: "running", chat: chat.id, id: call.id, label, since: began });
-            result = await this.host.brain.runTool(chat, name, parsed.args, signal);
+            result = await this.host.brain.runTool(chat, name, parsed.args, signal, { readOnlyTurn });
             this.emit({ type: "ran", chat: chat.id, id: call.id, name, ms: Date.now() - began, failed: !!result.failed, chars: result.output.length });
           }
         } else if (name === "delegate" && this.steers.length) {
@@ -1590,9 +1596,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     return allowsDelegation(chat, this.settings());
   }
 
-  /** Whether this tool call changes files and read-only mode is on, as the settings are this moment. @param {string} name @param {any} [args] */
+  /** Whether this tool call changes files or Brain pages and read-only mode is on, as the settings are this moment. @param {string} name @param {any} [args] */
   _readOnlyNow(name, args) {
-    return Object.hasOwn(TOOLS, name) && !isReadOnlyCall(name, args) && !!this.settings().readOnly;
+    return (Object.hasOwn(TOOLS, name) || BRAIN_TOOL_NAMES.has(name)) && !isReadOnlyCall(name, args) && !!this.settings().readOnly;
   }
 
   /** Whether the current task (/plan or /review) is turn-scoped read-only (persists across Resume). @param {Chat} chat */
@@ -1600,9 +1606,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     return !!chat.messages[taskStart(chat)]?.meta?.readOnlyTurn;
   }
 
-  /** Whether this tool call changes files during a turn-scoped read-only workflow. @param {string} name @param {Chat} chat @param {any} [args] */
+  /** Whether this tool call changes files or Brain pages during a turn-scoped read-only workflow. @param {string} name @param {Chat} chat @param {any} [args] */
   _turnReadOnlyNow(name, chat, args) {
-    return Object.hasOwn(TOOLS, name) && !isReadOnlyCall(name, args) && this._turnReadOnly(chat);
+    return (Object.hasOwn(TOOLS, name) || BRAIN_TOOL_NAMES.has(name)) && !isReadOnlyCall(name, args) && this._turnReadOnly(chat);
   }
 
   /** Effective reasoning effort for this turn: respects org lock and never downgrades a higher chat effort. @param {Chat} chat @param {any} settings */
@@ -1812,10 +1818,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // An image-bearing request may already have been billed when the connection fails.
     if (request.messages.some((/** @type {any} */ m) => Array.isArray(m.content)
         && m.content.some((/** @type {any} */ p) => p.type === "image_url"))) request = { ...request, noUncertainRetry: true };
+    const { brainSnapshot = null, ...baseRequest } = request;
+    request = baseRequest;
     const prevBeforeSend = request.beforeSend;
     const prevBeforeAttempt = request.beforeAttempt;
     const revalidateBrain = !side && !this.settings().isSubagent && this.host.brain?.revalidate
-      ? () => this.host.brain.revalidate(chat)
+      ? () => this.host.brain.revalidate(chat, brainSnapshot)
       : null;
     if (revalidateBrain) {
       request = {

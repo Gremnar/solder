@@ -201,6 +201,15 @@ function parseProposal(rawText, opts = {}) {
     return { ok: false, error: `Invalid edit action: ${action}`, changes: [] };
   }
 
+  const allowedKeys = action === "archive"
+    ? new Set(["action", "id", "revision"])
+    : new Set(["action", "title", "body", "summary", "category", "id", "revision", "scope"]);
+  for (const key of Object.keys(edit)) {
+    if (!allowedKeys.has(key)) {
+      return { ok: false, error: `Unknown edit field: ${key}`, changes: [] };
+    }
+  }
+
   const allowedScopes = opts.allowedScopes || SCOPES;
   if (action === "archive") {
     if (typeof edit.id !== "string" || !edit.id.trim() || typeof edit.revision !== "string" || !edit.revision.trim()) {
@@ -219,7 +228,7 @@ function parseProposal(rawText, opts = {}) {
   const body = typeof edit.body === "string" ? edit.body.replace(/\r\n?/g, "\n").trim() : "";
   if (!title) return { ok: false, error: "Save edit requires a non-empty title.", changes: [] };
   if (!body) return { ok: false, error: "Save edit requires a non-empty body.", changes: [] };
-  if (body.length > MAX_BODY) return { ok: false, error: `Save body exceeds ${MAX_BODY} characters.`, changes: [] };
+  if (Array.from(body).length > MAX_BODY) return { ok: false, error: `Save body exceeds ${MAX_BODY} characters.`, changes: [] };
 
   const scope = edit.scope ? String(edit.scope) : "";
   if (scope && !allowedScopes.has(scope)) {
@@ -664,6 +673,14 @@ class BrainQueue {
     });
   }
 
+  /** Delete an uncommitted `review_commit` reservation (e.g. if `wiki.save()` throws) so retries are not stranded.
+   * @param {string} reviewId */
+  releaseCommit(reviewId) {
+    this._withDB((db) => {
+      db.prepare("DELETE FROM review_commit WHERE review_id = ? AND committed_revision = ''").run(reviewId);
+    });
+  }
+
   /** Mark a reserved commit complete and transition the review item to `done`.
    * @param {string} reviewId @param {string} committedRevision */
   finalizeCommit(reviewId, committedRevision) {
@@ -728,7 +745,8 @@ class BrainQueue {
   }
 
   /**
-   * Claim the next pending review for automatic unbilled Assist execution (`attempts < 2`).
+   * Claim the next pending auto-eligible review for automatic unbilled Assist execution (`attempts < 2`).
+   * Never claims `kind = 'manual'` items (those require explicit user Start).
    * Requires exact match to stored `review_assist` grant.
    * @param {{grantId: string, model: string, endpointHash: string}} grant
    */
@@ -742,7 +760,7 @@ class BrainQueue {
           return null;
         }
         const item = db.prepare(
-          "SELECT * FROM review WHERE status = 'pending' AND attempts < ? ORDER BY created_at ASC LIMIT 1"
+          "SELECT * FROM review WHERE status = 'pending' AND kind != 'manual' AND attempts < ? ORDER BY created_at ASC LIMIT 1"
         ).get(MAX_ASSIST_ATTEMPTS);
         if (!item) {
           db.exec("COMMIT");
@@ -767,25 +785,35 @@ class BrainQueue {
   }
 
   /**
-   * Issue a single-use approval token bound to up to 8 pending review IDs for manual billed Tool maintenance.
-   * @param {string[]} itemIds
+   * Issue a single-use approval token bound to up to 8 pending review IDs plus endpoint, model, and generation.
+   * @param {string[]} itemIds @param {{endpoint?: string, model?: string, generation?: number}} [binding]
    */
-  createApprovalToken(itemIds) {
+  createApprovalToken(itemIds, binding = {}) {
     const unique = [...new Set(itemIds.map(String).filter(Boolean))].slice(0, MAX_MANUAL_BATCH);
     if (!unique.length) throw new Error("At least one review item is required for batch approval.");
     const token = crypto.randomBytes(16).toString("hex");
-    this._approvalTokens.set(token, { ids: unique, createdAt: Date.now() });
+    this._approvalTokens.set(token, {
+      ids: unique,
+      endpoint: String(binding.endpoint || ""),
+      model: String(binding.model || ""),
+      generation: Number(binding.generation || 0),
+      createdAt: Date.now(),
+    });
     return { token, ids: unique };
   }
 
   /**
-   * Consume a single-use manual batch approval token; returns true only if token exists and matches exact `itemIds`.
-   * @param {string} token @param {string[]} itemIds
+   * Consume a single-use manual batch approval token; returns true only if token exists and matches exact
+   * `itemIds`, `endpoint`, `model`, and `generation`.
+   * @param {string} token @param {string[]} itemIds @param {{endpoint?: string, model?: string, generation?: number}} [binding]
    */
-  consumeApprovalToken(token, itemIds) {
+  consumeApprovalToken(token, itemIds, binding = {}) {
     const entry = this._approvalTokens.get(token);
     this._approvalTokens.delete(token);
     if (!entry) return false;
+    if (entry.endpoint !== String(binding.endpoint || "")) return false;
+    if (entry.model !== String(binding.model || "")) return false;
+    if (entry.generation !== Number(binding.generation || 0)) return false;
     const requested = [...new Set(itemIds.map(String).filter(Boolean))];
     if (requested.length !== entry.ids.length) return false;
     return entry.ids.every((id, idx) => id === requested[idx]);

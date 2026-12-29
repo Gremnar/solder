@@ -172,10 +172,10 @@ test("a project's skill switches are in its own file, so they travel: set, read 
   assert.deepEqual({ ...projectSwitches(folder) }, { a: true, d: false });
   fs.writeFileSync(file, JSON.stringify({ name: "Proj", skills: [true] }));
   assert.deepEqual({ ...projectSwitches(folder) }, {});
-  // The list of your projects holds folders only.
+  // The list of your projects holds folders and local logical project IDs (no workspace rules/skills).
   const list = new ProjectList(path.join(base, "storage", "projects.json"));
   list.add(folder);
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(base, "storage", "projects.json"), "utf8")).projects[0]).sort(), ["added", "path"]);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(base, "storage", "projects.json"), "utf8")).projects[0]).sort(), ["added", "id", "path"]);
 }));
 
 test("a project's export: its own files or the whole folder, under the folder's name, links never followed; the zip reads back whole", async (t) => {
