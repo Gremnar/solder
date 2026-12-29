@@ -1023,6 +1023,44 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // Reads started ahead of their turn (see READS_AT_ONCE): the call's place in the reply, and its result on the way.
     /** @type {Map<number, Promise<ToolResult>>} */
     const ahead = new Map();
+    let currentIndex = 0;
+    const maxStepChars = resultCap + 256;
+    /** @type {Map<number, number>} */
+    const resolvedChars = new Map();
+    /** @type {Map<number, {id: string, name: string, result: ToolResult}>} */
+    const heldDone = new Map();
+    /** Whether a resolved parallel read is guaranteed to fit under `batchLimit` regardless of still-pending earlier calls. @param {number} at */
+    const canFit = (at) => {
+      if (at <= currentIndex) return true;
+      const callName = calls[at].function.name;
+      if (callName === "delegate" || !isReadOnlyCall(callName, parsedAll[at].args)) return true;
+      let worst = batchChars;
+      for (let j = currentIndex; j < at; j++) {
+        const known = resolvedChars.get(j);
+        worst += known !== undefined ? known : maxStepChars;
+        if (worst >= batchLimit) return false;
+      }
+      return worst < batchLimit;
+    };
+    const promoteHeld = () => {
+      if (!heldDone.size) return;
+      for (const [idx, item] of [...heldDone.entries()]) {
+        if (idx <= currentIndex) { heldDone.delete(idx); continue; }
+        if (!canFit(idx)) continue;
+        heldDone.delete(idx);
+        const rawOut = String(item.result.output || "");
+        const liveOut = item.name === "delegate" ? "" : item.result.keep ? rawOut + "\n\n" + item.result.keep : rawOut;
+        this.emit({ type: "step-done", chat: chat.id, id: item.id, name: item.name, ms: item.result.ms,
+          failed: !!item.result.failed, summary: item.result.summary, hasOutput: !!liveOut,
+          ...(liveOut ? { output: liveOut.length > 6_000 ? liveOut.slice(0, 6_000) + "\n…" : liveOut } : {}) });
+      }
+    };
+    const settledAt = (/** @type {number} */ at) => (/** @type {ToolResult} */ res) => {
+      resolvedChars.set(at, capped(res.output, resultCap).length);
+      const fit = canFit(at);
+      if (!fit) heldDone.set(at, { id: calls[at].id, name: calls[at].function.name, result: res });
+      return { fit, after: promoteHeld };
+    };
     const isEditDelegate = (/** @type {number} */ at) => calls[at].function.name === "delegate" && delegateMode(parsedAll[at].args) === "edit";
     const proposing = calls.some((c) => c.function.name === "delegate");
     const coordinated = proposing && chat.messages[taskStart(chat)]?.meta?.coordinated;
@@ -1152,7 +1190,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         prints.add(print);
         // together just checked this read, synchronously. Admission still
         // rechecks the path, including after any approval wait.
-        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null);
+        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null, settledAt(at));
         work.catch(() => {}); // awaited in its turn; never an unhandled rejection if that turn doesn't come
         ahead.set(at, work);
         running++;
@@ -1160,6 +1198,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     };
     try {
       for (let index = 0; index < calls.length; index++) {
+        currentIndex = index;
         const call = calls[index];
         const name = call.function.name;
         const parsed = parsedAll[index];
@@ -1297,7 +1336,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (name === "delegate") attemptedWorker = true;
           const start = () => {
             const readReason = !started && name === "read_file" ? this.host.needsApproval(name, parsed.args) : undefined;
-            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason);
+            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason, settledAt(index));
             ahead.set(index, work);
             work.catch(() => {});
             if (started || (readReason !== undefined ? !readReason : together(index))) startAhead(index);
@@ -1371,6 +1410,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             ...(hasChanges ? { changes: result.changes } : {}) } };
         chat.messages.push(message);
         added.push(message);
+        resolvedChars.delete(index);
+        heldDone.delete(index);
+        currentIndex = index + 1;
+        promoteHeld();
         if (groupPlan && index === calls.length - 1) {
           // Save even a failed last sibling before waiting for the optional review.
           const evidence = groupPlan.evidence(added);
@@ -1679,7 +1722,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     /** @type {string} */ label, /** @type {AbortSignal} */ signal, /** @type {{group: string, more: boolean} | undefined} */ edit,
     /** @type {(change: any, snapshot?: {before:string, after:string}) => Promise<void>} */ onChange,
     /** @type {(import("./coordination.js").Scope & {model:string}) | undefined} */ exactScope = undefined,
-    /** @type {string | null | undefined} */ readReason = undefined) {
+    /** @type {string | null | undefined} */ readReason = undefined,
+    /** @type {((result: ToolResult) => {fit: boolean, after?: () => void}) | undefined} */ onSettled = undefined) {
     const reason = name === "read_file" && readReason !== undefined ? readReason : this.host.needsApproval(name, args);
     const stamp = reason || name === "move_item" || name === "remove_item" ? this.host.approvalStamp?.(name, args) : undefined;
     let note = "";
@@ -1726,11 +1770,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       result = { ...result, keep: [result.keep, TEXTS.userNote(note)].filter(Boolean).join("\n\n"),
         summary: result.summary + " · with your note" };
     }
+    const settled = onSettled?.(result);
     const rawOut = String(result.output || "");
-    const liveOut = name === "delegate" ? "" : result.keep ? rawOut + "\n\n" + result.keep : rawOut;
-    this.emit({ type: "ran", chat: chat.id, id, name, ms: result.ms, failed: !!result.failed, chars: rawOut.length,
-      summary: result.summary, hasOutput: !!liveOut,
-      ...(liveOut ? { output: liveOut.length > 6_000 ? liveOut.slice(0, 6_000) + "\n…" : liveOut } : {}) });
+    if (settled && !settled.fit) {
+      this.emit({ type: "ran", chat: chat.id, id, name, ms: result.ms, failed: !!result.failed, chars: rawOut.length, uncertain: true });
+    } else {
+      const liveOut = name === "delegate" ? "" : result.keep ? rawOut + "\n\n" + result.keep : rawOut;
+      this.emit({ type: "ran", chat: chat.id, id, name, ms: result.ms, failed: !!result.failed, chars: rawOut.length,
+        summary: result.summary, hasOutput: !!liveOut,
+        ...(liveOut ? { output: liveOut.length > 6_000 ? liveOut.slice(0, 6_000) + "\n…" : liveOut } : {}) });
+    }
+    settled?.after?.();
     return result;
   }
 

@@ -1055,6 +1055,41 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s1", output: "1\tconst x = 42;" } });
   assert.match(elements.get("transcript").innerHTML, /const x = 42;/, "delivered stepOutput renders inside expanded step");
 
+  // Provisional step output is invalidated when the step settles to a different final result (e.g. budget Not run or Stop),
+  // both while expanded and across collapse/reopen, while unchanged committed outputs still hit cache.
+  const provStep = { kind: "step", id: "s2", name: "read_file", label: "read_file f5.txt", summary: "Read f5.txt · 941 lines", pending: false, failed: false, hasOutput: true, outRev: "p:0:6000:Read f5.txt" };
+  const finalNotRun = { kind: "step", id: "s2", name: "read_file", label: "read_file f5.txt", at: 6, summary: "Not run: read_file f5.txt", pending: false, failed: true, runOutcome: "skipped", hasOutput: true, outRev: "c:6:161:1:Not run: read_file f5.txt" };
+  const s2Btn = { dataset: { step: "s2" }, matches: () => false, closest: () => null };
+  const clickS2 = () => onClick({ target: { closest: (/** @type {string} */ sel) => sel.includes("data-step") ? s2Btn : null } });
+  const reqCount = () => posted.filter((m) => m.type === "stepOutput" && m.id === "s2").length;
+  onMessage({ data: { ...initialState, busy: true, chat: { ...initialState.chat, itemsKey: "kp1", items: [provStep] } } });
+  clickS2();
+  assert.equal(reqCount(), 1);
+  onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s2", outRev: provStep.outRev, output: "FILE_5_PROVISIONAL" } });
+  assert.match(elements.get("transcript").innerHTML, /FILE_5_PROVISIONAL/);
+  // Close, settle to Not run (161-char limit), then reopen -> must refetch and show final text, never stale provisional text.
+  clickS2();
+  onMessage({ data: { ...initialState, busy: false, chat: { ...initialState.chat, itemsKey: "kp2", items: [finalNotRun] } } });
+  // Late stale response for old provisional outRev must be ignored.
+  onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s2", outRev: provStep.outRev, output: "FILE_5_STALE_LATE" } });
+  clickS2();
+  assert.equal(reqCount(), 2, "reopening after finalization refetches invalidated provisional output");
+  assert.doesNotMatch(elements.get("transcript").innerHTML, /FILE_5_PROVISIONAL|FILE_5_STALE_LATE/);
+  onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s2", outRev: finalNotRun.outRev, output: "Not run yet, only because this reply's results reached the size limit." } });
+  assert.match(elements.get("transcript").innerHTML, /size limit/);
+  // Unchanged committed step hits cache across collapse/reopen.
+  clickS2();
+  clickS2();
+  assert.equal(reqCount(), 2, "unchanged committed output reuses cache");
+  // Open step whose result changes (e.g. Stop / settleEdits) refreshes immediately without needing collapse/reopen.
+  const stoppedRev = { ...finalNotRun, summary: "read_file f5.txt · stopped", runOutcome: "stopped", outRev: "c:6:85:1:read_file f5.txt · stopped" };
+  onMessage({ data: { ...initialState, busy: false, chat: { ...initialState.chat, itemsKey: "kp3", items: [stoppedRev] } } });
+  assert.equal(reqCount(), 3, "expanded step refreshes immediately when outRev changes");
+  assert.match(elements.get("transcript").innerHTML, /Loading…/);
+  onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s2", outRev: stoppedRev.outRev, output: "Stopped: the user stopped the reply while this was running." } });
+  assert.match(elements.get("transcript").innerHTML, /stopped the reply/);
+  onMessage({ data: initialState });
+
   // Run the actual composer and state handler. Rejected Send must survive a chat
   // switch, typeahead, a webview state save and a late duplicate acknowledgement.
   const other = { ...initialState, chat: { ...initialState.chat, id: "c10" } };

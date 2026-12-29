@@ -1542,6 +1542,13 @@
   let lastTranscriptItems = null;
   /** Lazy-loaded tool step outputs for the open chat (cleared on chat switch). @type {Map<string, string>} */
   const stepOutputs = new Map();
+  /** Revision key of each cached step output so changed/finalized results invalidate stale provisional text. @type {Map<string, string>} */
+  const stepOutputRevs = new Map();
+  /** @param {any} item */
+  function stepOutRev(item) {
+    if (typeof item?.outRev === "string" && item.outRev) return item.outRev;
+    return `${item?.pending ? "p" : "c"}:${item?.at ?? ""}:${item?.failed ? 1 : 0}:${item?.summary || ""}`;
+  }
 
   function renderTranscript() {
     const items = state.chat.items;
@@ -3263,7 +3270,18 @@
           message.chat.itemsHidden = was.chat.itemsHidden;
         }
       }
-      if (!was || was.chat.id !== message.chat.id) { open.clear(); stepOutputs.clear(); transcriptExtra = 0; stickToBottom = true; resetReveal(); }
+      if (!was || was.chat.id !== message.chat.id) { open.clear(); stepOutputs.clear(); stepOutputRevs.clear(); transcriptExtra = 0; stickToBottom = true; resetReveal(); }
+      if (stepOutputs.size && Array.isArray(message.chat?.items)) {
+        for (const item of flatItems(message.chat.items)) {
+          if (item.kind !== "step" || !stepOutputs.has(item.id)) continue;
+          const rev = stepOutRev(item);
+          if (!item.hasOutput || stepOutputRevs.get(item.id) !== rev) {
+            stepOutputs.delete(item.id);
+            stepOutputRevs.delete(item.id);
+            if (open.has(item.id) && item.hasOutput) vscode.postMessage({ type: "stepOutput", id: item.id });
+          }
+        }
+      }
       if (!message.live) resetReveal(); // that stream is now a saved answer (or none has started)
       announceChanges(was, message);
       trackStepFailures(message);
@@ -3457,8 +3475,13 @@
       if (pet && typeof pet.setVisible === "function") pet.setVisible(panelVisible);
     } else if (message.type === "stepOutput") {
       if (state && message.chatId === state.chat.id && message.id) {
-        stepOutputs.set(String(message.id), String(message.output || ""));
-        if (open.has(String(message.id))) { transcriptVer++; renderTranscript(); }
+        const id = String(message.id);
+        const cur = flatItems(state.chat.items || []).find((/** @type {any} */ it) => it.kind === "step" && it.id === id);
+        if (message.outRev && cur?.outRev && message.outRev !== cur.outRev) return;
+        stepOutputs.set(id, String(message.output || ""));
+        if (cur) stepOutputRevs.set(id, stepOutRev(cur));
+        else if (message.outRev) stepOutputRevs.set(id, String(message.outRev));
+        if (open.has(id)) { transcriptVer++; renderTranscript(); }
       }
     } else if (message.type === "chatSearch") {
       if (String(message.query || "").trim() === chatQuery.trim()) {
@@ -4009,6 +4032,11 @@
         open.delete(d.step);
       } else {
         open.add(d.step);
+        const cur = flatItems(state?.chat?.items || []).find((/** @type {any} */ it) => it.kind === "step" && it.id === d.step);
+        if (cur && stepOutputs.has(d.step) && stepOutputRevs.get(d.step) !== stepOutRev(cur)) {
+          stepOutputs.delete(d.step);
+          stepOutputRevs.delete(d.step);
+        }
         if (!stepOutputs.has(d.step)) vscode.postMessage({ type: "stepOutput", id: d.step });
       }
       transcriptVer++;
