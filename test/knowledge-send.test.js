@@ -1101,6 +1101,23 @@ test("Personal keeps a folder pause across master and level changes without gran
   assert.equal(sent.length, 0);
 });
 
+test("a focus refresh during Enable waits for the answer and updates the visible page", async t => {
+  const { memory, browse } = await memorySetup(t);
+  for (const answer of [undefined, "Enable"]) {
+    const pending = Promise.withResolvers();
+    memory.ui.api = { ...api, window: { ...api.window, showWarningMessage: () => pending.promise } };
+    const { token } = await browse({ personal: true, seq: 1 });
+    const first = browse({ personal: true, token, action: "toggle", seq: 2 });
+    const refresh = await browse({ personal: true, token, seq: 3 });
+    pending.resolve(answer);
+    const result = await first;
+    assert.equal(refresh, undefined);
+    assert.equal(result.seq, 3);
+    assert.equal(result.ready, !!answer);
+    assert.equal(!!memory.read({ key: "personal" }).endpoint, !!answer);
+  }
+});
+
 test("a second memory action while Correct is open preserves the committed refresh", async t => {
   const { memory, scope, browse } = await memorySetup(t);
   const pending = Promise.withResolvers();

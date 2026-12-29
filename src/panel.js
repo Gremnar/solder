@@ -3953,19 +3953,24 @@ class SolderPanel {
         if (event.kind === "ended") { clearWait(); active.finishing = false; setStatus("Assist session expired; carrying chat over…"); break; }
         return;
       case "reply": return;
-      case "ran": {
+      case "ran":
+      case "step-done": {
         if (!event.id || event.name === "delegate" || event.name === "run" || event.name === "run_tests") return;
         const steps = active.steps ??= new Map();
-        const runOutcome = event.failed ? inactiveStep(String(event.summary || ""), String(event.output || "")) : undefined;
-        steps.set(event.id, {
-          status: "done",
-          summary: event.summary,
-          failed: !!event.failed,
-          ...(runOutcome ? { runOutcome } : {}),
-          ms: typeof event.ms === "number" ? event.ms : null,
-          hasOutput: !!event.hasOutput,
-          output: typeof event.output === "string" ? event.output : "",
-        });
+        if (event.uncertain) {
+          steps.delete(event.id);
+        } else {
+          const runOutcome = event.failed ? inactiveStep(String(event.summary || ""), String(event.output || "")) : undefined;
+          steps.set(event.id, {
+            status: "done",
+            summary: event.summary,
+            failed: !!event.failed,
+            ...(runOutcome ? { runOutcome } : {}),
+            ms: typeof event.ms === "number" ? event.ms : null,
+            hasOutput: !!event.hasOutput,
+            output: typeof event.output === "string" ? event.output : "",
+          });
+        }
         if (active.running === event.id) {
           active.running = "";
           active.runningSince = 0;
@@ -6445,6 +6450,7 @@ class SolderPanel {
     if (!id || !this.view) return;
     const messages = this.chat.messages;
     let output = "";
+    let outRev = "";
     const activeRun = this.runs.get(this.chat.id);
     if (activeRun) {
       for (let i = messages.length - 1; i >= 0; i--) {
@@ -6458,11 +6464,15 @@ class SolderPanel {
             const baseDir = activeRun.tools?.base?.() || this.tools?.base?.() || "";
             const cwd = card?.cwd || (meta.cwd && baseDir ? path.resolve(baseDir, meta.cwd) : baseDir || meta.cwd || "");
             const command = card?.command || meta.command || "";
-            const repeat = activeRun.running === id && activeRun.runningRepeat;
+            const runLive = activeRun.steps?.get(id)?.status === "running" ? activeRun.steps.get(id) : null;
+            const running = !!(runLive || activeRun.running === id);
+            const repeat = running && !!(runLive ? runLive.repeat : activeRun.runningRepeat);
+            const runState = running ? "running" : card ? "approval" : activeRun.queuedCommand === id ? "folder" : "queued";
             if (command) {
               output = (repeat ? "Command request · remembered command" : "Command request")
                 + (cwd ? "\nWorking folder\n" + cwd : "")
                 + "\nCommand\n" + command;
+              outRev = `r:${runState}:${repeat ? 1 : 0}`;
             }
           }
           break;
@@ -6473,20 +6483,32 @@ class SolderPanel {
       for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i];
         if (m.role === "tool" && (m.meta?.testStep || m.tool_call_id) === id) {
-          const invocation = m.meta?.invocation;
+          const meta = m.meta || {};
+          const invocation = meta.invocation;
           // What was asked for, where, and whether a remembered approval stood in for a card. Not proof that it ran.
           const kind = invocation?.kind === "run" ? "Command request" : "Test request";
           const detail = invocation ? (invocation.repeat ? kind + " · remembered command" : kind)
             + "\nWorking folder\n" + invocation.cwd + "\nCommand\n" + invocation.command + "\n\n" : "";
           const text = detail + String(m.content || "");
-          output = (m.meta?.name === "delegate" || m.meta?.name === "run") ? text
+          output = (meta.name === "delegate" || meta.name === "run") ? text
             : text.length > SHOWN_OUTPUT_CHARS ? text.slice(0, SHOWN_OUTPUT_CHARS) + "\n…" : text;
+          outRev = `c:${i}:${String(m.content || "").length}:${meta.failed ? 1 : 0}:${String(meta.summary || "")}`;
           break;
         }
       }
     }
-    if (!output) output = activeRun?.subagents?.get(id)?.output || activeRun?.steps?.get(id)?.output || "";
-    this.view.webview.postMessage({ type: "stepOutput", chatId: this.chat.id, id, output });
+    if (!output) {
+      const sub = activeRun?.subagents?.get(id);
+      const live = activeRun?.steps?.get(id);
+      if (sub?.output) {
+        output = sub.output;
+        outRev = `s:${sub.failed ? 1 : 0}:${String(sub.output).length}:${String(sub.label || "")}`;
+      } else if (live?.status === "done" && live.output) {
+        output = live.output;
+        outRev = `p:${live.failed ? 1 : 0}:${String(live.output).length}:${String(live.summary || "")}`;
+      }
+    }
+    this.view.webview.postMessage({ type: "stepOutput", chatId: this.chat.id, id, output, ...(outRev ? { outRev } : {}) });
   }
 
   /** Lightweight fingerprint for `this.items()` so unchanged composer/menu updates skip rebuilding and IPC-sending the transcript. */
@@ -6777,6 +6799,7 @@ class SolderPanel {
         Object.assign(step, { at: index, pending: false, summary, failed: !!meta.failed,
           ...(runInfo ? { runOutcome: runInfo.outcome, runStatus: runInfo.status, ...(runInfo.detached ? { detached: true } : {}), ...(meta.invocation?.repeat ? { remembered: true } : {}) } : {}),
           hasOutput: !!message.content,
+          outRev: `c:${index}:${String(message.content || "").length}:${meta.failed ? 1 : 0}:${String(meta.summary || "")}`,
           change: !!(meta.change || (subChanges && subChanges.length)),
           changeCount: subChanges ? subRemaining : (meta.change && !meta.undone ? 1 : 0),
           created: !!meta.change?.created, removed: !!meta.change?.removed,
@@ -6800,7 +6823,8 @@ class SolderPanel {
       const sub = activeRun?.subagents?.get(step.id);
       const live = activeRun?.steps?.get(step.id);
       if (sub?.done) {
-        Object.assign(step, { pending: false, running: false, summary: sub.label, failed: sub.failed, hasOutput: !!sub.output });
+        Object.assign(step, { pending: false, running: false, summary: sub.label, failed: sub.failed, hasOutput: !!sub.output,
+          outRev: `s:${sub.failed ? 1 : 0}:${String(sub.output || "").length}:${String(sub.label || "")}` });
       } else if (sub) {
         step.running = true;
         step.label = sub.label;
@@ -6809,22 +6833,27 @@ class SolderPanel {
         step.hasOutput = !!(step.commandPreview || step.label !== "Run");
         const runLive = live?.status === "running" ? live : null;
         if (activeRun && (runLive || step.id === activeRun.running)) {
+          const repeat = !!(runLive ? runLive.repeat : activeRun.runningRepeat);
           step.running = true;
           step.since = runLive?.since ?? activeRun.runningSince;
           step.runState = "running";
-          step.runStatus = (runLive ? runLive.repeat : activeRun.runningRepeat) ? "Running · remembered" : "Running";
+          step.runStatus = repeat ? "Running · remembered" : "Running";
+          step.outRev = `r:running:${repeat ? 1 : 0}`;
         } else if (activeRun && activeRun.approvals?.some((/** @type {any} */ a) => a.name === "run" && a.callId === step.id)) {
           step.running = false;
           step.runState = "approval";
           step.runStatus = "Waiting for approval";
+          step.outRev = "r:approval:0";
         } else if (activeRun && activeRun.queuedCommand === step.id) {
           step.running = false;
           step.runState = "folder";
           step.runStatus = "Waiting for folder";
+          step.outRev = "r:folder:0";
         } else {
           step.running = false;
           step.runState = "queued";
           step.runStatus = "Queued";
+          step.outRev = "r:queued:0";
         }
       } else if (live?.status === "done") {
         Object.assign(step, {
@@ -6834,6 +6863,7 @@ class SolderPanel {
           failed: !!live.failed,
           ...(live.runOutcome ? { runOutcome: live.runOutcome } : {}),
           hasOutput: !!live.hasOutput,
+          outRev: `p:${live.failed ? 1 : 0}:${String(live.output || "").length}:${String(live.summary || "")}`,
           ms: typeof live.ms === "number" ? live.ms : null,
         });
       } else if (live?.status === "running") {

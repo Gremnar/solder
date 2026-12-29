@@ -18,7 +18,7 @@ class MemoryPage {
     this.panel = memory.panel;
     this.key = "";
     this.context = "";
-    /** @type {{token:string, seq:number}|undefined} */
+    /** @type {{token:string, seq:number, offset:number, query:string}|undefined} */
     this.busy = undefined;
     this.revision = 0;
     this.refreshStatus = false;
@@ -123,7 +123,9 @@ class MemoryPage {
     const current = () => view && view === screen.view && screen._activeTab === "memory" && !p.setup.view &&
       this.key && context === this.context && p.chat.id === message.chatId;
     if (!current() || typeof personal !== "boolean") return;
-    const old = this.selection, request = { token: message.token, seq };
+    const offset = Number.isSafeInteger(message.offset) && message.offset >= 0 ? message.offset : 0;
+    const query = String(message.query || "").trim().slice(0, 100);
+    const old = this.selection, request = { token: message.token, seq, offset, query };
     let notice = "";
     const reply = (/** @type {object} */ data) => {
       if (current() && p.view) void p.tryPost(p.view, { type: "memoryPage", seq: request.seq, context, notice, ...data });
@@ -162,8 +164,6 @@ class MemoryPage {
       }
       const { levels, status, route, connect, pause } = this.summary(scope);
       const level = levels[personal ? 1 : 0], { state, ready, blocked } = level;
-      const offset = Number.isSafeInteger(message.offset) && message.offset >= 0 ? message.offset : 0;
-      const query = String(message.query || "").trim().slice(0, 100);
       const key = personal ? "personal" : scope.key;
       const page = { offset, query, limit: SIZE, more: false };
       const result = blocked ? undefined : this.memory.ui.store.withDB(db => {
@@ -185,8 +185,14 @@ class MemoryPage {
       // only when that same page still authorizes exactly the same actions.
       const selection = { token: old?.token ?? "", binding: scope.binding, recipient: route?.recipient, grants: levels.map(l => l.state.rev), personal,
         refs: [...facts.map(f => ({ id: String(f.id), rev: String(f.rev) })), ...damaged.map(ref => ({ ...ref, damaged: true }))] };
-      if (action || this.busy || !old || message.token !== old.token || !isDeepStrictEqual(old, selection))
-        selection.token = randomUUID();
+      const same = !action && old && message.token === old.token && isDeepStrictEqual(old, selection);
+      // A delayed focus state can also arrive after the click. Keep the dialog's
+      // selection intact and let its answer refresh the latest equivalent request.
+      if (same && this.busy && this.busy.token === message.token && this.busy.offset === offset && this.busy.query === query) {
+        this.busy.seq = seq;
+        return;
+      }
+      if (!same || this.busy) selection.token = randomUUID();
       this.selection = selection;
       this.status = status;
       const folder = path.basename(scope.folder) || path.parse(scope.folder).root.toUpperCase();

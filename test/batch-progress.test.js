@@ -557,3 +557,123 @@ test("Stop, approval decline/skip never show false success, and background chat 
     await execB;
   }
 });
+
+test("budget-uncertain parallel reads withhold premature green checks and file output until known to fit, then commit accurately", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-bp-budget-"));
+  t.after(() => { activeWs = ""; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  const body = Array.from({ length: 1000 }, (_, i) => `LINE_${String(i + 1).padStart(4, "0")}_ABCDEFGHIJKLMNOPQ`).join("\n");
+  for (let k = 1; k <= 6; k++) fs.writeFileSync(path.join(root, `f${k}.txt`), `FILE_${k}_MARKER\n` + body);
+  fs.writeFileSync(path.join(root, "tiny.txt"), "tiny\n");
+
+  // 1. Six ~30k reads with cacheDiscount off (110k batch limit), first held -> rows 2-4 settle as known fits,
+  //    rows 5-6 stay pending without premature green checkmarks or expandable file output, then settle to Not run.
+  {
+    const { panel, chat, tools, posted } = makeHarness(root);
+    const f1Hit = gate(), f1Release = gate();
+    let othersDone = 0;
+    const childTools = tools.forChat(chat);
+    const origRead = childTools.readResolved.bind(childTools);
+    childTools.readResolved = async (file, args, c, signal, bytes, ctx) => {
+      if (file.shown === "f1.txt") { f1Hit.resolve(); await f1Release.promise; }
+      const r = await origRead(file, args, c, signal, bytes, ctx);
+      if (file.shown !== "f1.txt") othersDone++;
+      return r;
+    };
+    panel.toolsFor = () => childTools;
+    let turn = 0;
+    panel.replyFor = async () => ++turn === 1 ? {
+      content: "",
+      calls: [1, 2, 3, 4, 5, 6].map((k) => ({ id: "r" + k, name: "read_file", arguments: JSON.stringify({ path: `f${k}.txt` }) })),
+      finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 20 }, ms: 10,
+    } : { content: "Budget checked.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 10 };
+
+    const run = panel.beginRun(chat, { tools: childTools });
+    const exec = panel.executeRun(run, () => run.engine.ask(chat, "Read 6 large files"));
+    await f1Hit.promise;
+    await until(() => othersDone === 5);
+    await sleep(40);
+
+    const mid = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+    assert.equal(mid.length, 6);
+    assert.equal(mid[0].pending, true);
+    assert.equal(mid[0].running, true, "held first read keeps spinner");
+    for (const idx of [1, 2, 3]) {
+      assert.equal(mid[idx].pending, false, `known-fit row ${idx + 1} settles early`);
+      assert.equal(mid[idx].failed, false);
+      assert.equal(mid[idx].hasOutput, true);
+    }
+    for (const idx of [4, 5]) {
+      assert.equal(mid[idx].pending, true, `budget-uncertain row ${idx + 1} withholds premature checkmark`);
+      assert.equal(mid[idx].running, false, `finished uncertain row ${idx + 1} does not spin forever`);
+      assert.ok(!mid[idx].hasOutput, `uncertain row ${idx + 1} does not expose expandable file output`);
+    }
+    // Even direct sendStepOutput for uncertain r5 returns empty (no leaked provisional file text).
+    panel.sendStepOutput("r5");
+    assert.equal(posted.findLast((m) => m.type === "stepOutput" && m.id === "r5")?.output, "");
+
+    f1Release.resolve();
+    await exec;
+
+    const msgs = chat.messages.filter((m) => m.role === "tool");
+    assert.deepEqual(msgs.map((m) => m.tool_call_id), ["r1", "r2", "r3", "r4", "r5", "r6"]);
+    assert.equal(msgs[4].meta.failed, true);
+    assert.match(msgs[4].meta.summary, /^Not run: read_file f5\.txt$/);
+    assert.match(msgs[4].content, /size limit for one step/);
+    assert.equal(msgs[5].meta.failed, true);
+    assert.match(msgs[5].meta.summary, /^Not run: read_file f6\.txt$/);
+    panel.sendStepOutput("r5");
+    const finalOut = posted.findLast((m) => m.type === "stepOutput" && m.id === "r5")?.output || "";
+    assert.match(finalOut, /size limit for one step/);
+    assert.doesNotMatch(finalOut, /FILE_5_MARKER/);
+  }
+
+  // 2. Previously uncertain row promotes immediately once an earlier sibling finishes small while another stays held.
+  {
+    const { panel, chat, tools } = makeHarness(root);
+    const f2Hit = gate(), f2Release = gate(), tinyRelease = gate();
+    let tailDone = 0;
+    const childTools = tools.forChat(chat);
+    const origRead = childTools.readResolved.bind(childTools);
+    childTools.readResolved = async (file, args, c, signal, bytes, ctx) => {
+      if (file.shown === "tiny.txt") await tinyRelease.promise;
+      if (file.shown === "f2.txt") { f2Hit.resolve(); await f2Release.promise; }
+      const r = await origRead(file, args, c, signal, bytes, ctx);
+      if (file.shown === "f3.txt" || file.shown === "f4.txt" || file.shown === "f5.txt") tailDone++;
+      return r;
+    };
+    panel.toolsFor = () => childTools;
+    let turn = 0;
+    panel.replyFor = async () => ++turn === 1 ? {
+      content: "",
+      calls: [
+        { id: "p1", name: "read_file", arguments: JSON.stringify({ path: "tiny.txt" }) },
+        { id: "p2", name: "read_file", arguments: JSON.stringify({ path: "f2.txt" }) },
+        { id: "p3", name: "read_file", arguments: JSON.stringify({ path: "f3.txt" }) },
+        { id: "p4", name: "read_file", arguments: JSON.stringify({ path: "f4.txt" }) },
+        { id: "p5", name: "read_file", arguments: JSON.stringify({ path: "f5.txt" }) },
+      ],
+      finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 20 }, ms: 10,
+    } : { content: "Promoted.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 10 };
+
+    const run = panel.beginRun(chat, { tools: childTools });
+    const exec = panel.executeRun(run, () => run.engine.ask(chat, "Promote on small first read"));
+    await f2Hit.promise;
+    await until(() => tailDone === 3);
+    await sleep(30);
+    // While both p1 and p2 are held, worst(p5) = 40256 + 40256 + 30037 + 30037 > 110000 -> p5 held.
+    let mid = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+    assert.equal(mid[4].pending, true, "p5 held while both p1 and p2 are unknown");
+
+    // Releasing p1 (tiny, 7 chars) while p2 stays held makes worst(p5) = 7 + 40256 + 60074 = 100337 < 110000 -> p5 promotes!
+    tinyRelease.resolve();
+    const promoted = await until(() => {
+      const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+      return steps[1].pending && !steps[4].pending ? steps : null;
+    });
+    assert.ok(promoted, "p5 promotes to green check once p1 resolves small even while p2 stays held");
+    assert.equal(promoted[4].failed, false);
+
+    f2Release.resolve();
+    await exec;
+  }
+});
