@@ -1335,7 +1335,7 @@ class WorkspaceTools {
       }));
       found.push(...group.filter((_, j) => exists[j]));
     }
-    if (ctx.prior) await ctx.prior;
+    if (found.length && ctx.prior) await ctx.prior;
     return found;
   }
 

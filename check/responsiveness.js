@@ -16,6 +16,8 @@ const LOG = path.join(T, "responsiveness.log");
 const BENCH = process.env.SOLDER_BENCH === "1";
 const TARGET = process.env.SOLDER_BENCH_TARGET ? path.resolve(process.env.SOLDER_BENCH_TARGET) : "";
 const BENCH_OUT = process.env.SOLDER_BENCH_OUT || "";
+const EVIDENCE_DIR = process.env.SOLDER_BATCH_EVIDENCE_DIR ? path.resolve(process.env.SOLDER_BATCH_EVIDENCE_DIR) : "";
+const BATCH_ONLY = process.env.SOLDER_BATCH_ONLY === "1";
 
 const log = (...a) => fs.appendFileSync(LOG, a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ") + "\n");
 const check = (name, ok, detail = "") => log(ok ? "PASS" : "FAIL", name, typeof detail === "string" ? detail : JSON.stringify(detail));
@@ -33,15 +35,60 @@ async function until(fn, ms = 15000, step = 25) {
 }
 
 /** Probe injected into the real Chromium webview (after panel.js) for DOM, viewport/opacity, and rAF checks. */
-function webviewProbeScript() {
+function webviewProbeScript(cssText = "") {
+  const cssLiteral = JSON.stringify(cssText || "");
   return `
 (function() {
   const api = window.__probeApi;
   if (!api) return;
+  const CSS_TEXT = ${cssLiteral};
   const transcript = document.getElementById("transcript");
   const input = document.getElementById("input");
   const sendBtn = document.getElementById("send");
   let activeTrace = null;
+
+  async function renderShot(width, height) {
+    const prevW = document.body.style.width;
+    const prevH = document.body.style.height;
+    document.body.style.width = width + "px";
+    document.body.style.height = height + "px";
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const clone = document.documentElement.cloneNode(true);
+    for (const s of clone.querySelectorAll("script, link[rel=stylesheet], meta[http-equiv=Content-Security-Policy]")) s.remove();
+    const cs = getComputedStyle(document.documentElement);
+    const vars = [];
+    for (let i = 0; i < cs.length; i++) {
+      const prop = cs[i];
+      if (prop.startsWith("--vscode-") || prop.startsWith("--")) {
+        const val = cs.getPropertyValue(prop).trim();
+        if (val) vars.push(prop + ":" + val + ";");
+      }
+    }
+    const styleEl = document.createElement("style");
+    styleEl.textContent = ":root{" + vars.join("") + "}\\n" + CSS_TEXT + "\\n" +
+      "*,*::before,*::after{transition:none!important;animation:none!important}\\n" +
+      "html,body{width:" + width + "px!important;height:" + height + "px!important;margin:0;overflow:hidden}";
+    clone.querySelector("head").appendChild(styleEl);
+    const bodyClone = clone.querySelector("body");
+    bodyClone.style.width = width + "px";
+    bodyClone.style.height = height + "px";
+    const xml = new XMLSerializer().serializeToString(clone);
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="' + height + '">' +
+      '<foreignObject width="100%" height="100%">' + xml + '</foreignObject></svg>';
+    const img = new Image();
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    await img.decode();
+    const scale = 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(scale, scale);
+    ctx.drawImage(img, 0, 0, width, height);
+    document.body.style.width = prevW;
+    document.body.style.height = prevH;
+    return canvas.toDataURL("image/png");
+  }
 
   function inViewport(el) {
     const r = el.getBoundingClientRect();
@@ -308,8 +355,21 @@ function webviewProbeScript() {
           queued: el.classList.contains("queued"),
         }));
         const steps = [...transcript.querySelectorAll(".step")].map(el => ({
+          id: (el.dataset.enter || "").replace(/^i:/, ""),
+          cls: el.className,
           running: el.classList.contains("running") || !!el.querySelector(".time[data-since]"),
+          waiting: el.classList.contains("waiting"),
+          ok: el.classList.contains("ok"),
+          failed: el.classList.contains("failed"),
+          neutral: el.classList.contains("neutral"),
+          label: (el.querySelector(".label")?.textContent || "").trim(),
           time: el.querySelector(".time")?.textContent?.trim() || "",
+          hasSince: !!el.querySelector(".time[data-since]"),
+          hasSvgMark: !!el.querySelector(".mark svg"),
+        }));
+        const folds = [...transcript.querySelectorAll(".turn-fold")].map(el => ({
+          open: el.classList.contains("open"),
+          text: (el.querySelector(".fold-head")?.textContent || "").trim(),
         }));
         reply({
           ok: true,
@@ -320,12 +380,19 @@ function webviewProbeScript() {
           focusedInput: document.activeElement === input,
           users,
           steps,
+          folds,
           answers: visibleAnswers(m.answerNeedle || ""),
           hasLive: !!document.getElementById("live"),
         });
       };
       if (m.doubleRaf) requestAnimationFrame(() => requestAnimationFrame(capture));
       else capture();
+    } else if (cmd === "shot") {
+      renderShot(m.width || 420, m.height || 520).then(dataUrl => reply({ ok: true, dataUrl })).catch(err => reply({ ok: false, error: String(err) }));
+    } else if (cmd === "clickFold") {
+      const btn = transcript.querySelector(".fold-head");
+      if (btn) btn.click();
+      reply({ clicked: !!btn });
     } else if (cmd === "clearInput") {
       input.value = "";
       input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -478,12 +545,13 @@ async function main() {
     return r;
   };
 
+  const cssText = fs.readFileSync(path.join(root, "media", "panel.css"), "utf8");
   const origHtml = panel.html.bind(panel);
   panel.html = (webview, media) => {
     let html = origHtml(webview, media);
     const nonce = /script-src 'nonce-([A-Za-z0-9_-]+)'/.exec(html)[1];
     const pre = `<script nonce="${nonce}">(function(){const r=window.acquireVsCodeApi;const a=r();window.__probeApi=a;window.acquireVsCodeApi=()=>({postMessage(m){return a.postMessage(m);},getState(){return a.getState();},setState(s){return a.setState(s);}});})();</script>`;
-    const post = `<script nonce="${nonce}">${webviewProbeScript()}</script>`;
+    const post = `<script nonce="${nonce}">${webviewProbeScript(cssText)}</script>`;
     html = html.replace('<script nonce="' + nonce + '" src="', pre + '<script nonce="' + nonce + '" src="');
     html = html.replace("</body>", post + "</body>");
     return html;
@@ -599,6 +667,203 @@ async function main() {
     }
 
     // ---- Deterministic real-webview regression checks (no brittle ms ceilings or null-as-zero)
+
+    const saveEvidence = async (name, payload) => {
+      if (!EVIDENCE_DIR) return;
+      fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+      fs.writeFileSync(path.join(EVIDENCE_DIR, name + ".json"), JSON.stringify(payload, null, 2));
+      const shot = await probe("shot", { width: 440, height: 520 });
+      if (shot?.ok && typeof shot.dataUrl === "string") {
+        const b64 = shot.dataUrl.replace(/^data:image\/png;base64,/, "");
+        fs.writeFileSync(path.join(EVIDENCE_DIR, name + ".png"), Buffer.from(b64, "base64"));
+      }
+    };
+
+    // 10. Real-webview staggered batch progress (Tool lane: find_files + equal-name reads + error; parallel reads; Assist lane + Stop).
+    {
+      const wsDir = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath || path.join(T, "ws");
+      fs.mkdirSync(path.join(wsDir, "bp_a"), { recursive: true });
+      fs.mkdirSync(path.join(wsDir, "bp_b"), { recursive: true });
+      fs.writeFileSync(path.join(wsDir, "bp_slow.js"), "export const slow = 1;\n");
+      fs.writeFileSync(path.join(wsDir, "bp_a", "index.js"), "export const a = 1;\n");
+      fs.writeFileSync(path.join(wsDir, "bp_b", "index.js"), "export const b = 2;\n");
+
+      const origToolsFor = panel.toolsFor.bind(panel);
+      try {
+        // 10a. Tool lane: find_files held slow while bp_a/index.js, bp_b/index.js and missing file finish out of order.
+        {
+          const chat = Engine.newChat();
+          chat.model = "model-a"; chat.title = "Batch Tool"; chat.titleSource = "user";
+          panel.chat = chat; panel.post(); await sleep(60);
+          const findStarted = gate(), findRelease = gate();
+          const aDelay = gate();
+          let readsDone = 0;
+          const child = origToolsFor(chat);
+          const origRun = child.run.bind(child);
+          child.run = async (name, args, ctx) => {
+            if (name === "find_files") { findStarted.resolve(); await findRelease.promise; }
+            if (name === "read_file" && args?.path === "bp_a/index.js") await aDelay.promise;
+            const res = await origRun(name, args, ctx);
+            if (name === "read_file") readsDone++;
+            return res;
+          };
+          panel.toolsFor = () => child;
+          let turn = 0;
+          replyPlan = async ({ onText }) => {
+            turn++;
+            if (turn === 1) {
+              return {
+                content: "",
+                calls: [
+                  { id: "bt1", name: "find_files", arguments: JSON.stringify({ glob: "bp_**/*.js" }) },
+                  { id: "bt2", name: "read_file", arguments: JSON.stringify({ path: "bp_a/index.js" }) },
+                  { id: "bt3", name: "read_file", arguments: JSON.stringify({ path: "bp_b/index.js" }) },
+                  { id: "bt4", name: "read_file", arguments: JSON.stringify({ path: "bp_missing.js" }) },
+                ],
+                finishReason: "tool_calls", usage: { prompt_tokens: 60, completion_tokens: 20 }, credits: null, ms: 20,
+              };
+            }
+            onText("Batch tool finished END_BT.");
+            return { content: "Batch tool finished END_BT.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 10 }, credits: null, ms: 20 };
+          };
+          try {
+            await probe("setInput", { text: "Inspect bp files" });
+            await sleep(40);
+            await probe("triggerSend", { via: "enter" });
+            await findStarted.promise;
+            await until(() => readsDone >= 2, 5000, 20);
+            await sleep(250);
+            const mid1 = await probe("snapshot", { doubleRaf: true });
+            await saveEvidence("tool-batch-mid1", { mid1, readsDone });
+            aDelay.resolve();
+            await until(() => readsDone >= 3, 5000, 20);
+            await sleep(250);
+            const mid2 = await probe("snapshot", { doubleRaf: true });
+            await saveEvidence("tool-batch-mid2", { mid2, readsDone });
+            findRelease.resolve();
+            await until(() => !panel.isChatBusy(chat.id), 10000);
+            await until(async () => !(await probe("snapshot")).busyBody, 5000, 30);
+            await probe("clickFold");
+            await sleep(80);
+            const finalSnap = await probe("snapshot", { doubleRaf: true });
+            await saveEvidence("tool-batch-final", { finalSnap });
+
+            check("R10a Tool batch shows independent live checkmarks/error while slow find_files stays spinning",
+              mid1.steps.length === 4 && mid1.steps[0].running && mid1.steps[1].running && mid1.steps[2].ok && mid1.steps[3].failed
+              && mid2.steps[0].running && mid2.steps[1].ok && mid2.steps[2].ok && mid2.steps[3].failed
+              && finalSnap.steps.length === 4 && finalSnap.steps[0].ok && finalSnap.steps[1].ok && finalSnap.steps[2].ok && finalSnap.steps[3].failed,
+              { mid1: mid1.steps, mid2: mid2.steps, final: finalSnap.steps });
+          } finally {
+            aDelay.resolve();
+            findRelease.resolve();
+          }
+        }
+
+        // 10b. Tool lane: slow read_file held while fast equal-name read_file siblings finish (no subfolder AGENTS.md).
+        {
+          const chat = Engine.newChat();
+          chat.model = "model-a"; chat.title = "Batch Reads"; chat.titleSource = "user";
+          panel.chat = chat; panel.post(); await sleep(60);
+          const slowHit = gate(), slowRelease = gate();
+          const child = origToolsFor(chat);
+          const origRead = child.readResolved.bind(child);
+          child.readResolved = async (file, args, c, signal, bytes, ctx) => {
+            if (file.shown === "bp_slow.js") { slowHit.resolve(); await slowRelease.promise; }
+            return origRead(file, args, c, signal, bytes, ctx);
+          };
+          panel.toolsFor = () => child;
+          let turn = 0;
+          replyPlan = async ({ onText }) => {
+            turn++;
+            if (turn === 1) {
+              return {
+                content: "",
+                calls: [
+                  { id: "br1", name: "read_file", arguments: JSON.stringify({ path: "bp_slow.js" }) },
+                  { id: "br2", name: "read_file", arguments: JSON.stringify({ path: "bp_a/index.js" }) },
+                  { id: "br3", name: "read_file", arguments: JSON.stringify({ path: "bp_b/index.js" }) },
+                ],
+                finishReason: "tool_calls", usage: { prompt_tokens: 60, completion_tokens: 20 }, credits: null, ms: 20,
+              };
+            }
+            onText("Parallel reads done END_BR.");
+            return { content: "Parallel reads done END_BR.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 10 }, credits: null, ms: 20 };
+          };
+          try {
+            await probe("setInput", { text: "Read three files" });
+            await sleep(40);
+            await probe("triggerSend", { via: "enter" });
+            await slowHit.promise;
+            await sleep(400);
+            const midReads = await probe("snapshot", { doubleRaf: true });
+            await saveEvidence("tool-reads-mid", { midReads });
+            slowRelease.resolve();
+            await until(() => !panel.isChatBusy(chat.id), 10000);
+            await until(async () => !(await probe("snapshot")).busyBody, 5000, 30);
+            const finalReads = await probe("snapshot", { doubleRaf: true });
+            check("R10b parallel read_file batch settles fast equal-name siblings while slow first read stays spinning",
+              midReads.steps.length === 3 && midReads.steps[0].running && midReads.steps[1].ok && midReads.steps[2].ok
+              && !finalReads.busyBody,
+              { midReads: midReads.steps });
+          } finally {
+            slowRelease.resolve();
+          }
+        }
+
+        // 11. Assist lane: prose + slow find_files + fast reads, then Stop mid-batch -> zero false success on stopped sibling.
+        {
+          await cfg.update("assistModels", ["model-assist"], own.ConfigurationTarget.Global);
+          const chat = Engine.newChat();
+          chat.model = "model-assist"; chat.title = "Batch Assist"; chat.titleSource = "user";
+          panel.chat = chat; panel.post(); await sleep(60);
+          const findStarted = gate(), findRelease = gate();
+          let readsDone = 0;
+          const child = origToolsFor(chat);
+          const origRun = child.run.bind(child);
+          child.run = async (name, args, ctx) => {
+            if (name === "find_files") { findStarted.resolve(); await findRelease.promise; }
+            const res = await origRun(name, args, ctx);
+            if (name === "read_file") readsDone++;
+            return res;
+          };
+          panel.toolsFor = () => child;
+          replyPlan = async ({ onText }) => {
+            const body = 'Inspecting project files.\n```tool\n[{"tool":"find_files","glob":"bp_**/*.js"},{"tool":"read_file","path":"bp_a/index.js"},{"tool":"read_file","path":"bp_b/index.js"}]\n```';
+            onText(body);
+            return { content: body, calls: [], finishReason: "stop", usage: { prompt_tokens: 60, completion_tokens: 20 }, credits: null, ms: 20 };
+          };
+          try {
+            await probe("setInput", { text: "Inspect on Assist" });
+            await sleep(40);
+            await probe("triggerSend", { via: "enter" });
+            await findStarted.promise;
+            await until(() => readsDone >= 2, 5000, 20);
+            await sleep(350);
+            const assistMid = await probe("snapshot", { doubleRaf: true });
+            await saveEvidence("assist-batch-mid", { assistMid, readsDone });
+            await probe("clickStop");
+            await until(() => !panel.isChatBusy(chat.id), 10000);
+            await until(async () => !(await probe("snapshot")).busyBody, 5000, 30);
+            await probe("clickFold");
+            await sleep(80);
+            const assistStopped = await probe("snapshot", { doubleRaf: true });
+            await saveEvidence("assist-batch-stopped", { assistStopped });
+            check("R11 Assist batch settles fast reads while find_files is held and Stop marks held call neutral without false success",
+              assistMid.steps.length === 3 && assistMid.steps[0].running && assistMid.steps[1].ok && assistMid.steps[2].ok
+              && assistStopped.steps.length === 3 && assistStopped.steps[0].neutral && !assistStopped.steps[0].ok
+              && assistStopped.steps[1].ok && assistStopped.steps[2].ok,
+              { assistMid: assistMid.steps, assistStopped: assistStopped.steps });
+          } finally {
+            findRelease.resolve();
+            await cfg.update("assistModels", [], own.ConfigurationTarget.Global);
+          }
+        }
+      } finally {
+        panel.toolsFor = origToolsFor;
+      }
+    }
+
+    if (BATCH_ONLY) return;
 
     // 1. Gated final save in Tool AND Assist: single streamed answer throughout save (no #live duplicate),
     //    Thinking/Assist status cleared immediately with zero reappearance through idle, follow-up typing preserved.

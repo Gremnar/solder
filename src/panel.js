@@ -347,7 +347,7 @@ function inactiveStep(summary, text) {
   if (/^(Not run|Tests not run)\b/.test(summary) || text === TEXTS.notRunStopped ||
       text === RUN.skippedAfterDecline || text.startsWith(RUN.skippedAfterSteer)) return "skipped";
   if (/^(Declined|Tests declined)\b/.test(summary)) return "declined";
-  if (/ · stopped$/.test(summary) || summary === TESTS.stopped || text === TEXTS.stoppedRunning) return "stopped";
+  if (/ · stopped$/.test(summary) || summary === TESTS.stopped || summary === "Stopped" || /: Stopped\.$/.test(summary) || text === TEXTS.stoppedRunning) return "stopped";
 }
 
 const TRANSCRIPT_WINDOW = 40;
@@ -727,6 +727,7 @@ class SolderPanel {
         this.resetTests();
         this.resetRuns();
         this._clearLiveTimer();
+        this._stepPostQueued = false;
         if (this._clipboard?.timer) { clearTimeout(this._clipboard.timer); this._clipboard = null; }
         this.settingsScreen.close();
         this.setup.dispose();
@@ -3943,6 +3944,7 @@ class SolderPanel {
         active.runningSince = 0;
         active.runningRepeat = false;
         active.queuedCommand = "";
+        active.steps?.clear();
         if (noticeUp) break;
         setStatus(event.assistKind === "carry_over" ? "Carrying chat into a new Assist session…"
           : event.assistKind === "fresh" ? "Starting an Assist session…" : "Thinking…");
@@ -3950,7 +3952,30 @@ class SolderPanel {
       case "assist":
         if (event.kind === "ended") { clearWait(); active.finishing = false; setStatus("Assist session expired; carrying chat over…"); break; }
         return;
-      case "reply": case "ran": return;
+      case "reply": return;
+      case "ran": {
+        if (!event.id || event.name === "delegate" || event.name === "run" || event.name === "run_tests") return;
+        const steps = active.steps ??= new Map();
+        const runOutcome = event.failed ? inactiveStep(String(event.summary || ""), String(event.output || "")) : undefined;
+        steps.set(event.id, {
+          status: "done",
+          summary: event.summary,
+          failed: !!event.failed,
+          ...(runOutcome ? { runOutcome } : {}),
+          ms: typeof event.ms === "number" ? event.ms : null,
+          hasOutput: !!event.hasOutput,
+          output: typeof event.output === "string" ? event.output : "",
+        });
+        if (active.running === event.id) {
+          active.running = "";
+          active.runningSince = 0;
+          active.runningRepeat = false;
+        }
+        if (!isViewed) return;
+        this._itemsGen++;
+        this._schedulePost();
+        return;
+      }
       case "drafting":
         clearWait();
         active.finishing = false;
@@ -3992,21 +4017,35 @@ class SolderPanel {
         active.runningSince = 0;
         active.runningRepeat = false;
         active.queuedCommand = "";
+        active.steps?.clear();
         clearWait();
         if (!noticeUp) setStatus("");
         if (isViewed) this._itemsGen++;
         break;
-      case "message":
+      case "message": {
         this._resetRunLive(active);
-        active.running = "";
-        active.runningSince = 0;
-        active.runningRepeat = false;
+        const newest = active.chat?.messages?.at(-1);
+        if (newest?.role === "tool" && newest.tool_call_id) {
+          active.steps?.delete(newest.tool_call_id);
+          if (active.running === newest.tool_call_id) {
+            active.running = "";
+            active.runningSince = 0;
+            active.runningRepeat = false;
+          }
+        } else {
+          active.running = "";
+          active.runningSince = 0;
+          active.runningRepeat = false;
+          active.steps?.clear();
+        }
         active.queuedCommand = "";
         setStatus("");
         clearWait();
         if (active.finishing && active.chat.messages.length === active.publishedCount) return;
+        if (!isViewed && newest?.role === "tool") return;
         if (isViewed) this._itemsGen++;
         break;
+      }
       case "command-queued":
         active.finishing = false;
         active.running = "";
@@ -4017,16 +4056,27 @@ class SolderPanel {
         clearWait();
         if (isViewed) this._itemsGen++;
         break;
-      case "running":
+      case "running": {
         active.finishing = false;
+        const since = typeof event.since === "number" && event.since > 0 ? event.since : Date.now();
         active.running = event.id;
-        active.runningSince = typeof event.since === "number" && event.since > 0 ? event.since : Date.now();
+        active.runningSince = since;
         active.runningRepeat = !!event.repeat;
         active.queuedCommand = "";
+        if (event.id) {
+          const steps = active.steps ??= new Map();
+          const prev = steps.get(event.id);
+          if (!prev || prev.status !== "done") {
+            steps.set(event.id, { status: "running", since: prev?.since || since, repeat: !!event.repeat });
+          }
+        }
         setStatus("");
         clearWait();
-        if (isViewed) this._itemsGen++;
-        break;
+        if (!isViewed) return;
+        this._itemsGen++;
+        this._schedulePost();
+        return;
+      }
       case "titled": break; // the new title goes out with the state below
       case "approval":
         active.approvals.push(event);
@@ -4098,6 +4148,7 @@ class SolderPanel {
           active.runningSince = 0;
           active.runningRepeat = false;
           active.queuedCommand = "";
+          active.steps?.clear();
           active.approvals = [];
           if (interactive && !isViewed) {
             this.awayDone = [{ id: active.id, title }, ...this.awayDone.filter((entry) => entry.id !== active.id)].slice(0, 16);
@@ -6434,7 +6485,7 @@ class SolderPanel {
         }
       }
     }
-    if (!output) output = activeRun?.subagents?.get(id)?.output || "";
+    if (!output) output = activeRun?.subagents?.get(id)?.output || activeRun?.steps?.get(id)?.output || "";
     this.view.webview.postMessage({ type: "stepOutput", chatId: this.chat.id, id, output });
   }
 
@@ -6452,7 +6503,21 @@ class SolderPanel {
     const lastLen = typeof last?.content === "string" ? last.content.length : 0;
     const lastCalls = Array.isArray(last?.tool_calls) ? last.tool_calls.length : 0;
     const runApprovals = run && run.approvals?.length ? run.approvals.map((/** @type {any} */ a) => a.callId || a.id).join(",") : "";
-    return `${chat.id}|${this._itemsGen}|${this._itemsExtra}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${run ? 1 : 0}|${run ? run.running : ""}|${run ? run.runningSince : 0}|${run ? run.queuedCommand || "" : ""}|${runApprovals}|${chat.forkedFrom?.title || ""}`;
+    const runSteps = run?.steps?.size
+      ? [...run.steps.entries()].map(([id, s]) => `${id}:${s.status}:${s.failed ? 1 : 0}:${s.ms ?? ""}`).join(",")
+      : "";
+    return `${chat.id}|${this._itemsGen}|${this._itemsExtra}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${run ? 1 : 0}|${run ? run.running : ""}|${run ? run.runningSince : 0}|${run ? run.queuedCommand || "" : ""}|${runApprovals}|${runSteps}|${chat.forkedFrom?.title || ""}`;
+  }
+
+  /** Coalesce synchronous bursts of per-step progress events (e.g. parallel read launches) into one panel post. */
+  _schedulePost() {
+    if (this._stepPostQueued) return;
+    this._stepPostQueued = true;
+    queueMicrotask(() => {
+      if (!this._stepPostQueued) return;
+      this._stepPostQueued = false;
+      this.post();
+    });
   }
 
   /** Cancel any queued webview delta-coalescing timer. */
@@ -6494,6 +6559,7 @@ class SolderPanel {
   }
 
   post() {
+    this._stepPostQueued = false;
     this.updateStatusBar(); // the chat shown may have changed (opened, new, deleted): the bar is that chat's
     if (!this.view) return;
     if (this.view.visible === false) { this._dirtyPost = true; return; }
@@ -6726,8 +6792,13 @@ class SolderPanel {
     }
     const activeRun = this.runs.get(this.chat.id);
     for (const step of steps.values()) {
-      if (!step.pending) { activeRun?.subagents?.delete(step.id); continue; }
+      if (!step.pending) {
+        activeRun?.subagents?.delete(step.id);
+        activeRun?.steps?.delete(step.id);
+        continue;
+      }
       const sub = activeRun?.subagents?.get(step.id);
+      const live = activeRun?.steps?.get(step.id);
       if (sub?.done) {
         Object.assign(step, { pending: false, running: false, summary: sub.label, failed: sub.failed, hasOutput: !!sub.output });
       } else if (sub) {
@@ -6736,11 +6807,12 @@ class SolderPanel {
         step.since = sub.since;
       } else if (step.name === "run") {
         step.hasOutput = !!(step.commandPreview || step.label !== "Run");
-        if (activeRun && step.id === activeRun.running) {
+        const runLive = live?.status === "running" ? live : null;
+        if (activeRun && (runLive || step.id === activeRun.running)) {
           step.running = true;
-          step.since = activeRun.runningSince;
+          step.since = runLive?.since ?? activeRun.runningSince;
           step.runState = "running";
-          step.runStatus = activeRun.runningRepeat ? "Running · remembered" : "Running";
+          step.runStatus = (runLive ? runLive.repeat : activeRun.runningRepeat) ? "Running · remembered" : "Running";
         } else if (activeRun && activeRun.approvals?.some((/** @type {any} */ a) => a.name === "run" && a.callId === step.id)) {
           step.running = false;
           step.runState = "approval";
@@ -6754,6 +6826,19 @@ class SolderPanel {
           step.runState = "queued";
           step.runStatus = "Queued";
         }
+      } else if (live?.status === "done") {
+        Object.assign(step, {
+          pending: false,
+          running: false,
+          summary: live.summary,
+          failed: !!live.failed,
+          ...(live.runOutcome ? { runOutcome: live.runOutcome } : {}),
+          hasOutput: !!live.hasOutput,
+          ms: typeof live.ms === "number" ? live.ms : null,
+        });
+      } else if (live?.status === "running") {
+        step.running = true;
+        step.since = live.since;
       } else {
         step.running = !!activeRun && step.id === activeRun.running;
         if (step.running) step.since = activeRun.runningSince; // the panel shows a clock on it

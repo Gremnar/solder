@@ -172,6 +172,8 @@ class RunRegistry {
       runningSince: 0,
       runningRepeat: false,
       queuedCommand: "",
+      /** @type {Map<string, any>} */
+      steps: new Map(),
       approvals: [],
       answerTokens: 0,
       compactProblem: "",

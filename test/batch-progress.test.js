@@ -1,0 +1,559 @@
+// @ts-check
+"use strict";
+// Focused behavior tests for live per-tool batch progress (Tool & Assist lanes, out-of-order completion,
+// equal names, subfolder AGENTS.md ordering, Stop/error/skip truthfulness, cross-chat independence, and persistence).
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const Module = /** @type {any} */ (require("node:module"));
+
+/** @type {string} */
+let activeWs = "";
+const vscodeStub = /** @type {any} */ ({
+  ConfigurationTarget: { Global: 1 },
+  FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
+  StatusBarAlignment: { Right: 2 },
+  Uri: { file: (/** @type {string} */ fsPath) => ({ scheme: "file", fsPath, toString: () => "file://" + fsPath }) },
+  RelativePattern: class RelativePattern { constructor(/** @type {any} */ base, /** @type {string} */ pattern) { this.base = base; this.pattern = pattern; } },
+  languages: { onDidChangeDiagnostics: () => ({ dispose() {} }), getDiagnostics: () => [] },
+  window: {
+    showInformationMessage: async () => undefined,
+    showWarningMessage: async () => undefined,
+    visibleTextEditors: [],
+    activeTextEditor: undefined,
+    createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+    onDidChangeActiveTextEditor: () => ({ dispose() {} }),
+    onDidChangeWindowState: () => ({ dispose() {} }),
+    onDidChangeTextEditorSelection: () => ({ dispose() {} }),
+  },
+  workspace: {
+    isTrusted: true,
+    get workspaceFolders() { return activeWs ? [{ uri: { scheme: "file", fsPath: activeWs }, name: path.basename(activeWs), index: 0 }] : []; },
+    textDocuments: [],
+    fs: {
+      stat: async (/** @type {{fsPath: string}} */ uri) => {
+        const st = await fs.promises.stat(uri.fsPath);
+        return { type: st.isDirectory() ? 2 : 1, size: st.size, mtime: st.mtimeMs, ctime: st.ctimeMs };
+      },
+    },
+    openTextDocument: async (/** @type {{fsPath: string}} */ uri) => {
+      const text = await fs.promises.readFile(uri.fsPath, "utf8");
+      const lines = text.split(/\r?\n/);
+      return {
+        uri, isDirty: false, isClosed: false, version: 1,
+        lineCount: lines.length,
+        lineAt: (/** @type {number} */ i) => ({ text: lines[i] || "" }),
+        getText: () => text,
+      };
+    },
+    findFiles: async () => [],
+    getConfiguration: () => ({
+      inspect: () => ({ defaultValue: "", globalValue: undefined }),
+      get: (/** @type {string} */ _k, /** @type {any} */ d) => d,
+      update: async () => {},
+    }),
+    onDidChangeConfiguration: () => ({ dispose() {} }),
+  },
+});
+
+const origLoad = Module._load;
+Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => name === "vscode" ? vscodeStub : origLoad.call(Module, name, ...rest);
+const { SolderPanel } = require("../src/panel.js");
+const { Engine } = require("../src/engine.js");
+const { WorkspaceTools } = require("../src/tools.js");
+const { RunRegistry, PathLock } = require("../src/runs.js");
+const { Log } = require("../src/log.js");
+const { ChatStore } = require("../src/store.js");
+Module._load = origLoad;
+
+const gate = () => { /** @type {() => void} */ let resolve = () => {}; const promise = new Promise((r) => { resolve = () => r(undefined); }); return { promise, resolve }; };
+const sleep = (/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms));
+async function until(/** @type {() => any} */ fn, ms = 4000, step = 15) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const val = await fn();
+    if (val) return val;
+    await sleep(step);
+  }
+  return fn();
+}
+
+/** @param {string} root @param {{assist?: boolean, realStore?: boolean}} [opts] */
+function makeHarness(root, opts = {}) {
+  activeWs = root;
+  const gs = path.join(root, ".gs-" + Math.random().toString(36).slice(2, 8));
+  fs.mkdirSync(gs, { recursive: true });
+  /** @type {string[]} */
+  const logs = [];
+  /** @type {any[]} */
+  const posted = [];
+  let saveCount = 0;
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+  const chat = Object.assign(Engine.newChat(), { model: opts.assist ? "model-assist" : "model-a", title: "Batch", titleSource: "user" });
+  const realStore = opts.realStore ? new ChatStore(gs, { homes: () => [root], homeOf: () => root }) : null;
+  const store = realStore ? Object.assign(realStore, {
+    save: async (/** @type {any} */ c, /** @type {any} */ o) => { saveCount++; return ChatStore.prototype.save.call(realStore, c, o); },
+  }) : {
+    removed: new Set(), known: new Set(),
+    save: async () => { saveCount++; },
+    held: () => chat,
+    batchAlive: () => false,
+  };
+  const panel = Object.assign(Object.create(SolderPanel.prototype), {
+    context: { globalStorageUri: { fsPath: gs }, extensionUri: { fsPath: path.resolve(__dirname, "..") } },
+    log: new Log({ appendLine: (/** @type {string} */ l) => logs.push(l) }),
+    tools,
+    store,
+    runs: new RunRegistry(),
+    pathLock: new PathLock(),
+    errors: new Map(),
+    lastAnswers: new Map(),
+    unreadChats: new Map(),
+    awayDone: [],
+    compactHolds: new Map(),
+    drafts: new Map(),
+    draftReceipts: new Map(),
+    noteReceipts: new Map(),
+    submitting: new Set(),
+    editing: new Set(),
+    childRuns: new Map(),
+    chat,
+    _chat: chat,
+    models: [{ id: "model-a", name: "Model A" }, { id: "model-assist", name: "Model Assist" }],
+    projects: { has: () => false, paths: () => [] },
+    projectNames: new Map(),
+    knowledge: { pending: new Map(), memory: null },
+    preview: { onFileChanged: async () => false, currentInfo: () => null },
+    setup: { view: null },
+    settingsScreen: { view: null },
+    projectsView: null,
+    _itemsGen: 0,
+    _itemsCache: { key: "", items: [] },
+    _postedItems: null,
+    _itemsExtra: 0,
+    view: { visible: true, webview: { postMessage: (/** @type {any} */ m) => { posted.push(m); return Promise.resolve(true); } } },
+    tryPost: (/** @type {any} */ _v, /** @type {any} */ m) => { posted.push(m); return Promise.resolve(true); },
+    updateStatusBar() {},
+    notifyAway() {},
+    scopedChats: () => [],
+    elsewhere: () => [],
+    pet: () => ({ on: false, pet: "bit", corner: false }),
+    inlineAttachments: () => new Set(),
+    composerVersion: () => "v1",
+    settings: () => ({
+      model: "model-a", modelLocked: false, effortLocked: false, effort: "medium",
+      compactAt: 100000, maxRounds: 0, assistMaxRounds: 10,
+      assistModels: opts.assist ? ["model-assist"] : [], toolModels: "",
+      readOnly: false, cacheDiscount: "off", allowDelegate: false,
+    }),
+    recipientModel: (/** @type {any} */ c, /** @type {any} */ s) => c.model || s.model,
+    countsTowardCap: (/** @type {any} */ _c, /** @type {string} */ m) => m !== "model-assist",
+    toolsFor: (/** @type {any} */ c) => tools.forChat(c),
+    promptContext: () => ({ workspace: root, folders: [root], instructions: [], rules: "", docs: [], skills: [], skillsFolder: "" }),
+    testsOffered: () => false,
+    commandsOffered: () => false,
+    _removeAwayDone() {},
+    _clearLiveTimer() {},
+    _resetPostedLive() {},
+    _resetRunLive(/** @type {any} */ r) { r.live = ""; },
+  });
+  return { panel, chat, tools, logs, posted, getSaves: () => saveCount, realStore };
+}
+
+test("Tool lane batch shows per-tool start, independent out-of-order completion and errors while slow sibling is held, preserving wire order, fold/reload and minimal saves", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-bp-tool-"));
+  t.after(() => { activeWs = ""; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  fs.mkdirSync(path.join(root, "a"), { recursive: true });
+  fs.mkdirSync(path.join(root, "b"), { recursive: true });
+  fs.writeFileSync(path.join(root, "a", "index.js"), "export const a = 1;\n");
+  fs.writeFileSync(path.join(root, "b", "index.js"), "export const b = 2;\n");
+
+  const { panel, chat, tools, logs, posted, getSaves, realStore } = makeHarness(root, { realStore: true });
+  const findStarted = gate(), findRelease = gate();
+  const aGate = gate();
+  const childTools = tools.forChat(chat);
+  const origRun = childTools.run.bind(childTools);
+  childTools.run = async (name, args, ctx) => {
+    if (name === "find_files") { findStarted.resolve(); await findRelease.promise; }
+    if (name === "read_file" && args.path === "a/index.js") await aGate.promise;
+    return origRun(name, args, ctx);
+  };
+  panel.toolsFor = () => childTools;
+
+  let turn = 0;
+  panel.replyFor = async () => {
+    turn++;
+    if (turn === 1) {
+      return {
+        content: "",
+        calls: [
+          { id: "c1", name: "find_files", arguments: JSON.stringify({ glob: "**/*.js" }) },
+          { id: "c2", name: "read_file", arguments: JSON.stringify({ path: "a/index.js" }) },
+          { id: "c3", name: "read_file", arguments: JSON.stringify({ path: "b/index.js" }) },
+          { id: "c4", name: "read_file", arguments: JSON.stringify({ path: "missing.js" }) },
+        ],
+        finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 20 }, ms: 10,
+      };
+    }
+    return { content: "All checked.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 10 };
+  };
+
+  const run = panel.beginRun(chat, { tools: childTools });
+  const exec = panel.executeRun(run, () => run.engine.ask(chat, "Check files"));
+  await findStarted.promise;
+
+  // Phase 1: c3 (b/index.js) and c4 (missing.js) finish while c1 (find_files) and c2 (a/index.js) are still running.
+  const phase1 = await until(() => {
+    const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+    return steps.length === 4 && !steps[2].pending && !steps[3].pending ? steps : null;
+  });
+  assert.ok(phase1, "fast siblings settle while slow siblings remain running");
+  assert.deepEqual(phase1.map((/** @type {any} */ s) => s.id), ["c1", "c2", "c3", "c4"], "stable authored order");
+  assert.equal(phase1[0].pending, true);
+  assert.equal(phase1[0].running, true, "slow find_files keeps spinner");
+  assert.equal(phase1[1].pending, true);
+  assert.equal(phase1[1].running, true, "held a/index.js keeps spinner simultaneously");
+  assert.equal(phase1[2].pending, false);
+  assert.equal(phase1[2].failed, false);
+  assert.match(phase1[2].summary, /Read b\/index\.js/);
+  assert.equal(phase1[3].pending, false);
+  assert.equal(phase1[3].failed, true, "missing file immediately shows real error");
+  assert.match(phase1[3].summary, /missing\.js/);
+
+  // Clicking a completed sibling before the batch ends serves its output immediately.
+  panel.sendStepOutput("c3");
+  const liveOut = posted.findLast((m) => m.type === "stepOutput" && m.id === "c3");
+  assert.match(liveOut?.output || "", /export const b = 2/);
+
+  // No repeated persistence while reads complete in-flight (only ask + beginBatch so far).
+  const savesMid = getSaves();
+  assert.equal(savesMid, 2, "no per-read disk saves mid-batch");
+
+  // Phase 2: release a/index.js while find_files is STILL held -> c2 completes independently.
+  aGate.resolve();
+  const phase2 = await until(() => {
+    const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+    return !steps[1].pending ? steps : null;
+  });
+  assert.equal(phase2[0].pending, true);
+  assert.equal(phase2[0].running, true, "find_files still spinning");
+  assert.equal(phase2[1].pending, false);
+  assert.equal(phase2[1].failed, false);
+  assert.match(phase2[1].summary, /Read a\/index\.js/);
+  // Output channel log count matches exactly the 3 finished tools (no extra log traffic).
+  assert.equal(logs.filter((l) => / tool /.test(l)).length, 3);
+
+  // Release find_files and finish turn.
+  findRelease.resolve();
+  await exec;
+
+  // Authored result order in persisted chat.messages is strictly preserved.
+  const toolMsgs = chat.messages.filter((m) => m.role === "tool");
+  assert.deepEqual(toolMsgs.map((m) => m.tool_call_id), ["c1", "c2", "c3", "c4"]);
+  assert.equal(logs.filter((l) => / tool /.test(l)).length, 4, "one ran log line per tool");
+
+  // Folded turn and reloaded chat preserve summaries, failures, and durations.
+  const fold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
+  assert.ok(fold);
+  assert.equal(fold.steps, 4);
+  assert.equal(fold.failed, 1);
+  const reloaded = /** @type {any} */ (realStore).load(chat.id);
+  panel.chat = reloaded;
+  panel._itemsGen++;
+  const reloadFold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
+  assert.equal(reloadFold.steps, 4);
+  assert.equal(reloadFold.failed, 1);
+  assert.deepEqual(reloadFold.items.filter((/** @type {any} */ i) => i.kind === "step").map((/** @type {any} */ s) => s.id), ["c1", "c2", "c3", "c4"]);
+});
+
+test("parallel read_file calls finish independently when no subfolder AGENTS.md exists, and still preserve rule ordering when one does", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-bp-rules-"));
+  t.after(() => { activeWs = ""; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  fs.mkdirSync(path.join(root, "plain"), { recursive: true });
+  fs.mkdirSync(path.join(root, "ruled"), { recursive: true });
+  fs.writeFileSync(path.join(root, "plain", "slow.js"), "const s = 1;\n");
+  fs.writeFileSync(path.join(root, "plain", "fast.js"), "const f = 2;\n");
+  fs.writeFileSync(path.join(root, "ruled", "first.js"), "const r1 = 1;\n");
+  fs.writeFileSync(path.join(root, "ruled", "second.js"), "const r2 = 2;\n");
+  fs.writeFileSync(path.join(root, "ruled", "AGENTS.md"), "Always keep rule on first read.\n");
+
+  // Part A: no subfolder rules -> fast.js completes immediately while slow.js is held, with true short ms.
+  {
+    const { panel, chat, tools } = makeHarness(root);
+    const slowHit = gate(), slowRelease = gate();
+    const childTools = tools.forChat(chat);
+    const origRead = childTools.readResolved.bind(childTools);
+    childTools.readResolved = async (file, args, c, signal, bytes, ctx) => {
+      if (file.shown === "plain/slow.js") { slowHit.resolve(); await slowRelease.promise; }
+      return origRead(file, args, c, signal, bytes, ctx);
+    };
+    panel.toolsFor = () => childTools;
+    let turn = 0;
+    panel.replyFor = async () => ++turn === 1 ? {
+      content: "",
+      calls: [
+        { id: "p1", name: "read_file", arguments: JSON.stringify({ path: "plain/slow.js" }) },
+        { id: "p2", name: "read_file", arguments: JSON.stringify({ path: "plain/fast.js" }) },
+      ],
+      finishReason: "tool_calls", usage: { prompt_tokens: 40, completion_tokens: 10 }, ms: 5,
+    } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 50, completion_tokens: 5 }, ms: 5 };
+
+    const run = panel.beginRun(chat, { tools: childTools });
+    const exec = panel.executeRun(run, () => run.engine.ask(chat, "Read plain files"));
+    await slowHit.promise;
+    const mid = await until(() => {
+      const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+      return steps.length === 2 && !steps[1].pending ? steps : null;
+    });
+    assert.ok(mid, "plain/fast.js completes while plain/slow.js is still held");
+    assert.equal(mid[0].pending, true);
+    assert.equal(mid[0].running, true);
+    assert.equal(mid[1].pending, false);
+    assert.equal(mid[1].failed, false);
+    await sleep(120);
+    slowRelease.resolve();
+    await exec;
+    const [m1, m2] = chat.messages.filter((m) => m.role === "tool");
+    assert.ok((m1.meta.ms || 0) >= 100 && (m2.meta.ms || 0) < (m1.meta.ms || 0), "fast read keeps its real shorter duration");
+  }
+
+  // Part B: subfolder AGENTS.md present -> first.js still claims the rule even when second.js opens first.
+  {
+    const { panel, chat, tools } = makeHarness(root);
+    const secondOpened = gate();
+    const origOpen = vscodeStub.workspace.openTextDocument;
+    t.mock.method(vscodeStub.workspace, "openTextDocument", async (/** @type {any} */ uri) => {
+      if (String(uri.fsPath).endsWith("first.js")) await secondOpened.promise;
+      const doc = await origOpen(uri);
+      if (String(uri.fsPath).endsWith("second.js")) secondOpened.resolve();
+      return doc;
+    });
+    let turn = 0;
+    panel.replyFor = async () => ++turn === 1 ? {
+      content: "",
+      calls: [
+        { id: "r1", name: "read_file", arguments: JSON.stringify({ path: "ruled/first.js" }) },
+        { id: "r2", name: "read_file", arguments: JSON.stringify({ path: "ruled/second.js" }) },
+      ],
+      finishReason: "tool_calls", usage: { prompt_tokens: 40, completion_tokens: 10 }, ms: 5,
+    } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 50, completion_tokens: 5 }, ms: 5 };
+
+    const run = panel.beginRun(chat);
+    await panel.executeRun(run, () => run.engine.ask(chat, "Read ruled files"));
+    const [m1, m2] = chat.messages.filter((m) => m.role === "tool");
+    assert.match(m1.content, /Always keep rule on first read\./, "first read in request order owns subfolder AGENTS.md");
+    assert.doesNotMatch(m2.content, /Always keep rule on first read\./, "second read does not duplicate AGENTS.md");
+  }
+});
+
+test("Assist lane staggered batch shows independent completion while slow sibling is held", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-bp-assist-"));
+  t.after(() => { activeWs = ""; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  fs.writeFileSync(path.join(root, "one.js"), "export const one = 1;\n");
+  fs.writeFileSync(path.join(root, "two.js"), "export const two = 2;\n");
+
+  const { panel, chat, tools } = makeHarness(root, { assist: true });
+  const findStarted = gate(), findRelease = gate();
+  const childTools = tools.forChat(chat);
+  const origRun = childTools.run.bind(childTools);
+  childTools.run = async (name, args, ctx) => {
+    if (name === "find_files") { findStarted.resolve(); await findRelease.promise; }
+    return origRun(name, args, ctx);
+  };
+  panel.toolsFor = () => childTools;
+
+  let turn = 0;
+  panel.replyFor = async (_run, req) => {
+    turn++;
+    if (turn === 1) {
+      const body = 'Inspecting files.\n```tool\n[{"tool":"find_files","glob":"**/*.js"},{"tool":"read_file","path":"one.js"},{"tool":"read_file","path":"two.js"}]\n```';
+      req.onText?.(body);
+      return { content: body, calls: [], finishReason: "stop", usage: { prompt_tokens: 50, completion_tokens: 20 }, ms: 10 };
+    }
+    req.onText?.("Assist complete.");
+    return { content: "Assist complete.", calls: [], finishReason: "stop", usage: { prompt_tokens: 60, completion_tokens: 5 }, ms: 10 };
+  };
+
+  const run = panel.beginRun(chat, { tools: childTools, counted: false });
+  const exec = panel.executeRun(run, () => run.engine.ask(chat, "Check on Assist"));
+  await findStarted.promise;
+
+  const mid = await until(() => {
+    const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+    return steps.length === 3 && !steps[1].pending && !steps[2].pending ? steps : null;
+  });
+  assert.ok(mid, "Assist fast reads settle while find_files is held");
+  assert.equal(mid[0].pending, true);
+  assert.equal(mid[0].running, true);
+  assert.equal(mid[1].pending, false);
+  assert.equal(mid[1].failed, false);
+  assert.equal(mid[2].pending, false);
+  assert.equal(mid[2].failed, false);
+
+  findRelease.resolve();
+  await exec;
+  assert.equal(chat.messages.filter((m) => m.role === "tool").length, 3);
+});
+
+test("Stop, approval decline/skip never show false success, and background chat batches stay isolated from viewed chat", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-bp-stop-"));
+  t.after(() => { activeWs = ""; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  fs.writeFileSync(path.join(root, "fast.js"), "export const f = 1;\n");
+  fs.writeFileSync(path.join(root, "slow.js"), "export const s = 2;\n");
+
+  // 1. Stop mid-batch: completed sibling keeps ok; running siblings become stopped (never ok); unstarted repeat/later call becomes skipped.
+  {
+    const { panel, chat, tools, posted } = makeHarness(root);
+    const findStarted = gate(), neverResolve = gate();
+    const childTools = tools.forChat(chat);
+    const origRun = childTools.run.bind(childTools);
+    childTools.run = async (name, args, ctx) => {
+      if (name === "find_files") { findStarted.resolve(); await neverResolve.promise; }
+      if (name === "read_file" && args.path === "slow.js") await neverResolve.promise;
+      return origRun(name, args, ctx);
+    };
+    panel.toolsFor = () => childTools;
+
+    const observedStates = /** @type {Map<string, any[]>} */ (new Map());
+    const origPost = panel.tryPost;
+    panel.tryPost = (_v, m) => {
+      if (m.type === "state" && Array.isArray(m.chat?.items)) {
+        for (const it of m.chat.items) {
+          if (it.kind === "step") (observedStates.get(it.id) ?? observedStates.set(it.id, []).get(it.id)).push({ pending: it.pending, running: it.running, failed: it.failed, runOutcome: it.runOutcome });
+        }
+      }
+      return origPost(_v, m);
+    };
+
+    panel.replyFor = async () => ({
+      content: "",
+      calls: [
+        { id: "s1", name: "find_files", arguments: JSON.stringify({ glob: "**/*.js" }) },
+        { id: "s2", name: "read_file", arguments: JSON.stringify({ path: "fast.js" }) },
+        { id: "s3", name: "read_file", arguments: JSON.stringify({ path: "slow.js" }) },
+        // Duplicate of s2 breaks startAhead so s4 stays unstarted until wire turn -> skipped on Stop.
+        { id: "s4", name: "read_file", arguments: JSON.stringify({ path: "fast.js" }) },
+      ],
+      finishReason: "tool_calls", usage: { prompt_tokens: 40, completion_tokens: 10 }, ms: 5,
+    });
+
+    const run = panel.beginRun(chat, { tools: childTools });
+    const exec = panel.executeRun(run, () => run.engine.ask(chat, "Run and stop"));
+    await findStarted.promise;
+    await until(() => {
+      const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+      return steps.length === 4 && !steps[1].pending && steps[0].running && steps[2].running && !steps[3].running;
+    });
+    run.engine.stop();
+    await exec;
+
+    // Stopped (s1, s3) and skipped (s4) NEVER appeared as pending:false, failed:false!
+    for (const id of ["s1", "s3", "s4"]) {
+      const history = observedStates.get(id) || [];
+      assert.equal(history.some((h) => !h.pending && !h.failed), false, `${id} never showed false success`);
+    }
+    const fold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
+    const finalSteps = fold.items.filter((/** @type {any} */ i) => i.kind === "step");
+    assert.equal(finalSteps[0].runOutcome, "stopped");
+    assert.equal(finalSteps[1].failed, false, "already-completed sibling kept truthful ok");
+    assert.equal(finalSteps[2].runOutcome, "stopped");
+    assert.equal(finalSteps[3].runOutcome, "skipped");
+  }
+
+  // 1b. Approval-gated call: sibling after it stays waiting (no synthetic progress), decline marks declined + skipped (never ok).
+  {
+    const { panel, chat, tools, posted } = makeHarness(root);
+    const outside = path.join(os.tmpdir(), "solder-bp-outside-" + Date.now().toString(36) + ".txt");
+    fs.writeFileSync(outside, "outside\n");
+    t.after(() => fs.rmSync(outside, { force: true }));
+    const childTools = tools.forChat(chat);
+    panel.toolsFor = () => childTools;
+
+    const observed = /** @type {Map<string, any[]>} */ (new Map());
+    const origPost = panel.tryPost;
+    panel.tryPost = (_v, m) => {
+      if (m.type === "state" && Array.isArray(m.chat?.items)) {
+        for (const it of m.chat.items) {
+          if (it.kind === "step") (observed.get(it.id) ?? observed.set(it.id, []).get(it.id)).push({ pending: it.pending, running: it.running, failed: it.failed });
+        }
+      }
+      return origPost(_v, m);
+    };
+
+    let turn = 0;
+    panel.replyFor = async () => ++turn === 1 ? {
+      content: "",
+      calls: [
+        { id: "a1", name: "read_file", arguments: JSON.stringify({ path: outside }) },
+        { id: "a2", name: "read_file", arguments: JSON.stringify({ path: "fast.js" }) },
+      ],
+      finishReason: "tool_calls", usage: { prompt_tokens: 40, completion_tokens: 10 }, ms: 5,
+    } : { content: "Understood.", calls: [], finishReason: "stop", usage: { prompt_tokens: 50, completion_tokens: 5 }, ms: 5 };
+
+    const run = panel.beginRun(chat, { tools: childTools });
+    const exec = panel.executeRun(run, () => run.engine.ask(chat, "Read outside"));
+    await until(() => run.approvals.length === 1);
+    const mid = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+    assert.equal(mid[0].pending, true);
+    assert.equal(mid[0].running, false, "approval-gated call is not running before decision");
+    assert.equal(mid[1].pending, true);
+    assert.equal(mid[1].running, false, "later sibling stays waiting behind approval");
+    run.engine.decide(run.approvals[0].id, { decision: "decline" });
+    await exec;
+
+    for (const id of ["a1", "a2"]) {
+      assert.equal((observed.get(id) || []).some((h) => !h.pending && !h.failed), false, `${id} never showed false success`);
+    }
+    const fold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
+    const finalSteps = fold.items.filter((/** @type {any} */ i) => i.kind === "step");
+    assert.equal(finalSteps[0].runOutcome, "declined");
+    assert.equal(finalSteps[1].runOutcome, "skipped");
+  }
+
+  // 2. Cross-chat independence: background chat batch never posts to viewed chat or bleeds steps/drafts.
+  {
+    const { panel, chat: chatA, tools, posted } = makeHarness(root);
+    const chatB = Object.assign(Engine.newChat(), { model: "model-a", title: "Background B", titleSource: "user" });
+    panel.drafts.set(chatA.id, [{ id: "d1", kind: "paste", name: "keep.txt", lines: 1, text: "draft" }]);
+    const bHold = gate(), bRelease = gate();
+    const bTools = tools.forChat(chatB);
+    const origRun = bTools.run.bind(bTools);
+    bTools.run = async (name, args, ctx) => {
+      if (name === "find_files") { bHold.resolve(); await bRelease.promise; }
+      return origRun(name, args, ctx);
+    };
+    let turn = 0;
+    panel.replyFor = async () => ++turn === 1 ? {
+      content: "",
+      calls: [
+        { id: "b1", name: "find_files", arguments: JSON.stringify({ glob: "**/*.js" }) },
+        { id: "b2", name: "read_file", arguments: JSON.stringify({ path: "fast.js" }) },
+      ],
+      finishReason: "tool_calls", usage: { prompt_tokens: 40, completion_tokens: 10 }, ms: 5,
+    } : { content: "B done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 50, completion_tokens: 5 }, ms: 5 };
+
+    const runB = panel.beginRun(chatB, { tools: bTools });
+    const execB = panel.executeRun(runB, () => runB.engine.ask(chatB, "Bg work"));
+    await bHold.promise;
+    await sleep(40);
+    const postsBeforeSwitch = posted.length;
+    // Wait for b2 to complete in background while viewing chatA.
+    await until(() => runB.steps.get("b2")?.status === "done");
+    await sleep(30);
+    assert.equal(posted.length, postsBeforeSwitch, "background tool progress causes zero redraw posts to viewed chat A");
+    assert.deepEqual(panel.items().items, [], "viewed chat A has zero step bleed");
+    assert.equal(panel.drafts.get(chatA.id)?.length, 1, "viewed chat A draft untouched");
+
+    // Switching to chatB immediately renders b1 running and b2 done.
+    panel.chat = chatB;
+    const bSteps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+    assert.equal(bSteps[0].running, true);
+    assert.equal(bSteps[1].pending, false);
+    assert.equal(bSteps[1].failed, false);
+
+    bRelease.resolve();
+    await execB;
+  }
+});

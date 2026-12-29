@@ -1181,7 +1181,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           // A launched worker owns a real result even if Stop, policy or the budget changed.
           seen.add(fingerprint(name, parsed.args));
           if (!skip && together(index)) startAhead(index);
-          this.emit({ type: "running", chat: chat.id, id: call.id, label });
           result = await /** @type {Promise<ToolResult>} */ (ahead.get(index));
         } else if (skip) {
           result = { output: skip, summary: "Not run: " + label, failed: true };
@@ -1302,7 +1301,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             ahead.set(index, work);
             work.catch(() => {});
             if (started || (readReason !== undefined ? !readReason : together(index))) startAhead(index);
-            if (started) this.emit({ type: "running", chat: chat.id, id: call.id, label }); // the one now waited for
             return work;
           };
           if (!started && this.host.prepareReads && (name === "read_file" || name === "find_files")) {
@@ -1599,7 +1597,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     catch { result = stopped(); }
     const ms = Date.now() - began;
     if (result.output === TESTS.changed && !current()) result = stopped();
-    this.emit({ type: "ran", chat: chat.id, name: "run_tests", ms, failed: !!result.failed, chars: result.output.length });
+    this.emit({ type: "ran", chat: chat.id, id: callId, name: "run_tests", ms, failed: !!result.failed, chars: result.output.length });
     return { ...result, ms, invocation: { command: plan.command, cwd: plan.cwd, repeat: plan.allowed } };
   }
 
@@ -1672,7 +1670,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const ms = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : undefined;
     if (result.output === RUN.changed && !current()) result = stopped();
     else if (signal.aborted && !result.failed) result = { ...result, failed: true, summary: result.summary + " · stopped" };
-    this.emit({ type: "ran", chat: chat.id, name: "run", ms: ms ?? 0, failed: !!result.failed, chars: result.output.length });
+    this.emit({ type: "ran", chat: chat.id, id: callId, name: "run", ms: ms ?? 0, failed: !!result.failed, chars: result.output.length });
     return { ...result, ...(ms !== undefined ? { ms } : {}), invocation: { command: plan.command, cwd: plan.cwd, repeat: allowed, kind: "run" } };
   }
 
@@ -1707,8 +1705,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           summary: "Declined: " + label + (note ? " · with your note" : ""), failed: true, declined: true };
       }
     }
-    this.emit({ type: "running", chat: chat.id, id, label });
     const began = Date.now();
+    this.emit({ type: "running", chat: chat.id, id, label, since: began });
     let result;
     try {
       const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, onChange, exactScope,
@@ -1724,11 +1722,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       this.emit({ type: "usage", chat: chat.id, answer: this.answerTokens, total: chat.usage.tokens, prompt: 0 });
     }
     result = { ...result, ms: Date.now() - began };
-    this.emit({ type: "ran", chat: chat.id, name, ms: result.ms, failed: !!result.failed, chars: String(result.output || "").length });
     if (note) {
       result = { ...result, keep: [result.keep, TEXTS.userNote(note)].filter(Boolean).join("\n\n"),
         summary: result.summary + " · with your note" };
     }
+    const rawOut = String(result.output || "");
+    const liveOut = name === "delegate" ? "" : result.keep ? rawOut + "\n\n" + result.keep : rawOut;
+    this.emit({ type: "ran", chat: chat.id, id, name, ms: result.ms, failed: !!result.failed, chars: rawOut.length,
+      summary: result.summary, hasOutput: !!liveOut,
+      ...(liveOut ? { output: liveOut.length > 6_000 ? liveOut.slice(0, 6_000) + "\n…" : liveOut } : {}) });
     return result;
   }
 
