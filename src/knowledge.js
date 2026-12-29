@@ -15,10 +15,17 @@ const SECRET = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+(?:\S{20,}|\S{10,}
 const CHANGED = "This note changed or was forgotten. Open Project knowledge again.";
 const UNSAFE = "Choose a saved text file inside this folder (up to 2 MiB, no links or credential files).";
 const UNRESOLVED = "Solder couldn't confirm this folder. Check access, reconnect the drive or open the share directly in desktop VS Code.";
-const MULTI_ROOT = "Solder needs access to every workspace folder. Reconnect unavailable folders or open this folder in a separate window.";
+const INACCESSIBLE = "Solder couldn't access";
 
 /** Only these messages may reach the UI. Raw filesystem errors can contain private paths. */
 class KnowledgeError extends Error {}
+
+/** Use Explorer order, never a private folder name or a raw OS error.
+ * @param {number} position @param {string} [reason] */
+function unresolved(position, reason = "Windows couldn't confirm the location of") {
+  return new KnowledgeError(position ? `${reason} workspace folder ${position} in VS Code Explorer. ` +
+    "Check access to every workspace folder or open the one you need in a separate window." : UNRESOLVED);
+}
 
 /** @typedef {{file:string, line:number, hash:string}} Source */
 /** @typedef {{kind:string, text:string, source:Source|null}} Entry */
@@ -73,17 +80,17 @@ function sharePath(full) {
 /** A mapped DFS folder can fail native resolution below a known share.
  * Use a confirmed UNC ancestor plus plain directory entries only. Never
  * invent a target from a drive letter or open a server named by a link.
- * @param {string} full @param {string} boundary @param {boolean} multiRoot
+ * @param {string} full @param {string} boundary @param {number} position
  * @param {Map<string,string>} [targets] Already resolved in this scope check only. */
-function canonical(full, boundary = "", multiRoot = false, targets) {
+function canonical(full, boundary = "", position = 0, targets) {
   if (!boundary) {
     try { return local(fs.realpathSync.native(local(full))); }
     catch (error) {
-      if (!multiRoot || error instanceof KnowledgeError) throw error;
-      throw new KnowledgeError(MULTI_ROOT);
+      if (!position || error instanceof KnowledgeError) throw error;
+      throw unresolved(position);
     }
   }
-  let current = full;
+  let current = full, reason;
   try {
     for (;;) {
       let real = "", plainOnly = false;
@@ -101,7 +108,12 @@ function canonical(full, boundary = "", multiRoot = false, targets) {
       if (unc) return path.join(unc, path.relative(current, full));
       const drive = real.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "");
       if (/^[a-z]:\\/i.test(drive) && current === full && !sharePath(full)) return local(drive);
-      const entry = fs.lstatSync(current);
+      let entry;
+      try { entry = fs.lstatSync(current); }
+      catch {
+        if (current === full) reason = INACCESSIBLE;
+        break;
+      }
       if (entry.isSymbolicLink()) {
         if (plainOnly || !candidate(current, boundary)) break;
         const link = sharePath(fs.readlinkSync(current));
@@ -116,7 +128,7 @@ function canonical(full, boundary = "", multiRoot = false, targets) {
       current = parent;
     }
   } catch { /* unavailable */ }
-  throw new KnowledgeError(multiRoot ? MULTI_ROOT : UNRESOLVED);
+  throw unresolved(position, reason);
 }
 
 /** @param {string} storage */
@@ -135,7 +147,7 @@ function scopes({ roots, chat, storage, trusted, remote, shares = false }, autom
   if (!trusted || remote || !roots.length) throw new KnowledgeError("Open a trusted folder in a local VS Code desktop window to use Project knowledge.");
   const workspacePath = (/** @type {string} */ full) => (shares && sharePath(full)) || local(full);
   const listed = roots.map(workspacePath);
-  const multiRoot = (/** @type {string} */ full) => listed.length > 1 && listed.includes(full);
+  const position = (/** @type {string} */ full) => listed.length > 1 ? listed.indexOf(full) + 1 : 0;
   const unavailable = "Open this chat's trusted project or working folder in this workspace first.";
   // Resolve once per check. A saved home or project is not authority to probe another share.
   /** @type {Map<string,string>} */
@@ -145,7 +157,7 @@ function scopes({ roots, chat, storage, trusted, remote, shares = false }, autom
     if (known) return known;
     const boundary = listed.filter(r => candidate(r, full)).sort((a, b) => b.length - a.length)[0];
     if (!boundary && shares) throw new KnowledgeError(unavailable);
-    const target = canonical(full, shares ? boundary : "", multiRoot(full), targets);
+    const target = canonical(full, shares ? boundary : "", position(full), targets);
     targets.set(full, target);
     return target;
   };
@@ -173,12 +185,12 @@ function scopes({ roots, chat, storage, trusted, remote, shares = false }, autom
     if (known) return known;
     let stat;
     try { stat = fs.statSync(full, { bigint: true }); }
-    catch { throw new KnowledgeError(multiRoot(full) ? MULTI_ROOT : UNRESOLVED); }
+    catch { throw unresolved(position(full), INACCESSIBLE); }
     if (!stat.isDirectory()) throw new KnowledgeError(unavailable);
     const target = resolve(full);
     const id = [target, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
     if (sharePath(target)) {
-      if (!stat.ino) throw new KnowledgeError(multiRoot(full) ? MULTI_ROOT : UNRESOLVED);
+      if (!stat.ino) throw unresolved(position(full), "Windows didn't provide a directory ID for");
       // Keep distinct DFS namespaces separate even when referred to one backend.
       if (sharePath(full) && path.parse(full).root !== path.parse(target).root) id.push(full);
     }

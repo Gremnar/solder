@@ -90,8 +90,9 @@ test("a nested DFS chat needs a confirmed share and storage must stay local", { 
   assert.throws(() => scopes(multi), /local Solder storage/);
   redirected = false;
   link = b;
-  assert.throws(() => scopes({ ...multi, chat: { folder: a } }, true), /every workspace folder.*separate window/);
+  assert.throws(() => scopes({ ...multi, chat: { folder: a } }, true), /confirm the location of workspace folder 2 in VS Code Explorer.*separate window/);
   assert.throws(() => scopes({ ...multi, roots: [b] }, true), /reconnect the drive/);
+  assert.throws(() => scopes({ ...multi, roots: [path.join(a, "missing"), b] }), /access workspace folder 1 in VS Code Explorer/);
 });
 
 test("case aliases require the same real workspace, project, home and source", (t) => {
