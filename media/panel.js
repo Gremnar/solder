@@ -44,41 +44,6 @@
     drafts.set(saved.noteChat, saved.draft);
     input.value = "";
   }
-  // An opaque handle stays pending until the transport receipt. No private text here.
-  const waiting = new Map(saved.noteWaiting || []);
-  const redirected = new Set(saved.redirected || []);
-  const recover = new Set(waiting.keys());
-  /** @param {any} result */
-  function noteResult(result) {
-    if (!result.sent && result.target && result.target !== result.chatId) {
-      if (redirected.has(result.handle)) return;
-      redirected.add(result.handle);
-      if (redirected.size > 32) redirected.delete(redirected.values().next().value);
-    }
-    const draft = waiting.get(result.handle);
-    if (!draft) {
-      // Focus can retire a pending note before an in-flight command is admitted.
-      if (!result.sent && result.target && result.target !== result.chatId) moveDraft(result.chatId, result.target);
-      return;
-    }
-    if (draft.chatId !== result.chatId) return;
-    waiting.delete(result.handle);
-    recover.delete(result.handle);
-    if (!result.sent) {
-      clearPendingSend(result.chatId, result.handle);
-      const target = result.target || draft.chatId;
-      const here = state?.chat.id === target;
-      let text = draft.text;
-      if (target !== draft.chatId) {
-        text = [text, takeDraft(draft.chatId)].filter(Boolean).join("\n");
-      }
-      text = [text, here ? input.value : drafts.get(target)].filter(Boolean).join("\n");
-      if (here) input.value = text;
-      else drafts.set(target, text);
-      autosize();
-    }
-    saveDraft();
-  }
   /** @type {Map<string, {id: string, text: string, later?: string, target?: string}>} */
   const pendingDrafts = new Map(saved.pendingDrafts || []);
   const inherited = new Set(pendingDrafts.keys());
@@ -116,11 +81,11 @@
     for (const [key, pending] of pendingDrafts) stored.set(key, joinDraft(pending.text, stored.get(key) || ""));
     const chips = chipChoices();
     savedChips = JSON.stringify(chips);
-    vscode.setState({ noteWaiting: [...waiting], redirected: [...redirected], drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
+    vscode.setState({ drafts: Object.fromEntries(stored), draft: stored.get(chat) || "",
       receivedEdits: [...receivedEdits], draftSequence, pendingDrafts: [...pendingDrafts].map(([key, item]) => [key, { ...item, later: drafts.get(key) }]), chips });
     // The host needs only IDs for draft-only navigation, including the interval
     // between clearing the composer and receiving an admission decision.
-    const ids = new Set([...stored.keys(), ...[...waiting.values()].map(draft => draft.chatId)]);
+    const ids = new Set([...stored.keys()]);
     for (const [key, pending] of pendingDrafts) if (pending.target) {
       ids.delete(key);
       ids.add(pending.target);
@@ -195,7 +160,7 @@
     }
     const committedUser = (!!lastUserKey && lastUserKey !== pending.baseLastUserKey)
       || (items.length > pending.baseItemCount && items.slice(pending.baseItemCount).some((/** @type {any} */ i) => i.kind === "user"));
-    if (committedUser || (!message.busy && !pendingDrafts.has(chatId) && !(pending.note && waiting.has(pending.id))) || message.setup || message.settings || message.projects) {
+    if (committedUser || (!message.busy && !pendingDrafts.has(chatId)) || message.setup || message.settings || message.projects) {
       pendingSends.delete(chatId);
     }
   }
@@ -640,7 +605,7 @@
 
   let brainTimer = 0;
   function renderBrain(action = "") {
-    const button = $("btn-memory"), flash = $("memory-flash"), brain = state.brain;
+    const button = $("btn-memory"), flash = $("memory-flash"), badge = $("memory-badge"), brain = state.brain;
     if (!brain) return;
     if (button.dataset.context !== brain.context || action) {
       clearTimeout(brainTimer);
@@ -649,136 +614,278 @@
       button.dataset.context = brain.context;
     }
     button.dataset.mode = brain.mode;
-    button.title = "Memory · " + (flash.textContent ? flash.textContent + " · " : "") + brain.label + ". Open Memory settings";
+    if (badge) {
+      const count = Number(brain.pendingCount || 0);
+      badge.textContent = count > 99 ? "99+" : count > 0 ? String(count) : "";
+      badge.classList.toggle("hidden", count <= 0);
+    }
+    button.title = "Brain · " + (flash.textContent ? flash.textContent + " · " : "") + brain.label + ". Open Memory settings";
     button.setAttribute("aria-label", button.title);
   }
 
-  // Memory text and searches never enter persisted webview state. Discard late
-  // replies, even a previous search in the same chat and at the same level.
-  let memoryContext = "", memorySeq = 0, memoryToken = "", memoryTimer = 0;
-  let personal = false, memorySize = 0, memoryOffset = 0, memoryQuery = "", memoryRevision = 0;
+  // Brain UI state inside Settings -> Memory (never persisted in webview state).
+  let brainContext = "", brainReqSeq = 0, brainSearchTimer = 0, brainRevision = -1;
+  let brainSubTab = "pages", brainScope = "all", brainQuery = "", brainNotice = "", brainNoticeKind = "";
+  let brainOverview = /** @type {any} */ (null);
+  let brainActivePage = /** @type {any} */ (null);
+  let brainEditing = false;
+  let brainTimeline = /** @type {any[]} */ ([]);
+  let brainMaintItems = /** @type {any[]} */ ([]);
+
   function clearMemoryPage() {
-    if (!memoryContext) return;
-    clearTimeout(memoryTimer);
-    memoryContext = memoryToken = memoryQuery = "";
-    personal = false;
-    memoryOffset = 0;
+    clearTimeout(brainSearchTimer);
+    brainContext = "";
+    brainActivePage = null;
+    brainEditing = false;
+  }
+
+  /** @param {string} action @param {Record<string, any>} [extra] */
+  function postBrainUI(action, extra = {}) {
+    const reqId = ++brainReqSeq;
+    vscode.postMessage({ type: "brainUI", reqId, action, ...extra });
+    return reqId;
   }
 
   function syncMemoryPage(redrawn = false) {
     if (settingsTab !== "memory" || !state.brain) { clearMemoryPage(); return; }
-    if (memoryContext !== state.brain.context) {
+    const wantPage = state.settings?.brainOpenPage;
+    if (wantPage) {
+      delete state.settings.brainOpenPage;
+      brainSubTab = "pages";
+      brainEditing = false;
+      brainContext = state.brain.context;
+      brainRevision = state.brain.revision;
+      vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
+      postBrainUI("overview", { scope: brainScope, query: brainQuery });
+      postBrainUI("read", { id: wantPage });
+      return;
+    }
+    if (brainContext !== state.brain.context) {
       clearMemoryPage();
-      memoryContext = state.brain.context;
-      $("memory-page").textContent = "";
-    } else if (!redrawn && memoryRevision === state.brain.revision) return;
-    memoryRevision = state.brain.revision;
-    // Recreated webviews may have forgotten the last tab.
+      brainContext = state.brain.context;
+      const root = $("memory-page");
+      if (root) root.textContent = "";
+    } else if (!redrawn && brainRevision === state.brain.revision) return;
+    brainRevision = state.brain.revision;
     vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
-    requestMemory();
-  }
-
-  /** @param {string} [action] @param {string} [index] */
-  function requestMemory(action = "", index) {
-    clearTimeout(memoryTimer);
-    if (!memoryContext) return;
-    vscode.postMessage({ type: "memoryPage", context: memoryContext, seq: ++memorySeq, chatId: state.chat.id,
-      personal, offset: memoryOffset, query: memoryQuery, token: memoryToken, action, index });
-  }
-
-  function searchMemory() {
-    memoryQuery = /** @type {HTMLInputElement} */ ($("memory-query")).value;
-    memoryOffset = 0;
-    requestMemory();
+    if (brainSubTab === "timeline") postBrainUI("timeline");
+    else if (brainSubTab === "maintenance") postBrainUI("maintenance");
+    postBrainUI("overview", { scope: brainScope, query: brainQuery });
   }
 
   transcript.addEventListener("input", event => {
-    if (/** @type {HTMLElement} */ (event.target).id !== "memory-query") return;
-    clearTimeout(memoryTimer);
-    memorySeq++;
-    memoryQuery = /** @type {HTMLInputElement} */ (event.target).value;
-    memoryOffset = 0;
-    memoryTimer = window.setTimeout(() => requestMemory(), 300);
+    if (/** @type {HTMLElement} */ (event.target).id !== "brain-search") return;
+    clearTimeout(brainSearchTimer);
+    brainQuery = /** @type {HTMLInputElement} */ (event.target).value;
+    brainSearchTimer = window.setTimeout(() => postBrainUI("list", { scope: brainScope, query: brainQuery }), 220);
   });
 
   transcript.addEventListener("click", event => {
-    const el = /** @type {HTMLElement|null} */ (/** @type {HTMLElement} */ (event.target).closest("[data-mem]"));
-    if (!el || !memoryContext) return;
-    const name = String(el.dataset.mem);
-    if (name === "personal" || name === "project") {
-      personal = name === "personal";
-      memoryOffset = 0;
-      memoryQuery = "";
-      memoryToken = "";
-      $("memory-page").querySelector(".memory-detail")?.remove();
-    } else if (name === "older") memoryOffset += memorySize;
-    else if (name === "newer") memoryOffset = Math.max(0, memoryOffset - memorySize);
-    else if (name !== "refresh") { requestMemory(name, el.dataset.index); return; }
-    requestMemory();
-  });
-
-  /** @param {any} data */
-  function drawMemoryPage(data) {
-    const root = $("memory-page"), enabled = state.settings.automaticMemory === "on";
-    memoryToken = data.token || "";
-    const open = root.querySelector("details")?.open && !!root.querySelector(".memory-detail");
-    const button = (/** @type {string} */ name, /** @type {string} */ text, style = "link", index = -1) =>
-      `<button class="${style}" data-mem="${name}"${index < 0 ? "" : ` data-index="${index}"`}>${text}</button>`;
-    const refresh = button("refresh", "Refresh");
-    if (data.error) {
-      root.innerHTML = `<div class="settings-notice bad" role="status">${escape(data.error)} ${refresh}</div>`;
+    const el = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (event.target).closest("[data-brain]"));
+    if (!el || settingsTab !== "memory") return;
+    const act = String(el.dataset.brain || "");
+    brainNotice = "";
+    brainNoticeKind = "";
+    if (act === "subtab") {
+      brainSubTab = String(el.dataset.val || "pages");
+      brainEditing = false;
+      if (brainSubTab === "timeline") postBrainUI("timeline");
+      else if (brainSubTab === "maintenance") postBrainUI("maintenance");
+      else postBrainUI("list", { scope: brainScope, query: brainQuery });
+      drawBrainUI();
       return;
     }
-    memorySize = data.size;
-    const name = personal ? "Personal" : "Project";
-    const on = data.levels[personal ? 1 : 0].on;
-    const tabs = data.levels.map((/** @type {any} */ level, /** @type {number} */ i) =>
-      `<button data-mem="${i ? "personal" : "project"}" aria-pressed="${personal === !!i}" class="seg${personal === !!i ? " on" : ""}">` +
-      `${i ? "Personal" : "Project"}<small>${escape(level.label)}</small></button>`).join("");
-    const mismatch = data.blocked === "Gateway changed";
-    const guidance = mismatch ? "Return to the approved gateway to see entries, or turn off this level to manage them locally."
-      : data.blocked ? "Personal memory is paused in this folder. Choose Allow here to resume it."
-      : !enabled ? (state.settings.memoryMissing || state.settings.policyError ? "" : state.settings.locked?.automaticMemory ? "Your organization has disabled automatic memory." : "Turn on automatic memory to start.")
-      : data.connect ? 'Choose a gateway and model in <button class="link" data-stab="connection">Connection</button>.'
-      : data.pause === "Read-only" ? 'Read-only mode pauses memory. Check access in <button class="link" data-stab="connection">Connection</button>.'
-      : data.pause ? escape(data.pause) + "."
-      : !on ? "Approve this level to learn and share relevant entries with your gateway." : "";
-    const toggle = on ? button("toggle", "Turn off") : enabled && !data.connect && !data.pause
-      ? button("toggle", "Enable " + name.toLowerCase() + "…", "link-button primary") : "";
-    const pause = personal && on && !mismatch && (enabled || !data.excluded) ? button("pause", data.excluded ? "Allow here" : "Pause here") : "";
-    const option = (/** @type {string} */ key, /** @type {string} */ label) => {
-      const value = data[key];
-      if (!data.ready && !value) return "";
-      return `<div class="memory-row"><span>${label} · ${escape(value || "Off")}</span>` +
-        (value ? button(key, "Turn off") : key === "meaning" && !data.embed
-          ? '<button class="link" data-stab="docs">Set embeddings model</button>' : button(key, "Set up…")) + "</div>";
-    };
-    const options = option("meaning", "Meaning search") + option("review", "Assist review");
-    const items = data.items.map((/** @type {any} */ item, /** @type {number} */ i) => {
-      const date = new Date(item.updated);
-      return `<li>` + (item.damaged ? "Unreadable entry" :
-        `<div class="memory-row">${button("inspect", escape(item.topic), "memory-topic", i)}` +
-        `<time title="${escape(date.toLocaleString())}">${escape(date.toLocaleDateString())}</time></div>` +
-        `<div class="memory-text">${escape(item.text)}</div>`) +
-        `<div class="memory-links">` + (item.damaged ? "" :
-          `<span>${personal ? "Preference" : escape(item.kind)}${item.pinned ? " · Protected" : ""}</span>` +
-          (enabled ? button("correct", "Correct", "link", i) : "")) + button("forget", "Forget…", "link", i) + "</div></li>";
-    }).join("");
-    const list = data.blocked ? "" :
-      `<div class="memory-row"><b>Recently modified</b>${refresh}</div>` +
-      `<input class="field" id="memory-query" type="search" maxlength="100" aria-label="Search ${name.toLowerCase()} memory" placeholder="Search ${name.toLowerCase()} memory" value="${escape(memoryQuery)}">` +
-      (items ? `<ul>${items}</ul>` : `<div class="hint">${memoryOffset || memoryQuery ? "No matching entries." :
-        "No " + name.toLowerCase() + " entries yet." + (data.ready ? " Try “" + (personal ? "I prefer concise answers." : "This project uses two-space indentation.") + "” in chat." : "")}</div>`) +
-      `<div class="memory-row">${memoryOffset ? button("newer", "Newer") : ""}${data.more ? button("older", "Older") : ""}</div>`;
-    const html = `<div class="segs" role="group" aria-label="Memory level">${tabs}</div><div class="memory-detail">` +
-      `<div class="memory-row"><b>${personal ? "Preferences across trusted projects" : "Decisions and findings · " + escape(data.folder)}</b>${toggle}</div>` +
-      `<div class="hint">${data.origin ? "Gateway · " + escape(data.origin) : ""} ${pause}</div>` +
-      (guidance ? `<div class="hint">${guidance}</div>` : "") +
-      (personal && data.excluded && (!on || !enabled || mismatch) ? '<div class="hint">This folder will stay paused when personal memory resumes.</div>' : "") +
-      (options ? `<details${open ? " open" : ""}><summary>Meaning search &amp; Assist review</summary>${options}</details>` : "") +
-      `<div class="memory-links">${button("help", "How it works")}<button data-action="knowledge" class="link">Private notes…</button></div>` +
-      `<div role="status" class="memory-result">${escape(data.notice || "")}</div>${list}</div>`;
-    keepFocus(root, () => { root.innerHTML = html; }, $("stab-memory"));
+    if (act === "scope") {
+      brainScope = String(el.dataset.val || "all");
+      brainActivePage = null;
+      brainEditing = false;
+      postBrainUI("list", { scope: brainScope, query: brainQuery });
+      return;
+    }
+    if (act === "read") {
+      brainEditing = false;
+      postBrainUI("read", { id: el.dataset.id || "" });
+      return;
+    }
+    if (act === "back") {
+      brainActivePage = null;
+      brainEditing = false;
+      drawBrainUI();
+      return;
+    }
+    if (act === "new") {
+      brainActivePage = { id: "", revision: "", title: "", category: "Knowledge", scope: brainOverview?.hasProject ? "project" : "global", summary: "", body: "" };
+      brainEditing = true;
+      drawBrainUI();
+      return;
+    }
+    if (act === "edit") {
+      brainEditing = true;
+      drawBrainUI();
+      return;
+    }
+    if (act === "cancelEdit") {
+      if (!brainActivePage?.id) brainActivePage = null;
+      brainEditing = false;
+      drawBrainUI();
+      return;
+    }
+    if (act === "savePage") {
+      const title = /** @type {HTMLInputElement | null} */ ($("brain-ed-title"))?.value || "";
+      const category = /** @type {HTMLInputElement | null} */ ($("brain-ed-cat"))?.value || "Knowledge";
+      const scope = /** @type {HTMLSelectElement | null} */ ($("brain-ed-scope"))?.value || brainActivePage?.scope || "global";
+      const summary = /** @type {HTMLInputElement | null} */ ($("brain-ed-summary"))?.value || "";
+      const body = /** @type {HTMLTextAreaElement | null} */ ($("brain-ed-body"))?.value || "";
+      postBrainUI("save", { id: brainActivePage?.id || "", revision: brainActivePage?.revision || "", title, category, scope, summary, body });
+      return;
+    }
+    if (act === "archive") {
+      postBrainUI("archive", { id: el.dataset.id || "", revision: el.dataset.rev || "" });
+      return;
+    }
+    if (act === "restore") {
+      postBrainUI("restore", { id: el.dataset.id || "", revision: el.dataset.rev || "", expected: el.dataset.expected || "" });
+      return;
+    }
+    if (["consent", "queueChat", "startMaintenance", "rebuildCatalogs", "embedNow", "importLegacyPersonal", "exportLegacy", "dismissLegacy"].includes(act)) {
+      postBrainUI(act);
+    }
+  });
+
+  /** @param {any} msg */
+  function handleBrainUIMessage(msg) {
+    if (!state?.settings || settingsTab !== "memory") return;
+    if (!msg.ok && msg.error) {
+      brainNotice = String(msg.error);
+      brainNoticeKind = "bad";
+      drawBrainUI();
+      return;
+    }
+    if (msg.notice) { brainNotice = String(msg.notice); brainNoticeKind = "ok"; }
+    if (msg.action === "overview" || msg.action === "list") {
+      brainOverview = msg;
+    } else if (msg.action === "read") {
+      brainActivePage = msg.page;
+      brainEditing = false;
+    } else if (msg.action === "save") {
+      brainActivePage = msg.page;
+      brainEditing = false;
+      postBrainUI("overview", { scope: brainScope, query: brainQuery });
+    } else if (msg.action === "archive") {
+      brainActivePage = null;
+      brainEditing = false;
+      postBrainUI("overview", { scope: brainScope, query: brainQuery });
+    } else if (msg.action === "timeline") {
+      brainTimeline = msg.timeline || [];
+    } else if (msg.action === "restore") {
+      brainActivePage = msg.page;
+      brainSubTab = "pages";
+      postBrainUI("overview", { scope: brainScope, query: brainQuery });
+    } else if (msg.action === "maintenance") {
+      brainMaintItems = msg.items || [];
+    } else if (msg.action === "queueChat" || msg.action === "startMaintenance") {
+      postBrainUI("maintenance");
+      postBrainUI("overview", { scope: brainScope, query: brainQuery });
+    } else if (msg.action === "consent" || msg.action === "importLegacyPersonal" || msg.action === "dismissLegacy") {
+      postBrainUI("overview", { scope: brainScope, query: brainQuery });
+    }
+    drawBrainUI();
+  }
+
+  function drawBrainUI() {
+    const root = $("memory-page");
+    if (!root || !state?.settings) return;
+    const ov = brainOverview;
+    if (!ov) {
+      root.innerHTML = `<div class="hint">Loading Brain…</div>`;
+      return;
+    }
+    const ro = !!ov.readOnly;
+    const folderLine = `<div class="memory-row"><span class="field-label">Brain folder</span>` +
+      (ov.alloyDetected ? `<span class="brain-pill ok">Alloy Brain</span>` : "") + `</div>` +
+      `<div class="brain-folder-path">${escape(ov.folder || "")}</div>` +
+      `<div class="memory-links"><button class="link" data-sact="pickBrainFolder">Choose folder…</button>` +
+      (!ov.isDefaultFolder ? `<button class="link" data-sact="resetBrainFolder">Reset to default</button>` : "") + `</div>`;
+
+    const consentBanner = ov.enabled && !ov.consented
+      ? `<div class="brain-banner">Confirm gateway <b>${escape(ov.origin)}</b> before Brain sends excerpts.<div class="brain-banner-acts"><button class="link-button primary" data-brain="consent">Confirm gateway…</button></div></div>`
+      : "";
+
+    const legacyBanner = ov.legacy?.show
+      ? `<div class="brain-banner"><b>Legacy memory found</b> (${ov.legacy.personal} personal, ${ov.legacy.project} project, ${ov.legacy.notes} notes). Your old database stays untouched on disk.` +
+        `<div class="brain-banner-acts">` +
+        (!ro && ov.legacy.personal > 0 ? `<button class="link-button primary" data-brain="importLegacyPersonal">Import Personal memories</button>` : "") +
+        `<button class="link-button" data-brain="exportLegacy">Export legacy notes &amp; memories…</button>` +
+        `<button class="link" data-brain="dismissLegacy">Dismiss</button></div></div>`
+      : "";
+
+    const noticeHtml = brainNotice ? `<div role="status" class="settings-notice ${brainNoticeKind === "bad" ? "bad" : "ok"}">${escape(brainNotice)}</div>` : "";
+
+    const subTabs = `<div class="segs brain-subtabs" role="group" aria-label="Brain views">` +
+      [["pages", `Pages (${(ov.pages || []).length})`], ["timeline", "Timeline"], ["maintenance", `Maintenance${ov.pendingCount ? ` (${ov.pendingCount})` : ""}`]]
+        .map(([id, text]) => `<button class="seg${brainSubTab === id ? " on" : ""}" data-brain="subtab" data-val="${id}" aria-pressed="${brainSubTab === id}">${escape(text)}</button>`).join("") + `</div>`;
+
+    let bodyHtml = "";
+    if (brainSubTab === "pages") {
+      if (brainEditing && brainActivePage) {
+        const p = brainActivePage;
+        const isNew = !p.id;
+        bodyHtml = `<div class="brain-card"><div class="memory-row"><b>${isNew ? "New Brain page" : "Edit page"}</b><button class="link" data-brain="cancelEdit">Cancel</button></div>` +
+          `<div class="brain-editor">` +
+          `<input class="field" id="brain-ed-title" placeholder="Title" maxlength="160" value="${escape(p.title || "")}">` +
+          `<div class="memory-row"><input class="field" id="brain-ed-cat" placeholder="Category" maxlength="64" value="${escape(p.category || "Knowledge")}">` +
+          (isNew ? `<select class="field" id="brain-ed-scope"><option value="global"${p.scope === "global" ? " selected" : ""}>Global</option>${ov.hasProject ? `<option value="project"${p.scope === "project" ? " selected" : ""}>Project</option>` : ""}<option value="chat"${p.scope === "chat" ? " selected" : ""}>Chat</option></select>` : `<span class="brain-pill">${escape(p.scope)}</span>`) +
+          `</div>` +
+          `<input class="field" id="brain-ed-summary" placeholder="Short summary (optional)" maxlength="280" value="${escape(p.summary || "")}">` +
+          `<textarea class="field" id="brain-ed-body" placeholder="Markdown content…">${escape(p.body || "")}</textarea>` +
+          `<div class="brain-banner-acts"><button class="link-button primary" data-brain="savePage">Save</button><button class="link" data-brain="cancelEdit">Cancel</button></div>` +
+          `</div></div>`;
+      } else if (brainActivePage) {
+        const p = brainActivePage;
+        const linksHtml = (p.links || []).length
+          ? `<div class="memory-links"><span>Links:</span>${p.links.map((/** @type {any} */ l) => `<button class="link" data-brain="read" data-id="${escape(l.id)}">${escape(l.title)}</button>`).join("")}</div>` : "";
+        const missingHtml = (p.missing || []).length
+          ? `<div class="hint">Missing links: ${escape(p.missing.join(", "))}</div>` : "";
+        const backHtml = (p.backlinks || []).length
+          ? `<div class="memory-links"><span>Backlinks:</span>${p.backlinks.map((/** @type {any} */ l) => `<button class="link" data-brain="read" data-id="${escape(l.id)}">${escape(l.title)}</button>`).join("")}</div>` : "";
+        bodyHtml = `<div class="brain-card"><div class="memory-row"><button class="link" data-brain="back">← Pages</button><span class="brain-pill">${escape(p.scope)} · ${escape(p.category)}</span></div>` +
+          `<div class="memory-row"><b>${escape(p.title)}</b><time>${escape(String(p.updated_at || "").slice(0, 10))}</time></div>` +
+          `<div class="brain-body">${escape(p.body || "")}</div>` +
+          linksHtml + missingHtml + backHtml +
+          (!ro ? `<div class="brain-banner-acts"><button class="link-button primary" data-brain="edit">Edit</button><button class="link" data-brain="archive" data-id="${escape(p.id)}" data-rev="${escape(p.revision)}">Archive</button></div>` : "") +
+          `</div>`;
+      } else {
+        const scopes = `<div class="memory-links">${[["all", "All"], ["global", "Global"], ["project", "Project"], ["chat", "Chat"]]
+          .map(([id, text]) => `<button class="link${brainScope === id ? " on" : ""}" data-brain="scope" data-val="${id}">${text}</button>`).join("")}</div>`;
+        const rows = (ov.pages || []).map((/** @type {any} */ p) =>
+          `<li><div class="memory-row"><button class="memory-topic" data-brain="read" data-id="${escape(p.id)}">${escape(p.title)}</button>` +
+          `<span class="brain-pill">${escape(p.scope)}</span></div>` +
+          `<div class="memory-links"><span>${escape(p.category)}</span><time>${escape(String(p.updated_at || "").slice(0, 10))}</time>` +
+          (p.missingCount ? `<span class="brain-pill warn">${p.missingCount} missing link${p.missingCount === 1 ? "" : "s"}</span>` : "") + `</div>` +
+          (p.summary ? `<div class="memory-text">${escape(p.summary)}</div>` : "") + `</li>`).join("");
+        bodyHtml = `<div class="memory-row"><input class="field" id="brain-search" type="search" placeholder="Search Brain pages…" value="${escape(brainQuery)}">` +
+          (!ro ? `<button class="link-button" data-brain="new">+ New</button>` : "") + `</div>` +
+          scopes +
+          (rows ? `<ul>${rows}</ul>` : `<div class="hint">${brainQuery ? "No matching Brain pages." : "No Brain pages yet. Create one with + New or let Solder save durable knowledge."}</div>`);
+      }
+    } else if (brainSubTab === "timeline") {
+      const rows = brainTimeline.map((/** @type {any} */ item) =>
+        `<li><div class="memory-row"><b>${escape(item.title)}</b><span class="brain-pill${item.isConflict || item.quarantined ? " warn" : ""}">${escape(item.action)}</span></div>` +
+        `<div class="memory-links"><span>${escape(item.scope)}</span><time>${escape(String(item.updated_at || "").slice(0, 19).replace("T", " "))}</time>` +
+        (!ro ? `<button class="link" data-brain="restore" data-id="${escape(item.id)}" data-rev="${escape(item.revision)}" data-expected="${escape(item.current_revision || "")}">Restore</button>` : "") + `</div>` +
+        (item.summary ? `<div class="memory-text">${escape(item.summary)}</div>` : "") + `</li>`).join("");
+      bodyHtml = rows ? `<ul>${rows}</ul>` : `<div class="hint">No revisions recorded yet.</div>`;
+    } else {
+      const rows = brainMaintItems.map((/** @type {any} */ it) =>
+        `<li><div class="memory-row"><b>${escape(it.kind)}</b><span class="brain-pill">${escape(it.scope)}</span></div>` +
+        `<div class="memory-text">${escape(it.reason)}</div></li>`).join("");
+      bodyHtml = `<div class="brain-banner-acts">` +
+        (!ro ? `<button class="link-button" data-brain="queueChat">Queue this chat</button><button class="link-button primary" data-brain="startMaintenance">Start maintenance</button><button class="link" data-brain="rebuildCatalogs">Rebuild catalogs</button>` : `<div class="hint">Switch out of read-only mode to run maintenance.</div>`) +
+        `</div>` +
+        (rows ? `<ul>${rows}</ul>` : `<div class="hint">No queued maintenance items.</div>`);
+    }
+
+    keepFocus(root, () => { root.innerHTML = folderLine + consentBanner + legacyBanner + noticeHtml + subTabs + bodyHtml; }, $("stab-memory"));
   }
 
   // ------------------------------------------------------------- settings --
@@ -963,8 +1070,18 @@
         `<div class="memory-row"><div class="field-label" id="sf-automaticMemory-label"><span>Automatic memory</span>${orgMark("automaticMemory")}${saved("automaticMemory")}</div>` +
         `<div class="segs" role="group" aria-labelledby="sf-automaticMemory-label">` +
         [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.automaticMemory === value ? " on" : ""}" data-sfield="automaticMemory" data-value="${value}" aria-pressed="${s.automaticMemory === value}">${text}</button>`).join("") + `</div>` +
-        `</div><div class="hint">On lets Solder learn and recall across chats. Approve project and personal memory separately. Off keeps your entries and permissions.</div>` +
+        `</div><div class="hint">Versioned Markdown Brain pages, contextual recall, and optional local maintenance. Off keeps saved pages on disk.</div>` +
         (s.memoryMissing ? `<div class="settings-notice bad">Automatic memory isn’t registered. Run <b>Developer: Reload Window</b> from the Command Palette.</div>` : "") +
+        `<div class="memory-row"><span class="field-label">Contextual recall${saved("brainRecall")}</span>` +
+        `<div class="segs" role="group" aria-label="Contextual recall">` +
+        [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${(s.brainRecall || "on") === value ? " on" : ""}" data-sfield="brainRecall" data-value="${value}" aria-pressed="${(s.brainRecall || "on") === value}">${text}</button>`).join("") + `</div></div>` +
+        `<div class="memory-row"><span class="field-label">Auto-review (Assist)${saved("brainAutoReview")}</span>` +
+        `<div class="segs" role="group" aria-label="Auto-review">` +
+        [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${(s.brainAutoReview || "on") === value ? " on" : ""}" data-sfield="brainAutoReview" data-value="${value}" aria-pressed="${(s.brainAutoReview || "on") === value}">${text}</button>`).join("") + `</div></div>` +
+        `<div class="memory-row"><span class="field-label">Meaning search${saved("brainEmbed")}</span>` +
+        `<div class="segs" role="group" aria-label="Meaning search">` +
+        [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${(s.brainEmbed || "off") === value ? " on" : ""}" data-sfield="brainEmbed" data-value="${value}" aria-pressed="${(s.brainEmbed || "off") === value}">${text}</button>`).join("") + `</div></div>` +
+        (s.brainEmbed === "on" ? `<div class="memory-links"><button class="link" data-brain="embedNow">Embed now</button><span class="grey">Uses Docs / RAG embeddings model</span></div>` : "") +
         `<div id="memory-page"></div>`),
       rules: section("",
         label("Your rules", "rules", saved("rules")) + `<textarea class="field area" id="sf-rules" data-field="rules" rows="4" placeholder="We target Python 3.10 and Node 18.&#10;Never edit files under generated/.">${escape(s.rules)}</textarea>` +
@@ -1673,9 +1790,17 @@
       // Edit and Delete, on hover or focus, on your own messages (not while this chat is working, nor once summarised).
       const acts = item.changeable && !state.busy ? `<div class="msg-acts"><button data-edit-msg="${item.index}" title="Edit: take this message and everything after it back to the box" aria-label="Edit this message">${ICONS.pencil}</button>` +
         `<button data-delete-msg="${item.index}" title="Delete this message and its reply" aria-label="Delete this message">${ICONS.bin}</button></div>` : "";
+      const recalledPages = Array.isArray(item.brainRecall?.pages) ? item.brainRecall.pages : [];
+      const recallHtml = recalledPages.length
+        ? `<details class="brain-recall"><summary>Recalled ${recalledPages.length} Brain page${recalledPages.length === 1 ? "" : "s"}</summary>` +
+          `<div class="brain-recall-list">${recalledPages.map((/** @type {any} */ p) =>
+            `<div class="brain-recall-item"><button class="link" data-open-brain="${escape(p.id)}">${escape(p.title)}</button> ` +
+            `<span class="brain-recall-meta">${escape(p.scope)} · ${escape(p.reason)}</span>` +
+            `<div class="brain-recall-excerpt">${escape(p.excerpt)}</div></div>`).join("")}</div></details>`
+        : "";
       return `<div class="user${item.resume ? " resume" : ""}" data-enter="${key}">${escape(item.text)}` +
-        (item.chips.length || item.recall ? `<div class="chips">${item.chips.map((/** @type {string} */ c) => `<span class="chip">${escape(c).replace(/^✂/, `<span aria-hidden="true">✂</span>`)}</span>`).join("")}` +
-          (item.recall ? `<button class="chip" data-memory="${item.index}" title="Inspect memory matches and reasons">${escape(item.recall)}</button>` : "") + `</div>` : "") + acts + "</div>";
+        (item.chips.length ? `<div class="chips">${item.chips.map((/** @type {string} */ c) => `<span class="chip">${escape(c).replace(/^✂/, `<span aria-hidden="true">✂</span>`)}</span>`).join("")}</div>` : "") +
+        recallHtml + acts + "</div>";
     }
     // no entrance: an answer arrives word by word, through the fade-in
     if (item.kind === "answer") return `<div class="answer${item.incomplete ? " incomplete" : ""}">${renderedOnce(item.text)}</div>`;
@@ -2170,8 +2295,7 @@
   function attachmentChipHtml(a, s) {
     const tokWord = Number(a.tokens) === 1 ? "token" : "tokens";
     const cost = a.overLimit ? "over limit" : a.image && s.assist ? "Assist can't see images" : a.byPath ? "by path" : a.tokens ? `~${compact(a.tokens)} ${tokWord}` : "";
-    const why = a.knowledge ? "Only with Send while idle. Commands leave this in place. Sent text becomes chat history."
-      : a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
+    const why = a.image && s.assist ? "Assist models read text only. Remove this image or switch to a Tool model before sending."
       : a.image && a.visual ? `Static Preview shares the full image for this turn only. Each view costs about ${Number(a.tokens).toLocaleString("en-US")} ${tokWord} each time it is sent.`
       : a.overLimit ? "Preview selections must fit in the message. Remove a large attachment before sending."
       : a.image ? `An image, for the model to look at: about ${Number(a.tokens).toLocaleString("en-US")} ${tokWord} with your message and again with each step of the task, then about ${Number(a.later).toLocaleString("en-US")} a step in later ones (sent at low detail).`
@@ -3310,19 +3434,9 @@
           announce("Draft recovered. Check chat history before sending again.");
         }
       }
-      for (const receipt of message.noteReceipts || []) noteResult(receipt);
-      // A replacement extension host may have no outcome for a prior attempt.
-      // Recover only drafts inherited at startup, when their own chat is idle.
-      if (!state.busy) for (const handle of recover) {
-        const draft = waiting.get(handle);
-        if (draft?.chatId === state.chat.id) {
-          noteResult({ handle, chatId: draft.chatId, target: draft.chatId, sent: false });
-          announce("Draft recovered. Check chat history before sending again.");
-        }
-      }
       reconcilePendingSend(message);
       syncTurnClock(was, message);
-      if (waiting.size || was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
+      if (was?.chat.id !== message.chat.id) { saveDraft(); autosize(); }
       render();
       if (pet) pet.update(state);
     } finally {
@@ -3474,12 +3588,10 @@
         reveal.pending = null;
       }
       applyState(message);
-    } else if (message.type === "memoryActivity") {
-      if (state?.brain?.context === message.context && state.chat.id === message.chatId && !state.settings &&
-          !state.setup && !state.projects && Date.now() - message.at < 2000) renderBrain(message.action);
-    } else if (message.type === "memoryPage") {
-      if (message.seq === memorySeq && message.context === memoryContext && memoryContext && state?.settings && settingsTab === "memory")
-        drawMemoryPage(message);
+    } else if (message.type === "brainFlash") {
+      if (state?.brain && message.label) renderBrain(String(message.label));
+    } else if (message.type === "brainUI") {
+      handleBrainUIMessage(message);
     } else if (message.type === "visible") {
       panelVisible = message.visible !== false;
       if (pet && typeof pet.setVisible === "function") pet.setVisible(panelVisible);
@@ -3562,8 +3674,6 @@
         saveDraft();
       }
       if (receipt) vscode.postMessage({ type: "draftReceived", chatId, receipt });
-    } else if (message.type === "noteResult") {
-      noteResult(message);
     } else if (message.type === "restore") {
       if (message.chatId && message.chatId !== state?.chat.id && !message.prepend && !drafts.has(message.chatId) && !pendingDrafts.has(message.chatId)) return;
       if (message.chatId && message.chatId !== state?.chat.id)
@@ -3754,9 +3864,6 @@
     const text = input.value.trim();
     const atts = state.attachments || [];
     if (!text && !atts.length) return false;
-    const note = atts.find((/** @type {any} */ a) => a.knowledge);
-    if (note && waiting.has(note.id)) return false;
-    if (note && state.busy && (!state.noteRun || (!text && atts.length === 1))) return false;
     return true;
   }
 
@@ -3770,16 +3877,8 @@
       runCommand(typed[1].toLowerCase(), (typed[2] || "").trim());
       return;
     }
-    const note = state.attachments?.find((/** @type {any} */ a) => a.knowledge);
     const fields = { type: "send", text, selection: !!editor.selection && chipsOn.selection, file: !!editor.file && chipsOn.file };
-    if (note && !state.busy) {
-      if (submitting(state.chat.id)) return;
-      const raw = input.value;
-      waiting.set(note.id, { chatId: state.chat.id, text: raw });
-      clearBox();
-      beginPendingSend(state.chat.id, note.id, text || "(See what I've attached.)", false, true);
-      vscode.postMessage({ ...fields, composer: state.composer, editorVersion: editor.version, chatId: state.chat.id, knowledge: note.id, visualIds: state.visualIds || [] });
-    } else submitDraft({ ...fields, ...(note ? { noteSteer: state.noteRun } : {}) }, { showPending: true, displayText: text || "(See what I've attached.)" });
+    submitDraft(fields, { showPending: true, displayText: text || "(See what I've attached.)" });
     replay($("send"), "launch");
     stickToBottom = true;
   }
@@ -3915,7 +4014,7 @@
     if (!target.closest("#chat-actions")) closeChatActions(false);
     if (!target.closest("#path-actions")) closePathActions(false);
     if (!target.closest("#model-actions")) closeModelActions(false);
-    const el = /** @type {HTMLElement | null} */ (target.closest("[data-memory],[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-dismiss-away],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-forget-runs],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
+    const el = /** @type {HTMLElement | null} */ (target.closest("[data-open-brain],[data-load-earlier],[data-open-attachment],[data-remove-attachment],[data-term-act],[data-preview-act],[data-preview-file],[data-local-url],[data-edit-msg],[data-delete-msg],[data-turn],[data-undo-task],[data-review-task],[data-preview],[data-stab],[data-fold],[data-action],[data-switch],[data-starter],[data-sact],[data-sfield],[data-setup],[data-pick-model],[data-open],[data-dismiss-away],[data-model],[data-level],[data-chip],[data-undo],[data-review],[data-decide],[data-forget-tests],[data-forget-runs],[data-copy-test],[data-unsteer],[data-step],[data-path],pre .copy,pre .paste,pre .preview-code,pre .save,.table-copy,.step-head"));
     if (!target.closest(".menu")) closeMenus();
     if (!el) return;
     const d = el.dataset;
@@ -3963,8 +4062,8 @@
         chatId: state.chat.id, itemsKey: state.chat.itemsKey });
       return;
     }
-    if (d.memory !== undefined) { vscode.postMessage({ type: "memoryMatches", chatId: state?.chat.id, index: Number(d.memory) }); return; }
-    if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "knowledge" || d.action === "memorySettings" ? { chatId: state?.chat.id } : {}) }); }
+    if (d.openBrain !== undefined) { vscode.postMessage({ type: "openBrainPage", id: String(d.openBrain) }); return; }
+    if (d.action) { closeMenus(); vscode.postMessage({ type: d.action, ...(d.action === "memorySettings" ? { chatId: state?.chat.id } : {}) }); }
     else if (d.switch) { closeMenus(); vscode.postMessage({ type: "switch-and-resume", model: d.switch }); }
     else if (d.starter) { stickToBottom = true; vscode.postMessage({ type: "starter", id: d.starter }); }
     else if (d.sact) {

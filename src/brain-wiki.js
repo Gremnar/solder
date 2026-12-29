@@ -1088,7 +1088,7 @@ class BrainWiki {
         owner = old.owner;
         ownerTitle = clean(old.owner_title || input.owner_title || "", MAX_OWNER_TITLE);
       } else {
-        scope = input.scope || (input.projectId ? "project" : "chat");
+        scope = input.scope || (input.projectId ? "project" : "global");
         if (!SCOPES.has(scope)) throw new Error(`Invalid scope: ${scope}`);
         if (scope === "global") {
           owner = "";

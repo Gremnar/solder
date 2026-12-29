@@ -770,9 +770,32 @@ class WorkspaceTools {
     return path.resolve(__dirname, "..", "docs", "REFERENCE.md");
   }
 
-  /** Refuse mutating Solder's bundled read-only reference (`solder:help`). @param {{builtin?: boolean}} file */
+  /** Effective Brain folder (configured `solder.brainFolder` or `<globalStorage>/brain`). */
+  brainFolderRoot() {
+    const custom = String(solderSettings().get("brainFolder", "") || "").trim();
+    if (custom) return path.resolve(custom);
+    const storage = this.context?.globalStorageUri?.fsPath;
+    return storage ? path.join(path.resolve(storage), "brain") : "";
+  }
+
+  /** Refuse mutating Solder's bundled read-only reference (`solder:help`) or protected Brain files (`wiki/`, top-level `aboutme*.md`).
+   * @param {{builtin?: boolean, full?: string, real?: string}} file */
   assertNotBuiltin(file) {
     if (file?.builtin) throw new ToolError("solder:help is Solder's built-in read-only reference.");
+    const root = this.brainFolderRoot();
+    if (!root) return;
+    for (const candidate of [file?.full, file?.real]) {
+      if (!candidate) continue;
+      const rel = path.relative(root, path.resolve(candidate));
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      const parts = rel.split(path.sep);
+      if (parts[0].toLowerCase() === "wiki") {
+        throw new ToolError("Brain wiki files are managed through brain_page and cannot be edited directly.");
+      }
+      if (parts.length === 1 && /^aboutme.*\.md$/i.test(parts[0])) {
+        throw new ToolError("About Me files in the Brain folder are protected and cannot be edited by tools.");
+      }
+    }
   }
 
   /**
@@ -3258,6 +3281,7 @@ class WorkspaceTools {
     let into = /[\\/]$/.test(given);
     try { if (fs.statSync(target.full).isDirectory()) into = true; } catch { /* a new path */ }
     if (into) target = this.resolve(path.join(target.full, path.basename(source.full)));
+    this.assertNotBuiltin(target);
     if (path.resolve(target.full).toLowerCase() === path.resolve(source.full).toLowerCase()) throw new ToolError(RESULTS.moveSame);
     const folder = stat.isDirectory();
     if (folder && within(target.full, source.full)) throw new ToolError(RESULTS.moveIntoItself);

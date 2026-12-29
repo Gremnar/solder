@@ -21,6 +21,7 @@
  */
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { promisify } = require("node:util");
 const { listSkills } = require("./skills.js");
 const { filesUnder } = require("./zip.js");
@@ -268,7 +269,7 @@ function createProject(folder, name) {
   const problem = nameProblem(given);
   if (problem) throw new Error(problem);
   fs.mkdirSync(skillsFolder(full), { recursive: true });
-  writeFile(full, { name: given });
+  writeFile(full, { id: crypto.randomUUID(), name: given });
   return { path: full, name: given, existed: false };
 }
 
@@ -622,5 +623,40 @@ function switchesFrom(value) {
   return out;
 }
 
+/**
+ * Stable logical project UUID stored inside `.solder/project.json` (lazily added if absent).
+ * Pure JSON metadata read/write — zero `realpathSync` or mapped-drive/SMB checks.
+ * @param {string} folder @returns {{id: string, title: string} | null}
+ */
+function logicalProject(folder) {
+  if (typeof folder !== "string" || !folder.trim()) return null;
+  const full = path.resolve(folder);
+  const file = path.join(full, DIR, FILE);
+  let data;
+  try {
+    const raw = fs.readFileSync(file, "utf8");
+    data = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  } catch { return null; }
+  const title = label(full, data);
+  if (typeof data.id === "string" && data.id.trim()) {
+    return { id: data.id.trim(), title };
+  }
+  const id = crypto.randomUUID();
+  try {
+    const next = { id, ...data };
+    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+    try { fs.renameSync(tmp, file); } catch (err) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      throw err;
+    }
+  } catch {
+    // Read-only project folder: fall back to deterministic logical ID without touching disk
+    return { id: crypto.createHash("sha256").update(projectKey(full)).digest("hex").slice(0, 32), title };
+  }
+  return { id, title };
+}
+
 module.exports = { ProjectList, projectSwitches, setProjectSwitch, findProjects, exportEntries, projectLabel: readName, projectLabelAsync: readNameAsync, readProject, createProject, renameProject, nearestProject, isProject, nameProblem, projectKey, skillsFolder,
-  projectPrompt, projectPromptAsync, ownSkillsFolder, DIR, MAX_NAME_CHARS };
+  projectPrompt, projectPromptAsync, ownSkillsFolder, logicalProject, DIR, MAX_NAME_CHARS };

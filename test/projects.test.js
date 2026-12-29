@@ -20,7 +20,9 @@ test("a new project is a .solder folder in the project's own folder: its name, a
   assert.equal(isProject(folder), false);
   const made = createProject(folder);
   assert.deepEqual([made.name, made.existed], ["Decloning", false], "named after its folder unless told otherwise");
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder, ".solder", "project.json"), "utf8")), { name: "Decloning" });
+  const meta = JSON.parse(fs.readFileSync(path.join(folder, ".solder", "project.json"), "utf8"));
+  assert.equal(meta.name, "Decloning");
+  assert.match(meta.id, /^[0-9a-f-]{36}$/i);
   assert.ok(fs.statSync(skillsFolder(folder)).isDirectory());
   assert.equal(isProject(folder), true);
   // Made again (someone else's project, opened here): left exactly as it is.

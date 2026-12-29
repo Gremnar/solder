@@ -49,11 +49,22 @@ function inside(root, name) {
  * physical directory IDs too, so an alternate spelling or drive can neither
  * bypass pruning nor merge unrelated case-sensitive siblings.
  * @param {string} folder @param {string} target @param {string} storage
- * @param {{workspace?:string, scratch?:string}} [options]
+ * @param {{workspace?:string, scratch?:string, brain?:string}} [options]
  */
 async function exportGuard(folder, target, storage, options = {}) {
-  if (![folder, target, storage, ...Object.values(options)].every((p) => p && path.isAbsolute(p))) throw new Error(UNSAFE);
+  const { brain, ...pathOptions } = options;
+  if (![folder, target, storage, ...Object.values(pathOptions)].every((p) => p && path.isAbsolute(p))) throw new Error(UNSAFE);
   const root = path.resolve(folder);
+  const brainRoot = brain && path.isAbsolute(brain) ? path.resolve(brain) : "";
+  const isBrainProtected = (/** @type {string} */ candidate) => {
+    if (!brainRoot) return false;
+    const rel = path.relative(brainRoot, path.resolve(candidate));
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+    const parts = rel.split(path.sep);
+    if (parts[0].toLowerCase() === "wiki") return true;
+    if (parts.length === 1 && /^aboutme.*\.md$/i.test(parts[0])) return true;
+    return false;
+  };
   const snapshot = async () => {
     try {
       const source = await location(root);
@@ -93,6 +104,7 @@ async function exportGuard(folder, target, storage, options = {}) {
      * @param {string} at */
     async exclude(at) {
       if (at === root) return false; // the listed root itself can be an alias
+      if (isBrainProtected(at)) return true;
       const stat = await fs.lstat(at, { bigint: true });
       return !stat.isDirectory() || ids.has(identity(stat));
     },
@@ -101,10 +113,11 @@ async function exportGuard(folder, target, storage, options = {}) {
      * Never follow a substituted parent into storage between list and read.
      * @param {string} file @param {number} limit */
     async read(file, limit) {
+      if (isBrainProtected(file)) throw new Error(UNSAFE);
       const before = await fs.lstat(file, { bigint: true });
       if (!before.isFile() || before.nlink !== 1n || before.size > limit || ids.has(identity(before))) throw new Error(UNSAFE);
       const real = await fs.realpath(file);
-      if (!inside(initial.source.real, real) || privatePath(real)) throw new Error(UNSAFE);
+      if (!inside(initial.source.real, real) || privatePath(real) || isBrainProtected(real)) throw new Error(UNSAFE);
       const handle = await fs.open(file, "r");
       try {
         const stat = await handle.stat({ bigint: true });

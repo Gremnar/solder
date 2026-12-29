@@ -16,7 +16,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 const REPO = path.resolve(__dirname, "..");
-const ALL = ["policy", "edits", "group1", "problems", "symbols", "skills", "readonly", "messages", "setup", "stale", "projects", "hardening", "terminal", "preview", "fixes", "coordination", "knowledge", "visual", "testing", "commands", "responsiveness", "panel-ux"];
+const ALL = ["policy", "edits", "group1", "problems", "symbols", "skills", "readonly", "messages", "setup", "stale", "projects", "hardening", "terminal", "preview", "fixes", "coordination", "brain", "visual", "testing", "commands", "responsiveness", "panel-ux"];
 const TIMEOUT_MS = 240_000;
 
 /** The files a few checks expect in the workspace. */
@@ -61,11 +61,6 @@ function runOne(code, dir, name, peer = false) {
   /** @type {NodeJS.ProcessEnv} */
   const env = { ...process.env, SOLDER_CHECK_DIR: dir, SOLDER_CHECK_PEER: peer ? "1" : "", SOLDER_CHECK_NODE: process.execPath };
   let workspace = path.join(dir, "ws");
-  if (name === "knowledge") {
-    fs.mkdirSync(path.join(dir, "other"), { recursive: true });
-    workspace = path.join(dir, "knowledge.code-workspace");
-    if (!peer) fs.writeFileSync(workspace, JSON.stringify({ folders: [{ path: "ws" }, { path: "other" }] }));
-  }
   delete env.ELECTRON_RUN_AS_NODE;
   return new Promise((resolve) => {
     let errors = "";
@@ -105,15 +100,7 @@ function runOne(code, dir, name, peer = false) {
   let failed = 0;
   let passed = 0;
   for (const name of chosen) {
-    const main = runOne(code, dir, name);
-    const peer = name === "knowledge" ? runOne(code, dir, name, true) : null;
-    const result = await main;
-    if (peer) {
-      const other = await peer;
-      result.pass += other.pass;
-      result.fail.push(...other.fail);
-      if (other.problem) result.fail.push("Second window: " + other.problem);
-    }
+    const result = await runOne(code, dir, name);
     passed += result.pass;
     const bad = result.fail.length + (result.problem ? 1 : 0);
     failed += bad;

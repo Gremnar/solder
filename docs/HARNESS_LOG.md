@@ -867,3 +867,14 @@ A separate cold control restored the first delegated pass's files, reports and p
   - `src/panel.js`, `src/engine.js`: Dropped `editRevision` reconciliation in `panel.js`, skipped redundant pre-lock `approvalStamp` on unapproved direct edits, and reused the locked `resolve()` result in `editFile`/`writeFile`.
 - **Predicted vs. measured:** Verified offline via guarded Node unit tests, synthetic mapped/UNC high-latency syscall benchmarks, and isolated Windows VS Code checks (`node check/run.js`). Trade-off: same-byte file replacement without content change is accepted as unchanged on routine edits. No live model run made.
 - **Revisit when:** Real-world VPN or VS Code save-provider reports surface any new failure mode on the simplified edit path.
+
+### SIM-064 — Alloy-parity Brain memory, contextual recall, and maintenance loop (2026-12-29)
+- **Scope:** Memory subsystem replacement (Tool + Assist lanes)
+- **Lane:** Tool (`PINNED` → `74e7df436f0c2373`; `ASSIST_PINNED` unchanged)
+- **Status:** Kept (offline unit tests, integration tests, and isolated Windows VS Code checks; live model run recommended before release)
+- **Hypothesis:** Replacing the folder-gated SQLite knowledge/memory protocol (`MEMORY_COMMIT` / `memory_search` / `memory_read` / `memory_commit`) with an Alloy-wire-compatible versioned Markdown Brain (`brain_page`, `recall_history`, `queue_brain_maintenance`), automatic mid-chat contextual recall (`<brain_evidence>`), prompt-cache replay with external-edit revalidation, `# The PC` local hostname context, and unbilled Assist maintenance review eliminates workspace-folder path dependencies and protocol friction while staying cache-stable across turns and warm compactions.
+- **Change & rationale:**
+  - `src/prompt.js`: Retired `MEMORY`, `MEMORY_TOOLS`, and legacy memory/learn prompt texts; added `BRAIN_TOOLS_SPEC` and `brainToolDefinitions(readOnly)` (`brain_page` narrowed to `index`/`search`/`read` in Read-Only mode, `queue_brain_maintenance` omitted in Read-Only, `recall_history` available in both modes), plus optional `brainIntro` and `pcNote` sections in `systemPrompt()` and `assistSetup()`.
+  - `src/brain*.js`, `src/brain-service.js`, `src/engine.js`, `src/assist.js`, `src/panel.js`: Wired automatic contextual recall, ephemeral `<brain_evidence>` injection on outbound wire user messages, 256 KiB Tool replay + Assist held-passage tracking, pre-request `recallVersions()` revalidation, in-turn write drops, cache-stable `brainMode` prefix reuse, and unbilled Assist `IdleReview` / manual batch maintenance.
+- **Predicted vs. measured:** Verified offline via unit, integration, leak-guard, and isolated Windows VS Code checks (`node check/run.js brain`). No live model run made yet — run a live frontier tool-calling check before release.
+- **Revisit when:** Live model runs show unexpected `brain_page` write scope choices, recall noise, or maintenance proposal rejections.

@@ -17,15 +17,18 @@ const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { testFiles, testArgsProblem } = require("./test-runner.js");
 const { validCommand, commandProblem, normalizeExplanation } = require("./command-runner.js");
-const { MEMORY_TOOLS, TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { BRAIN_TOOL_NAMES, BRAIN_TOOLS_SPEC, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
 const coordination = require("./coordination.js");
-const memoryProtocol = require("./memory-protocol.js");
 const { normalizeLockPath } = require("./runs.js");
 const { automaticWorkers, scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
 
-/** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"). @param {string} name @param {any} args */
+/** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"; brain_page is read-only unless save/archive). @param {string} name @param {any} args */
 function isReadOnlyCall(name, args) {
-  return name === "delegate" ? delegateMode(args) !== "edit" : READ_ONLY.has(name);
+  if (name === "delegate") return delegateMode(args) !== "edit";
+  if (name === "brain_page") return !["save", "archive"].includes(args?.action);
+  if (name === "recall_history") return true;
+  if (name === "queue_brain_maintenance") return false;
+  return READ_ONLY.has(name);
 }
 const { beginBatch, endBatch, batchAlive } = require("./store.js");
 const { laneOf } = require("./lanes.js");
@@ -163,7 +166,7 @@ function estimate(text) {
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
  *   prepareReads?(): Promise<(start: () => Promise<ToolResult>) => Promise<ToolResult>>,
- *   memory?: import("./memory.js").MemoryTurn,
+ *   brain?: any,
  *   save(chat: Chat): Promise<void>,
  *   inspectChanges?(changes: any[], signal: AbortSignal): Promise<{content: string, image: any} | null>,
  *   imageUrl?(image: {file: string, name: string} | {visual: true, name: string}): string | null,
@@ -292,7 +295,7 @@ class Engine {
    * @param {Chat} chat @param {string} text what you typed
    * @param {{context?: string, chips?: string[], attachments?: any[], visualFrame?: {visual: true, name: string}, images?: {file: string, name: string, mime?: string, width?: number, height?: number}[],
    *          scratch?: string, typed?: string, readOnlyTurn?: boolean, effort?: string, direct?: boolean, coordinate?: "plan" | "review",
-   *          coordinationContext?: string, personalNote?: boolean}} [extra]
+   *          coordinationContext?: string}} [extra]
    *   images: pasted or attached images, for a Tool model (each goes with this message, as the host's imageUrl gives it);
    *   readOnlyTurn: enforce read-only tools for this turn alone (e.g. /plan, /review). run and run_tests stay offered (the prefix holds) and are refused.
    *   effort: one-turn minimum reasoning_effort floor (honored when unlocked; never downgrades a higher chat effort)
@@ -312,7 +315,7 @@ class Engine {
       else if (extra.coordinate) {
         const s = this.settings(), model = modelOf(chat, s);
         if (model && laneOf(model, s) === "tool" && !extra.readOnlyTurn && !s.readOnly && this.host.editScope
-          && this._allowDelegate() && !extra.personalNote && !extra.visualFrame && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
+          && this._allowDelegate() && !extra.visualFrame && !extra.images?.length && (!s.modelAllowed || s.modelAllowed(model))) {
           this.coordinationGrant = { task: text, context: shared, model, review: extra.coordinate === "review" };
           chips.unshift(extra.coordinate === "review" ? "Coordinate · review requested" : "Coordinate · plan only");
           this.planChips = chips;
@@ -321,7 +324,6 @@ class Engine {
       const content = `${timeNote(this.now())}\n\n${this.coordinationGrant ? COORDINATION.task(text) : text}` + (extra.context ? `\n\n${extra.context}` : "");
       // What was attached is kept with the message too (its text is in the content): Edit puts it back above the box.
       chat.messages.push({ role: "user", content, meta: { typed: extra.typed ?? text, chips,
-        ...(extra.personalNote ? { personalNote: true } : {}),
         ...(extra.attachments?.length ? { attachments: extra.attachments } : {}),
         ...(extra.images?.length ? { images: extra.images } : {}),
         ...(extra.visualFrame ? { visualFrame: extra.visualFrame } : {}),
@@ -331,12 +333,17 @@ class Engine {
         ...(extra.effort ? { effort: effortOf(extra.effort) } : {}) } });
       delete chat.limitHit;
       if (chat.title === "New chat") chat.title = titleFrom(extra.typed ?? text);
-      const meta = chat.messages[chat.messages.length - 1].meta;
+      const turnIdx = chat.messages.length - 1;
+      const meta = chat.messages[turnIdx].meta;
       this.emit({ type: "message", chat: chat.id });
       await this._save(chat);
-      if (this.host.memory) {
-        meta.recall = await this.host.memory.recall(signal);
-        this.emit({ type: "message", chat: chat.id });
+      if (this.host.brain && !this.settings().isSubagent && !extra.visualFrame) {
+        const recalled = await this.host.brain.recall(chat, turnIdx, extra.typed ?? text, signal);
+        if (recalled?.receipt) {
+          meta.brainRecall = recalled.receipt;
+          await this._save(chat);
+          this.emit({ type: "message", chat: chat.id });
+        }
       }
     });
   }
@@ -424,7 +431,6 @@ class Engine {
     this.previousScouts.clear();
     const { text, context, chips } = this._queued();
     this.steers = [];
-    this.host.memory?.steer(text);
     return { text, chips, content: TEXTS.steer(context ? `${text}\n\n${context}` : text) };
   }
 
@@ -550,8 +556,6 @@ class Engine {
       if (loop || hadBatch) {
         await this._worked(chat, Math.max(hadBatch ? 1 : 0, Date.now() - began - this.waited), hadBatch);
       }
-      const interrupted = stopped || controller.signal.aborted ? "stopped" : failed ? "interrupted" : this.steers.length ? "message queued" : "";
-      if (this.host.memory?.finish(interrupted)) await this._save(chat).catch(() => {});
       this.busy = false;
       this.controller = null;
       this.approvals.clear();
@@ -587,20 +591,7 @@ class Engine {
     const initialSettings = this.settings();
     const maxRounds = this._roundLimit(chat, initialSettings);
     let rounds = 0;
-    // Only ordinary foreground requests have this service. A memory
-    // exchange counts as a step, but its private data never enters chat.
-    const memory = this.host.memory;
-    const handleMemory = async (/** @type {any} */ step) => {
-      if (signal.aborted) throw new Cancelled();
-      if (++rounds > maxRounds) throw new Error(TEXTS.notRunLimit);
-      if (!this.steers.length) return memory?.operate(step);
-      // No durable tool result to carry this steer. Keep it in the same
-      // turn so Stop/Resume retains the text and invalidates earlier evidence.
-      const { text, content, chips } = this._takeSteer();
-      chat.messages.push({ role: "user", content, meta: { typed: text, chips, resume: true, steer: text } });
-      await this._save(chat);
-      this.emit({ type: "steer-sent", chat: chat.id, text });
-    };
+    let didCompact = false;
     let repairs = 0;
     let refusedWorkers = 0;
     // Lists are ephemeral. The host can replay an earlier one on a cached
@@ -651,7 +642,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             continue;
           }
         }
-        if ("memoryStep" in step) { await handleMemory(step.memoryStep); continue; }
         if (step.repair) { repairs++; continue; }
         repairs = 0; // the allowance of asking again is for each request, not the whole turn
         ({ reply, assistant } = step);
@@ -663,8 +653,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Skip fetching liveSystem mid-turn when a valid cachePrefix is already pinned and no new user message awaits a delta.
         const imgFn = (/** @type {any} */ image) => (this.host.imageUrl ? this.host.imageUrl(image) : null);
         const lastMsg = chat.messages[chat.messages.length - 1];
+        const liveBrainMode = !settings.isSubagent ? (this.host.brain?.active(chat)?.mode || "off") : "off";
         const hasPinned = epochCacheSettings(chat, settings).cacheDiscount === "on" && !!(/** @type {any} */ (chat)).cachePrefix
-          && pinnedPrefixOf(chat, "", settings).pinned;
+          && pinnedPrefixOf(chat, "", { ...settings, brainMode: liveBrainMode }).pinned;
         const needsLive = !hasPinned
           || (lastMsg?.role === "user" && !lastMsg?.meta?.systemUpdate);
         const workersBeforeCompaction = offersDelegation(chat, settings);
@@ -700,10 +691,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (signal.aborted) throw new Cancelled();
         let workerTokens = roster ? estimate("\n\n" + roster) : 0;
         for (const text of prior.values()) workerTokens += estimate("\n\n" + text);
-        const memoryTokens = memory ? Math.ceil(memory.estimateChars() / CHARS_PER_TOKEN) : 0;
         const compactStatus = await this._compactIfDue(chat, signal, taskStart(chat), {
-          ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse, workerTokens: workerTokens + memoryTokens,
+          ...(liveSystem !== null ? { system: liveSystem } : {}), imageUrl: imgFn, reuse, workerTokens,
         });
+        if (compactStatus === "done") didCompact = true;
         if (compactStatus !== "skipped") step = { signal };
         const ec = epochCacheSettings(chat, settings);
         const cacheOpts = { cacheDiscount: ec.cacheDiscount, lockFold: true };
@@ -713,9 +704,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           liveSystem = await this.host.systemPrompt(chat, step);
           if (signal.aborted) throw new Cancelled();
         }
-        const prefix = this._resolvePrefix(chat, liveSystem ?? "", settings);
+        const brainMode = !settings.isSubagent ? (this.host.brain?.active(chat)?.mode || "off") : "off";
+        const effectiveSettings = { ...settings, brainMode };
+        const prefix = this._resolvePrefix(chat, liveSystem ?? "", effectiveSettings);
         if (prefix.changed) { await this._save(chat); step = { signal }; }
-        const { system, tools } = executionPrefix(chat, settings, prefix);
+        const { system, tools } = executionPrefix(chat, effectiveSettings, prefix);
         offeredTests = tools.some(tool => tool.function.name === "run_tests");
         offeredRun = tools.some(tool => tool.function.name === "run");
         offeredWorkers = tools.some(tool => tool.function.name === "delegate");
@@ -726,12 +719,23 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // Compaction can release the receipt identifying a worker.
         if (!offeredWorkers || !allowsWorkerHistory(chat, this.settings(), true)) await refresh(false);
         else if (compactStatus !== "skipped" || !workersBeforeCompaction) await refresh(true);
-        const messages = !prior.size && compactStatus === "skipped" && !prefix.changed && reuse.messages
+        let messages = !prior.size && compactStatus === "skipped" && !prefix.changed && reuse.messages
           && reuse.system === system && reuse.cacheDiscount === cacheOpts.cacheDiscount
-          ? reuse.messages
+          ? reuse.messages.map((m) => ({ ...m }))
           : outbound(chat, system, imgFn, { ...cacheOpts, prior });
         const made = breakdown(chat, system, tools, { ...cacheOpts, imageUrl: imgFn }); // what goes out
         for (const text of prior.values()) made.kept += 2 + text.length;
+        if (this.host.brain && !settings.isSubagent) {
+          let lastUserIdx = -1;
+          for (let i = messages.length - 1; i >= 0; i--) {
+            if (messages[i].role === "user") { lastUserIdx = i; break; }
+          }
+          if (lastUserIdx >= 0) {
+            const replayed = this.host.brain.applyToolReplay(chat, messages, lastUserIdx);
+            messages = replayed.messages;
+            made.kept += replayed.bytesUsed || 0;
+          }
+        }
         if (roster) {
           const user = messages.findLast(m => m.role === "user");
           if (user) {
@@ -744,20 +748,16 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         reply = await this._patient(chat, { model, messages, tools,
           effort: this._turnEffort(chat, settings), signal });
         // The server's count over our estimate, so compaction triggers on real tokens (code runs about 30% over).
-        made.kept += memory?.sentChars || 0;
-        made.tools += memory?.schemaChars || 0;
-        const sentEstimate = estimateMessages(messages) + estimate(JSON.stringify(tools))
-          + Math.ceil(((memory?.sentChars || 0) + (memory?.schemaChars || 0)) / CHARS_PER_TOKEN);
+        const sentEstimate = estimateMessages(messages) + estimate(JSON.stringify(tools));
         if (reply.usage?.prompt_tokens > 0 && sentEstimate > 0) {
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, this._lastSentMemoryTools || 0, offeredChanges);
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, brainMode, offeredChanges);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
           finish: reply.finishReason || "", calls: reply.calls.length });
-        if (reply.memoryStep) { await handleMemory(reply.memoryStep); continue; }
         const reason = replyEnd(reply.finishReason);
         if (reason === "length") reply = { ...reply, finishReason: "length" };
         interrupted = !!reason;
@@ -811,7 +811,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         await this._save(chat);
         if (!owned) this._workedSaved = true;
         this.emit({ type: "message", chat: chat.id });
-        if (!atLimit && this.host.memory) this.host.memory.done = true;
+        if (!atLimit && !settings.isSubagent) this.host.brain?.onTurnComplete?.(chat, { compacted: didCompact });
         this.emit({ type: "done", chat: chat.id, ...(atLimit ? { limit: maxRounds } : {}) });
         this._title(chat);
         return;
@@ -834,7 +834,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
         offeredWorkers && !interrupted, offeredWrites, offeredTests, offeredRun);
       if (signal.aborted) throw new Cancelled();
-      if (memory && chat.messages.slice(firstResult).some(m => !m.meta?.failed)) memory.noteProgress?.();
       // A finished assignment can exceed the retention cap or fail after it
       // claimed the old thread. Stop offering that ID in the very next request.
       refreshRoster = chat.messages.slice(firstResult).some(m =>
@@ -880,12 +879,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const context = (await this.host.assistContext?.(chat, signal)) || { workspace: "" };
     if (signal.aborted) throw new Cancelled();
     const block = String(settings.assistSessionBlock || "").trim();
-    const memory = this.host.memory;
-    const suffix = memory?.context() || "";
-    const key = memory && suffix ? memory.key(suffix) : "";
-    const fit = suffix ? { ...settings,
-      assistCarryTokens: Math.max(1, Math.floor((carryBudget(settings) - suffix.length - (memory?.response?.result.length || 0)) / CHARS_PER_TOKEN)) } : settings;
-    let plan = sessionPlan(chat, model, fit, context, resultText, key);
+    const brainActive = !settings.isSubagent ? this.host.brain?.active(chat) : null;
+    const assistCtx = brainActive?.enabled
+      ? { ...context, brainTools: true, brainIntro: brainActive.brainIntro, pcNote: brainActive.pcNote }
+      : context;
+    let plan = sessionPlan(chat, model, settings, assistCtx, resultText);
+    const brainSuffix = brainActive?.enabled ? (this.host.brain.assistEvidence(chat, plan.kind === "stateful") || "") : "";
+    const wireMessages = (/** @type {any} */ p) => brainSuffix
+      ? [{ ...p.messages[0], content: String(p.messages[0].content || "") + brainSuffix }]
+      : p.messages;
     // An idle (>12h) or small (<15k tok) Assist session that answers 502 is carried over immediately without a 6-12s retry.
     const fastFail = (/** @type {any} */ p) => p.kind === "stateful"
       && (Date.now() - (chat.assist?.usedAt || 0) >= 12 * 3600_000 || estimateMessages(chat.messages) < 15_000);
@@ -893,7 +895,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let dispatched = false;
     const send = (/** @type {any} */ p) => {
       dispatched = false;
-      return this._patient(chat, { model, messages: p.messages, memoryContext: suffix, assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p),
+      return this._patient(chat, { model, messages: wireMessages(p), assist: true, session: p.session, sessionBlock: block, fastFail502: fastFail(p),
         noUncertainRetry: p.kind === "stateful", signal, onDispatch: () => { dispatched = true; } });
     };
     this.emit({ type: "thinking", chat: chat.id, assistKind: plan.kind });
@@ -924,19 +926,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       this.emit({ type: "assist", chat: chat.id, kind: "ended", chars: 0,
         note: err?.status === 502 ? "the session ended (HTTP 502): carrying the conversation over" : "the session connection reset before reply: carrying the conversation over" });
       chat.assist = { lost: true, why, since: Date.now() };
-      plan = sessionPlan(chat, model, fit, context, resultText);
+      plan = sessionPlan(chat, model, settings, assistCtx, resultText);
       try { reply = await send(plan); } catch (again) { cut(again); throw again; }
     }
-    // What actually went out, kept beside what's shown: the history renders as it was sent.
+    // What actually went out (without ephemeral <brain_evidence>), kept beside what's shown.
     if (plan.single && (plan.kind === "fresh" || plan.messages[0].content !== (plan.single.meta?.sent ?? plan.single.content))) {
       plan.single.meta = { ...plan.single.meta, sent: plan.messages[0].content };
     }
-    // What the model really took in: the conversation its session holds as well as what was sent. A gateway that keeps
-    // the session counts only the new message, so its count alone made a long Assist chat look nearly free of tokens.
-    // Solder's own estimate is used when it's the larger: the session's size before (usage.assistContext, from the last
-    // request) and what went now. A fresh start or a carry-over holds only what went.
     const u = /** @type {any} */ (chat.usage);
-    const sent = plan.messages.reduce((sum, m) => sum + estimate(m.content), Math.ceil((memory?.sentChars || 0) / CHARS_PER_TOKEN));
+    const sent = plan.messages.reduce((sum, m) => sum + estimate(m.content), Math.ceil(brainSuffix.length / CHARS_PER_TOKEN));
     const held = plan.kind === "stateful" ? (Number.isFinite(u.assistContext) ? u.assistContext : estimateMessages(chat.messages)) : 0;
     const prompt = Math.max(reply.usage?.prompt_tokens || 0, held + sent);
     const completion = Math.max(reply.usage?.completion_tokens || 0, estimate(reply.content));
@@ -945,10 +943,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const reason = replyEnd(reply.finishReason);
     if (reason === "length") reply = { ...reply, finishReason: "length" };
     if (reason && reason !== "length") throw new Error(settings.isSubagent && reason === "content_filter" ? SUBAGENT.filtered : TEXTS.interrupted);
-    if (reply.memoryStep) {
-      chat.assist = { lost: true, why: "memory", since: Date.now() };
-      return { memoryStep: reply.memoryStep };
-    }
     const parsed = parseReply(reply.content, { cutOff: reply.finishReason === "length" });
     this.emit({ type: "reply", chat: chat.id, model, ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
       completion: reply.usage?.completion_tokens || 0, finish: reply.finishReason || "", calls: parsed.calls.length });
@@ -957,11 +951,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (parsed.calls.length) assistant.tool_calls = assistCalls(chat, parsed.calls);
     chat.messages.push(assistant);
     const note = holdSession(chat, model, plan, reply, sessionId);
-    if (reply.unoffered) chat.assist = { lost: true, why: "memory", since: Date.now() };
-    else if (key && chat.assist?.fields) {
-      const replaced = plan.session && sessionId(plan.session.fields) !== sessionId(chat.assist.fields);
-      chat.assist.memory = replaced || memory?.proposal !== undefined || memory?.operated ? "retired" : key;
-    }
     this.emit({ type: "assist", chat: chat.id, kind: plan.kind, chars: plan.messages[0].content.length, note });
     if (!parsed.calls.length && parsed.found) {
       // A request it meant but that can't be used: asked for again (a couple of times), in the user's words.
@@ -1149,7 +1138,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const name = calls[at].function.name;
       const parsed = parsedAll[at];
       if (!within[at] || parsed.problem) return false;
-      if (name === "delegate") {
+      if (name === "brain_page") {
+    const act = String(args.action || "");
+    const detail = args.title || args.query || args.id || "";
+    return `brain_page ${act}${detail ? " · " + String(detail).slice(0, 60) : ""}`.trim();
+  }
+  if (name === "recall_history") return `recall_history ${String(args.query || "").slice(0, 60)}`.trim();
+  if (name === "queue_brain_maintenance") return "queue_brain_maintenance";
+  if (name === "delegate") {
         if (this.steers.length || !offeredWorkers || !this._allowDelegate(chat) || (coordinated && !groupPlan) || (automatic && automatic.decision.get(at) !== "run")) return false;
         if (delegateMode(parsed.args) === "edit") return offeredWrites && !this._readOnlyNow(name, parsed.args) && !this._turnReadOnlyNow(name, chat, parsed.args);
         return true;
@@ -1276,6 +1272,25 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             } else if (signal.aborted) {
               skip = TEXTS.notRunStopped;
             }
+          }
+        } else if (BRAIN_TOOL_NAMES.has(name)) {
+          const brainActive = !this.settings().isSubagent ? this.host.brain?.active(chat) : null;
+          if (!brainActive?.enabled) {
+            result = { output: "Brain is not enabled in this chat.", summary: "Not run: " + label, failed: true };
+          } else if (this.steers.length) {
+            skip = TEXTS.notRunSteered;
+            result = { output: skip, summary: "Not run: " + label, failed: true };
+          } else if (parsed.problem) {
+            result = { output: parsed.problem, summary: "Not run: " + label, failed: true };
+          } else if (!isReadOnlyCall(name, parsed.args) && (brainActive.readOnly || this._readOnlyNow(name, parsed.args))) {
+            result = { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
+          } else if (!isReadOnlyCall(name, parsed.args) && this._turnReadOnlyNow(name, chat, parsed.args)) {
+            result = { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
+          } else {
+            const began = Date.now();
+            this.emit({ type: "running", chat: chat.id, id: call.id, label, since: began });
+            result = await this.host.brain.runTool(chat, name, parsed.args, signal);
+            this.emit({ type: "ran", chat: chat.id, id: call.id, name, ms: Date.now() - began, failed: !!result.failed, chars: result.output.length });
           }
         } else if (name === "delegate" && this.steers.length) {
           result = { output: SUBAGENT.queued, summary: "Not run (new message): " + label, failed: true };
@@ -1797,15 +1812,18 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // An image-bearing request may already have been billed when the connection fails.
     if (request.messages.some((/** @type {any} */ m) => Array.isArray(m.content)
         && m.content.some((/** @type {any} */ p) => p.type === "image_url"))) request = { ...request, noUncertainRetry: true };
-    const memory = side ? undefined : this.host.memory;
-    const suffix = memory ? request.memoryContext ?? memory.context() : "";
-    if (memory) request = memory.prepare(request, suffix);
-    if (!side && !request.assist) {
-      // Keep only schema flags in usage. Private operation names and arguments stay out of saved chats.
-      this._lastSentMemoryTools = MEMORY_TOOLS.reduce((bits, tool, i) =>
-        request.tools?.includes(tool) ? bits | (1 << i) : bits, 0);
+    const prevBeforeSend = request.beforeSend;
+    const prevBeforeAttempt = request.beforeAttempt;
+    const revalidateBrain = !side && !this.settings().isSubagent && this.host.brain?.revalidate
+      ? () => this.host.brain.revalidate(chat)
+      : null;
+    if (revalidateBrain) {
+      request = {
+        ...request,
+        beforeSend: () => { revalidateBrain(); prevBeforeSend?.(); },
+        beforeAttempt: () => { revalidateBrain(); prevBeforeAttempt?.(); },
+      };
     }
-    if (request.assist && !side) delete request.memoryContext;
     let uncertainTried = false;
     let emptyTried = false;
     const budgeted = !request.assist && this.settings().isSubagent;
@@ -1831,10 +1849,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let holding = false;
       let recentTail = "";
       let cutFound = false;
-      const visible = side ? undefined : memoryProtocol.stream();
       try {
         const reply = await this.client.reply({ ...request, ...(side ? { sideRequest: true } : this.host.inspectChanges ? { visualTurn: true } : {}), onText: (/** @type {string} */ text) => {
-          if (visible) text = visible(text);
           if (!text) return;
           shownChunks.push(text);
           shownLen += text.length;
@@ -1882,19 +1898,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const why = status === 429 ? "rate-limit" : status === 503 ? "busy" : `HTTP ${status}`;
           this.emit({ type: "retrying", chat: chat.id, why, waitMs });
         } });
-        const clean = side ? reply : memory ? memory.extract(reply, !!suffix, !request.assist) : memoryProtocol.extract(reply, false, false);
-        if (clean.unoffered && !clean.content.trim()) {
-          if (request.assist) chat.assist = { lost: true, why: "memory", since: Date.now() };
-          throw Object.assign(new Error("The model requested unavailable memory. Solder skipped the request."), { usage: reply.usage, credits: reply.credits });
-        }
         reconcileUsage(reply.usage);
-        return clean;
+        return reply;
       } catch (error) {
         const e = /** @type {any} */ (error);
         reconcileUsage(e.usage);
         if (e.usage) this._spend(chat, e.usage, e.credits, !!request.assist, !!side); // an empty reply was still billed (an Assist one is free, as ever)
         const stopped = error instanceof Cancelled || request.signal.aborted;
-        const partial = visible && e.partial ? memoryProtocol.visible(e.partial) : e.partial || getShown();
+        const partial = e.partial || getShown();
         if (partial && !side) {
           chat.messages.push(request.assist ? { role: "assistant", content: visibleText(partial), meta: { incomplete: true, lane: "assist", raw: partial } }
             : { role: "assistant", content: partial, meta: { incomplete: true } });
@@ -1943,16 +1954,18 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const liveHasDocs = settings.hasDocs !== false;
     const liveHasGit = settings.hasGit !== false;
     const liveAllowDelegate = offersDelegation(chat, settings);
+    const liveBrainMode = settings.brainMode || "off";
+    const brainDefs = liveBrainMode !== "off" ? brainToolDefinitions(liveBrainMode === "read") : [];
     if (!preservePrefix) {
       const had = !!c.cachePrefix;
       if (had) delete c.cachePrefix;
-      return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), changed: had };
+      return { system: liveSystem, tools: [...toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), ...brainDefs], changed: had };
     }
     const epoch = chat.compaction ? chat.compaction.through : 0;
     const p = c.cachePrefix;
-    if (!canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate, liveHasGit)) {
-      c.cachePrefix = { epoch, workerRules: WORKER_RULES, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, system: liveSystem, liveHash: hashText(liveSystem), compactAt: ec.compactAt };
-      return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), changed: true };
+    if (!canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate, liveHasGit, liveBrainMode)) {
+      c.cachePrefix = { epoch, workerRules: WORKER_RULES, readOnly: liveReadOnly, hasDocs: liveHasDocs, hasGit: liveHasGit, allowDelegate: liveAllowDelegate, brainMode: liveBrainMode, system: liveSystem, liveHash: hashText(liveSystem), compactAt: ec.compactAt };
+      return { system: liveSystem, tools: [...toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), ...brainDefs], changed: true };
     }
     let changed = false;
     const last = chat.messages[chat.messages.length - 1];
@@ -1967,7 +1980,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         changed = true;
       }
     }
-    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, liveAllowDelegate), changed };
+    return { system: p.system, tools: [...toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, liveAllowDelegate), ...brainDefs], changed };
   }
 
   /**
@@ -1977,7 +1990,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * unexplained cache drop.
    * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run] @param {number} [memoryTools] @param {boolean} [changes]
    */
-  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, memoryTools = 0, changes = true) {
+  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, brainMode = "off", changes = true) {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -1987,21 +2000,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const prev = u.lastReply;
     if (prev && prev.epoch === epoch && prev.model === model && prev.workers === workers && !!prev.tests === tests && !!prev.run === run
       && (prev.changes === undefined || !!prev.changes === changes)
+      && (prev.brainMode === undefined || prev.brainMode === brainMode)
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
       && prompt >= prev.prompt * 0.9 && cached < prev.cached * 0.6) {
       const idleMs = Math.max(0, nowMs - (prev.at || nowMs));
-      if (prev.memoryTools !== undefined && prev.memoryTools !== memoryTools) {
-        const names = (/** @type {number} */ bits) => MEMORY_TOOLS.filter((_, i) => bits & (1 << i)).map(t => t.function.name).join(",");
-        u.memoryToolCacheDrops = (u.memoryToolCacheDrops || 0) + 1;
-        this.emit({ type: "cache-drop-explained", chat: chat.id, reason: "memory-tools",
-          prevMemoryTools: names(prev.memoryTools), memoryTools: names(memoryTools),
-          prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
-      } else {
-        u.cacheDrops = (u.cacheDrops || 0) + 1;
-        this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
-      }
+      u.cacheDrops = (u.cacheDrops || 0) + 1;
+      this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
     }
-    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, memoryTools, changes };
+    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, brainMode, changes };
   }
 
   /**
@@ -2120,16 +2126,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           const warmAsk = `${TEXTS.compaction}\n\n${TEXTS.compactionNoTools}` + (focus ? `\n\n${TEXTS.compactionFocus(focus)}` : "");
           warmMessages.push({ role: "user", content: warmAsk });
           try {
-            const memory = this.host.memory;
-            const includeMemory = memory?.activeNativeTools?.();
             const warmReply = await this._patient(chat, {
               model: modelOf(chat, settings), signal, effort: "low",
-              tools: includeMemory ? [...effective.tools, ...MEMORY_TOOLS] : effective.tools,
-              // Like a foreground request, a warm summary may wait through a cooldown.
-              // Fall back to the ordinary summary if consent changes before dispatch.
-              beforeSend: includeMemory ? () => {
-                if (!memory?.activeNativeTools()) throw new Error(TEXTS.targetChanged);
-              } : undefined,
+              tools: effective.tools,
               messages: warmMessages, noUncertainRetry: true,
             }, true, reserve);
             this._spend(chat, warmReply.usage, warmReply.credits, false, true);
@@ -2191,8 +2190,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {Chat} chat
    */
   _title(chat) {
-    // An answer can quote personal context. Do not copy it to a naming model.
-    if (this.settings().isSubagent || chat.messages.some((m) => m.meta?.personalNote)) return;
+    if (this.settings().isSubagent) return;
     const answers = chat.messages.filter((m) => m.role === "assistant" && !m.tool_calls?.length && !m.meta?.incomplete
       && m.content.trim()).length;
     if (chat.titleSource === "user" || !TITLE_AFTER.includes(answers) || (chat.titledAt ?? 0) >= answers) return;
@@ -2606,7 +2604,6 @@ function tokenReport(chat, system, tools, options = {}) {
       (u.thinking ? ` (${n(u.thinking)} ${u.thinkingExtra ? "thinking" : "of it thinking"})` : "") + (u.side ? ` · ${n(u.side)} on summaries and titles` : "") +
       (saved ? ` · ~${n(saved)} saved by cache (~${Math.round(share * 100)}% discount)` : "") +
       (u.cacheDrops ? ` · ${u.cacheDrops} cache drop${u.cacheDrops === 1 ? "" : "s"}` : "") +
-      (u.memoryToolCacheDrops ? ` · ${u.memoryToolCacheDrops} cache drop${u.memoryToolCacheDrops === 1 ? "" : "s"} after memory tool change` : "") +
       (chat.usage.tokens - counted > 100 ? ` · ${n(chat.usage.tokens - counted)} from before this was recorded` : ""));
     if (u.by) lines.push("What the tokens in carried, over every request:", ...table(u.by));
   } else if (chat.usage.tokens && !u.subagentTokens) lines.push(`Where this chat's tokens went: not recorded (its ${n(chat.usage.tokens)} tokens were used before Solder kept count by kind).`);
@@ -2820,7 +2817,7 @@ function allowsDelegation(chat, settings) {
 function allowsWorkerHistory(chat, settings, display = false) {
   const meta = chat?.messages?.[taskStart(chat)]?.meta;
   return (display ? offersDelegation(chat, settings) : allowsDelegation(chat, settings))
-    && !meta?.coordinated && !meta?.personalNote && !meta?.visualFrame;
+    && !meta?.coordinated && !meta?.visualFrame;
 }
 
 /** An automatic refusal still blocks execution, but keep an already pinned tool
@@ -3207,7 +3204,7 @@ function hashText(text) {
 }
 
 /** Top-level Solder systemPrompt section anchors (won't split on headings inside AGENTS.md). */
-const SYSTEM_SECTION = /\n\n(?=# (?:Subagent role|Read-only mode|The workspace|Project instructions \([^)\n]+\)|The user's rules)\n|# Docs\nThe user keeps reference documentation|# Skills\n(?:The user's skills:|The user has no skills yet\.))/g;
+const SYSTEM_SECTION = /\n\n(?=# (?:Subagent role|Read-only mode|The workspace|Project instructions \([^)\n]+\)|The user's rules|The PC|The Brain(?: \(read-only\))?)\n|# Docs\nThe user keeps reference documentation|# Skills\n(?:The user's skills:|The user has no skills yet\.))/g;
 
 /**
  * Parse a Solder systemPrompt into keyed sections so mid-chat updates can be sent as compact deltas without
@@ -3273,10 +3270,11 @@ function epochCacheSettings(chat, settings) {
  * offered, while losing Git (`true → false`) keeps the warm prefix intact (avoiding KV cache busts on folder switches
  * or transient share probes; `changes` safely refuses in non-Git folders).
  * @param {Chat} chat @param {any} p @param {boolean} readOnly @param {boolean} hasDocs @param {boolean} allowDelegate @param {boolean} [hasGit] */
-function canReusePrefix(chat, p, readOnly, hasDocs, allowDelegate, hasGit = false) {
+function canReusePrefix(chat, p, readOnly, hasDocs, allowDelegate, hasGit = false, brainMode = "off") {
   return !!p && typeof p.system === "string"
     && p.epoch === (chat.compaction ? chat.compaction.through : 0) && chat.messages.length > p.epoch
     && p.readOnly === readOnly && !(hasDocs && !p.hasDocs) && !(hasGit && p.hasGit === false)
+    && (p.brainMode || "off") === brainMode
     && !!p.allowDelegate === allowDelegate && (!allowDelegate || p.workerRules === WORKER_RULES);
 }
 
@@ -3293,7 +3291,7 @@ function pinnedPrefixOf(chat, liveSystem, settings) {
 function mayExecute(chat, settings) {
   const task = chat?.messages?.[taskStart(chat)]?.meta;
   return !settings?.readOnly && !settings?.isSubagent && !task?.readOnlyTurn
-    && !task?.personalNote && !task?.visualFrame && !task?.coordinated
+    && !task?.visualFrame && !task?.coordinated
     && laneOf(modelOf(chat, settings), settings) === "tool";
 }
 
@@ -3348,12 +3346,14 @@ function basePrefix(chat, liveSystem, settings) {
   const liveHasDocs = settings?.hasDocs !== false;
   const liveHasGit = settings?.hasGit !== false;
   const liveAllowDelegate = offersDelegation(chat, settings);
+  const liveBrainMode = settings?.brainMode || "off";
+  const brainDefs = liveBrainMode !== "off" ? brainToolDefinitions(liveBrainMode === "read") : [];
   const p = /** @type {any} */ (chat).cachePrefix;
   if (epochCacheSettings(chat, settings).cacheDiscount === "on"
-    && canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate, liveHasGit)) {
-    return { system: p.system, tools: toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, liveAllowDelegate), pinned: true };
+    && canReusePrefix(chat, p, liveReadOnly, liveHasDocs, liveAllowDelegate, liveHasGit, liveBrainMode)) {
+    return { system: p.system, tools: [...toolDefinitions(p.readOnly, p.hasDocs, p.hasGit, liveAllowDelegate), ...brainDefs], pinned: true };
   }
-  return { system: liveSystem, tools: toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), pinned: false };
+  return { system: liveSystem, tools: [...toolDefinitions(liveReadOnly, liveHasDocs, liveHasGit, liveAllowDelegate), ...brainDefs], pinned: false };
 }
 
 /** A call's arguments checked against its definition. */
@@ -3387,7 +3387,11 @@ function parseArguments(/** @type {string} */ name, /** @type {string} */ text, 
     if (validCommand(args)) return { args };
     return { args: {}, problem: RUN.invalid };
   }
-  const definition = Object.hasOwn(TOOLS, name) ? TOOLS[/** @type {keyof TOOLS} */ (name)] : null;
+  const definition = Object.hasOwn(TOOLS, name)
+    ? TOOLS[/** @type {keyof TOOLS} */ (name)]
+    : Object.hasOwn(BRAIN_TOOLS_SPEC, name)
+      ? BRAIN_TOOLS_SPEC[/** @type {keyof BRAIN_TOOLS_SPEC} */ (name)]
+      : null;
   if (!definition) return { args: {}, problem: TEXTS.unknownTool(name, Object.keys(TOOLS)) };
   let args;
   try {
@@ -3464,6 +3468,13 @@ function labelOf(/** @type {string} */ name, /** @type {any} */ args) {
     const shown = raw.replace(/\s+/g, " ").trim();
     return shown ? "Run " + (shown.length > 120 ? shown.slice(0, 119) + "…" : shown) + (args.cwd ? " · in " + String(args.cwd).slice(0, 60) : "") : "Run";
   }
+  if (name === "brain_page") {
+    const act = String(args.action || "");
+    const detail = args.title || args.query || args.id || "";
+    return `brain_page ${act}${detail ? " · " + String(detail).slice(0, 60) : ""}`.trim();
+  }
+  if (name === "recall_history") return `recall_history ${String(args.query || "").slice(0, 60)}`.trim();
+  if (name === "queue_brain_maintenance") return "queue_brain_maintenance";
   if (name === "delegate") {
     const tag = delegateMode(args) === "edit" ? "[edit] " : "";
     const role = String(args.role || "").replace(/\s+/g, " ").trim();

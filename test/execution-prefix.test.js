@@ -51,7 +51,7 @@ function cachedChat() {
   return { engine, chat, requests, launches, cards, turn, decide: (/** @type {string} */ d) => { decision = d; } };
 }
 
-test("system prompt and tools are byte-identical across normal, /plan, decline, note, inspection and coordinated turns", async () => {
+test("system prompt and tools are byte-identical across normal, /plan, decline, inspection and coordinated turns", async () => {
   const c = cachedChat();
   const refusals = /** @type {Record<string, string[]>} */ ({});
   refusals.normal = await c.turn("Explain src/app.js", [[]]);
@@ -61,12 +61,11 @@ test("system prompt and tools are byte-identical across normal, /plan, decline, 
   refusals.declined = await c.turn("Run the tests", [[runCall("d1")], [runCall("d2")], [testCall("d3")], []]);
   c.decide("allow");
   refusals.next = await c.turn("Next task", [[]]);
-  refusals.note = await c.turn("Remember this", [[runCall("n1")], []], { personalNote: true });
   refusals.inspection = await c.turn("Look at the screen", [[testCall("i1")], []], { visualFrame: { visual: true, name: "frame.png" } });
   refusals.coordinated = await c.turn("Coordinate the fix", [[runCall("c1")], []], { coordinate: "plan" });
 
   const main = c.requests;
-  assert.ok(main.length >= 13, `${main.length} requests`);
+  assert.ok(main.length >= 11, `${main.length} requests`);
   const system = main[0].messages[0].content, tools = JSON.stringify(main[0].tools);
   assert.equal(system, runSystem(systemPrompt({ workspace: "C:\\work\\app" }), true), "run and run_tests are offered");
   main.forEach((req, i) => {
@@ -77,7 +76,6 @@ test("system prompt and tools are byte-identical across normal, /plan, decline, 
   // Refused at run time, each with its task's own words; never "changed", and nothing started.
   assert.deepEqual(refusals.plan, [TEXTS.readOnlyTurn, TEXTS.readOnlyTurn]);
   assert.deepEqual(refusals.declined, [RUN.declined(), RUN.declined(), TESTS.declined]);
-  assert.deepEqual(refusals.note, [RUN.unavailable]);
   assert.deepEqual(refusals.inspection, [TESTS.unavailable]);
   assert.deepEqual(refusals.coordinated, [RUN.unavailable]);
   assert.deepEqual(c.cards, ["run", "run", "run_tests"], "declining one run does not block subsequent approval cards");

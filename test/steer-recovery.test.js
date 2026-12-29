@@ -490,30 +490,20 @@ test("F3: a chat deleted in another window while \"Summarise, then switch\" is a
   assert.equal(s.store.text(s.a.id), null, "nothing written back");
 });
 
-test("queued follow-up preserves working folder header, path attachment metadata/read grant, and memory eligibility", async t => {
+test("queued follow-up preserves working folder header and path attachment metadata/read grant", async t => {
   const s = await fixture(t);
   const outsideDir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "steer-out-"));
   t.after(() => fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 4 }));
   const outsideFile = path.join(outsideDir, "spec.txt");
   fs.writeFileSync(outsideFile, "outside spec contents\n");
 
-  // Track toolsFor extraAttached and memory.start calls across queued turns.
+  // Track toolsFor extraAttached calls across queued turns.
   const grantedByChat = /** @type {Map<string, Set<string>>} */ (new Map());
   s.panel.toolsFor = (/** @type {any} */ chat, /** @type {Iterable<string>} */ extra = []) => {
     const attached = s.panel.attachedPaths(chat);
     for (const full of extra) if (full) attached.add(String(full).toLowerCase());
     grantedByChat.set(chat.id, attached);
     return { attached };
-  };
-  const memoryStarts = /** @type {{chatId: string, text: string}[]} */ ([]);
-  let memoryOn = true;
-  s.panel.knowledge.memory = {
-    cancel() {},
-    start(/** @type {any} */ run, /** @type {string} */ text) {
-      if (!memoryOn) return undefined;
-      memoryStarts.push({ chatId: run.id, text });
-      return { started: true };
-    },
   };
 
   const waitFor = async (/** @type {() => boolean} */ cond, ms = 1000) => {
@@ -522,7 +512,7 @@ test("queued follow-up preserves working folder header, path attachment metadata
     return cond();
   };
 
-  // 1. Plain-text queued follow-up after a mid-run folder switch gets CONTEXT.workingIn AND starts memory.
+  // 1. Plain-text queued follow-up after a mid-run folder switch gets CONTEXT.workingIn.
   const run1 = await s.start();
   s.a.folder = "sub/service";
   assert.equal(await s.panel.onMessage({ type: "send", text: "Follow up in subfolder" }), true);
@@ -531,51 +521,36 @@ test("queued follow-up preserves working folder header, path attachment metadata
   assert.ok(await waitFor(() => s.replies.length === 2), "queued follow-up started Run 2");
   const lastUser1 = s.a.messages.findLast((/** @type {any} */ m) => m.role === "user");
   assert.match(lastUser1.content, /sub\/service/, "queued turn includes CONTEXT.workingIn for current folder");
-  assert.deepEqual(memoryStarts, [{ chatId: s.a.id, text: "Follow up in subfolder" }]);
   s.replies[1].settle("answer");
   assert.ok(await waitFor(() => s.panel.runs.size === 0));
 
-  // 2. With Memory off, plain-text queued follow-up starts no memory.
-  memoryOn = false;
+  // 2. Queued follow-up with an outside-workspace path attachment preserves meta.attachments + read grant without cross-chat leak.
   const run2 = await s.start();
-  assert.equal(await s.panel.onMessage({ type: "send", text: "Follow up with memory off" }), true);
+  s.panel.attachments.push({ id: "p1", kind: "path", full: outsideFile, name: "spec.txt", lines: 200 });
+  assert.equal(await s.panel.onMessage({ type: "send", text: "Inspect spec" }), true);
   s.replies[2].settle("answer");
   await run2.completion;
   assert.ok(await waitFor(() => s.replies.length === 4));
-  assert.equal(memoryStarts.length, 1, "memory off skips memory recall");
-  s.replies[3].settle("answer");
-  assert.ok(await waitFor(() => s.panel.runs.size === 0));
-
-  // 3. Queued follow-up with an outside-workspace path attachment preserves meta.attachments + read grant without memory or cross-chat leak.
-  memoryOn = true;
-  const run3 = await s.start();
-  s.panel.attachments.push({ id: "p1", kind: "path", full: outsideFile, name: "spec.txt", lines: 200 });
-  assert.equal(await s.panel.onMessage({ type: "send", text: "Inspect spec" }), true);
-  s.replies[4].settle("answer");
-  await run3.completion;
-  assert.ok(await waitFor(() => s.replies.length === 6));
   const lastUser3 = s.a.messages.findLast((/** @type {any} */ m) => m.role === "user");
   assert.equal(lastUser3.meta.attachments?.length, 1, "meta.attachments recorded on queued turn");
   assert.equal(lastUser3.meta.attachments[0].full, outsideFile);
   assert.ok(grantedByChat.get(s.a.id)?.has(outsideFile.toLowerCase()), "read grant preserved on Run 2");
   assert.ok(!s.panel.attachedPaths(s.b).has(outsideFile.toLowerCase()), "read grant never leaks to sibling chat");
-  assert.equal(memoryStarts.length, 1, "attached queued follow-up skips automatic memory like normal Send");
-  s.replies[5].settle("answer");
+  s.replies[3].settle("answer");
   assert.ok(await waitFor(() => s.panel.runs.size === 0));
 
-  // 4. Recheck controls: if attached path disappears or project shifts before sendQueued, recover to box without granting or sending;
-  //    and a mismatched chatId never crosses chats.
-  const run4 = await s.start();
+  // 3. Recheck controls: if attached path disappears before sendQueued, recover to box without granting or sending.
+  const run3 = await s.start();
   s.panel.attachments.push({ id: "p2", kind: "path", full: outsideFile, name: "spec.txt", lines: 200 });
   assert.equal(await s.panel.onMessage({ type: "send", text: "Use deleted spec" }), true);
   fs.rmSync(outsideFile);
-  s.replies[6].settle("answer");
-  await run4.completion;
+  s.replies[4].settle("answer");
+  await run3.completion;
   assert.ok(await waitFor(() => notices.some(m => /no longer there/.test(m))), "user is told the missing file was not kept");
-  assert.equal(s.replies.length, 7, "missing path attachment is not auto-sent");
+  assert.equal(s.replies.length, 5, "missing path attachment is not auto-sent");
 
   await s.panel.sendQueued(s.b, { text: "Cross chat", restore: [{ typed: "Cross chat", chatId: s.a.id, kept: [{ id: "x", kind: "path", full: path.join(s.root, "notes.txt"), name: "notes.txt" }] }] });
-  assert.equal(s.replies.length, 7, "mismatched chatId never sends or grants in another chat");
+  assert.equal(s.replies.length, 5, "mismatched chatId never sends or grants in another chat");
 });
 
 test("a queued selection returns to its own draft if the recipient changed before delivery", async t => {

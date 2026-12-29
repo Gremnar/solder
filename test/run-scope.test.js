@@ -678,7 +678,7 @@ test("The parent cache survives a store refresh, with no old lists across /direc
   assert.equal(panel.subagents.threads.entries.size, 0);
 });
 
-for (const property of ["personalNote", "visualFrame", "coordinated"]) {
+for (const property of ["visualFrame", "coordinated"]) {
   test("Carry on cannot import private worker context on a " + property + " task", async t => {
     const { ask, edits, chat, host, parents, next, engine, requests } = iterative(t);
     const [first] = await ask(edits);

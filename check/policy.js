@@ -107,11 +107,11 @@ async function main() {
     screen.close();
     await user.update("automaticMemory", undefined, vscode.ConfigurationTarget.Global);
     policy.apply(new Map([["embeddingmodel", "embed-a"], ["docssearch", "keyword"]]), "");
-    check("enforced keyword search blocks memory embeddings", !panel.memoryModel());
+    check("enforced keyword search blocks memory embeddings", !panel.brainService.allowedEmbeddingModel());
     policy.apply(new Map([["embeddingmodel", "embed-a"], ["modelfilter", "^model-"]]), "");
-    check("model filter also applies to memory embeddings", !panel.memoryModel());
+    check("model filter also applies to memory embeddings", !panel.brainService.allowedEmbeddingModel());
     policy.apply(new Map([["embeddingmodel", "embed-a"]]), "");
-    check("memory can use an allowed model while docs remain on keywords", panel.memoryModel()?.model === "embed-a");
+    check("memory can use an allowed model while docs remain on keywords", panel.brainService.allowedEmbeddingModel()?.model === "embed-a");
     await embeddingControls(panel, policy, gs);
     await user.update("promptCaching", undefined, vscode.ConfigurationTarget.Global);
     await user.update("compactAtTokens", undefined, vscode.ConfigurationTarget.Global);

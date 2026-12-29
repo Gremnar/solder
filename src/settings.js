@@ -5,7 +5,7 @@
  * API key (secret storage) and the docs index's state, so the everyday ones are a click away.
  */
 const vscode = require("vscode");
-const { config: solderSettings, policy, embeddingAllowed, readOnly, automaticMemory, notifyWhenAway, autoPreview, isConfigured, READ_ONLY_UNREAD } = require("./config.js");
+const { config: solderSettings, policy, embeddingAllowed, readOnly, automaticMemory, brainFolder, brainRecall, brainAutoReview, brainEmbed, notifyWhenAway, autoPreview, isConfigured, READ_ONLY_UNREAD } = require("./config.js");
 const { GatewayClient } = require("./gateway.js");
 const { MAX_SKILLS, offered: isOffered, offNames, switchedOn } = require("./skills.js");
 const { laneOf } = require("./lanes.js");
@@ -208,6 +208,11 @@ class SettingsScreen {
       scratchDefault: path.join(this.context.globalStorageUri.fsPath, "scratch"),
       memoryMissing: config.inspect("automaticMemory")?.defaultValue === undefined && !policy.locked("automaticMemory"),
       automaticMemory: automaticMemory() ? "on" : "off",
+      brainFolder: brainFolder(),
+      brainFolderDefault: path.join(this.context.globalStorageUri.fsPath, "brain"),
+      brainRecall: brainRecall() ? "on" : "off",
+      brainAutoReview: brainAutoReview() ? "on" : "off",
+      brainEmbed: brainEmbed() ? "on" : "off",
       notifyWhenAway: notifyWhenAway() ? "on" : "off",
       autoPreview: autoPreview() ? "on" : "off",
       // What the organisation enforces: those fields are shown locked. While its settings can't be read, Solder stays
@@ -439,6 +444,32 @@ class SettingsScreen {
           await save("scratchFolder", raw, field, value);
         } else if (field === "automaticMemory" && ["on", "off"].includes(value)) {
           await save("automaticMemory", value === "on", field, value);
+          if (value === "on" && automaticMemory()) await this.hooks.onBrainEnabled?.();
+        } else if (field === "brainRecall" && ["on", "off"].includes(value)) {
+          await save("brainRecall", value === "on", field, value);
+        } else if (field === "brainAutoReview" && ["on", "off"].includes(value)) {
+          await save("brainAutoReview", value === "on", field, value);
+        } else if (field === "brainEmbed" && ["on", "off"].includes(value)) {
+          if (value === "on") {
+            try {
+              const ok = await this.hooks.confirmBrainEmbed?.();
+              if (ok === false) return;
+            } catch (err) {
+              fail(field, value, messageOf(err));
+              return;
+            }
+          }
+          await save("brainEmbed", value === "on", field, value);
+        } else if (field === "brainFolder") {
+          const chosen = String(value || "").trim();
+          if (chosen && !path.isAbsolute(chosen)) { fail(field, value, "Brain folder must be a full path."); return; }
+          try {
+            if (chosen) this.hooks.validateBrainFolder?.(chosen);
+          } catch (err) {
+            fail(field, value, messageOf(err));
+            return;
+          }
+          await save("brainFolder", chosen, field, value);
         } else if (field === "notifyWhenAway" && ["on", "off"].includes(value)) {
           await save("notifyWhenAway", value === "on", field, value);
         } else if (field === "autoPreview" && ["on", "off"].includes(value)) {
@@ -611,6 +642,23 @@ class SettingsScreen {
         if (!current()) return;
         await this.refreshInstructions();
         note(problem, problem ? "bad" : "");
+        return;
+      }
+      case "pickBrainFolder": {
+        const currentFolder = brainFolder() || path.join(this.context.globalStorageUri.fsPath, "brain");
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
+          openLabel: "Use as Brain folder", title: "Solder: folder for your Brain Markdown wiki",
+          ...(currentFolder ? { defaultUri: vscode.Uri.file(currentFolder) } : {}),
+        });
+        const chosen = picked?.[0]?.fsPath;
+        if (!chosen) return;
+        try { this.hooks.validateBrainFolder?.(chosen); } catch (err) { note(messageOf(err), "bad"); return; }
+        await save("brainFolder", chosen, "brainFolder");
+        return;
+      }
+      case "resetBrainFolder": {
+        await save("brainFolder", "", "brainFolder");
         return;
       }
       case "pickScratchFolder": {

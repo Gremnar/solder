@@ -192,7 +192,6 @@ for (const [what, opt] of Object.entries({
   "an Assist model's lane": { settings: { toolModels: "^tools-" } },
   "a plan": { extra: { readOnlyTurn: true }, says: TEXTS.readOnlyTurn },
   "coordinated work": { extra: { coordinate: /** @type {const} */ ("plan") }, says: RUN.unavailable },
-  "a personal note": { extra: { personalNote: true }, says: RUN.unavailable },
   "an inspection": { extra: { visualFrame: { visual: /** @type {const} */ (true), name: "frame.png" } }, says: RUN.unavailable },
   "an unavailable plan": { noPlan: true, says: RUN.changed },
   "invalid args": { calls: [[{ ...runCall, arguments: JSON.stringify({ command: "" }) }], []], says: RUN.invalid },

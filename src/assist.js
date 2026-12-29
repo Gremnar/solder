@@ -7,7 +7,9 @@
  * requests are parsed into tool_calls before they're stored, and rendered back as tool blocks when sent.
  * The parser is ported from Alloy's, tuned on months of real replies. No vscode here: tested under node.
  */
-const { TOOLS, TEXTS, RESULTS, ASSIST, assistText } = require("./prompt.js");
+const { TOOLS, BRAIN_TOOLS_SPEC, TEXTS, RESULTS, ASSIST, assistText } = require("./prompt.js");
+/** Combined tool catalog recognized by the Assist text protocol parser. */
+const KNOWN_TOOLS = /** @type {Record<string, any>} */ ({ ...TOOLS, ...BRAIN_TOOLS_SPEC });
 
 // ================================================================ finding requests in a reply
 
@@ -283,8 +285,8 @@ function salvage(text) {
   if (!closed && next < body.length) throw new Error("runs into the next request");
   const nameMatch = /[{,]\s*["'\u201c\u201d]?(?:tool|tool_name|name|function|action)["'\u201c\u201d]?\s*:\s*["'\u201c\u201d]?([A-Za-z_-]+)/i.exec(body);
   const tool = nameMatch && canonical(nameMatch[1]);
-  if (!tool || !Object.hasOwn(TOOLS, tool)) throw new Error("no tool");
-  const propNames = Object.keys(TOOLS[/** @type {keyof TOOLS} */ (tool)][1]);
+  if (!tool || !Object.hasOwn(KNOWN_TOOLS, tool)) throw new Error("no tool");
+  const propNames = Object.keys(KNOWN_TOOLS[tool][1]);
   const aliasNames = propNames.flatMap((p) => ALIASES[p] || []);
   const names = [...new Set(["tool", "tool_name", "name", "function", "action", "arguments", "args", "parameters", "params", "input",
     ...propNames, ...aliasNames])];
@@ -539,8 +541,8 @@ function callSyntaxSequence(text) {
       }
       if (text[pos] === ";") pos++;
       const canon = canonical(name);
-      if (Object.hasOwn(TOOLS, canon) && positional.length) {
-        const [, properties, required] = TOOLS[/** @type {keyof TOOLS} */ (canon)];
+      if (Object.hasOwn(KNOWN_TOOLS, canon) && positional.length) {
+        const [, properties, required] = KNOWN_TOOLS[canon];
         const order = [...required, ...Object.keys(properties).filter((k) => !required.includes(k))];
         positional.forEach((value, idx) => {
           const key = order[idx];
@@ -635,13 +637,13 @@ function toCall(value) {
   const key = NAME_KEYS.find((k) => typeof value[k] === "string");
   if (!key) return { call: null, problem: "it didn't say which tool to use" };
   const name = canonical(value[key]);
-  if (name === "delegate" || !Object.hasOwn(TOOLS, name)) return { call: null, problem: `there's no tool called '${value[key]}'`, unknown: String(value[key]) };
+  if (name === "delegate" || !Object.hasOwn(KNOWN_TOOLS, name)) return { call: null, problem: `there's no tool called '${value[key]}'`, unknown: String(value[key]) };
   let args = ARGUMENT_KEYS.map((k) => value[k]).find((v) => v !== undefined && v !== "");
   if (typeof args === "string") { try { args = decode(args); } catch { args = undefined; } }
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     args = Object.fromEntries(Object.entries(value).filter(([k]) => k !== key && k !== "type"));
   } else args = { ...args };
-  const [, properties, required] = TOOLS[/** @type {keyof TOOLS} */ (name)];
+  const [, properties, required] = KNOWN_TOOLS[name];
   for (const arg of Object.keys(properties)) {
     if (arg in args) continue;
     const alias = (ALIASES[arg] || []).find((a) => a in args && !(a in properties));
@@ -754,7 +756,7 @@ function classifyFenceBody(tag, body, streaming) {
   if (PLAIN_TAGS.has(tag)) {
     if (TOOLISH.test(body)) {
       const val = /^\s*\[?\s*\{\s*['"\u201c\u201d]?(?:tool|tool_name|name|function|action|type)['"\u201c\u201d]?\s*:\s*['"\u201c\u201d]([A-Za-z0-9_.-]+)['"\u201c\u201d]/i.exec(body);
-      if (val) return Object.hasOwn(TOOLS, canonical(val[1])) ? "cut" : "show";
+      if (val) return Object.hasOwn(KNOWN_TOOLS, canonical(val[1])) ? "cut" : "show";
       if (streaming && /^\s*\[?\s*\{\s*['"\u201c\u201d]?(?:name|type)['"\u201c\u201d]?\s*:\s*(?:['"\u201c\u201d][A-Za-z0-9_.-]*)?$/i.test(body)) return "wait";
       return "show";
     }

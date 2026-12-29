@@ -25,7 +25,11 @@ test("renaming a project changes its name alone, and a read that fails stops it 
     };
     renameProject(folder, "New name");
     fs.readFileSync = real;
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { name: "New name", skills: { ps_scripts: false }, extra: { kept: 1 } });
+    const renamed = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(renamed.name, "New name");
+    assert.deepEqual(renamed.skills, { ps_scripts: false });
+    assert.deepEqual(renamed.extra, { kept: 1 });
+    assert.match(renamed.id, /^[0-9a-f-]{36}$/i);
     // It can't be read at all: nothing written.
     /** @type {any} */ (fs).readFileSync = function (/** @type {any} */ at, /** @type {any[]} */ ...rest) {
       if (String(at).endsWith("project.json")) throw Object.assign(new Error("busy"), { code: "EBUSY" });

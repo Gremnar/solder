@@ -87,7 +87,6 @@ exports.run = async function () {
     assert.equal(panel.attachments[0].id, "added");
     log("PASS stale command refuses a newly added chip and refreshes the draft");
     panel.chat.notes = ["unrelated undo"];
-    panel.knowledge.pending.set(panel.chat.id, { chip: { id: "private draft", knowledge: true, label: "Finding" } });
     panel.attachments = [{ kind: "paste", text: "selected text", lines: 1, visual: true, id: "selected" }];
     const request = { ...command, draftId: "coord", chatId: panel.chat.id, visualIds: ["selected"] };
     await panel.onMessage(request);
@@ -95,7 +94,6 @@ exports.run = async function () {
     for (let i = 0; i < 600 && panel.runs.get(panel.chat.id); i++) await new Promise(r => setTimeout(r, 50));
     assert.equal(reviews, 1);
     assert.ok(isolated);
-    assert.equal(panel.knowledge.pending.get(panel.chat.id).chip.id, "private draft");
     assert.equal(panel.chat.messages.filter((/** @type {any} */ m) => m.role === "user").length, 1);
     assert.ok(posted.some(m => m.type === "draftResult" && m.accepted));
     log("PASS duplicate submission starts one turn and only the selected text reaches review");

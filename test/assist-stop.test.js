@@ -157,17 +157,3 @@ test("a dropped connection carries on by itself once, in the session, with only 
   assert.equal(chat.assist.lost, undefined);
   assert.equal(chat.messages.at(-1).content, "done");
 });
-
-test("a personal note's send still tells the engine when its request was handed over", async () => {
-  const { KnowledgeSend } = require("../src/knowledge-send.js");
-  // Only what reply reads: the recipient it was prepared for, and its checks (passing here).
-  const note = /** @type {any} */ (Object.assign(Object.create(KnowledgeSend.prototype), {
-    recipient: JSON.stringify({ model: "model-a", endpoint: "http://gateway.invalid/", assist: true }), sent: false,
-    panel: { store: { saving: new Map() } }, check() {}, chat: { id: "c1" },
-  }));
-  const order = /** @type {string[]} */ ([]);
-  note.dispatched = () => { order.push("note"); note.sent = true; };
-  const client = { endpoint: "http://gateway.invalid/", reply: async (/** @type {any} */ req) => { req.onDispatch?.(); return { content: "ok" }; } };
-  await note.reply(client, { model: "model-a", assist: true, messages: [{ role: "user", content: "hi" }], onDispatch: () => order.push("engine") });
-  assert.deepEqual(order, ["engine", "note"]);
-});

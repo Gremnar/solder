@@ -31,6 +31,29 @@ function automaticMemory() {
     : settings.inspect("automaticMemory")?.globalValue === true;
 }
 
+/** Configured Brain folder (empty string means default `<globalStorage>/brain`). */
+function brainFolder() {
+  return String(config().get("brainFolder", "") || "").trim();
+}
+
+/** Whether automatic contextual recall runs per turn when Memory is enabled. */
+function brainRecall() {
+  const value = config().get("brainRecall", true);
+  return typeof value === "number" ? value !== 0 : value !== false;
+}
+
+/** Whether automatic unbilled Assist maintenance runs when Memory is enabled and visible. */
+function brainAutoReview() {
+  const value = config().get("brainAutoReview", true);
+  return typeof value === "number" ? value !== 0 : value !== false;
+}
+
+/** Whether opt-in meaning (vector) search for Brain pages is enabled. */
+function brainEmbed() {
+  const value = config().get("brainEmbed", false);
+  return typeof value === "number" ? value !== 0 : value === true;
+}
+
 /** Whether Solder shows a VS Code notification when a reply finishes, fails, or needs approval while you're away. */
 function notifyWhenAway() {
   const value = config().get("notifyWhenAway", true);
@@ -82,4 +105,4 @@ function isConfigured(name) {
   return !!(inspected && (inspected.globalValue !== undefined || inspected.workspaceValue !== undefined || inspected.workspaceFolderValue !== undefined));
 }
 
-module.exports = { config, policy, readOnly, automaticMemory, notifyWhenAway, autoPreview, allowChanges, modelAllowed, embeddingAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD };
+module.exports = { config, policy, readOnly, automaticMemory, brainFolder, brainRecall, brainAutoReview, brainEmbed, notifyWhenAway, autoPreview, allowChanges, modelAllowed, embeddingAllowed, isConfigured, MODEL_FILTER_BROKEN, READ_ONLY_UNREAD };

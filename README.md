@@ -10,7 +10,7 @@ Choose **Enable tools** to ask for a fix and a test.
 
 - **[Steer a chat](#steer-a-running-chat).** Send “Check quoted memos too. Leave the totals alone.” Or [run chats in parallel](#parallel-chats).
 - **[Approve commands](#run-project-commands)** after checking the explanation, command and folder. [Review or undo](#review-and-undo) each edit.
-- **[Opt in to memory](#project-knowledge)** for one project or across projects. [Private notes](#personal-notes) wait for you to attach and send them.
+- **[Opt in to Brain memory](#brain-memory)** for versioned Markdown knowledge across projects or shared Alloy Brain folders.
 - **[Use Windows network drives](#windows-network-drives)** over VPN while project details and skills load in the background.
 
 In Ledger, Solder uses optional project memory, edits two files and runs the approved CSV tests.
@@ -89,7 +89,7 @@ For a proposed text edit, check the removed and added lines. Use **Show diff** w
 
 Open a mapped drive or UNC share directly in a trusted Windows desktop workspace. Commands can start on the share and keep a mapped drive letter. File edits and ordinary Undo can proceed after a timestamp-only change when Solder verifies that the file and its contents are the same.
 
-On a slow VPN, project details and skills load in the background. If VS Code returns no file matches, Solder checks plain names against files and folders in one pass. **Stop** cancels the search. If [project knowledge](#project-knowledge) is unavailable, reconnect the VPN and check every open folder. Use the same share path consistently. Different names for a share can have separate notes and approvals.
+On a slow VPN, project details and skills load in the background. If VS Code returns no file matches, Solder checks plain names against files and folders in one pass. **Stop** cancels the search.
 
 ### Attachments and editor actions
 
@@ -265,7 +265,7 @@ A skill is your instructions for a kind of task: how you write PowerShell script
 
 ## Projects
 
-A project is a folder with its own rules, skills and group of chats. The rules and project settings travel with the folder. Chats and private notes stay in your local VS Code storage.
+A project is a folder with its own rules, skills and group of chats. The rules and project settings travel with the folder. Chats and local caches stay in your local VS Code storage.
 
 - **Making one:** the **Projects** button at the top of the panel (or **Projects…** at the end of the chats list) opens the Projects screen. **New project…** asks for the folder. Solder adds a small `.solder` folder to it, holding the project's name and its skills.
 - **Its chats:** the arrow beside **+** at the top of the panel starts a new chat in a project of yours (**+** itself starts one in no project); so does **+** beside a project on the Projects screen. A project's chat works in the project's folder, follows its rules and is offered its skills.
@@ -286,51 +286,15 @@ A project is a folder with its own rules, skills and group of chats. The rules a
 
 <p><img src="media/screenshots/new-chat-menu.png" width="380" alt="The arrow beside New chat: a chat in no project, a chat in one of your projects, or a new project"> <img src="media/screenshots/project-skills.png" width="380" alt="A project's page, further down: switches for the project's own skills and for your skills in this project"></p>
 
-### Project knowledge
+### Brain memory
 
-Open **⋯ → Project knowledge…** in a trusted desktop workspace. Pick a working folder if several roots apply. [Mapped drives and UNC shares](#windows-network-drives) work when Solder can verify the folder. Notes, memories and memory vectors stay in your local VS Code profile, outside the shared project.
+Select the brain icon in the chat header or open **Settings → Memory** (`/settings memory`) to turn on **Automatic memory** (`solder.automaticMemory`, defaults to off). Confirm gateway consent once per endpoint.
 
-For a decision you want to share only when you choose, use [personal notes](#personal-notes). For automatic recall, you can approve project and personal memory independently. Both start off. Matching text can go to your approved gateway.
-
-#### Try automatic memory
-
-In a chat with changes enabled, select the brain in the chat header or open **Settings → Memory**. Turn on **Automatic memory**. It defaults to off and a workspace can’t enable it. Turning it on resumes previous approvals. Turning it off pauses both levels, including meaning search and Assist review. You can still inspect or forget entries and revoke approvals. Your organization can [manage the switch](https://github.com/Gremnar/solder/blob/HEAD/docs/POLICY.md) without granting access to either level.
-
-<p><img src="media/screenshots/memory-settings.png" width="380" alt="Ledger project memory ready and personal memory off, with saved entries for CSV quoting and amounts in cents"></p>
-
-1. Choose **Project → Enable project…** to remember decisions and file discoveries in this project. Outside a listed project, this follows the working folder or sole workspace root. Leave personal memory off to limit automatic recall to this project or folder.
-2. To carry preferences across projects, choose **Personal → Enable personal…**. Check the gateway. This applies to trusted local projects and folders in this VS Code profile, including new ones. Try “Across my work I use Windows PowerShell 5.1. Can you check this script?” in a regular Tool or Assist chat.
-3. Open **Personal** to see whether the model saved the preference. In a new project, ask “Which PowerShell version should I target?” Solder can include up to three matches across both levels automatically. Select the **Memory** chip under your question to inspect each match, its scope and why it matched.
-4. Back in the first project, try “This utility uses PowerShell 7.4.” A project decision takes precedence there. Written instructions always come first. Put About Me preferences you want in every chat in **Settings → Rules → Your rules**.
-5. Search **Recently modified** by topic or text. Choose a topic to inspect it, **Correct** to protect an edit, or **Forget…** to confirm removal. **Personal → Pause here** excludes this project or working folder. Turning either level off keeps the entries and any folder pause. A changed, missing or unsaved source hides its finding until reviewed.
-
-Hover over the brain for readiness or setup guidance. **Read** flashes when a request uses saved entries. **Saved**, **Corrected** and **Removed** appear after a local change succeeds. Check the Memory chip for skipped or failed changes. Private notes still require Attach and Send in **⋯ → Project knowledge…**.
-
-Both Tool and Assist can look up an earlier decision even when the current question uses different words. Try “Use tabs for ledger exports,” then “Switch to commas instead.” The model can search for the earlier topic, read its current version, and replace it. “Drop the ledger export rule” can retire it. Removing a local exception lets a personal default apply again.
-
-In an ordinary Tool or Assist chat with changes on the model can also request more entries from enabled levels with `memory_search` and `memory_read`. Lookups are local. Returning results to the model takes another chat step, which can cost tokens. `memory_commit` proposes one change per answer and can travel with the final reply. A staged change saves only after a successful answer. Check **Memory** under your question for the outcome. Stop discards pending changes. “Don’t save this” still allows recall. “Don’t use memory” skips both on that message.
-
-A project decision can come later in your message, for example “Tabs broke the importer. Use commas for ledger exports.” If you steer a running turn, Solder drops pending memory changes and keeps authorized lookups available. Send a new decision as a separate message after the turn finishes to let the model save it.
-
-Personal saves use your first sentence verbatim. Solder screens for clear, reusable preferences and environment constraints. Ambiguous choices can stay local or be skipped. No existing note, project fact or chat archive becomes personal memory.
-
-**Optional search by meaning.** Local keywords work by default. For paraphrases, set **Settings → Docs / RAG → Embeddings model** on the same gateway origin as chat. Docs can stay on **Keywords** with no folders. **Test** sends a short sample sentence and can cost tokens. Check daily usage and any available temporary increase on that screen. In **Settings → Memory**, expand **Meaning search & Assist review** for either level and set up meaning search separately. Review the model and gateway before enabling. Each eligible question can send up to 2,000 characters of the question and up to 32 missing or changed memory texts total across approved levels. A large list builds over multiple questions. Each batch can cost tokens against the shared daily budget. Keywords keep working across the list while the index grows. Vectors stay in local profile storage.
-
-Try a fresh chat after saving “Use LDAP queries over slow connections.” Ask “How can we fetch domain accounts on a sluggish VPN?” The **Memory** chip shows whether meaning helped or Solder used keywords alone. Match quality depends on the embeddings model. Turn meaning off to clear that level’s vectors. Turn it back on to rebuild them.
-
-**Optional review.** At either level set up **Assist review** only if you know the listed model is unbilled. Every five eligible turns in a folder, one review can send up to five screened statements from recent messages and six memories to recover, correct or consolidate. Enable it separately at each level. The same model can review both together. Different choices run project review only. There is no paid fallback. Learning and recall work without review.
-
-**Limits and sharing.** Matching and privacy filters can miss things. Keep sensitive details out. Solder stores entries locally as plain text, without a fixed count limit. Moving a folder or registering it as a project can start a separate list. Check the original list before making that change. Relevant topics and text go to the enabled gateway and count toward context. Changing gateways or using read-only mode pauses sharing. Forget cannot retract earlier requests, match indicators or quoted replies, or prevent learning the same fact again. Attachments, selections, slash commands, Resume and chats containing a sent manual note skip automatic memory.
-
-#### Personal notes
-
-Save a decision or finding in your own words, up to 2,000 characters on one line. The picker searches up to 100 notes by text or source. Select a note to view it in full, edit it, open its source or forget it.
-
-- **Scope.** Chats in a listed project share its notes when that project is in the workspace. Other chats use notes for the containing workspace root, even when the working folder is a subfolder. Choose one folder when the chat spans several roots.
-- **Source.** To add a link, place the cursor in a saved text file in that folder before saving the note. Solder keeps a relative path, line and file fingerprint. A change anywhere in the file, unsaved edits in this window or a missing file block attachment and Send. Review the note and use **Edit note or source…** to link the current file again or remove the link. Links exclude files over 2 MiB, linked files and common credential paths.
-- **Reuse.** Choose **Attach to this chat…** to preview one note and the selected model. Click its chip to inspect it or **×** to remove it. Only **Send** in an idle chat includes its text as a paste. Check the other chips too, especially the editor selection. Commands and steering leave the note pending.
-- **If a Send stops before dispatch**, review the restored draft and other attachments. A changed note, source, chat scope or recipient cancels that Send and clears the old chip. Reattach a current note if needed and press **Send** again. If another window deleted the chat, check the draft in the new chat.
-- **Privacy.** Notes are unencrypted in Solder's local VS Code profile storage, outside project files and exports. Keep secrets out. No background generation, indexing or automatic recall. Notes survive chat deletion and removing a project from your list. Forget notes before removing the folder if you want them gone. **Sent text becomes chat history** and may be sent again or included in summaries and forks. Forgetting a note leaves those copies intact. Use the chat's message or chat deletion controls separately.
+- **Versioned Markdown wiki:** Pages are stored as append-only Markdown revisions under `<brainFolder>/wiki/`. Leave **Brain folder** at the default or point it at any local, OneDrive, Syncthing, or Alloy Brain folder. Local SQLite caches (`brain-queue.sqlite`, `brain-vectors.sqlite`) and consent always stay in local VS Code storage.
+- **Contextual recall & prompt-cache replay:** Up to three relevant Brain excerpts per turn are sent ephemerally as untrusted `<brain_evidence>` and replayed onto their original user turns to preserve prompt caching. Expand **Recalled N Brain page(s)** under a message to inspect or open any recalled page.
+- **Tools & direct editing:** Models can use `brain_page`, `recall_history`, and `queue_brain_maintenance` (read-only mode narrows `brain_page` to read/search/index and omits maintenance queueing). You can also browse, search, edit inline, restore revisions from **Timeline**, and run **Maintenance** directly in **Settings → Memory**.
+- **Optional meaning search:** Opt in to **Meaning search** (`solder.brainEmbed`) and run **Embed now** using your configured embeddings model.
+- **About Me:** Put standing preferences in **Settings → Rules → Your rules**; they stay authoritative above recalled Brain excerpts.
 
 ## Tool models and Assist models
 
@@ -425,7 +389,7 @@ The [Group Policy and Intune guide](https://github.com/Gremnar/solder/blob/HEAD/
 
 - **Network.** Solder sends model requests only to your configured gateway. Depending on the task and your settings, those requests can include code, attachments, retrieved docs, memories and command output. Approved programs and their imports can make their own network requests.
 - **API key.** VS Code’s secret storage holds one key for a gateway origin (scheme, host and port). If you choose a different origin, Solder won’t send it the old key. An endpoint enforced by your organization can take the saved key with it.
-- **Local storage.** Chats, Undo backups, private notes, memory and the docs index live in VS Code’s storage for Solder. Review [what happens to sent notes](#personal-notes) before sharing them.
+- **Local storage.** Chats, Undo backups, local Brain caches (`brain-queue.sqlite`, `brain-vectors.sqlite`), and the docs index live in VS Code's local storage for Solder.
 - **A project's rules, skills and skill switches:** are in the project's own folder, so they go wherever you copy it. Its chats don't.
 - **The shared embeddings folder (off unless you set one):** holds numbers derived from your docs, with no text and no file names. Share it only with people who may read those docs.
 - **Feedback.** Solder has no telemetry or update check. The panel loads local assets. **⋯ → Send feedback…** opens your email app addressed to support or your organization, with the Solder and VS Code versions filled in.

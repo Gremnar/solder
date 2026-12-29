@@ -97,8 +97,11 @@ svg circle { fill: currentColor; stroke: none; }
 #btn-memory svg { width: 18px; height: 18px; }
 #btn-memory::after { content: ""; position: absolute; right: 1px; bottom: 1px; width: 6px; height: 6px; border-radius: 50%; background: var(--bg); border: 1px solid currentColor; }
 #btn-memory[data-mode=ready]::after { background: var(--ok); border-color: var(--bg); }
+#btn-memory[data-mode=readonly]::after { background: var(--link); border-color: var(--bg); }
 #btn-memory[data-mode=setup]::after { background: var(--warn); border-color: var(--bg); }
 #btn-memory[data-mode=paused]::after { border-radius: 0; height: 7px; width: 3px; border: solid var(--warn); border-width: 0 2px; }
+.memory-badge { position: absolute; top: -2px; right: -2px; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 999px; background: var(--warn); color: var(--bg); font-size: 9px; font-weight: 700; line-height: 13px; text-align: center; pointer-events: none; }
+.memory-badge.hidden { display: none; }
 #memory-flash:not(:empty) { position: absolute; top: 100%; z-index: 5; pointer-events: none; font-size: .88em;
   color: var(--fg); background: var(--bg); padding: 3px 8px; border: 1px solid var(--line); border-radius: var(--r-sm); }
 #btn-memory:has(#memory-flash:not(:empty)) { color: var(--link); background: var(--hover); }
@@ -486,6 +489,25 @@ body.in-settings.vscode-high-contrast #transcript { -webkit-mask-image: none; ma
 .memory-topic { font-weight: 600; text-align: left; color: var(--link); }
 .memory-topic:hover { text-decoration: underline; }
 .memory-text { line-height: 1.4; user-select: text; }
+.brain-banner { margin: 10px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); font-size: .92em; }
+.brain-banner-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.brain-pill { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: .82em; border: 1px solid var(--line); color: var(--muted); }
+.brain-pill.ok { color: var(--ok); border-color: var(--ok); }
+.brain-pill.warn { color: var(--warn); border-color: var(--warn); }
+.brain-folder-path { font-family: var(--mono); font-size: .86em; word-break: break-all; color: var(--muted); margin: 4px 0; }
+.brain-subtabs { display: flex; margin: 10px 0 8px; }
+.brain-subtabs .seg { flex: 1; padding: 4px 6px; font-size: .92em; }
+.brain-card { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); }
+.brain-body { white-space: pre-wrap; line-height: 1.45; margin: 8px 0; font-size: .93em; user-select: text; }
+.brain-editor { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.brain-editor textarea { min-height: 140px; font-family: var(--mono); font-size: .9em; }
+.brain-recall { margin-top: 6px; font-size: .88em; }
+.brain-recall > summary { cursor: pointer; color: var(--muted); list-style: none; display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; }
+.brain-recall > summary::-webkit-details-marker { display: none; }
+.brain-recall-list { margin-top: 6px; padding: 6px 8px; border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.brain-recall-item { font-size: .94em; }
+.brain-recall-item .brain-recall-meta { color: var(--muted); font-size: .88em; }
+.brain-recall-item .brain-recall-excerpt { color: var(--muted); margin-top: 2px; line-height: 1.35; }
 .settings-panel { padding-top: 10px; }
 .settings-panel.swap { animation: appear var(--t) ease; }
 .settings-panel > .settings-section:first-of-type { margin-top: 0; padding-top: 0; border-top: 0; }
