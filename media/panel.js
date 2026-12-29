@@ -3271,14 +3271,24 @@
         }
       }
       if (!was || was.chat.id !== message.chat.id) { open.clear(); stepOutputs.clear(); stepOutputRevs.clear(); transcriptExtra = 0; stickToBottom = true; resetReveal(); }
-      if (stepOutputs.size && Array.isArray(message.chat?.items)) {
+      if ((stepOutputs.size || open.size) && Array.isArray(message.chat?.items)) {
         for (const item of flatItems(message.chat.items)) {
-          if (item.kind !== "step" || !stepOutputs.has(item.id)) continue;
+          if (item.kind !== "step") continue;
+          const cached = stepOutputs.has(item.id);
+          const opened = open.has(item.id);
+          if (!cached && !opened) continue;
           const rev = stepOutRev(item);
-          if (!item.hasOutput || stepOutputRevs.get(item.id) !== rev) {
+          if (!item.hasOutput) {
             stepOutputs.delete(item.id);
             stepOutputRevs.delete(item.id);
-            if (open.has(item.id) && item.hasOutput) vscode.postMessage({ type: "stepOutput", id: item.id });
+          } else if (stepOutputRevs.get(item.id) !== rev) {
+            stepOutputs.delete(item.id);
+            if (opened) {
+              stepOutputRevs.set(item.id, rev);
+              vscode.postMessage({ type: "stepOutput", id: item.id });
+            } else {
+              stepOutputRevs.delete(item.id);
+            }
           }
         }
       }
@@ -4033,11 +4043,15 @@
       } else {
         open.add(d.step);
         const cur = flatItems(state?.chat?.items || []).find((/** @type {any} */ it) => it.kind === "step" && it.id === d.step);
-        if (cur && stepOutputs.has(d.step) && stepOutputRevs.get(d.step) !== stepOutRev(cur)) {
+        const rev = cur ? stepOutRev(cur) : "";
+        if (cur && stepOutputs.has(d.step) && stepOutputRevs.get(d.step) !== rev) {
           stepOutputs.delete(d.step);
           stepOutputRevs.delete(d.step);
         }
-        if (!stepOutputs.has(d.step)) vscode.postMessage({ type: "stepOutput", id: d.step });
+        if (!stepOutputs.has(d.step)) {
+          if (rev) stepOutputRevs.set(d.step, rev);
+          vscode.postMessage({ type: "stepOutput", id: d.step });
+        }
       }
       transcriptVer++;
       renderTranscript();
