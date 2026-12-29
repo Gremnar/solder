@@ -1,0 +1,282 @@
+// @ts-check
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const {
+  BrainWiki,
+  MARKER_FILE,
+  MARKER_TEXT,
+  WRITE_LOCK_FILE,
+  digest,
+  revisionId,
+  legacyId,
+  visible,
+  modelRecord,
+  isProtectedPath,
+  publishNew,
+} = require("../src/brain-wiki.js");
+
+function makeTempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "solder-brain-wiki-"));
+}
+
+test("Alloy 3.2.29 wire format, --> escaping, revision suffix hash, and index/log catalogs", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wiki = new BrainWiki(dir);
+  const p1 = wiki.save({
+    title: "Build --> Pipeline",
+    body: "# Build Pipeline\n\nUses Node 24 built-in test runner.",
+    category: "Engineering",
+    scope: "global",
+    summary: "Run tests --> verify",
+  });
+
+  // Sentinel marker exact ASCII bytes (LF)
+  const markerPath = path.join(dir, "wiki", MARKER_FILE);
+  const marker = fs.readFileSync(markerPath, "utf8");
+  assert.equal(marker, MARKER_TEXT);
+  assert.equal(Buffer.byteLength(marker, "utf8"), 39);
+  const markerStatBefore = fs.statSync(markerPath);
+
+  // Revision ID formula <08d>-sha256(id + str(number))[:32]
+  const expectedRev1 = revisionId(p1.id, 1);
+  assert.equal(p1.revision, expectedRev1);
+  assert.equal(expectedRev1, "00000001-" + digest(p1.id + "1").slice(0, 32));
+
+  // Exact line-1 JSON comment & --> escaping as --\u003e
+  const revFile = path.join(dir, "wiki", p1.id, `${p1.revision}.md`);
+  const raw = fs.readFileSync(revFile, "utf8");
+  const [headerLine, ...rest] = raw.split("\n");
+  assert.ok(headerLine.startsWith("<!-- alloy "));
+  assert.ok(headerLine.endsWith(" -->"));
+  assert.ok(!headerLine.slice(11, -4).includes("-->"));
+  assert.ok(headerLine.includes("--\\u003e"));
+  assert.equal(rest.join("\n"), `${p1.body}\n`);
+
+  // Exact index.md and log.md catalog formats
+  const indexMd = fs.readFileSync(path.join(dir, "wiki", "index.md"), "utf8");
+  assert.ok(indexMd.startsWith("# Brain index\n\n"));
+  assert.ok(indexMd.includes(`- global · Engineering · [Build --> Pipeline](${p1.id}/${p1.revision}.md) — Run tests --> verify\n`));
+
+  const logMd = fs.readFileSync(path.join(dir, "wiki", "log.md"), "utf8");
+  assert.ok(logMd.startsWith("# Brain changes\n\n"));
+  assert.ok(logMd.includes(`- ${p1.updated_at} · Created · Build --> Pipeline · Run tests --> verify\n`));
+
+  // Casefold-unique active titles per (scope, owner)
+  assert.throws(() => wiki.save({
+    title: "build --> pipeline",
+    body: "Duplicate title",
+    scope: "global",
+  }), /already exists/);
+
+  // Corrupt log.md triggers catalogError on next save, then rebuild() recovers cleanly
+  fs.writeFileSync(path.join(dir, "wiki", "log.md"), "BROKEN HEADER\n", "utf8");
+  const p2 = wiki.save({
+    id: p1.id,
+    expected: p1.revision,
+    title: p1.title,
+    body: "Updated body content.",
+  });
+  assert.equal(p2.revision, revisionId(p1.id, 2));
+  assert.ok(wiki.catalogError.includes("Damaged change log"));
+  wiki.rebuild();
+  assert.equal(wiki.catalogError, "");
+  const rebuiltLog = fs.readFileSync(path.join(dir, "wiki", "log.md"), "utf8");
+  assert.ok(rebuiltLog.startsWith("# Brain changes\n\n"));
+  assert.ok(rebuiltLog.includes("Created"));
+  assert.ok(rebuiltLog.includes("Updated"));
+
+  // .alloy-wiki sentinel is never extended or overwritten after creation (safe with Alloy's byte lock at offset 1024)
+  const markerStatAfter = fs.statSync(markerPath);
+  assert.equal(markerStatAfter.size, 39);
+  assert.equal(markerStatAfter.mtimeMs, markerStatBefore.mtimeMs);
+});
+
+test("Legacy facts/sessions read-only import, supersededNote, and post-import drift warning", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const factsDir = path.join(dir, "facts");
+  fs.mkdirSync(factsDir, { recursive: true });
+  const legacyFile = path.join(factsDir, "printer.md");
+  fs.writeFileSync(legacyFile, "# Lab Printer\n\nIP is 10.0.0.50.\n", "utf8");
+
+  const wiki = new BrainWiki(dir);
+  const expectedId = legacyId("facts", "printer.md");
+  const listed = wiki.pages({ allScopes: true });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, expectedId);
+  assert.equal(listed[0].revision, "legacy");
+  assert.equal(listed[0].title, "Lab Printer");
+  assert.equal(listed[0].category, "Facts");
+  assert.equal(wiki.supersededNote(legacyFile), false);
+
+  // First edit writes 00000001 (Imported) + 00000002 (Updated) and leaves legacy file untouched
+  const updated = wiki.save({
+    id: expectedId,
+    expected: "legacy",
+    title: "Lab Printer",
+    body: "# Lab Printer\n\nMoved to 10.0.0.51.",
+  });
+  assert.equal(updated.revision, revisionId(expectedId, 2));
+  assert.equal(fs.readFileSync(legacyFile, "utf8"), "# Lab Printer\n\nIP is 10.0.0.50.\n");
+  assert.equal(wiki.supersededNote(legacyFile), true);
+
+  const hist = wiki.history({ id: expectedId, allScopes: true });
+  assert.equal(hist.length, 2);
+  assert.equal(hist.find((r) => r.action === "Imported")?.revision, revisionId(expectedId, 1));
+
+  // Mutating legacy file externally triggers post-import drift warning
+  fs.writeFileSync(legacyFile, "# Lab Printer\n\nEdited externally.\n", "utf8");
+  wiki.pages({ allScopes: true });
+  const folder = path.join(dir, "wiki", expectedId);
+  assert.equal(wiki.issues.get(folder), "The legacy Markdown changed after import. Review both copies.");
+});
+
+test("Sync-conflict copies, colliding head quarantine, damaged head refusal, soft-delete, and Timeline restore", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wiki = new BrainWiki(dir);
+  const v1 = wiki.save({ title: "Deploy Notes", body: "Step 1: build.", scope: "global" });
+  const v2 = wiki.save({ id: v1.id, expected: v1.revision, title: "Deploy Notes", body: "Step 1: build.\nStep 2: tag." });
+
+  // Simulate cloud sync conflict copy at seq 00000002
+  const folder = path.join(dir, "wiki", v1.id);
+  const origFile = path.join(folder, `${v2.revision}.md`);
+  const conflictName = `${v2.revision}-PC2.md`;
+  fs.copyFileSync(origFile, path.join(folder, conflictName));
+
+  // Page is quarantined: disappears from active pages() and cannot be edited directly
+  assert.equal(wiki.pages({ allScopes: true }).length, 0);
+  assert.throws(() => wiki.save({ id: v1.id, expected: v2.revision, title: "Deploy Notes", body: "New edit" }), /Timeline/);
+
+  // Timeline shows conflict copy with conflict-<sha256> and recovery-<sha256> token
+  const hist = wiki.history({ id: v1.id, allScopes: true });
+  const conflictRevId = "conflict-" + digest(`${v1.id}/${conflictName}`);
+  const conflictEntry = hist.find((r) => r.revision === conflictRevId);
+  assert.ok(conflictEntry);
+  assert.equal(conflictEntry.action, "Conflict · Updated");
+  assert.ok(conflictEntry.current_revision.startsWith("recovery-"));
+
+  // Restore from Timeline using exact recovery token
+  const restored = wiki.restore(v1.id, conflictRevId, { expected: conflictEntry.current_revision });
+  assert.equal(restored.action, "Restored");
+  assert.equal(restored.restored_from, conflictRevId);
+  assert.equal(restored.revision, revisionId(v1.id, 3));
+  assert.equal(wiki.pages({ allScopes: true }).length, 1);
+
+  // Damaged head at seq 4 refuses to fall back to seq 3
+  const rev4Name = revisionId(v1.id, 4) + ".md";
+  fs.writeFileSync(path.join(folder, rev4Name), "not a valid header\n", "utf8");
+  assert.equal(wiki.pages({ allScopes: true }).length, 0);
+  fs.unlinkSync(path.join(folder, rev4Name));
+
+  // Soft-delete (Archived) excludes from pages() and restores cleanly
+  const archived = wiki.archive(v1.id, restored.revision);
+  assert.equal(archived.action, "Archived");
+  assert.equal(wiki.pages({ allScopes: true }).length, 0);
+  const unarchived = wiki.restore(v1.id, restored.revision, { expected: archived.revision });
+  assert.equal(unarchived.action, "Restored");
+  assert.equal(wiki.pages({ allScopes: true }).length, 1);
+});
+
+test("Logical scopes, wikilinks, foreign-chat provenance stripping, and Retained unknown-UUID coexistence", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wiki = new BrainWiki(dir);
+  const globalPage = wiki.save({
+    title: "Company VPN",
+    body: "Connect via WireGuard. See [[Missing Target]].",
+    scope: "global",
+    chatId: "chat-a",
+    sources: [{ chat_id: "chat-a", message: 2, digest: "aaa" }, { title: "handbook" }],
+  });
+  const projPage = wiki.save({
+    title: "API Spec",
+    body: `Uses [[Company VPN]] and [[${globalPage.id}]].`,
+    scope: "project",
+    projectId: "proj-1",
+  });
+  const retainedPage = wiki.save({
+    title: "External Alloy Chat Note",
+    body: "Owned by an unknown external UUID.",
+    scope: "chat",
+    owner: "alloy-unknown-uuid-9999",
+  });
+
+  // Visibility and Retained coexistence (never deleted or errored)
+  assert.equal(visible(retainedPage, "chat-b", "proj-1"), false);
+  const vis = wiki.pages({ chatId: "chat-b", projectId: "proj-1" });
+  assert.equal(vis.length, 2);
+  assert.equal(wiki.pages({ allScopes: true }).length, 3);
+
+  // Wikilink resolution (links, missing, backlinks)
+  const readProj = wiki.read(projPage.id, { chatId: "chat-b", projectId: "proj-1" });
+  assert.ok(readProj);
+  assert.equal(readProj.links.length, 1);
+  assert.equal(readProj.links[0].id, globalPage.id);
+
+  const readGlobal = wiki.read(globalPage.id, { chatId: "chat-b", projectId: "proj-1" });
+  assert.ok(readGlobal);
+  assert.deepEqual(readGlobal.missing, ["Missing Target"]);
+  assert.equal(readGlobal.backlinks.length, 1);
+  assert.equal(readGlobal.backlinks[0].id, projPage.id);
+
+  // Foreign-chat provenance stripping
+  const sanitized = modelRecord(readGlobal, { chatId: "chat-b", projectId: "proj-1" });
+  assert.equal(sanitized.chat_id, undefined);
+  assert.equal(sanitized.message, undefined);
+  assert.deepEqual(sanitized.sources, [{ title: "handbook" }]);
+});
+
+test("Marker _managed() validation, exclusive publishNew EEXIST race, stale lock recovery, and aboutme protection", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Foreign file in wiki/ must be rejected
+  const foreignRoot = path.join(dir, "foreign");
+  fs.mkdirSync(path.join(foreignRoot, "wiki"), { recursive: true });
+  fs.writeFileSync(path.join(foreignRoot, "wiki", "random.txt"), "not alloy\n", "utf8");
+  const badWiki = new BrainWiki(foreignRoot);
+  assert.equal(badWiki._managed(false), null);
+  assert.throws(() => badWiki._managed(true), /not managed by Alloy/);
+
+  // Ignored temp files (.alloy-*.tmp and matching tmp*.tmp) do not block recognition
+  const validRoot = path.join(dir, "valid");
+  fs.mkdirSync(path.join(validRoot, "wiki"), { recursive: true });
+  fs.writeFileSync(path.join(validRoot, "wiki", ".alloy-stale.tmp"), "tmp", "utf8");
+  fs.writeFileSync(path.join(validRoot, "wiki", "tmp123.tmp"), MARKER_TEXT, "utf8");
+  const goodWiki = new BrainWiki(validRoot);
+  assert.ok(goodWiki._managed(true));
+  assert.equal(fs.readFileSync(path.join(validRoot, "wiki", MARKER_FILE), "utf8"), MARKER_TEXT);
+
+  // Exclusive publishNew never overwrites an existing file
+  const target = path.join(dir, "exclusive.md");
+  publishNew(target, "first\n");
+  assert.throws(() => publishNew(target, "second\n"), (err) => /** @type {any} */ (err)?.code === "EEXIST");
+  assert.equal(fs.readFileSync(target, "utf8"), "first\n");
+
+  // Stale .alloy-write.tmp lock recovery
+  const lockFile = path.join(validRoot, "wiki", WRITE_LOCK_FILE);
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: 999999, at: Date.now() - 60_000 }), "utf8");
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(lockFile, past, past);
+  const saved = goodWiki.save({ title: "After Stale Lock", body: "Recovered cleanly.", scope: "global" });
+  assert.equal(saved.title, "After Stale Lock");
+  assert.equal(fs.existsSync(lockFile), false);
+
+  // Top-level aboutme*.md files are recognized as protected and untouched
+  const aboutPath = path.join(validRoot, "aboutme.md");
+  fs.writeFileSync(aboutPath, "User standing notes.\n", "utf8");
+  assert.equal(isProtectedPath(validRoot, aboutPath), true);
+  assert.equal(isProtectedPath(validRoot, path.join(validRoot, "aboutme-custom.md")), true);
+  goodWiki.setUp();
+  assert.equal(fs.readFileSync(aboutPath, "utf8"), "User standing notes.\n");
+});
