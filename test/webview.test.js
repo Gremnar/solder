@@ -1086,8 +1086,21 @@ test("long-chat performance: visibleWindow slices to active epoch, composer upda
   onMessage({ data: { ...initialState, busy: false, chat: { ...initialState.chat, itemsKey: "kp3", items: [stoppedRev] } } });
   assert.equal(reqCount(), 3, "expanded step refreshes immediately when outRev changes");
   assert.match(elements.get("transcript").innerHTML, /Loading…/);
-  onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s2", outRev: stoppedRev.outRev, output: "Stopped: the user stopped the reply while this was running." } });
-  assert.match(elements.get("transcript").innerHTML, /stopped the reply/);
+  // Consecutive revision transition while cache is empty (e.g. groupCue appended before reply): mismatched response is dropped,
+  // duplicate state for unchanged rev is deduped, and arriving final rev refreshes the open row out of Loading….
+  onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s2", outRev: "c:6:175:1:read_file f5.txt · stopped", output: "Stopped + note" } });
+  assert.match(elements.get("transcript").innerHTML, /Loading…/, "mismatched newer outRev waits for matching state");
+  onMessage({ data: { ...initialState, busy: false, chat: { ...initialState.chat, itemsKey: "kp3b", items: [stoppedRev] } } });
+  assert.equal(reqCount(), 3, "unchanged outRev does not re-request while loading");
+  const finalWithNote = { ...stoppedRev, outRev: "c:6:175:1:read_file f5.txt · stopped" };
+  onMessage({ data: { ...initialState, busy: false, chat: { ...initialState.chat, itemsKey: "kp4", items: [finalWithNote] } } });
+  assert.equal(reqCount(), 4, "open step refreshes on new revision even when cache is empty");
+  onMessage({ data: { type: "stepOutput", chatId: "c9", id: "s2", outRev: finalWithNote.outRev, output: "Stopped + note" } });
+  assert.match(elements.get("transcript").innerHTML, /Stopped \+ note/);
+  // Closing the row before a further revision change sends no stepOutput request.
+  clickS2();
+  onMessage({ data: { ...initialState, busy: false, chat: { ...initialState.chat, itemsKey: "kp5", items: [{ ...finalWithNote, outRev: "c:6:200:1:read_file f5.txt · stopped" }] } } });
+  assert.equal(reqCount(), 4, "closed step does not fetch on revision change");
   onMessage({ data: initialState });
 
   // Run the actual composer and state handler. Rejected Send must survive a chat
