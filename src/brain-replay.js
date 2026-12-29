@@ -59,7 +59,7 @@ function appendContentSuffix(content, suffix) {
 
 /** @typedef {{id: string, revision: string, title: string, scope: string, updated_at: string, excerpt: string, reason: string}} EvidenceRow */
 /** @typedef {{turnIndex: number, rows: EvidenceRow[], versions: Map<string, [string, string]>}} ReplayGroup */
-/** @typedef {{accessKey: string, compaction: number, generation: number, groups: ReplayGroup[], held: Set<string>}} ChatReplayState */
+/** @typedef {{accessKey: string, compaction: number, generation: number, sessionKey: string, groups: ReplayGroup[], held: Set<string>}} ChatReplayState */
 
 class BrainReplay {
   constructor() {
@@ -109,11 +109,26 @@ class BrainReplay {
       accessKey,
       compaction,
       generation: this.generation,
+      sessionKey: "",
       groups: [],
       held: new Set(),
     };
     this.chats.set(chatId, entry);
     return entry;
+  }
+
+  /**
+   * Bind `held` to the active Assist session identifier; when a session rolls over (e.g. 502 cold carry-over
+   * or a new session ID), clears `held` so undelivered topics from the lost session are delivered again.
+   * @param {string} chatId @param {string} sessionKey @param {{accessKey?: string, compaction?: number}} [meta]
+   */
+  syncAssistSession(chatId, sessionKey, meta = {}) {
+    const entry = this.ensureChat(chatId, meta);
+    const nextKey = String(sessionKey || "");
+    if (!nextKey || entry.sessionKey !== nextKey) {
+      entry.held.clear();
+      entry.sessionKey = nextKey;
+    }
   }
 
   /**
@@ -249,20 +264,31 @@ class BrainReplay {
 
     /** @type {Set<string>} */
     const seenKeys = new Set();
+    /** @type {Map<string, string>} pageId -> revision already injected into this request (ensures 1 consistent revision/page) */
+    const seenPageRev = new Map();
     /** @type {number[]} */
     const injectedTurns = [];
     /** @type {Map<string, [string, string]>} */
     const injectedVersions = new Map();
     let bytesUsed = 0;
 
+    // If the current turn recalled a newer revision of a page, never inject an older revision of that same page.
+    /** @type {Map<string, string>} */
+    const currentTurnPageRev = new Map();
+    if (hasNew) {
+      for (const r of newRows) currentTurnPageRev.set(r.id, r.revision);
+    }
+
     /** Preview eligible rows without mutating `seenKeys` until the group is actually retained.
-     * @param {EvidenceRow[]} rows */
-    const previewRows = (rows) => {
+     * @param {EvidenceRow[]} rows @param {boolean} isEarlier */
+    const previewRows = (rows, isEarlier = false) => {
       /** @type {EvidenceRow[]} */
       const out = [];
       /** @type {Set<string>} */
       const localSeen = new Set();
       for (const r of rows) {
+        if (isEarlier && currentTurnPageRev.has(r.id) && currentTurnPageRev.get(r.id) !== r.revision) continue;
+        if (seenPageRev.has(r.id) && seenPageRev.get(r.id) !== r.revision) continue;
         const key = `${r.scope}\0${r.excerpt}`;
         if (seenKeys.has(key) || localSeen.has(key)) continue;
         const multiScope = (scopesByExcerpt.get(r.excerpt)?.size || 0) > 1;
@@ -277,6 +303,7 @@ class BrainReplay {
     const commitSeen = (rows, versions) => {
       for (const r of rows) {
         seenKeys.add(`${r.scope}\0${r.excerpt}`);
+        seenPageRev.set(r.id, r.revision);
         const ver = versions?.get(r.id);
         if (ver) injectedVersions.set(r.id, ver);
       }
@@ -286,7 +313,7 @@ class BrainReplay {
     for (const g of earlierGroups) {
       const target = outbound[g.turnIndex];
       if (!target || target.role !== "user") continue;
-      const kept = previewRows(g.rows);
+      const kept = previewRows(g.rows, true);
       if (!kept.length) continue;
       const suffix = formatEvidence(kept);
       if (!suffix) continue;
@@ -301,7 +328,7 @@ class BrainReplay {
     // Current turn always receives all its eligible hits (both on step 1 and on follow-up tool steps)
     const activeCurrentRows = hasNew ? newRows : (existingCurrentGroup?.rows || []);
     const activeCurrentVersions = hasNew ? opts.newVersions : existingCurrentGroup?.versions;
-    const currentEligible = previewRows(activeCurrentRows);
+    const currentEligible = previewRows(activeCurrentRows, false);
     if (currentEligible.length && currentTurnIndex >= 0 && currentTurnIndex < outbound.length) {
       const suffix = formatEvidence(currentEligible);
       if (suffix) {

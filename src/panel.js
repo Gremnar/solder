@@ -2834,7 +2834,7 @@ class SolderPanel {
     }
     try {
       const made = createProject(folder);
-      this.projects.add(made.path);
+      this.projects.add(made.path, made.id);
       this.foundCache = null;
       this.projectNames.clear();
       this.openProjects(made.path);

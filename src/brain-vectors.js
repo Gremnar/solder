@@ -318,8 +318,10 @@ class BrainVectors {
 
     let embedded = 0;
     for (let i = 0; i < missing.length; i += batchSize) {
+      if (opts.signal?.aborted) throw new Error("Embedding cancelled.");
       const batch = missing.slice(i, i + batchSize);
       const vecs = await embedBatchFn(batch.map((b) => b.text));
+      if (opts.signal?.aborted) throw new Error("Embedding cancelled.");
       if (!Array.isArray(vecs) || vecs.length !== batch.length) {
         throw new Error("Embedding provider returned an unexpected vector count.");
       }

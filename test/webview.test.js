@@ -274,6 +274,10 @@ test("itemHtml renders an expandable compaction divider with escaped Markdown su
   const receipt = panel.itemHtml({ kind: "user", index: 0, chips: [], text: "Question", brainRecall: { pages: [{ id: "abc", title: "Build Rules", scope: "global", reason: "Keyword match", excerpt: "Use node --test." }] } });
   assert.match(receipt, /<details class="brain-recall"><summary>Recalled 1 Brain page<\/summary>/);
   assert.match(receipt, /data-open-brain="abc"[^>]*>Build Rules<\/button>/);
+  // Reloaded/forked chats have no transient excerpt field; itemHtml must render title & metadata without crashing.
+  const reloadedReceipt = panel.itemHtml({ kind: "user", index: 0, chips: [], text: "Question", brainRecall: { pages: [{ id: "abc", title: "Build Rules", scope: "global", reason: "Keyword match" }] } });
+  assert.match(reloadedReceipt, /data-open-brain="abc"[^>]*>Build Rules<\/button>/);
+  assert.doesNotMatch(reloadedReceipt, /brain-recall-excerpt/);
   const plain = panel.itemHtml({ kind: "note", key: "fork", text: "A copy of \"chat\"." });
   assert.match(plain, /^<div class="note"/);
 });

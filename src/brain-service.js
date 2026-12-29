@@ -8,6 +8,7 @@
  */
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { Brain, exportLegacyKnowledge, importLegacyPersonalToWiki } = require("./brain.js");
 const { digest, resolveLinks } = require("./brain-wiki.js");
 const { formatEvidence } = require("./brain-recall.js");
@@ -117,14 +118,20 @@ class BrainService {
     this._revision = 0;
     this._generation = 1;
     this._reviewing = false;
+    /** Unique owner tag for cross-window atomic review_claim leases. */
+    this._claimOwner = `win:${process.pid}:${crypto.randomBytes(4).toString("hex")}`;
     /** @type {AbortController | null} */
     this._reviewAbort = null;
+    /** @type {AbortController | null} */
+    this._embedAbort = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     this._idleTimer = null;
     /** @type {Map<string, any[]>} In-flight current-turn recalled rows by chatId */
     this._turnRows = new Map();
     /** @type {Map<string, Map<string, [string, string]>>} In-flight current-turn versions by chatId */
     this._turnVersions = new Map();
+    /** @type {Set<string>} Chats starting a new turn whose earlier replay groups should be pre-validated */
+    this._freshTurn = new Set();
     /** @type {Map<string, string>} Strictly transient UI chip excerpts (never persisted to chat JSON/forks) */
     this._uiExcerpts = new Map();
   }
@@ -185,14 +192,16 @@ class BrainService {
     return this._brain;
   }
 
-  /** Reset in-memory replay and cancel pending idle review when settings/route/policy change. */
+  /** Reset in-memory replay and cancel pending idle review / embedding when settings/route/policy change. */
   reset() {
     this.cancelReview();
+    if (this._embedAbort) { this._embedAbort.abort(); this._embedAbort = null; }
     this._brain?.replay.bumpGeneration();
     this._brain = null;
     this._brainKey = "";
     this._turnRows.clear();
     this._turnVersions.clear();
+    this._freshTurn.clear();
     this._generation++;
     this._revision++;
   }
@@ -224,6 +233,7 @@ class BrainService {
     this._brain?.replay.clearChat(chatId);
     this._turnRows.delete(chatId);
     this._turnVersions.delete(chatId);
+    this._freshTurn.delete(chatId);
   }
 
   /**
@@ -313,6 +323,7 @@ class BrainService {
 
   /** Separate billing confirmation before turning on `solder.brainEmbed`. */
   async confirmEmbedConsent() {
+    validateBrainFolderOverlap(this.brainFolder, this.storageDir);
     const s = this.panel.settings?.() || {};
     const ep = this.endpoint;
     const model = String(s.embeddingModel || "").trim();
@@ -334,8 +345,10 @@ class BrainService {
       "Enable meaning search"
     );
     if (answer !== "Enable meaning search") return false;
+    validateBrainFolderOverlap(this.brainFolder, this.storageDir);
     state.embedConsentedHash = grantHash;
     saveLocalState(this.storageDir, state);
+    this._generation++;
     this._revision++;
     return true;
   }
@@ -357,46 +370,79 @@ class BrainService {
     return loadLocalState(this.storageDir).embedConsentedHash === grantHash;
   }
 
+  /**
+   * Create a pinned batch embedder bound to the approved `(client, endpoint, model, generation)`.
+   * Re-checks consent, endpoint, model, generation, and abort signal BEFORE EVERY batch so revoking
+   * meaning search or switching gateways mid-run never sends remaining batches to a new destination.
+   * @param {AbortSignal} [signal]
+   */
+  _createPinnedEmbedder(signal) {
+    const s = this.panel.settings?.() || {};
+    const pinnedModel = String(s.embeddingModel || "").trim();
+    const pinnedEndpoint = this.endpoint;
+    const pinnedGen = this._generation;
+    const pinnedClient = this.panel.client?.();
+    if (!pinnedModel) throw new Error("Choose an embeddings model in Settings -> Docs / RAG.");
+    const assertPinned = () => {
+      if (signal?.aborted) throw new Error("Brain embedding cancelled.");
+      const cur = this.panel.settings?.() || {};
+      if (!this.canEmbed() || this._generation !== pinnedGen || this.endpoint !== pinnedEndpoint
+          || String(cur.embeddingModel || "").trim() !== pinnedModel) {
+        throw new Error("Brain meaning search was revoked or changed.");
+      }
+      if (pinnedClient && this.panel.client && this.panel.client() !== pinnedClient) {
+        throw new Error("Gateway connection changed during Brain embedding.");
+      }
+    };
+    assertPinned();
+    return async (/** @type {string[]} */ texts) => {
+      assertPinned();
+      const tools = this.panel.tools;
+      let settle = null;
+      const estimate = Math.max(1, Math.ceil(texts.reduce((n, t) => n + String(t || "").length, 0) / 4));
+      if (tools && typeof tools.embedBudget === "function" && typeof tools.embedFree === "function") {
+        let locked = false;
+        try { locked = require("./config.js").policy.locked("embedDailyBudget"); } catch { locked = false; }
+        const budget = tools.embedFree() && !locked ? null : tools.embedBudget();
+        if (budget && typeof budget.reserveSearch === "function") {
+          settle = budget.reserveSearch(tools.embedBudgetSetting(), estimate, locked);
+          if (!settle) throw new Error("Not enough daily embedding budget left. Raise Daily budget in Settings -> Docs / RAG.");
+        }
+      }
+      let used = 0;
+      try {
+        assertPinned();
+        let res;
+        if (pinnedClient && typeof pinnedClient.embed === "function") {
+          res = await pinnedClient.embed({ model: pinnedModel, input: texts, signal, once: true });
+          if (res?.credits && this.panel._client === pinnedClient) {
+            this.panel.credits = res.credits;
+            this.panel.updateStatusBar?.();
+          }
+        } else if (tools && typeof tools.embedder === "function") {
+          res = await tools.embedder(pinnedModel, texts, signal, true);
+        } else {
+          throw new Error("Embeddings client is unavailable.");
+        }
+        const tokens = Number(res?.tokens);
+        used = Number.isSafeInteger(tokens) && tokens > 0 ? tokens : estimate;
+        assertPinned();
+        return Array.isArray(res) ? res : (res?.vectors || res?.embeddings || []);
+      } catch (err) {
+        const billed = Number(/** @type {any} */ (err)?.tokens);
+        if (Number.isSafeInteger(billed) && billed > 0) used = billed;
+        throw err;
+      } finally {
+        settle?.(used);
+      }
+    };
+  }
+
   /** Embed a batch of strings through Solder's gateway client with shared embedding budget accounting.
    * @param {string[]} texts @param {AbortSignal} [signal] */
   async _embedTexts(texts, signal) {
-    const s = this.panel.settings?.() || {};
-    const model = String(s.embeddingModel || "").trim();
-    if (!model) throw new Error("Choose an embeddings model in Settings -> Docs / RAG.");
-    const tools = this.panel.tools;
-    let settle = null;
-    let estimate = Math.max(1, Math.ceil(texts.reduce((n, t) => n + String(t || "").length, 0) / 4));
-    if (tools && typeof tools.embedBudget === "function" && typeof tools.embedFree === "function") {
-      let locked = false;
-      try { locked = require("./config.js").policy.locked("embedDailyBudget"); } catch { locked = false; }
-      const budget = tools.embedFree() && !locked ? null : tools.embedBudget();
-      if (budget && typeof budget.reserveSearch === "function") {
-        settle = budget.reserveSearch(tools.embedBudgetSetting(), estimate, locked);
-        if (!settle) throw new Error("Not enough daily embedding budget left. Raise Daily budget in Settings -> Docs / RAG.");
-      }
-    }
-    let used = 0;
-    try {
-      let res;
-      if (tools && typeof tools.embedder === "function") {
-        res = await tools.embedder(model, texts, signal, true);
-      } else {
-        const client = this.panel.client?.();
-        if (!client || typeof client.embed !== "function") {
-          throw new Error("Embeddings client is unavailable.");
-        }
-        res = await client.embed({ model, input: texts, signal, once: true });
-      }
-      const tokens = Number(res?.tokens);
-      used = Number.isSafeInteger(tokens) && tokens > 0 ? tokens : estimate;
-      return Array.isArray(res) ? res : (res?.vectors || res?.embeddings || []);
-    } catch (err) {
-      const billed = Number(/** @type {any} */ (err)?.tokens);
-      if (Number.isSafeInteger(billed) && billed > 0) used = billed;
-      throw err;
-    } finally {
-      settle?.(used);
-    }
+    const pinned = this._createPinnedEmbedder(signal);
+    return pinned(texts);
   }
 
   /** Fast header indicator state: reads local `brain-queue.sqlite` only (NEVER scans `brainFolder`). */
@@ -486,17 +532,36 @@ class BrainService {
         return st.enabled ? this.brain().toolDefinitions({ readOnly: st.readOnly }) : [];
       },
 
-      recall: async (/** @type {any} */ chat, /** @type {number} */ turnIndex, /** @type {string} */ text, /** @type {{readOnlyTurn?: boolean}} */ opts = {}) => {
+      recall: async (/** @type {any} */ chat, /** @type {number} */ turnIndex, /** @type {string} */ text, /** @type {{readOnlyTurn?: boolean, signal?: AbortSignal}} */ opts = {}) => {
         const st = this.active(chat, opts);
         if (!st.enabled || !st.recallEnabled) return null;
+        const startGen = this._generation;
+        const signal = opts.signal;
         const b = this.brain();
         const ctx = this.projectContext(chat);
-        const embedQuery = this.canEmbed()
-          ? async (/** @type {string} */ q) => (await this._embedTexts([q]))[0]
-          : undefined;
+        // Optional query embedding: pass turn's AbortSignal and fall back cleanly to lexical/FTS5 on budget/transport failure.
+        let embedQuery;
+        if (this.canEmbed()) {
+          try {
+            const pinned = this._createPinnedEmbedder(signal);
+            embedQuery = async (/** @type {string} */ q) => {
+              try { return (await pinned([q]))[0]; } catch { return null; }
+            };
+          } catch {
+            embedQuery = undefined;
+          }
+        }
         const res = await b.recall(text, ctx, { embedQuery });
+        // Re-verify generation, recall toggle, and abort AFTER awaiting so revoked/reset mid-flight recall is dropped.
+        const after = this.active(chat, opts);
+        if (signal?.aborted || this._generation !== startGen || !after.enabled || !after.recallEnabled) {
+          this._turnRows.delete(chat.id);
+          this._turnVersions.delete(chat.id);
+          return null;
+        }
         this._turnRows.set(chat.id, res.rows);
         this._turnVersions.set(chat.id, res.versions);
+        this._freshTurn.add(chat.id);
         if (res.rows.length) {
           for (const r of res.rows) {
             this._rememberUiExcerpt(chat.id, turnIndex, r.id, r.excerpt);
@@ -533,6 +598,12 @@ class BrainService {
         const rows = this._turnRows.get(chat.id) || [];
         const versions = this._turnVersions.get(chat.id);
         const compaction = chat?.compaction?.through || 0;
+        // On a new user turn (even with 0 new hits), evict any externally edited/archived earlier replay groups
+        // BEFORE assembling the outbound request (0 FS calls when no earlier groups exist).
+        if (this._freshTurn.has(chat.id)) {
+          this._freshTurn.delete(chat.id);
+          b.revalidateReplay(chat.id, ctx);
+        }
         const res = b.replay.applyToolReplay(chat.id, cleanMessages, currentTurnIndex, rows, {
           accessKey: st.accessKey,
           compaction,
@@ -561,7 +632,7 @@ class BrainService {
         };
       },
 
-      prepareAssistEvidence: (/** @type {any} */ chat, /** @type {boolean} */ stateful, /** @type {{readOnlyTurn?: boolean}} */ opts = {}) => {
+      prepareAssistEvidence: (/** @type {any} */ chat, /** @type {boolean} */ stateful, /** @type {{readOnlyTurn?: boolean, sessionKey?: string}} */ opts = {}) => {
         const st = this.active(chat, opts);
         const ctx = this.projectContext(chat);
         if (!st.enabled) {
@@ -575,8 +646,12 @@ class BrainService {
         const versions = this._turnVersions.get(chat.id);
         const b = this.brain();
         const compaction = chat?.compaction?.through || 0;
+        const meta = { accessKey: st.accessKey, compaction };
+        if (stateful && opts.sessionKey !== undefined) {
+          b.replay.syncAssistSession(chat.id, opts.sessionKey, meta);
+        }
         const chosen = rows.length
-          ? (stateful ? b.replay.selectAssistRows(chat.id, rows, { accessKey: st.accessKey, compaction }) : rows)
+          ? (stateful ? b.replay.selectAssistRows(chat.id, rows, meta) : rows)
           : [];
         /** @type {Map<string, [string, string]>} */
         const snapVersions = new Map();
@@ -604,14 +679,18 @@ class BrainService {
         };
       },
 
-      commitAssistEvidence: (/** @type {any} */ chat, /** @type {any[]} */ rows, /** @type {any} */ snapshot) => {
+      commitAssistEvidence: (/** @type {any} */ chat, /** @type {any[]} */ rows, /** @type {any} */ snapshot, /** @type {string} */ sessionKey = "") => {
         if (!chat?.id) return;
         const b = this._brain;
-        if (b && Array.isArray(rows) && rows.length && snapshot?.brainEnabled) {
+        if (b && snapshot?.brainEnabled) {
           const meta = { accessKey: snapshot.accessKey, compaction: snapshot.compaction || 0 };
-          b.replay.markAssistHeld(chat.id, rows, meta);
-          if (snapshot.versions?.size) {
-            b.replay.record(chat.id, Math.max(0, (chat.messages?.length || 1) - 1), rows, snapshot.versions, meta);
+          // Bind held set to the active Assist session (clears held on 502 rollover / new session before seeding).
+          b.replay.syncAssistSession(chat.id, sessionKey, meta);
+          if (Array.isArray(rows) && rows.length) {
+            b.replay.markAssistHeld(chat.id, rows, meta);
+            if (snapshot.versions?.size) {
+              b.replay.record(chat.id, Math.max(0, (chat.messages?.length || 1) - 1), rows, snapshot.versions, meta);
+            }
           }
         }
         this._turnRows.delete(chat.id);
@@ -621,7 +700,7 @@ class BrainService {
       // Backward-compatible shorthand for unit tests
       assistEvidence: (/** @type {any} */ chat, /** @type {boolean} */ stateful) => {
         const prepared = this.engineAdapter().prepareAssistEvidence(chat, stateful);
-        if (prepared.rows.length) this.engineAdapter().commitAssistEvidence(chat, prepared.rows, prepared.snapshot);
+        if (prepared.rows.length) this.engineAdapter().commitAssistEvidence(chat, prepared.rows, prepared.snapshot, "default");
         return prepared.suffix;
       },
 
@@ -629,15 +708,22 @@ class BrainService {
         if (snapshot) {
           if (!snapshot.brainEnabled && !snapshot.recallUsed) return;
           if (snapshot.generation !== this._generation) {
+            this._brain?.replay.clearChat(chat.id);
             throw new Error(RECALLED_CHANGED_ERROR);
           }
           const st = this.active(chat, { readOnlyTurn: snapshot.readOnlyTurn });
           if (!st.enabled || st.accessKey !== snapshot.accessKey || st.readOnly !== snapshot.readOnly) {
+            this._brain?.replay.clearChat(chat.id);
             throw new Error(RECALLED_CHANGED_ERROR);
           }
           if (snapshot.versions && snapshot.versions.size > 0) {
-            const check = this.brain().checkVersions(snapshot.versions, { chatId: snapshot.chatId, projectId: snapshot.projectId });
-            if (!check.ok) throw new Error(RECALLED_CHANGED_ERROR);
+            const b = this.brain();
+            const check = b.checkVersions(snapshot.versions, { chatId: snapshot.chatId, projectId: snapshot.projectId });
+            if (!check.ok) {
+              // Evict mismatched pages immediately so the user's very next "Send again" succeeds cleanly.
+              b.evictFromReplay(chat.id, check.changedIds);
+              throw new Error(RECALLED_CHANGED_ERROR);
+            }
           }
           return;
         }
@@ -782,7 +868,7 @@ class BrainService {
     const b = this.brain();
     const grant = { grantId: `auto:${this.endpointHash}:${model}`, model, endpointHash: this.endpointHash };
     b.queue.setAssistGrant(grant);
-    const item = b.queue.claimNextAssist(grant);
+    const item = b.queue.claimNextAssist(grant, this._claimOwner);
     if (!item) return false;
 
     this._reviewing = true;
@@ -801,6 +887,7 @@ class BrainService {
       this.panel.post?.();
       return outcome.committed;
     } finally {
+      try { b.queue.releaseClaim(item.id, this._claimOwner); } catch { /* best effort */ }
       clearTimeout(timer);
       if (this._reviewAbort === controller) this._reviewAbort = null;
       this._reviewing = false;
@@ -850,26 +937,38 @@ class BrainService {
     }
 
     if (this._reviewing) throw new Error("Brain maintenance is already running.");
+    const claimedIds = new Set(b.queue.claimItems(pending.map((p) => p.id), this._claimOwner));
+    const claimedItems = pending.filter((p) => claimedIds.has(p.id));
+    if (!claimedItems.length) {
+      return { processed: 0, committed: 0, skipped: pending.length, notice: "Queued items are already being processed in another window." };
+    }
     let processed = 0, committed = 0, skipped = 0;
     this._reviewing = true;
     const controller = this._reviewAbort = new AbortController();
     try {
-      for (const item of pending) {
+      for (const item of claimedItems) {
         if (controller.signal.aborted || this._generation !== pinnedGen || this.endpoint !== pinnedEndpoint || !this.enabled || this.readOnly || !this.hasEndpointConsent()) {
           break;
         }
         processed++;
-        const outcome = await this._executeReviewItem(item, {
-          model,
-          assist,
-          signal: controller.signal,
-          pinnedEndpoint,
-          pinnedGeneration: pinnedGen,
-        });
-        if (outcome.committed) committed++;
-        else skipped++;
+        try {
+          const outcome = await this._executeReviewItem(item, {
+            model,
+            assist,
+            signal: controller.signal,
+            pinnedEndpoint,
+            pinnedGeneration: pinnedGen,
+          });
+          if (outcome.committed) committed++;
+          else skipped++;
+        } finally {
+          try { b.queue.releaseClaim(item.id, this._claimOwner); } catch { /* best effort */ }
+        }
       }
     } finally {
+      for (const item of claimedItems) {
+        try { b.queue.releaseClaim(item.id, this._claimOwner); } catch { /* best effort */ }
+      }
       if (this._reviewAbort === controller) this._reviewAbort = null;
       this._reviewing = false;
     }
@@ -904,6 +1003,14 @@ class BrainService {
     const loadChatMessages = () => (item.chat_id && this.panel.chat?.id === item.chat_id
       ? (this.panel.chat.messages || [])
       : (this._loadChatFromStore(item.chat_id)?.messages || []));
+    const assertAnchors = () => {
+      if (item.scope !== "global" && item.kind !== "lint") {
+        const anchors = b.queue.anchorsOf(item.id);
+        if (anchors.length && !verifyAnchors(anchors, loadChatMessages())) {
+          throw new Error("Chat messages changed since review anchors were frozen.");
+        }
+      }
+    };
     const chatMessages = loadChatMessages();
     const built = b.queue.buildEvidence(item, {
       messages: chatMessages,
@@ -919,14 +1026,15 @@ class BrainService {
     let reply;
     try {
       assertActive();
+      assertAnchors();
       reply = await this.panel.replyFor(null, {
         model,
         assist,
         stream: false,
         background: true,
         signal,
-        beforeSend: () => assertActive(),
-        beforeAttempt: () => assertActive(),
+        beforeSend: () => { assertActive(); assertAnchors(); },
+        beforeAttempt: () => { assertActive(); assertAnchors(); },
         messages: [{ role: "user", content }],
       });
     } catch (err) {
@@ -934,7 +1042,7 @@ class BrainService {
       return { committed: false, reason: "Model request failed." };
     }
 
-    try { assertActive(); } catch (err) {
+    try { assertActive(); assertAnchors(); } catch (err) {
       return { committed: false, reason: err instanceof Error ? err.message : String(err) };
     }
 
@@ -949,6 +1057,9 @@ class BrainService {
       return { committed: false, reason: parsed.error };
     }
     if (!parsed.changes.length) {
+      try { assertActive(); assertAnchors(); } catch (err) {
+        return { committed: false, reason: err instanceof Error ? err.message : String(err) };
+      }
       b.queue.finalizeCommit(item.id, "");
       return { committed: false, reason: "No changes needed." };
     }
@@ -965,21 +1076,21 @@ class BrainService {
         : String(item.chat_id || item.owner || "");
 
     let reserved = false;
+    let published = false;
     const onBeforeCommit = () => {
       // Re-verify active writable state, consent, generation, cancellation, and anchors INSIDE the wiki write lock.
       assertActive();
-      if (item.scope !== "global" && item.kind !== "lint") {
-        const anchors = b.queue.anchorsOf(item.id);
-        if (anchors.length && !verifyAnchors(anchors, loadChatMessages())) {
-          throw new Error("Chat messages changed before commit.");
-        }
-      }
+      assertAnchors();
       const res = b.queue.reserveCommit(item.id, edit.id || "new", edit.revision || "");
       if (!res.reserved) throw new Error(res.reason || "Commit already reserved.");
       reserved = true;
     };
+    const onAfterPublish = () => {
+      published = true;
+    };
     const onCommitError = () => {
-      if (reserved) {
+      // NEVER release review_commit after the wiki revision has already been published on disk.
+      if (reserved && !published) {
         try { b.queue.releaseCommit(item.id); } catch { /* ignore */ }
         reserved = false;
       }
@@ -993,6 +1104,7 @@ class BrainService {
           projectId: item.project_id,
           enforceScope: true,
           onBeforeCommit,
+          onAfterPublish,
           onCommitError,
           signal,
         })
@@ -1009,14 +1121,19 @@ class BrainService {
           projectId: item.project_id,
           enforceScope: true,
           onBeforeCommit,
+          onAfterPublish,
           onCommitError,
           signal,
         });
-      b.queue.finalizeCommit(item.id, saved.revision);
       liveBrain.replay.evictPageEverywhere(saved.id);
+      try {
+        b.queue.finalizeCommit(item.id, saved.revision);
+      } catch {
+        // Wiki revision is already published and review_commit remains intact; next claim/list reconciles it to done.
+      }
       return { committed: true, revision: saved.revision };
     } catch (err) {
-      onCommitError();
+      if (!published) onCommitError();
       b.queue.recordError(item.id, err instanceof Error ? err.message : String(err));
       return { committed: false, reason: err instanceof Error ? err.message : String(err) };
     }
@@ -1237,9 +1354,16 @@ class BrainService {
           post({ ok: false, error: "Enable Meaning search first and configure an Embeddings model in Docs / RAG." });
           return;
         }
-        const pages = b.wiki.pages({ allScopes: true });
-        const stats = await b.vectors.embedNow(pages, (texts) => this._embedTexts(texts));
-        post({ ok: true, stats, notice: `Embedded ${stats.embedded} new section(s) (${stats.totalSections} total, ${stats.pruned} pruned).` });
+        if (this._embedAbort) this._embedAbort.abort();
+        const controller = this._embedAbort = new AbortController();
+        try {
+          const pinnedEmbed = this._createPinnedEmbedder(controller.signal);
+          const pages = b.wiki.pages({ allScopes: true });
+          const stats = await b.vectors.embedNow(pages, pinnedEmbed, { signal: controller.signal });
+          post({ ok: true, stats, notice: `Embedded ${stats.embedded} new section(s) (${stats.totalSections} total, ${stats.pruned} pruned).` });
+        } finally {
+          if (this._embedAbort === controller) this._embedAbort = null;
+        }
         return;
       }
 

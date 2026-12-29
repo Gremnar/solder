@@ -338,7 +338,7 @@ class Engine {
       this.emit({ type: "message", chat: chat.id });
       await this._save(chat);
       if (this.host.brain && !this.settings().isSubagent && !extra.visualFrame) {
-        const recalled = await this.host.brain.recall(chat, turnIdx, extra.typed ?? text, { readOnlyTurn: !!extra.readOnlyTurn });
+        const recalled = await this.host.brain.recall(chat, turnIdx, extra.typed ?? text, { readOnlyTurn: !!extra.readOnlyTurn, signal });
         if (recalled?.receipt) {
           meta.brainRecall = recalled.receipt;
           await this._save(chat);
@@ -898,8 +898,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let lastPrepared = { suffix: "", rows: [], snapshot: null };
     const send = (/** @type {any} */ p) => {
       dispatched = false;
+      const sessionKey = p.kind === "stateful" && p.session?.fields ? JSON.stringify(p.session.fields) : "";
       lastPrepared = brainActive?.enabled && this.host.brain?.prepareAssistEvidence
-        ? this.host.brain.prepareAssistEvidence(chat, p.kind === "stateful", { readOnlyTurn })
+        ? this.host.brain.prepareAssistEvidence(chat, p.kind === "stateful", { readOnlyTurn, sessionKey })
         : { suffix: brainActive?.enabled ? (this.host.brain?.assistEvidence?.(chat, p.kind === "stateful") || "") : "", rows: [], snapshot: null };
       const outMessages = lastPrepared.suffix
         ? [{ ...p.messages[0], content: String(p.messages[0].content || "") + lastPrepared.suffix }]
@@ -938,8 +939,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       plan = sessionPlan(chat, model, settings, assistCtx, resultText);
       try { reply = await send(plan); } catch (again) { cut(again); throw again; }
     }
-    // Seed Assist held passages ONLY after delivery succeeds (so 502 cold carry-over receives full evidence).
-    this.host.brain?.commitAssistEvidence?.(chat, lastPrepared.rows, lastPrepared.snapshot);
     // What actually went out (without ephemeral <brain_evidence>), kept beside what's shown.
     if (plan.single && (plan.kind === "fresh" || plan.messages[0].content !== (plan.single.meta?.sent ?? plan.single.content))) {
       plan.single.meta = { ...plan.single.meta, sent: plan.messages[0].content };
@@ -962,6 +961,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (parsed.calls.length) assistant.tool_calls = assistCalls(chat, parsed.calls);
     chat.messages.push(assistant);
     const note = holdSession(chat, model, plan, reply, sessionId);
+    // Seed Assist held passages AFTER holdSession so held binds to the exact live session ID (resetting on 502 rollover).
+    const activeSessionKey = chat.assist?.fields ? JSON.stringify(chat.assist.fields) : "";
+    this.host.brain?.commitAssistEvidence?.(chat, lastPrepared.rows, lastPrepared.snapshot, activeSessionKey);
     this.emit({ type: "assist", chat: chat.id, kind: plan.kind, chars: plan.messages[0].content.length, note });
     if (!parsed.calls.length && parsed.found) {
       // A request it meant but that can't be used: asked for again (a couple of times), in the user's words.

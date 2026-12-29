@@ -1689,14 +1689,21 @@ async function listFiles(root, late) {
     // Skip cache directories and Alloy/Solder Brain wiki folders (spec §1.1: never index archived pages or log.md).
     if (entries.some((entry) => entry.isFile() && entry.name.toLowerCase() === ".alloy-wiki")) continue;
     if (folder !== root && entries.some((entry) => entry.isFile() && entry.name.toLowerCase() === CACHE_TAG)) continue;
+    // If this folder is a Brain root (contains wiki/.alloy-wiki), also skip its facts/, sessions/, and top-level aboutme*.md.
+    let isBrainRoot = false;
+    if (entries.some((entry) => entry.isDirectory() && entry.name.toLowerCase() === "wiki")) {
+      try { await fs.promises.access(path.join(folder, "wiki", ".alloy-wiki")); isBrainRoot = true; } catch { /* not a Brain root */ }
+    }
     for (const entry of entries) {
       const full = path.join(folder, entry.name);
+      const lowerName = entry.name.toLowerCase();
       if (entry.isDirectory()) {
-        if (!SKIP_FOLDERS.has(entry.name.toLowerCase())) stack.push(full);
+        if (isBrainRoot && (lowerName === "wiki" || lowerName === "facts" || lowerName === "sessions")) continue;
+        if (!SKIP_FOLDERS.has(lowerName)) stack.push(full);
         continue;
       }
       if (!entry.isFile() || entry.name.startsWith("~$")) continue; // ~$ is an Office lock file
-      const lowerName = entry.name.toLowerCase();
+      if (isBrainRoot && /^aboutme.*\.md$/i.test(entry.name)) continue;
       if (BINARY.has(path.extname(lowerName)) || SKIP_FILES.has(lowerName) || MINIFIED_FILE.test(lowerName)) continue;
       if (files.length >= MAX_FOLDER_FILES) return { files, complete: false, truncated: true, failed };
       try {

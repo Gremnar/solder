@@ -314,8 +314,10 @@ test("Wire edge cases: UTF-8 fatal decode, numeric-prefix damaged head, non-ASCI
   const hist = wiki.history({ id: p1.id, allScopes: true });
   const st1 = fs.statSync(path.join(dir, "wiki", p1.id, `${p1.revision}.md`), { bigint: true });
   const st2 = fs.statSync(conflictPath, { bigint: true });
+  const ct1 = process.platform === "win32" ? st1.birthtimeNs : st1.ctimeNs;
+  const ct2 = process.platform === "win32" ? st2.birthtimeNs : st2.ctimeNs;
   const pyExpected = "recovery-" + require("node:crypto").createHash("sha256").update(
-    p1.id + `[["${p1.revision} copie \\u00e9.md", ${Number(st2.size)}, ${st2.mtimeNs}, ${st2.ctimeNs}], ["${p1.revision}.md", ${Number(st1.size)}, ${st1.mtimeNs}, ${st1.ctimeNs}]]`
+    p1.id + `[["${p1.revision} copie \\u00e9.md", ${Number(st2.size)}, ${st2.mtimeNs}, ${ct2}], ["${p1.revision}.md", ${Number(st1.size)}, ${st1.mtimeNs}, ${ct1}]]`
   ).digest("hex");
   assert.equal(hist[0].current_revision, pyExpected);
 

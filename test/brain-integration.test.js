@@ -169,22 +169,36 @@ test("End-to-end Tool + Assist recall, replay, external edit revalidation, brain
   const created = b.wiki.pages({ allScopes: true }).find((p) => p.title === "Release Port");
   assert.ok(created && created.scope === "global");
 
-  // External disk edit to the recalled page triggers pre-request revalidation failure
-  b.wiki.save({ id: seeded.id, expected: seeded.revision, title: seeded.title, body: "Changed to SHA-512 on port 9100." });
+  // External disk edit BETWEEN asks evicts old revision cleanly so Turn 2 never sees both old and new,
+  // and a MID-FLIGHT edit before beforeSend aborts with RECALLED_CHANGED_ERROR AND evicts so "Send again" succeeds.
+  const v2 = b.wiki.save({ id: seeded.id, expected: seeded.revision, title: seeded.title, body: "Changed to SHA-512 on port 9100." });
   const events = /** @type {any[]} */ ([]);
+  let didMidFlightEdit = false;
+  const sentFollowUps = /** @type {any[]} */ ([]);
   const engine2 = new Engine({
     host,
     settings: () => f.panel.settings(),
     client: {
       reply: async (/** @type {any} */ req) => {
+        if (!didMidFlightEdit) {
+          didMidFlightEdit = true;
+          // Simulate external edit AFTER request assembly BEFORE beforeSend
+          b.wiki.save({ id: v2.id, expected: v2.revision, title: v2.title, body: "Changed to SHA-3 on port 9100." });
+        }
         req.beforeSend?.();
-        return { content: "should not reach", calls: [] };
+        sentFollowUps.push(req);
+        return { content: "Recovered cleanly.", calls: [] };
       },
     },
     onEvent: (e) => events.push(e),
   });
-  await engine2.ask(f.chat, "Follow-up question");
-  assert.ok(events.some((e) => e.type === "error" && e.message === RECALLED_CHANGED_ERROR));
+  await engine2.ask(f.chat, "Which checksum runs on port 9100?");
+  assert.ok(events.some((e) => e.type === "error" && e.message === RECALLED_CHANGED_ERROR), "mid-flight edit aborts with Send again");
+  // Next "Send again" must NOT wedge — stale rev was evicted on the failed guard and new turn succeeds with latest SHA-3 only
+  await engine2.ask(f.chat, "Which checksum runs on port 9100?");
+  assert.equal(sentFollowUps.length, 1, "Send again succeeds without wedging");
+  const wireAll = JSON.stringify(sentFollowUps[0].messages);
+  assert.ok(wireAll.includes("SHA-3") && !wireAll.includes("SHA-256"), "only latest revision present on wire, never mixed old+new");
 
   // 2. Read-only mode narrows brain_page to index/search/read and omits queue_brain_maintenance
   f.settingsObj.readOnly = true;
@@ -214,7 +228,7 @@ test("End-to-end Tool + Assist recall, replay, external edit revalidation, brain
   await assistEngine.ask(assistChat, "What checksum algorithm is used on port 9100?");
   assert.equal(assistSent.length, 1);
   assert.ok(assistSent[0].messages[0].content.includes("<brain_evidence>"));
-  assert.ok(assistSent[0].messages[0].content.includes("SHA-512"));
+  assert.ok(assistSent[0].messages[0].content.includes("SHA-3"));
   assert.ok(!String(assistChat.messages[0].meta?.sent || "").includes("<brain_evidence>"));
 });
 
@@ -465,33 +479,215 @@ test("Review P1/P2 regressions: readOnlyTurn, zero persisted excerpts, snapshot 
   assert.equal(await dupFix.service.runIdleReview(), true, "released reservation allows corrected retry to commit");
   assert.ok(dupFix.service.brain().wiki.pages({ allScopes: true }).some((p) => p.title === "Unique Note"));
 
-  // 8. client.embed receives single options object; store.load loads inactive chats; unknown proposal fields rejected
+  // 8. client.embed receives single options object when consented; unconsented/revoked rejected; unknown proposal fields rejected
   let embedArg = null;
   f.settingsObj.embeddingModel = "embed-a";
-  f.panel.client = () => ({ embed: async (/** @type {any} */ arg) => { embedArg = arg; return { vectors: [[1, 0]], tokens: 5 }; } });
+  f.settingsObj.brainEmbed = true;
+  f.answers.push("Enable meaning search");
+  await f.service.confirmEmbedConsent();
+  const embedClient = { embed: async (/** @type {any} */ arg) => { embedArg = arg; return { vectors: [[1, 0]], tokens: 5 }; } };
+  f.panel.client = () => embedClient;
   await f.service._embedTexts(["hello world"]);
   assert.deepEqual(embedArg?.input, ["hello world"]);
   assert.equal(embedArg?.model, "embed-a");
   assert.equal(parseProposal(JSON.stringify({ changes: [{ action: "save", title: "T", body: "B", extraField: 1 }] })).ok, false);
 
-  // 9. Storage overlap rejected BEFORE writing state/consent; brain_page(read) paginates large sources under 12 KB
+  // 9. Storage overlap rejected BEFORE writing state/consent (including confirmEmbedConsent); brain_page(read) paginates large sources under 12 KB
   assert.throws(() => validateBrainFolderOverlap(path.dirname(f.storage), f.storage), /local storage/);
   assert.throws(() => validateBrainFolderOverlap(path.join(f.storage, "sub"), f.storage), /local storage/);
+  const overlapFix = makeServiceFixture(t, { answers: ["Enable meaning search"] });
+  overlapFix.settingsObj.brainFolder = path.dirname(overlapFix.storage);
+  overlapFix.settingsObj.embeddingModel = "embed-a";
+  await assert.rejects(() => overlapFix.service.confirmEmbedConsent(), /local storage/);
   const manySources = Array.from({ length: 20 }, (_, i) => ({ title: `source-${i}-${"x".repeat(2500)}` }));
   const bigSrcPage = b.wiki.save({ title: "Big Sources", body: "Body.", scope: "global", sources: manySources });
   const readOut = await b.dispatchTool("brain_page", { action: "read", id: bigSrcPage.id }, { chatId: f.chat.id });
   assert.ok(JSON.stringify(readOut).length < 20_000, "brain_page(read) paginates oversized sources well under output caps");
   assert.ok(readOut.next_source_start !== null && readOut.next_source_start > 0);
 
-  // 10. DocsIndex skips folders containing .alloy-wiki (archived Brain pages and log.md never leak into DocsIndex.search)
+  // 10. DocsIndex skips Brain root's wiki/.alloy-wiki, facts/, sessions/, and top-level aboutme*.md
   const archivedPage = b.wiki.save({ title: "Archived Secret", body: "UNIQUE_ARCHIVED_BRAIN_TOKEN_991", scope: "global" });
   b.wiki.archive(archivedPage.id, archivedPage.revision);
+  fs.mkdirSync(path.join(f.brainFolder, "facts"), { recursive: true });
+  fs.writeFileSync(path.join(f.brainFolder, "facts", "legacy.md"), "UNIQUE_LEGACY_FACT_TOKEN_992\n", "utf8");
+  fs.writeFileSync(path.join(f.brainFolder, "aboutme.md"), "UNIQUE_ABOUTME_TOKEN_993\n", "utf8");
   const docsIdx = new DocsIndex(path.join(f.dir, "docs.sqlite"));
   try {
     await docsIdx.refresh([f.brainFolder]);
-    const docHits = await docsIdx.search("UNIQUE_ARCHIVED_BRAIN_TOKEN_991");
-    assert.equal((docHits?.hits || docHits || []).length, 0, "DocsIndex never indexes .alloy-wiki directories");
+    const hitCount = async (/** @type {string} */ q) => { const r = await docsIdx.search(q); return (r?.hits || r || []).length; };
+    assert.equal(await hitCount("UNIQUE_ARCHIVED_BRAIN_TOKEN_991"), 0, "DocsIndex skips .alloy-wiki");
+    assert.equal(await hitCount("UNIQUE_LEGACY_FACT_TOKEN_992"), 0, "DocsIndex skips Brain root facts/");
+    assert.equal(await hitCount("UNIQUE_ABOUTME_TOKEN_993"), 0, "DocsIndex skips Brain root aboutme.md");
   } finally {
     docsIdx.close();
   }
+});
+
+test("Recheck blockers: mid-batch embed revocation, recall revocation, budget fallback, Assist rollover, maintenance anchors + post-publish busy, cross-window claim, project re-add UUID", async (t) => {
+  // 1. Mid-batch embedNow revocation stops before batch 2 and never touches a switched client
+  const f1 = makeServiceFixture(t, { answers: ["Enable meaning search"] });
+  f1.settingsObj.embeddingModel = "embed-a";
+  f1.settingsObj.brainEmbed = true;
+  await f1.service.confirmEmbedConsent();
+  for (let i = 0; i < 35; i++) {
+    f1.service.brain().wiki.save({ title: `Section Page ${i}`, body: `Unique body content number ${i} for vector batching.`, scope: "global" });
+  }
+  let batch1Calls = 0;
+  let switchedCalls = 0;
+  const clientA = {
+    embed: async (/** @type {any} */ req) => {
+      batch1Calls++;
+      // Revoke meaning search and switch gateway mid-flight before batch 1 resolves
+      f1.settingsObj.endpoint = "https://other-gateway.invalid/v1/chat/completions";
+      f1.settingsObj.brainEmbed = false;
+      f1.panel.client = () => clientB;
+      f1.service.reset();
+      return { vectors: req.input.map(() => [1, 0]), tokens: req.input.length * 4 };
+    },
+  };
+  const clientB = {
+    embed: async () => { switchedCalls++; return { vectors: [], tokens: 0 }; },
+  };
+  f1.panel.client = () => clientA;
+  await f1.service.handleUI({ reqId: 10, action: "embedNow" });
+  assert.equal(batch1Calls, 1);
+  assert.equal(switchedCalls, 0, "revoked/switched gateway must NEVER receive remaining batches");
+  assert.equal(f1.posted.at(-1).ok, false, "revoked embedNow reports error instead of success");
+
+  // 2. Recall revocation mid-flight drops awaited result; budget denial falls back cleanly to lexical FTS5
+  const f2 = makeServiceFixture(t, { answers: ["Enable meaning search"] });
+  f2.settingsObj.embeddingModel = "embed-a";
+  f2.settingsObj.brainEmbed = true;
+  await f2.service.confirmEmbedConsent();
+  f2.service.brain().wiki.save({ title: "Fallback Target", body: "Lexical token ALPHA_9911 works without vectors.", scope: "global" });
+  // Deny embedding budget -> contextual recall falls back cleanly to lexical FTS5 without aborting chat
+  f2.panel.tools = {
+    embedFree: () => false,
+    embedBudget: () => ({ reserveSearch: () => null }),
+    embedBudgetSetting: () => 0,
+  };
+  const fbRes = await f2.service.engineAdapter().recall(f2.chat, 0, "ALPHA_9911 lexical token");
+  assert.ok(fbRes && fbRes.rows.length === 1, "embedding budget denial falls back to lexical recall");
+  // Seed one stored vector so query embedding actually runs during recall, then reset mid-flight -> result discarded
+  f2.panel.tools = null;
+  const seedClient = { embed: async (/** @type {any} */ req) => ({ vectors: req.input.map(() => [1, 0]), tokens: 2 }) };
+  f2.panel.client = () => seedClient;
+  await f2.service.brain().vectors.embedNow(f2.service.brain().wiki.pages({ allScopes: true }), (texts) => f2.service._embedTexts(texts));
+  const revClient = {
+    embed: async () => {
+      f2.settingsObj.brainRecall = false;
+      f2.service.reset();
+      return { vectors: [[1, 0]], tokens: 2 };
+    },
+  };
+  f2.panel.client = () => revClient;
+  const revRes = await f2.service.engineAdapter().recall(f2.chat, 1, "ALPHA_9911 lexical token");
+  assert.equal(revRes, null, "revoked mid-flight recall is discarded and does not repopulate rows");
+
+  // 3. Assist session rollover: Ask A -> Ask B (502 -> cold carry with B only) -> Ask A again delivers A cleanly
+  const f3 = makeServiceFixture(t);
+  f3.service.brain().wiki.save({ title: "Topic Alpha", body: "ALPHA_ROLLOVER_FACT lives in subsystem alpha.", scope: "global" });
+  f3.service.brain().wiki.save({ title: "Topic Beta", body: "BETA_ROLLOVER_FACT lives in subsystem beta.", scope: "global" });
+  const rChat = { ...Engine.newChat(), model: "model-assist", titleSource: "user" };
+  const rSent = /** @type {any[]} */ ([]);
+  let rCall = 0;
+  const rEngine = new Engine({
+    host: {
+      brain: f3.service.engineAdapter(),
+      systemPrompt: async () => "sys",
+      assistContext: async () => ({ workspace: "C:\\work", readOnly: false }),
+      needsApproval: () => null,
+      runTool: async () => ({ output: "", summary: "" }),
+      save: async () => {},
+    },
+    settings: () => f3.panel.settings(),
+    client: {
+      reply: async (/** @type {any} */ req) => {
+        req.beforeSend?.();
+        rSent.push(req.messages[0].content);
+        rCall++;
+        if (rCall === 2) {
+          const e = /** @type {any} */ (new Error("502"));
+          e.status = 502;
+          throw e;
+        }
+        const sid = rCall <= 2 ? "sess-1" : "sess-2";
+        return { content: "OK.", calls: [], finishReason: "stop", session: { fields: { session: sid } } };
+      },
+    },
+    onEvent: () => {},
+  });
+  await rEngine.ask(rChat, "Tell me about ALPHA_ROLLOVER_FACT");
+  await rEngine.ask(rChat, "Tell me about BETA_ROLLOVER_FACT"); // 502 on stateful sess-1 -> cold carry into sess-2 with B
+  await rEngine.ask(rChat, "Remind me about ALPHA_ROLLOVER_FACT"); // sess-2 must receive A because held reset on rollover
+  assert.ok(rSent[0].includes("ALPHA_ROLLOVER_FACT"), "turn 1 delivers A");
+  assert.ok(rSent[2].includes("BETA_ROLLOVER_FACT"), "502 cold carry delivers B into sess-2");
+  assert.ok(rSent[3].includes("ALPHA_ROLLOVER_FACT"), "turn 3 in new session sess-2 re-delivers A after rollover reset");
+
+  // 4. Maintenance anchor change during beforeSend cooldown aborts dispatch AND before no-op completion
+  const f4 = makeServiceFixture(t, {
+    replyFor: async (/** @type {any} */ _run, /** @type {any} */ req) => {
+      // Mutate anchored message during cooldown before beforeSend
+      f4.chat.messages[0].content = "MUTATED_MESSAGE";
+      req.beforeSend?.();
+      return { content: '{"changes": []}', calls: [] };
+    },
+  });
+  f4.chat.messages.push({ role: "user", content: "Original anchored message." });
+  f4.service.brain().queue.queueFifthTurn({ chatId: f4.chat.id, completedUserTurns: 5, messages: f4.chat.messages });
+  assert.equal(await f4.service.runIdleReview(), false, "mutated anchor during dispatch cooldown aborts review");
+  assert.equal(f4.service.brain().queue.list({ status: "pending" }).length, 1, "item not falsely marked done on mutated anchor");
+
+  // 5. Post-publish finalizeCommit SQLITE_BUSY keeps review_commit intact and never publishes a second page
+  const f5 = makeServiceFixture(t, {
+    replyFor: async () => ({
+      content: JSON.stringify({ changes: [{ action: "save", title: "Single Publish Page", body: "Published once.", scope: "chat" }] }),
+      calls: [],
+    }),
+  });
+  f5.chat.messages.push({ role: "user", content: "Publish once only." });
+  const q5 = f5.service.brain().queue;
+  q5.queueFifthTurn({ chatId: f5.chat.id, completedUserTurns: 5, messages: f5.chat.messages });
+  const origFinalize = q5.finalizeCommit.bind(q5);
+  let finalizeCalls = 0;
+  q5.finalizeCommit = () => { finalizeCalls++; throw new Error("SQLITE_BUSY"); };
+  const firstRun = await f5.service.runIdleReview();
+  assert.equal(firstRun, true, "published wiki revision succeeds even if finalizeCommit hits SQLITE_BUSY");
+  assert.equal(finalizeCalls, 1);
+  q5.finalizeCommit = origFinalize;
+  // Next idle review reconciles existing review_commit to done without calling model or publishing a second page
+  assert.equal(await f5.service.runIdleReview(), false, "already-published review is reconciled, never double-published");
+  assert.equal(f5.service.brain().wiki.pages({ allScopes: true }).filter((p) => p.title.includes("Single Publish")).length, 1);
+
+  // 6. Cross-window atomic review_claim lease prevents two services sharing storage from dispatching the same item
+  const f6a = makeServiceFixture(t);
+  let releaseWinA;
+  const holdWinA = new Promise((r) => { releaseWinA = r; });
+  let winADispatched = 0;
+  let winBDispatched = 0;
+  f6a.panel.replyFor = async () => { winADispatched++; await holdWinA; return { content: '{"changes": []}', calls: [] }; };
+  f6a.chat.messages.push({ role: "user", content: "Shared review item." });
+  f6a.service.brain().queue.queueFifthTurn({ chatId: f6a.chat.id, completedUserTurns: 5, messages: f6a.chat.messages });
+  const winBPanel = { ...f6a.panel, replyFor: async () => { winBDispatched++; return { content: '{"changes": []}', calls: [] }; } };
+  const serviceB = new BrainService(f6a.api, winBPanel);
+  const runA = f6a.service.runIdleReview();
+  await new Promise((r) => setTimeout(r, 20));
+  await serviceB.runIdleReview();
+  releaseWinA();
+  await runA;
+  assert.equal(winADispatched, 1);
+  assert.equal(winBDispatched, 0, "second window cannot claim or dispatch an actively claimed review item");
+
+  // 7. Project create + add generates ONE UUID, and remove + re-add preserves the EXACT same logical project UUID
+  const pDir = path.join(f1.dir, "stable-proj");
+  fs.mkdirSync(pDir, { recursive: true });
+  const made = createProject(pDir, "Stable");
+  const list = new ProjectList(path.join(f1.storage, "projects-stable.json"));
+  list.add(made.path, made.id);
+  const id1 = list.identity(made.path)?.id;
+  assert.equal(id1, made.id, "createProject + ProjectList.add share one single UUID");
+  list.remove(made.path);
+  list.add(made.path);
+  const id2 = list.identity(made.path)?.id;
+  assert.equal(id2, id1, "removing and re-adding the same project folder preserves its original logical UUID");
 });

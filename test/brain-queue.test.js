@@ -81,12 +81,16 @@ test("Maintenance queue: 5th-turn freshOnly veto, lint, 8-message anchors, stric
   const grant = { grantId: "g1", model: "assist-model-a", endpointHash: "ep-1" };
   queue.setAssistGrant(grant);
   assert.equal(queue.claimNextAssist({ grantId: "wrong", model: "assist-model-a", endpointHash: "ep-1" }), null);
-  const claim1 = queue.claimNextAssist(grant);
+  const claim1 = queue.claimNextAssist(grant, "test-owner");
   assert.equal(claim1?.id, linted[0].id);
   assert.equal(claim1?.attempts, 1);
-  const claim2 = queue.claimNextAssist(grant);
+  // While leased by test-owner, another window cannot claim the same item
+  assert.equal(queue.claimNextAssist(grant, "other-window"), null);
+  queue.releaseClaim(claim1.id, "test-owner");
+  const claim2 = queue.claimNextAssist(grant, "test-owner");
   assert.equal(claim2?.attempts, 2);
-  assert.equal(queue.claimNextAssist(grant), null); // attempts >= 2 exhausted
+  queue.releaseClaim(claim2.id, "test-owner");
+  assert.equal(queue.claimNextAssist(grant, "test-owner"), null); // attempts >= 2 exhausted
 
   // Single-use manual batch approval token
   const batch = queue.createApprovalToken([linted[0].id]);

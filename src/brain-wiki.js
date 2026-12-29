@@ -102,6 +102,19 @@ function isoTimestamp(when = Date.now(), opts = {}) {
   return iso.replace(/\.\d{3}Z$/, "+00:00");
 }
 
+/** UTC ISO-8601 timestamp from BigInt nanoseconds with 6-digit microsecond precision when fractional,
+ * matching Python `datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()`.
+ * @param {bigint} ns */
+function isoTimestampNs(ns) {
+  const totalUs = ns / 1000n;
+  let sec = totalUs / 1_000_000n;
+  let us = totalUs % 1_000_000n;
+  if (us < 0n) { us += 1_000_000n; sec -= 1n; }
+  const base = new Date(Number(sec) * 1000).toISOString().replace(/\.\d{3}Z$/, "");
+  if (us === 0n) return `${base}+00:00`;
+  return `${base}.${us.toString().padStart(6, "0")}+00:00`;
+}
+
 /** Check for lone UTF-16 surrogates (rejected by Python UTF-8 JSON encode). @param {string} text */
 function hasLoneSurrogate(text) {
   for (let i = 0; i < text.length; i++) {
@@ -622,6 +635,9 @@ class BrainWiki {
     let acquired = false;
     while (!acquired) {
       if (opts.signal?.aborted) throw new BrainCancelledError();
+      if (Date.now() >= deadline) {
+        throw new Error("The Brain is busy. Retry the save shortly.");
+      }
       try {
         const fd = fs.openSync(lockPath, "wx");
         try {
@@ -828,7 +844,12 @@ class BrainWiki {
       ? current.revision
       : recoveryToken(
         folderId,
-        headCandidates.map((c) => [c.name, Number(c.stat.size), c.stat.mtimeNs, c.stat.ctimeNs])
+        headCandidates.map((c) => [
+          c.name,
+          Number(c.stat.size),
+          c.stat.mtimeNs,
+          process.platform === "win32" ? c.stat.birthtimeNs : c.stat.ctimeNs,
+        ])
       );
 
     return {
@@ -837,6 +858,50 @@ class BrainWiki {
       highest,
       recovery,
       scopeConflict: scopesSeen.size > 1,
+    };
+  }
+
+  /** Read a single legacy `facts/*.md` or `sessions/*.md` file (read-only).
+   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {boolean} [recordIssues] */
+  _readLegacyFile(sub, filename, full, recordIssues = true) {
+    let st;
+    try { st = fs.lstatSync(full, { bigint: true }); } catch { return null; }
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    if (Number(st.size) > MAX_LEGACY_BYTES) {
+      if (recordIssues) this.issues.set(full, `Legacy Markdown file exceeds ${MAX_LEGACY_BYTES} bytes.`);
+      return null;
+    }
+    let raw;
+    try {
+      raw = fs.readFileSync(full, "utf8").replace(/^\uFEFF/, "");
+    } catch {
+      if (recordIssues) this.issues.set(full, "Unreadable legacy Markdown file.");
+      return null;
+    }
+    const body = raw.replace(/\r\n?/g, "\n").trim();
+    if (!body) return null;
+    const stem = filename.slice(0, -path.extname(filename).length);
+    const firstLine = body.split("\n", 1)[0];
+    const title = clean(firstLine.startsWith("#") ? firstLine.replace(/^[# ]+/, "") : stem, MAX_TITLE) || clean(stem, MAX_TITLE);
+    const id = legacyId(sub, filename);
+    const category = sub === "facts" ? "Facts" : "Sessions";
+    return {
+      id,
+      revision: "legacy",
+      title,
+      category,
+      scope: "global",
+      owner: "",
+      owner_title: "",
+      summary: clean(body.slice(0, 180).replace(/^[# ]+/, ""), MAX_SUMMARY),
+      action: "Imported",
+      updated_at: isoTimestampNs(st.mtimeNs),
+      chat_id: "",
+      message: null,
+      sources: [{ title: full }],
+      body,
+      path: full,
+      legacy_digest: digest(body),
     };
   }
 
@@ -854,45 +919,8 @@ class BrainWiki {
       try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
       for (const entry of entries) {
         if (!entry.name.toLowerCase().endsWith(".md")) continue;
-        const full = path.join(dir, entry.name);
-        const st = lstatOrNull(full);
-        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
-        if (st.size > MAX_LEGACY_BYTES) {
-          this.issues.set(full, `Legacy Markdown file exceeds ${MAX_LEGACY_BYTES} bytes.`);
-          continue;
-        }
-        let raw;
-        try {
-          raw = fs.readFileSync(full, "utf8").replace(/^\uFEFF/, "");
-        } catch {
-          this.issues.set(full, "Unreadable legacy Markdown file.");
-          continue;
-        }
-        const body = raw.replace(/\r\n?/g, "\n").trim();
-        if (!body) continue;
-        const stem = entry.name.slice(0, -path.extname(entry.name).length);
-        const firstLine = body.split("\n", 1)[0];
-        const title = clean(firstLine.startsWith("#") ? firstLine.replace(/^[# ]+/, "") : stem, MAX_TITLE) || clean(stem, MAX_TITLE);
-        const id = legacyId(sub, entry.name);
-        const category = sub === "facts" ? "Facts" : "Sessions";
-        out.set(id, {
-          id,
-          revision: "legacy",
-          title,
-          category,
-          scope: "global",
-          owner: "",
-          owner_title: "",
-          summary: clean(body.slice(0, 180).replace(/^[# ]+/, ""), MAX_SUMMARY),
-          action: "Imported",
-          updated_at: isoTimestamp(st.mtimeMs, { preserveMs: true }),
-          chat_id: "",
-          message: null,
-          sources: [{ title: full }],
-          body,
-          path: full,
-          legacy_digest: digest(body),
-        });
+        const page = this._readLegacyFile(sub, entry.name, path.join(dir, entry.name), true);
+        if (page) out.set(page.id, page);
       }
     }
     return out;
@@ -939,48 +967,57 @@ class BrainWiki {
     const list = [...new Set(ids)].filter((id) => typeof id === "string" && ID_RE.test(id));
     if (!list.length) return out;
 
-    /** @type {string[]} */
-    const maybeLegacy = [];
+    /** @type {Set<string>} */
+    const maybeLegacy = new Set();
     for (const id of list) {
       const folderPath = path.join(this.wikiDir, id);
       if (!isRegularDir(folderPath)) {
-        maybeLegacy.push(id);
+        maybeLegacy.add(id);
         continue;
       }
-      let entries;
-      try { entries = fs.readdirSync(folderPath, { withFileTypes: true }); } catch { continue; }
-      /** @type {{name: string, full: string, seq: number}[]} */
-      let headCandidates = [];
+      let names;
+      try { names = fs.readdirSync(folderPath); } catch { continue; }
+      // Find highest numeric prefix strictly from filename strings FIRST (zero lstat/read on older revisions).
       let highest = -1;
-      for (const entry of entries) {
-        const name = entry.name;
+      /** @type {string[]} */
+      let highestNames = [];
+      for (const name of names) {
         if (name.length < 11 || !/^[0-9]{8}/.test(name) || !name.toLowerCase().endsWith(".md")) continue;
         const seq = Number(name.slice(0, 8));
         if (seq < highest) continue;
-        const full = path.join(folderPath, name);
-        const lst = lstatOrNull(full);
-        if (!lst || lst.isSymbolicLink() || !lst.isFile()) continue;
         if (seq > highest) {
           highest = seq;
-          headCandidates = [{ name, full, seq }];
+          highestNames = [name];
         } else {
-          headCandidates.push({ name, full, seq });
+          highestNames.push(name);
         }
       }
-      if (headCandidates.length !== 1) continue;
-      const head = this._readFile(headCandidates[0].full, id, false);
+      if (highestNames.length !== 1) continue;
+      const head = this._readFile(path.join(folderPath, highestNames[0]), id, false);
       if (!head || head.is_conflict || head.action === "Archived") continue;
       if (!opts.allScopes && !visible(head, opts.chatId, opts.projectId)) continue;
       out.set(id, head);
     }
 
-    if (maybeLegacy.length) {
-      const legacy = this._legacy();
-      for (const id of maybeLegacy) {
-        const leg = legacy.get(id);
-        if (!leg) continue;
-        if (!opts.allScopes && !visible(leg, opts.chatId, opts.projectId)) continue;
-        out.set(id, leg);
+    if (maybeLegacy.size) {
+      // Match requested legacy IDs by filename hash FIRST, then read ONLY the exact matching file(s).
+      for (const sub of /** @type {("facts" | "sessions")[]} */ (["facts", "sessions"])) {
+        if (!maybeLegacy.size) break;
+        const dir = path.join(this.root, sub);
+        if (!isRegularDir(dir)) continue;
+        let names;
+        try { names = fs.readdirSync(dir); } catch { continue; }
+        for (const name of names) {
+          if (!name.toLowerCase().endsWith(".md")) continue;
+          const id = legacyId(sub, name);
+          if (!maybeLegacy.has(id)) continue;
+          maybeLegacy.delete(id);
+          const leg = this._readLegacyFile(sub, name, path.join(dir, name), false);
+          if (!leg) continue;
+          if (!opts.allScopes && !visible(leg, opts.chatId, opts.projectId)) continue;
+          out.set(id, leg);
+          if (!maybeLegacy.size) break;
+        }
       }
     }
     return out;
@@ -1320,6 +1357,7 @@ class BrainWiki {
         throw err;
       }
       written.push(newPage);
+      input.onAfterPublish?.({ page: newPage });
 
       // Update catalogs (commit point was publishNew; catalog failure does not roll back revision)
       try {
@@ -1334,7 +1372,7 @@ class BrainWiki {
   /**
    * Soft-delete a page by appending an `Archived` revision.
    * @param {string} id @param {string} revision
-   * @param {{chatId?: string, projectId?: string, sources?: Record<string, any>[], enforceScope?: boolean, onBeforeCommit?: any, onCommitError?: any, signal?: AbortSignal}} [opts]
+   * @param {{chatId?: string, projectId?: string, sources?: Record<string, any>[], enforceScope?: boolean, onBeforeCommit?: any, onAfterPublish?: any, onCommitError?: any, signal?: AbortSignal}} [opts]
    */
   archive(id, revision, opts = {}) {
     return this.save({
@@ -1346,6 +1384,7 @@ class BrainWiki {
       sources: opts.sources,
       enforceScope: opts.enforceScope,
       onBeforeCommit: opts.onBeforeCommit,
+      onAfterPublish: opts.onAfterPublish,
       onCommitError: opts.onCommitError,
       signal: opts.signal,
     });

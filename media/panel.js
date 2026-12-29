@@ -202,7 +202,7 @@
 
   /** @param {string} text */
   function escape(text) {
-    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    return String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
   const PATHLIKE = /^(?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]{1,8}(?::\d+)?$|^(?:[\w.-]+\/)+[\w.-]+(?::\d+)?$/;
@@ -791,6 +791,8 @@
     if (msg.action === "overview" || msg.action === "list") {
       brainLoadError = "";
       brainOverview = msg;
+      // Do not clobber open editor form inputs when a background overview/list refresh arrives while editing.
+      if (brainEditing) return;
     } else if (msg.action === "read") {
       brainActivePage = msg.page;
       brainEditing = false;
@@ -1839,7 +1841,8 @@
           `<div class="brain-recall-list">${recalledPages.map((/** @type {any} */ p) =>
             `<div class="brain-recall-item"><button class="link" data-open-brain="${escape(p.id)}">${escape(p.title)}</button> ` +
             `<span class="brain-recall-meta">${escape(p.scope)} · ${escape(p.reason)}</span>` +
-            `<div class="brain-recall-excerpt">${escape(p.excerpt)}</div></div>`).join("")}</div></details>`
+            (typeof p.excerpt === "string" && p.excerpt.trim() ? `<div class="brain-recall-excerpt">${escape(p.excerpt)}</div>` : "") +
+            `</div>`).join("")}</div></details>`
         : "";
       return `<div class="user${item.resume ? " resume" : ""}" data-enter="${key}">${escape(item.text)}` +
         (item.chips.length ? `<div class="chips">${item.chips.map((/** @type {string} */ c) => `<span class="chip">${escape(c).replace(/^✂/, `<span aria-hidden="true">✂</span>`)}</span>`).join("")}</div>` : "") +

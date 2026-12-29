@@ -388,6 +388,12 @@ class Brain {
     return { ok: changedIds.length === 0, changedIds };
   }
 
+  /** Evict specific mismatched page IDs from a chat's replay cache so "Send again" succeeds cleanly.
+   * @param {string} chatId @param {Iterable<string>} pageIds */
+  evictFromReplay(chatId, pageIds) {
+    for (const id of pageIds) this.replay.evictPage(chatId, id);
+  }
+
   /**
    * Dispatch a model tool call (`brain_page`, `queue_brain_maintenance`, or `recall_history`).
    * @param {string} name

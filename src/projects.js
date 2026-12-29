@@ -255,8 +255,11 @@ function ownSkillsFolder(folder) {
 function createProject(folder, name) {
   const full = path.resolve(folder);
   if (!fs.statSync(full).isDirectory()) throw new Error("That isn't a folder.");
-  const had = readName(full);
-  if (had !== null) return { path: full, name: had, existed: true };
+  const existingData = readData(full);
+  if (existingData !== null) {
+    const existingId = typeof existingData.id === "string" && existingData.id.trim() ? existingData.id.trim() : "";
+    return { path: full, name: label(full, existingData), ...(existingId ? { id: existingId } : {}), existed: true };
+  }
   assertSafeProjectDir(full);
   const existingMeta = path.join(full, DIR, FILE);
   let metaExists = false;
@@ -269,8 +272,9 @@ function createProject(folder, name) {
   const problem = nameProblem(given);
   if (problem) throw new Error(problem);
   fs.mkdirSync(skillsFolder(full), { recursive: true });
-  writeFile(full, { id: crypto.randomUUID(), name: given });
-  return { path: full, name: given, existed: false };
+  const id = crypto.randomUUID();
+  writeFile(full, { id, name: given });
+  return { path: full, name: given, id, existed: false };
 }
 
 /** @param {string} folder @param {string} name */
@@ -417,8 +421,10 @@ class ProjectList {
   constructor(file, options = {}) {
     this.file = file;
     this.every = options.every ?? 1000;
-    /** @type {{path: string, added: number}[]} */
+    /** @type {{path: string, added: number, id?: string}[]} */
     this.items = [];
+    /** Local normalized-path -> logical project UUID map persisted in `projects.json` across remove/re-add. @type {Record<string, string>} */
+    this.knownIds = Object.create(null);
     /** The file's text as last read or written: the list is read again when it differs. @type {string | null} */
     this.text = null;
     this.looked = 0;
@@ -436,14 +442,27 @@ class ProjectList {
     try {
       const data = JSON.parse(text);
       const seen = new Set();
+      /** @type {Record<string, string>} */
+      const known = Object.create(null);
+      if (data?.knownIds && typeof data.knownIds === "object" && !Array.isArray(data.knownIds)) {
+        for (const [k, v] of Object.entries(data.knownIds)) {
+          if (typeof v === "string" && v.trim()) known[String(k).toLowerCase()] = v.trim();
+        }
+      }
       this.items = (Array.isArray(data?.projects) ? data.projects : [])
         .filter((/** @type {any} */ item) => item && typeof item.path === "string" && item.path.trim() && path.isAbsolute(item.path))
-        .map((/** @type {any} */ item) => ({
-          path: path.resolve(item.path),
-          added: Number(item.added) || 0,
-          ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {}),
-        }))
+        .map((/** @type {any} */ item) => {
+          const resolved = path.resolve(item.path);
+          const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : "";
+          if (id) known[projectKey(resolved)] = id;
+          return {
+            path: resolved,
+            added: Number(item.added) || 0,
+            ...(id ? { id } : {}),
+          };
+        })
         .filter((/** @type {any} */ item) => !seen.has(projectKey(item.path)) && seen.add(projectKey(item.path)));
+      this.knownIds = known;
       this.text = text;
     } catch { /* not a list: as this window has it */ }
   }
@@ -505,9 +524,10 @@ class ProjectList {
     }
   }
 
-  /** Persist `items` to disk atomically; returns true on disk replace, false on write error (still keeps in memory). */
-  _saveItems(/** @type {{path: string, added: number}[]} */ nextItems) {
-    const text = JSON.stringify({ projects: nextItems }, null, 2);
+  /** Persist `items` (and retained `knownIds`) to disk atomically; returns true on disk replace. */
+  _saveItems(/** @type {{path: string, added: number, id?: string}[]} */ nextItems, /** @type {Record<string, string>} */ nextKnown = this.knownIds) {
+    const payload = Object.keys(nextKnown).length ? { projects: nextItems, knownIds: nextKnown } : { projects: nextItems };
+    const text = JSON.stringify(payload, null, 2);
     // A temporary file of this window's own: two windows saving at once don't write into each other's.
     const temporary = `${this.file}.${process.pid}.tmp`;
     try {
@@ -515,11 +535,13 @@ class ProjectList {
       fs.writeFileSync(temporary, text, "utf8");
       fs.renameSync(temporary, this.file);
       this.items = nextItems;
+      this.knownIds = nextKnown;
       this.text = text;
       return true;
     } catch {
       try { fs.rmSync(temporary, { force: true }); } catch { /* left */ }
       this.items = nextItems;
+      this.knownIds = nextKnown;
       return false;
     }
   }
@@ -535,14 +557,18 @@ class ProjectList {
   /** The folders, in the order added. */
   paths() { this._sync(); return this.items.map((item) => item.path); }
 
-  /** @param {string} folder @returns {boolean} whether it was new */
-  add(folder) {
+  /** @param {string} folder @param {string} [explicitId] @returns {boolean} whether it was new */
+  add(folder, explicitId = "") {
     return this._withLock(() => {
       this._sync(true);
       const key = projectKey(folder);
       if (!folder || this.items.some((item) => projectKey(item.path) === key)) return false;
-      const next = [...this.items, { path: path.resolve(folder), added: Date.now(), id: crypto.randomUUID() }];
-      this._saveItems(next);
+      const chosenId = (typeof explicitId === "string" && explicitId.trim())
+        || this.knownIds[key]
+        || crypto.randomUUID();
+      const nextKnown = { ...this.knownIds, [key]: chosenId };
+      const next = [...this.items, { path: path.resolve(folder), added: Date.now(), id: chosenId }];
+      this._saveItems(next, nextKnown);
       return true;
     });
   }
@@ -562,16 +588,21 @@ class ProjectList {
     if (entry && typeof entry.id === "string" && entry.id.trim()) {
       return { id: entry.id.trim(), title };
     }
+    if (this.knownIds[key]) {
+      return { id: this.knownIds[key], title };
+    }
     return { id: deterministicProjectId(full), title };
   }
 
-  /** Off the list (the folder and its files are left as they are). @param {string} folder */
+  /** Off the list (the folder and its files are left as they are, and `knownIds` preserves the logical ID for re-add). @param {string} folder */
   remove(folder) {
     this._withLock(() => {
       this._sync(true);
       const key = projectKey(folder);
+      const removed = this.items.find((item) => projectKey(item.path) === key);
+      const nextKnown = removed?.id ? { ...this.knownIds, [key]: removed.id } : { ...this.knownIds };
       const next = this.items.filter((item) => projectKey(item.path) !== key);
-      if (next.length !== this.items.length && !this._saveItems(next))
+      if (next.length !== this.items.length && !this._saveItems(next, nextKnown))
         throw new Error("Couldn't save the project list. Removal applies only in this window until you retry.");
     });
   }

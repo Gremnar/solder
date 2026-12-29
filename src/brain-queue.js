@@ -342,6 +342,13 @@ class BrainQueue {
         "CREATE TABLE IF NOT EXISTS review_stopped (" +
         "  dedup_key TEXT PRIMARY KEY," +
         "  stopped_at INTEGER NOT NULL" +
+        ");" +
+        "CREATE TABLE IF NOT EXISTS review_claim (" +
+        "  review_id TEXT PRIMARY KEY," +
+        "  owner TEXT NOT NULL," +
+        "  claimed_at INTEGER NOT NULL," +
+        "  expires_at INTEGER NOT NULL," +
+        "  FOREIGN KEY (review_id) REFERENCES review(id) ON DELETE CASCADE" +
         ");"
       );
       return fn(db);
@@ -550,14 +557,21 @@ class BrainQueue {
     });
   }
 
-  /** List queued reviews (default pending). @param {{status?: string, limit?: number}} [opts] */
+  /** List queued reviews (default pending, excluding items already published in `review_commit`).
+   * @param {{status?: string, limit?: number}} [opts] */
   list(opts = {}) {
     const status = opts.status || "pending";
     const limit = opts.limit || 50;
     return this._withDB((db) => {
       const rows = status === "all"
         ? db.prepare("SELECT * FROM review ORDER BY created_at ASC LIMIT ?").all(limit)
-        : db.prepare("SELECT * FROM review WHERE status = ? ORDER BY created_at ASC LIMIT ?").all(status, limit);
+        : status === "pending"
+          ? db.prepare(
+            "SELECT * FROM review WHERE status = 'pending' " +
+            "AND NOT EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id) " +
+            "ORDER BY created_at ASC LIMIT ?"
+          ).all(limit)
+          : db.prepare("SELECT * FROM review WHERE status = ? ORDER BY created_at ASC LIMIT ?").all(status, limit);
       return rows.map((r) => ({ ...r, fresh_only: Boolean(r.fresh_only) }));
     });
   }
@@ -681,7 +695,7 @@ class BrainQueue {
     });
   }
 
-  /** Mark a reserved commit complete and transition the review item to `done`.
+  /** Mark a reserved commit complete and transition the review item to `done` (releasing any active claim).
    * @param {string} reviewId @param {string} committedRevision */
   finalizeCommit(reviewId, committedRevision) {
     this._withDB((db) => {
@@ -689,11 +703,70 @@ class BrainQueue {
       try {
         db.prepare("UPDATE review_commit SET committed_revision = ? WHERE review_id = ?").run(committedRevision, reviewId);
         db.prepare("UPDATE review SET status = 'done', updated_at = ? WHERE id = ?").run(Date.now(), reviewId);
+        db.prepare("DELETE FROM review_claim WHERE review_id = ?").run(reviewId);
         db.exec("COMMIT");
       } catch (err) {
         try { db.exec("ROLLBACK"); } catch { /* ignore */ }
         throw err;
       }
+    });
+  }
+
+  /**
+   * Reconcile any pending review items that ALREADY have a `review_commit` row (e.g. wiki publish succeeded
+   * but `finalizeCommit` failed with `SQLITE_BUSY`) to `status = 'done'` so they are NEVER re-dispatched
+   * or double-published.
+   * @param {import("node:sqlite").DatabaseSync} db
+   */
+  _reconcilePublished(db) {
+    const now = Date.now();
+    db.prepare(
+      "UPDATE review SET status = 'done', updated_at = ? " +
+      "WHERE status = 'pending' AND EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id)"
+    ).run(now);
+    db.prepare("DELETE FROM review_claim WHERE expires_at <= ?").run(now);
+  }
+
+  /** Acquire an atomic cross-window claim lease on specific review IDs (excluding already-committed or claimed items).
+   * @param {string[]} reviewIds @param {string} owner @param {number} [ttlMs] @returns {string[]} claimed IDs */
+  claimItems(reviewIds, owner, ttlMs = 5 * 60 * 1000) {
+    const unique = [...new Set(reviewIds.map(String).filter(Boolean))];
+    if (!unique.length) return [];
+    return this._withDB((db) => {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        this._reconcilePublished(db);
+        const now = Date.now();
+        const expires = now + ttlMs;
+        /** @type {string[]} */
+        const claimed = [];
+        const checkPending = db.prepare(
+          "SELECT id FROM review WHERE id = ? AND status = 'pending' " +
+          "AND NOT EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id) " +
+          "AND NOT EXISTS (SELECT 1 FROM review_claim c WHERE c.review_id = review.id AND c.expires_at > ? AND c.owner != ?)"
+        );
+        const insClaim = db.prepare(
+          "INSERT OR REPLACE INTO review_claim (review_id, owner, claimed_at, expires_at) VALUES (?, ?, ?, ?)"
+        );
+        for (const id of unique) {
+          if (checkPending.get(id, now, owner)) {
+            insClaim.run(id, owner, now, expires);
+            claimed.push(id);
+          }
+        }
+        db.exec("COMMIT");
+        return claimed;
+      } catch (err) {
+        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw err;
+      }
+    });
+  }
+
+  /** Release a cross-window claim lease held by `owner`. @param {string} reviewId @param {string} owner */
+  releaseClaim(reviewId, owner) {
+    this._withDB((db) => {
+      db.prepare("DELETE FROM review_claim WHERE review_id = ? AND owner = ?").run(reviewId, owner);
     });
   }
 
@@ -746,27 +819,38 @@ class BrainQueue {
 
   /**
    * Claim the next pending auto-eligible review for automatic unbilled Assist execution (`attempts < 2`).
-   * Never claims `kind = 'manual'` items (those require explicit user Start).
+   * Never claims `kind = 'manual'` items (those require explicit user Start), never re-dispatches items
+   * that already have a `review_commit` reservation (reconciling them to `done`), and acquires an atomic
+   * cross-window `review_claim` lease so two Solder windows cannot dispatch the same item concurrently.
    * Requires exact match to stored `review_assist` grant.
    * @param {{grantId: string, model: string, endpointHash: string}} grant
+   * @param {string} [claimOwner]
+   * @param {number} [ttlMs]
    */
-  claimNextAssist(grant) {
+  claimNextAssist(grant, claimOwner = `pid:${process.pid}`, ttlMs = 5 * 60 * 1000) {
     return this._withDB((db) => {
       db.exec("BEGIN IMMEDIATE");
       try {
+        this._reconcilePublished(db);
         const stored = db.prepare("SELECT grant_id, model, endpoint_hash FROM review_assist WHERE id = 1").get();
         if (!stored || stored.grant_id !== grant.grantId || stored.model !== grant.model || stored.endpoint_hash !== grant.endpointHash) {
           db.exec("COMMIT");
           return null;
         }
+        const now = Date.now();
         const item = db.prepare(
-          "SELECT * FROM review WHERE status = 'pending' AND kind != 'manual' AND attempts < ? ORDER BY created_at ASC LIMIT 1"
-        ).get(MAX_ASSIST_ATTEMPTS);
+          "SELECT * FROM review WHERE status = 'pending' AND kind != 'manual' AND attempts < ? " +
+          "AND NOT EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id) " +
+          "AND NOT EXISTS (SELECT 1 FROM review_claim c WHERE c.review_id = review.id AND c.expires_at > ?) " +
+          "ORDER BY created_at ASC LIMIT 1"
+        ).get(MAX_ASSIST_ATTEMPTS, now);
         if (!item) {
           db.exec("COMMIT");
           return null;
         }
-        db.prepare("UPDATE review SET attempts = attempts + 1, updated_at = ? WHERE id = ?").run(Date.now(), item.id);
+        db.prepare("INSERT OR REPLACE INTO review_claim (review_id, owner, claimed_at, expires_at) VALUES (?, ?, ?, ?)")
+          .run(item.id, claimOwner, now, now + ttlMs);
+        db.prepare("UPDATE review SET attempts = attempts + 1, updated_at = ? WHERE id = ?").run(now, item.id);
         db.exec("COMMIT");
         return { ...item, attempts: Number(item.attempts) + 1, fresh_only: Boolean(item.fresh_only) };
       } catch (err) {
