@@ -672,6 +672,7 @@
       if (root) root.textContent = "";
     } else if (!redrawn && brainRevision === state.brain.revision) return;
     brainRevision = state.brain.revision;
+    if (brainOverview && $("memory-page") && !$("memory-page").firstChild) drawBrainUI();
     vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
     if (brainSubTab === "timeline") postBrainUI("timeline");
     else if (brainSubTab === "maintenance") postBrainUI("maintenance");
@@ -775,14 +776,43 @@
     }
   });
 
+  /** Preserve live inline editor field values before any Settings/Memory redraw. */
+  function captureBrainDraft() {
+    if (!brainEditing || !brainActivePage) return;
+    const titleEl = /** @type {HTMLInputElement | null} */ ($("brain-ed-title"));
+    const catEl = /** @type {HTMLInputElement | null} */ ($("brain-ed-cat"));
+    const scopeEl = /** @type {HTMLSelectElement | null} */ ($("brain-ed-scope"));
+    const summaryEl = /** @type {HTMLInputElement | null} */ ($("brain-ed-summary"));
+    const bodyEl = /** @type {HTMLTextAreaElement | null} */ ($("brain-ed-body"));
+    if (!titleEl && !bodyEl) return;
+    brainActivePage = {
+      ...brainActivePage,
+      title: titleEl ? titleEl.value : (brainActivePage.title || ""),
+      category: catEl ? catEl.value : (brainActivePage.category || "Knowledge"),
+      scope: scopeEl ? scopeEl.value : (brainActivePage.scope || "global"),
+      summary: summaryEl ? summaryEl.value : (brainActivePage.summary || ""),
+      body: bodyEl ? bodyEl.value : (brainActivePage.body || ""),
+    };
+  }
+
   /** @param {any} msg */
   function handleBrainUIMessage(msg) {
     if (!state?.settings || settingsTab !== "memory") return;
     if (!msg.ok && msg.error) {
+      captureBrainDraft();
       brainNotice = String(msg.error);
       brainNoticeKind = "bad";
       if (!brainOverview && (msg.action === "overview" || msg.action === "list")) {
         brainLoadError = String(msg.error);
+      }
+      // On a failed background refresh while editing, surface the notice in-place without clobbering editor inputs.
+      if (brainEditing && $("memory-page")?.firstChild && (msg.action === "overview" || msg.action === "list")) {
+        const noticeEl = $("brain-notice");
+        if (noticeEl) {
+          noticeEl.className = "settings-notice bad";
+          noticeEl.textContent = brainNotice;
+          return;
+        }
       }
       drawBrainUI();
       return;
@@ -791,8 +821,9 @@
     if (msg.action === "overview" || msg.action === "list") {
       brainLoadError = "";
       brainOverview = msg;
-      // Do not clobber open editor form inputs when a background overview/list refresh arrives while editing.
-      if (brainEditing) return;
+      // Do not clobber open editor form inputs when a background overview/list refresh arrives while editing,
+      // unless the Memory pane container was rebuilt empty by a Settings redraw.
+      if (brainEditing && $("memory-page")?.firstChild) return;
     } else if (msg.action === "read") {
       brainActivePage = msg.page;
       brainEditing = false;
@@ -854,7 +885,7 @@
         `<button class="link" data-brain="dismissLegacy">Dismiss</button></div></div>`
       : "";
 
-    const noticeHtml = brainNotice ? `<div role="status" class="settings-notice ${brainNoticeKind === "bad" ? "bad" : "ok"}">${escape(brainNotice)}</div>` : "";
+    const noticeHtml = `<div id="brain-notice" role="status" class="settings-notice${brainNotice ? (brainNoticeKind === "bad" ? " bad" : " ok") : ""}">${escape(brainNotice)}</div>`;
 
     const subTabs = `<div class="segs brain-subtabs" role="group" aria-label="Brain views">` +
       [["pages", `Pages (${(ov.pages || []).length})`], ["timeline", "Timeline"], ["maintenance", `Maintenance${ov.pendingCount ? ` (${ov.pendingCount})` : ""}`]]
@@ -1210,6 +1241,7 @@
     const before = transcript.scrollTop;
     // Restore rejected text via DOM properties, never as raw HTML. A pending key stays in its password field.
     if (savedNow === "key") pendingKey = null;
+    captureBrainDraft();
     keepFocus(transcript, () => {
       transcript.innerHTML = html;
       if (pendingKey) { pendingKey.remove(); document.getElementById("settings-key")?.replaceWith(pendingKey); }

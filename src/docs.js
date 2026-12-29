@@ -1690,9 +1690,16 @@ async function listFiles(root, late) {
     if (entries.some((entry) => entry.isFile() && entry.name.toLowerCase() === ".alloy-wiki")) continue;
     if (folder !== root && entries.some((entry) => entry.isFile() && entry.name.toLowerCase() === CACHE_TAG)) continue;
     // If this folder is a Brain root (contains wiki/.alloy-wiki), also skip its facts/, sessions/, and top-level aboutme*.md.
+    // Treat ONLY ENOENT/ENOTDIR as "not a Brain root"; on unexpected I/O errors (EIO, EACCES, etc.), fail closed so
+    // protected Brain siblings are never accidentally indexed.
     let isBrainRoot = false;
     if (entries.some((entry) => entry.isDirectory() && entry.name.toLowerCase() === "wiki")) {
-      try { await fs.promises.access(path.join(folder, "wiki", ".alloy-wiki")); isBrainRoot = true; } catch { /* not a Brain root */ }
+      try {
+        await fs.promises.access(path.join(folder, "wiki", ".alloy-wiki"));
+        isBrainRoot = true;
+      } catch (error) {
+        if (!gone(error)) isBrainRoot = true;
+      }
     }
     for (const entry of entries) {
       const full = path.join(folder, entry.name);

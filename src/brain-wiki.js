@@ -102,11 +102,11 @@ function isoTimestamp(when = Date.now(), opts = {}) {
   return iso.replace(/\.\d{3}Z$/, "+00:00");
 }
 
-/** UTC ISO-8601 timestamp from BigInt nanoseconds with 6-digit microsecond precision when fractional,
+/** UTC ISO-8601 timestamp from BigInt nanoseconds rounded to nearest microsecond (6-digit precision when fractional),
  * matching Python `datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()`.
  * @param {bigint} ns */
 function isoTimestampNs(ns) {
-  const totalUs = ns / 1000n;
+  const totalUs = (ns >= 0n ? ns + 500n : ns - 500n) / 1000n;
   let sec = totalUs / 1_000_000n;
   let us = totalUs % 1_000_000n;
   if (us < 0n) { us += 1_000_000n; sec -= 1n; }
@@ -975,13 +975,15 @@ class BrainWiki {
         maybeLegacy.add(id);
         continue;
       }
-      let names;
-      try { names = fs.readdirSync(folderPath); } catch { continue; }
-      // Find highest numeric prefix strictly from filename strings FIRST (zero lstat/read on older revisions).
+      let entries;
+      try { entries = fs.readdirSync(folderPath, { withFileTypes: true }); } catch { continue; }
+      // Find highest numeric prefix strictly from regular-file Dirent names FIRST (zero lstat/read on older revisions or stray subdirs).
       let highest = -1;
       /** @type {string[]} */
       let highestNames = [];
-      for (const name of names) {
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const name = entry.name;
         if (name.length < 11 || !/^[0-9]{8}/.test(name) || !name.toLowerCase().endsWith(".md")) continue;
         const seq = Number(name.slice(0, 8));
         if (seq < highest) continue;
@@ -1588,6 +1590,7 @@ module.exports = {
   clean,
   casefold,
   isoTimestamp,
+  isoTimestampNs,
   revisionId,
   legacyId,
   makeSource,

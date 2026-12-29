@@ -600,7 +600,10 @@ class ProjectList {
       this._sync(true);
       const key = projectKey(folder);
       const removed = this.items.find((item) => projectKey(item.path) === key);
-      const nextKnown = removed?.id ? { ...this.knownIds, [key]: removed.id } : { ...this.knownIds };
+      const effectiveId = removed
+        ? ((typeof removed.id === "string" && removed.id.trim()) || this.knownIds[key] || deterministicProjectId(removed.path))
+        : "";
+      const nextKnown = effectiveId ? { ...this.knownIds, [key]: effectiveId } : { ...this.knownIds };
       const next = this.items.filter((item) => projectKey(item.path) !== key);
       if (next.length !== this.items.length && !this._saveItems(next, nextKnown))
         throw new Error("Couldn't save the project list. Removal applies only in this window until you retry.");

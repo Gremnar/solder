@@ -11,6 +11,7 @@ const {
   MARKER_TEXT,
   WRITE_LOCK_FILE,
   digest,
+  isoTimestampNs,
   revisionId,
   legacyId,
   visible,
@@ -350,4 +351,18 @@ test("Wire edge cases: UTF-8 fatal decode, numeric-prefix damaged head, non-ASCI
   assert.throws(() => wiki.save({ title: "Blocked", body: "No.", scope: "global", signal: ac.signal }), /cancelled/i);
   assert.equal(fs.existsSync(lockFile), true, "live same-PID lock was not reclaimed");
   fs.unlinkSync(lockFile);
+
+  // 7. headsForIds ignores a stray directory named 00000002.md above valid revision 1 (matches _scanAll)
+  fs.unlinkSync(conflictPath);
+  const strayDir = path.join(dir, "wiki", p1.id, "00000002.md");
+  fs.mkdirSync(strayDir);
+  const heads = wiki.headsForIds([p1.id], { allScopes: true });
+  assert.equal(heads.get(p1.id)?.revision, p1.revision, "stray 00000002.md directory does not shadow revision 1");
+  fs.rmdirSync(strayDir);
+
+  // 8. Legacy mtimeNs rounds to nearest microsecond matching Python datetime.fromtimestamp().isoformat()
+  const baseSec = 1700000000n * 1_000_000_000n;
+  assert.equal(isoTimestampNs(baseSec + 123_456_800n), "2023-11-14T22:13:20.123457+00:00");
+  assert.equal(isoTimestampNs(baseSec + 123_456_400n), "2023-11-14T22:13:20.123456+00:00");
+  assert.equal(isoTimestampNs(baseSec + 999_999_600n), "2023-11-14T22:13:21+00:00");
 });

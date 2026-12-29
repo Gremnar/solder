@@ -898,7 +898,21 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let lastPrepared = { suffix: "", rows: [], snapshot: null };
     const send = (/** @type {any} */ p) => {
       dispatched = false;
-      const sessionKey = p.kind === "stateful" && p.session?.fields ? JSON.stringify(p.session.fields) : "";
+      const canonicalSessionKey = (/** @type {any} */ value) => {
+        if (!value || typeof value !== "object") return "";
+        const norm = (/** @type {any} */ v) => {
+          if (v === null || typeof v !== "object") return v;
+          if (Array.isArray(v)) return v.map((item) => norm(item));
+          /** @type {Record<string, any>} */
+          const out = {};
+          for (const k of Object.keys(v).sort()) {
+            if (v[k] !== undefined) out[k] = norm(v[k]);
+          }
+          return out;
+        };
+        return JSON.stringify(norm(value));
+      };
+      const sessionKey = p.kind === "stateful" && p.session?.fields ? canonicalSessionKey(p.session.fields) : "";
       lastPrepared = brainActive?.enabled && this.host.brain?.prepareAssistEvidence
         ? this.host.brain.prepareAssistEvidence(chat, p.kind === "stateful", { readOnlyTurn, sessionKey })
         : { suffix: brainActive?.enabled ? (this.host.brain?.assistEvidence?.(chat, p.kind === "stateful") || "") : "", rows: [], snapshot: null };
@@ -936,6 +950,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       this.emit({ type: "assist", chat: chat.id, kind: "ended", chars: 0,
         note: err?.status === 502 ? "the session ended (HTTP 502): carrying the conversation over" : "the session connection reset before reply: carrying the conversation over" });
       chat.assist = { lost: true, why, since: Date.now() };
+      this.host.brain?.clearAssistHeld?.(chat);
       plan = sessionPlan(chat, model, settings, assistCtx, resultText);
       try { reply = await send(plan); } catch (again) { cut(again); throw again; }
     }
@@ -962,7 +977,21 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     chat.messages.push(assistant);
     const note = holdSession(chat, model, plan, reply, sessionId);
     // Seed Assist held passages AFTER holdSession so held binds to the exact live session ID (resetting on 502 rollover).
-    const activeSessionKey = chat.assist?.fields ? JSON.stringify(chat.assist.fields) : "";
+    const canonicalKey = (/** @type {any} */ value) => {
+      if (!value || typeof value !== "object") return "";
+      const norm = (/** @type {any} */ v) => {
+        if (v === null || typeof v !== "object") return v;
+        if (Array.isArray(v)) return v.map((item) => norm(item));
+        /** @type {Record<string, any>} */
+        const out = {};
+        for (const k of Object.keys(v).sort()) {
+          if (v[k] !== undefined) out[k] = norm(v[k]);
+        }
+        return out;
+      };
+      return JSON.stringify(norm(value));
+    };
+    const activeSessionKey = chat.assist?.fields ? canonicalKey(chat.assist.fields) : "";
     this.host.brain?.commitAssistEvidence?.(chat, lastPrepared.rows, lastPrepared.snapshot, activeSessionKey);
     this.emit({ type: "assist", chat: chat.id, kind: plan.kind, chars: plan.messages[0].content.length, note });
     if (!parsed.calls.length && parsed.found) {

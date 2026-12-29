@@ -132,6 +132,18 @@ class BrainReplay {
   }
 
   /**
+   * Explicitly clear Assist `held` passages and bound session key (used on 502/uncertain cold carry-over
+   * so even if the new session reuses identical session field values, earlier topics are re-delivered).
+   * @param {string} chatId
+   */
+  clearAssistHeld(chatId) {
+    const entry = this.chats.get(chatId);
+    if (!entry) return;
+    entry.held.clear();
+    entry.sessionKey = "";
+  }
+
+  /**
    * Record recalled evidence rows for `turnIndex` (replaces any prior group for that turn).
    * @param {string} chatId
    * @param {number} turnIndex

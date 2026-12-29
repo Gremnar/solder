@@ -1475,3 +1475,90 @@ test("UI fixes (items 18, 19, 20): Scratch controls update in place, finished ba
   clickDocument({ target: { closest: (/** @type {string} */ sel) => sel.includes("data-dismiss-away") ? { dataset: { dismissAway: "bg-1" }, hasAttribute: () => false, matches: () => false } : null } });
   assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{ type: "dismissAway", id: "bg-1" }]);
 });
+
+test("Brain inline editor survives Settings redraw and failed background overview refresh with draft intact", () => {
+  const { baseState } = panelSession();
+  const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
+  /** @type {Map<string, any>} */
+  const els = new Map();
+  const mk = () => {
+    const classes = new Set();
+    /** @type {any} */
+    const bag = {
+      textContent: "", innerHTML: "", value: "", disabled: false, title: "", children: [], style: { setProperty() {} }, dataset: {},
+      className: "",
+      get firstChild() { return bag.innerHTML ? {} : null; },
+      classList: {
+        toggle(/** @type {string} */ c, /** @type {boolean} */ force) { if (force === undefined ? !classes.has(c) : force) classes.add(c); else classes.delete(c); },
+        add(/** @type {string} */ c) { classes.add(c); },
+        remove(/** @type {string} */ c) { classes.delete(c); },
+        contains(/** @type {string} */ c) { return classes.has(c); },
+      },
+      setAttribute() {}, removeAttribute() {}, focus() {}, addEventListener() {},
+      querySelectorAll: () => [], querySelector: () => null, closest: () => null, contains: () => false,
+    };
+    return new Proxy(bag, {
+      get(target, key) {
+        if (key in target) return target[/** @type {string} */ (key)];
+        if (key === Symbol.iterator) return function* () {};
+        return (/** @type {any} */ target)[/** @type {string} */ (key)] = () => mk();
+      },
+    });
+  };
+  const d = Object.assign(mk(), { activeElement: null });
+  d.getElementById = (/** @type {string} */ id) => { if (!els.has(id)) els.set(id, mk()); return els.get(id); };
+  d.body = mk();
+  d.createTreeWalker = () => ({ nextNode: () => false });
+  const tr = d.getElementById("transcript");
+  /** @type {((e: any) => void)[]} */
+  const trClicks = [];
+  tr.addEventListener = (/** @type {string} */ type, /** @type {any} */ fn) => { if (type === "click") trClicks.push(fn); };
+  /** @type {(e: any) => void} */
+  let msgHandler = () => {};
+  const sb = /** @type {any} */ ({
+    acquireVsCodeApi: () => ({ getState: () => ({}), setState() {}, postMessage() {} }),
+    document: d, NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+    setInterval: () => 0, setTimeout: () => 1, clearTimeout() {}, console, performance: { now: () => 0 },
+  });
+  sb.window = sb;
+  sb.window.addEventListener = (/** @type {string} */ n, /** @type {any} */ fn) => { if (n === "message") msgHandler = fn; };
+  sb.window.matchMedia = () => ({ matches: false });
+  sb.window.innerHeight = 800;
+  vm.runInNewContext(source, sb, { filename: "panel.js" });
+
+  const memSettings = (/** @type {any} */ more = {}) => ({
+    tab: "memory", tabSeq: 1, endpoint: "https://example.invalid/v1", hasKey: true, models: [], model: "model-a",
+    docs: [], orgDocs: [], kinds: [], skills: [], skillsFolders: [], orgSkills: [], skillsHome: "skills",
+    scratchDefault: "C:\\default\\scratch", scratchFolder: "", instructionFiles: "AGENTS.md", rules: "", orgRules: "",
+    modelFilter: "", toolModels: "", embeddingModel: "", embeddingsCache: "", effort: "low", promptCaching: "auto",
+    compactAt: 100000, maxRounds: 0, assistMaxRounds: 60, assistCarryTokens: 200000, assistSessionBlock: "",
+    storageLimit: 5, embedBudget: 250000, embedRate: 250000, docsSearch: "keyword", notifyWhenAway: "on",
+    autoPreview: "on", version: "0.12.4", access: "write", locked: {},
+    automaticMemory: true, brainFolder: "", brainRecall: true, brainAutoReview: true, brainEmbed: false, ...more,
+  });
+  const brainHdr = { mode: "ready", label: "On", pendingCount: 0, context: "brain|c1|", revision: 1 };
+
+  // 1. Open Settings -> Memory and load overview
+  msgHandler({ data: baseState({ brain: brainHdr, settings: memSettings() }) });
+  msgHandler({ data: { type: "brainUI", action: "overview", ok: true, enabled: true, consented: true, readOnly: false, folder: "C:\\brain", isDefaultFolder: true, hasProject: false, pages: [], pendingCount: 0, legacy: { show: false } } });
+
+  // 2. Click "+ New" and type draft title + body
+  const newBtn = { dataset: { brain: "new" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? newBtn : null };
+  for (const fn of trClicks) fn({ target: newBtn });
+  assert.match(d.getElementById("memory-page").innerHTML, /id="brain-ed-title"/);
+  d.getElementById("brain-ed-title").value = "Unsaved Architecture Draft";
+  d.getElementById("brain-ed-body").value = "Important unsaved body content.";
+
+  // 3. Toggle a Settings control (brainRecall: false) -> Settings rebuilds transcript and empties #memory-page
+  d.getElementById("memory-page").innerHTML = "";
+  msgHandler({ data: baseState({ brain: brainHdr, settings: memSettings({ brainRecall: false }) }) });
+  const afterRedraw = d.getElementById("memory-page").innerHTML;
+  assert.match(afterRedraw, /Unsaved Architecture Draft/, "editor stays visible with typed title after Settings redraw");
+  assert.match(afterRedraw, /Important unsaved body content\./, "editor keeps typed body after Settings redraw");
+
+  // 4. Failed background overview refresh while editing updates #brain-notice in-place without clobbering editor
+  const beforeFailHtml = d.getElementById("memory-page").innerHTML;
+  msgHandler({ data: { type: "brainUI", action: "overview", ok: false, error: "Temporary share hiccup" } });
+  assert.equal(d.getElementById("memory-page").innerHTML, beforeFailHtml, "editor DOM was not rebuilt/clobbered");
+  assert.equal(d.getElementById("brain-notice").textContent, "Temporary share hiccup", "error surfaced non-destructively in #brain-notice");
+});

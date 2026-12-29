@@ -278,11 +278,12 @@ class BrainQueue {
       throw new Error("Local storage directory is required for brain-queue.sqlite.");
     }
     this.dir = path.resolve(localStorageDir);
+    this.brainFolder = opts.brainFolder ? path.resolve(opts.brainFolder) : "";
     this.dbPath = path.join(this.dir, "brain-queue.sqlite");
     if (opts.brainFolder && isInsideFolder(opts.brainFolder, this.dbPath)) {
       throw new Error("brain-queue.sqlite must stay in local storage, never inside the Brain folder.");
     }
-    /** Single-use in-memory approval tokens for billed Tool manual batch runs. @type {Map<string, {ids: string[], createdAt: number}>} */
+    /** Single-use in-memory approval tokens for billed Tool manual batch runs. @type {Map<string, {ids: string[], endpoint: string, model: string, generation: number, createdAt: number}>} */
     this._approvalTokens = new Map();
   }
 
@@ -330,6 +331,8 @@ class BrainQueue {
         "  expected_revision TEXT NOT NULL," +
         "  reserved_at INTEGER NOT NULL," +
         "  committed_revision TEXT NOT NULL DEFAULT ''," +
+        "  published INTEGER NOT NULL DEFAULT 0," +
+        "  published_revision TEXT NOT NULL DEFAULT ''," +
         "  FOREIGN KEY (review_id) REFERENCES review(id) ON DELETE CASCADE" +
         ");" +
         "CREATE TABLE IF NOT EXISTS review_assist (" +
@@ -351,6 +354,14 @@ class BrainQueue {
         "  FOREIGN KEY (review_id) REFERENCES review(id) ON DELETE CASCADE" +
         ");"
       );
+      // Migrate pre-existing local review_commit tables cleanly without losing rows.
+      const cols = new Set(db.prepare("PRAGMA table_info(review_commit)").all().map((c) => String(c.name)));
+      if (!cols.has("published")) {
+        db.exec("ALTER TABLE review_commit ADD COLUMN published INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (!cols.has("published_revision")) {
+        db.exec("ALTER TABLE review_commit ADD COLUMN published_revision TEXT NOT NULL DEFAULT '';");
+      }
       return fn(db);
     } finally {
       db.close();
@@ -568,7 +579,7 @@ class BrainQueue {
         : status === "pending"
           ? db.prepare(
             "SELECT * FROM review WHERE status = 'pending' " +
-            "AND NOT EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id) " +
+            "AND NOT EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id AND (rc.published = 1 OR rc.committed_revision != '')) " +
             "ORDER BY created_at ASC LIMIT ?"
           ).all(limit)
           : db.prepare("SELECT * FROM review WHERE status = ? ORDER BY created_at ASC LIMIT ?").all(status, limit);
@@ -659,9 +670,11 @@ class BrainQueue {
 
   /**
    * Atomically reserve a commit slot in `review_commit` (prevents double-commit across retries/windows).
-   * @param {string} reviewId @param {string} pageId @param {string} expectedRevision
+   * Records `published = 0` and optional `plannedRevision` so a peer window never treats an in-flight
+   * unpublished reservation as `done`.
+   * @param {string} reviewId @param {string} pageId @param {string} expectedRevision @param {string} [plannedRevision]
    */
-  reserveCommit(reviewId, pageId, expectedRevision) {
+  reserveCommit(reviewId, pageId, expectedRevision, plannedRevision = "") {
     return this._withDB((db) => {
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -670,14 +683,14 @@ class BrainQueue {
           db.exec("COMMIT");
           return { reserved: false, reason: "Review item is no longer active." };
         }
-        const existing = db.prepare("SELECT review_id, committed_revision FROM review_commit WHERE review_id = ?").get(reviewId);
+        const existing = db.prepare("SELECT review_id, committed_revision, published FROM review_commit WHERE review_id = ?").get(reviewId);
         if (existing) {
           db.exec("COMMIT");
           return { reserved: false, reason: "Commit already reserved for this review." };
         }
         db.prepare(
-          "INSERT INTO review_commit (review_id, page_id, expected_revision, reserved_at, committed_revision) VALUES (?, ?, ?, ?, '')"
-        ).run(reviewId, pageId, expectedRevision, Date.now());
+          "INSERT INTO review_commit (review_id, page_id, expected_revision, reserved_at, committed_revision, published, published_revision) VALUES (?, ?, ?, ?, '', 0, ?)"
+        ).run(reviewId, pageId, expectedRevision, Date.now(), String(plannedRevision || ""));
         db.exec("COMMIT");
         return { reserved: true };
       } catch (err) {
@@ -687,11 +700,21 @@ class BrainQueue {
     });
   }
 
-  /** Delete an uncommitted `review_commit` reservation (e.g. if `wiki.save()` throws) so retries are not stranded.
+  /** Record that the wiki revision file was atomically published on disk (`published = 1`).
+   * @param {string} reviewId @param {string} publishedRevision */
+  markPublished(reviewId, publishedRevision) {
+    this._withDB((db) => {
+      db.prepare("UPDATE review_commit SET published = 1, published_revision = ? WHERE review_id = ?")
+        .run(String(publishedRevision || ""), reviewId);
+    });
+  }
+
+  /** Delete an UNPUBLISHED `review_commit` reservation (e.g. if `wiki.save()` throws before publishing)
+   * so retries are not stranded. Never deletes a row where `published = 1` or `committed_revision != ''`.
    * @param {string} reviewId */
   releaseCommit(reviewId) {
     this._withDB((db) => {
-      db.prepare("DELETE FROM review_commit WHERE review_id = ? AND committed_revision = ''").run(reviewId);
+      db.prepare("DELETE FROM review_commit WHERE review_id = ? AND published = 0 AND committed_revision = ''").run(reviewId);
     });
   }
 
@@ -701,7 +724,8 @@ class BrainQueue {
     this._withDB((db) => {
       db.exec("BEGIN IMMEDIATE");
       try {
-        db.prepare("UPDATE review_commit SET committed_revision = ? WHERE review_id = ?").run(committedRevision, reviewId);
+        db.prepare("UPDATE review_commit SET committed_revision = ?, published = CASE WHEN ? != '' THEN 1 ELSE published END WHERE review_id = ?")
+          .run(committedRevision, committedRevision, reviewId);
         db.prepare("UPDATE review SET status = 'done', updated_at = ? WHERE id = ?").run(Date.now(), reviewId);
         db.prepare("DELETE FROM review_claim WHERE review_id = ?").run(reviewId);
         db.exec("COMMIT");
@@ -713,21 +737,86 @@ class BrainQueue {
   }
 
   /**
-   * Reconcile any pending review items that ALREADY have a `review_commit` row (e.g. wiki publish succeeded
-   * but `finalizeCommit` failed with `SQLITE_BUSY`) to `status = 'done'` so they are NEVER re-dispatched
-   * or double-published.
+   * Reconcile ONLY confirmed-published pending reviews (`published = 1` or `committed_revision != ''`,
+   * OR an expired reservation whose planned revision file is verified present on disk) with NO active live
+   * `review_claim` to `status = 'done'`. Never marks an active or unpublished reservation as `done`.
    * @param {import("node:sqlite").DatabaseSync} db
    */
   _reconcilePublished(db) {
     const now = Date.now();
+    db.prepare("DELETE FROM review_claim WHERE expires_at <= ?").run(now);
+    // Reconcile expired reservations whose planned file is verified on disk (even if markPublished itself hit SQLITE_BUSY).
+    if (this.brainFolder) {
+      const orphans = db.prepare(
+        "SELECT rc.review_id, rc.page_id, rc.published_revision FROM review_commit rc " +
+        "JOIN review r ON r.id = rc.review_id " +
+        "WHERE r.status = 'pending' AND rc.published = 0 AND rc.committed_revision = '' " +
+        "AND NOT EXISTS (SELECT 1 FROM review_claim c WHERE c.review_id = rc.review_id AND c.expires_at > ?)"
+      ).all(now);
+      for (const row of orphans) {
+        const pageId = String(row.page_id || "");
+        const plannedRev = String(row.published_revision || "");
+        if (pageId && plannedRev && fs.existsSync(path.join(this.brainFolder, "wiki", pageId, `${plannedRev}.md`))) {
+          db.prepare("UPDATE review_commit SET published = 1 WHERE review_id = ?").run(row.review_id);
+        } else {
+          // Stale unpublished reservation with no active claim and no published revision on disk: clear so a peer can retry.
+          db.prepare("DELETE FROM review_commit WHERE review_id = ? AND published = 0 AND committed_revision = ''").run(row.review_id);
+        }
+      }
+    }
     db.prepare(
       "UPDATE review SET status = 'done', updated_at = ? " +
-      "WHERE status = 'pending' AND EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id)"
-    ).run(now);
-    db.prepare("DELETE FROM review_claim WHERE expires_at <= ?").run(now);
+      "WHERE status = 'pending' " +
+      "AND EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id AND (rc.published = 1 OR rc.committed_revision != '')) " +
+      "AND NOT EXISTS (SELECT 1 FROM review_claim c WHERE c.review_id = review.id AND c.expires_at > ?)"
+    ).run(now, now);
   }
 
-  /** Acquire an atomic cross-window claim lease on specific review IDs (excluding already-committed or claimed items).
+  /** Verify `owner` still holds an active unexpired claim on a still-pending review item.
+   * @param {string} reviewId @param {string} owner */
+  hasActiveClaim(reviewId, owner) {
+    return this._withDB((db) => {
+      const now = Date.now();
+      const row = db.prepare(
+        "SELECT 1 FROM review_claim c JOIN review r ON r.id = c.review_id " +
+        "WHERE c.review_id = ? AND c.owner = ? AND c.expires_at > ? AND r.status = 'pending'"
+      ).get(reviewId, owner, now);
+      return !!row;
+    });
+  }
+
+  /**
+   * Atomically acquire or renew a cross-window claim lease for one review item immediately before dispatch.
+   * Returns `true` if `owner` holds the fresh lease on a still-pending unpublished item, `false` otherwise.
+   * @param {string} reviewId @param {string} owner @param {number} [ttlMs]
+   */
+  renewClaim(reviewId, owner, ttlMs = 5 * 60 * 1000) {
+    return this._withDB((db) => {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        this._reconcilePublished(db);
+        const now = Date.now();
+        const eligible = db.prepare(
+          "SELECT id FROM review WHERE id = ? AND status = 'pending' " +
+          "AND NOT EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id AND (rc.published = 1 OR rc.committed_revision != '')) " +
+          "AND NOT EXISTS (SELECT 1 FROM review_claim c WHERE c.review_id = review.id AND c.expires_at > ? AND c.owner != ?)"
+        ).get(reviewId, now, owner);
+        if (!eligible) {
+          db.exec("COMMIT");
+          return false;
+        }
+        db.prepare("INSERT OR REPLACE INTO review_claim (review_id, owner, claimed_at, expires_at) VALUES (?, ?, ?, ?)")
+          .run(reviewId, owner, now, now + ttlMs);
+        db.exec("COMMIT");
+        return true;
+      } catch (err) {
+        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw err;
+      }
+    });
+  }
+
+  /** Acquire an atomic cross-window claim lease on specific review IDs (excluding already-published or claimed items).
    * @param {string[]} reviewIds @param {string} owner @param {number} [ttlMs] @returns {string[]} claimed IDs */
   claimItems(reviewIds, owner, ttlMs = 5 * 60 * 1000) {
     const unique = [...new Set(reviewIds.map(String).filter(Boolean))];
@@ -742,7 +831,7 @@ class BrainQueue {
         const claimed = [];
         const checkPending = db.prepare(
           "SELECT id FROM review WHERE id = ? AND status = 'pending' " +
-          "AND NOT EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id) " +
+          "AND NOT EXISTS (SELECT 1 FROM review_commit rc WHERE rc.review_id = review.id AND (rc.published = 1 OR rc.committed_revision != '')) " +
           "AND NOT EXISTS (SELECT 1 FROM review_claim c WHERE c.review_id = review.id AND c.expires_at > ? AND c.owner != ?)"
         );
         const insClaim = db.prepare(

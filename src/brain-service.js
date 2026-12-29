@@ -649,6 +649,8 @@ class BrainService {
         const meta = { accessKey: st.accessKey, compaction };
         if (stateful && opts.sessionKey !== undefined) {
           b.replay.syncAssistSession(chat.id, opts.sessionKey, meta);
+        } else if (!stateful) {
+          b.replay.clearAssistHeld(chat.id);
         }
         const chosen = rows.length
           ? (stateful ? b.replay.selectAssistRows(chat.id, rows, meta) : rows)
@@ -695,6 +697,11 @@ class BrainService {
         }
         this._turnRows.delete(chat.id);
         this._turnVersions.delete(chat.id);
+      },
+
+      clearAssistHeld: (/** @type {any} */ chat) => {
+        if (!chat?.id) return;
+        this._brain?.replay.clearAssistHeld(chat.id);
       },
 
       // Backward-compatible shorthand for unit tests
@@ -881,6 +888,7 @@ class BrainService {
         signal: controller.signal,
         pinnedEndpoint,
         pinnedGeneration: pinnedGen,
+        claimOwner: this._claimOwner,
       });
       if (outcome.committed) this.flash("Reviewed");
       this._revision++;
@@ -937,18 +945,19 @@ class BrainService {
     }
 
     if (this._reviewing) throw new Error("Brain maintenance is already running.");
-    const claimedIds = new Set(b.queue.claimItems(pending.map((p) => p.id), this._claimOwner));
-    const claimedItems = pending.filter((p) => claimedIds.has(p.id));
-    if (!claimedItems.length) {
-      return { processed: 0, committed: 0, skipped: pending.length, notice: "Queued items are already being processed in another window." };
-    }
     let processed = 0, committed = 0, skipped = 0;
     this._reviewing = true;
     const controller = this._reviewAbort = new AbortController();
     try {
-      for (const item of claimedItems) {
+      for (const item of pending) {
         if (controller.signal.aborted || this._generation !== pinnedGen || this.endpoint !== pinnedEndpoint || !this.enabled || this.readOnly || !this.hasEndpointConsent()) {
           break;
+        }
+        // Acquire/renew a fresh per-item claim lease immediately before dispatching this item
+        // (prevents 5-minute TTL expiry on slow 8-item batches and skips items owned/finished by peer windows).
+        if (!b.queue.renewClaim(item.id, this._claimOwner)) {
+          skipped++;
+          continue;
         }
         processed++;
         try {
@@ -958,6 +967,7 @@ class BrainService {
             signal: controller.signal,
             pinnedEndpoint,
             pinnedGeneration: pinnedGen,
+            claimOwner: this._claimOwner,
           });
           if (outcome.committed) committed++;
           else skipped++;
@@ -966,9 +976,6 @@ class BrainService {
         }
       }
     } finally {
-      for (const item of claimedItems) {
-        try { b.queue.releaseClaim(item.id, this._claimOwner); } catch { /* best effort */ }
-      }
       if (this._reviewAbort === controller) this._reviewAbort = null;
       this._reviewing = false;
     }
@@ -984,10 +991,10 @@ class BrainService {
   }
 
   /** Execute one queued review item against `model` with strict JSON validation, endpoint/consent pinning,
-   * and atomic commit reservation inside the wiki write lock.
+   * active cross-window claim ownership verification, and atomic commit reservation inside the wiki write lock.
    * @param {Record<string, any>} item
-   * @param {{model: string, assist: boolean, signal: AbortSignal, pinnedEndpoint: string, pinnedGeneration: number}} opts */
-  async _executeReviewItem(item, { model, assist, signal, pinnedEndpoint, pinnedGeneration }) {
+   * @param {{model: string, assist: boolean, signal: AbortSignal, pinnedEndpoint: string, pinnedGeneration: number, claimOwner?: string}} opts */
+  async _executeReviewItem(item, { model, assist, signal, pinnedEndpoint, pinnedGeneration, claimOwner = "" }) {
     const assertActive = () => {
       if (signal.aborted) throw new Error("Maintenance cancelled.");
       if (!this.enabled || this.readOnly) throw new Error("Brain is no longer writable.");
@@ -999,6 +1006,11 @@ class BrainService {
     }
 
     const b = this.brain();
+    const assertClaim = () => {
+      if (claimOwner && !b.queue.hasActiveClaim(item.id, claimOwner)) {
+        throw new Error("Review claim expired or was taken by another window.");
+      }
+    };
     const activeCtx = this.projectContext(this.panel.chat);
     const loadChatMessages = () => (item.chat_id && this.panel.chat?.id === item.chat_id
       ? (this.panel.chat.messages || [])
@@ -1018,7 +1030,7 @@ class BrainService {
       wiki: b.wiki,
     });
     if (!built.eligible) {
-      b.queue.stop(item.id);
+      if (!claimOwner || b.queue.hasActiveClaim(item.id, claimOwner)) b.queue.stop(item.id);
       return { committed: false, reason: built.vetoReason };
     }
 
@@ -1027,14 +1039,17 @@ class BrainService {
     try {
       assertActive();
       assertAnchors();
+      if (claimOwner && !b.queue.renewClaim(item.id, claimOwner)) {
+        throw new Error("Review claim expired or was taken by another window.");
+      }
       reply = await this.panel.replyFor(null, {
         model,
         assist,
         stream: false,
         background: true,
         signal,
-        beforeSend: () => { assertActive(); assertAnchors(); },
-        beforeAttempt: () => { assertActive(); assertAnchors(); },
+        beforeSend: () => { assertActive(); assertAnchors(); assertClaim(); },
+        beforeAttempt: () => { assertActive(); assertAnchors(); assertClaim(); },
         messages: [{ role: "user", content }],
       });
     } catch (err) {
@@ -1042,7 +1057,7 @@ class BrainService {
       return { committed: false, reason: "Model request failed." };
     }
 
-    try { assertActive(); assertAnchors(); } catch (err) {
+    try { assertActive(); assertAnchors(); assertClaim(); } catch (err) {
       return { committed: false, reason: err instanceof Error ? err.message : String(err) };
     }
 
@@ -1057,7 +1072,7 @@ class BrainService {
       return { committed: false, reason: parsed.error };
     }
     if (!parsed.changes.length) {
-      try { assertActive(); assertAnchors(); } catch (err) {
+      try { assertActive(); assertAnchors(); assertClaim(); } catch (err) {
         return { committed: false, reason: err instanceof Error ? err.message : String(err) };
       }
       b.queue.finalizeCommit(item.id, "");
@@ -1077,16 +1092,19 @@ class BrainService {
 
     let reserved = false;
     let published = false;
-    const onBeforeCommit = () => {
-      // Re-verify active writable state, consent, generation, cancellation, and anchors INSIDE the wiki write lock.
+    const onBeforeCommit = (/** @type {{pageId: string, expected: string, nextRevision: string}} */ info) => {
+      // Re-verify active writable state, consent, generation, cancellation, anchors, and active claim ownership INSIDE the wiki write lock.
       assertActive();
       assertAnchors();
-      const res = b.queue.reserveCommit(item.id, edit.id || "new", edit.revision || "");
+      assertClaim();
+      const res = b.queue.reserveCommit(item.id, info?.pageId || edit.id || "new", info?.expected || edit.revision || "", info?.nextRevision || "");
       if (!res.reserved) throw new Error(res.reason || "Commit already reserved.");
       reserved = true;
     };
-    const onAfterPublish = () => {
+    const onAfterPublish = (/** @type {{page: Record<string, any>}} */ info) => {
       published = true;
+      // Record published = 1 immediately so peer windows distinguish published vs in-flight reservations.
+      try { b.queue.markPublished(item.id, info?.page?.revision || ""); } catch { /* on-disk file check reconciles if busy */ }
     };
     const onCommitError = () => {
       // NEVER release review_commit after the wiki revision has already been published on disk.

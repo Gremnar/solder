@@ -690,4 +690,169 @@ test("Recheck blockers: mid-batch embed revocation, recall revocation, budget fa
   list.add(made.path);
   const id2 = list.identity(made.path)?.id;
   assert.equal(id2, id1, "removing and re-adding the same project folder preserves its original logical UUID");
+
+  // 8. Pre-Brain projects.json entry (no id field) keeps its exact effective identity() ID across remove + re-add
+  const prePath = path.join(f1.dir, "pre-brain-proj");
+  fs.mkdirSync(prePath, { recursive: true });
+  const preFile = path.join(f1.storage, "projects-prebrain.json");
+  fs.writeFileSync(preFile, JSON.stringify({ projects: [{ path: prePath, added: 1000 }] }), "utf8");
+  const preList = new ProjectList(preFile);
+  const preEffectiveId = preList.identity(prePath)?.id;
+  assert.ok(preEffectiveId);
+  preList.remove(prePath);
+  preList.add(prePath);
+  assert.equal(preList.identity(prePath)?.id, preEffectiveId, "pre-Brain project preserves exact effective ID on remove/re-add");
+});
+
+test("Final cross-window P1 & P2 guards: unpublished reservation, slow manual batch renewal, identical-field 502 rollover, DocsIndex EIO fail-closed", async (t) => {
+  // 1. Peer window polling runIdleReview() while Window A holds an active unpublished review_commit MUST NOT mark it done;
+  //    if Window A fails before publish (EIO) and releases, the review stays pending and retryable.
+  const f1 = makeServiceFixture(t);
+  f1.chat.messages.push({ role: "user", content: "Important architecture note for window A." });
+  const q1 = f1.service.brain().queue;
+  const queued = q1.queueFifthTurn({ chatId: f1.chat.id, completedUserTurns: 5, messages: f1.chat.messages });
+  const winBPanel = { ...f1.panel, replyFor: async () => { throw new Error("winB should not dispatch claimed item"); } };
+  const winB = new BrainService(f1.api, winBPanel);
+
+  let peerRanMidPublish = false;
+  const origLink = fs.linkSync;
+  f1.panel.replyFor = async () => ({
+    content: JSON.stringify({ changes: [{ action: "save", title: "Mid Publish Guard", body: "Body text.", scope: "chat" }] }),
+    calls: [],
+  });
+  /** @type {any} */ (fs).linkSync = function (...args) {
+    // Window A has reserved review_commit (published=0) and is mid-publish; peer window polls now.
+    peerRanMidPublish = true;
+    const peerPending = winB.brain().queue.list({ status: "pending" });
+    assert.equal(peerPending.some((r) => r.id === queued.id), true, "unpublished reservation stays pending to peer window");
+    assert.equal(winB.brain().queue.claimNextAuto("peer-win-b"), null, "peer cannot steal actively claimed unpublished item");
+    // Simulate disk failure before publish completes
+    const err = new Error("Simulated EIO mid-publish");
+    /** @type {any} */ (err).code = "EIO";
+    throw err;
+  };
+  try {
+    const ok = await f1.service.runIdleReview();
+    assert.equal(ok, false);
+    assert.equal(peerRanMidPublish, true);
+  } finally {
+    /** @type {any} */ (fs).linkSync = origLink;
+  }
+  const afterFail = q1.list({ status: "pending" });
+  assert.equal(afterFail.some((r) => r.id === queued.id), true, "pre-publish EIO releases reservation so review stays pending & retryable");
+
+  // 2. Slow manual batch renews per-item claim past 5-minute TTL so peer cannot duplicate-dispatch remaining items
+  const f2 = makeServiceFixture(t);
+  const q2 = f2.service.brain().queue;
+  const ids2 = [];
+  for (let i = 0; i < 3; i++) {
+    f2.chat.messages.push({ role: "user", content: `Slow manual batch turn ${i}` });
+    const res = q2.queueManual({ chatId: f2.chat.id, reason: `Batch item ${i}`, scope: "chat", messages: f2.chat.messages });
+    ids2.push(res.id);
+  }
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  let dispatches2 = 0;
+  let peerDispatches2 = 0;
+  const peerB2 = new BrainService(f2.api, {
+    ...f2.panel,
+    replyFor: async () => { peerDispatches2++; return { content: '{"changes": []}', calls: [] }; },
+  });
+  f2.panel.replyFor = async () => {
+    dispatches2++;
+    // Advance clock 3 minutes per item (total 9 minutes > 5-minute TTL across the batch)
+    fakeNow += 3 * 60 * 1000;
+    // Peer checks mid-item while current item's renewed 5-minute lease is still active
+    const curId = ids2[dispatches2 - 1];
+    assert.equal(peerB2.brain().queue.renewClaim(curId, "peer-window-b"), false, "peer cannot steal renewed per-item lease");
+    return { content: '{"changes": []}', calls: [] };
+  };
+  try {
+    const manualRes = await f2.service.startManualMaintenance();
+    assert.equal(manualRes.processed, 3);
+    assert.equal(dispatches2, 3, "every item dispatched exactly once despite >5 min total batch duration");
+    assert.equal(peerDispatches2, 0);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // 3. Assist 502 cold carry-over returning IDENTICAL session fields still re-delivers topic A;
+  //    reordered JSON keys ({a,b} vs {b,a}) on an unchanged session do NOT cause redundant re-delivery.
+  const f3 = makeServiceFixture(t);
+  const b3 = f3.service.brain();
+  b3.wiki.save({ title: "Orion Subsystem", body: "Fact ORION_ALPHA_901 lives in orion.", scope: "global" });
+  b3.wiki.save({ title: "Vega Pipeline", body: "Fact VEGA_BETA_902 lives in vega.", scope: "global" });
+  const chat3 = { ...Engine.newChat(), model: "model-assist", titleSource: "user" };
+  const sent3 = /** @type {string[]} */ ([]);
+  let call3 = 0;
+  const eng3 = new Engine({
+    host: {
+      brain: f3.service.engineAdapter(),
+      systemPrompt: async () => "sys",
+      assistContext: async () => ({ workspace: "C:\\work", readOnly: false }),
+      needsApproval: () => null,
+      runTool: async () => ({ output: "", summary: "" }),
+      save: async () => {},
+    },
+    settings: () => f3.panel.settings(),
+    client: {
+      reply: async (/** @type {any} */ req) => {
+        req.beforeSend?.();
+        sent3.push(req.messages[0].content);
+        call3++;
+        if (call3 === 1) return { content: "OK.", calls: [], finishReason: "stop", session: { fields: { b: "2", a: "1" } } };
+        if (call3 === 2) return { content: "OK.", calls: [], finishReason: "stop", session: { fields: { a: "1", b: "2" } } };
+        if (call3 === 3) {
+          const e = /** @type {any} */ (new Error("502"));
+          e.status = 502;
+          throw e;
+        }
+        // New session after 502 returns IDENTICAL session fields { a: "1", b: "2" }!
+        return { content: "OK.", calls: [], finishReason: "stop", session: { fields: { a: "1", b: "2" } } };
+      },
+    },
+    onEvent: () => {},
+  });
+  await eng3.ask(chat3, "Tell me about ORION_ALPHA_901"); // call 1: fresh, gets {b:2,a:1}, holds A
+  await eng3.ask(chat3, "Repeat ORION_ALPHA_901");         // call 2: stateful with reordered {a:1,b:2} -> A suppressed!
+  await eng3.ask(chat3, "Tell me about VEGA_BETA_902");    // call 3: 502 -> call 4 cold carry returns identical {a:1,b:2}, holds ONLY B
+  await eng3.ask(chat3, "Again ORION_ALPHA_901");          // call 5: stateful {a:1,b:2} -> MUST re-deliver A!
+  assert.ok(sent3[0].includes("<brain_evidence>") && sent3[0].includes("Fact ORION_ALPHA_901"), "turn 1 delivers A");
+  assert.ok(!sent3[1].includes("<brain_evidence>"), "reordered JSON keys do not re-deliver already-held A");
+  assert.ok(sent3[3].includes("<brain_evidence>") && sent3[3].includes("Fact VEGA_BETA_902"), "502 cold carry delivers B");
+  assert.ok(sent3[4].includes("<brain_evidence>") && sent3[4].includes("Fact ORION_ALPHA_901"), "after 502 rollover with identical session fields, A is re-delivered");
+
+  // 4. DocsIndex fails closed on EIO checking wiki/.alloy-wiki (skips wiki/, facts/, sessions/, aboutme.md)
+  const docRoot = path.join(f1.dir, "docs-eio");
+  fs.mkdirSync(path.join(docRoot, "wiki"), { recursive: true });
+  fs.mkdirSync(path.join(docRoot, "facts"), { recursive: true });
+  fs.mkdirSync(path.join(docRoot, "sessions"), { recursive: true });
+  fs.writeFileSync(path.join(docRoot, "wiki", "secret.md"), "EIO_SECRET_WIKI\n", "utf8");
+  fs.writeFileSync(path.join(docRoot, "facts", "fact.md"), "EIO_SECRET_FACT\n", "utf8");
+  fs.writeFileSync(path.join(docRoot, "sessions", "sess.md"), "EIO_SECRET_SESSION\n", "utf8");
+  fs.writeFileSync(path.join(docRoot, "aboutme.md"), "EIO_SECRET_ABOUTME\n", "utf8");
+  fs.writeFileSync(path.join(docRoot, "normal.md"), "EIO_VISIBLE_NORMAL\n", "utf8");
+  const idx = new DocsIndex(path.join(f1.storage, "docs-eio.sqlite"));
+  const origAccess = fs.promises.access;
+  /** @type {any} */ (fs.promises).access = async function (p, ...rest) {
+    if (String(p).toLowerCase().endsWith(path.join("wiki", ".alloy-wiki").toLowerCase())) {
+      const e = new Error("Simulated EIO");
+      /** @type {any} */ (e).code = "EIO";
+      throw e;
+    }
+    return origAccess.call(fs.promises, p, ...rest);
+  };
+  try {
+    await idx.refresh([docRoot]);
+    const hits = async (/** @type {string} */ q) => { const r = await idx.search(q); return (r?.hits || r || []).length; };
+    assert.equal(await hits("EIO_SECRET_WIKI"), 0);
+    assert.equal(await hits("EIO_SECRET_FACT"), 0);
+    assert.equal(await hits("EIO_SECRET_SESSION"), 0);
+    assert.equal(await hits("EIO_SECRET_ABOUTME"), 0);
+    assert.equal(await hits("EIO_VISIBLE_NORMAL"), 1);
+  } finally {
+    /** @type {any} */ (fs.promises).access = origAccess;
+    idx.close();
+  }
 });
