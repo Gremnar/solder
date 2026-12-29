@@ -395,7 +395,10 @@ class ProjectMemory {
         throw new KnowledgeError(CHANGED);
       selection?.check();
     };
-    current();
+    // The page just synced the chat and checked this binding. Keep its grant
+    // and row checks, without walking the share twice more before any await.
+    if (selection) selection.check();
+    else current();
     const state = !selection ? this.read(target) : this.ui.store.withDB(db => selection.ref
       ? rows.read(db, target.key, valid, undefined, selection.ref) : rows.settings(db, target.key, valid));
     const local = personal ? this.ui.store.withDB(db => rows.settings(db, scope.key, valid)) : state;
@@ -443,7 +446,8 @@ class ProjectMemory {
       : await win.showQuickPick(options, { title, placeHolder: "Search memories to inspect, " + (enabled ? "correct " : "") + "or forget (" + state.facts.length + ")", matchOnDetail: true });
     if (!row && selection) throw new KnowledgeError(CHANGED);
     if (!row) return;
-    current();
+    if (selection) selection.check();
+    else current();
     if (!("fact" in row) && row.action === "settings") return p.settingsScreen.open("memory");
     if (!("fact" in row) && row.action === "pause") {
       local.exclude = !local.exclude;
