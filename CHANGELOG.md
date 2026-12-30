@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0 (2026-12-30)
+
+- **Alloy-compatible Brain memory.** A versioned Markdown Brain replaces the old Project and Personal memory stores. Pages can apply to all chats (`global`), one project (`project`) or one chat (`chat`). Each edit adds an immutable revision. The wiki includes `wiki/.alloy-wiki`, `index.md` and `log.md`. Solder quarantines conflicting revisions and keeps SQLite caches in your local VS Code profile.
+- **Memory on mapped drives.** Memory no longer needs native Windows path lookups or checks across workspace folders. Keep the default local Brain or choose an existing Alloy or synced folder under **Settings → Memory → Brain folder**.
+- **Recall during a chat.** Turn on **Automatic memory** and confirm gateway access to let Solder send relevant excerpts on Tool and Assist turns. Local search combines SQLite FTS5 (`porter unicode61`) with exact matches for identifiers, IP addresses and ports. For optional meaning search, choose **Embed now**. Solder replays excerpts on their original turns to preserve prompt-cache prefixes. Expand the recall summary under a message to see what was used.
+- **Brain tools and maintenance.** Models can use `brain_page`, `recall_history` and `queue_brain_maintenance`. Read-Only mode, `/plan` and `/review` limit Brain tools to reads. The `# The PC` section identifies the local computer by hostname. Unbilled Assist can review changes in the background. When the model queues maintenance, you decide when to run the batch. A badge in the chat header shows pending work.
+- **Manage pages in Settings → Memory.** Edit Markdown inline or restore a revision from **Timeline**. A one-time banner lets you import personal memories or export old notes and memories without changing `knowledge.sqlite`. Automatic memory remains off by default and respects the existing `AutomaticMemory` Group Policy.
+
 ## 0.12.10 (2026-12-28)
 
 - **Tool progress.** When tools run together, you can see each one finish while the others are still running. If you expand a result during the batch, it updates to show the final output.
