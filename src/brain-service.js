@@ -584,7 +584,18 @@ class BrainService {
             embedQuery = undefined;
           }
         }
-        const res = await b.recall(text, ctx, { embedQuery });
+        let res;
+        try {
+          res = await b.recall(text, ctx, { embedQuery });
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          this._turnRows.delete(chat.id);
+          this._turnVersions.delete(chat.id);
+          const msg = err instanceof Error ? err.message : String(err);
+          this.panel.log?.write?.(`Brain recall skipped (storage unavailable): ${msg}`);
+          this.flash("Brain offline");
+          return null;
+        }
         // Re-verify generation, recall toggle, and abort AFTER awaiting so revoked/reset mid-flight recall is dropped.
         const after = this.active(chat, opts);
         if (signal?.aborted || this._generation !== startGen || !after.enabled || !after.recallEnabled) {

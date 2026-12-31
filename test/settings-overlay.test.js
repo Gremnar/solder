@@ -388,6 +388,26 @@ test("Unregistered Solder settings after an in-place update surface Reload Windo
   assert.equal(cfgValues.get("brainFolder"), "", "stale pickBrainFolder did not overwrite Reset to default");
   delete screen.hooks.validateBrainFolder;
 
+  // P2 #1 (recheck): Serialized config.update writes guarantee Reset still wins even if pickBrainFolder already entered config.update
+  const updEntered = Promise.withResolvers();
+  const updGate = Promise.withResolvers();
+  let firstUpdate = true;
+  updateGate = async () => {
+    if (firstUpdate) {
+      firstUpdate = false;
+      updEntered.resolve();
+      await updGate.promise;
+    }
+  };
+  api.window.showOpenDialog = async () => [{ fsPath: "Q:\\SlowUpdateBrain" }];
+  const inFlightPick = screen.handle({ action: "pickBrainFolder" });
+  await updEntered.promise;
+  const resetAfter = screen.handle({ action: "resetBrainFolder" });
+  updGate.resolve();
+  await Promise.all([inFlightPick, resetAfter]);
+  updateGate = null;
+  assert.equal(cfgValues.get("brainFolder"), "", "serialized Reset runs after in-flight pickBrainFolder and wins");
+
   // Done closes cleanly without trapping the user on an uncorrectable registration error.
   await screen.handle({ action: "close" });
   assert.equal(screen.view, null);

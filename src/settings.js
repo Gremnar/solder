@@ -48,6 +48,8 @@ class SettingsScreen {
     this._validationSeq = 0;
     /** Monotonic token invalidating late async Brain folder picker/validation results after a newer Reset/save. */
     this._brainFolderOp = 0;
+    /** Serializes `solder.brainFolder` config.update writes so out-of-order resolves cannot overwrite a newer Reset. */
+    this._brainFolderWrite = Promise.resolve();
     /** @type {AbortController | null} */
     this._checkController = null;
     /** Serializes field-save mutations so an immediate Done/close waits for pending validation. */
@@ -321,51 +323,63 @@ class SettingsScreen {
     const changed = () => { if (current()) this.changed(); };
     const action = String(message.action || "");
     const config = solderSettings();
-    const save = async (/** @type {string} */ name, /** @type {any} */ value, /** @type {string} */ field, /** @type {any} */ rawValue = value) => {
-      const memory = name === "automaticMemory";
-      const reloadNotice = memory
-        ? "Automatic memory isn’t registered yet after updating Solder. Click Reload Window — or close all VS Code windows and reopen VS Code (Developer: Reload Window), then try again."
-        : `Couldn't save solder.${name} because VS Code hasn't loaded Solder's updated settings yet. Click Reload Window — or close all VS Code windows and reopen VS Code (Developer: Reload Window), then try again.`;
-      const failReload = (/** @type {string} */ text) => {
+    const save = async (/** @type {string} */ name, /** @type {any} */ value, /** @type {string} */ field, /** @type {any} */ rawValue = value, brainFolderOp = 0) => {
+      const perform = async () => {
         if (!current()) return;
-        view.saved = "";
-        view.needsReload = true;
-        this.notice(text, "bad", tab);
-      };
-      if (memory) view.saved = "";
-      try {
-        if (memory && config.inspect(name)?.defaultValue === undefined) { failReload(reloadNotice); return; }
-        await config.update(name, value, vscode.ConfigurationTarget.Global);
-        if (memory && (solderSettings().inspect(name)?.globalValue !== value || automaticMemory() !== value)) {
-          failReload("Automatic memory didn’t change. Check organization policy or reload the window (Developer: Reload Window).");
+        if (name === "brainFolder" && brainFolderOp && brainFolderOp !== this._brainFolderOp) return;
+        const memory = name === "automaticMemory";
+        const reloadNotice = memory
+          ? "Automatic memory isn’t registered yet after updating Solder. Click Reload Window — or close all VS Code windows and reopen VS Code (Developer: Reload Window), then try again."
+          : `Couldn't save solder.${name} because VS Code hasn't loaded Solder's updated settings yet. Click Reload Window — or close all VS Code windows and reopen VS Code (Developer: Reload Window), then try again.`;
+        const failReload = (/** @type {string} */ text) => {
+          if (!current()) return;
+          view.saved = "";
+          view.needsReload = true;
+          this.notice(text, "bad", tab);
+        };
+        if (memory) view.saved = "";
+        try {
+          if (memory && config.inspect(name)?.defaultValue === undefined) { failReload(reloadNotice); return; }
+          await config.update(name, value, vscode.ConfigurationTarget.Global);
+          if (memory && (solderSettings().inspect(name)?.globalValue !== value || automaticMemory() !== value)) {
+            failReload("Automatic memory didn’t change. Check organization policy or reload the window (Developer: Reload Window).");
+            return;
+          }
+        } catch (error) {
+          if (UNREGISTERED_SETTING_RE.test(messageOf(error))) { failReload(reloadNotice); return; }
+          fail(field, rawValue, `Couldn't save that setting: ${messageOf(error)}`);
           return;
         }
-      } catch (error) {
-        if (UNREGISTERED_SETTING_RE.test(messageOf(error))) { failReload(reloadNotice); return; }
-        fail(field, rawValue, `Couldn't save that setting: ${messageOf(error)}`);
-        return;
-      }
-      if (!current()) return;
-      const reuse = {
-        ...(name === "instructionFiles" ? {} : { instructionsHere: view.instructionsHere }),
-        ...(name === "skillsFolders" || name === "skillsOff" ? {} : { skills: view.skills }),
+        if (!current()) return;
+        if (name === "brainFolder" && brainFolderOp && brainFolderOp !== this._brainFolderOp) return;
+        const reuse = {
+          ...(name === "instructionFiles" ? {} : { instructionsHere: view.instructionsHere }),
+          ...(name === "skillsFolders" || name === "skillsOff" ? {} : { skills: view.skills }),
+        };
+        const nextValues = await this.values({ ...reuse, skipWorkspace: this._activeTab === "memory" });
+        if (!current()) return;
+        if (name === "brainFolder" && brainFolderOp && brainFolderOp !== this._brainFolderOp) return;
+        delete view.rejected[field];
+        const folderNotice = name === "brainFolder"
+          ? (value
+            ? `Brain folder saved: ${value}. Loading pages… Existing files in your previous folder were not moved or deleted.`
+            : `Brain folder reset to default (${nextValues.brainFolderDefault}). Existing files in your previous folder were not moved or deleted.`)
+          : "";
+        Object.assign(view, nextValues, {
+          saved: field,
+          notice: folderNotice,
+          noticeKind: folderNotice ? "ok" : "",
+          noticeTab: folderNotice ? "memory" : "",
+          needsReload: false,
+        });
+        changed();
       };
-      const nextValues = await this.values({ ...reuse, skipWorkspace: this._activeTab === "memory" });
-      if (!current()) return;
-      delete view.rejected[field];
-      const folderNotice = name === "brainFolder"
-        ? (value
-          ? `Brain folder saved: ${value}. Loading pages… Existing files in your previous folder were not moved or deleted.`
-          : `Brain folder reset to default (${nextValues.brainFolderDefault}). Existing files in your previous folder were not moved or deleted.`)
-        : "";
-      Object.assign(view, nextValues, {
-        saved: field,
-        notice: folderNotice,
-        noticeKind: folderNotice ? "ok" : "",
-        noticeTab: folderNotice ? "memory" : "",
-        needsReload: false,
-      });
-      changed();
+      if (name === "brainFolder") {
+        const queued = this._brainFolderWrite.then(perform, perform);
+        this._brainFolderWrite = queued.catch(() => {});
+        return queued;
+      }
+      return perform();
     };
     switch (action) {
       case "tab": {
@@ -507,7 +521,7 @@ class SettingsScreen {
             return;
           }
           if (!current() || op !== this._brainFolderOp) return;
-          await save("brainFolder", chosen, field, value);
+          await save("brainFolder", chosen, field, value, op);
         } else if (field === "notifyWhenAway" && ["on", "off"].includes(value)) {
           await save("notifyWhenAway", value === "on", field, value);
         } else if (field === "autoPreview" && ["on", "off"].includes(value)) {
@@ -701,12 +715,12 @@ class SettingsScreen {
           return;
         }
         if (!current() || op !== this._brainFolderOp) return;
-        await save("brainFolder", chosen, "brainFolder");
+        await save("brainFolder", chosen, "brainFolder", chosen, op);
         return;
       }
       case "resetBrainFolder": {
-        ++this._brainFolderOp;
-        await save("brainFolder", "", "brainFolder");
+        const op = ++this._brainFolderOp;
+        await save("brainFolder", "", "brainFolder", "", op);
         return;
       }
       case "pickScratchFolder": {

@@ -536,11 +536,70 @@ test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds
     return origReadSync.call(fs, p, ...rest);
   };
   const p3 = wBusy.save({ title: "Gamma Page", body: "Content CCC", scope: "global" });
+  assert.ok(p3.id);
+  assert.ok(wBusy.catalogError, "catalogError recorded on first save under EBUSY");
+  assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md was not truncated on 1st save");
+
+  // Second unrelated save while EBUSY is STILL active (now catalogError is already set -> enters full-rebuild _scanAll() path!)
+  const beforeLog = fs.readFileSync(path.join(brainDir, "wiki", "log.md"), "utf8");
+  const p4 = wBusy.save({ title: "Delta Page", body: "Content DDD", scope: "global" });
   syncBusyActive = false;
   fs.readFileSync = origReadSync;
-  assert.ok(p3.id);
-  assert.ok(wBusy.catalogError, "catalogError recorded when transient read error skipped index rewrite");
-  assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md was not truncated");
+  assert.ok(p4.id);
+  assert.ok(wBusy.catalogError, "catalogError stays set on second save under ongoing EBUSY");
+  assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md preserved across 2nd save under EBUSY");
+  assert.equal(fs.readFileSync(path.join(brainDir, "wiki", "log.md"), "utf8"), beforeLog, "log.md preserved across 2nd save under EBUSY");
+
+  // Recover catalogs cleanly, then inject EIO on wikiDir lstatSync during incremental catalog update -> index.md must NOT be emptied!
+  wBusy.rebuild();
+  assert.equal(wBusy.catalogError, "");
+  const indexBeforeEio = fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8");
+  assert.ok(indexBeforeEio.includes("Alpha Page") && indexBeforeEio.includes("Delta Page"));
+  const origLstatSync = fs.lstatSync;
+  t.after(() => { fs.lstatSync = origLstatSync; });
+  let wikiEio = false;
+  /** @type {any} */ (fs).lstatSync = function (p, ...rest) {
+    if (wikiEio && path.resolve(String(p)) === path.resolve(path.join(brainDir, "wiki"))) {
+      const err = /** @type {any} */ (new Error("EIO wiki dir"));
+      err.code = "EIO";
+      throw err;
+    }
+    return origLstatSync.call(fs, p, ...rest);
+  };
+  wikiEio = true;
+  assert.throws(() => wBusy._updateCatalogs([], false), /temporarily unreadable/i);
+  wikiEio = false;
+  fs.lstatSync = origLstatSync;
+  assert.equal(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8"), indexBeforeEio, "wiki dir EIO never empties index.md");
+
+  // P2 #3: headsForIds batches cache writes to 1 _persistHeadCache call and retains cached row on transient EBUSY
+  let persistCalls = 0;
+  const origPersist = rBusy._persistHeadCache.bind(rBusy);
+  rBusy._persistHeadCache = (...args) => { persistCalls++; return origPersist(...args); };
+  const p2File = path.join(brainDir, "wiki", p2.id, `${p2.revision}.md`);
+  // Make two heads have stale cached bodies so both need persisting in one headsForIds call
+  await rBusy.pagesAsync({ allScopes: true });
+  rBusy._headCache.get("wiki:" + p2.id).page.body = "Stale B";
+  rBusy._headCache.get("wiki:" + p3.id).page.body = "Stale C";
+  persistCalls = 0;
+  rBusy.headsForIds([p2.id, p3.id], { allScopes: true });
+  assert.equal(persistCalls, 1, "headsForIds persists multiple refreshed IDs in one batched call");
+
+  // Transient EBUSY on p2 during headsForIds must NOT delete p2's cached row!
+  let busyHeadOnce = true;
+  /** @type {any} */ (fs).readFileSync = function (p, ...rest) {
+    if (busyHeadOnce && path.resolve(String(p)) === path.resolve(p2File)) {
+      busyHeadOnce = false;
+      const err = /** @type {any} */ (new Error("EBUSY head"));
+      err.code = "EBUSY";
+      throw err;
+    }
+    return origReadSync.call(fs, p, ...rest);
+  };
+  rBusy.headsForIds([p2.id], { allScopes: true });
+  fs.readFileSync = origReadSync;
+  assert.ok(rBusy._headCache.has("wiki:" + p2.id), "transient EBUSY in headsForIds retains existing cached row");
+  rBusy._persistHeadCache = origPersist;
 
   // 2. P1 #2: Equal-size + restored-mtime edit AAA -> ZZZ caught by headsForIds and updates cache; malformed cache row rejected
   const origBytes = fs.readFileSync(p1File, "utf8");
@@ -598,12 +657,28 @@ test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds
     const t0 = Date.now();
     const fastPages = await new BrainWiki(brainDir, { writable: false, localStorage: localDir }).pagesAsync({ allScopes: true });
     const elapsed = Date.now() - t0;
-    assert.equal(fastPages.length, 3);
+    assert.equal(fastPages.length, 4);
     assert.ok(elapsed < 500, `busy cache skipped fast (${elapsed} ms < 500 ms)`);
   } finally {
     lockDb.exec("ROLLBACK");
     lockDb.close();
   }
+
+  // P2 #2: headsForIds refreshes equal-size/same-mtime unimported legacy note in brain-cache.sqlite
+  fs.mkdirSync(path.join(brainDir, "facts"), { recursive: true });
+  const unimpFile = path.join(brainDir, "facts", "unimported.md");
+  fs.writeFileSync(unimpFile, "# Unimported\nLegacy AAA\n", "utf8");
+  const unimpReader = new BrainWiki(brainDir, { writable: false, localStorage: localDir });
+  const seededUnimp = (await unimpReader.pagesAsync({ allScopes: true })).find((p) => p.title === "Unimported");
+  assert.equal(seededUnimp?.body, "# Unimported\nLegacy AAA");
+  const uStat = fs.statSync(unimpFile);
+  fs.writeFileSync(unimpFile, "# Unimported\nLegacy ZZZ\n", "utf8");
+  fs.utimesSync(unimpFile, uStat.atime, uStat.mtime);
+  const refreshedUnimp = unimpReader.headsForIds([seededUnimp.id], { allScopes: true });
+  assert.equal(refreshedUnimp.get(seededUnimp.id)?.body, "# Unimported\nLegacy ZZZ");
+  const afterRestartUnimp = (await new BrainWiki(brainDir, { writable: false, localStorage: localDir }).pagesAsync({ allScopes: true }))
+    .find((p) => p.id === seededUnimp.id);
+  assert.equal(afterRestartUnimp?.body, "# Unimported\nLegacy ZZZ", "unimported legacy cache row refreshed across restart");
 
   // 6. P2 #3: Warm legacy import caches rev-1 digest (0 rev-1 re-reads) while still detecting legacy drift
   fs.mkdirSync(path.join(legacyDir, "facts"), { recursive: true });

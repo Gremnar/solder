@@ -151,6 +151,13 @@ function lstatOrNull(p) {
   try { return fs.lstatSync(p); } catch { return null; }
 }
 
+/** Sync lstat distinguishing missing (`ENOENT`) from transient/OS transport errors (`EIO`, `EBUSY`, `EACCES`, etc.).
+ * @param {string} p @returns {{stat: fs.Stats | null, transient: boolean}} */
+function lstatSyncStatus(p) {
+  try { return { stat: fs.lstatSync(p), transient: false }; }
+  catch (err) { return { stat: null, transient: /** @type {any} */ (err)?.code !== "ENOENT" }; }
+}
+
 /** @param {string} p */
 function isRegularFile(p) {
   const st = lstatOrNull(p);
@@ -1155,26 +1162,46 @@ class BrainWiki {
   }
 
   /**
+   * Parse and validate a single revision file on disk (sync), distinguishing transient OS/transport errors.
+   * @param {string} filePath @param {string} folderId @param {boolean} [recordIssues]
+   * @returns {{page: Record<string, any> | null, issue: string, transient: boolean}}
+   */
+  _readFileDetailed(filePath, folderId, recordIssues = true) {
+    let st;
+    try {
+      st = fs.lstatSync(filePath);
+    } catch (err) {
+      const transient = /** @type {any} */ (err)?.code !== "ENOENT";
+      const issue = "Unreadable or oversized revision file.";
+      if (recordIssues) this.issues.set(filePath, issue);
+      return { page: null, issue, transient };
+    }
+    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_REVISION) {
+      const issue = "Unreadable or oversized revision file.";
+      if (recordIssues) this.issues.set(filePath, issue);
+      return { page: null, issue, transient: false };
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(filePath);
+    } catch (err) {
+      const transient = /** @type {any} */ (err)?.code !== "ENOENT";
+      const issue = "Unreadable or invalid UTF-8 revision file.";
+      if (recordIssues) this.issues.set(filePath, issue);
+      return { page: null, issue, transient };
+    }
+    const parsed = this._parseRevisionBuffer(buf, filePath, folderId);
+    if (recordIssues && parsed.issue) this.issues.set(filePath, parsed.issue);
+    return { ...parsed, transient: false };
+  }
+
+  /**
    * Parse and validate a single revision file on disk (sync).
    * @param {string} filePath @param {string} folderId @param {boolean} [recordIssues]
    * @returns {Record<string, any> | null}
    */
   _readFile(filePath, folderId, recordIssues = true) {
-    const st = lstatOrNull(filePath);
-    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_REVISION) {
-      if (recordIssues) this.issues.set(filePath, "Unreadable or oversized revision file.");
-      return null;
-    }
-    let buf;
-    try {
-      buf = fs.readFileSync(filePath);
-    } catch {
-      if (recordIssues) this.issues.set(filePath, "Unreadable or invalid UTF-8 revision file.");
-      return null;
-    }
-    const { page, issue } = this._parseRevisionBuffer(buf, filePath, folderId);
-    if (recordIssues && issue) this.issues.set(filePath, issue);
-    return page;
+    return this._readFileDetailed(filePath, folderId, recordIssues).page;
   }
 
   /**
@@ -1221,23 +1248,29 @@ class BrainWiki {
   _scanFolder(folderPath, folderId) {
     /** @type {{name: string, full: string, seq: number, stat: fs.BigIntStats}[]} */
     const candidates = [];
+    let transientErrors = 0;
     let entries;
     try {
       entries = fs.readdirSync(folderPath, { withFileTypes: true });
-    } catch {
-      return { current: null, revisions: [], highest: 0, recovery: "", scopeConflict: false };
+    } catch (err) {
+      if (/** @type {any} */ (err)?.code !== "ENOENT") transientErrors++;
+      return { current: null, revisions: [], highest: 0, recovery: "", scopeConflict: false, transientErrors };
     }
     for (const entry of entries) {
       const name = entry.name;
       if (name.length < 11 || !/^[0-9]{8}/.test(name) || !name.toLowerCase().endsWith(".md")) continue;
       const full = path.join(folderPath, name);
       let stat;
-      try { stat = fs.lstatSync(full, { bigint: true }); } catch { continue; }
+      try { stat = fs.lstatSync(full, { bigint: true }); }
+      catch (err) {
+        if (/** @type {any} */ (err)?.code !== "ENOENT") transientErrors++;
+        continue;
+      }
       if (stat.isSymbolicLink() || !stat.isFile()) continue;
       candidates.push({ name, full, seq: Number(name.slice(0, 8)), stat });
     }
     if (!candidates.length) {
-      return { current: null, revisions: [], highest: 0, recovery: "", scopeConflict: false };
+      return { current: null, revisions: [], highest: 0, recovery: "", scopeConflict: false, transientErrors };
     }
     let highest = 0;
     for (const c of candidates) if (c.seq > highest) highest = c.seq;
@@ -1252,7 +1285,9 @@ class BrainWiki {
 
     candidates.sort((a, b) => (a.seq - b.seq) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const c of candidates) {
-      const parsed = this._readFile(c.full, folderId, true);
+      const res = this._readFileDetailed(c.full, folderId, true);
+      if (res.transient) transientErrors++;
+      const parsed = res.page;
       if (!parsed) continue;
       scopesSeen.add(`${parsed.scope}\0${parsed.owner}`);
       revisions.push(parsed);
@@ -1284,6 +1319,7 @@ class BrainWiki {
       highest,
       recovery,
       scopeConflict: scopesSeen.size > 1,
+      transientErrors,
     };
   }
 
@@ -1399,24 +1435,37 @@ class BrainWiki {
     };
   }
 
-  /** Read a single legacy `facts/*.md` or `sessions/*.md` file (read-only, sync).
-   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {boolean} [recordIssues] */
-  _readLegacyFile(sub, filename, full, recordIssues = true) {
+  /** Read a single legacy `facts/*.md` or `sessions/*.md` file (read-only, sync), distinguishing transient OS errors.
+   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {boolean} [recordIssues]
+   * @returns {{page: Record<string, any> | null, stat: fs.BigIntStats | null, transient: boolean}} */
+  _readLegacyFileDetailed(sub, filename, full, recordIssues = true) {
     let st;
-    try { st = fs.lstatSync(full, { bigint: true }); } catch { return null; }
-    if (st.isSymbolicLink() || !st.isFile()) return null;
+    try { st = fs.lstatSync(full, { bigint: true }); }
+    catch (err) {
+      const transient = /** @type {any} */ (err)?.code !== "ENOENT";
+      if (transient && recordIssues) this.issues.set(full, "Unreadable legacy Markdown file.");
+      return { page: null, stat: null, transient };
+    }
+    if (st.isSymbolicLink() || !st.isFile()) return { page: null, stat: st, transient: false };
     if (Number(st.size) > MAX_LEGACY_BYTES) {
       if (recordIssues) this.issues.set(full, `Legacy Markdown file exceeds ${MAX_LEGACY_BYTES} bytes.`);
-      return null;
+      return { page: null, stat: st, transient: false };
     }
     let raw;
     try {
       raw = fs.readFileSync(full, "utf8");
-    } catch {
+    } catch (err) {
+      const transient = /** @type {any} */ (err)?.code !== "ENOENT";
       if (recordIssues) this.issues.set(full, "Unreadable legacy Markdown file.");
-      return null;
+      return { page: null, stat: st, transient };
     }
-    return this._parseLegacyText(sub, filename, full, raw, st.mtimeNs);
+    return { page: this._parseLegacyText(sub, filename, full, raw, st.mtimeNs), stat: st, transient: false };
+  }
+
+  /** Read a single legacy `facts/*.md` or `sessions/*.md` file (read-only, sync).
+   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {boolean} [recordIssues] */
+  _readLegacyFile(sub, filename, full, recordIssues = true) {
+    return this._readLegacyFileDetailed(sub, filename, full, recordIssues).page;
   }
 
   /** Read a single legacy `facts/*.md` or `sessions/*.md` file (async, with head cache; never caches failures).
@@ -1568,6 +1617,11 @@ class BrainWiki {
 
     /** @type {Set<string>} */
     const maybeLegacy = new Set();
+    const dirty = new Map();
+    /** @type {string[]} */
+    const removed = [];
+    this._ensureCacheLoaded();
+
     for (const id of list) {
       const folderPath = path.join(this.wikiDir, id);
       if (!isRegularDir(folderPath)) {
@@ -1597,11 +1651,11 @@ class BrainWiki {
       const headName = highestNames[0];
       const headFull = path.join(folderPath, headName);
       // Final request revalidation ALWAYS reads actual head bytes from disk (never trusts cached size/mtime alone).
-      this._ensureCacheLoaded();
       let headStat;
       try { headStat = fs.lstatSync(headFull, { bigint: true }); } catch { continue; }
       if (headStat.isSymbolicLink() || !headStat.isFile()) continue;
-      const head = this._readFile(headFull, id, false);
+      const res = this._readFileDetailed(headFull, id, false);
+      const head = res.page;
       const cacheKey = "wiki:" + id;
       const cached = this._headCache.get(cacheKey);
       if (head) {
@@ -1612,11 +1666,12 @@ class BrainWiki {
         if (changed) {
           const entry = { name: headName, size, mtimeNs, page: head, issue: "" };
           this._headCache.set(cacheKey, entry);
-          this._persistHeadCache(new Map([[cacheKey, entry]]), []);
+          dirty.set(cacheKey, entry);
         }
-      } else if (cached) {
+      } else if (!res.transient && cached) {
+        // Only evict cached row on genuine missing/damaged file; never evict on transient EBUSY/EIO.
         this._headCache.delete(cacheKey);
-        this._persistHeadCache(new Map(), [cacheKey]);
+        removed.push(cacheKey);
       }
       if (!head || head.is_conflict || head.action === "Archived") continue;
       if (!opts.allScopes && !visible(head, opts.chatId, opts.projectId)) continue;
@@ -1636,7 +1691,25 @@ class BrainWiki {
           const id = legacyId(sub, name);
           if (!maybeLegacy.has(id)) continue;
           maybeLegacy.delete(id);
-          const leg = this._readLegacyFile(sub, name, path.join(dir, name), false);
+          const full = path.join(dir, name);
+          const res = this._readLegacyFileDetailed(sub, name, full, false);
+          const leg = res.page;
+          const legacyKey = `legacy:${sub}/${name}`;
+          const cached = this._headCache.get(legacyKey);
+          if (leg && res.stat) {
+            const size = Number(res.stat.size);
+            const mtimeNs = res.stat.mtimeNs.toString();
+            const changed = !cached || cached.name !== name || cached.size !== size || cached.mtimeNs !== mtimeNs
+              || JSON.stringify(cached.page) !== JSON.stringify(leg);
+            if (changed) {
+              const entry = { name, size, mtimeNs, page: leg, issue: "" };
+              this._headCache.set(legacyKey, entry);
+              dirty.set(legacyKey, entry);
+            }
+          } else if (!res.transient && cached) {
+            this._headCache.delete(legacyKey);
+            removed.push(legacyKey);
+          }
           if (!leg) continue;
           if (!opts.allScopes && !visible(leg, opts.chatId, opts.projectId)) continue;
           out.set(id, leg);
@@ -1644,21 +1717,59 @@ class BrainWiki {
         }
       }
     }
+    this._persistHeadCache(dirty, removed);
     return out;
   }
 
   /** Scan all managed wiki folders + legacy notes and detect post-import legacy drift. */
   _scanAll() {
     this.issues.clear();
-    const legacy = this._legacy();
+    let transientErrors = 0;
+    const rootSt = lstatSyncStatus(this.root);
+    if (rootSt.transient) transientErrors++;
+
+    /** @type {Map<string, Record<string, any>>} */
+    const legacy = new Map();
+    for (const sub of /** @type {("facts" | "sessions")[]} */ (["facts", "sessions"])) {
+      const dir = path.join(this.root, sub);
+      const subSt = lstatSyncStatus(dir);
+      if (subSt.transient) { transientErrors++; continue; }
+      if (!subSt.stat || subSt.stat.isSymbolicLink() || !subSt.stat.isDirectory()) continue;
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+      catch (err) {
+        if (/** @type {any} */ (err)?.code !== "ENOENT") transientErrors++;
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.name.toLowerCase().endsWith(".md")) continue;
+        const res = this._readLegacyFileDetailed(sub, entry.name, path.join(dir, entry.name), true);
+        if (res.transient) transientErrors++;
+        if (res.page) legacy.set(res.page.id, res.page);
+      }
+    }
+
     /** @type {Map<string, ReturnType<BrainWiki["_scanFolder"]>>} */
     const managed = new Map();
-    if (this._managed(false) && isRegularDir(this.wikiDir)) {
-      for (const entry of fs.readdirSync(this.wikiDir, { withFileTypes: true })) {
+    const markerSt = lstatSyncStatus(this.markerPath);
+    if (markerSt.transient) transientErrors++;
+    const wikiSt = lstatSyncStatus(this.wikiDir);
+    if (wikiSt.transient) transientErrors++;
+    if (this._managed(false) && wikiSt.stat && !wikiSt.stat.isSymbolicLink() && wikiSt.stat.isDirectory()) {
+      let entries;
+      try { entries = fs.readdirSync(this.wikiDir, { withFileTypes: true }); }
+      catch (err) {
+        if (/** @type {any} */ (err)?.code !== "ENOENT") transientErrors++;
+        entries = [];
+      }
+      for (const entry of entries) {
         if (!ID_RE.test(entry.name)) continue;
         const folderPath = path.join(this.wikiDir, entry.name);
-        if (!isRegularDir(folderPath)) continue;
+        const dirSt = lstatSyncStatus(folderPath);
+        if (dirSt.transient) { transientErrors++; continue; }
+        if (!dirSt.stat || dirSt.stat.isSymbolicLink() || !dirSt.stat.isDirectory()) continue;
         const scan = this._scanFolder(folderPath, entry.name);
+        if (scan.transientErrors) transientErrors += scan.transientErrors;
         managed.set(entry.name, scan);
         // Post-import drift check against untouched legacy Markdown
         const leg = legacy.get(entry.name);
@@ -1670,7 +1781,7 @@ class BrainWiki {
         }
       }
     }
-    return { managed, legacy };
+    return { managed, legacy, transientErrors };
   }
 
   /** Pick ONLY the highest 8-digit sequence `.md` file(s) from a page directory's Dirent list (never reads `1..N-1`).
@@ -1879,12 +1990,16 @@ class BrainWiki {
     /** @type {Set<string>} */
     const seenKeys = new Set();
     let transientErrors = 0;
+    const rootSt = lstatSyncStatus(this.root);
+    if (rootSt.transient) transientErrors++;
 
     /** @type {Map<string, Record<string, any>>} */
     const legacy = new Map();
     for (const sub of /** @type {("facts" | "sessions")[]} */ (["facts", "sessions"])) {
       const dir = path.join(this.root, sub);
-      if (!isRegularDir(dir)) continue;
+      const subSt = lstatSyncStatus(dir);
+      if (subSt.transient) { transientErrors++; continue; }
+      if (!subSt.stat || subSt.stat.isSymbolicLink() || !subSt.stat.isDirectory()) continue;
       let entries;
       try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
       catch (err) {
@@ -1903,8 +2018,12 @@ class BrainWiki {
     const active = [];
     /** @type {Set<string>} */
     const managedIds = new Set();
+    const markerSt = lstatSyncStatus(this.markerPath);
+    if (markerSt.transient) transientErrors++;
+    const wikiSt = lstatSyncStatus(this.wikiDir);
+    if (wikiSt.transient) transientErrors++;
     const alloyDetected = this._managed(false) !== null;
-    if (alloyDetected && isRegularDir(this.wikiDir)) {
+    if (alloyDetected && wikiSt.stat && !wikiSt.stat.isSymbolicLink() && wikiSt.stat.isDirectory()) {
       let entries;
       try { entries = fs.readdirSync(this.wikiDir, { withFileTypes: true }); }
       catch (err) {
@@ -2234,7 +2353,10 @@ class BrainWiki {
    * @param {{id?: string, chatId?: string, projectId?: string, allScopes?: boolean}} [opts]
    */
   history(opts = {}) {
-    const { managed, legacy } = this._scanAll();
+    const { managed, legacy, transientErrors } = this._scanAll();
+    if (transientErrors > 0) {
+      throw new Error("Skipped Brain catalog rebuild because one or more pages were temporarily unreadable.");
+    }
     /** @type {Record<string, any>[]} */
     const rows = [];
     const filterId = opts.id || "";
@@ -2641,7 +2763,10 @@ class BrainWiki {
       return;
     }
 
-    const { managed, legacy } = this._scanAll();
+    const { managed, legacy, transientErrors } = this._scanAll();
+    if (transientErrors > 0) {
+      throw new Error("Skipped Brain catalog rebuild because one or more pages were temporarily unreadable.");
+    }
     /** @type {Record<string, any>[]} */
     const active = [];
     for (const scan of managed.values()) {

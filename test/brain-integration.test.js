@@ -922,4 +922,61 @@ test("handleUI overview performs single async head-only scan (reusing pages for 
   await assert.rejects(() => validateBrainFolderOverlapAsync(path.join(junc, "nested"), fOff.storage), /local storage/i);
   await assert.doesNotReject(() => validateBrainFolderOverlapAsync("Q:\\SharedBrain", fOff.storage));
   await assert.doesNotReject(() => validateBrainFolderOverlapAsync("\\\\files.invalid\\share\\brain", fOff.storage));
+
+  // P1 #2 (recheck): Offline EIO on Brain root does NOT abort Tool or Assist Engine.ask, while Settings overview still surfaces error
+  const fEio = makeServiceFixture(t);
+  let toolCalls = 0;
+  let assistCalls = 0;
+  const eioLstat = fs.promises.lstat;
+  /** @type {any} */ (fs.promises).lstat = async function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(fEio.brainFolder)) {
+      const err = /** @type {any} */ (new Error("EIO offline Brain"));
+      err.code = "EIO";
+      throw err;
+    }
+    return eioLstat.call(fs.promises, p, ...rest);
+  };
+  try {
+    const adapterEio = fEio.service.engineAdapter();
+    const toolEng = new Engine({
+      client: { reply: async () => { toolCalls++; return { content: "Tool ok", calls: [] }; } },
+      host: {
+        systemPrompt: async () => "SYS",
+        needsApproval: () => null,
+        runTool: async () => ({ output: "", summary: "" }),
+        save: async () => {},
+        brain: adapterEio,
+      },
+      settings: () => ({ model: "model-a", compactAt: 100_000, maxRounds: 0, readOnly: false, automaticMemory: true }),
+      onEvent: () => {},
+    });
+    const toolChat = { ...Engine.newChat(), titleSource: "user" };
+    await toolEng.ask(toolChat, "Hello on Tool lane");
+    assert.equal(toolCalls, 1, "Tool chat completes normally when Brain storage has EIO");
+    assert.equal(toolChat.messages.at(-1)?.content, "Tool ok");
+
+    const assistEng = new Engine({
+      client: { reply: async () => { assistCalls++; return { content: "Assist ok", calls: [] }; } },
+      host: {
+        systemPrompt: async () => "SYS",
+        needsApproval: () => null,
+        runTool: async () => ({ output: "", summary: "" }),
+        save: async () => {},
+        brain: adapterEio,
+      },
+      settings: () => ({ model: "assist-a", assistModels: ["assist-a"], toolModels: "", compactAt: 100_000, assistMaxRounds: 10, readOnly: false, automaticMemory: true }),
+      onEvent: () => {},
+    });
+    const assistChat = { ...Engine.newChat(), titleSource: "user" };
+    await assistEng.ask(assistChat, "Hello on Assist lane");
+    assert.equal(assistCalls, 1, "Assist chat completes normally when Brain storage has EIO");
+    assert.equal(assistChat.messages.at(-1)?.content, "Assist ok");
+
+    // Settings -> Memory overview still surfaces the EIO error clearly
+    await fEio.service.handleUI({ reqId: 99, action: "overview", scope: "all", query: "" });
+    assert.equal(fEio.posted.at(-1)?.ok, false);
+    assert.match(String(fEio.posted.at(-1)?.error || ""), /unavailable.*EIO/i);
+  } finally {
+    fs.promises.lstat = eioLstat;
+  }
 });
