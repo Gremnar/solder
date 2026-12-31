@@ -2,7 +2,7 @@
   "name": "solder",
   "displayName": "Solder",
   "description": "A coding agent for your OpenAI-compatible endpoint. Run chats in parallel, steer work in progress, review and undo edits, and approve commands in VS Code.",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "publisher": "gremnar",
   "license": "MIT",
   "icon": "media/icon.png",

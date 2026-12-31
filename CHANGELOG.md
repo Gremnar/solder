@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.1 (2026-12-31)
+
+- **Responsive Brain loading on network shares.** Choosing a shared folder under **Settings → Memory → Brain folder** no longer freezes VS Code while Solder reads page history. The Memory overview now scans once, reading only the latest revisions asynchronously with a limit on simultaneous reads. Solder keeps the head cache (`brain-cache.sqlite`) in your local VS Code profile.
+- **Offline folders and read errors.** If the Brain folder is unavailable, **Settings → Memory** offers **Retry**. You can keep chatting in Tool and Assist. Solder skips caching failed reads and prevents temporary errors from cutting entries out of shared catalogs. Folder validation is read-only, and Solder supports more ways to publish changes on SMB shares.
+- **Memory controls and upgrades.** **Choose folder…** and **Reset to default** stay available for a custom folder while Memory loads or **Automatic memory** is off. Opening Memory with it off leaves the Brain folder untouched. Solder confirms that changing folders leaves existing files in place. Late responses no longer undo a reset or overwrite an open draft. If VS Code hasn’t registered a new setting after an update, Solder offers **Reload Window** or explains how to close and reopen VS Code.
+
 ## 0.13.0 (2026-12-30)
 
 - **Alloy-compatible Brain memory.** A versioned Markdown Brain replaces the old Project and Personal memory stores. Pages can apply to all chats (`global`), one project (`project`) or one chat (`chat`). Each edit adds an immutable revision. The wiki includes `wiki/.alloy-wiki`, `index.md` and `log.md`. Solder quarantines conflicting revisions and keeps SQLite caches in your local VS Code profile.
