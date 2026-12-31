@@ -11,6 +11,8 @@
  * approved test or project command instructions and corresponding definitions.
  */
 
+const { TOOL_DEF: ASK_TOOL_DEF } = require("./asks.js");
+
 const RULES = `You are Solder, a coding agent in the user's VS Code. Read and edit workspace code with the tools below; \
 you can't run commands, so say what to build, test or run and the user will.
 
@@ -196,6 +198,16 @@ function brainToolDefinitions(readOnly = false) {
   const { toolDefinitions: buildBrainTools } = require("./brain.js");
   return buildBrainTools({ readOnly });
 }
+
+/** Interactive mid-loop clarification cards (Tool-lane parent chats only, never Assist or subagents). */
+const ASK = {
+  tool: ASK_TOOL_DEF,
+  unavailable: "Question unavailable outside live interactive Tool chats.",
+  invalid: "Send 1-5 complete, valid questions together.",
+  pendingSibling: "Not run pending your answer.",
+  cancelled: "Question cancelled before your answer.",
+  interrupted: "Question interrupted — not answered before VS Code closed.",
+};
 
 /** Separate from TOOLS so Assist, workers and disabled chats never inherit an execution tool. */
 const TESTS = {
@@ -1076,4 +1088,4 @@ const PROBE = {
   canary: "WREN-12",
 };
 
-module.exports = { BRAIN_TOOL_NAMES, BRAIN_TOOLS_SPEC, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, RULES, DELEGATE_RULE, DELEGATE_RULE_READ_ONLY, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, COORDINATION, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };
+module.exports = { ASK, BRAIN_TOOL_NAMES, BRAIN_TOOLS_SPEC, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, RULES, DELEGATE_RULE, DELEGATE_RULE_READ_ONLY, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, COORDINATION, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText };

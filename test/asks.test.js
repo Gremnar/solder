@@ -1,0 +1,840 @@
+// @ts-check
+"use strict";
+/**
+ * Focused tests for Alloy-parity mid-loop clarification question cards (`ask_user`):
+ * - Pure validation & wire/history formatting (`src/asks.js`)
+ * - Engine sequential 1..5 batching, sibling blocking, rejection, duplicate-skip, read-only & /plan, Stop, Steer, wait deduction, compaction/trim
+ * - Store crash/reload recovery, search indexing, and Undo isolation
+ * - Panel cross-kind approval isolation, chatId guard, privacy-preserving waiting status, and transcript projection
+ * - Webview `#ask-dock` keyed DOM stability, drafts, Escape no-op, Ctrl+Enter submit, limit warning, double-submit lock/ack, XSS safety, and `<details class="ask-history">`
+ */
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const vm = require("node:vm");
+const Module = /** @type {any} */ (require("node:module"));
+
+const asks = require("../src/asks.js");
+const { Engine, pinnedPrefixOf, parseArguments, trim, pruneCompacted, transcriptOf } = require("../src/engine.js");
+const { ASK, TEXTS, systemPrompt } = require("../src/prompt.js");
+const { ChatStore, beginBatch } = require("../src/store.js");
+const { RunRegistry } = require("../src/runs.js");
+
+const askCall = (/** @type {string} */ id, /** @type {any} */ args) => ({
+  id,
+  name: asks.ASK_TOOL_NAME,
+  arguments: typeof args === "string" ? args : JSON.stringify(args),
+});
+
+// ================================================================ 1. Pure src/asks.js validation & formatting
+
+test("asks: schema, validText surrogates/codepoints, normalizeQuestion, duplicate options, recommended & text-only rules", () => {
+  assert.equal(asks.ASK_TOOL_NAME, "ask_user");
+  assert.equal(asks.TOOL_DEF.function.name, "ask_user");
+  assert.equal(asks.SCHEMA.additionalProperties, false);
+  assert.deepEqual(asks.SCHEMA.required, ["question"]);
+
+  // Codepoint counting & surrogate rejection
+  assert.equal(asks.validText("😀".repeat(500), 500), true, "surrogate pairs count as 1 codepoint each");
+  assert.equal(asks.validText("😀".repeat(501), 500), false);
+  assert.equal(asks.validText("ok\uD800bad", 100), false, "lone high surrogate rejected");
+  assert.equal(asks.validText("ok\uDC00bad", 100), false, "lone low surrogate rejected");
+  assert.equal(asks.validText("ok\uD800", 100), false, "trailing high surrogate rejected");
+
+  // Valid normalization (trims question/options, defaults mode to single)
+  const norm = asks.normalizeQuestion({ question: "  Pick DB?  ", options: ["  Postgres ", "SQLite"], recommended: 0 });
+  assert.deepEqual(norm, { question: "Pick DB?", mode: "single", options: ["Postgres", "SQLite"], recommended: 0 });
+  assert.deepEqual(asks.normalizeQuestion({ question: "Port number?" }), { question: "Port number?", mode: "single", options: [] });
+  assert.deepEqual(asks.normalizeQuestion({ question: "Pick features", mode: "multiple", options: ["Auth", "Metrics", "Cache"] }),
+    { question: "Pick features", mode: "multiple", options: ["Auth", "Metrics", "Cache"] });
+
+  // Invalid cases
+  assert.equal(asks.normalizeQuestion({ question: "Q", extra: 1 }), null, "unknown key rejected");
+  assert.equal(asks.normalizeQuestion({ question: "   " }), null, "blank question rejected");
+  assert.equal(asks.normalizeQuestion({ question: "a".repeat(501) }), null, ">500 codepoints rejected");
+  assert.equal(asks.normalizeQuestion({ question: "Q\uD800" }), null, "unpaired surrogate rejected");
+  assert.equal(asks.normalizeQuestion({ question: "Q", mode: "multiple" }), null, "text-only requires mode=single");
+  assert.equal(asks.normalizeQuestion({ question: "Q", recommended: 0 }), null, "text-only forbids recommended");
+  assert.equal(asks.normalizeQuestion({ question: "Q", options: ["Only one"] }), null, "<2 options rejected");
+  assert.equal(asks.normalizeQuestion({ question: "Q", options: ["1", "2", "3", "4", "5", "6", "7"] }), null, ">6 options rejected");
+  assert.equal(asks.normalizeQuestion({ question: "Q", options: ["Use  SQL", "use sql"] }), null, "whitespace+case duplicate rejected");
+  assert.equal(asks.normalizeQuestion({ question: "Q", options: ["a".repeat(101), "b"] }), null, ">100 option rejected");
+  assert.equal(asks.normalizeQuestion({ question: "Q", options: ["A", "B"], recommended: true }), null, "boolean recommended rejected");
+  assert.equal(asks.normalizeQuestion({ question: "Q", options: ["A", "B"], recommended: 2 }), null, "out-of-range recommended rejected");
+  assert.equal(asks.normalizeQuestion({ question: "Q", options: ["A", "B"], recommended: 0.5 }), null, "float recommended rejected");
+
+  // Canonical key ignores key order and surrounding whitespace / implicit single mode
+  const k1 = asks.canonicalKey(/** @type {any} */ (asks.normalizeQuestion({ question: " Pick? ", options: ["A", "B"] })));
+  const k2 = asks.canonicalKey(/** @type {any} */ (asks.normalizeQuestion({ mode: "single", options: [" A", "B "], question: "Pick?" })));
+  assert.equal(k1, k2);
+});
+
+test("asks: validateAnswer, formatToolOutput, buildRecord, validRecord, formatSummary & formatHistoryLine", () => {
+  const single = /** @type {any} */ (asks.normalizeQuestion({ question: "Target?", options: ["Alpha", "Beta"], recommended: 1 }));
+  const multi = /** @type {any} */ (asks.normalizeQuestion({ question: "Targets?", mode: "multiple", options: ["A", "B", "C"] }));
+  const textOnly = /** @type {any} */ (asks.normalizeQuestion({ question: "Port?" }));
+
+  // Skip validation
+  assert.deepEqual(asks.validateAnswer(single, "skip", [], ""), { ok: true, result: { status: "skipped" } });
+  assert.equal(asks.validateAnswer(single, "skip", [0], "").ok, false, "skip with selection rejected");
+  assert.equal(asks.validateAnswer(single, "skip", [], "note").ok, false, "skip with text rejected");
+
+  // Answer validation
+  assert.equal(asks.validateAnswer(single, "answer", [], "   ").ok, false, "empty answer rejected");
+  assert.equal(asks.validateAnswer(single, "answer", [0, 1], "").ok, false, "single mode >1 rejected");
+  assert.equal(asks.validateAnswer(single, "answer", [true], "").ok, false, "boolean index rejected");
+  assert.equal(asks.validateAnswer(multi, "answer", [1, 1], "").ok, false, "duplicate index rejected");
+  assert.equal(asks.validateAnswer(textOnly, "answer", [0], "").ok, false, "index on text-only rejected");
+  assert.equal(asks.validateAnswer(textOnly, "answer", [], "x".repeat(2001)).ok, false, ">2000 codepoints rejected");
+  assert.equal(asks.validateAnswer(textOnly, "answer", [], "😀".repeat(2000)).ok, true, "2000 emoji codepoints accepted");
+  assert.equal(asks.validateAnswer(textOnly, "answer", [], "bad\uDC00").ok, false, "unpaired surrogate rejected");
+
+  const ans = asks.validateAnswer(multi, "answer", [2, 0], "  keep spaces  ");
+  assert.equal(ans.ok, true);
+  if (ans.ok && ans.result.status === "answered") {
+    assert.deepEqual(ans.result.selected, [0, 2], "indices sorted ascending");
+    assert.equal(ans.result.text, "  keep spaces  ", "raw text preserved");
+    assert.equal(asks.formatToolOutput(multi, ans.result), '{"status":"answered","selected":["A","C"],"text":"  keep spaces  "}');
+  }
+  assert.equal(asks.formatToolOutput(single, { status: "skipped" }), '{"status":"skipped"}');
+
+  // Records: index/total included only when total > 1
+  const rec1 = asks.buildRecord(single, 1, 1, { status: "answered", selected: [1], text: "" });
+  assert.equal("index" in rec1, false);
+  assert.equal("total" in rec1, false);
+  assert.equal(asks.validRecord(rec1), true);
+  assert.equal(asks.formatSummary(rec1), "Target? — Beta");
+  assert.match(asks.formatHistoryLine(rec1), /Question: Target\?\nAnswer: Beta/);
+
+  const rec2 = asks.buildRecord(single, 2, 3, { status: "skipped" });
+  assert.equal(rec2.index, 2);
+  assert.equal(rec2.total, 3);
+  assert.equal(asks.validRecord(rec2), true);
+  assert.equal(asks.formatSummary(rec2), "Target? — Skipped");
+  assert.equal(asks.validRecord({ ...rec1, selected: [9] }), false, "invalid index fails validRecord");
+  assert.equal(asks.validRecord({ ...rec2, selected: [0] }), false, "skipped record with selected fails validRecord");
+});
+
+// ================================================================ 2. Engine lifecycle, batching, stop, steer, compaction
+
+/** @param {any} [opts] */
+function engineFixture(opts = {}) {
+  const chat = Object.assign(Engine.newChat(), { titleSource: "user", title: "Ask Test" });
+  const settings = { model: "model-a", maxRounds: 10, compactAt: 100_000, cacheDiscount: "on", ...opts.settings };
+  const requests = /** @type {any[]} */ ([]);
+  const events = /** @type {any[]} */ ([]);
+  const ranTools = /** @type {string[]} */ ([]);
+  const saveSnapshots = /** @type {number[]} */ ([]);
+  const script = /** @type {any[]} */ ([...(opts.script || [])]);
+  let nowMs = 1_000_000;
+  const engine = new Engine({
+    settings: () => settings,
+    now: () => new Date(nowMs),
+    retryDelays: [0, 0],
+    client: {
+      async reply(/** @type {any} */ req) {
+        requests.push(JSON.parse(JSON.stringify(req)));
+        const step = script.shift() || { content: "Done", calls: [] };
+        return {
+          content: step.content ?? "",
+          calls: step.calls ?? [],
+          finishReason: step.finishReason ?? (step.calls?.length ? "tool_calls" : "stop"),
+          usage: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020 },
+        };
+      },
+    },
+    host: {
+      systemPrompt: async () => systemPrompt({ workspace: "C:\\work\\app", readOnly: !!settings.readOnly }),
+      needsApproval: () => null,
+      runTool: async (name) => { ranTools.push(name); return { output: `${name} ok`, summary: `${name} ok` }; },
+      save: async (c) => { saveSnapshots.push(c.messages.filter((/** @type {any} */ m) => m.role === "tool").length); },
+    },
+    onEvent: (e) => {
+      events.push(e);
+      if (e.type === "approval" && opts.onApproval) opts.onApproval(e, engine, { advance: (/** @type {number} */ ms) => { nowMs += ms; } });
+    },
+  });
+  return { engine, chat, settings, requests, events, ranTools, saveSnapshots };
+}
+
+test("engine: sequential 1..5 batching, immediate per-card save, mixed-batch sibling blocking, raw args preserved, and wait-time deduction", async () => {
+  const seenCards = /** @type {any[]} */ ([]);
+  const rawArgs1 = '{ "question": "  Framework?  ", "options": ["React", "Vue"], "recommended": 0 }';
+  const rawArgs2 = '{ "question": "Port?" }';
+  const f = engineFixture({
+    script: [
+      {
+        calls: [
+          { id: "c0", name: "read_file", arguments: JSON.stringify({ path: "a.js" }) },
+          askCall("c1", rawArgs1),
+          { id: "c2", name: "edit_file", arguments: JSON.stringify({ path: "a.js", old_text: "x", new_text: "y" }) },
+          askCall("c3", rawArgs2),
+        ],
+      },
+      { content: "Proceeding with React on 3000." },
+    ],
+    onApproval(e, engine) {
+      seenCards.push(e);
+      assert.equal(e.kind, "ask_user");
+      setTimeout(() => {
+        if (e.index === 1) {
+          assert.equal(f.chat.messages.filter((m) => m.role === "tool" && m.meta?.ask).length, 0, "card 1 not saved before answer");
+          engine.decide(e.id, { decision: "answer", selected: [0], text: "strict mode" });
+        } else {
+          // Card 1 must already be persisted before card 2 appears!
+          assert.equal(f.chat.messages.filter((m) => m.role === "tool" && m.meta?.ask).length, 1, "card 1 saved before card 2 shown");
+          engine.decide(e.id, { decision: "answer", selected: [], text: "3000" });
+        }
+      }, 30);
+    },
+  });
+
+  await f.engine.ask(f.chat, "Scaffold app");
+
+  assert.equal(f.ranTools.length, 0, "non-ask_user siblings never execute");
+  assert.equal(seenCards.length, 2);
+  assert.deepEqual(seenCards.map((c) => [c.index, c.total]), [[1, 2], [2, 2]]);
+  assert.equal(f.requests.length, 2, "single continuation request after all cards settle");
+
+  // Original tool_call_id order preserved on continuation request
+  const contTools = f.requests[1].messages.filter((/** @type {any} */ m) => m.role === "tool");
+  assert.deepEqual(contTools.map((/** @type {any} */ m) => m.tool_call_id), ["c0", "c1", "c2", "c3"]);
+  assert.equal(contTools[0].content, ASK.pendingSibling);
+  assert.equal(contTools[1].content, '{"status":"answered","selected":["React"],"text":"strict mode"}');
+  assert.equal(contTools[2].content, ASK.pendingSibling);
+  assert.equal(contTools[3].content, '{"status":"answered","selected":[],"text":"3000"}');
+
+  // Raw assistant tool_calls arguments preserved untouched
+  const assistant = f.chat.messages.find((m) => m.role === "assistant" && m.tool_calls?.length);
+  assert.equal(assistant?.tool_calls?.[1].function.arguments, rawArgs1);
+  assert.equal(assistant?.tool_calls?.[3].function.arguments, rawArgs2);
+
+  // Wait time deducted from meta.worked
+  assert.ok(f.engine.waited >= 40, `waited ${f.engine.waited}ms tracked`);
+  const worked = Number(f.chat.messages[0].meta?.worked) || 0;
+  assert.ok(worked < f.engine.waited + 200, `worked (${worked}ms) excludes human wait (${f.engine.waited}ms)`);
+});
+
+test("engine: >5, malformed, cut-off, and ineligible (subagent, non-interactive, Assist) batches show 0 cards and store 0 ask records", async () => {
+  const six = Array.from({ length: 6 }, (_, i) => askCall(`q${i}`, { question: `Q${i}?` }));
+  const cases = [
+    { label: ">5 cards", settings: {}, calls: [...six, { id: "s1", name: "read_file", arguments: '{"path":"a.js"}' }], expected: ASK.invalid },
+    { label: "malformed", settings: {}, calls: [askCall("q1", { question: "Valid?" }), askCall("q2", { question: "Bad", mode: "multiple" })], expected: ASK.invalid },
+    { label: "cut-off", settings: {}, finishReason: "length", calls: [askCall("q1", { question: "Valid?" })], expected: ASK.invalid },
+    { label: "subagent", settings: { isSubagent: true }, calls: [askCall("q1", { question: "Q?" }), { id: "s1", name: "read_file", arguments: '{"path":"a.js"}' }], expected: ASK.unavailable },
+    { label: "non-interactive", settings: { interactive: false }, calls: [askCall("q1", { question: "Q?" })], expected: ASK.unavailable },
+  ];
+
+  for (const tc of cases) {
+    const f = engineFixture({
+      settings: tc.settings,
+      script: [{ calls: tc.calls, finishReason: tc.finishReason || "tool_calls" }, { content: "ok" }],
+    });
+    await f.engine.ask(f.chat, "Go");
+    assert.equal(f.events.filter((e) => e.type === "approval").length, 0, `${tc.label}: 0 cards`);
+    assert.equal(f.ranTools.length, 0, `${tc.label}: 0 sibling executions`);
+    const tools = f.chat.messages.filter((m) => m.role === "tool");
+    assert.equal(tools.length, tc.calls.length, tc.label);
+    for (const m of tools) {
+      assert.equal(m.meta?.ask, undefined, `${tc.label}: 0 ask records stored`);
+      assert.equal(m.meta?.failed, true, tc.label);
+      assert.equal(m.content, m.meta?.name === "ask_user" ? tc.expected : ASK.pendingSibling, tc.label);
+    }
+    if (tc.settings.isSubagent || tc.settings.interactive === false) {
+      assert.ok(!f.requests[0].tools.some((/** @type {any} */ t) => t.function.name === "ask_user"), `${tc.label}: not offered`);
+    }
+  }
+
+  // Strip ask_user from any non-interactive pinnedPrefixOf and exclude from Assist lane
+  const chat = Engine.newChat();
+  const subTools = pinnedPrefixOf(chat, systemPrompt({ workspace: "C:\\w" }), { model: "model-a", isSubagent: true }).tools;
+  assert.ok(!subTools.some((/** @type {any} */ t) => t.function.name === "ask_user"));
+  const assistTools = pinnedPrefixOf(chat, systemPrompt({ workspace: "C:\\w" }), { model: "assist-1", toolModels: "^tool-" }).tools;
+  assert.ok(!assistTools.some((/** @type {any} */ t) => t.function.name === "ask_user"));
+});
+
+test("engine: duplicate-skip suppression within a turn, read-only & /plan allowed with stable KV prefix", async () => {
+  const shown = /** @type {any[]} */ ([]);
+  const f = engineFixture({
+    settings: { readOnly: true },
+    script: [
+      // Round 1: two identical normalized questions in one batch (first skipped -> second auto-suppressed)
+      { calls: [askCall("a1", { question: "  Use tabs? " }), askCall("a2", { question: "Use tabs?", mode: "single" })] },
+      // Round 2 (same turn): model re-asks the exact same skipped question -> auto-suppressed without card
+      { calls: [askCall("a3", { question: "Use tabs?" })] },
+      { content: "Planned." },
+    ],
+    onApproval(e, engine) {
+      shown.push(e);
+      setImmediate(() => engine.decide(e.id, { decision: "skip", selected: [], text: "" }));
+    },
+  });
+
+  await f.engine.ask(f.chat, "/plan format", { readOnlyTurn: true });
+
+  assert.equal(shown.length, 1, "only first card shown; both duplicates auto-skipped");
+  assert.ok(f.requests[0].tools.some((/** @type {any} */ t) => t.function.name === "ask_user"), "offered in read-only & /plan");
+  assert.equal(JSON.stringify(f.requests[1].tools), JSON.stringify(f.requests[0].tools), "stable tools prefix across turns");
+  const toolMsgs = f.chat.messages.filter((m) => m.role === "tool");
+  assert.equal(toolMsgs.length, 3);
+  for (const m of toolMsgs) {
+    assert.equal(m.content, '{"status":"skipped"}');
+    assert.equal(m.meta?.failed, false);
+    assert.equal(m.meta?.ask?.status, "skipped");
+  }
+});
+
+test("engine: Stop at card 1 and mid-queue preserves earlier answers and writes clean cancelled ask records", async () => {
+  // Case 1: Stop at card 1 of 2 (ran === 0)
+  const f1 = engineFixture({
+    script: [{ calls: [askCall("q1", { question: "First?" }), askCall("q2", { question: "Second?" })] }],
+    onApproval(_e, engine) { setImmediate(() => engine.stop()); },
+  });
+  await f1.engine.ask(f1.chat, "Go");
+  const t1 = f1.chat.messages.filter((m) => m.role === "tool");
+  assert.equal(t1.length, 2);
+  assert.deepEqual(t1.map((m) => m.meta?.ask?.status), ["cancelled", "cancelled"]);
+  assert.deepEqual(t1.map((m) => m.content), [ASK.cancelled, ASK.cancelled]);
+  assert.ok(t1.every((m) => m.meta?.failed === true));
+
+  // Case 2: Answer card 1, Stop at card 2 of 3
+  const f2 = engineFixture({
+    script: [{ calls: [askCall("q1", { question: "Q1?" }), askCall("q2", { question: "Q2?" }), askCall("q3", { question: "Q3?" })] }],
+    onApproval(e, engine) {
+      setImmediate(() => {
+        if (e.index === 1) engine.decide(e.id, { decision: "answer", selected: [], text: "yes" });
+        else engine.stop();
+      });
+    },
+  });
+  await f2.engine.ask(f2.chat, "Go");
+  const t2 = f2.chat.messages.filter((m) => m.role === "tool");
+  assert.deepEqual(t2.map((m) => m.meta?.ask?.status), ["answered", "cancelled", "cancelled"]);
+  assert.equal(t2[0].content, '{"status":"answered","selected":[],"text":"yes"}');
+  assert.equal(t2[0].meta?.failed, false);
+  assert.equal(t2[1].content, ASK.cancelled);
+  assert.equal(t2[2].content, ASK.cancelled);
+});
+
+test("engine: Steer withdraws open & remaining ask cards cleanly and delivers steered message on final tool result", async () => {
+  const shown = /** @type {any[]} */ ([]);
+  const f = engineFixture({
+    script: [
+      { calls: [askCall("q1", { question: "Q1?" }), askCall("q2", { question: "Q2?" })] },
+      { content: "Got your steer." },
+    ],
+    onApproval(e, engine) {
+      shown.push(e);
+      setImmediate(() => engine.steer("Actually skip both and use SQLite."));
+    },
+  });
+  await f.engine.ask(f.chat, "Setup DB");
+  assert.equal(shown.length, 1, "card 2 never shown after steer");
+  const tools = f.chat.messages.filter((m) => m.role === "tool");
+  assert.equal(tools.length, 2);
+  assert.deepEqual(tools.map((m) => m.meta?.ask?.status), ["cancelled", "cancelled"]);
+  assert.equal(tools[0].content, TEXTS.notRunSteered);
+  assert.ok(tools[1].content.startsWith(TEXTS.notRunSteered));
+  assert.match(tools[1].content, /Actually skip both and use SQLite\./);
+  assert.equal(tools[1].meta?.steer, "Actually skip both and use SQLite.");
+  assert.ok(tools[1].meta?.keep);
+});
+
+test("engine: trim and pruneCompacted never stub/strip meta.ask; transcriptOf protects up to 5 recent answered/skipped decisions", () => {
+  const chat = Engine.newChat();
+  chat.messages.push({ role: "user", content: "Start" });
+  const bigNote = "decision detail ".repeat(140); // > STUB_MIN_CHARS (1200)
+  for (let i = 1; i <= 7; i++) {
+    const norm = /** @type {any} */ (asks.normalizeQuestion({ question: `Choice ${i}?`, options: ["Yes", "No"] }));
+    const rec = asks.buildRecord(norm, 1, 1, { status: "answered", selected: [0], text: i === 7 ? bigNote : `ans-${i}` });
+    chat.messages.push({ role: "assistant", content: "", tool_calls: [{ id: `a${i}`, type: "function", function: { name: "ask_user", arguments: JSON.stringify({ question: `Choice ${i}?`, options: ["Yes", "No"] }) } }] });
+    chat.messages.push({ role: "tool", tool_call_id: `a${i}`, content: asks.formatToolOutput(norm, { status: "answered", selected: [0], text: i === 7 ? bigNote : `ans-${i}` }), meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec), failed: false, ask: rec } });
+  }
+  // Add a huge filler read to trigger trim()
+  chat.messages.push({ role: "user", content: "Next" });
+  chat.messages.push({ role: "assistant", content: "", tool_calls: [{ id: "r1", type: "function", function: { name: "read_file", arguments: '{"path":"big.txt"}' } }] });
+  chat.messages.push({ role: "tool", tool_call_id: "r1", content: "x".repeat(80_000), meta: { name: "read_file", label: "read_file big.txt", summary: "Read big.txt", failed: false } });
+  chat.messages.push({ role: "user", content: "Latest" });
+
+  trim(chat, 10_000, { cacheDiscount: "off" });
+  const askTools = chat.messages.filter((m) => m.role === "tool" && m.meta?.ask);
+  assert.ok(askTools.every((m) => !m.meta?.stub), "trim() never stubs meta.ask");
+
+  // Tight transcriptOf budget drops old non-priority entries, keeps 5 most recent answered/skipped Q&As
+  const transcript = transcriptOf(chat, 0, chat.messages.length, 4500);
+  for (let i = 3; i <= 7; i++) {
+    assert.match(transcript, new RegExp(`Question: Choice ${i}\\?`), `recent ask ${i} preserved`);
+  }
+
+  // pruneCompacted never truncates meta.ask tool content
+  chat.compaction = { through: chat.messages.length, summary: "Summary" };
+  const longAsk = chat.messages.find((m) => m.tool_call_id === "a7");
+  if (longAsk) longAsk.content = "y".repeat(7000);
+  pruneCompacted(chat);
+  assert.equal(longAsk?.content.length, 7000, "pruneCompacted preserves meta.ask content");
+});
+
+// ================================================================ 3. Store reload recovery & search
+
+test("store: view() recovers interrupted valid ask_user batch cleanly without unknownOutcome, and never fabricates records for invalid batches", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-ask-store-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const store = new ChatStore(dir);
+
+  // Valid 2-card batch where card 1 was already answered before crash
+  const norm1 = /** @type {any} */ (asks.normalizeQuestion({ question: "First?", options: ["A", "B"] }));
+  const rec1 = asks.buildRecord(norm1, 1, 2, { status: "answered", selected: [0], text: "" });
+  const chat1 = Engine.newChat();
+  chat1.batchOwner = { pid: 99999999, id: "0".repeat(32), guard: "process" };
+  chat1.messages.push(
+    { role: "user", content: "Help" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "k1", type: "function", function: { name: "ask_user", arguments: JSON.stringify({ question: "First?", options: ["A", "B"] }) } },
+        { id: "k2", type: "function", function: { name: "ask_user", arguments: JSON.stringify({ question: "Second?" }) } },
+        { id: "s1", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ path: "a.js", old_text: "a", new_text: "b" }) } },
+      ],
+    },
+    { role: "tool", tool_call_id: "k1", content: '{"status":"answered","selected":["A"],"text":""}', meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec1), failed: false, ask: rec1 } },
+  );
+  const viewed1 = store.view(chat1);
+  const tools1 = viewed1.messages.filter((/** @type {any} */ m) => m.role === "tool");
+  assert.equal(tools1.length, 3);
+  assert.equal(tools1[0].meta.ask.status, "answered", "card 1 preserved");
+  assert.equal(tools1[1].content, ASK.interrupted);
+  assert.equal(tools1[1].meta.ask.status, "interrupted");
+  assert.equal(tools1[1].meta.ask.index, 2);
+  assert.equal(tools1[1].meta.ask.total, 2);
+  assert.equal(tools1[2].content, ASK.pendingSibling, "sibling does not warn about unknownOutcome");
+  assert.notEqual(tools1[2].content, TEXTS.unknownOutcome);
+
+  // Invalid >5 batch interrupted before settlement: never fabricate meta.ask
+  const chat2 = Engine.newChat();
+  chat2.batchOwner = { pid: 99999999, id: "1".repeat(32), guard: "process" };
+  chat2.messages.push(
+    { role: "user", content: "Help" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: Array.from({ length: 6 }, (_, i) => ({
+        id: `b${i}`, type: "function", function: { name: "ask_user", arguments: JSON.stringify({ question: `Q${i}?` }) },
+      })),
+    },
+  );
+  const viewed2 = store.view(chat2);
+  const tools2 = viewed2.messages.filter((/** @type {any} */ m) => m.role === "tool");
+  assert.equal(tools2.length, 6);
+  assert.ok(tools2.every((/** @type {any} */ m) => m.meta.ask === undefined && m.content === ASK.invalid));
+});
+
+// ================================================================ 4. Panel host isolation, privacy & items projection
+
+test("panel: cross-kind approval isolation, chatId guard, read-only allowed, privacy-preserving away status & items projection", async () => {
+  const notifications = /** @type {string[]} */ ([]);
+  const posted = /** @type {any[]} */ ([]);
+  const api = /** @type {any} */ ({
+    Uri: { file: (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file" }) },
+    FileType: { File: 1, Directory: 2 },
+    env: {},
+    window: {
+      state: { focused: false },
+      showInformationMessage: (/** @type {string} */ text) => { notifications.push(text); return Promise.resolve(undefined); },
+      showWarningMessage: (/** @type {string} */ text) => { notifications.push(text); return Promise.resolve(undefined); },
+    },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [],
+      getConfiguration: () => ({ get: (/** @type {string} */ k, /** @type {any} */ d) => (k === "readOnly" ? true : k === "notifyWhenAway" ? true : d), inspect: () => ({}) }),
+    },
+  });
+  const origLoad = Module._load;
+  Module._load = (/** @type {string} */ name, /** @type {any[]} */ ...rest) => (name === "vscode" ? api : origLoad.call(Module, name, ...rest));
+  const { SolderPanel } = require("../src/panel.js");
+  Module._load = origLoad;
+
+  const panel = Object.create(SolderPanel.prototype);
+  const chatA = Object.assign(Engine.newChat(), { id: "chat-a", title: "Alpha" });
+  const chatB = Object.assign(Engine.newChat(), { id: "chat-b", title: "Beta" });
+  panel.chat = chatA;
+  panel.runs = new RunRegistry(4);
+  panel.awayDone = [];
+  panel.unreadChats = new Map();
+  panel.errors = new Map();
+  panel.view = { visible: true, webview: { postMessage: (/** @type {any} */ msg) => { posted.push(msg); return Promise.resolve(true); } } };
+  panel.tryPost = (_v, msg) => { posted.push(msg); return Promise.resolve(true); };
+  panel.isAwayForNotify = () => true;
+
+  const decidedA = /** @type {any[]} */ ([]);
+  const decidedB = /** @type {any[]} */ ([]);
+  const runA = panel.runs.add({
+    id: chatA.id, chat: chatA, interactive: true,
+    engine: { decide: (/** @type {string} */ id, /** @type {any} */ d) => decidedA.push({ id, ...d }) },
+  });
+  const runB = panel.runs.add({
+    id: chatB.id, chat: chatB, interactive: true,
+    engine: { decide: (/** @type {string} */ id, /** @type {any} */ d) => decidedB.push({ id, ...d }) },
+  });
+
+  runA.approvals.push({
+    id: "ask-1", kind: "ask_user", name: "ask_user", callId: "c1", index: 1, total: 2,
+    question: "TOP_SECRET_QUESTION_TEXT", mode: "single", options: ["SECRET_OPT_A", "SECRET_OPT_B"], recommended: 0,
+  });
+  runA.approvals.push({
+    id: "cmd-1", name: "run", label: "Run npm test", reason: "Run", command: "npm test", cwd: "C:\\w", args: {},
+  });
+  runB.approvals.push({
+    id: "ask-b", kind: "ask_user", name: "ask_user", callId: "cb1", index: 1, total: 1,
+    question: "OTHER_CHAT_SECRET_Q", mode: "single", options: [],
+  });
+
+  // 1. Cross-kind rejection: `decide` cannot answer ask_user; `decideAsk` cannot answer run; `decide` rejects answer/skip
+  await panel.handleMessage({ type: "decide", id: "ask-1", chatId: chatA.id, decision: "allow" });
+  await panel.handleMessage({ type: "decide", id: "cmd-1", chatId: chatA.id, decision: "answer" });
+  await panel.handleMessage({ type: "decideAsk", id: "cmd-1", chatId: chatA.id, decision: "answer", selected: [], text: "hi" });
+  assert.equal(decidedA.length, 0);
+  assert.ok(posted.some((m) => m.type === "ask-ack" && m.id === "cmd-1" && m.ok === false));
+
+  // 2. chatId / active-chat guard: cannot answer chatB's ask while viewing chatA, or with wrong chatId
+  await panel.handleMessage({ type: "decideAsk", id: "ask-b", chatId: chatB.id, decision: "skip", selected: [], text: "" });
+  await panel.handleMessage({ type: "decideAsk", id: "ask-1", chatId: chatB.id, decision: "skip", selected: [], text: "" });
+  assert.equal(decidedA.length, 0);
+  assert.equal(decidedB.length, 0);
+
+  // 3. Invalid payload returns ask-ack ok:false without resolving engine
+  await panel.handleMessage({ type: "decideAsk", id: "ask-1", chatId: chatA.id, decision: "answer", selected: [], text: "   " });
+  assert.equal(decidedA.length, 0);
+  assert.ok(posted.some((m) => m.type === "ask-ack" && m.id === "ask-1" && m.ok === false));
+
+  // 4. Valid decideAsk works even in read-only mode
+  await panel.handleMessage({ type: "decideAsk", id: "ask-1", chatId: chatA.id, decision: "answer", selected: [1], text: "custom" });
+  assert.deepEqual(decidedA, [{ id: "ask-1", decision: "answer", selected: [1], text: "custom" }]);
+  assert.ok(posted.some((m) => m.type === "ask-ack" && m.id === "ask-1" && m.ok === true));
+
+  // 5. Privacy-preserving elsewhere() & chatDot() & notifyAway()
+  const away = panel.elsewhere();
+  assert.equal(away?.id, chatB.id);
+  assert.equal(away?.waiting, true);
+  assert.equal(away?.waitingKind, "ask");
+  assert.equal(JSON.stringify(away).includes("OTHER_CHAT_SECRET_Q"), false, "elsewhere leaks no question text");
+  assert.equal(panel.chatDot(chatB.id), "waiting");
+  panel.notifyAway("ask", chatB.id, chatB.title);
+  assert.ok(notifications.some((n) => n === 'Solder is waiting for your answer in "Beta".'));
+  assert.ok(notifications.every((n) => !n.includes("OTHER_CHAT_SECRET_Q")));
+
+  // 6. items() projects persisted meta.ask into kind:"ask" transcript items
+  const norm = /** @type {any} */ (asks.normalizeQuestion({ question: "Mode?", options: ["Fast", "Safe"], recommended: 1 }));
+  const rec = asks.buildRecord(norm, 1, 1, { status: "answered", selected: [1], text: "prefer safe" });
+  chatA.messages.push(
+    { role: "user", content: "Start" },
+    { role: "assistant", content: "", tool_calls: [{ id: "t1", type: "function", function: { name: "ask_user", arguments: JSON.stringify(norm) } }] },
+    { role: "tool", tool_call_id: "t1", content: asks.formatToolOutput(norm, { status: "answered", selected: [1], text: "prefer safe" }), meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec), failed: false, ask: rec } },
+    { role: "assistant", content: "Done." },
+  );
+  const items = panel.items(false).items;
+  const askItem = items.find((/** @type {any} */ it) => it.kind === "ask");
+  assert.ok(askItem, "persisted meta.ask projected onto transcript items");
+  assert.deepEqual(askItem.ask, rec);
+});
+
+// ================================================================ 5. Webview `#ask-dock` & `<details class="ask-history">`
+
+/** Minimal DOM harness to test `#ask-dock` keyed stability, drafts, keyboard safety, ack locking, and XSS safety. */
+function loadWebviewDom() {
+  const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
+  const sent = /** @type {any[]} */ ([]);
+  /** @type {Map<string, any>} */
+  const byId = new Map();
+  /** @type {Map<string, Function[]>} */
+  const winListeners = new Map();
+  /** @type {Map<string, Function[]>} */
+  const docListeners = new Map();
+
+  function makeNode(/** @type {string} */ tag = "div", /** @type {string} */ id = "") {
+    /** @type {any} */
+    const node = {
+      tagName: tag.toUpperCase(),
+      id,
+      _text: "",
+      _html: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      type: "",
+      name: "",
+      placeholder: "",
+      rows: 1,
+      scrollHeight: 60,
+      scrollTop: 0,
+      clientHeight: 400,
+      dataset: /** @type {Record<string, string>} */ ({}),
+      attrs: /** @type {Record<string, string>} */ ({}),
+      style: { setProperty() {} },
+      children: /** @type {any[]} */ ([]),
+      parentNode: null,
+      _listeners: /** @type {Map<string, Function[]>} */ (new Map()),
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach((c) => this._set.add(c)); },
+        remove(...cs) { cs.forEach((c) => this._set.delete(c)); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._set.has(c) : !!force;
+          if (on) this._set.add(c); else this._set.delete(c);
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+        if (k === "id") { this.id = String(v); byId.set(this.id, this); }
+      },
+      removeAttribute(k) { delete this.attrs[k]; },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      hasAttribute(k) { return k in this.attrs; },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      replaceChild(fresh, old) {
+        const at = this.children.indexOf(old);
+        if (at >= 0) { fresh.parentNode = this; this.children[at] = fresh; }
+        return old;
+      },
+      content: tag === "template" ? { firstElementChild: null } : undefined,
+      contains(target) {
+        if (!target) return false;
+        let cur = target;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
+          if (sel.startsWith(".") && cur.className.split(/\s+/).includes(sel.slice(1))) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      addEventListener(type, fn) {
+        const list = this._listeners.get(type) || [];
+        list.push(fn);
+        this._listeners.set(type, list);
+      },
+      dispatch(type, event = {}) {
+        let stopped = false;
+        const ev = {
+          type,
+          target: this,
+          defaultPrevented: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { stopped = true; },
+          ...event,
+        };
+        let cur = this;
+        while (cur && !stopped) {
+          for (const fn of cur._listeners.get(type) || []) fn(ev);
+          cur = cur.parentNode;
+        }
+        if (!stopped) {
+          for (const fn of docListeners.get(type) || []) fn(ev);
+        }
+        return ev;
+      },
+      querySelectorAll(sel) {
+        const out = /** @type {any[]} */ ([]);
+        const match = (/** @type {any} */ el) => {
+          if (sel.startsWith(".")) return el.className.split(/\s+/).includes(sel.slice(1));
+          const m = /^\[data-ask-action="([^"]+)"\]$/.exec(sel);
+          if (m) return el.dataset.askAction === m[1];
+          return false;
+        };
+        const walk = (/** @type {any} */ el) => {
+          for (const ch of el.children) {
+            if (match(ch)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      focus() { doc.activeElement = this; },
+      setSelectionRange() {},
+      remove() {},
+    };
+    Object.defineProperty(node, "className", {
+      get() { return [...this.classList._set].join(" "); },
+      set(v) { this.classList._set = new Set(String(v || "").trim().split(/\s+/).filter(Boolean)); },
+    });
+    Object.defineProperty(node, "textContent", {
+      get() { return this.children.length ? this.children.map((/** @type {any} */ c) => c.textContent).join("") : this._text; },
+      set(v) { this._text = String(v); this.children = []; },
+    });
+    Object.defineProperty(node, "innerHTML", {
+      get() { return this._html; },
+      set(v) {
+        this._html = String(v);
+        this.children = [];
+        if (this.content) this.content.firstElementChild = makeNode("div");
+      },
+    });
+    if (id) byId.set(id, node);
+    return node;
+  }
+
+  const doc = /** @type {any} */ ({
+    activeElement: null,
+    body: makeNode("body"),
+    getElementById(/** @type {string} */ id) { return byId.get(id) || makeNode("div", id); },
+    createElement(/** @type {string} */ tag) { return makeNode(tag); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    addEventListener(/** @type {string} */ type, /** @type {Function} */ fn) {
+      const list = docListeners.get(type) || [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+  });
+
+  // Pre-seed ask-dock as hidden
+  const dock = makeNode("div", "ask-dock");
+  dock.classList.add("hidden");
+
+  const sandbox = /** @type {any} */ ({
+    document: doc,
+    Element: Object,
+    acquireVsCodeApi: () => ({ postMessage: (/** @type {any} */ m) => sent.push(m), getState: () => null, setState() {} }),
+    setInterval: () => 0,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    console,
+    performance: { now: () => 0 },
+  });
+  sandbox.window = sandbox;
+  sandbox.window.addEventListener = (/** @type {string} */ type, /** @type {Function} */ fn) => {
+    const list = winListeners.get(type) || [];
+    list.push(fn);
+    winListeners.set(type, list);
+  };
+  sandbox.window.matchMedia = () => ({ matches: true });
+  sandbox.window.innerHeight = 800;
+  vm.runInNewContext(source, sandbox, { filename: "panel.js" });
+
+  const emitMessage = (/** @type {any} */ data) => {
+    for (const fn of winListeners.get("message") || []) fn({ data });
+  };
+  return { solder: sandbox.__solder, dock, sent, emitMessage };
+}
+
+test("webview: #ask-dock keyed stability, drafts across chat switch, Escape no-op, Ctrl+Enter submit, limit warning, ask-ack unlock, XSS safety & ask-history", () => {
+  const { solder, dock, sent, emitMessage } = loadWebviewDom();
+
+  const makeState = (/** @type {string} */ chatId, /** @type {any[]} */ approvals = [], busy = true) => ({
+    type: "state",
+    chat: { id: chatId, title: chatId, items: [], itemsKey: `${chatId}:${approvals.length}`, tokens: 0, context: 0, compactAt: 100000 },
+    chats: [], project: null, projectList: [], projects: null, models: [], model: "model-a", effort: "low", locks: {},
+    busy, finishing: false, elsewhere: null, folder: "", workspaceName: "w", status: "", live: "",
+    approvals, error: null, steers: [], workspace: true, readOnly: false, attachments: [], starters: [], setup: null, settings: null,
+  });
+
+  const xssCard = {
+    id: "card-1", chatId: "c1", kind: "ask_user", name: "ask_user", index: 1, total: 2,
+    question: '<img src=x onerror=alert(1)> Pick option?',
+    mode: "single",
+    options: ["<b>Opt A</b>", "Opt B"],
+    recommended: 1,
+  };
+
+  emitMessage(makeState("c1", [xssCard], true));
+  assert.equal(dock.classList.contains("hidden"), false, "dock visible for ask card");
+  const cardNode1 = dock.children[0];
+  assert.equal(cardNode1.querySelector(".ask-title").textContent, "Question 1 of 2");
+  assert.equal(cardNode1.querySelectorAll(".ask-dot").length, 2);
+  assert.equal(cardNode1.querySelector(".ask-question").textContent, xssCard.question);
+  assert.equal(cardNode1._html, "", "zero raw innerHTML used in ask-dock");
+
+  // Recommended is NOT auto-selected; Submit is disabled initially
+  const inputs = cardNode1.querySelectorAll(".ask-opt-input");
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[0].checked, false);
+  assert.equal(inputs[1].checked, false, "recommended never auto-selected");
+  const submitBtn = cardNode1.querySelector('[data-ask-action="submit"]');
+  assert.equal(submitBtn.disabled, true);
+
+  // Select option 0 and type draft note
+  inputs[0].checked = true;
+  inputs[0].dispatch("change");
+  const ta = cardNode1.querySelector(".ask-text");
+  ta.value = "my note";
+  ta.dispatch("input");
+  assert.equal(submitBtn.disabled, false);
+
+  // Keyed DOM stability: unrelated state update for same card does NOT rebuild DOM or clobber draft
+  emitMessage(makeState("c1", [xssCard], true));
+  assert.equal(dock.children[0], cardNode1, "DOM node reused on same key");
+  assert.equal(ta.value, "my note");
+
+  // Draft survives switching away to c2 and switching back to c1
+  emitMessage(makeState("c2", [], false));
+  assert.equal(dock.classList.contains("hidden"), true);
+  emitMessage(makeState("c1", [xssCard], true));
+  const cardNode2 = dock.children[0];
+  assert.equal(cardNode2.querySelectorAll(".ask-opt-input")[0].checked, true, "selection restored after chat switch");
+  assert.equal(cardNode2.querySelector(".ask-text").value, "my note", "textarea draft restored after chat switch");
+
+  // Escape inside #ask-dock is a safe no-op (never sends stop!)
+  const stopsBefore = sent.filter((m) => m.type === "stop").length;
+  const esc = cardNode2.querySelector(".ask-text").dispatch("keydown", { key: "Escape" });
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(sent.filter((m) => m.type === "stop").length, stopsBefore, "Escape inside ask-dock never stops turn");
+
+  // >2000 codepoints shows limit warning and disables Submit
+  const ta2 = cardNode2.querySelector(".ask-text");
+  ta2.value = "a".repeat(2001);
+  ta2.dispatch("input");
+  assert.equal(cardNode2.querySelector(".ask-limit").classList.contains("hidden"), false);
+  assert.equal(cardNode2.querySelector('[data-ask-action="submit"]').disabled, true);
+
+  // Restore valid note and submit via Ctrl+Enter -> locks controls and posts decideAsk
+  ta2.value = "final note";
+  ta2.dispatch("input");
+  ta2.dispatch("keydown", { key: "Enter", ctrlKey: true, isComposing: false });
+  const askMsgs = sent.filter((m) => m.type === "decideAsk");
+  assert.equal(askMsgs.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(askMsgs[0])), { type: "decideAsk", id: "card-1", chatId: "c1", decision: "answer", selected: [0], text: "final note" });
+  assert.equal(cardNode2.querySelector('[data-ask-action="submit"]').disabled, true, "double-submit lock active");
+
+  // Host rejects via ask-ack ok:false -> unlocks controls and preserves draft
+  emitMessage({ type: "ask-ack", id: "card-1", chatId: "c1", ok: false, error: "Try again" });
+  assert.equal(cardNode2.querySelector('[data-ask-action="submit"]').disabled, false, "unlocked after error ack");
+  assert.equal(cardNode2.querySelector(".ask-error").textContent, "Try again");
+  assert.equal(ta2.value, "final note", "draft preserved on error");
+
+  // Stop button immediately hides dock and posts stop
+  cardNode2.querySelector('[data-ask-action="stop"]').dispatch("click");
+  assert.equal(dock.classList.contains("hidden"), true);
+  assert.equal(sent.filter((m) => m.type === "stop").length, stopsBefore + 1);
+
+  // Collapsed <details class="ask-history"> rendering & XSS escaping
+  const html = solder.askHistoryHtml({
+    id: "h1",
+    ask: {
+      question: '<b>Deploy?</b>',
+      mode: "single",
+      options: ["Staging", '<img src=x onerror=alert(1)>'],
+      recommended: 1,
+      status: "answered",
+      selected: [0],
+      text: '<script>x</script>',
+    },
+  });
+  assert.match(html, /^<details class="ask-history status-answered"/);
+  assert.doesNotMatch(html, /<img|<script|<b>/);
+  assert.match(html, /✓ Staging/);
+  assert.match(html, /· &lt;img src=x onerror=alert\(1\)&gt; \(recommended\)/);
+  assert.match(html, /&lt;b&gt;Deploy\?&lt;\/b&gt; — Staging · &lt;script&gt;x&lt;\/script&gt;/);
+});

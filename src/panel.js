@@ -29,6 +29,7 @@ const { GatewayClient, GatewayError } = require("./gateway.js");
 const { testPlan, trustedRuntime, executeTests, TestPermissions } = require("./test-runner.js");
 // Called through the module object at each use, never destructured, so one module stays the single source of plans.
 const commandRunner = require("./command-runner.js");
+const asks = require("./asks.js");
 const { TESTS, RUN, systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
 const { BrainService, validateBrainFolderOverlapAsync } = require("./brain-service.js");
@@ -904,6 +905,7 @@ class SolderPanel {
         let commands;
         const base = this.settings(run?.tools);
         return Object.defineProperties(base, {
+          interactive: { enumerable: true, configurable: true, value: run?.interactive !== false && !run?.note },
           testRunner: { enumerable: true, configurable: true, get() { return tests ??= !!panel.testsOffered(run); } },
           runOffered: { enumerable: true, configurable: true, get() { return commands ??= panel.commandsOffered(run, true); } },
           runEnabled: { enumerable: true, configurable: true, get() { return panel.commandsOffered(run); } },
@@ -4068,14 +4070,18 @@ class SolderPanel {
         active.approvals.push(event);
         if (isViewed) this._itemsGen++;
         if (interactive) {
+          const isAsk = event.kind === asks.ASK_TOOL_NAME || event.name === asks.ASK_TOOL_NAME;
           if (!isViewed) {
-            // You're reading or working in another chat: a banner there, and a notification (the task waits for you).
-            // A notification that can't be shown, or a "Go back" that can't open the chat, leaves the approval waiting.
-            Promise.resolve(vscode.window.showInformationMessage(`Solder is waiting for your approval in "${title}".`, "Go back"))
+            // You're reading or working in another chat: a banner there, and a privacy-preserving notification (no question text).
+            // A notification that can't be shown, or a "Go back" that can't open the chat, leaves the card waiting.
+            const promptText = isAsk
+              ? `Solder is waiting for your answer in "${title}".`
+              : `Solder is waiting for your approval in "${title}".`;
+            Promise.resolve(vscode.window.showInformationMessage(promptText, "Go back"))
               .then((pick) => pick ? this.onMessage({ type: "open", id: active.id }) : undefined)
               .catch(() => { /* the banner in the chat still asks */ });
           } else {
-            this.notifyAway("approval", active.id, title);
+            this.notifyAway(isAsk ? "ask" : "approval", active.id, title);
           }
         }
         break;
@@ -4574,23 +4580,69 @@ class SolderPanel {
           this.post();
         }
         return;
+      case "decideAsk": {
+        const id = typeof message.id === "string" ? message.id : "";
+        const ack = (/** @type {boolean} */ ok, /** @type {string} */ error = "") => {
+          if (this.view) void this.tryPost(this.view, { type: "ask-ack", id, chatId: String(message.chatId || ""), ok, ...(error ? { error } : {}) });
+        };
+        const run = this.targetRun(message);
+        const asked = run?.approvals?.find((/** @type {any} */ a) => a.id === id);
+        if (!run || !asked || message.chatId !== run.id || this.chat?.id !== run.id) {
+          ack(false, "This question is no longer active.");
+          return;
+        }
+        // Strict cross-kind isolation: decideAsk only accepts ask_user cards.
+        if (asked.kind !== asks.ASK_TOOL_NAME && asked.name !== asks.ASK_TOOL_NAME) {
+          ack(false, "Approval kind mismatch.");
+          return;
+        }
+        if (!Array.isArray(message.selected) || typeof message.text !== "string") {
+          ack(false, "Invalid answer payload.");
+          return;
+        }
+        const checked = asks.validateAnswer(asked, message.decision, message.selected, message.text);
+        if (!checked.ok) {
+          ack(false, checked.error);
+          return;
+        }
+        ack(true);
+        run.engine.decide(id, {
+          decision: message.decision,
+          selected: checked.result.status === "answered" ? checked.result.selected : [],
+          text: checked.result.status === "answered" ? checked.result.text : "",
+        });
+        return;
+      }
       case "decide": {
         const run = this.targetRun(message);
         const asked = run?.approvals?.find((/** @type {any} */ a) => a.id === message.id);
-        if (asked?.name === "run_tests" || asked?.name === "run") {
+        if (!run || !asked) return;
+        // Strict cross-kind isolation: command/edit decide never resolves ask_user cards,
+        // and answer/skip decisions never resolve command/edit/file approvals.
+        if (asked.kind === asks.ASK_TOOL_NAME || asked.name === asks.ASK_TOOL_NAME) {
+          if (this.view && message.id) {
+            void this.tryPost(this.view, { type: "ask-ack", id: String(message.id), chatId: String(message.chatId || ""), ok: false, error: "Invalid decision for question card." });
+          }
+          return;
+        }
+        if (message.decision === "answer" || message.decision === "skip") return;
+        if (asked.name === "run_tests" || asked.name === "run") {
           // Answered only from the card in its own chat, on screen.
           if (message.chatId !== run.id || this.chat?.id !== run.id || !["allow", "decline"].includes(message.decision)) return;
           const remember = message.remember === true;
           const note = asked.name === "run" && typeof message.note === "string" ? message.note : "";
           run.engine.decide(message.id, { decision: message.decision, remember, ...(asked.name === "run" ? { note } : {}) });
-        } else if (asked) run.engine.decide(message.id, { decision: message.decision, note: message.note });
+        } else {
+          if (!["allow", "decline"].includes(message.decision)) return;
+          run.engine.decide(message.id, { decision: message.decision, note: message.note });
+        }
         return;
       }
       case "previewApproval": {
         // The change a card is asking about, opened as a diff before you answer (nothing is changed by looking).
         const run = this.targetRun(message);
         const asked = run?.approvals.find((/** @type {any} */ a) => a.id === message.id);
-        if (!run || !asked) return;
+        if (!run || !asked || asked.kind === asks.ASK_TOOL_NAME || asked.name === asks.ASK_TOOL_NAME) return;
         const why = await run.tools.previewChange(asked.name, asked.args);
         if (why) vscode.window.showInformationMessage(`Solder: ${why}`);
         return;
@@ -6209,13 +6261,14 @@ class SolderPanel {
   }
 
   /**
-   * Show a VS Code notification when a reply finishes, fails, or pauses for approval while away (and enabled).
-   * @param {"approval" | "done" | "error"} kind @param {string} chatId @param {string} title @param {string} [detail]
+   * Show a VS Code notification when a reply finishes, fails, or pauses for approval/answer while away (and enabled).
+   * @param {"approval" | "ask" | "done" | "error"} kind @param {string} chatId @param {string} title @param {string} [detail]
    */
   notifyAway(kind, chatId, title, detail = "") {
     if (!notifyWhenAway() || !this.isAwayForNotify()) return;
     const name = title || "a chat";
-    const text = kind === "approval" ? `Solder is waiting for your approval in "${name}".`
+    const text = kind === "ask" ? `Solder is waiting for your answer in "${name}".`
+      : kind === "approval" ? `Solder is waiting for your approval in "${name}".`
       : kind === "error" ? `Solder hit a problem in "${name}"${detail ? `: ${detail}` : ""}.`
       : detail ? `Solder ${detail} in "${name}".` : `Solder finished in "${name}".`;
     const show = kind === "error" ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
@@ -6239,10 +6292,12 @@ class SolderPanel {
     if (others.length) {
       const waiting = others.filter((r) => r.approvals.length > 0);
       const focus = waiting[0] || others[0];
+      const waitingAsk = waiting.length > 0 && focus.approvals.some((/** @type {any} */ a) => a.kind === asks.ASK_TOOL_NAME || a.name === asks.ASK_TOOL_NAME);
       return {
         id: focus.id,
         title: focus.chat?.title || "another chat",
         waiting: waiting.length > 0,
+        ...(waitingAsk ? { waitingKind: "ask" } : {}),
         count: others.length,
         waitingCount: waiting.length,
       };
@@ -6429,13 +6484,33 @@ class SolderPanel {
    */
   approvalCards(chat) {
     const run = this.runs.get(chat.id);
-    return (run ? run.approvals : []).map((/** @type {any} */ a) => ({ id: a.id, chatId: chat.id, name: String(a.name || ""), label: a.label, reason: a.reason, content: a.name === "write_file" ? String(a.args.content || "").slice(0, 2000) : "",
-      ...(a.name === "run_tests" ? { command: a.command, cwd: a.cwd } : {}),
-      ...(a.name === "run" ? { command: String(a.command || ""), cwd: String(a.cwd || ""), repeatable: true,
-        ...(commandRunner.normalizeExplanation(a.explanation) ? { explanation: commandRunner.normalizeExplanation(a.explanation) } : {}) } : {}),
-      ...(a.name === "edit_file" ? { removed: String(a.args.old_text ?? "").slice(0, 1200), added: String(a.args.new_text ?? "").slice(0, 1200),
-        cut: String(a.args.old_text ?? "").length > 1200 || String(a.args.new_text ?? "").length > 1200 } : {}),
-      diff: a.name === "edit_file" || a.name === "write_file" }));
+    return (run ? run.approvals : []).map((/** @type {any} */ a) => {
+      if (a.kind === asks.ASK_TOOL_NAME || a.name === asks.ASK_TOOL_NAME) {
+        return {
+          id: a.id,
+          chatId: chat.id,
+          kind: asks.ASK_TOOL_NAME,
+          name: asks.ASK_TOOL_NAME,
+          callId: a.callId || "",
+          index: a.index,
+          total: a.total,
+          question: a.question,
+          mode: a.mode,
+          options: Array.isArray(a.options) ? a.options : [],
+          ...(typeof a.recommended === "number" ? { recommended: a.recommended } : {}),
+        };
+      }
+      return {
+        id: a.id, chatId: chat.id, name: String(a.name || ""), label: a.label, reason: a.reason,
+        content: a.name === "write_file" ? String(a.args.content || "").slice(0, 2000) : "",
+        ...(a.name === "run_tests" ? { command: a.command, cwd: a.cwd } : {}),
+        ...(a.name === "run" ? { command: String(a.command || ""), cwd: String(a.cwd || ""), repeatable: true,
+          ...(commandRunner.normalizeExplanation(a.explanation) ? { explanation: commandRunner.normalizeExplanation(a.explanation) } : {}) } : {}),
+        ...(a.name === "edit_file" ? { removed: String(a.args.old_text ?? "").slice(0, 1200), added: String(a.args.new_text ?? "").slice(0, 1200),
+          cut: String(a.args.old_text ?? "").length > 1200 || String(a.args.new_text ?? "").length > 1200 } : {}),
+        diff: a.name === "edit_file" || a.name === "write_file",
+      };
+    });
   }
 
   post() {
@@ -6644,6 +6719,20 @@ class SolderPanel {
         const step = steps.get(message.tool_call_id);
         if (!step) continue;
         const meta = message.meta || {};
+        if (asks.validRecord(meta.ask)) {
+          Object.assign(step, {
+            kind: "ask",
+            key: "a" + index,
+            at: index,
+            pending: false,
+            ask: meta.ask,
+            summary: meta.summary || asks.formatSummary(meta.ask),
+            failed: !!meta.failed,
+            hasOutput: false,
+            steer: meta.steer || "",
+          });
+          continue;
+        }
         const subChanges = Array.isArray(meta.changes) ? meta.changes : null;
         const subRemaining = subChanges ? subChanges.filter((/** @type {any} */ c) => c?.path && !c.undone).length : 0;
         if (meta.testStep) step.id = meta.testStep;
@@ -6687,6 +6776,11 @@ class SolderPanel {
         step.running = true;
         step.label = sub.label;
         step.since = sub.since;
+      } else if (step.name === asks.ASK_TOOL_NAME) {
+        step.running = false;
+        if (activeRun && activeRun.approvals?.some((/** @type {any} */ a) => (a.kind === asks.ASK_TOOL_NAME || a.name === asks.ASK_TOOL_NAME) && a.callId === step.id)) {
+          step.label = "Waiting for your answer";
+        }
       } else if (step.name === "run") {
         step.hasOutput = !!(step.commandPreview || step.label !== "Run");
         const runLive = live?.status === "running" ? live : null;

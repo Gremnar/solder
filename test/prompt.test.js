@@ -7,9 +7,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { brainToolDefinitions, TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
+const { ASK, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "74e7df436f0c2373";
+const PINNED = "9cabce7202b505e7";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -85,6 +85,7 @@ function everything() {
     withScratch: systemPrompt({ workspace: "C:\\work", scratchFolder: "C:\\Scratch\\c1" }),
     readOnly: systemPrompt({ workspace: "C:\\work", skillsFolder: "C:\\Skills", scratchFolder: "C:\\Scratch\\c1", readOnly: true }),
     tools: toolDefinitions(), brainTools: [brainToolDefinitions(false), brainToolDefinitions(true)],
+    ask: ASK,
     testTool: TESTS, testSystem: testSystem(systemPrompt({ workspace: "fixture" })),
     command: { ...RUN, declined: [RUN.declined(), RUN.declined("use pytest -k auth")] },
     commandTools: [false, true].map(tests => ({
@@ -235,6 +236,7 @@ test("the Assist lane's texts match their own pinned fingerprint", () => {
 test("every shared text, as the Assist lane says it, is in first person: none says \"the user\"", () => {
   const all = everything();
   const texts = [...Object.values(all.texts), ...Object.values(all.results), ...Object.values(all.subagent), ...all.context,
+    ASK.tool.function.description, ASK.unavailable, ASK.invalid, ASK.pendingSibling, ASK.cancelled, ASK.interrupted,
     ...Object.values(toolDefinitions()).map((/** @type {any} */ d) => d.function.description)];
   const left = texts.map((t) => assistText(String(t))).filter((t) => /the user/i.test(t));
   assert.deepEqual(left, []);

@@ -8,7 +8,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Engine, pinnedPrefixOf, parseArguments, labelOf } = require("../src/engine.js");
-const { RUN, TESTS, TEXTS, systemPrompt, toolDefinitions, testSystem, runSystem, ASSIST } = require("../src/prompt.js");
+const { ASK, RUN, TESTS, TEXTS, systemPrompt, toolDefinitions, testSystem, runSystem, ASSIST } = require("../src/prompt.js");
 
 const args = { command: "npm test" };
 const runCall = { name: "run", arguments: JSON.stringify(args), id: "same-id" };
@@ -74,13 +74,13 @@ test("Disabled and Node-only requests leave base prompt and Assist lane unchange
   await none.engine.ask(none.chat, "Look");
   for (const req of none.requests) {
     assert.equal(req.messages[0].content, base());
-    assert.deepEqual(req.tools, toolDefinitions());
+    assert.deepEqual(req.tools, [...toolDefinitions(), ASK.tool]);
   }
   const node = fixture({ settings: { runEnabled: false, testRunner: true }, calls: [[readCall], []] });
   await node.engine.ask(node.chat, "Look");
   for (const req of node.requests) {
     assert.equal(req.messages[0].content, testSystem(base()));
-    assert.deepEqual(req.tools, [...toolDefinitions(), TESTS.tool]);
+    assert.deepEqual(req.tools, [...toolDefinitions(), ASK.tool, TESTS.tool]);
   }
   assert.ok(!offered({ tools: toolDefinitions() }) && !offered({ tools: toolDefinitions(true) }));
   assert.ok(!/- run(_tests)?:/.test(ASSIST.setup({ workspace: "sample" })));
@@ -94,7 +94,7 @@ test("run tool schema and system guidance are concise and PowerShell-aware witho
   await both.engine.ask(both.chat, "Look");
   for (const req of only.requests) {
     const system = req.messages[0].content, run = req.tools.at(-1).function;
-    assert.deepEqual(names(req), [...names({ tools: toolDefinitions() }), "run"]);
+    assert.deepEqual(names(req), [...names({ tools: toolDefinitions() }), "ask_user", "run"]);
     assert.equal(system, runSystem(base(), false));
     assert.match(system, /built-in file, search, edit, diagnostics, and Git tools/);
     assert.match(run.description, /PowerShell on Windows/);

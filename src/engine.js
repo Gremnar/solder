@@ -17,13 +17,15 @@ const crypto = require("node:crypto");
 const { Cancelled, sessionId } = require("./gateway.js");
 const { testFiles, testArgsProblem } = require("./test-runner.js");
 const { validCommand, commandProblem, normalizeExplanation } = require("./command-runner.js");
-const { BRAIN_TOOL_NAMES, BRAIN_TOOLS_SPEC, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { ASK, BRAIN_TOOL_NAMES, BRAIN_TOOLS_SPEC, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
+const { ASK_TOOL_NAME, MAX_CARDS, normalizeQuestion, canonicalKey, validateAnswer, formatToolOutput, buildRecord, validRecord, formatSummary, formatHistoryLine } = require("./asks.js");
 const coordination = require("./coordination.js");
 const { normalizeLockPath } = require("./runs.js");
 const { automaticWorkers, scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
 
 /** Whether one tool call is non-mutating (delegate is read-only unless mode === "edit"; brain_page is read-only unless save/archive). @param {string} name @param {any} args */
 function isReadOnlyCall(name, args) {
+  if (name === ASK_TOOL_NAME) return true;
   if (name === "delegate") return delegateMode(args) !== "edit";
   if (name === "brain_page") return !["save", "archive"].includes(args?.action);
   if (name === "recall_history") return true;
@@ -173,7 +175,7 @@ function estimate(text) {
  * }} Host
  *   imageUrl: a stored attachment or this run's Preview frame as a data URL, or null when it's gone
  * @typedef {{model: string, effort?: string, compactAt: number, maxRounds: number, assistMaxRounds?: number, assistCarryTokens?: number, modelAllowed?: ((id: string) => boolean) | null,
- *            isSubagent?: boolean, testRunner?: boolean, runOffered?: boolean, runEnabled?: boolean, readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
+ *            isSubagent?: boolean, interactive?: boolean, testRunner?: boolean, runOffered?: boolean, runEnabled?: boolean, readOnly?: boolean, assistTwinOf?: (model: string) => string, cacheDiscount?: string | null}} Settings
  *   assistTwinOf: a Tool model's Assist twin on offer ("" for none): it writes summaries and titles, free of the allowance
  *   readOnly: Solder's read-only mode: the tools that change files are neither offered nor run
  */
@@ -198,8 +200,10 @@ class Engine {
     this.emit = onEvent;
     this.retryDelays = retryDelays;
     this.now = now;
-    /** @type {Map<string, (decision: {decision: string, note?: string}) => void>} */
+    /** @type {Map<string, (decision: {decision: string, note?: string, remember?: boolean, selected?: number[], text?: string}) => void>} */
     this.approvals = new Map();
+    /** Per-turn set of canonicalized skipped `ask_user` keys to suppress duplicate re-asks in the same turn. @type {Set<string>} */
+    this.skippedQuestions = new Set();
     /** @type {{id:string, name:string} | undefined} */
     this.pendingExecution = undefined;
     /** While a command is queued, steering can interrupt the folder wait without stopping a running program.
@@ -384,7 +388,7 @@ class Engine {
     this.approvals.clear();
   }
 
-  /** Your answer to an approval card. @param {string} id @param {{decision: string, note?: string, remember?: boolean}} decision */
+  /** Your answer to an approval or clarification card. @param {string} id @param {{decision: string, note?: string, remember?: boolean, selected?: number[], text?: string}} decision */
   decide(id, decision) {
     const resolve = this.approvals.get(id);
     if (resolve) { this.approvals.delete(id); resolve(decision); }
@@ -514,6 +518,7 @@ class Engine {
     if (batchAlive(chat.batchOwner)) throw new Error("Another window is still working on this batch.");
     this.busy = true;
     this.steers = [];
+    this.skippedQuestions.clear();
     this.previousScouts.clear();
     const controller = this.controller = new AbortController();
     this.emit({ type: "busy", chat: chat.id, busy: true });
@@ -613,7 +618,7 @@ class Engine {
       /** @type {Stored} */
       let assistant;
       let unread = "";
-      let offeredWorkers = false, offeredWrites = !settings.readOnly, offeredTests = false, offeredRun = false;
+      let offeredWorkers = false, offeredWrites = !settings.readOnly, offeredTests = false, offeredRun = false, offeredAsk = false;
       let interrupted = false;
       const assistLane = laneOf(model, settings) === "assist";
       if (assistLane) {
@@ -712,6 +717,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const { system, tools } = executionPrefix(chat, effectiveSettings, prefix);
         offeredTests = tools.some(tool => tool.function.name === "run_tests");
         offeredRun = tools.some(tool => tool.function.name === "run");
+        offeredAsk = tools.some(tool => tool.function.name === ASK_TOOL_NAME);
         offeredWorkers = tools.some(tool => tool.function.name === "delegate");
         offeredWrites = tools.some(tool => tool.function.name === "edit_file");
         const offeredChanges = tools.some(tool => tool.function.name === "changes");
@@ -757,7 +763,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           chat.tokenRatio = Math.min(2, Math.max(0.75, reply.usage.prompt_tokens / sentEstimate));
         }
         this._spend(chat, reply.usage, reply.credits);
-        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, brainMode, offeredChanges);
+        this._watchCacheDrop(chat, model, reply.usage, offeredWorkers, offeredTests, offeredRun, brainMode, offeredChanges, offeredAsk);
         attribute(chat, made, reply.usage?.prompt_tokens || Math.round(sentEstimate * (chat.tokenRatio || 1)));
         this.emit({ type: "reply", chat: chat.id, model: modelOf(chat, settings), ms: reply.ms ?? 0, prompt: reply.usage?.prompt_tokens || 0,
           cached: cachedTokens(reply.usage), completion: reply.usage?.completion_tokens || 0, thinking: thinkingTokens(reply.usage),
@@ -836,7 +842,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
       const firstResult = chat.messages.length;
       const workerRefusal = await this._batch(chat, assistant, interrupted, maxRounds - rounds, signal, unread,
-        offeredWorkers && !interrupted, offeredWrites, offeredTests, offeredRun);
+        offeredWorkers && !interrupted, offeredWrites, offeredTests, offeredRun, offeredAsk);
       if (signal.aborted) throw new Cancelled();
       // A finished assignment can exceed the retention cap or fail after it
       // claimed the old thread. Stop offering that ID in the very next request.
@@ -1020,9 +1026,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * @param {boolean} [offeredWrites] whether this request allowed changes when it left the host
    * @param {boolean} [offeredTests] actual outbound test tool, never inferred from the reply
    * @param {boolean} [offeredRun] actual outbound run tool, likewise
+   * @param {boolean} [offeredAsk] actual outbound ask_user tool, likewise
    * @returns {Promise<boolean>} only unavailable workers were requested
    */
-  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false, offeredWrites = false, offeredTests = false, offeredRun = false) {
+  async _batch(chat, assistant, cutOff, roundsLeft, signal, unread = "", offeredWorkers = false, offeredWrites = false, offeredTests = false, offeredRun = false, offeredAsk = false) {
     const calls = assistant.tool_calls || [];
     const failure = new AbortController();
     /** @type {Error | null} */
@@ -1049,6 +1056,11 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     // waits, checked files before the rest were written, and reported the errors a half-made change always has.)
     const group = calls[0]?.id || "";
     const parsedAll = calls.map((call, index) => parseArguments(call.function.name, call.function.arguments, cutOff && index === calls.length - 1));
+    // Dedicated sequential handling for `ask_user` batches (Alloy 3.2.29 parity): never execute non-ask siblings.
+    if (calls.some((call) => call.function.name === ASK_TOOL_NAME)) {
+      await this._askBatch(chat, calls, parsedAll, cutOff, roundsLeft, signal, assistLane, offeredAsk);
+      return false;
+    }
     // By the arguments as they're run (another agent's name for path, a call's slips forgiven), not as written.
     const editsTo = calls.map((other, index) => GROUPED.has(other.function.name) ? pathKey(parsedAll[index].args.path) : "");
     // Reads started ahead of their turn (see READS_AT_ONCE): the call's place in the reply, and its result on the way.
@@ -1573,6 +1585,179 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
   }
 
   /**
+   * Handle a reply containing one or more `ask_user` calls (Alloy 3.2.29 parity).
+   * Non-`ask_user` siblings never execute; valid 1..5 batches present cards sequentially with immediate per-card
+   * persistence, duplicate-skip suppression within the turn, clean Stop/Steer handling, and a single continuation.
+   * @param {Chat} chat @param {any[]} calls @param {{args: any, problem?: string}[]} parsedAll
+   * @param {boolean} cutOff @param {number} roundsLeft @param {AbortSignal} signal
+   * @param {boolean} assistLane @param {boolean} offeredAsk
+   */
+  async _askBatch(chat, calls, parsedAll, cutOff, roundsLeft, signal, assistLane, offeredAsk) {
+    const settings = this.settings();
+    const askIndices = calls.map((c, i) => (c.function.name === ASK_TOOL_NAME ? i : -1)).filter((i) => i >= 0);
+    const total = askIndices.length;
+    const eligible = offeredAsk && !assistLane && !settings.isSubagent && settings.interactive !== false;
+    const validBatch = eligible && total >= 1 && total <= MAX_CARDS && !cutOff && askIndices.every((i) => !parsedAll[i].problem);
+    /** @type {Stored[]} */
+    const added = [];
+    let batchDirty = false;
+
+    if (!validBatch) {
+      const askError = !eligible ? ASK.unavailable : ASK.invalid;
+      const askSummary = !eligible ? "Question unavailable" : "Invalid question";
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i];
+        const name = call.function.name;
+        const label = labelOf(name, parsedAll[i].args);
+        const isAsk = name === ASK_TOOL_NAME;
+        /** @type {Stored} */
+        const message = {
+          role: "tool",
+          tool_call_id: call.id,
+          content: isAsk ? askError : ASK.pendingSibling,
+          meta: { name, label, summary: isAsk ? askSummary : "Not run: " + label, failed: true },
+        };
+        chat.messages.push(message);
+        added.push(message);
+        batchDirty = true;
+      }
+    } else {
+      let cardNumber = 0;
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i];
+        const name = call.function.name;
+        const parsed = parsedAll[i];
+        const label = labelOf(name, parsed.args);
+        if (name !== ASK_TOOL_NAME) {
+          /** @type {Stored} */
+          const sibling = {
+            role: "tool",
+            tool_call_id: call.id,
+            content: ASK.pendingSibling,
+            meta: { name, label, summary: "Not run: " + label, failed: true },
+          };
+          chat.messages.push(sibling);
+          added.push(sibling);
+          batchDirty = true;
+          continue;
+        }
+        cardNumber++;
+        const norm = parsed.args;
+        const key = canonicalKey(norm);
+        /** @type {import("./asks.js").AskResult} */
+        let result;
+        let content = "";
+        let failed = false;
+
+        if (signal.aborted) {
+          result = { status: "cancelled" };
+          content = ASK.cancelled;
+          failed = true;
+        } else if (this.steers.length) {
+          result = { status: "cancelled" };
+          content = TEXTS.notRunSteered;
+          failed = true;
+        } else if (this.skippedQuestions.has(key)) {
+          result = { status: "skipped" };
+          content = formatToolOutput(norm, result);
+          failed = false;
+        } else {
+          const id = crypto.randomUUID();
+          const asked = Date.now();
+          const answer = await new Promise((resolve) => {
+            this.approvals.set(id, resolve);
+            this.emit({
+              type: "approval",
+              kind: ASK_TOOL_NAME,
+              chat: chat.id,
+              id,
+              callId: call.id,
+              name: ASK_TOOL_NAME,
+              label,
+              index: cardNumber,
+              total,
+              question: norm.question,
+              mode: norm.mode,
+              options: norm.options,
+              ...(norm.recommended !== undefined ? { recommended: norm.recommended } : {}),
+            });
+          });
+          this.waited = (this.waited || 0) + (Date.now() - asked);
+          this.emit({ type: "approval-done", chat: chat.id, id, decision: answer.decision });
+          if (signal.aborted) {
+            result = { status: "cancelled" };
+            content = ASK.cancelled;
+            failed = true;
+          } else if (answer.decision === "withdrawn") {
+            result = { status: "cancelled" };
+            content = TEXTS.notRunSteered;
+            failed = true;
+          } else {
+            const checked = validateAnswer(
+              norm,
+              answer.decision,
+              Array.isArray(answer.selected) ? answer.selected : [],
+              typeof answer.text === "string" ? answer.text : "",
+            );
+            if (checked.ok) {
+              result = checked.result;
+              if (result.status === "skipped") this.skippedQuestions.add(key);
+              content = formatToolOutput(norm, result);
+              failed = false;
+            } else {
+              result = { status: "cancelled" };
+              content = ASK.cancelled;
+              failed = true;
+            }
+          }
+        }
+
+        const record = buildRecord(norm, cardNumber, total, result);
+        /** @type {Stored} */
+        const message = {
+          role: "tool",
+          tool_call_id: call.id,
+          content,
+          meta: {
+            name: ASK_TOOL_NAME,
+            label,
+            summary: formatSummary(record),
+            failed,
+            ask: record,
+          },
+        };
+        chat.messages.push(message);
+        added.push(message);
+        // Immediate per-card persistence before presenting card i + 1 (or returning).
+        await this._save(chat);
+        batchDirty = false;
+        this.emit({ type: "message", chat: chat.id });
+      }
+    }
+
+    const last = added[added.length - 1];
+    if (last) {
+      const notes = [];
+      if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) notes.push(TEXTS.wrapUp(roundsLeft));
+      if (this.steers.length && !signal.aborted) {
+        const { text, content: steerContent } = this._takeSteer();
+        notes.push(steerContent);
+        last.meta.steer = text;
+        last.meta.keep = [last.meta.keep, steerContent].filter(Boolean).join("\n\n");
+        this.emit({ type: "steer-sent", chat: chat.id, text });
+      }
+      if (notes.length) {
+        last.content += "\n\n" + notes.join("\n\n");
+        batchDirty = true;
+      }
+    }
+    if (batchDirty) {
+      await this._save(chat);
+      this.emit({ type: "message", chat: chat.id });
+    }
+  }
+
+  /**
    * Whether a reply's results get TEXTS.groupChanges: the Tool lane, changes allowed, a reply that only looked and read
    * GROUP_CUE_FILES or more different files (reads that worked), and not yet said in this task.
    * @param {Chat} chat @param {any[]} calls @param {Stored[]} added @param {{args: any}[]} parsedAll
@@ -2027,7 +2212,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
    * unexplained cache drop.
    * @param {Chat} chat @param {string} model @param {any} usage @param {boolean} workers @param {boolean} [tests] @param {boolean} [run] @param {number} [memoryTools] @param {boolean} [changes]
    */
-  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, brainMode = "off", changes = true) {
+  _watchCacheDrop(chat, model, usage, workers, tests = false, run = false, brainMode = "off", changes = true, ask = false) {
     const prompt = Number(usage?.prompt_tokens) || 0;
     if (!(prompt > 0)) return;
     const cached = cachedTokens(usage);
@@ -2036,6 +2221,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const u = /** @type {any} */ (chat.usage);
     const prev = u.lastReply;
     if (prev && prev.epoch === epoch && prev.model === model && prev.workers === workers && !!prev.tests === tests && !!prev.run === run
+      && (prev.ask === undefined || !!prev.ask === ask)
       && (prev.changes === undefined || !!prev.changes === changes)
       && (prev.brainMode === undefined || prev.brainMode === brainMode)
       && prev.prompt >= CACHE_DROP_MIN_PROMPT && prev.cached >= CACHE_DROP_MIN_PREV_CACHED
@@ -2044,7 +2230,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       u.cacheDrops = (u.cacheDrops || 0) + 1;
       this.emit({ type: "cache-drop", chat: chat.id, prompt, cached, prevPrompt: prev.prompt, prevCached: prev.cached, idleMs });
     }
-    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, brainMode, changes };
+    u.lastReply = { at: nowMs, epoch, model, prompt, cached, workers, tests, run, brainMode, changes, ask };
   }
 
   /**
@@ -2275,8 +2461,25 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const message = chat.messages[index];
       if (message.role === "tool") { answered.add(message.tool_call_id); continue; }
       if (message.role !== "assistant") continue;
-      for (const call of message.tool_calls || []) {
+      const calls = message.tool_calls || [];
+      const askParsed = calls.map((/** @type {any} */ c) => c.function.name === ASK_TOOL_NAME ? parseArguments(ASK_TOOL_NAME, c.function.arguments, false) : null);
+      const askTotal = askParsed.filter(Boolean).length;
+      const validAskBatch = askTotal >= 1 && askTotal <= MAX_CARDS && askParsed.every((/** @type {any} */ p) => !p || !p.problem);
+      let askIndex = 0;
+      for (let at = 0; at < calls.length; at++) {
+        const call = calls[at];
+        const isAsk = call.function.name === ASK_TOOL_NAME;
+        if (isAsk) askIndex++;
         if (answered.has(call.id)) continue;
+        if (isAsk && why !== TEXTS.notRunLimit) {
+          const norm = validAskBatch ? askParsed[at]?.args : null;
+          if (norm) {
+            const record = buildRecord(norm, askIndex, askTotal, { status: "cancelled" });
+            chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.cancelled, meta: { name: ASK_TOOL_NAME,
+              label: labelOf(ASK_TOOL_NAME, norm), summary: formatSummary(record), failed: true, ask: record } });
+            continue;
+          }
+        }
         const args = parseArguments(call.function.name, call.function.arguments, false).args;
         chat.messages.push({ role: "tool", tool_call_id: call.id, content: why, meta: { name: call.function.name,
           label: labelOf(call.function.name, args), summary: "Not run: " + labelOf(call.function.name, args), failed: true } });
@@ -3090,7 +3293,7 @@ function trim(chat, compactAt = 100_000, options = {}) {
     kept += estimate(message.content) * ratio;
     const budget = cached ? compactAt : thisTask.has(message) ? ceiling : KEEP_RESULTS_TOKENS;
     const keepLen = message.meta?.keep && String(message.content).endsWith(String(message.meta.keep)) ? String(message.meta.keep).length + 2 : 0;
-    if (!fresh.has(message) && kept > budget && message.content.length - keepLen > STUB_MIN_CHARS) {
+    if (!fresh.has(message) && !message.meta?.ask && kept > budget && message.content.length - keepLen > STUB_MIN_CHARS) {
       message.meta.stub = true;
       cut = true;
     }
@@ -3367,14 +3570,31 @@ function taskRefusal(chat, name, label) {
   return { output: texts.unavailable, summary, failed: true };
 }
 
+/** Who is offered `ask_user`: interactive Tool-lane parent chats (both read-only and write modes),
+ * never subagents, Assist lane, or non-interactive background runs. Stable across parent turns to preserve KV cache.
+ * @param {Chat} chat @param {any} settings */
+function offersAskUser(chat, settings) {
+  return !settings?.isSubagent && settings?.interactive !== false && laneOf(modelOf(chat, settings), settings) === "tool";
+}
+
 /** Transient capabilities, identical in the preview and actual request. Never write them to the chat's pinned prefix.
- * A prefix saved by another version (its first line differs) offers neither.
+ * A prefix saved by another version (its first line differs) offers neither `run` nor `run_tests`.
  * @template {{system:string, tools:any[]}} T @param {Chat} chat @param {any} settings @param {T} prefix */
 function executionPrefix(chat, settings, prefix) {
   const offer = offersExecution(chat, settings);
   const tests = offer && settings?.testRunner === true, run = offer && (settings?.runOffered ?? settings?.runEnabled) === true;
   const system = run ? runSystem(prefix.system, tests) : tests && testSystem(prefix.system);
-  return system ? { ...prefix, system, tools: [...prefix.tools, ...(tests ? [TESTS.tool] : []), ...(run ? [RUN.tool(tests)] : [])] } : prefix;
+  const ask = offersAskUser(chat, settings);
+  const baseTools = prefix.tools.some((t) => t.function?.name === ASK_TOOL_NAME)
+    ? prefix.tools.filter((t) => t.function?.name !== ASK_TOOL_NAME)
+    : prefix.tools;
+  const extra = [
+    ...(ask ? [ASK.tool] : []),
+    ...(system && tests ? [TESTS.tool] : []),
+    ...(system && run ? [RUN.tool(tests)] : []),
+  ];
+  if (!system && !extra.length && baseTools === prefix.tools) return prefix;
+  return { ...prefix, ...(system ? { system } : {}), tools: [...baseTools, ...extra] };
 }
 
 /** @param {Chat} chat @param {string} liveSystem @param {any} settings */
@@ -3395,6 +3615,14 @@ function basePrefix(chat, liveSystem, settings) {
 
 /** A call's arguments checked against its definition. */
 function parseArguments(/** @type {string} */ name, /** @type {string} */ text, /** @type {boolean} */ cutOff) {
+  if (name === ASK_TOOL_NAME) {
+    if (cutOff) return { args: {}, problem: ASK.invalid };
+    let raw;
+    try { raw = JSON.parse(text); } catch { return { args: {}, problem: ASK.invalid }; }
+    const normalized = normalizeQuestion(raw);
+    if (!normalized) return { args: {}, problem: ASK.invalid };
+    return { args: normalized, problem: "" };
+  }
   if (name === "run_tests") {
     if (cutOff) return { args: {}, problem: TEXTS.cutOff };
     let args;
@@ -3497,6 +3725,10 @@ function fingerprint(name, args) {
 
 /** A short label for a step line: "read_file src/a.js". */
 function labelOf(/** @type {string} */ name, /** @type {any} */ args) {
+  if (name === ASK_TOOL_NAME) {
+    const q = typeof args?.question === "string" ? args.question.replace(/\s+/g, " ").trim() : "";
+    return q ? `Question: ${q.length > 80 ? q.slice(0, 79) + "…" : q}` : "Question";
+  }
   if (name === "run_tests") return (args.scratch ? "Scratch tests" : "Workspace tests") + (args.files ? " · " + args.files.join(", ").slice(0, 120) : "");
   if (name === "run") {
     const raw = typeof args.command === "string" && args.command.trim()
@@ -3629,7 +3861,17 @@ function transcriptOf(chat, start, end, budget) {
   const short = (/** @type {string} */ text, /** @type {number} */ max) =>
     text.length > max ? text.slice(0, Math.floor(max * 0.8)) + "\n…(shortened)…\n" + text.slice(-Math.floor(max * 0.2)) : text;
   if (chat.compaction) parts.push({ text: `(Summary of what came before:)\n${chat.compaction.summary}`, yours: true });
-  for (const message of chat.messages.slice(start, end)) {
+  // Preserve up to the 5 most recent answered/skipped clarification decisions as high-priority user choices.
+  const recentAskIndices = new Set();
+  for (let i = Math.min(end, chat.messages.length) - 1; i >= start && recentAskIndices.size < MAX_CARDS; i--) {
+    const m = chat.messages[i];
+    if (m?.role === "tool" && validRecord(m.meta?.ask) && (m.meta.ask.status === "answered" || m.meta.ask.status === "skipped")) {
+      recentAskIndices.add(i);
+    }
+  }
+  const sliced = chat.messages.slice(start, end);
+  for (let offset = 0; offset < sliced.length; offset++) {
+    const message = sliced[offset];
     if (message.role === "user") parts.push({ text: `Me: ${short(message.content, 6000)}`, yours: true });
     else if (message.role === "assistant") {
       if (message.content.trim()) parts.push({ text: `You: ${short(message.content.trim(), 3000)}`, yours: false });
@@ -3640,6 +3882,12 @@ function transcriptOf(chat, start, end, budget) {
         parts.push({ text: `You called ${head} ${short(fn.arguments, 600)}`, yours: false });
       }
     } else if (message.role === "tool") {
+      if (validRecord(message.meta?.ask)) {
+        const keepAsk = recentAskIndices.has(start + offset);
+        parts.push({ text: formatHistoryLine(message.meta.ask), yours: keepAsk });
+        if (message.meta?.keep) parts.push({ text: short(message.meta.keep, 4000), yours: true });
+        continue;
+      }
       const replaced = !!(message.meta?.superseded || message.meta?.writtenOver || (message.meta?.failed && message.meta?.stub));
       const whole = !replaced && message.content.length <= 1500;
       parts.push({ text: `Result: ${replaced ? `(${message.meta.summary})` : short(message.content, 1500)}`, yours: false });
@@ -3699,18 +3947,18 @@ function pruneCompacted(chat) {
       delete m.meta.raw;
       delete m.meta.sent;
     }
-    if (m.role === "tool" && m.meta?.name !== "delegate" && typeof m.content === "string" && m.content.length > COMPACTED_TOOL_KEEP_CHARS) {
+    if (m.role === "tool" && m.meta?.name !== "delegate" && !m.meta?.ask && typeof m.content === "string" && m.content.length > COMPACTED_TOOL_KEEP_CHARS) {
       m.content = m.content.slice(0, COMPACTED_TOOL_KEEP_CHARS) + "\n…";
     } else if (m.role === "assistant") {
       if (Array.isArray(m.tool_calls) && m.tool_calls.some((/** @type {any} */ c) => c.extra_content !== undefined
-        || (typeof c?.function?.arguments === "string" && c.function.arguments.length > COMPACTED_ARG_KEEP_CHARS))) {
+        || (c?.function?.name !== ASK_TOOL_NAME && typeof c?.function?.arguments === "string" && c.function.arguments.length > COMPACTED_ARG_KEEP_CHARS))) {
         m.tool_calls = m.tool_calls.map((/** @type {any} */ c) => {
           let next = c;
           if (next.extra_content !== undefined) {
             const { extra_content: _sig, ...rest } = next;
             next = rest;
           }
-          if (typeof next?.function?.arguments === "string" && next.function.arguments.length > COMPACTED_ARG_KEEP_CHARS) {
+          if (next?.function?.name !== ASK_TOOL_NAME && typeof next?.function?.arguments === "string" && next.function.arguments.length > COMPACTED_ARG_KEEP_CHARS) {
             const parsed = parseArguments(next.function.name, next.function.arguments, false).args || {};
             /** @type {Record<string, any>} */
             const slim = {};
@@ -3731,7 +3979,7 @@ function pruneCompacted(chat) {
   }
 }
 
-module.exports = { Engine, allowsDelegation, allowsWorkerHistory, offersDelegation, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
+module.exports = { Engine, allowsDelegation, allowsWorkerHistory, offersDelegation, offersAskUser, outbound, trim, removeTurn, laterMessages, parseArguments, labelOf, estimate, transcriptOf, cleanTitle, titleExcerpt, breakdown, repeatReads, supersedeReads, tokenReport,
   estimateMessages, EFFORT_LEVELS, effortOf, higherEffort, promptCachingOf, effectiveCacheDiscount, epochCacheSettings, CacheDiscount, discountShare, discountVerdict, systemDelta, pinnedPrefixOf, pruneCompacted,
   KEEP_RESULTS_TOKENS, TRIM_SLACK_TOKENS, DEFAULT_COMPACT_AT_TOKENS, CACHED_COMPACT_AT_TOKENS, DEFAULT_MAX_ROUNDS, CACHED_MAX_ROUNDS, ASSIST_TO_TOOL_TOKENS, CACHED_ASSIST_TO_TOOL_TOKENS,
   MAX_BATCH_RESULT_CHARS, CACHED_BATCH_RESULT_CHARS, MAX_RESULT_CHARS, CACHED_RESULT_CHARS, COLD_SESSION_TOKENS, COMPACTED_TOOL_KEEP_CHARS, IN_TASK_CEILING };

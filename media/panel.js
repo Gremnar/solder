@@ -508,7 +508,14 @@
     const fresh = flatItems(now.chat.items).filter((/** @type {any} */ i) => i.kind === "answer" && !answers.has(i.text));
     if (fresh.length && fresh.length <= 2) announce("Solder: " + plain(fresh[fresh.length - 1].text));
     const asked = new Set(was.approvals.map((/** @type {any} */ a) => a.id));
-    for (const a of now.approvals) if (!asked.has(a.id)) announce("Approval needed: " + a.label);
+    for (const a of now.approvals) {
+      if (asked.has(a.id)) continue;
+      if (a.kind === "ask_user" || a.name === "ask_user") {
+        announce(a.total > 1 ? `Question ${a.index} of ${a.total}` : "Question");
+      } else {
+        announce("Approval needed: " + a.label);
+      }
+    }
   }
 
   const ICONS = {
@@ -2071,9 +2078,48 @@
     updateToBottom();
   }
 
+  /** Render a persisted `meta.ask` record as a collapsed `<details class="ask-history">` card. @param {any} item */
+  function askHistoryHtml(item) {
+    const rec = item.ask;
+    if (!rec) return "";
+    const status = String(rec.status || "interrupted");
+    const options = Array.isArray(rec.options) ? rec.options : [];
+    const selected = Array.isArray(rec.selected) ? rec.selected : [];
+    const rawText = typeof rec.text === "string" ? rec.text : "";
+    const labels = selected.map((/** @type {number} */ idx) => options[idx]).filter((/** @type {any} */ v) => typeof v === "string" && v);
+    const noteLine = rawText.replace(/\s+/g, " ").trim();
+    const outcome = status === "answered"
+      ? ([...labels, ...(noteLine ? [noteLine] : [])].join(" · ") || "Answered")
+      : status === "skipped" ? "Skipped"
+      : status === "cancelled" ? "Cancelled"
+      : "Interrupted";
+    const summaryText = `${String(rec.question || "").replace(/\s+/g, " ").trim()} — ${outcome}`;
+    const akey = (state?.chat?.id || "") + "|" + (item.id || item.key || "");
+    const isOpen = asksOpen.has(akey);
+    const badge = rec.total > 1 ? `<span class="ask-history-meta">Question ${Number(rec.index) || 1} of ${Number(rec.total)}</span>` : "";
+    const optsHtml = options.length
+      ? `<ul class="ask-history-opts">${options.map((/** @type {string} */ opt, /** @type {number} */ idx) => {
+          const picked = status === "answered" && selected.includes(idx);
+          const recTag = rec.recommended === idx ? " (recommended)" : "";
+          return `<li class="${picked ? "picked" : ""}">${picked ? "✓ " : "· "}${escape(opt)}${escape(recTag)}</li>`;
+        }).join("")}</ul>`
+      : "";
+    const ansHtml = status === "answered"
+      ? (rawText.trim()
+        ? `<div class="ask-history-ans"><span class="ask-history-ans-label">${options.length ? "Note:" : "Answer:"}</span> <span class="ask-history-ans-text">${escape(rawText)}</span></div>`
+        : `<div class="ask-history-ans"><span class="ask-history-ans-label">Answered:</span> ${escape(labels.join(" · "))}</div>`)
+      : `<div class="ask-history-ans muted">${escape(outcome)}</div>`;
+    const steered = item.steer ? `<div class="steered" data-enter="t:${escape(item.id || item.key || "")}"><span class="who">You, with this step</span>${escape(item.steer)}</div>` : "";
+    return `<details class="ask-history status-${escape(status)}" data-ask-history="${escape(item.id || item.key || "")}" data-enter="i:${escape(item.id || item.key || "")}"${isOpen ? " open" : ""}>` +
+      `<summary class="ask-history-summary"><span class="ask-history-summary-text" title="${escape(summaryText)}">${escape(summaryText)}</span>${ICONS.more}</summary>` +
+      `<div class="ask-history-body">${badge}<div class="ask-history-q">${escape(String(rec.question || ""))}</div>${optsHtml}${ansHtml}</div>` +
+      `</details>${steered}`;
+  }
+
   /** One chat item (not a step: those share a timeline) as HTML. Its entrance key is its message's, so it's stable. @param {any} item */
   function itemHtml(item) {
     const key = "i:" + (item.key ?? "x");
+    if (item.kind === "ask") return askHistoryHtml(item);
     if (item.kind === "user") {
       // Edit and Delete, on hover or focus, on your own messages (not while this chat is working, nor once summarised).
       const acts = item.changeable && !state.busy ? `<div class="msg-acts"><button data-edit-msg="${item.index}" title="Edit: take this message and everything after it back to the box" aria-label="Edit this message">${ICONS.pencil}</button>` +
@@ -2109,6 +2155,8 @@
   const openTurns = new Set();
   /** Compaction dividers you've opened (by chat and note key): they stay open when the chat is redrawn. */
   const notesOpen = new Set();
+  /** Clarification history cards you've opened (by chat and item id): they stay open when the chat is redrawn. */
+  const asksOpen = new Set();
 
   /**
    * A finished turn's steps as one row: how many, how many changed something, how long; click to see them (Review and
@@ -2255,6 +2303,7 @@
 
   /** @param {any} item */
   function step(item) {
+    if (item.ask) return askHistoryHtml(item);
     const hasOut = !!(item.hasOutput || item.output);
     const outText = item.output ?? stepOutputs.get(item.id);
     const shown = open.has(item.id) && hasOut;
@@ -2354,6 +2403,328 @@
   let shownFooter = "";
   let shownChatMenu = "";
 
+  const ASK_MAX_TEXT_CHARS = 2000;
+  /** Per-card unsubmitted drafts surviving chat switches & hide/show: `${chatId}:${cardId}` -> `{selected, text}`. @type {Map<string, {selected: number[], text: string}>} */
+  const askDrafts = new Map();
+  let renderedAskKey = "";
+  let askSubmittingKey = "";
+  let askStoppedKey = "";
+  let askErrorText = "";
+  /** @type {any} */
+  let activeAskCard = null;
+
+  /** Count Unicode codepoints cleanly (matches `src/asks.js` `MAX_TEXT_CHARS = 2000`). @param {string} text */
+  function askCodepoints(text) {
+    return Array.from(String(text || "")).length;
+  }
+
+  /** Refresh disabled states, submit enablement, limit warning, and error message on the mounted `#ask-dock` card. */
+  function updateAskControls() {
+    const dock = $("ask-dock");
+    if (!dock || !activeAskCard || !renderedAskKey) return;
+    const draft = askDrafts.get(renderedAskKey) || { selected: [], text: "" };
+    const cpLen = askCodepoints(draft.text);
+    const overLimit = cpLen > ASK_MAX_TEXT_CHARS;
+    const hasAnswer = draft.selected.length > 0 || draft.text.trim().length > 0;
+    const busy = askSubmittingKey === renderedAskKey;
+
+    const limitEl = /** @type {HTMLElement | null} */ (dock.querySelector(".ask-limit"));
+    if (limitEl) {
+      if (overLimit) {
+        limitEl.textContent = `${cpLen.toLocaleString("en-US")} / ${ASK_MAX_TEXT_CHARS.toLocaleString("en-US")} characters — shorten your answer to submit.`;
+        limitEl.classList.remove("hidden");
+      } else {
+        limitEl.textContent = "";
+        limitEl.classList.add("hidden");
+      }
+    }
+    const errEl = /** @type {HTMLElement | null} */ (dock.querySelector(".ask-error"));
+    if (errEl) {
+      if (askErrorText) {
+        errEl.textContent = askErrorText;
+        errEl.classList.remove("hidden");
+      } else {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+    }
+    const submitBtn = /** @type {HTMLButtonElement | null} */ (dock.querySelector('[data-ask-action="submit"]'));
+    const skipBtn = /** @type {HTMLButtonElement | null} */ (dock.querySelector('[data-ask-action="skip"]'));
+    const stopBtn = /** @type {HTMLButtonElement | null} */ (dock.querySelector('[data-ask-action="stop"]'));
+    const textEl = /** @type {HTMLTextAreaElement | null} */ (dock.querySelector(".ask-text"));
+    if (submitBtn) submitBtn.disabled = busy || !hasAnswer || overLimit;
+    if (skipBtn) skipBtn.disabled = busy;
+    if (stopBtn) stopBtn.disabled = busy;
+    if (textEl) textEl.disabled = busy;
+    dock.querySelectorAll(".ask-opt-input").forEach((el) => {
+      /** @type {HTMLInputElement} */ (el).disabled = busy;
+    });
+  }
+
+  /** Submit `"answer"` or `"skip"` for the currently mounted `#ask-dock` card. @param {"answer" | "skip"} decision */
+  function submitAsk(decision) {
+    if (!activeAskCard || !renderedAskKey || askSubmittingKey === renderedAskKey) return;
+    const draft = askDrafts.get(renderedAskKey) || { selected: [], text: "" };
+    if (decision === "answer") {
+      const cpLen = askCodepoints(draft.text);
+      if (cpLen > ASK_MAX_TEXT_CHARS) return;
+      if (draft.selected.length === 0 && draft.text.trim().length === 0) return;
+    }
+    askSubmittingKey = renderedAskKey;
+    askErrorText = "";
+    updateAskControls();
+    vscode.postMessage({
+      type: "decideAsk",
+      id: activeAskCard.id,
+      chatId: activeAskCard.chatId || state?.chat?.id || "",
+      decision,
+      selected: decision === "skip" ? [] : [...draft.selected],
+      text: decision === "skip" ? "" : draft.text,
+    });
+  }
+
+  /** Auto-resize the `#ask-dock` custom answer textarea. @param {HTMLTextAreaElement} ta */
+  function resizeAskTextarea(ta) {
+    ta.style.height = "auto";
+    const h = Number(ta.scrollHeight) || 0;
+    if (h > 0) ta.style.height = Math.min(h, 140) + "px";
+  }
+
+  /**
+   * Keyed DOM mount for active `ask_user` cards inside `#ask-dock`.
+   * Reuses the mounted DOM whenever `${chatId}:${card.id}` is unchanged so streaming/state updates
+   * never clobber radio/checkbox selections, custom textarea text, or focus.
+   * Uses strictly `document.createElement` + `.textContent` (zero raw `innerHTML`).
+   * @param {any} card
+   */
+  function renderAskDock(card) {
+    const dock = $("ask-dock");
+    if (!dock) return;
+    const chatId = card?.chatId || state?.chat?.id || "";
+    const key = card ? `${chatId}:${card.id}` : "";
+
+    // Clean up drafts for the active chat once its run finishes.
+    if (state && !state.busy && state.chat?.id) {
+      const prefix = state.chat.id + ":";
+      for (const k of [...askDrafts.keys()]) {
+        if (k.startsWith(prefix)) askDrafts.delete(k);
+      }
+    }
+
+    if (!card || (askStoppedKey && askStoppedKey === key)) {
+      if (renderedAskKey || !dock.classList.contains("hidden")) {
+        const hadFocus = dock.contains(document.activeElement);
+        dock.classList.add("hidden");
+        dock.textContent = "";
+        renderedAskKey = "";
+        activeAskCard = null;
+        askSubmittingKey = "";
+        askErrorText = "";
+        if (hadFocus && input && typeof input.focus === "function") input.focus();
+      }
+      if (!card) askStoppedKey = "";
+      return;
+    }
+
+    // Keyed stability: never rebuild DOM when the same card is already mounted.
+    if (key === renderedAskKey) {
+      activeAskCard = card;
+      updateAskControls();
+      return;
+    }
+
+    const hadFocusInDock = dock.contains(document.activeElement);
+    renderedAskKey = key;
+    activeAskCard = card;
+    askSubmittingKey = "";
+    askErrorText = "";
+    askStoppedKey = "";
+
+    const existing = askDrafts.get(key);
+    /** @type {{selected: number[], text: string}} */
+    const draft = existing
+      ? { selected: [...existing.selected], text: existing.text }
+      : { selected: [], text: "" };
+    askDrafts.set(key, draft);
+
+    dock.textContent = "";
+    const wrap = document.createElement("div");
+    wrap.className = "ask-card";
+    wrap.dataset.askId = String(card.id || "");
+    wrap.dataset.askChat = String(chatId);
+    wrap.dataset.askKey = key;
+
+    // Header
+    const head = document.createElement("div");
+    head.className = "ask-head";
+    const title = document.createElement("div");
+    title.className = "ask-title";
+    title.setAttribute("role", "status");
+    title.setAttribute("aria-live", "polite");
+    const total = Number(card.total) || 1;
+    const idxNow = Number(card.index) || 1;
+    title.textContent = total > 1 ? `Question ${idxNow} of ${total}` : "Question";
+    head.appendChild(title);
+    if (total > 1) {
+      const dots = document.createElement("div");
+      dots.className = "ask-dots";
+      dots.setAttribute("aria-hidden", "true");
+      for (let d = 1; d <= total; d++) {
+        const dot = document.createElement("span");
+        dot.className = "ask-dot" + (d < idxNow ? " done" : d === idxNow ? " current" : "");
+        dots.appendChild(dot);
+      }
+      head.appendChild(dots);
+    }
+    wrap.appendChild(head);
+
+    // Scrollable body
+    const body = document.createElement("div");
+    body.className = "ask-body";
+    const qEl = document.createElement("p");
+    qEl.className = "ask-question";
+    qEl.id = "ask-q-label";
+    qEl.textContent = String(card.question || "");
+    body.appendChild(qEl);
+
+    const options = Array.isArray(card.options) ? card.options : [];
+    const multi = card.mode === "multiple";
+    /** @type {HTMLElement | null} */
+    let firstControl = null;
+    if (options.length > 0) {
+      const list = document.createElement("div");
+      list.className = "ask-options";
+      list.setAttribute("role", multi ? "group" : "radiogroup");
+      list.setAttribute("aria-labelledby", "ask-q-label");
+      const radioName = `ask-opt-${String(card.id || "q")}`;
+      options.forEach((/** @type {string} */ optLabel, /** @type {number} */ optIdx) => {
+        const row = document.createElement("label");
+        row.className = "ask-option";
+        const control = document.createElement("input");
+        control.type = multi ? "checkbox" : "radio";
+        control.className = "ask-opt-input";
+        control.name = radioName;
+        control.value = String(optIdx);
+        control.checked = draft.selected.includes(optIdx);
+        if (!firstControl) firstControl = control;
+        control.addEventListener("change", () => {
+          if (multi) {
+            const picked = new Set(draft.selected);
+            if (control.checked) picked.add(optIdx); else picked.delete(optIdx);
+            draft.selected = [...picked].sort((a, b) => a - b);
+          } else {
+            draft.selected = control.checked ? [optIdx] : [];
+          }
+          askDrafts.set(key, draft);
+          askErrorText = "";
+          updateAskControls();
+        });
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "ask-opt-text";
+        labelSpan.textContent = String(optLabel);
+        row.appendChild(control);
+        row.appendChild(labelSpan);
+        if (card.recommended === optIdx) {
+          const rec = document.createElement("span");
+          rec.className = "ask-rec";
+          rec.textContent = "Recommended";
+          row.appendChild(rec);
+        }
+        list.appendChild(row);
+      });
+      body.appendChild(list);
+    }
+
+    const noteWrap = document.createElement("div");
+    noteWrap.className = "ask-note-wrap";
+    const ta = document.createElement("textarea");
+    ta.className = "ask-text";
+    ta.rows = 2;
+    ta.placeholder = options.length > 0 ? "Custom answer or note…" : "Your answer…";
+    ta.setAttribute("aria-label", options.length > 0 ? "Custom answer or note" : "Your answer");
+    ta.value = draft.text;
+    if (!firstControl) firstControl = ta;
+    ta.addEventListener("input", () => {
+      draft.text = ta.value;
+      askDrafts.set(key, draft);
+      askErrorText = "";
+      resizeAskTextarea(ta);
+      updateAskControls();
+    });
+    noteWrap.appendChild(ta);
+
+    const limitEl = document.createElement("div");
+    limitEl.className = "ask-limit hidden";
+    limitEl.setAttribute("role", "alert");
+    noteWrap.appendChild(limitEl);
+    body.appendChild(noteWrap);
+
+    const errEl = document.createElement("div");
+    errEl.className = "ask-error hidden";
+    errEl.setAttribute("role", "alert");
+    body.appendChild(errEl);
+    wrap.appendChild(body);
+
+    // Pinned footer
+    const foot = document.createElement("div");
+    foot.className = "ask-foot";
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "button";
+    submitBtn.className = "ask-btn primary";
+    submitBtn.dataset.askAction = "submit";
+    submitBtn.textContent = "Submit";
+    submitBtn.addEventListener("click", () => submitAsk("answer"));
+
+    const skipBtn = document.createElement("button");
+    skipBtn.type = "button";
+    skipBtn.className = "ask-btn secondary";
+    skipBtn.dataset.askAction = "skip";
+    skipBtn.textContent = "Skip";
+    skipBtn.addEventListener("click", () => submitAsk("skip"));
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "ask-btn ghost";
+    stopBtn.dataset.askAction = "stop";
+    stopBtn.textContent = "Stop";
+    stopBtn.addEventListener("click", () => {
+      askStoppedKey = key;
+      renderedAskKey = "";
+      activeAskCard = null;
+      askSubmittingKey = "";
+      askErrorText = "";
+      askDrafts.delete(key);
+      dock.classList.add("hidden");
+      dock.textContent = "";
+      vscode.postMessage({ type: "stop", chatId });
+    });
+
+    foot.appendChild(submitBtn);
+    foot.appendChild(skipBtn);
+    foot.appendChild(stopBtn);
+    wrap.appendChild(foot);
+
+    // Scoped keyboard safety: Escape is a safe no-op; Ctrl/Cmd+Enter submits; plain Enter inserts newline in textarea.
+    wrap.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        submitAsk("answer");
+      }
+    });
+
+    dock.appendChild(wrap);
+    dock.classList.remove("hidden");
+    resizeAskTextarea(ta);
+    updateAskControls();
+    if (hadFocusInDock && firstControl && typeof firstControl.focus === "function") firstControl.focus();
+  }
+
   /**
    * The remembered approvals of the chat on screen, with Forget. Its count is that chat's alone.
    * @param {any} count @param {string} noun @param {string} attr @param {string} title
@@ -2400,10 +2771,16 @@
   }
 
   function renderComposer() {
+    // Active clarification question card (`ask_user`) mounts in dedicated `#ask-dock`, separate from generic approvals.
+    const allApprovals = Array.isArray(state.approvals) ? state.approvals : [];
+    const askCard = allApprovals.find((/** @type {any} */ a) => a.kind === "ask_user" || a.name === "ask_user") || null;
+    const regularApprovals = allApprovals.filter((/** @type {any} */ a) => a.kind !== "ask_user" && a.name !== "ask_user");
+    renderAskDock(askCard);
+
     // approvals (announced through the status region, not as alerts)
     const approvals = grantStrip(state.testGrants, "test command", "data-forget-tests", "Ask again before each test run") +
       grantStrip(state.runGrants, "command", "data-forget-runs", "Ask again before each command") +
-      state.approvals.map(approvalHtml).join("");
+      regularApprovals.map(approvalHtml).join("");
     if (approvals !== shownApprovals) { // only when they change: a note you're typing stays put
       shownApprovals = approvals;
       const box = $("approvals");
@@ -2433,7 +2810,7 @@
     const moreDone = extra ? ` (+${extra} more)` : "";
     const awayText = !away ? "" : away.done
       ? (away.problem ? `"${away.title}" stopped: ${away.problem}${moreDone}` : `"${away.title}" is done.${moreDone}`)
-      : away.waiting ? `"${away.title}" is waiting for your approval.${moreRunning}`
+      : away.waiting ? `"${away.title}" is waiting for your ${away.waitingKind === "ask" ? "answer" : "approval"}.${moreRunning}`
       : `Solder is working in "${away.title}".${moreRunning}`;
     const bannerClass = state.error && !state.busy ? "banner" + (state.error.stopped || state.error.paused ? " soft" : "") + (state.error.paused ? " paused" : "") + (state.error.switchTo ? " offer" : "")
       : away ? "banner soft" + (away.waiting ? " waiting" : "") : "banner hidden";
@@ -3320,6 +3697,17 @@
   // A skill or compaction summary opened to read stays open when the page is redrawn.
   transcript.addEventListener("toggle", (event) => {
     const el = /** @type {HTMLDetailsElement} */ (event.target);
+    if (el.dataset?.askHistory && state?.chat?.id) {
+      const key = state.chat.id + "|" + el.dataset.askHistory;
+      if (el.open) asksOpen.add(key); else asksOpen.delete(key);
+      const idx = Array.from(transcript.children || []).indexOf(el);
+      if (idx >= 0 && idx < shownParts.length) {
+        shownParts[idx] = el.open
+          ? shownParts[idx].replace(/^(<details\b[^>]*?)( open)?(>)/, "$1 open$3")
+          : shownParts[idx].replace(/^(<details\b[^>]*?) open(>)/, "$1$2");
+      }
+      return;
+    }
     if (el.dataset?.note && state?.chat?.id) {
       const key = state.chat.id + "|" + el.dataset.note;
       if (el.open) notesOpen.add(key); else notesOpen.delete(key);
@@ -3877,6 +4265,17 @@
         reveal.pending = null;
       }
       applyState(message);
+    } else if (message.type === "ask-ack") {
+      const ackKey = `${message.chatId || state?.chat?.id || ""}:${message.id || ""}`;
+      if (message.ok) {
+        askDrafts.delete(ackKey);
+      } else {
+        if (askSubmittingKey === ackKey) askSubmittingKey = "";
+        if (renderedAskKey === ackKey) {
+          askErrorText = String(message.error || "Could not submit your answer.");
+          updateAskControls();
+        }
+      }
     } else if (message.type === "brainFlash") {
       if (state?.brain && message.label) renderBrain(String(message.label));
     } else if (message.type === "brainUI") {
@@ -4208,6 +4607,9 @@
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      // Escape inside `#ask-dock` is a safe no-op and never aborts the turn.
+      const t = /** @type {any} */ (event.target);
+      if (t && typeof t.closest === "function" && t.closest("#ask-dock")) return;
       // Escape stops the reply only from the chat itself: on Settings, the guided setup or Projects it's just Escape.
       const elsewhere = !!state && (!!state.setup || !!state.settings || !!state.projects);
       if (!document.querySelectorAll(".menu:not(.hidden)").length && state?.busy && !elsewhere) vscode.postMessage({ type: "stop", chatId: state.chat.id });
@@ -4485,7 +4887,7 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, formatClock, duration, runDuration, elapsed, modelMenuHtml, footerHtml, itemHtml, foldHtml, step, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
+  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, formatClock, duration, runDuration, elapsed, modelMenuHtml, footerHtml, itemHtml, foldHtml, step, askHistoryHtml, renderAskDock, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
     tableToTsv, failedStepLabel, isRealStepFailure, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

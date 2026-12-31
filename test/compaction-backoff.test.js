@@ -95,7 +95,7 @@ test("a held chat is tried again on a new message once it's a fifth past the thr
   const holds = new Map();
   const client = fakeClient(["cut", "cut", "cut", "cut", "cut"]);
   const events = /** @type {any[]} */ ([]);
-  const at = 7300, over = at * 1.2, tenth = at / 10;
+  const at = 7500, over = at * 1.2, tenth = at / 10;
   const ask = (/** @type {string} */ text) => engineFor(client, holds, events, { compactAt: at }).ask(chat, text);
   const summaries = () => client.log.filter((l) => l.startsWith("summary")).length;
   const held = () => holds.get(chat.id).tokens;

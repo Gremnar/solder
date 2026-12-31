@@ -13,7 +13,8 @@
  * - a copy that's only behind doesn't bring back a chat the other window deleted;
  * - when both windows added turns, both are kept: this window's under the chat's name, the other's as a copy.
  */
-const { TEXTS } = require("./prompt.js");
+const { ASK, TEXTS } = require("./prompt.js");
+const { ASK_TOOL_NAME, MAX_CARDS, normalizeQuestion, buildRecord, formatSummary } = require("./asks.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -663,10 +664,38 @@ class ChatStore {
     const reply = chat.messages[last];
     const pending = reply?.meta?.pendingChanges;
     if ((pending || chat.batchOwner) && Array.isArray(reply?.tool_calls)) {
+      const askParsed = reply.tool_calls.map((/** @type {any} */ c) => {
+        if (c?.function?.name !== ASK_TOOL_NAME) return null;
+        try { return normalizeQuestion(JSON.parse(c.function.arguments)); } catch { return null; }
+      });
+      const askCount = reply.tool_calls.filter((/** @type {any} */ c) => c?.function?.name === ASK_TOOL_NAME).length;
+      const validAskBatch = askCount >= 1 && askCount <= MAX_CARDS
+        && reply.tool_calls.every((/** @type {any} */ c, /** @type {number} */ i) => c?.function?.name !== ASK_TOOL_NAME || !!askParsed[i]);
+      let seenAsk = 0;
+      const askNumbers = reply.tool_calls.map((/** @type {any} */ c) => (c?.function?.name === ASK_TOOL_NAME ? ++seenAsk : 0));
       for (let at = chat.messages.length - last - 1; at < reply.tool_calls.length; at++) {
         const call = reply.tool_calls[at];
         const name = call.function.name;
         const changes = pending?.[at];
+        if (askCount > 0 && !changes) {
+          if (name === ASK_TOOL_NAME) {
+            if (validAskBatch && askParsed[at]) {
+              const norm = /** @type {import("./asks.js").NormalizedQuestion} */ (askParsed[at]);
+              const record = buildRecord(norm, askNumbers[at], askCount, { status: "interrupted" });
+              const q = norm.question.replace(/\s+/g, " ").trim();
+              const label = q ? "Question: " + (q.length > 80 ? q.slice(0, 79) + "…" : q) : "Question";
+              chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.interrupted,
+                meta: { name, label, summary: formatSummary(record), failed: true, interrupted: true, ask: record } });
+            } else {
+              chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.invalid,
+                meta: { name, label: "Question", summary: "Invalid question", failed: true, interrupted: true } });
+            }
+          } else {
+            chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.pendingSibling,
+              meta: { name, label: name, summary: "Not run: " + name, failed: true, interrupted: true } });
+          }
+          continue;
+        }
         const summary = changes ? "Recovered changes: " + name : "Interrupted: " + name;
         chat.messages.push({ role: "tool", tool_call_id: call.id,
           content: changes ? TEXTS.recovered : TEXTS.unknownOutcome,
