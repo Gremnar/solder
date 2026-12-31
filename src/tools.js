@@ -257,7 +257,12 @@ class WorkspaceTools {
           if (a[0] !== b[0] || !Array.isArray(a[1]) || !Array.isArray(b[1]) || a[1].length !== b[1].length) return false;
           return a[1].every((/** @type {any[]} */ ea, /** @type {number} */ i) => {
             const eb = b[1][i];
-            return eb && sameTargetPath(ea[0], eb[0], folders[i]) && ea[1] === eb[1] && ea[2] === eb[2] && ea[3] === eb[3];
+            if (!eb || !sameTargetPath(ea[0], eb[0], folders[i])) return false;
+            const networkOrZeroIno = isNetwork(folders[i]) || isNetwork(ea[0]) || isNetwork(eb[0]) || ea[2] === "0" || eb[2] === "0";
+            if (networkOrZeroIno) {
+              return ea[1] === eb[1] || ea[1] === "0" || eb[1] === "0";
+            }
+            return ea[1] === eb[1] && ea[2] === eb[2] && ea[3] === eb[3];
           });
         } catch { return false; }
       };
@@ -357,8 +362,25 @@ class WorkspaceTools {
     // Only look up aliases if a candidate actually needs that comparison.
     /** @type {string | undefined} */
     let real;
-    return vscode.workspace.textDocuments.filter((d) => (!dirtyOnly || d.isDirty) && d.uri.scheme === "file"
-      && (editorWithin(d.uri.fsPath, full) || editorWithin(realPath(d.uri.fsPath), real ??= realPath(full))));
+    /** @type {boolean | undefined} */
+    let isDir;
+    const win = process.platform === "win32";
+    const base = win ? path.basename(full).toLowerCase() : "";
+    return vscode.workspace.textDocuments.filter((d) => {
+      if ((dirtyOnly && !d.isDirty) || d.uri.scheme !== "file") return false;
+      const docPath = d.uri.fsPath;
+      if (editorWithin(docPath, full) || sameEditorPath(docPath, full)) return true;
+      if (win) {
+        if (isDir === undefined) {
+          try { isDir = fs.statSync(full).isDirectory(); } catch { isDir = false; }
+        }
+        if (!isDir) {
+          const docBase = path.basename(docPath).toLowerCase();
+          if (docBase !== base && !docBase.includes("~") && !base.includes("~")) return false;
+        }
+      }
+      return editorWithin(realPath(docPath), real ??= realPath(full));
+    });
   }
 
   /** A different URI can have an independent buffer for the same bytes. @param {string} full */
@@ -588,17 +610,36 @@ class WorkspaceTools {
 
   /** @param {any} change */
   redirected(change) {
-    if (change.targets && this.undoPaths(change).some((full, i) => realPath(full) !== change.targets[i])) return true;
-    if (change.anchor) {
-      const { depth, digest } = change.anchor;
+    let targetFlipped = false;
+    if (change.targets) {
+      const paths = this.undoPaths(change);
+      for (let i = 0; i < paths.length; i++) {
+        const full = paths[i];
+        const live = realPath(full);
+        const expected = change.targets[i];
+        if (!sameTargetPath(live, expected, full)) return true;
+        if (isNetwork(live) !== isNetwork(expected)) targetFlipped = true;
+      }
+    }
+    const anchor = change.anchor || (targetFlipped ? change.plainAnchor : null);
+    if (targetFlipped && !anchor) return true;
+    if (anchor) {
+      const { depth, digest } = anchor;
       if (typeof digest !== "string" || !digest) return true;
       try {
         const leaf = fs.lstatSync(change.path, { bigint: true, throwIfNoEntry: false });
         if (leaf?.isSymbolicLink()) return true;
       } catch { return true; }
       const root = anchorRootAtDepth(change.path, depth);
-      const now = root ? directoryAnchor(change.path, root) : null;
-      if (!now || now.digest !== digest) return true;
+      if (!root) return true;
+      const now = change.anchor && !targetFlipped
+        ? directoryAnchor(change.path, root)
+        : (directoryAnchor(change.path, root) || directoryAnchor(change.path, root, true));
+      if (!now) return true;
+      if (now.digest !== digest) {
+        const plainNow = targetFlipped ? directoryAnchor(change.path, root, true) : null;
+        if (!plainNow || plainNow.digest !== digest) return true;
+      }
     }
     return false;
   }
@@ -837,7 +878,7 @@ class WorkspaceTools {
     // Following a link reaches its target, so the links on the way are read on this PC first. The longer list of
     // folders is looked up only when the workspace's alone don't account for a network link.
     const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
-    if (networkLink(full, near, walks) && networkLink(full, [...near, ...this.referenceFolders()], walks)) throw new ToolError(RESULTS.networkPath);
+    if (networkLink(full, near, walks, reals) && networkLink(full, [...near, ...this.referenceFolders()], walks, reals)) throw new ToolError(RESULTS.networkPath);
     // The path's real path once, and each folder's once, however many folders it's compared with.
     /** @type {string | undefined} */
     let realFull;
@@ -886,7 +927,7 @@ class WorkspaceTools {
     const shared = () => this.referenceFolders().some((folder) => isNetwork(folder) && within(full, folder));
     if (isNetwork(full) && !roots.some((folder) => within(full, folder)) && !shared()) throw new ToolError(RESULTS.networkPath);
     const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
-    if (await networkLinkAsync(full, near, walks, signal) && await networkLinkAsync(full, [...near, ...this.referenceFolders()], walks, signal)) throw new ToolError(RESULTS.networkPath);
+    if (await networkLinkAsync(full, near, walks, signal, reals) && await networkLinkAsync(full, [...near, ...this.referenceFolders()], walks, signal, reals)) throw new ToolError(RESULTS.networkPath);
     /** @type {string | undefined} */
     let realFull;
     const real = async () => (realFull ??= await realPathAsync(full, signal));
@@ -2809,9 +2850,16 @@ class WorkspaceTools {
     change.targets = [resolvedTarget ?? realPath(change.path)];
     const anchorRoot = this.rootOf(change.path);
     const recordAnchor = () => {
-      if (change.anchor || !anchorRoot) return;
-      const anchor = destinationAnchor(change.path, anchorRoot, !change.created && !!leafNative);
-      if (anchor) change.anchor = anchor;
+      if (!anchorRoot) return;
+      if (!change.anchor) {
+        const anchor = destinationAnchor(change.path, anchorRoot, !change.created && !!leafNative);
+        if (anchor) change.anchor = anchor;
+      }
+      if (!change.anchor && !change.plainAnchor && process.platform === "win32" && /^[a-z]:\\/i.test(change.path)
+          && (isNetwork(resolvedTarget || "") || isNetwork(change.targets?.[0] || ""))) {
+        const plain = directoryAnchor(change.path, anchorRoot, true);
+        if (plain) change.plainAnchor = plain;
+      }
     };
     let mutating = false;
     let saved;
@@ -3507,7 +3555,7 @@ class WorkspaceTools {
         return new Error("The files changed while waiting for Undo. Check the displaced item at " + where + " before continuing.");
       };
       const verifyMove = () => {
-        if (realPath(change.path) !== source || realPath(change.from) !== dest || this.redirected(change)
+        if (!sameTargetPath(realPath(change.path), source, change.path) || !sameTargetPath(realPath(change.from), dest, change.from) || this.redirected(change)
           || this.targetStamp([source], true, true) !== sourceStamp || !vacant(dest) || this.dirty(dest)
           || (staged && !stagedIntact())) {
           throw new Error(change.shown + " changed while waiting for Undo. Check it again.");
@@ -4096,10 +4144,10 @@ const UNDO_NATIVE_FALLBACK = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "EN
 /** Compute a durable, privacy-safe directory-chain anchor (depth + sha256 digest)
  * for Undo destination verification when native realpath is unavailable on Windows.
  * Matches the 0.12.8 stored `change.anchor` format so existing records remain valid.
- * @param {string} full @param {string} anchorRoot
+ * @param {string} full @param {string} anchorRoot @param {boolean} [plainOnly]
  * @returns {{depth: number, digest: string} | null}
  */
-function directoryAnchor(full, anchorRoot) {
+function directoryAnchor(full, anchorRoot, plainOnly = false) {
   const resolved = path.resolve(full);
   const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
   if (!trustedRoot) return null;
@@ -4116,7 +4164,7 @@ function directoryAnchor(full, anchorRoot) {
     if (!isTrustedRoot) {
       try { lst = fs.lstatSync(at, { bigint: true }); } catch { return null; }
     }
-    const tryNative = depth === 0 || (lst && lst.isSymbolicLink()) || isTrustedRoot;
+    const tryNative = !plainOnly && (depth === 0 || (lst && lst.isSymbolicLink()) || isTrustedRoot);
     if (tryNative) {
       try {
         const nativeDir = fs.realpathSync.native(at);
@@ -4582,8 +4630,10 @@ function collisionStamp(full) {
   const visit = (at, relative) => {
     if (++entries > 1024) return false;
     const st = fs.lstatSync(at, { bigint: true });
-    if (!st.ino || (!st.isFile() && !st.isDirectory())) return false;
-    const id = [relative, String(st.dev), String(st.ino)];
+    if ((!st.ino && process.platform !== "win32") || (!st.isFile() && !st.isDirectory())) return false;
+    const id = st.ino
+      ? [relative, String(st.dev), String(st.ino)]
+      : [relative, String(st.dev), "0", String(st.size)];
     if (st.isDirectory()) {
       digest.update(JSON.stringify([...id, "directory"]));
       for (const name of fs.readdirSync(at).sort()) {
@@ -4595,7 +4645,8 @@ function collisionStamp(full) {
       digest.update(JSON.stringify([...id, hashBytes(fs.readFileSync(at))]));
     }
     const after = fs.lstatSync(at, { bigint: true });
-    return st.dev === after.dev && st.ino === after.ino && st.ctimeNs === after.ctimeNs && st.size === after.size;
+    return st.dev === after.dev && st.ino === after.ino && st.size === after.size
+      && (st.ino ? st.ctimeNs === after.ctimeNs : st.mtimeNs === after.mtimeNs);
   };
   try { return visit(full, "") ? digest.digest("hex") : ""; }
   catch { return ""; }
@@ -4749,6 +4800,25 @@ function followedLater(full, names) {
 }
 
 /**
+ * Normalize a Windows native realpath result (`\\?\UNC\...` -> `\\...`, `\\?\X:\...` -> `X:\...`),
+ * returning "" for kernel/device/volume paths (e.g. `\Device\Mup\...`, `\\?\Volume{...}\...`) that
+ * cannot be compared as DOS or UNC paths.
+ * @param {string} name
+ */
+function normalizeRealPath(name) {
+  if (process.platform !== "win32" || typeof name !== "string") return name;
+  const extended = /^(?:\\\?\?\\|\\\\[?.]\\)(.*)$/s.exec(name);
+  if (extended) {
+    const rest = extended[1];
+    if (/^UNC\\[^\\/:]+\\[^\\/:]+(?:\\.*)?$/i.test(rest)) return path.resolve("\\\\" + rest.slice(4));
+    if (/^[a-z]:\\/i.test(rest)) return path.resolve(rest);
+    return "";
+  }
+  if (/^[a-z]:\\/i.test(name) || /^\\\\[^\\/:]+\\[^\\/:]+(?:\\.*)?$/i.test(name)) return path.resolve(name);
+  return "";
+}
+
+/**
  * A path with its links followed: the real path of the nearest part that exists, plus the rest (for a file
  * that isn't there yet). @param {string} full
  */
@@ -4761,9 +4831,11 @@ function resolvedPath(full, homes) {
   const rest = [];
   for (let at = path.resolve(full); ;) {
     try {
-      const real = fs.realpathSync.native(at);
-      if (!rest.length) homes?.set(full, real);
-      return path.join(real, ...rest.reverse());
+      const real = normalizeRealPath(fs.realpathSync.native(at));
+      if (real) {
+        if (!rest.length) homes?.set(full, real);
+        return path.join(real, ...rest.reverse());
+      }
     } catch { /* not there yet */ }
     const up = path.dirname(at);
     if (up === at) return path.resolve(full);
@@ -4783,9 +4855,11 @@ async function resolvedPathAsync(full, homes, /** @type {AbortSignal|undefined} 
   for (let at = path.resolve(full); ;) {
     signal?.throwIfAborted();
     try {
-      const real = await fs.promises.realpath(at);
-      if (!rest.length) homes?.set(full, real);
-      return path.join(real, ...rest.reverse());
+      const real = normalizeRealPath(await fs.promises.realpath(at));
+      if (real) {
+        if (!rest.length) homes?.set(full, real);
+        return path.join(real, ...rest.reverse());
+      }
     } catch { /* not there yet */ }
     const up = path.dirname(at);
     if (up === at) return path.resolve(full);
@@ -4795,9 +4869,47 @@ async function resolvedPathAsync(full, homes, /** @type {AbortSignal|undefined} 
 }
 
 /** Async counterpart of `networkLink`, checking path components strictly top-to-bottom so unchecked links are never traversed.
- * @param {string} full @param {string[]} folders @param {Map<string, any>} [walks] */
-async function networkLinkAsync(full, folders, walks, /** @type {AbortSignal|undefined} */ signal = undefined) {
-  const shares = folders.filter(isNetwork);
+ * @param {string} full @param {string[]} folders @param {Map<string, any>} [walks]
+ * @param {AbortSignal} [signal] @param {Map<string, string>} [reals] */
+async function networkLinkAsync(full, folders, walks, signal = undefined, reals = undefined) {
+  /** @type {string[] | null} */
+  let shares = null;
+  /** @type {Map<string, boolean>} */
+  const mappedHomeCache = new Map();
+  const allowedShares = async () => {
+    if (shares) return shares;
+    const out = [];
+    for (const folder of folders) {
+      if (isNetwork(folder)) out.push(folder);
+      else if (process.platform === "win32" && /^[a-z]:\\/i.test(path.resolve(folder))) {
+        let real = reals?.get(folder);
+        if (real === undefined) {
+          real = await realPathAsync(folder, signal);
+          reals?.set(folder, real);
+        }
+        if (isNetwork(real)) out.push(real);
+      }
+    }
+    return (shares = out);
+  };
+  const isMappedOrNetworkHome = async (/** @type {string} */ dir) => {
+    const home = folders.filter((folder) => within(dir, folder)).sort((a, b) => b.length - a.length)[0];
+    if (!home) return false;
+    let flag = mappedHomeCache.get(home);
+    if (flag !== undefined) return flag;
+    if (isNetwork(home)) {
+      flag = true;
+    } else if (process.platform === "win32" && /^[a-z]:\\/i.test(path.resolve(home))) {
+      const homes = new Map();
+      const real = await resolvedPathAsync(home, homes, signal);
+      if (reals && !reals.has(home)) reals.set(home, real);
+      flag = isNetwork(real) || !homes.has(home);
+    } else {
+      flag = false;
+    }
+    mappedHomeCache.set(home, flag);
+    return flag;
+  };
   /** @type {{parts: Map<string, number | string>, plain: Map<string, Set<string> | null>} | null} */
   let memo = null;
   if (walks) {
@@ -4813,9 +4925,16 @@ async function networkLinkAsync(full, folders, walks, /** @type {AbortSignal|und
     if (!st.isSymbolicLink()) return PART.plain;
     let target;
     signal?.throwIfAborted();
-    try { target = linkTarget(path.dirname(dir), await fs.promises.readlink(dir)); } catch { return PART.refused; }
+    try { target = linkTarget(path.dirname(dir), await fs.promises.readlink(dir)); } catch (err) {
+      const code = /** @type {any} */ (err)?.code;
+      if (process.platform === "win32" && (code === "EINVAL" || code === "ENOTSUP") && await isMappedOrNetworkHome(dir)) {
+        return PART.volume;
+      }
+      return PART.refused;
+    }
     if (target === "") return PART.volume;
-    if (target === null || (isNetwork(target) && !shares.some((share) => within(target, share)))) return PART.refused;
+    if (target === null) return PART.refused;
+    if (isNetwork(target) && !(await allowedShares()).some((share) => within(target, share))) return PART.refused;
     return target;
   };
   /** @param {string} dir @returns {Promise<number | string>} */
@@ -4850,18 +4969,57 @@ const PART = { plain: 0, missing: 1, unknown: 2, refused: 3, volume: 4 };
 /**
  * Whether a path's links lead to a network path, read on this PC (lstat and readlink never open a link's target), so
  * nothing on the way reaches another server. Parts at or above the nearest of `folders` (the folders you set up) are
- * yours and aren't looked at; a network target counts only outside those of them written as network paths. A link
- * that can't be read, or too many links, count too: where following them would lead can't be told.
+ * yours and aren't looked at; a network target counts only outside those of them written as network paths (or mapped
+ * drives resolving to that network share). A link that can't be read, or too many links, count too: where following
+ * them would lead can't be told (except Windows DFS/SMB reparse points throwing EINVAL/ENOTSUP strictly inside an
+ * already mapped/network root).
  *
  * `walks` is one problems() call's memo, never kept past it: each part is looked at once for all the files below it,
  * and a file's own entry is told by its folder's listing, read once. It changes how often a part is looked at, never
  * what comes of it: a part that couldn't be looked at isn't known to be a link, as without it, and the real path decides.
  * A Set instead covers only plain ancestors during one synchronous group of reads. Never list an entire folder
  * to check a handful of files, or remember a link, missing entry or error for another read.
- * @param {string} full @param {string[]} folders @param {Map<string, any>|Set<string>} [walks]
+ * @param {string} full @param {string[]} folders @param {Map<string, any>|Set<string>} [walks] @param {Map<string, string>} [reals]
  */
-function networkLink(full, folders, walks) {
-  const shares = folders.filter(isNetwork);
+function networkLink(full, folders, walks, reals) {
+  /** @type {string[] | null} */
+  let shares = null;
+  /** @type {Map<string, boolean>} */
+  const mappedHomeCache = new Map();
+  const allowedShares = () => {
+    if (shares) return shares;
+    const out = [];
+    for (const folder of folders) {
+      if (isNetwork(folder)) out.push(folder);
+      else if (process.platform === "win32" && /^[a-z]:\\/i.test(path.resolve(folder))) {
+        let real = reals?.get(folder);
+        if (real === undefined) {
+          real = realPath(folder);
+          reals?.set(folder, real);
+        }
+        if (isNetwork(real)) out.push(real);
+      }
+    }
+    return (shares = out);
+  };
+  const isMappedOrNetworkHome = (/** @type {string} */ dir) => {
+    const home = folders.filter((folder) => within(dir, folder)).sort((a, b) => b.length - a.length)[0];
+    if (!home) return false;
+    let flag = mappedHomeCache.get(home);
+    if (flag !== undefined) return flag;
+    if (isNetwork(home)) {
+      flag = true;
+    } else if (process.platform === "win32" && /^[a-z]:\\/i.test(path.resolve(home))) {
+      const homes = new Map();
+      const real = resolvedPath(home, homes);
+      if (reals && !reals.has(home)) reals.set(home, real);
+      flag = isNetwork(real) || !homes.has(home);
+    } else {
+      flag = false;
+    }
+    mappedHomeCache.set(home, flag);
+    return flag;
+  };
   /** @type {{parts: Map<string, number | string>, plain: Map<string, Set<string> | null>} | null} */
   let memo = null;
   if (walks instanceof Map) {
@@ -4876,9 +5034,16 @@ function networkLink(full, folders, walks) {
     if (!st) return PART.missing;
     if (!st.isSymbolicLink()) return PART.plain;
     let target;
-    try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return PART.refused; }
+    try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch (err) {
+      const code = /** @type {any} */ (err)?.code;
+      if (process.platform === "win32" && (code === "EINVAL" || code === "ENOTSUP") && isMappedOrNetworkHome(dir)) {
+        return PART.volume;
+      }
+      return PART.refused;
+    }
     if (target === "") return PART.volume;
-    if (target === null || (isNetwork(target) && !shares.some((share) => within(target, share)))) return PART.refused;
+    if (target === null) return PART.refused;
+    if (isNetwork(target) && !allowedShares().some((share) => within(target, share))) return PART.refused;
     return target;
   };
   /** @param {string} dir @param {boolean} last @returns {number | string} */
@@ -5151,10 +5316,13 @@ function editorWithin(candidate, root) {
 function sameEditorPath(candidate, full) {
   const a = path.resolve(candidate), b = path.resolve(full);
   if (a === b) return true;
-  if (process.platform !== "win32" || a.toLowerCase() !== b.toLowerCase()) return false;
+  if (process.platform !== "win32") return false;
+  if (/^[a-z]:\\/i.test(a) && a[0].toLowerCase() === b[0].toLowerCase() && a.slice(1) === b.slice(1)) return true;
+  if (a.toLowerCase() !== b.toLowerCase()) return false;
   try {
     const x = fs.statSync(a, { bigint: true }), y = fs.statSync(b, { bigint: true });
-    return x.ino !== 0n && x.ino === y.ino && x.dev === y.dev;
+    if (x.ino === 0n || y.ino === 0n) return x.size === y.size && x.mtimeNs === y.mtimeNs;
+    return x.ino === y.ino && x.dev === y.dev;
   } catch { return false; }
 }
 
@@ -5386,10 +5554,7 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
 async function filesWithin(root, files, signal) {
   if (signal?.aborted) throw new ToolError(RESULTS.stopped);
   if (!files.length) return [];
-  const resolve = (/** @type {string} */ full) => fs.promises.realpath(full).catch(() => {
-    if (signal?.aborted) return "";
-    return realPath(full);
-  });
+  const resolve = (/** @type {string} */ full) => realPathAsync(full, signal).catch(() => "");
   const realRoot = resolve(root);
   const requested = new Set(files.map(file => path.basename(file.fsPath)));
   // Only plain files seen by name can skip the individual link check.
@@ -6016,4 +6181,4 @@ function validScratchRoot(raw) {
   return full;
 }
 
-module.exports = { savedTextHash: hash, folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, TrashFailed, plainName, treeStamp, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, ownFileAsync, runsPrograms, followedLater, planEdit, withContext, realPath, realPathAsync, within, withoutSignatureLines, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };
+module.exports = { savedTextHash: hash, folderRules, giveRules, namedPaths, encodedLike, WorkspaceTools, ToolError, TrashFailed, plainName, treeStamp, collisionStamp, sameEditorPath, sameTargetPath, normalizeRealPath, networkLink, shiftedMatch, shiftLines, looseMatch, notFound, aroundPlaces, locate, withoutLineNumbers, rankNearby, rgGlob, folderEntries, plainNames, ownFile, ownFileAsync, runsPrograms, followedLater, planEdit, withContext, realPath, realPathAsync, within, withoutSignatureLines, stripSignatureBlock, validGitRef, formatBlame, validScratchRoot, diskTextIfNewer, caseless, globPattern, walkFiles, around, aroundLongMatches, outlineEntries, parseStatus, parseNumstat, runGit, locations, positionOf };

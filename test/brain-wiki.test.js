@@ -519,7 +519,8 @@ test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds
   const afterRestart = await new BrainWiki(brainDir, { writable: false, localStorage: localDir }).pagesAsync({ allScopes: true });
   assert.equal(afterRestart.length, 2, "p1 remains visible after restart");
 
-  // Inject sync EBUSY AFTER publishNew (during catalog update) on two consecutive saves -> both incremental and full rebuild preserve index.md & log.md!
+  // B1: save() reuses already-scanned active pages for incremental catalog update (0 re-reads of unrelated p1File),
+  // while standalone incremental _updateCatalogs() and full rebuild() still guard against EBUSY and preserve index.md & log.md!
   const beforeIndex = fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8");
   assert.ok(beforeIndex.includes("Alpha Page"));
   let syncBusyActive = false;
@@ -544,10 +545,20 @@ test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds
   });
   syncBusyActive = false;
   assert.ok(p3.id);
-  assert.ok(wBusy.catalogError, "catalogError recorded on first save under EBUSY");
+  assert.equal(wBusy.catalogError, "", "incremental catalog update reused active list without re-reading p1File");
   assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md was not truncated on 1st save");
+  assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Gamma Page"), "index.md includes new page");
 
-  // Second unrelated save while EBUSY triggers after publishNew (catalogError is already set -> enters full-rebuild _scanAll() path!)
+  // Standalone incremental catalog update (without knownActive) under EBUSY throws and preserves index.md
+  wBusy._headCache.delete("wiki:" + p1.id);
+  wBusy._cacheLoaded = true;
+  syncBusyActive = true;
+  assert.throws(() => wBusy._updateCatalogs([], false), /temporarily unreadable/i);
+  assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md preserved under standalone incremental EBUSY");
+
+  // Force full-rebuild path via catalogError, then inject EBUSY after publishNew -> _scanAll() fails closed and preserves index.md & log.md
+  wBusy.catalogError = "prior catalog issue";
+  syncBusyActive = false;
   const beforeLog = fs.readFileSync(path.join(brainDir, "wiki", "log.md"), "utf8");
   const p4 = wBusy.save({
     title: "Delta Page",
@@ -558,9 +569,9 @@ test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds
   syncBusyActive = false;
   fs.readFileSync = origReadSync;
   assert.ok(p4.id);
-  assert.ok(wBusy.catalogError, "catalogError stays set on second save under ongoing EBUSY");
-  assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md preserved across 2nd save under EBUSY");
-  assert.equal(fs.readFileSync(path.join(brainDir, "wiki", "log.md"), "utf8"), beforeLog, "log.md preserved across 2nd save under EBUSY");
+  assert.ok(wBusy.catalogError, "catalogError stays set on full rebuild under ongoing EBUSY");
+  assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md preserved across full rebuild under EBUSY");
+  assert.equal(fs.readFileSync(path.join(brainDir, "wiki", "log.md"), "utf8"), beforeLog, "log.md preserved across full rebuild under EBUSY");
 
   // One-shot readdirSync EIO on wiki/ during duplicate-title save must reject before publishNew, and subsequent healthy retry enforces title uniqueness normally.
   const origReaddirSync = fs.readdirSync;
@@ -736,4 +747,118 @@ test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds
   await driftedReader.pagesAsync({ allScopes: true });
   assert.equal(driftedReader.issues.get(path.join(legacyDir, "wiki", legPage.id)), "The legacy Markdown changed after import. Review both copies.");
   assert.equal(warmReads.filter((n) => n.startsWith("00000001-")).length, 0, "drift check used cached rev-1 digest without re-reading rev 1");
+});
+
+test("0.13.2 B1/B3/QW4: save/restore skip unrelated histories & duplicate catalog scan, offline non-default root preserves cache, publishNew handles UNKNOWN", async (t) => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { importLegacyPersonalToWiki } = require("../src/brain.js");
+  const dir = makeTempDir();
+  const brainDir = path.join(dir, "custom-brain");
+  const localDir = path.join(dir, "local");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4 }));
+
+  const w = new BrainWiki(brainDir, { writable: true, localStorage: localDir });
+  // Create unrelated page with 3 revisions (revs 1..2 must never be read on save/restore of another page)
+  let other = w.save({ title: "Unrelated History", body: "v1 body", scope: "global" });
+  const otherRev1 = other.revision;
+  other = w.save({ id: other.id, expected: other.revision, title: other.title, body: "v2 body" });
+  const otherRev2 = other.revision;
+  other = w.save({ id: other.id, expected: other.revision, title: other.title, body: "v3 head body" });
+  // Create target page with 2 revisions
+  const target1 = w.save({ title: "Target Page", body: "target v1", scope: "global" });
+  const target2 = w.save({ id: target1.id, expected: target1.revision, title: target1.title, body: "target v2" });
+
+  // Warm brain-cache.sqlite cleanly
+  const cachedWiki = new BrainWiki(brainDir, { writable: true, localStorage: localDir, requireExistingRoot: true });
+  await cachedWiki.pagesAsync({ allScopes: true });
+
+  // Track sync file reads & _scanHeads calls during save() and restore()
+  const origReadSync = fs.readFileSync;
+  const origScanHeads = cachedWiki._scanHeads.bind(cachedWiki);
+  /** @type {string[]} */
+  const readPaths = [];
+  let scanHeadsCalls = 0;
+  /** @type {any} */ (fs).readFileSync = function (p, ...rest) {
+    readPaths.push(String(p));
+    return origReadSync.call(fs, p, ...rest);
+  };
+  cachedWiki._scanHeads = function () {
+    scanHeadsCalls++;
+    return origScanHeads();
+  };
+  try {
+    const target3 = cachedWiki.save({ id: target2.id, expected: target2.revision, title: target2.title, body: "target v3" });
+    assert.equal(scanHeadsCalls, 1, "save() performs exactly 1 _scanHeads() (0 extra catalog scan)");
+    assert.equal(readPaths.some((p) => p.includes(otherRev1) || p.includes(otherRev2)), false, "save() never reads revisions 1..N-1 of unrelated pages");
+    assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes(target3.revision));
+
+    readPaths.length = 0;
+    scanHeadsCalls = 0;
+    const restored = cachedWiki.restore(target1.id, target1.revision);
+    assert.equal(scanHeadsCalls, 1, "restore() performs exactly 1 _scanHeads() (0 extra catalog scan)");
+    assert.equal(readPaths.some((p) => p.includes(otherRev1) || p.includes(otherRev2)), false, "restore() never reads revisions 1..N-1 of unrelated pages");
+    assert.equal(restored.body, "target v1");
+    assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes(restored.revision));
+
+    // importLegacyPersonalToWiki performs only 1 _scanHeads() (never double-scans)
+    const legacyDbPath = path.join(dir, "knowledge.sqlite");
+    const ldb = new DatabaseSync(legacyDbPath);
+    ldb.exec("CREATE TABLE memory_items (scope TEXT, id TEXT, rev TEXT, created INTEGER, updated INTEGER, data BLOB)");
+    ldb.prepare("INSERT INTO memory_items VALUES ('personal', 'm1', 'r1', 1, 2, ?)").run(
+      Buffer.from(JSON.stringify({ topic: "Shell", kind: "Preference", text: "Prefer PowerShell 7." }), "utf8")
+    );
+    ldb.close();
+    scanHeadsCalls = 0;
+    const imp = importLegacyPersonalToWiki(legacyDbPath, cachedWiki);
+    assert.equal(imp.imported, 1);
+    assert.equal(scanHeadsCalls, 1, "importLegacyPersonalToWiki performs only 1 _scanHeads()");
+  } finally {
+    fs.readFileSync = origReadSync;
+    cachedWiki._scanHeads = origScanHeads;
+  }
+
+  // B3: Offline configured non-default brainFolder (ENOENT / EIO / ENETUNREACH) throws BEFORE pruning brain-cache.sqlite
+  const cacheDbPath = path.join(localDir, "brain-cache.sqlite");
+  const countCacheRows = () => {
+    const db = new DatabaseSync(cacheDbPath);
+    try { return Number(db.prepare("SELECT COUNT(*) AS n FROM page_heads").get()?.n || 0); }
+    finally { db.close(); }
+  };
+  const beforeRows = countCacheRows();
+  assert.ok(beforeRows >= 2, "warm cache has entries before offline event");
+
+  const offlinePath = path.join(dir, "disconnected-u-drive");
+  const offlineWiki = new BrainWiki(offlinePath, { writable: false, localStorage: localDir, requireExistingRoot: true });
+  // Point cache root key to brainDir to confirm an offline ENOENT never prunes warm rows either
+  const origLstatAsync = fs.promises.lstat;
+  const origLstatSync = fs.lstatSync;
+  t.after(() => { fs.promises.lstat = origLstatAsync; fs.lstatSync = origLstatSync; });
+  for (const code of ["ENOENT", "EIO", "ENETUNREACH"]) {
+    /** @type {any} */ (fs.promises).lstat = async function (p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(brainDir)) throw Object.assign(new Error(code), { code });
+      return origLstatAsync.call(fs.promises, p, ...rest);
+    };
+    /** @type {any} */ (fs).lstatSync = function (p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(brainDir)) throw Object.assign(new Error(code), { code });
+      return origLstatSync.call(fs, p, ...rest);
+    };
+    const reader = new BrainWiki(brainDir, { writable: false, localStorage: localDir, requireExistingRoot: true });
+    await assert.rejects(() => reader.pagesAsync({ allScopes: true }), new RegExp(`unavailable.*${code}`, "i"));
+    await assert.rejects(() => reader.historyAsync({ allScopes: true }), new RegExp(`unavailable.*${code}`, "i"));
+    assert.throws(() => reader.pages({ allScopes: true }), new RegExp(`unavailable.*${code}`, "i"));
+    assert.equal(countCacheRows(), beforeRows, `${code}: warm brain-cache.sqlite rows must NOT be pruned when offline`);
+  }
+  fs.promises.lstat = origLstatAsync;
+  fs.lstatSync = origLstatSync;
+  await assert.rejects(() => offlineWiki.pagesAsync({ allScopes: true }), /unavailable.*ENOENT/i);
+
+  // QW4: publishNew falls back on UNKNOWN (Windows SMB libuv error) while keeping EEXIST strictly fatal
+  const origLink = fs.linkSync;
+  t.after(() => { fs.linkSync = origLink; });
+  const dst = path.join(dir, "unknown-fallback.md");
+  /** @type {any} */ (fs).linkSync = () => { throw Object.assign(new Error("UNKNOWN"), { code: "UNKNOWN" }); };
+  publishNew(dst, "hello unknown\n");
+  assert.equal(fs.readFileSync(dst, "utf8"), "hello unknown\n");
+  /** @type {any} */ (fs).linkSync = () => { throw Object.assign(new Error("EEXIST"), { code: "EEXIST" }); };
+  assert.throws(() => publishNew(dst, "overwrite\n"), (err) => /** @type {any} */ (err)?.code === "EEXIST");
 });

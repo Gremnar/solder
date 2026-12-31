@@ -292,10 +292,14 @@ function importLegacyPersonalToWiki(sqlitePath, wiki, opts = {}) {
   const category = clean(opts.category || "Preferences", 64);
   const lines = exported.personal.map((item) => `- **${item.topic || "preference"}**: ${item.text}`);
   const body = `# ${title}\n\n${lines.join("\n")}`;
-  const existing = wiki.pages({ allScopes: true }).find((p) => p.scope === "global" && p.title.toLowerCase() === title.toLowerCase());
-  const page = existing
-    ? wiki.save({ id: existing.id, expected: existing.revision, title, body, category, summary: `Imported ${exported.personal.length} personal preferences from legacy memory.` })
-    : wiki.save({ title, body, category, scope: "global", summary: `Imported ${exported.personal.length} personal preferences from legacy memory.` });
+  const page = wiki.save({
+    title,
+    body,
+    category,
+    scope: "global",
+    summary: `Imported ${exported.personal.length} personal preferences from legacy memory.`,
+    upsertByTitle: true,
+  });
   return { imported: exported.personal.length, page, exported };
 }
 
@@ -303,7 +307,7 @@ class Brain {
   /**
    * @param {{
    *   brainFolder: string, localStorage: string, writable?: boolean, readOnly?: boolean,
-   *   endpoint?: string, embedModel?: string, meaningFloor?: number
+   *   requireExistingRoot?: boolean, endpoint?: string, embedModel?: string, meaningFloor?: number
    * }} opts
    */
   constructor(opts) {
@@ -311,7 +315,11 @@ class Brain {
     this.localStorage = path.resolve(opts.localStorage);
     this.readOnly = !!opts.readOnly;
     this.writable = opts.writable !== false && !this.readOnly;
-    this.wiki = new BrainWiki(this.brainFolder, { writable: this.writable, localStorage: this.localStorage });
+    this.wiki = new BrainWiki(this.brainFolder, {
+      writable: this.writable,
+      localStorage: this.localStorage,
+      requireExistingRoot: opts.requireExistingRoot === true,
+    });
     this.vectors = new BrainVectors(this.localStorage, {
       brainFolder: this.brainFolder,
       endpoint: opts.endpoint || "",

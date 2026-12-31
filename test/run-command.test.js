@@ -403,6 +403,23 @@ test("Mapped network drive workspace keeps mapped-drive cwd across prepareComman
   assert.equal((await cardRepeated.execute(false, live(), always, { approved: true, started() {} })).failed, false);
   assert.equal(fake.started.at(-1)?.plan.cwd, subChatRoot);
 
+  // 0.13.2 B6: prepareCommand tolerates transient realpathSync.native fallback between approval and launch (sameTargetPath)
+  let transientNativeFail = false;
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    if (isU(p)) {
+      if (transientNativeFail) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+      if (subNorm(p) === subNorm(mappedRoot)) return "\\\\fileserver\\share\\project";
+      if (subNorm(p) === subNorm(subChatRoot)) return "\\\\fileserver\\share\\project\\Projects\\Sample-App";
+      throw enoent();
+    }
+    return realRealpath(p);
+  });
+  const cardFlip = panel.prepareCommand(subRun, subChat, { command: "get-date" });
+  assert.ok(cardFlip);
+  transientNativeFail = true;
+  const flipRes = await cardFlip.execute(false, live(), always, { approved: true, started() {} });
+  assert.equal(flipRes.failed, false, "transient realpath fallback between approval and launch must not abort with RUN.changed");
+
   panel.chat = first;
 });
 

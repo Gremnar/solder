@@ -539,7 +539,7 @@ function publishNew(dst, text) {
     } catch (err) {
       const code = /** @type {any} */ (err)?.code;
       if (code === "EEXIST") throw err;
-      if (code === "ENOSYS" || code === "EPERM" || code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EINVAL" || code === "EACCES") {
+      if (code === "ENOSYS" || code === "EPERM" || code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EINVAL" || code === "EACCES" || code === "UNKNOWN") {
         const fd = fs.openSync(dst, "wx");
         let ok = false;
         try {
@@ -627,7 +627,7 @@ function pidAlive(pid) {
 class BrainWiki {
   /**
    * @param {string} brainFolder Root folder of the Brain (e.g. `<dataRoot>/brain` or shared folder).
-   * @param {{writable?: boolean, localStorage?: string}} [options]
+   * @param {{writable?: boolean, localStorage?: string, requireExistingRoot?: boolean}} [options]
    */
   constructor(brainFolder, options = {}) {
     if (typeof brainFolder !== "string" || !brainFolder.trim()) {
@@ -637,6 +637,7 @@ class BrainWiki {
     this.wikiDir = path.join(this.root, "wiki");
     this.markerPath = path.join(this.wikiDir, MARKER_FILE);
     this.writable = options.writable !== false;
+    this.requireExistingRoot = options.requireExistingRoot === true;
     this._cacheRootKey = this.root.toLowerCase();
     this._cacheDbPath = "";
     if (typeof options.localStorage === "string" && options.localStorage.trim()) {
@@ -1984,14 +1985,26 @@ class BrainWiki {
 
   /** Head-only sync scan across all managed pages + legacy notes using local/in-memory cache. */
   _scanHeads() {
+    let rootStat = null;
+    try {
+      rootStat = fs.lstatSync(this.root);
+    } catch (err) {
+      if (/** @type {any} */ (err)?.code === "ENOENT") {
+        if (this.requireExistingRoot) throw unavailableStorageError(this.root, err);
+        this.issues.clear();
+        return { active: [], managedIds: new Set(), legacy: new Map(), alloyDetected: false, transientErrors: 0 };
+      }
+      throw unavailableStorageError(this.root, err);
+    }
+    if (!rootStat.isDirectory() && !rootStat.isSymbolicLink()) {
+      throw unavailableStorageError(this.root, { code: "ENOTDIR" });
+    }
     this._ensureCacheLoaded();
     this.issues.clear();
     const dirty = new Map();
     /** @type {Set<string>} */
     const seenKeys = new Set();
     let transientErrors = 0;
-    const rootSt = lstatSyncStatus(this.root);
-    if (rootSt.transient) transientErrors++;
 
     /** @type {Map<string, Record<string, any>>} */
     const legacy = new Map();
@@ -2064,6 +2077,9 @@ class BrainWiki {
   async _scanHeadsAsync() {
     const rootStat = await lstatAsyncOrMissing(this.root);
     if (!rootStat) {
+      if (this.requireExistingRoot) {
+        throw unavailableStorageError(this.root, { code: "ENOENT" });
+      }
       this.issues.clear();
       return { active: [], managedIds: new Set(), legacy: new Map(), alloyDetected: false, transientErrors: 0 };
     }
@@ -2277,6 +2293,17 @@ class BrainWiki {
    * @param {{id?: string, chatId?: string, projectId?: string, allScopes?: boolean}} [opts]
    */
   async historyAsync(opts = {}) {
+    const rootStat = await lstatAsyncOrMissing(this.root);
+    if (!rootStat) {
+      if (this.requireExistingRoot) {
+        throw unavailableStorageError(this.root, { code: "ENOENT" });
+      }
+      this.issues.clear();
+      return [];
+    }
+    if (!rootStat.isDirectory() && !rootStat.isSymbolicLink()) {
+      throw unavailableStorageError(this.root, { code: "ENOTDIR" });
+    }
     this._ensureCacheLoaded();
     this.issues.clear();
     const dirty = new Map();
@@ -2384,17 +2411,21 @@ class BrainWiki {
 
   /**
    * Save (create, update, or archive) a page under the cross-process write lock.
+   * Uses head-only `_scanHeads()` (reusing local head cache) for active title uniqueness and scans
+   * revisions `1..N` ONLY for the single target `pageId`, never reading unrelated page histories.
    * @param {{
    *   id?: string, revision?: string, expected?: string, title?: string, body?: string,
    *   category?: string, scope?: string, owner?: string, owner_title?: string, summary?: string,
    *   action?: "Archived" | "", chatId?: string, projectId?: string, sources?: Record<string, any>[],
-   *   enforceScope?: boolean, onBeforeCommit?: (info: {pageId: string, expected: string, nextRevision: string, scope: string, owner: string}) => void,
+   *   enforceScope?: boolean, upsertByTitle?: boolean,
+   *   onBeforeCommit?: (info: {pageId: string, expected: string, nextRevision: string, scope: string, owner: string}) => void,
+   *   onAfterPublish?: (info: {page: Record<string, any>}) => void,
    *   onCommitError?: (err: unknown) => void, signal?: AbortSignal
    * }} input
    */
   save(input) {
     return this._withWriteLock(() => {
-      const { managed, legacy, transientErrors } = this._scanAll();
+      const { active, managedIds, legacy, transientErrors } = this._scanHeads();
       if (transientErrors > 0) {
         throw new Error("Brain folder could not be read completely. Retry shortly.");
       }
@@ -2402,12 +2433,37 @@ class BrainWiki {
       if (actionOverride && actionOverride !== "Archived") {
         throw new Error(`Unsupported save action: ${actionOverride}`);
       }
-      const expected = input.expected ?? input.revision ?? "";
-      const isExisting = !!input.id;
-      const pageId = isExisting ? String(input.id) : crypto.randomUUID().replace(/-/g, "");
+      let expected = input.expected ?? input.revision ?? "";
+      let isExisting = !!input.id;
+      let pageId = isExisting ? String(input.id) : "";
+
+      if (!isExisting && input.upsertByTitle && actionOverride !== "Archived") {
+        const upsertTitle = clean(input.title ?? "", MAX_TITLE);
+        const upsertScope = input.scope || (input.projectId ? "project" : "global");
+        const upsertOwner = upsertScope === "global"
+          ? ""
+          : upsertScope === "project"
+            ? String(input.owner ?? input.projectId ?? "")
+            : String(input.owner ?? input.chatId ?? "");
+        if (upsertTitle) {
+          const folded = casefold(upsertTitle);
+          const match = active.find((p) => p.scope === upsertScope && p.owner === upsertOwner && casefold(p.title) === folded);
+          if (match) {
+            isExisting = true;
+            pageId = match.id;
+            expected = match.revision;
+          }
+        }
+      }
+
+      if (!isExisting) pageId = crypto.randomUUID().replace(/-/g, "");
       if (!ID_RE.test(pageId)) throw new Error("Invalid page ID.");
 
-      const existingScan = managed.get(pageId);
+      const targetFolder = path.join(this.wikiDir, pageId);
+      const existingScan = managedIds.has(pageId) ? this._scanFolder(targetFolder, pageId) : undefined;
+      if (existingScan && existingScan.transientErrors > 0) {
+        throw new Error("Brain folder could not be read completely. Retry shortly.");
+      }
       const existingLegacy = !existingScan ? legacy.get(pageId) : undefined;
 
       /** @type {Record<string, any> | null} */
@@ -2488,15 +2544,9 @@ class BrainWiki {
       // Casefold-unique active titles per (scope, owner)
       if (actionOverride !== "Archived") {
         const folded = casefold(title);
-        for (const [otherId, scan] of managed.entries()) {
-          if (otherId === pageId || !scan.current || scan.current.action === "Archived") continue;
-          if (scan.current.scope === scope && scan.current.owner === owner && casefold(scan.current.title) === folded) {
-            throw new Error("A page with that title already exists. Read and update it.");
-          }
-        }
-        for (const [legId, leg] of legacy.entries()) {
-          if (legId === pageId || managed.has(legId)) continue;
-          if (leg.scope === scope && leg.owner === owner && casefold(leg.title) === folded) {
+        for (const other of active) {
+          if (other.id === pageId) continue;
+          if (other.scope === scope && other.owner === owner && casefold(other.title) === folded) {
             throw new Error("A page with that title already exists. Read and update it.");
           }
         }
@@ -2586,9 +2636,11 @@ class BrainWiki {
       this._invalidateHead(pageId);
       input.onAfterPublish?.({ page: newPage });
 
-      // Update catalogs (commit point was publishNew; catalog failure does not roll back revision)
+      // Update catalogs using the already-computed active list (zero extra directory scan on incremental updates).
+      const nextActive = active.filter((p) => p.id !== pageId);
+      if (newPage.action !== "Archived") nextActive.push(newPage);
       try {
-        this._updateCatalogs(written);
+        this._updateCatalogs(written, false, nextActive);
       } catch (err) {
         this.catalogError = String(/** @type {any} */ (err)?.message || err);
       }
@@ -2626,11 +2678,14 @@ class BrainWiki {
   restore(id, revision, opts = {}) {
     return this._withWriteLock(() => {
       if (typeof id !== "string" || !ID_RE.test(id)) throw new Error("Revision not found.");
-      const { managed, legacy, transientErrors } = this._scanAll();
+      const { active, managedIds, legacy, transientErrors } = this._scanHeads();
       if (transientErrors > 0) {
         throw new Error("Brain folder could not be read completely. Retry shortly.");
       }
-      const scan = managed.get(id);
+      const scan = managedIds.has(id) ? this._scanFolder(path.join(this.wikiDir, id), id) : undefined;
+      if (scan && scan.transientErrors > 0) {
+        throw new Error("Brain folder could not be read completely. Retry shortly.");
+      }
       /** @type {Record<string, any> | null} */
       let original = null;
       let currentRevision = "";
@@ -2661,15 +2716,9 @@ class BrainWiki {
       /** @param {string} candidate */
       const titleTaken = (candidate) => {
         const folded = casefold(candidate);
-        for (const [otherId, s] of managed.entries()) {
-          if (otherId === id || !s.current || s.current.action === "Archived") continue;
-          if (s.current.scope === original.scope && s.current.owner === original.owner && casefold(s.current.title) === folded) {
-            return true;
-          }
-        }
-        for (const [legId, leg] of legacy.entries()) {
-          if (legId === id || managed.has(legId)) continue;
-          if (leg.scope === original.scope && leg.owner === original.owner && casefold(leg.title) === folded) {
+        for (const other of active) {
+          if (other.id === id) continue;
+          if (other.scope === original.scope && other.owner === original.owner && casefold(other.title) === folded) {
             return true;
           }
         }
@@ -2719,8 +2768,10 @@ class BrainWiki {
         throw err;
       }
       this._invalidateHead(id);
+      const nextActive = active.filter((p) => p.id !== id);
+      nextActive.push(restored);
       try {
-        this._updateCatalogs([restored]);
+        this._updateCatalogs([restored], false, nextActive);
       } catch (err) {
         this.catalogError = String(/** @type {any} */ (err)?.message || err);
       }
@@ -2740,14 +2791,20 @@ class BrainWiki {
   }
 
   /** Regenerate `wiki/index.md` and incrementally append (or rebuild) `wiki/log.md`.
-   * @param {Record<string, any>[]} [newRevisions] @param {boolean} [forceRebuild] */
-  _updateCatalogs(newRevisions = [], forceRebuild = false) {
+   * @param {Record<string, any>[]} [newRevisions] @param {boolean} [forceRebuild] @param {Record<string, any>[] | null} [knownActive] */
+  _updateCatalogs(newRevisions = [], forceRebuild = false, knownActive = null) {
     const logPath = path.join(this.wikiDir, "log.md");
     const incremental = !forceRebuild && !this.catalogError && isRegularFile(logPath);
     if (incremental) {
-      const { active, transientErrors } = this._scanHeads();
-      if (transientErrors > 0) {
-        throw new Error("Skipped Brain index update because one or more pages were temporarily unreadable.");
+      let active;
+      if (Array.isArray(knownActive)) {
+        active = [...knownActive];
+      } else {
+        const scanned = this._scanHeads();
+        if (scanned.transientErrors > 0) {
+          throw new Error("Skipped Brain index update because one or more pages were temporarily unreadable.");
+        }
+        active = scanned.active;
       }
       active.sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
       const indexText = "# Brain index\n\n" + (active.length ? active.map((p) => this._indexLine(p)).join("\n") + "\n" : "");

@@ -112,9 +112,9 @@ function linkTarget(from, text) {
  * Walk path components strictly below `stopRoot` via lstat/readlink only to detect any link leading
  * to an external UNC/network path before statSync/realpathSync can block on an unreachable server.
  * Segments at or above `stopRoot` belong to the user's trusted workspace/working folder and are never rejected.
- * @param {string} full @param {string} stopRoot @param {string[]} [allowedShares]
+ * @param {string} full @param {string} stopRoot @param {string[]} [allowedShares] @param {boolean} [allowMappedReparse]
  */
-function hasNetworkLink(full, stopRoot, allowedShares = []) {
+function hasNetworkLink(full, stopRoot, allowedShares = [], allowMappedReparse = false) {
   const allowed = (/** @type {string} */ target) => allowedShares.some(share => under(target, share));
   const rootResolved = path.resolve(stopRoot);
   for (let at = path.resolve(full), hops = 0; ;) {
@@ -128,7 +128,13 @@ function hasNetworkLink(full, stopRoot, allowedShares = []) {
       try { st = fs.lstatSync(dir, { throwIfNoEntry: false }); } catch { continue; }
       if (!st || !st.isSymbolicLink()) continue;
       let target;
-      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch { return true; }
+      try { target = linkTarget(path.dirname(dir), fs.readlinkSync(dir)); } catch (err) {
+        const code = /** @type {any} */ (err)?.code;
+        if (win && allowMappedReparse && (code === "EINVAL" || code === "ENOTSUP") && under(dir, rootResolved)) {
+          return false;
+        }
+        return true;
+      }
       if (target === "") return false;
       if (target === null || (isNetworkPath(target) && !allowed(target)) || ++hops > 40) return true;
       next = path.join(target, ...parts.slice(i + 1));
@@ -178,6 +184,7 @@ function resolveWorkspaceCwd(root, rawCwd = "", options = {}) {
     ...(rootIsNetwork ? [resolvedRoot] : []),
     ...(isNetworkPath(rootReal.path) ? [rootReal.path] : []),
   ];
+  const allowMappedReparse = rootIsNetwork || isNetworkPath(rootReal.path) || !rootReal.resolved;
 
   /** @param {string} realRoot @param {string} realCwd @param {string} candidate */
   const finish = (realRoot, realCwd, candidate) => {
@@ -202,7 +209,7 @@ function resolveWorkspaceCwd(root, rawCwd = "", options = {}) {
     return fail(`resolves outside the working folder ${resolvedRoot}: ${candidate}`);
   }
 
-  if (hasNetworkLink(candidate, resolvedRoot, allowedShares)) {
+  if (hasNetworkLink(candidate, resolvedRoot, allowedShares, allowMappedReparse)) {
     return fail(`contains a link to an external network path: ${candidate}`);
   }
 
@@ -218,7 +225,7 @@ function resolveWorkspaceCwd(root, rawCwd = "", options = {}) {
       if (under(alt, resolvedRoot)) {
         if (samePath(alt, resolvedRoot)) return finish(rootReal.path, rootReal.path, resolvedRoot);
         const normalizedAlt = path.join(resolvedRoot, path.relative(resolvedRoot, alt));
-        if (hasNetworkLink(normalizedAlt, resolvedRoot, allowedShares)) {
+        if (hasNetworkLink(normalizedAlt, resolvedRoot, allowedShares, allowMappedReparse)) {
           return fail(`contains a link to an external network path: ${normalizedAlt}`);
         }
         try {
@@ -348,22 +355,41 @@ function trustedProgram(name, folders, env = process.env) {
   return "";
 }
 
+/** @type {{key: string, value: string} | null} */
+let cachedShell = null;
+
 /**
  * Find the shell executable for `run`. On Windows, prefer `pwsh.exe` on PATH, falling back to `powershell.exe`.
+ * Caches by `(PATH, SystemRoot)` so `run` doesn't stat every PATH entry on every command.
  * @param {NodeJS.ProcessEnv} env
  */
 function findShell(env = process.env) {
   if (!win) return "/bin/sh";
-  const pathDirs = String(readEnv(env, "PATH") ?? "").split(path.delimiter).map(d => d.trim()).filter(Boolean);
+  const rawPath = String(readEnv(env, "PATH") ?? "");
+  const sysRoot = readEnv(env, "SystemRoot") || "C:\\Windows";
+  const key = `${rawPath}\0${sysRoot}`;
+  if (cachedShell && cachedShell.key === key && cachedShell.value !== "powershell.exe") {
+    return cachedShell.value;
+  }
+  const pathDirs = rawPath.split(path.delimiter).map(d => d.trim()).filter(Boolean);
   for (const exe of ["pwsh.exe", "powershell.exe"]) {
     for (const dir of pathDirs) {
       const candidate = path.join(dir, exe);
-      try { if (fs.statSync(candidate).isFile()) return candidate; } catch { /* Missing. */ }
+      try {
+        if (fs.statSync(candidate).isFile()) {
+          cachedShell = { key, value: candidate };
+          return candidate;
+        }
+      } catch { /* Missing. */ }
     }
     if (exe === "powershell.exe") {
-      const sysRoot = readEnv(env, "SystemRoot") || "C:\\Windows";
       const fallback = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-      try { if (fs.statSync(fallback).isFile()) return fallback; } catch { /* Missing. */ }
+      try {
+        if (fs.statSync(fallback).isFile()) {
+          cachedShell = { key, value: fallback };
+          return fallback;
+        }
+      } catch { /* Missing. */ }
     }
   }
   return "powershell.exe";

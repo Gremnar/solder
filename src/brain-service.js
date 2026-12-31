@@ -198,13 +198,15 @@ class BrainService {
   /** Lazily create or refresh the Brain facade when folder/endpoint/embed/mode changes. */
   brain() {
     const s = this.panel.settings?.() || {};
+    const configured = String(s.brainFolder || "").trim();
     const folder = this.brainFolder;
+    const requireExistingRoot = !!configured;
     validateBrainFolderOverlap(folder, this.storageDir);
     const ep = String(s.endpoint || "").trim();
     const embedModel = String(s.embeddingModel || "").trim();
     const floor = Number(s.meaningFloor || 0);
     const ro = s.readOnly !== false;
-    const key = JSON.stringify([folder, ep, embedModel, floor, ro]);
+    const key = JSON.stringify([folder, requireExistingRoot, ep, embedModel, floor, ro]);
     if (!this._brain || this._brainKey !== key) {
       const prev = this._brain;
       this._brain = new Brain({
@@ -212,6 +214,7 @@ class BrainService {
         localStorage: this.storageDir,
         writable: !ro,
         readOnly: ro,
+        requireExistingRoot,
         endpoint: ep,
         embedModel,
         meaningFloor: floor,
@@ -1068,10 +1071,30 @@ class BrainService {
       }
     };
     const chatMessages = loadChatMessages();
+    const isGlobalOrLint = item.scope === "global" || item.kind === "lint";
+    /** @type {Record<string, any> | null | undefined} */
+    let preloadedTarget;
+    /** @type {Record<string, any>[] | undefined} */
+    let preloadedPages;
+    try {
+      if (isGlobalOrLint) {
+        preloadedTarget = item.target_page_id
+          ? await b.wiki.readAsync(item.target_page_id, { allScopes: true })
+          : null;
+      } else {
+        preloadedPages = await b.wiki.pagesAsync({ chatId: item.chat_id, projectId: item.project_id });
+      }
+      assertActive();
+      assertAnchors();
+      assertClaim();
+    } catch (err) {
+      b.queue.recordError(item.id, err instanceof Error ? err.message : String(err));
+      return { committed: false, reason: err instanceof Error ? err.message : String(err) };
+    }
     const built = b.queue.buildEvidence(item, {
       messages: chatMessages,
       activeProjectId: activeCtx.projectId,
-      wiki: b.wiki,
+      ...(isGlobalOrLint ? { targetPage: preloadedTarget } : { pages: preloadedPages }),
     });
     if (!built.eligible) {
       if (!claimOwner || b.queue.hasActiveClaim(item.id, claimOwner)) b.queue.stop(item.id);
@@ -1105,12 +1128,31 @@ class BrainService {
       return { committed: false, reason: err instanceof Error ? err.message : String(err) };
     }
 
-    const parsed = parseProposal(reply?.content || "", {
-      wiki: b.wiki,
+    const rawProposal = reply?.content || "";
+    const allowedScopes = new Set([item.scope]);
+    let parsed = parseProposal(rawProposal, {
       chatId: item.chat_id,
       projectId: item.project_id,
-      allowedScopes: new Set([item.scope]),
+      allowedScopes,
     });
+    if (parsed.ok && parsed.changes.length === 1 && parsed.changes[0].id) {
+      let liveTarget = null;
+      try {
+        liveTarget = await b.wiki.readAsync(parsed.changes[0].id, { chatId: item.chat_id, projectId: item.project_id });
+        assertActive();
+        assertAnchors();
+        assertClaim();
+      } catch (err) {
+        b.queue.recordError(item.id, err instanceof Error ? err.message : String(err));
+        return { committed: false, reason: err instanceof Error ? err.message : String(err) };
+      }
+      parsed = parseProposal(rawProposal, {
+        targetPage: liveTarget,
+        chatId: item.chat_id,
+        projectId: item.project_id,
+        allowedScopes,
+      });
+    }
     if (!parsed.ok) {
       b.queue.recordError(item.id, parsed.error || "Invalid proposal.");
       return { committed: false, reason: parsed.error };
@@ -1225,6 +1267,7 @@ class BrainService {
           enabled: false,
           readOnly: this.readOnly,
           consented: this.hasEndpointConsent(),
+          hasEndpoint: !!this.endpoint,
           origin: originOf(this.endpoint),
           pendingCount: 0,
           issuesCount: 0,
@@ -1280,6 +1323,7 @@ class BrainService {
           enabled: this.enabled,
           readOnly: this.readOnly,
           consented: this.hasEndpointConsent(),
+          hasEndpoint: !!this.endpoint,
           origin: originOf(this.endpoint),
           pendingCount,
           issuesCount: b.wiki.issues.size,

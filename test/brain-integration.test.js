@@ -186,6 +186,7 @@ test("End-to-end Tool + Assist recall, replay, external edit revalidation, brain
           b.wiki.save({ id: v2.id, expected: v2.revision, title: v2.title, body: "Changed to SHA-3 on port 9100." });
         }
         req.beforeSend?.();
+        req.beforeAttempt?.();
         sentFollowUps.push(req);
         return { content: "Recovered cleanly.", calls: [] };
       },
@@ -219,6 +220,7 @@ test("End-to-end Tool + Assist recall, replay, external edit revalidation, brain
     client: {
       reply: async (/** @type {any} */ req) => {
         req.beforeSend?.();
+        req.beforeAttempt?.();
         assistSent.push(req);
         return { content: "Assist answer.", calls: [], finishReason: "stop", session: { id: "s1" } };
       },
@@ -419,6 +421,7 @@ test("Review P1/P2 regressions: readOnlyTurn, zero persisted excerpts, snapshot 
     client: {
       reply: async (/** @type {any} */ req) => {
         req.beforeSend?.();
+        req.beforeAttempt?.();
         aSent.push({ stateful: !!req.session, content: req.messages[0].content });
         aCall++;
         if (aCall === 3) {
@@ -604,6 +607,7 @@ test("Recheck blockers: mid-batch embed revocation, recall revocation, budget fa
     client: {
       reply: async (/** @type {any} */ req) => {
         req.beforeSend?.();
+        req.beforeAttempt?.();
         rSent.push(req.messages[0].content);
         rCall++;
         if (rCall === 2) {
@@ -799,6 +803,7 @@ test("Final cross-window P1 & P2 guards: unpublished reservation, slow manual ba
     client: {
       reply: async (/** @type {any} */ req) => {
         req.beforeSend?.();
+        req.beforeAttempt?.();
         sent3.push(req.messages[0].content);
         call3++;
         if (call3 === 1) return { content: "OK.", calls: [], finishReason: "stop", session: { fields: { b: "2", a: "1" } } };
@@ -979,4 +984,81 @@ test("handleUI overview performs single async head-only scan (reusing pages for 
   } finally {
     fs.promises.lstat = eioLstat;
   }
+});
+
+test("0.13.2 B2/B3/QW1: IdleReview preloads async (0 sync wiki scans), offline custom brainFolder preserves chat & errors UI, revalidateBrain runs once per attempt", async (t) => {
+  // 1. B2: IdleReview preloads pages/targetPage asynchronously (zero sync wiki.pages / wiki.read during buildEvidence & parseProposal)
+  const f = makeServiceFixture(t);
+  const b = f.service.brain();
+  const seeded = b.wiki.save({ title: "Idle Async Target", body: "Original body.", scope: "chat", owner: f.chat.id, chatId: f.chat.id });
+  f.chat.messages.push({ role: "user", content: "Update Idle Async Target to v2." });
+  b.queue.queueFifthTurn({ chatId: f.chat.id, completedUserTurns: 5, messages: f.chat.messages });
+
+  let syncPagesCalls = 0;
+  let syncReadCalls = 0;
+  let asyncPagesCalls = 0;
+  let asyncReadCalls = 0;
+  const origPages = b.wiki.pages.bind(b.wiki);
+  const origRead = b.wiki.read.bind(b.wiki);
+  const origPagesAsync = b.wiki.pagesAsync.bind(b.wiki);
+  const origReadAsync = b.wiki.readAsync.bind(b.wiki);
+  b.wiki.pages = (...a) => { syncPagesCalls++; return origPages(...a); };
+  b.wiki.read = (...a) => { syncReadCalls++; return origRead(...a); };
+  b.wiki.pagesAsync = (...a) => { asyncPagesCalls++; return origPagesAsync(...a); };
+  b.wiki.readAsync = (...a) => { asyncReadCalls++; return origReadAsync(...a); };
+  f.panel.replyFor = async () => ({
+    content: JSON.stringify({
+      changes: [{ action: "save", id: seeded.id, revision: seeded.revision, title: seeded.title, body: "Updated async body.", scope: "chat" }],
+    }),
+    calls: [],
+  });
+  const committed = await f.service.runIdleReview();
+  assert.equal(committed, true);
+  assert.equal(syncPagesCalls, 0, "IdleReview must not call sync wiki.pages()");
+  assert.equal(syncReadCalls, 0, "IdleReview must not call sync wiki.read()");
+  assert.equal(asyncPagesCalls, 1, "IdleReview preloads pages via wiki.pagesAsync()");
+  assert.equal(asyncReadCalls, 1, "IdleReview preloads edit target via wiki.readAsync()");
+
+  // 2. B3: Offline configured non-default brainFolder (ENOENT) errors Settings overview instead of "No Brain pages yet",
+  //        while recall() catches it cleanly without breaking normal chat.
+  const customRoot = path.join(f.dir, "custom-share");
+  fs.mkdirSync(customRoot, { recursive: true });
+  const fCustom = makeServiceFixture(t, { brainFolder: customRoot });
+  fCustom.service.brain().wiki.save({ title: "Cached Share Page", body: "Important share fact.", scope: "global" });
+  await fCustom.service.brain().wiki.pagesAsync({ allScopes: true }); // warm local cache
+  // Simulate share disconnect (folder vanishes -> ENOENT)
+  fs.rmSync(customRoot, { recursive: true, force: true });
+  await fCustom.service.handleUI({ reqId: 101, action: "overview", scope: "all", query: "" });
+  assert.equal(fCustom.posted.at(-1)?.ok, false, "offline custom brainFolder surfaces error in Settings overview");
+  assert.match(String(fCustom.posted.at(-1)?.error || ""), /unavailable.*ENOENT/i);
+  const offlineRecall = await fCustom.service.engineAdapter().recall(fCustom.chat, 0, "Important share fact");
+  assert.equal(offlineRecall, null, "offline custom brainFolder recall returns null instead of throwing");
+
+  // 3. QW1: revalidateBrain runs ONCE per attempt (via beforeAttempt only, not twice on beforeSend + beforeAttempt)
+  const fReval = makeServiceFixture(t);
+  fReval.service.brain().wiki.save({ title: "Reval Page", body: "UNIQUE_REVAL_TOKEN_42 lives here.", scope: "global" });
+  const adapter = fReval.service.engineAdapter();
+  let revalCount = 0;
+  const origReval = adapter.revalidate;
+  adapter.revalidate = (...a) => { revalCount++; return origReval(...a); };
+  const eng = new Engine({
+    host: {
+      brain: adapter,
+      systemPrompt: async () => "SYS",
+      needsApproval: () => null,
+      runTool: async () => ({ output: "", summary: "" }),
+      save: async () => {},
+    },
+    settings: () => fReval.panel.settings(),
+    client: {
+      reply: async (/** @type {any} */ req) => {
+        req.beforeSend?.();
+        req.beforeAttempt?.();
+        return { content: "Done.", calls: [], finishReason: "stop" };
+      },
+    },
+    onEvent: () => {},
+  });
+  await eng.ask(fReval.chat, "Tell me about UNIQUE_REVAL_TOKEN_42");
+  assert.equal(revalCount, 1, "revalidateBrain runs once per attempt, not twice");
 });

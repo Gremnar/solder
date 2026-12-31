@@ -943,7 +943,7 @@ test("resolve checks chained link targets before realpath and refuses a network 
   const real = fs.realpathSync.native;
   const calls = t.mock.method(fs.realpathSync, "native", (/** @type {string} */ p) => p === path.join(ws, "plain") ? remote : real(p));
   assert.throws(() => tools.resolve("first/new.txt"), /Network paths/);
-  assert.equal(calls.mock.callCount(), 0);
+  assert.equal(calls.mock.calls.filter(c => c.arguments[0] !== ws).length, 0);
   assert.throws(() => tools.resolve("plain"), /Network paths/);
 });
 
@@ -985,7 +985,7 @@ test("resolve follows a relative link target from the link's folder and refuses 
   const calls = noServer(t);
   assert.throws(() => tools.resolve("sub/first/x.txt"), /Network paths/);
   assert.throws(() => tools.resolve("third/x.txt"), /Network paths/);
-  assert.equal(calls.mock.callCount(), 0);
+  assert.equal(calls.mock.calls.filter(c => c.arguments[0] !== ws).length, 0);
   assert.equal(tools.resolve("sub/x.txt").inside, true);
 });
 
@@ -1047,6 +1047,6 @@ test("resolve reads Windows' namespace prefixes in a link's target: NT network p
   t.mock.method(fs, "readlinkSync", (/** @type {string} */ p) => said[path.relative(ws, p)] ?? read(p));
   const calls = noServer(t);
   for (const name of ["nt-unc", "long-unc", "device-unc", "redirector"]) assert.throws(() => tools.resolve(name + "/x.txt"), /Network paths/, name);
-  assert.equal(calls.mock.callCount(), 0, "refused before anything follows a link");
+  assert.equal(calls.mock.calls.filter(c => c.arguments[0] !== ws).length, 0, "refused before anything follows a link");
   for (const name of ["long-local", "nt-local", "volume"]) assert.equal(tools.resolve(name + "/x.txt").inside, true, name);
 });

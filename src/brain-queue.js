@@ -163,7 +163,7 @@ function parseStrictJsonNoDuplicateKeys(raw) {
  * - Discards no-op edits where title, body, category, and summary match the live page.
  *
  * @param {string} rawText
- * @param {{wiki?: import("./brain-wiki.js").BrainWiki, allowedScopes?: Set<string>, chatId?: string, projectId?: string}} [opts]
+ * @param {{wiki?: import("./brain-wiki.js").BrainWiki, targetPage?: Record<string, any> | null, pages?: Record<string, any>[], allowedScopes?: Set<string>, chatId?: string, projectId?: string}} [opts]
  * @returns {{ok: boolean, error?: string, changes: Record<string, any>[], discardedNoop?: boolean}}
  */
 function parseProposal(rawText, opts = {}) {
@@ -211,12 +211,26 @@ function parseProposal(rawText, opts = {}) {
   }
 
   const allowedScopes = opts.allowedScopes || SCOPES;
+  /** Resolve a target page from preloaded `targetPage` / `pages` (zero sync I/O) or `wiki` fallback.
+   * @param {string} id */
+  const lookupLive = (id) => {
+    if (opts.targetPage !== undefined) {
+      return opts.targetPage && opts.targetPage.id === id ? opts.targetPage : null;
+    }
+    if (Array.isArray(opts.pages)) {
+      return opts.pages.find((p) => p && p.id === id && visible(p, opts.chatId, opts.projectId)) || null;
+    }
+    if (opts.wiki) {
+      return opts.wiki.read(id, { chatId: opts.chatId, projectId: opts.projectId });
+    }
+    return undefined;
+  };
   if (action === "archive") {
     if (typeof edit.id !== "string" || !edit.id.trim() || typeof edit.revision !== "string" || !edit.revision.trim()) {
       return { ok: false, error: "Archive edit requires id and revision.", changes: [] };
     }
-    if (opts.wiki) {
-      const live = opts.wiki.read(edit.id, { chatId: opts.chatId, projectId: opts.projectId });
+    const live = lookupLive(edit.id);
+    if (live !== undefined) {
       if (!live) return { ok: false, error: "Target page not found for archive.", changes: [] };
       if (!allowedScopes.has(live.scope)) return { ok: false, error: "Target page scope not allowed.", changes: [] };
     }
@@ -251,17 +265,19 @@ function parseProposal(rawText, opts = {}) {
     return { ok: false, error: "Updating an existing page requires revision.", changes: [] };
   }
 
-  if (normalized.id && opts.wiki) {
-    const live = opts.wiki.read(normalized.id, { chatId: opts.chatId, projectId: opts.projectId });
-    if (!live) return { ok: false, error: "Target page not found.", changes: [] };
-    if (!allowedScopes.has(live.scope)) return { ok: false, error: "Target page scope not allowed.", changes: [] };
-    // Discard no-op edit
-    const sameTitle = title === live.title;
-    const sameBody = body === live.body.replace(/\r\n?/g, "\n").trim();
-    const sameCategory = !normalized.category || normalized.category === live.category;
-    const sameSummary = !normalized.summary || normalized.summary === live.summary;
-    if (sameTitle && sameBody && sameCategory && sameSummary) {
-      return { ok: true, changes: [], discardedNoop: true };
+  if (normalized.id) {
+    const live = lookupLive(normalized.id);
+    if (live !== undefined) {
+      if (!live) return { ok: false, error: "Target page not found.", changes: [] };
+      if (!allowedScopes.has(live.scope)) return { ok: false, error: "Target page scope not allowed.", changes: [] };
+      // Discard no-op edit
+      const sameTitle = title === live.title;
+      const sameBody = body === live.body.replace(/\r\n?/g, "\n").trim();
+      const sameCategory = !normalized.category || normalized.category === live.category;
+      const sameSummary = !normalized.summary || normalized.summary === live.summary;
+      if (sameTitle && sameBody && sameCategory && sameSummary) {
+        return { ok: true, changes: [], discardedNoop: true };
+      }
     }
   }
 
@@ -603,8 +619,9 @@ class BrainQueue {
    * Build review evidence for a queued item.
    * - Strips chat history completely for `global` scope or `lint` kind.
    * - Enforces `freshOnly` cross-project veto and 8-message anchor verification for chat-backed reviews.
+   * Accepts preloaded `pages` / `targetPage` to avoid synchronous SMB scans on the Extension Host.
    * @param {Record<string, any>} item
-   * @param {{messages?: Record<string, any>[], activeProjectId?: string, wiki?: import("./brain-wiki.js").BrainWiki}} [opts]
+   * @param {{messages?: Record<string, any>[], activeProjectId?: string, wiki?: import("./brain-wiki.js").BrainWiki, pages?: Record<string, any>[], targetPage?: Record<string, any> | null}} [opts]
    */
   buildEvidence(item, opts = {}) {
     const isGlobalOrLint = item.scope === "global" || item.kind === "lint";
@@ -616,9 +633,11 @@ class BrainQueue {
     }
 
     if (isGlobalOrLint) {
-      const targetPage = item.target_page_id && opts.wiki
-        ? opts.wiki.read(item.target_page_id, { allScopes: true })
-        : null;
+      const targetPage = opts.targetPage !== undefined
+        ? opts.targetPage
+        : (item.target_page_id && opts.wiki
+          ? opts.wiki.read(item.target_page_id, { allScopes: true })
+          : null);
       return {
         eligible: true,
         evidence: {
@@ -650,15 +669,16 @@ class BrainQueue {
       role: messages[a.position].role,
       content: String(messages[a.position].content ?? "").slice(0, 2_000),
     }));
-    const pages = opts.wiki
-      ? opts.wiki.pages({ chatId: item.chat_id, projectId: item.project_id }).slice(0, 20).map((p) => ({
-        id: p.id,
-        revision: p.revision,
-        title: p.title,
-        scope: p.scope,
-        summary: p.summary,
-      }))
-      : [];
+    const visiblePages = Array.isArray(opts.pages)
+      ? opts.pages.filter((p) => visible(p, item.chat_id, item.project_id))
+      : (opts.wiki ? opts.wiki.pages({ chatId: item.chat_id, projectId: item.project_id }) : []);
+    const pages = visiblePages.slice(0, 20).map((p) => ({
+      id: p.id,
+      revision: p.revision,
+      title: p.title,
+      scope: p.scope,
+      summary: p.summary,
+    }));
     return {
       eligible: true,
       evidence: {

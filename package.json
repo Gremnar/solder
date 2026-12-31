@@ -138,7 +138,7 @@
         "solder.automaticMemory": { "type": "boolean", "default": false, "scope": "application", "order": 4.75,
           "description": "Enable Solder's Brain: versioned Markdown knowledge pages, automatic contextual recall, and optional local maintenance. Manage folder, pages, timeline and options in Solder Settings under Memory. Turning this off keeps saved pages intact." },
         "solder.brainFolder": { "type": "string", "default": "", "scope": "machine", "order": 4.76,
-          "markdownDescription": "Optional folder for the Brain's versioned Markdown wiki (any local, OneDrive, Syncthing, or Alloy Brain folder). Leave empty to use Solder's default storage folder. Local SQLite caches (`brain-queue.sqlite`, `brain-vectors.sqlite`) always stay in local storage." },
+          "markdownDescription": "Optional folder for the Brain's versioned Markdown wiki (any local, OneDrive, Syncthing, or Alloy Brain folder). Leave empty to use Solder's default storage folder. Local SQLite caches (`brain-cache.sqlite`, `brain-queue.sqlite`, `brain-vectors.sqlite`) always stay in local storage." },
         "solder.brainRecall": { "type": "boolean", "default": true, "scope": "application", "order": 4.77,
           "description": "Automatically recall up to three relevant Brain excerpts per turn as untrusted evidence when Memory is enabled." },
         "solder.brainAutoReview": { "type": "boolean", "default": true, "scope": "application", "order": 4.78,

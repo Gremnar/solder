@@ -2774,11 +2774,13 @@ test("Late same-size same-mtime writer injected during post-apply admission walk
   const { top, tools, done } = workspace("late-admission-writer");
   try {
     api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
-    const otherFull = path.join(top, "other-tab.ps1");
-    fs.writeFileSync(otherFull, "Write-Output 'other'\r\n");
+    const otherDir = path.join(top, "sibling");
+    fs.mkdirSync(otherDir, { recursive: true });
     for (const lane of ["tool", "assist"]) {
       for (const trigger of ["scope", "otherTab"]) {
         const full = path.join(top, `race-${lane}-${trigger}.ps1`);
+        const otherFull = path.join(otherDir, path.basename(full));
+        fs.writeFileSync(otherFull, "Write-Output 'other'\r\n");
         fs.writeFileSync(full, 'Write-Output "old"\r\n');
         fs.utimesSync(full, fixedTime, fixedTime);
         vscodeStub.workspace.textDocuments.length = 0;
@@ -2828,4 +2830,167 @@ test("Late same-size same-mtime writer injected during post-apply admission walk
     api.getConfiguration = origConfig;
     done();
   }
+});
+
+test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, redirected flip, normalizeRealPath, DFS reparse points, and editors() skip", async (t) => {
+  if (process.platform !== "win32") return;
+  const { sameEditorPath, collisionStamp, normalizeRealPath, realPath, WorkspaceTools } = require("../src/tools.js");
+  const { top, tools, done } = workspace("smb-usability-0132");
+  t.after(() => done());
+
+  // 1. B4: sameEditorPath handles lowercase drive letter with 0 syscalls, and ino === 0n case variants via size + mtimeNs
+  const sample = path.join(top, "Script.ps1");
+  fs.writeFileSync(sample, "Write-Output 1\r\n");
+  const lowerDrive = sample[0].toLowerCase() + sample.slice(1);
+  let statCalls = 0;
+  const origStat = fs.statSync;
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    statCalls++;
+    return origStat(p, opts);
+  });
+  assert.equal(sameEditorPath(lowerDrive, sample), true, "drive-letter case difference returns true");
+  assert.equal(statCalls, 0, "drive-letter case difference performs 0 statSync calls");
+
+  t.mock.restoreAll();
+  const caseVariant = path.join(top, "script.ps1");
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    const st = /** @type {any} */ (origStat(p, opts));
+    if (typeof st.ino === "bigint") st.ino = 0n;
+    return st;
+  });
+  assert.equal(sameEditorPath(caseVariant, sample), true, "ino === 0n case variant matches via size + mtimeNs");
+  t.mock.restoreAll();
+  let flipSize = 0;
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    const st = /** @type {any} */ (origStat(p, opts));
+    if (typeof st.ino === "bigint") { st.ino = 0n; st.size += BigInt(flipSize++); }
+    return st;
+  });
+  assert.equal(sameEditorPath(caseVariant, sample), false, "ino === 0n with mismatched size returns false");
+  t.mock.restoreAll();
+
+  // 2. B5: collisionStamp works on Windows when st.ino === 0n and detects content/size changes
+  const origLstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    const st = /** @type {any} */ (origLstat(p, opts));
+    if (st && typeof st.ino === "bigint") st.ino = 0n;
+    return st;
+  });
+  const s1 = collisionStamp(sample);
+  assert.ok(s1.length === 64, "collisionStamp returns non-empty SHA-256 hex when ino === 0n on Windows");
+  assert.equal(collisionStamp(sample), s1, "collisionStamp is deterministic for unchanged file");
+  fs.writeFileSync(sample, "Write-Output 22\r\n");
+  assert.notEqual(collisionStamp(sample), s1, "collisionStamp changes when file bytes/size change");
+  t.mock.restoreAll();
+
+  // 3. B5: forChat() sameBound tolerates 0n / fluctuating ino & birthtimeNs on mapped/network roots while still catching remaps
+  const mappedRoot = "U:\\MappedRoot";
+  const mappedTools = new WorkspaceTools({ subscriptions: [] });
+  mappedTools.roots = () => [mappedRoot];
+  let inoTick = 100n;
+  let mappedUnc = "\\\\srv\\shareA\\MappedRoot";
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    if (path.resolve(String(p)).toLowerCase() === mappedRoot.toLowerCase()) {
+      inoTick += 1n;
+      return /** @type {any} */ ({ isDirectory: () => true, dev: 7n, ino: inoTick, birthtimeNs: inoTick * 1000n });
+    }
+    return origStat(p, opts);
+  });
+  const origRealNative = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    if (path.resolve(String(p)).toLowerCase() === mappedRoot.toLowerCase()) return mappedUnc;
+    return origRealNative(p);
+  });
+  const scopedMapped = mappedTools.forChat({});
+  assert.equal(scopedMapped.location.current(), true, "sameBound tolerates fluctuating ino/birthtimeNs on mapped network root");
+  mappedUnc = "\\\\srv\\shareB\\MappedRoot";
+  assert.equal(scopedMapped.location.current(), false, "sameBound still detects real remap to another UNC share");
+  t.mock.restoreAll();
+
+  // 4. B5: redirected() allows same-share mapped <-> UNC transient flip when plainAnchor matches
+  const sameShareChange = {
+    path: sample,
+    targets: ["\\\\srv\\shareA\\sub\\Script.ps1"],
+    plainAnchor: null,
+  };
+  // Use a real local folder backed as a synthetic mapped drive with plainAnchor
+  const { SolderPanel } = require("../src/panel.js");
+  const { PathLock } = require("../src/runs.js");
+  const api = vscodeStub.workspace, origConfig = api.getConfiguration;
+  api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+  try {
+    let flipToLexical = false;
+    t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+      if (path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
+        if (flipToLexical) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+        return "\\\\srv\\shareA\\work" + path.resolve(String(p)).slice(top.length);
+      }
+      return origRealNative(p);
+    });
+    const hostTools = tools.forChat({});
+    hostTools.problemsAfter = async () => ({ text: "", summary: "" });
+    openDoc(sample, "Write-Output 22\r\n");
+    const host = Object.assign(Object.create(SolderPanel.prototype), {
+      tools: hostTools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+    }).host();
+    const res = await host.runTool("edit_file", { path: sample, old_text: "22", new_text: "33" }, { chat, reason: null });
+    assert.ok(!res.failed && res.change, res.output);
+    assert.ok(res.change.plainAnchor, "mapped-drive UNC edit records plainAnchor for transient flip safety");
+    flipToLexical = true;
+    assert.equal(hostTools.redirected(res.change), false, "redirected() allows transient UNC -> lexical flip on the same folder");
+  } finally {
+    api.getConfiguration = origConfig;
+    t.mock.restoreAll();
+    void sameShareChange;
+  }
+
+  // 5. B6: normalizeRealPath strips \\?\UNC\ and \\?\X:\ and falls back cleanly on \Device\Mup\ and \\?\Volume{...}\
+  assert.equal(normalizeRealPath("\\\\?\\UNC\\srv\\share\\dir"), "\\\\srv\\share\\dir");
+  assert.equal(normalizeRealPath("\\\\?\\C:\\work\\a.js"), "C:\\work\\a.js");
+  assert.equal(normalizeRealPath("\\Device\\Mup\\srv\\share\\a.js"), "");
+  assert.equal(normalizeRealPath("\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\a.js"), "");
+  t.mock.method(fs.realpathSync, "native", () => "\\Device\\Mup\\srv\\share\\a.js");
+  assert.equal(realPath(sample), path.resolve(sample), "realPath falls back to lexical path on \\Device\\Mup\\");
+  t.mock.restoreAll();
+
+  // 6. B6: resolve() allows DFS target on mapped drive's UNC share and EINVAL/ENOTSUP reparse points inside mapped root
+  const dfsRoot = "U:\\VSCode_Scripts";
+  const dfsSub = path.join(dfsRoot, "dfs-sub");
+  const dfsFile = path.join(dfsSub, "run.ps1");
+  const dfsTools = new WorkspaceTools({ subscriptions: [] });
+  dfsTools.roots = () => [dfsRoot];
+  dfsTools.referenceFolders = () => [];
+  const origReadlink = fs.readlinkSync;
+  t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    const k = path.resolve(String(p)).toLowerCase();
+    if (k === dfsSub.toLowerCase()) return /** @type {any} */ ({ isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false });
+    if (k === dfsRoot.toLowerCase() || k === dfsFile.toLowerCase()) return /** @type {any} */ ({ isSymbolicLink: () => false, isDirectory: () => k === dfsRoot.toLowerCase(), isFile: () => k === dfsFile.toLowerCase() });
+    return origLstat(p, opts);
+  });
+  t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
+    if (path.resolve(String(p)).toLowerCase() === dfsSub.toLowerCase()) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    return origReadlink(p);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    const k = path.resolve(String(p)).toLowerCase();
+    if (k.startsWith(dfsRoot.toLowerCase())) return "\\\\dfs.example\\share\\VSCode_Scripts" + path.resolve(String(p)).slice(dfsRoot.length);
+    return origRealNative(p);
+  });
+  assert.equal(dfsTools.resolve("dfs-sub/run.ps1").inside, true, "EINVAL DFS reparse point inside mapped root is allowed");
+  t.mock.restoreAll();
+
+  // 7. QW2: editors(full) skips realpathSync.native on unrelated open tabs whose basename differs
+  vscodeStub.workspace.textDocuments.length = 0;
+  for (let i = 0; i < 10; i++) openDoc(path.join(top, `unrelated-${i}.ps1`), "x");
+  openDoc(sample[0].toLowerCase() + sample.slice(1), "Write-Output 33\r\n");
+  /** @type {string[]} */
+  const editorRealPaths = [];
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    editorRealPaths.push(String(p));
+    return origRealNative(p);
+  });
+  const matched = tools.editors(sample);
+  assert.equal(matched.length, 1, "matches target open editor with lowercase drive letter");
+  assert.equal(editorRealPaths.length, 0, "0 realpathSync.native calls across 10 unrelated open tabs");
+  t.mock.restoreAll();
 });

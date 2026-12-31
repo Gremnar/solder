@@ -1851,7 +1851,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         && m.content.some((/** @type {any} */ p) => p.type === "image_url"))) request = { ...request, noUncertainRetry: true };
     const { brainSnapshot = null, ...baseRequest } = request;
     request = baseRequest;
-    const prevBeforeSend = request.beforeSend;
     const prevBeforeAttempt = request.beforeAttempt;
     const revalidateBrain = !side && !this.settings().isSubagent && this.host.brain?.revalidate
       ? () => this.host.brain.revalidate(chat, brainSnapshot)
@@ -1859,7 +1858,6 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (revalidateBrain) {
       request = {
         ...request,
-        beforeSend: () => { revalidateBrain(); prevBeforeSend?.(); },
         beforeAttempt: () => { revalidateBrain(); prevBeforeAttempt?.(); },
       };
     }

@@ -638,6 +638,19 @@
   let brainTimelineTotal = 0;
   let brainLoadError = "";
   let brainMaintItems = /** @type {any[]} */ ([]);
+  let brainBusyAction = "";
+  let brainBusyReqId = 0;
+  /** @type {Record<string, string>} */
+  const BRAIN_BUSY = {
+    save: "Saving…",
+    archive: "Archiving…",
+    restore: "Restoring…",
+    startMaintenance: "Running maintenance…",
+    embedNow: "Embedding…",
+    rebuildCatalogs: "Rebuilding catalogs…",
+    importLegacyPersonal: "Importing…",
+    queueChat: "Queueing…",
+  };
 
   function isMemoryEnabled() {
     const v = state?.settings?.automaticMemory;
@@ -656,6 +669,8 @@
     brainActivePage = null;
     brainEditing = false;
     brainLoadError = "";
+    brainBusyAction = "";
+    brainBusyReqId = 0;
     invalidateBrainReads();
   }
 
@@ -682,6 +697,8 @@
       brainActivePage = null;
       brainEditing = false;
       brainLoadError = "";
+      brainBusyAction = "";
+      brainBusyReqId = 0;
       brainWasOff = true;
       brainOverviewReqId = ++brainReqSeq;
       invalidateBrainReads();
@@ -832,6 +849,7 @@
       return;
     }
     if (act === "savePage") {
+      if (brainBusyAction === "save") return;
       const title = /** @type {HTMLInputElement | null} */ ($("brain-ed-title"))?.value || "";
       const category = /** @type {HTMLInputElement | null} */ ($("brain-ed-cat"))?.value || "Knowledge";
       const scope = /** @type {HTMLSelectElement | null} */ ($("brain-ed-scope"))?.value || brainActivePage?.scope || "global";
@@ -839,18 +857,41 @@
       const body = /** @type {HTMLTextAreaElement | null} */ ($("brain-ed-body"))?.value || "";
       // Preserve typed draft in memory so a validation error (e.g. duplicate title) does not wipe user input.
       brainActivePage = { ...(brainActivePage || {}), title, category, scope, summary, body };
-      postBrainUI("save", { id: brainActivePage?.id || "", revision: brainActivePage?.revision || "", title, category, scope, summary, body });
+      brainBusyAction = "save";
+      brainNotice = BRAIN_BUSY.save;
+      brainNoticeKind = "";
+      brainBusyReqId = postBrainUI("save", { id: brainActivePage?.id || "", revision: brainActivePage?.revision || "", title, category, scope, summary, body });
+      drawBrainUI();
       return;
     }
     if (act === "archive") {
-      postBrainUI("archive", { id: el.dataset.id || "", revision: el.dataset.rev || "" });
+      if (brainBusyAction === "archive") return;
+      brainBusyAction = "archive";
+      brainNotice = BRAIN_BUSY.archive;
+      brainNoticeKind = "";
+      brainBusyReqId = postBrainUI("archive", { id: el.dataset.id || "", revision: el.dataset.rev || "" });
+      drawBrainUI();
       return;
     }
     if (act === "restore") {
-      postBrainUI("restore", { id: el.dataset.id || "", revision: el.dataset.rev || "", expected: el.dataset.expected || "" });
+      if (brainBusyAction === "restore") return;
+      brainBusyAction = "restore";
+      brainNotice = BRAIN_BUSY.restore;
+      brainNoticeKind = "";
+      brainBusyReqId = postBrainUI("restore", { id: el.dataset.id || "", revision: el.dataset.rev || "", expected: el.dataset.expected || "" });
+      drawBrainUI();
       return;
     }
-    if (["consent", "queueChat", "startMaintenance", "rebuildCatalogs", "embedNow", "importLegacyPersonal", "exportLegacy", "dismissLegacy"].includes(act)) {
+    if (["queueChat", "startMaintenance", "rebuildCatalogs", "embedNow", "importLegacyPersonal"].includes(act)) {
+      if (brainBusyAction === act) return;
+      brainBusyAction = act;
+      brainNotice = BRAIN_BUSY[act] || "";
+      brainNoticeKind = "";
+      brainBusyReqId = postBrainUI(act);
+      drawBrainUI();
+      return;
+    }
+    if (["consent", "exportLegacy", "dismissLegacy"].includes(act)) {
       postBrainUI(act);
     }
   });
@@ -883,6 +924,11 @@
       if (msg.action === "read" && brainReadReqId && msg.reqId !== brainReadReqId) return;
       if (msg.action === "timeline" && brainTimelineReqId && msg.reqId !== brainTimelineReqId) return;
       if (msg.action === "maintenance" && brainMaintReqId && msg.reqId !== brainMaintReqId) return;
+    }
+    // Clear transient busy state when the active mutation/maintenance/embedding reply arrives.
+    if (brainBusyAction && msg.action === brainBusyAction && (msg.reqId === undefined || !brainBusyReqId || msg.reqId === brainBusyReqId)) {
+      brainBusyAction = "";
+      brainBusyReqId = 0;
     }
     if (!msg.ok && msg.error) {
       captureBrainDraft();
@@ -957,6 +1003,8 @@
     const ov = brainOverview;
     const pill = $("brain-alloy-pill");
     if (pill) pill.innerHTML = ov?.alloyDetected ? `<span class="brain-pill ok">Alloy Brain</span>` : "";
+    const embedBtn = /** @type {HTMLButtonElement | null} */ (transcript.querySelector('[data-brain="embedNow"]'));
+    if (embedBtn) embedBtn.disabled = brainBusyAction === "embedNow";
     if (!isMemoryEnabled()) {
       root.innerHTML = `<div class="hint">Turn on Automatic memory above to browse or use your Brain.</div>`;
       return;
@@ -969,24 +1017,28 @@
       return;
     }
     const ro = !!ov.readOnly;
+    const hasEndpoint = ov.hasEndpoint !== undefined ? !!ov.hasEndpoint : !!String(state.settings.endpoint || "").trim();
     const consentBanner = ov.enabled && !ov.consented
-      ? `<div class="brain-banner">Confirm gateway <b>${escape(ov.origin)}</b> before Brain sends excerpts.<div class="brain-banner-acts"><button class="link-button primary" data-brain="consent">Confirm gateway…</button></div></div>`
+      ? (hasEndpoint
+        ? `<div class="brain-banner">Confirm gateway <b>${escape(ov.origin)}</b> before Brain sends excerpts.<div class="brain-banner-acts"><button class="link-button primary" data-brain="consent">Confirm gateway…</button></div></div>`
+        : `<div class="brain-banner">Configure a gateway in <button class="link" data-stab="connection">Connection settings</button> first before Brain can send excerpts.</div>`)
       : "";
 
     const legacyBanner = ov.legacy?.show
       ? `<div class="brain-banner"><b>Legacy memory found</b> (${ov.legacy.personal} personal, ${ov.legacy.project} project, ${ov.legacy.notes} notes). Your old database stays untouched on disk.` +
         `<div class="brain-banner-acts">` +
-        (!ro && ov.legacy.personal > 0 ? `<button class="link-button primary" data-brain="importLegacyPersonal">Import Personal memories</button>` : "") +
+        (!ro && ov.legacy.personal > 0 ? `<button class="link-button primary" data-brain="importLegacyPersonal"${brainBusyAction === "importLegacyPersonal" ? " disabled" : ""}>Import Personal memories</button>` : "") +
         `<button class="link-button" data-brain="exportLegacy">Export legacy notes &amp; memories…</button>` +
         `<button class="link" data-brain="dismissLegacy">Dismiss</button></div></div>`
       : "";
 
-    const noticeHtml = `<div id="brain-notice" role="status" class="settings-notice${brainNotice ? (brainNoticeKind === "bad" ? " bad" : " ok") : ""}">${escape(brainNotice)}</div>`;
+    const noticeHtml = `<div id="brain-notice" role="status" class="settings-notice${brainNotice ? (brainNoticeKind === "bad" ? " bad" : brainNoticeKind === "ok" ? " ok" : "") : ""}">${escape(brainNotice)}</div>`;
 
     const subTabs = `<div class="segs brain-subtabs" role="group" aria-label="Brain views">` +
       [["pages", `Pages (${(ov.pages || []).length})`], ["timeline", "Timeline"], ["maintenance", `Maintenance${ov.pendingCount ? ` (${ov.pendingCount})` : ""}`]]
         .map(([id, text]) => `<button class="seg${brainSubTab === id ? " on" : ""}" data-brain="subtab" data-val="${id}" aria-pressed="${brainSubTab === id}">${escape(text)}</button>`).join("") + `</div>`;
 
+    const roHint = ro ? `<div class="hint">Enable tools to create, edit, or import Brain pages.</div>` : "";
     let bodyHtml = "";
     if (brainSubTab === "pages") {
       if (brainEditing && brainActivePage) {
@@ -1000,21 +1052,37 @@
           `</div>` +
           `<input class="field" id="brain-ed-summary" placeholder="Short summary (optional)" maxlength="280" value="${escape(p.summary || "")}">` +
           `<textarea class="field" id="brain-ed-body" placeholder="Markdown content…">${escape(p.body || "")}</textarea>` +
-          `<div class="brain-banner-acts"><button class="link-button primary" data-brain="savePage">Save</button><button class="link" data-brain="cancelEdit">Cancel</button></div>` +
+          `<div class="brain-banner-acts"><button class="link-button primary" data-brain="savePage"${brainBusyAction === "save" ? " disabled" : ""}>${brainBusyAction === "save" ? "Saving…" : "Save"}</button><button class="link" data-brain="cancelEdit">Cancel</button></div>` +
           `</div></div>`;
       } else if (brainActivePage) {
         const p = brainActivePage;
+        const isHistorical = !!(p.current_revision && p.revision !== p.current_revision);
+        const isArchived = p.action === "Archived";
+        const isConflict = !!p.isConflict;
+        const isNonCurrent = isHistorical || isArchived || isConflict;
+        const revBadge = isConflict
+          ? `<span class="brain-pill warn">Conflict revision</span>`
+          : isArchived
+            ? `<span class="brain-pill warn">Archived</span>`
+            : isHistorical
+              ? `<span class="brain-pill warn">Historical revision</span>`
+              : "";
         const linksHtml = (p.links || []).length
           ? `<div class="memory-links"><span>Links:</span>${p.links.map((/** @type {any} */ l) => `<button class="link" data-brain="read" data-id="${escape(l.id)}">${escape(l.title)}</button>`).join("")}</div>` : "";
         const missingHtml = (p.missing || []).length
           ? `<div class="hint">Missing links: ${escape(p.missing.join(", "))}</div>` : "";
         const backHtml = (p.backlinks || []).length
           ? `<div class="memory-links"><span>Backlinks:</span>${p.backlinks.map((/** @type {any} */ l) => `<button class="link" data-brain="read" data-id="${escape(l.id)}">${escape(l.title)}</button>`).join("")}</div>` : "";
-        bodyHtml = `<div class="brain-card"><div class="memory-row"><button class="link" data-brain="back">← Pages</button><span class="brain-pill">${escape(p.scope)} · ${escape(p.category)}</span></div>` +
+        const pageActions = ro
+          ? roHint
+          : isNonCurrent
+            ? `<div class="brain-banner-acts"><button class="link-button primary" data-brain="restore" data-id="${escape(p.id)}" data-rev="${escape(p.revision)}" data-expected="${escape(p.current_revision || "")}"${brainBusyAction === "restore" ? " disabled" : ""}>Restore this revision</button></div>`
+            : `<div class="brain-banner-acts"><button class="link-button primary" data-brain="edit">Edit</button><button class="link" data-brain="archive" data-id="${escape(p.id)}" data-rev="${escape(p.revision)}"${brainBusyAction === "archive" ? " disabled" : ""}>Archive</button></div>`;
+        bodyHtml = `<div class="brain-card"><div class="memory-row"><button class="link" data-brain="back">← Pages</button><span><span class="brain-pill">${escape(p.scope)} · ${escape(p.category)}</span>${revBadge ? ` ${revBadge}` : ""}</span></div>` +
           `<div class="memory-row"><b>${escape(p.title)}</b><time>${escape(String(p.updated_at || "").slice(0, 10))}</time></div>` +
           `<div class="brain-body">${escape(p.body || "")}</div>` +
           linksHtml + missingHtml + backHtml +
-          (!ro ? `<div class="brain-banner-acts"><button class="link-button primary" data-brain="edit">Edit</button><button class="link" data-brain="archive" data-id="${escape(p.id)}" data-rev="${escape(p.revision)}">Archive</button></div>` : "") +
+          pageActions +
           `</div>`;
       } else {
         const scopes = `<div class="memory-links">${[["all", "All"], ["global", "Global"], ["project", "Project"], ["chat", "Chat"]]
@@ -1025,10 +1093,13 @@
           `<div class="memory-links"><span>${escape(p.category)}</span><time>${escape(String(p.updated_at || "").slice(0, 10))}</time>` +
           (p.missingCount ? `<span class="brain-pill warn">${p.missingCount} missing link${p.missingCount === 1 ? "" : "s"}</span>` : "") + `</div>` +
           (p.summary ? `<div class="memory-text">${escape(p.summary)}</div>` : "") + `</li>`).join("");
+        const emptyHint = brainQuery
+          ? "No matching Brain pages."
+          : (ro ? "No Brain pages yet." : "No Brain pages yet. Create one with + New or let Solder save durable knowledge.");
         bodyHtml = `<div class="memory-row"><input class="field" id="brain-search" type="search" placeholder="Search Brain pages…" value="${escape(brainQuery)}">` +
           (!ro ? `<button class="link-button" data-brain="new">+ New</button>` : "") + `</div>` +
-          scopes +
-          (rows ? `<ul>${rows}</ul>` : `<div class="hint">${brainQuery ? "No matching Brain pages." : "No Brain pages yet. Create one with + New or let Solder save durable knowledge."}</div>`);
+          scopes + roHint +
+          (rows ? `<ul>${rows}</ul>` : `<div class="hint">${emptyHint}</div>`);
       }
     } else if (brainSubTab === "timeline") {
       const issuesHtml = brainTimelineIssues.length
@@ -1040,18 +1111,22 @@
         `<li><div class="memory-row"><b>${escape(item.title)}</b><span class="brain-pill${item.isConflict || item.quarantined ? " warn" : ""}">${escape(item.action)}</span></div>` +
         `<div class="memory-links"><span>${escape(item.scope)}</span><time>${escape(String(item.updated_at || "").slice(0, 19).replace("T", " "))}</time>` +
         `<button class="link" data-brain="readRev" data-id="${escape(item.id)}" data-rev="${escape(item.revision)}">Inspect</button>` +
-        (!ro ? `<button class="link" data-brain="restore" data-id="${escape(item.id)}" data-rev="${escape(item.revision)}" data-expected="${escape(item.current_revision || "")}">Restore</button>` : "") + `</div>` +
+        (!ro ? `<button class="link" data-brain="restore" data-id="${escape(item.id)}" data-rev="${escape(item.revision)}" data-expected="${escape(item.current_revision || "")}"${brainBusyAction === "restore" ? " disabled" : ""}>Restore</button>` : "") + `</div>` +
         (item.summary ? `<div class="memory-text">${escape(item.summary)}</div>` : "") + `</li>`).join("");
       const moreHtml = brainTimelineNextStart !== null
         ? `<div class="brain-banner-acts"><button class="link-button" data-brain="moreTimeline">Load more (${brainTimeline.length} of ${brainTimelineTotal})</button></div>`
         : "";
-      bodyHtml = issuesHtml + (rows ? `<ul>${rows}</ul>` : `<div class="hint">No revisions recorded yet.</div>`) + moreHtml;
+      bodyHtml = roHint + issuesHtml + (rows ? `<ul>${rows}</ul>` : `<div class="hint">No revisions recorded yet.</div>`) + moreHtml;
     } else {
       const rows = brainMaintItems.map((/** @type {any} */ it) =>
         `<li><div class="memory-row"><b>${escape(it.kind)}</b><span class="brain-pill">${escape(it.scope)}</span></div>` +
         `<div class="memory-text">${escape(it.reason)}</div></li>`).join("");
       bodyHtml = `<div class="brain-banner-acts">` +
-        (!ro ? `<button class="link-button" data-brain="queueChat">Queue this chat</button><button class="link-button primary" data-brain="startMaintenance">Start maintenance</button><button class="link" data-brain="rebuildCatalogs">Rebuild catalogs</button>` : `<div class="hint">Switch out of read-only mode to run maintenance.</div>`) +
+        (!ro
+          ? `<button class="link-button" data-brain="queueChat"${brainBusyAction === "queueChat" ? " disabled" : ""}>Queue this chat</button>` +
+            `<button class="link-button primary" data-brain="startMaintenance"${brainBusyAction === "startMaintenance" ? " disabled" : ""}>${brainBusyAction === "startMaintenance" ? "Running maintenance…" : "Start maintenance"}</button>` +
+            `<button class="link" data-brain="rebuildCatalogs"${brainBusyAction === "rebuildCatalogs" ? " disabled" : ""}>${brainBusyAction === "rebuildCatalogs" ? "Rebuilding catalogs…" : "Rebuild catalogs"}</button>`
+          : `<div class="hint">Switch out of read-only mode to run maintenance.</div>`) +
         `</div>` +
         (rows ? `<ul>${rows}</ul>` : `<div class="hint">No queued maintenance items.</div>`);
     }
@@ -1614,7 +1689,12 @@
     const el = /** @type {HTMLElement} */ (event.target);
     if (!state?.settings || event.key !== "Enter" || el.tagName !== "INPUT") return;
     event.preventDefault();
-    if (el.id === "memory-query") { searchMemory(); return; }
+    if (el.id === "brain-search") {
+      clearTimeout(brainSearchTimer);
+      brainQuery = /** @type {HTMLInputElement} */ (el).value;
+      postBrainUI("list", { scope: brainScope, query: brainQuery });
+      return;
+    }
     if (el.id === "settings-key") /** @type {HTMLElement | null} */ (transcript.querySelector('[data-sact="key"]'))?.click();
     else el.blur();
   });

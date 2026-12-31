@@ -362,7 +362,7 @@ class SettingsScreen {
         delete view.rejected[field];
         const folderNotice = name === "brainFolder"
           ? (value
-            ? `Brain folder saved: ${value}. Loading pages… Existing files in your previous folder were not moved or deleted.`
+            ? `Brain folder saved: ${value}. Existing files in your previous folder were not moved or deleted.`
             : `Brain folder reset to default (${nextValues.brainFolderDefault}). Existing files in your previous folder were not moved or deleted.`)
           : "";
         Object.assign(view, nextValues, {

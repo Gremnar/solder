@@ -702,3 +702,56 @@ test("#12: Windows PowerShell 5.1 captures stdout and stderr without 2>&1 and ne
   const decoded = raw[0] === 0xff && raw[1] === 0xfe ? raw.toString("utf16le") : raw.toString("utf8");
   assert.match(decoded, /out-line/);
 });
+
+test("0.13.2 B6/QW5: resolveWorkspaceCwd allows DFS EINVAL/ENOTSUP reparse points under mapped root and findShell caches PATH lookup", { skip: !win && "Windows only" }, t => {
+  const dirStat = /** @type {any} */ ({ isDirectory: () => true, isSymbolicLink: () => false });
+  const linkStat = /** @type {any} */ ({ isDirectory: () => false, isSymbolicLink: () => true });
+  const mappedRoot = "U:\\VSCode_Scripts";
+  const dfsSub = "U:\\VSCode_Scripts\\dfs-sub";
+  const norm = (/** @type {string} */ p) => path.resolve(String(p)).toLowerCase();
+
+  for (const code of ["EINVAL", "ENOTSUP"]) {
+    t.mock.restoreAll();
+    t.mock.method(fs, "lstatSync", (/** @type {any} */ p) => {
+      const k = norm(p);
+      if (k === norm(dfsSub)) return linkStat;
+      if (k === norm(mappedRoot)) return dirStat;
+      return undefined;
+    });
+    t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
+      if (norm(p) === norm(dfsSub)) throw Object.assign(new Error(code), { code });
+      throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    });
+    t.mock.method(fs, "statSync", (/** @type {any} */ p) => {
+      const k = norm(p);
+      if (k === norm(mappedRoot) || k === norm(dfsSub)) return dirStat;
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+      const k = norm(p);
+      if (k === norm(mappedRoot)) return "\\\\dfs.example\\share\\VSCode_Scripts";
+      if (k === norm(dfsSub)) return "\\\\dfs.example\\share\\VSCode_Scripts\\dfs-sub";
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    const resolved = resolveWorkspaceCwd(mappedRoot, "dfs-sub");
+    assert.ok(resolved, `${code} DFS reparse point strictly inside mapped root is allowed`);
+    assert.equal(resolved.launchCwd, dfsSub);
+  }
+  t.mock.restoreAll();
+
+  // QW5: findShell caches PATH lookup for identical (PATH, SystemRoot) across commandPlan calls
+  const { root } = fixture(t, {});
+  const env = { ...process.env, PATH: `C:\\nonexistent-cache-test-1;${process.env.PATH || ""}` };
+  const first = commandPlan({ cwd: root, binding: "b", env }, { command: "echo 1" });
+  assert.ok(first);
+  const origStat = fs.statSync;
+  let pathStatCalls = 0;
+  t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+    if (String(p).toLowerCase().endsWith("pwsh.exe") || String(p).toLowerCase().endsWith("powershell.exe")) pathStatCalls++;
+    return origStat(p, opts);
+  });
+  const second = commandPlan({ cwd: root, binding: "b", env }, { command: "echo 2" });
+  assert.ok(second);
+  assert.equal(second.program, first.program);
+  assert.equal(pathStatCalls, 0, "second commandPlan reuses cached findShell result with 0 PATH statSync calls");
+});

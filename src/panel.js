@@ -35,7 +35,7 @@ const { BrainService, validateBrainFolderOverlapAsync } = require("./brain-servi
 const { BrainWiki } = require("./brain-wiki.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
-const { WorkspaceTools, TrashFailed, plainNames, ownFile, ownFileAsync, validGitRef, realPath, within } = require("./tools.js");
+const { WorkspaceTools, TrashFailed, plainNames, ownFile, ownFileAsync, validGitRef, realPath, sameTargetPath, within } = require("./tools.js");
 const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
@@ -1382,7 +1382,8 @@ class SolderPanel {
             ? commandRunner.resolveWorkspaceCwd(live.root, typeof args.cwd === "string" ? args.cwd : "", { workspaceRoot: live.workspaceRoot })
             : null;
           if (!rechecked || path.relative(rechecked.cwd, plan.cwd) || path.relative(rechecked.launchCwd, plan.launchCwd)
-            || path.relative(rechecked.realRoot, expectedRoot) || path.relative(rechecked.realCwd, expectedCwd)) {
+            || !sameTargetPath(rechecked.realRoot, expectedRoot, live.root)
+            || !sameTargetPath(rechecked.realCwd, expectedCwd, plan.cwd)) {
             return notRun();
           }
           const stop = new AbortController();

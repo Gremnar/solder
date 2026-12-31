@@ -1512,7 +1512,12 @@ test("Brain inline editor survives Settings redraw and failed background overvie
   const tr = d.getElementById("transcript");
   /** @type {((e: any) => void)[]} */
   const trClicks = [];
-  tr.addEventListener = (/** @type {string} */ type, /** @type {any} */ fn) => { if (type === "click") trClicks.push(fn); };
+  /** @type {((e: any) => void)[]} */
+  const trKeydowns = [];
+  tr.addEventListener = (/** @type {string} */ type, /** @type {any} */ fn) => {
+    if (type === "click") trClicks.push(fn);
+    else if (type === "keydown") trKeydowns.push(fn);
+  };
   /** @type {(e: any) => void} */
   let msgHandler = () => {};
   /** @type {any[]} */
@@ -1607,4 +1612,48 @@ test("Brain inline editor survives Settings redraw and failed background overvie
   assert.match(d.getElementById("transcript").innerHTML, /data-sact="pickBrainFolder"/, "Choose folder stays rendered while Off");
   assert.match(d.getElementById("transcript").innerHTML, /data-sact="resetBrainFolder"/, "Reset to default stays rendered while Off");
   assert.match(d.getElementById("memory-page").innerHTML, /Turn on Automatic memory above/i);
+
+  // 8. 0.13.2 QW3: Read-Only empty state omits "+ New" copy, !endpoint links to Connection settings,
+  //    historical/archived/conflict revision view shows Restore button instead of Edit/Archive,
+  //    Enter in #brain-search triggers immediate list search, and long actions show busy feedback.
+  const roHdr = { mode: "readonly", label: "Read-only", pendingCount: 0, context: "C:\\ro-brain|c3|", revision: 4 };
+  msgHandler({ data: baseState({ brain: roHdr, settings: memSettings({ automaticMemory: "on", endpoint: "", brainFolder: "C:\\ro-brain" }) }) });
+  msgHandler({ data: { type: "brainUI", action: "overview", ok: true, enabled: true, consented: false, hasEndpoint: false, origin: "(not set)", readOnly: true, folder: "C:\\ro-brain", isDefaultFolder: false, hasProject: false, pages: [], pendingCount: 0, legacy: { show: false } } });
+  const roHtml = d.getElementById("memory-page").innerHTML;
+  assert.doesNotMatch(roHtml, /Create one with \+ New/, "Read-only mode must not reference hidden + New button");
+  assert.match(roHtml, /Enable tools to create, edit, or import Brain pages\./, "Read-only hint shown");
+  assert.match(roHtml, /data-stab="connection"/, "Missing endpoint banner links to Connection settings");
+  assert.doesNotMatch(roHtml, /Confirm gateway/, "No dead Confirm gateway (not set) button when endpoint is empty");
+
+  // Historical revision inspection renders status badge + Restore this revision instead of Edit/Archive
+  const rwHdr = { mode: "ready", label: "On", pendingCount: 0, context: "C:\\rw-brain|c4|", revision: 5 };
+  msgHandler({ data: baseState({ brain: rwHdr, settings: memSettings({ automaticMemory: "on", endpoint: "https://example.invalid/v1", brainFolder: "C:\\rw-brain" }) }) });
+  msgHandler({ data: { type: "brainUI", action: "overview", ok: true, enabled: true, consented: true, hasEndpoint: true, origin: "https://example.invalid", readOnly: false, folder: "C:\\rw-brain", isDefaultFolder: false, hasProject: false, pages: [], pendingCount: 0, legacy: { show: false } } });
+  msgHandler({ data: { type: "brainUI", action: "read", ok: true, page: { id: "p1", revision: "00000001-a", current_revision: "00000002-b", action: "Created", isConflict: false, title: "Old Rev", category: "K", scope: "global", body: "Old body", updated_at: "2026-01-01" } } });
+  const histHtml = d.getElementById("memory-page").innerHTML;
+  assert.match(histHtml, /Historical revision/, "historical revision shows badge");
+  assert.match(histHtml, /Restore this revision/, "historical revision shows Restore button");
+  assert.doesNotMatch(histHtml, /data-brain="edit"/, "historical revision omits broken Edit button");
+  assert.doesNotMatch(histHtml, /data-brain="archive"/, "historical revision omits broken Archive button");
+
+  // Enter on #brain-search triggers immediate list search (replaces dead memory-query handler)
+  const beforeSearch = postedMsgs.filter((m) => m.type === "brainUI" && m.action === "list").length;
+  let prevented = false;
+  for (const fn of trKeydowns) {
+    fn({ key: "Enter", target: { id: "brain-search", tagName: "INPUT", value: "needle", blur() {}, closest: () => null }, preventDefault() { prevented = true; } });
+  }
+  assert.equal(prevented, true);
+  assert.equal(postedMsgs.filter((m) => m.type === "brainUI" && m.action === "list").length, beforeSearch + 1, "Enter in #brain-search posts brainUI list");
+  assert.equal(postedMsgs.filter((m) => m.type === "brainUI" && m.action === "list").at(-1)?.query, "needle");
+
+  // Busy status & disabled button on long Brain action (rebuildCatalogs) until reply arrives
+  const subMaintBtn = { dataset: { brain: "subtab", val: "maintenance" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? subMaintBtn : null };
+  for (const fn of trClicks) fn({ target: subMaintBtn });
+  const rebuildBtn = { dataset: { brain: "rebuildCatalogs" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? rebuildBtn : null };
+  for (const fn of trClicks) fn({ target: rebuildBtn });
+  assert.match(d.getElementById("memory-page").innerHTML, /Rebuilding catalogs…/, "shows busy status on rebuildCatalogs");
+  assert.match(d.getElementById("memory-page").innerHTML, /data-brain="rebuildCatalogs"[^>]*disabled/, "disables active button while busy");
+  msgHandler({ data: { type: "brainUI", action: "rebuildCatalogs", ok: true, notice: "Rebuilt Brain index.md and log.md." } });
+  assert.match(d.getElementById("memory-page").innerHTML, /Rebuilt Brain index\.md and log\.md\./, "replaces busy status with reply notice");
+  assert.doesNotMatch(d.getElementById("memory-page").innerHTML, /data-brain="rebuildCatalogs"[^>]*disabled/, "re-enables button after reply");
 });
