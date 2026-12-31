@@ -4621,6 +4621,10 @@ class SolderPanel {
             error: err instanceof Error ? err.message : "Could not save your answer.",
           }));
           ack(!!outcome?.ok, outcome?.ok ? "" : (outcome?.error || "Could not save your answer."));
+          if (!outcome?.ok && this.chat?.id === run.id) {
+            this._itemsGen = (this._itemsGen || 0) + 1;
+            this.post();
+          }
         } else {
           ack(true);
         }
@@ -6706,6 +6710,12 @@ class SolderPanel {
     const flat = [];
     /** @type {Map<string, any>} */
     const steps = new Map();
+    const activeRun = this.runs.get(this.chat.id);
+    const pendingAskCalls = new Set(
+      (activeRun?.approvals || [])
+        .filter((/** @type {any} */ a) => (a.kind === asks.ASK_TOOL_NAME || a.name === asks.ASK_TOOL_NAME) && a.callId)
+        .map((/** @type {any} */ a) => a.callId),
+    );
     const messages = this.chat.messages;
     let turn = -1;
     for (let index = 0; index < messages.length; index++) {
@@ -6739,6 +6749,8 @@ class SolderPanel {
         if (!step) continue;
         const meta = message.meta || {};
         if (asks.validRecord(meta.ask)) {
+          // Never surface a provisional unsaved ask-history row while its matching card is still active mid-save.
+          if (pendingAskCalls.has(message.tool_call_id)) continue;
           Object.assign(step, {
             kind: "ask",
             key: "a" + index,
@@ -6779,7 +6791,6 @@ class SolderPanel {
     if (this.chat.compaction && this.chat.compaction.through >= messages.length) {
       flat.push({ kind: "note", key: "n" + messages.length, text: "Older messages were summarised here to save tokens.", summary: this.chat.compaction.summary || "", turn });
     }
-    const activeRun = this.runs.get(this.chat.id);
     for (const step of steps.values()) {
       if (!step.pending) {
         activeRun?.subagents?.delete(step.id);

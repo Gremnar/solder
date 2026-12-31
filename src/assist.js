@@ -26,6 +26,10 @@ const CALL_SYNTAX_TAGS = new Set(["", "python", "py"]);
 /** Explicit `default_api.<tool>(...)` or `print(default_api.<tool>(...))` — never ordinary user Python code. */
 const DEFAULT_API_CALL = /^\s*(?:print\s*\(\s*)?default_api\.[A-Za-z_][A-Za-z0-9_]*\s*\(/;
 const CLOSING_FENCE = /\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/g;
+/** Ordinary JSON whitespace (spaces, tabs, one or more LF/CRLF blank lines) before a closing fence line (even at EOF). */
+const CLOSE_AFTER_JSON = /^(?:[ \t]*\r?\n)+[ \t]*`{2,}[ \t]*(?=\r?\n|$)|^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/;
+/** Top-level line starting a bare JSON object or array of objects (allows whitespace after `[`, matching TOOLISH). */
+const BARE_START = /(?:^|\r?\n)[ \t]*(?=\[\s*\{|\{)/g;
 
 /**
  * Every request in a reply, in order: {start, end, call, problem, tagged}.
@@ -78,7 +82,7 @@ function findRequests(text) {
   if (!found.length) {
     // The fence forgotten: one or more lines starting bare requests (even with trailing prose).
     let bareEnd = -1;
-    for (const match of text.matchAll(/(?:^|\r?\n)[ \t]*(?=\[?\{)/g)) {
+    for (const match of text.matchAll(BARE_START)) {
       const at = /** @type {number} */ (match.index) + match[0].length;
       if (at < bareEnd) continue;
       if (SURELY_TOOL.test(text.slice(at))) {
@@ -151,7 +155,7 @@ function findOutsideAskAttempt(text, kept) {
     }
     const inFence = (/** @type {number} */ pos) => fencedSpans.some(([s, e]) => pos >= s && pos < e);
     let bareEnd = -1;
-    for (const match of slice.matchAll(/(?:^|\r?\n)[ \t]*(?=\[?\{)/g)) {
+    for (const match of slice.matchAll(BARE_START)) {
       const at = /** @type {number} */ (match.index) + match[0].length;
       if (at < bareEnd || inFence(at)) continue;
       const rest = slice.slice(at);
@@ -206,7 +210,7 @@ function requestEnd(text, start) {
       // trailing garbage usually means an unescaped `"` followed by `}` closed the prefix early.
       const rem = tail.trimStart();
       if (!rem) return after;
-      const closeHere = /^[ \t]*\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail) || /^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.exec(tail);
+      const closeHere = CLOSE_AFTER_JSON.exec(tail);
       if (closeHere) return after + closeHere[0].length;
       if (new RegExp(FENCE.source, "y").test(rem)) return after;
     }
@@ -642,8 +646,7 @@ function attempt(text, fenced = false) {
   if (seq.blocks.length) {
     const rawTail = text.slice(seq.consumed);
     const rest = rawTail.trimStart();
-    const fenceCloses = !rest || /^[ \t]*\r?\n[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.test(rawTail) || /^[ \t]*`{2,}[ \t]*(?=\r?\n|$)/.test(rawTail)
-      || new RegExp(FENCE.source, "y").test(rest);
+    const fenceCloses = !rest || CLOSE_AFTER_JSON.test(rawTail) || new RegExp(FENCE.source, "y").test(rest);
     if (fenced && !fenceCloses && !TOOLISH.test(rest)) {
       // Unescaped quote followed by `}` inside a fenced tool request cut balanced() at a misleading valid prefix; salvage the full fenced body instead.
       const next = nextRequestAt(text);

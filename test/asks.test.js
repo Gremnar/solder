@@ -458,6 +458,30 @@ test("assist P1: write-first, ask-first, mixed arrays, separate json fence, bare
       label: "write tool fence + bare top-level ask_user line",
       raw: '```tool\n{"tool":"write_file","path":"mixed-unfenced.txt","content":"changed"}\n```\n{"tool":"ask_user","question":"Make the change?"}',
     },
+    {
+      label: "blank line before final closing tool fence at EOF (LF)",
+      raw: '```tool\n{"tool":"write_file","path":"blank-before-close.txt","content":"changed"}\n```\n```tool\n{"tool":"ask_user","question":"Make the change?"}\n\n```',
+    },
+    {
+      label: "blank line before final closing tool fence at EOF (CRLF)",
+      raw: '```tool\r\n{"tool":"write_file","path":"blank-before-close-crlf.txt","content":"changed"}\r\n```\r\n```tool\r\n{"tool":"ask_user","question":"Make the change?"}\r\n\r\n```',
+    },
+    {
+      label: "blank line before final closing json name-based ask fence at EOF",
+      raw: '```tool\n{"tool":"write_file","path":"blank-json-close.txt","content":"changed"}\n```\n```json\n{"name":"ask_user","question":"Make the change?"}\n\n```',
+    },
+    {
+      label: "write tool fence + spaced bare mixed array",
+      raw: '```tool\n{"tool":"write_file","path":"spaced-array-mixed.txt","content":"changed"}\n```\n[ {"tool":"ask_user","question":"Make the change?"}, {"tool":"read_file","path":"notes.md"} ]',
+    },
+    {
+      label: "write tool fence + spaced single-element bare ask array",
+      raw: '```tool\n{"tool":"write_file","path":"spaced-array-one.txt","content":"changed"}\n```\n[ {"tool":"ask_user","question":"Make the change?"} ]',
+    },
+    {
+      label: "spaced single-element bare ask array + write tool fence",
+      raw: '[ {"tool":"ask_user","question":"Make the change?"} ]\n```tool\n{"tool":"write_file","path":"spaced-array-rev.txt","content":"changed"}\n```',
+    },
   ];
   for (const tc of cases) {
     const f = engineFixture({
@@ -905,15 +929,30 @@ test("panel: cross-kind approval isolation, chatId guard, read-only allowed, pri
   assert.ok(notifications.some((n) => n === 'Solder is waiting for your answer in "Beta".'));
   assert.ok(notifications.every((n) => !n.includes("OTHER_CHAT_SECRET_Q")));
 
-  // 6. items() projects persisted meta.ask into kind:"ask" transcript items
+  // 6. items() suppresses provisional ask-history while matching card is active mid-save, then projects it once settled
   const norm = /** @type {any} */ (asks.normalizeQuestion({ question: "Mode?", options: ["Fast", "Safe"], recommended: 1 }));
   const rec = asks.buildRecord(norm, 1, 1, { status: "answered", selected: [1], text: "prefer safe" });
   chatA.messages.push(
     { role: "user", content: "Start" },
     { role: "assistant", content: "", tool_calls: [{ id: "t1", type: "function", function: { name: "ask_user", arguments: JSON.stringify(norm) } }] },
     { role: "tool", tool_call_id: "t1", content: asks.formatToolOutput(norm, { status: "answered", selected: [1], text: "prefer safe" }), meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec), failed: false, ask: rec } },
-    { role: "assistant", content: "Done." },
   );
+  // Simulate mid-save state where approval for callId "t1" is still active in runA.approvals:
+  runA.approvals.push({ id: "ask-saving", kind: "ask_user", name: "ask_user", callId: "t1", index: 1, total: 1, question: norm.question, mode: norm.mode, options: norm.options });
+  const midSaveItems = panel.items(false).items;
+  assert.equal(midSaveItems.some((/** @type {any} */ it) => it.kind === "ask"), false, "no provisional ask-history row while approval is still active mid-save");
+
+  // Failed durable save triggers negative ask-ack AND panel.post() refresh so rolled-back transcript stays synced
+  let postCount = 0;
+  panel.post = () => { postCount++; };
+  runA.engine.waitSettled = () => Promise.resolve({ ok: false, error: "disk full" });
+  await panel.handleMessage({ type: "decideAsk", id: "ask-saving", chatId: chatA.id, decision: "answer", selected: [1], text: "prefer safe" });
+  assert.equal(postCount, 1, "failed durable save refreshes panel state after rollback");
+  assert.ok(posted.some((m) => m.type === "ask-ack" && m.id === "ask-saving" && m.ok === false && m.error === "disk full"));
+
+  // Once settled (approval removed from runA.approvals) and turn completes, persisted meta.ask projects cleanly
+  runA.approvals = runA.approvals.filter((/** @type {any} */ a) => a.id !== "ask-saving");
+  chatA.messages.push({ role: "assistant", content: "Done." });
   const items = panel.items(false).items;
   const askItem = items.find((/** @type {any} */ it) => it.kind === "ask");
   assert.ok(askItem, "persisted meta.ask projected onto transcript items");
