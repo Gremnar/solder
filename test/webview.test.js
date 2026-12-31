@@ -1677,4 +1677,37 @@ test("Brain inline editor survives Settings redraw and failed background overvie
   assert.match(afterEmbedHtml, /Embedded 2 new section\(s\)\./, "completion notice rendered");
   assert.match(afterEmbedHtml, /Draft Kept During Embed/, "typed title preserved on completion redraw");
   assert.match(afterEmbedHtml, /Body Kept During Embed/, "typed body preserved on completion redraw");
+
+  // 10. 0.13.2 QW3 (P2): Edit saved page -> type -> Embed now -> Cancel restores original saved page values (brainDraft separate from brainActivePage)
+  const cancelBtn = { dataset: { brain: "cancelEdit" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? cancelBtn : null };
+  for (const fn of trClicks) fn({ target: cancelBtn });
+  msgHandler({ data: { type: "brainUI", action: "read", ok: true, page: { id: "saved1", revision: "00000001-a", current_revision: "00000001-a", action: "Created", title: "Saved Title", category: "Notes", scope: "global", summary: "Saved sum", body: "Saved Body", updated_at: "2026-01-01" } } });
+  const editBtn = { dataset: { brain: "edit" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? editBtn : null };
+  for (const fn of trClicks) fn({ target: editBtn });
+  d.getElementById("brain-ed-title").value = "Discarded Title";
+  d.getElementById("brain-ed-body").value = "Discarded Body";
+  for (const fn of trClicks) fn({ target: embedBtn });
+  d.getElementById("brain-ed-body").value = "Discarded Body 2";
+  msgHandler({ data: { type: "brainUI", action: "embedNow", ok: true, notice: "Embedded 1 new section(s)." } });
+  for (const fn of trClicks) fn({ target: cancelBtn });
+  const cancelledViewerHtml = d.getElementById("memory-page").innerHTML;
+  assert.match(cancelledViewerHtml, /Saved Title/, "Cancel restores original saved title in viewer");
+  assert.match(cancelledViewerHtml, /Saved Body/, "Cancel restores original saved body in viewer");
+  assert.doesNotMatch(cancelledViewerHtml, /Discarded Title/, "Discarded draft title not shown after Cancel");
+  assert.doesNotMatch(cancelledViewerHtml, /Discarded Body/, "Discarded draft body not shown after Cancel");
+
+  // 11. 0.13.2 QW3 (P2): Start maintenance -> switch to Pages -> New -> type -> maintenance completion & revision refresh preserve draft
+  for (const fn of trClicks) fn({ target: subMaintBtn });
+  const startMaintBtn = { dataset: { brain: "startMaintenance" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? startMaintBtn : null };
+  for (const fn of trClicks) fn({ target: startMaintBtn });
+  for (const fn of trClicks) fn({ target: subPagesBtn });
+  for (const fn of trClicks) fn({ target: newBtn });
+  d.getElementById("brain-ed-title").value = "Overlapping Maint Draft";
+  d.getElementById("brain-ed-body").value = "Typed while maintenance runs";
+  // Revision refresh from maintenance finishing + startMaintenance completion reply arrive while typing
+  msgHandler({ data: baseState({ brain: { ...embHdr, revision: 7 }, settings: memSettings({ automaticMemory: "on", brainEmbed: "on", endpoint: "https://example.invalid/v1", brainFolder: "C:\\emb-brain" }) }) });
+  msgHandler({ data: { type: "brainUI", action: "startMaintenance", ok: true, notice: "Maintenance finished: 1 updated, 0 unchanged/skipped." } });
+  const afterMaintHtml = d.getElementById("memory-page").innerHTML;
+  assert.match(afterMaintHtml, /Overlapping Maint Draft/, "typed title preserved across overlapping startMaintenance completion & revision refresh");
+  assert.match(afterMaintHtml, /Typed while maintenance runs/, "typed body preserved across overlapping startMaintenance completion & revision refresh");
 });

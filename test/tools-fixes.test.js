@@ -2883,63 +2883,96 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
   assert.notEqual(collisionStamp(sample), s1, "collisionStamp changes when file bytes/size change");
   t.mock.restoreAll();
 
-  // 3. B5: forChat() sameBound tolerates 0n / fluctuating ino & birthtimeNs on mapped/network roots while still catching remaps
-  const mappedRoot = "U:\\MappedRoot";
+  // 3. B5: forChat() sameBound tolerates ino === 0n on mapped/network roots (including \Device\Mup\ / EINVAL fallback),
+  //    while still rejecting non-directories, changed UNC shares, and real local folder replacement under ENOENT/EACCES.
+  const syntheticRoot = "U:\\MappedRoot";
+  const isSyntheticU = (/** @type {any} */ p) => /^u:/i.test(String(p));
   const mappedTools = new WorkspaceTools({ subscriptions: [] });
-  mappedTools.roots = () => [mappedRoot];
-  let inoTick = 100n;
+  mappedTools.roots = () => [syntheticRoot];
+  let birthTick = 100n;
   let mappedUnc = "\\\\srv\\shareA\\MappedRoot";
+  const origRealNative = fs.realpathSync.native;
   t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
-    if (path.resolve(String(p)).toLowerCase() === mappedRoot.toLowerCase()) {
-      inoTick += 1n;
-      return /** @type {any} */ ({ isDirectory: () => true, dev: 7n, ino: inoTick, birthtimeNs: inoTick * 1000n });
+    if (isSyntheticU(p)) {
+      if (path.resolve(String(p)).toLowerCase() === syntheticRoot.toLowerCase()) {
+        birthTick += 1n;
+        return /** @type {any} */ ({ isDirectory: () => true, dev: 7n, ino: 0n, birthtimeNs: birthTick * 1000n });
+      }
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
     }
     return origStat(p, opts);
   });
-  const origRealNative = fs.realpathSync.native;
   t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
-    if (path.resolve(String(p)).toLowerCase() === mappedRoot.toLowerCase()) return mappedUnc;
+    if (isSyntheticU(p)) {
+      if (path.resolve(String(p)).toLowerCase() === syntheticRoot.toLowerCase()) return mappedUnc;
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    }
     return origRealNative(p);
   });
   const scopedMapped = mappedTools.forChat({});
-  assert.equal(scopedMapped.location.current(), true, "sameBound tolerates fluctuating ino/birthtimeNs on mapped network root");
+  assert.equal(scopedMapped.location.current(), true, "sameBound tolerates ino === 0n & drifting birthtimeNs on mapped network root");
   mappedUnc = "\\\\srv\\shareB\\MappedRoot";
   assert.equal(scopedMapped.location.current(), false, "sameBound still detects real remap to another UNC share");
   t.mock.restoreAll();
 
-  // 3b. B5 (P2): forChat() sameBound also tolerates changing nonzero IDs when native resolution returns \Device\Mup\ or EINVAL
+  // 3b. B5: ino === 0n under \Device\Mup\ or EINVAL passes (fully isolated synthetic drive: 0 unstubbed host drive calls)
   for (const mode of ["mup", "einval"]) {
     t.mock.restoreAll();
     let tick = 500n;
     let isDirFlag = true;
     t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
-      if (path.resolve(String(p)).toLowerCase() === mappedRoot.toLowerCase()) {
-        tick += 1n;
-        return /** @type {any} */ ({ isDirectory: () => isDirFlag, dev: 9n, ino: tick, birthtimeNs: tick * 1000n });
+      if (isSyntheticU(p)) {
+        if (path.resolve(String(p)).toLowerCase() === syntheticRoot.toLowerCase()) {
+          tick += 1n;
+          return /** @type {any} */ ({ isDirectory: () => isDirFlag, dev: 9n, ino: 0n, birthtimeNs: tick * 1000n });
+        }
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
       }
       return origStat(p, opts);
     });
     t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
-      if (path.resolve(String(p)).toLowerCase() === mappedRoot.toLowerCase()) {
+      if (isSyntheticU(p)) {
         if (mode === "mup") return "\\Device\\Mup\\srv\\shareA\\MappedRoot";
         throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
       }
       return origRealNative(p);
     });
     const scopedFallback = mappedTools.forChat({});
-    assert.equal(scopedFallback.location.current(), true, `${mode}: sameBound tolerates changing nonzero IDs under lexical fallback`);
+    assert.equal(scopedFallback.location.current(), true, `${mode}: sameBound tolerates ino === 0n under lexical fallback`);
     isDirFlag = false;
     assert.equal(scopedFallback.location.current(), false, `${mode}: sameBound still rejects non-directory`);
   }
   t.mock.restoreAll();
 
-  // 4. B5: redirected() allows same-share mapped <-> UNC transient flip (stable, ino === 0n, and fluctuating nonzero ino under EINVAL)
+  // 3c. B5 (P2): Local folder rename + recreate with ENOENT or EACCES on second native lookup MUST return location.current() === false
+  for (const errCode of ["ENOENT", "EACCES"]) {
+    t.mock.restoreAll();
+    const localProj = path.join(top, `local-replace-${errCode}`);
+    const localAside = path.join(top, `local-aside-${errCode}`);
+    fs.mkdirSync(localProj, { recursive: true });
+    const localTools = new WorkspaceTools({ subscriptions: [] });
+    localTools.roots = () => [localProj];
+    const scopedLocal = localTools.forChat({});
+    fs.renameSync(localProj, localAside);
+    fs.mkdirSync(localProj, { recursive: true });
+    t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+      if (path.resolve(String(p)).toLowerCase() === path.resolve(localProj).toLowerCase()) {
+        throw Object.assign(new Error(errCode), { code: errCode });
+      }
+      return origRealNative(p);
+    });
+    assert.equal(scopedLocal.location.current(), false, `${errCode}: replaced local folder with new nonzero ino must fail location.current()`);
+  }
+  t.mock.restoreAll();
+
+  // 4. B5 (P1): redirected() allows same-share UNC -> EINVAL flip for stable IDs and ino === 0n,
+  //    but MUST REFUSE a real same-volume folder replacement (different nonzero ino) under UNC -> EINVAL!
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
   const api = vscodeStub.workspace, origConfig = api.getConfiguration;
   api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
   try {
-    for (const idMode of ["stable", "zeroIno", "fluctuatingIno"]) {
+    for (const idMode of ["stable", "zeroIno"]) {
       t.mock.restoreAll();
       let flipToLexical = false;
       let dirTick = 1000n;
@@ -2947,7 +2980,6 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
         const st = origFn(p, opts);
         if (st && typeof st.ino === "bigint" && st.isDirectory() && path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
           if (idMode === "zeroIno") { st.ino = 0n; st.birthtimeNs += BigInt(Number(++dirTick) * 1000); }
-          else if (idMode === "fluctuatingIno") { st.ino = ++dirTick; st.birthtimeNs += BigInt(Number(dirTick) * 1000); }
         }
         return st;
       };
@@ -2963,7 +2995,6 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
         return origRealNative(p);
       });
       const beforeText = `Write-Output '${idMode}-before'\r\n`;
-      const afterText = `Write-Output '${idMode}-after'\r\n`;
       fs.writeFileSync(sample, beforeText);
       vscodeStub.workspace.textDocuments.length = 0;
       const hostTools = tools.forChat({});
@@ -2981,6 +3012,38 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
       await hostTools.undo(res.change);
       assert.equal(fs.readFileSync(sample, "utf8"), beforeText, `${idMode}: Undo restores content under UNC -> EINVAL flip`);
     }
+
+    // Real same-volume folder replacement under UNC -> EINVAL MUST be refused by Undo (never overwrite/trash replacement!)
+    t.mock.restoreAll();
+    const repWork = path.join(top, "work-replace");
+    const repAside = path.join(top, "work-aside");
+    fs.mkdirSync(repWork, { recursive: true });
+    const repFile = path.join(repWork, "sample.ps1");
+    let repFlip = false;
+    t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+      if (path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
+        if (repFlip) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+        return "\\\\srv\\shareA\\work" + path.resolve(String(p)).slice(top.length);
+      }
+      return origRealNative(p);
+    });
+    const repTools = tools.forChat({});
+    repTools.problemsAfter = async () => ({ text: "", summary: "" });
+    const repHost = Object.assign(Object.create(SolderPanel.prototype), {
+      tools: repTools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+    }).host();
+    const createdRes = await repHost.runTool("write_file", { path: repFile, content: "Write-Output 'v1'\r\n" }, { chat, reason: null });
+    assert.ok(!createdRes.failed && createdRes.change, createdRes.output);
+    // Replace work-replace directory on same volume with a new directory (different nonzero ino) and identical file text
+    fs.renameSync(repWork, repAside);
+    fs.mkdirSync(repWork, { recursive: true });
+    fs.writeFileSync(repFile, "Write-Output 'v1'\r\n");
+    repFlip = true;
+    assert.equal(repTools.redirected(createdRes.change), true, "same-volume directory replacement under UNC -> EINVAL must be detected as redirected");
+    assert.equal(repTools.undoStatus(createdRes.change), "changed", "undoStatus marks replaced directory as changed");
+    await assert.rejects(() => repTools.undo(createdRes.change, { force: true }), /points somewhere else/);
+    assert.equal(fs.existsSync(repFile), true, "replacement file must stay untouched (not trashed)");
+
     fs.writeFileSync(sample, "Write-Output 33\r\n");
   } finally {
     api.getConfiguration = origConfig;
@@ -3005,18 +3068,28 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
   dfsTools.referenceFolders = () => [];
   const origReadlink = fs.readlinkSync;
   t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
-    const k = path.resolve(String(p)).toLowerCase();
-    if (k === dfsSub.toLowerCase()) return /** @type {any} */ ({ isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false });
-    if (k === dfsRoot.toLowerCase() || k === dfsFile.toLowerCase()) return /** @type {any} */ ({ isSymbolicLink: () => false, isDirectory: () => k === dfsRoot.toLowerCase(), isFile: () => k === dfsFile.toLowerCase() });
+    if (isSyntheticU(p)) {
+      const k = path.resolve(String(p)).toLowerCase();
+      if (k === dfsSub.toLowerCase()) return /** @type {any} */ ({ isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false });
+      if (k === dfsRoot.toLowerCase() || k === dfsFile.toLowerCase()) return /** @type {any} */ ({ isSymbolicLink: () => false, isDirectory: () => k === dfsRoot.toLowerCase(), isFile: () => k === dfsFile.toLowerCase() });
+      if (opts?.throwIfNoEntry === false) return undefined;
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    }
     return origLstat(p, opts);
   });
   t.mock.method(fs, "readlinkSync", (/** @type {any} */ p) => {
-    if (path.resolve(String(p)).toLowerCase() === dfsSub.toLowerCase()) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    if (isSyntheticU(p)) {
+      if (path.resolve(String(p)).toLowerCase() === dfsSub.toLowerCase()) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+      throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    }
     return origReadlink(p);
   });
   t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
-    const k = path.resolve(String(p)).toLowerCase();
-    if (k.startsWith(dfsRoot.toLowerCase())) return "\\\\dfs.example\\share\\VSCode_Scripts" + path.resolve(String(p)).slice(dfsRoot.length);
+    if (isSyntheticU(p)) {
+      const k = path.resolve(String(p)).toLowerCase();
+      if (k.startsWith(dfsRoot.toLowerCase())) return "\\\\dfs.example\\share\\VSCode_Scripts" + path.resolve(String(p)).slice(dfsRoot.length);
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    }
     return origRealNative(p);
   });
   assert.equal(dfsTools.resolve("dfs-sub/run.ps1").inside, true, "EINVAL DFS reparse point inside mapped root is allowed");

@@ -226,25 +226,22 @@ class WorkspaceTools {
             if (!st.isDirectory()) throw new Error();
             // Only a successful native resolution can serve as a prompt's
             // ownership check. Never save a guessed or missing path.
-            const nativeHomes = homes ?? new Map();
-            const real = resolvedPath(folder, nativeHomes);
-            return [real, String(st.dev), String(st.ino), String(st.birthtimeNs), nativeHomes.has(folder) ? 1 : 0];
+            return [resolvedPath(folder, homes), String(st.dev), String(st.ino), String(st.birthtimeNs)];
           })]);
         } catch { return ""; }
       };
       const stampAsync = async (/** @type {Map<string,string>|undefined} */ homes = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) => {
         try {
           if (child.folder && (!base || !roots.some(r => within(base, r)))) return "";
-          const nativeHomes = homes ?? new Map();
           const [realScratch, entries] = await Promise.all([
             scratch ? realPathAsync(scratch, signal) : "",
             Promise.all(folders.map(async (folder) => {
               const [st, real] = await Promise.all([
                 fs.promises.stat(folder, { bigint: true }),
-                resolvedPathAsync(folder, nativeHomes, signal),
+                resolvedPathAsync(folder, homes, signal),
               ]);
               if (!st.isDirectory()) throw new Error();
-              return [real, String(st.dev), String(st.ino), String(st.birthtimeNs), nativeHomes.has(folder) ? 1 : 0];
+              return [real, String(st.dev), String(st.ino), String(st.birthtimeNs)];
             })),
           ]);
           return JSON.stringify([realScratch, entries]);
@@ -261,9 +258,9 @@ class WorkspaceTools {
           return a[1].every((/** @type {any[]} */ ea, /** @type {number} */ i) => {
             const eb = b[1][i];
             if (!eb || !sameTargetPath(ea[0], eb[0], folders[i])) return false;
-            const networkOrFallback = isNetwork(folders[i]) || isNetwork(ea[0]) || isNetwork(eb[0])
-              || ea[2] === "0" || eb[2] === "0" || ea[4] === 0 || eb[4] === 0;
-            if (networkOrFallback) {
+            // Only relax inode/birthtime checks when the filesystem genuinely omits inodes (ino === 0n).
+            // Never bypass changed nonzero (dev, ino, birthtimeNs) on local or fallback paths.
+            if (ea[2] === "0" || eb[2] === "0") {
               return ea[1] === eb[1] || ea[1] === "0" || eb[1] === "0";
             }
             return ea[1] === eb[1] && ea[2] === eb[2] && ea[3] === eb[3];
@@ -641,16 +638,8 @@ class WorkspaceTools {
         : (directoryAnchor(change.path, root) || directoryAnchor(change.path, root, true));
       if (!now) return true;
       if (now.digest !== digest) {
-        const plainNow = targetFlipped || anchor.pathDigest ? directoryAnchor(change.path, root, true) : null;
-        const strictPlainMatch = !!(plainNow && plainNow.digest === digest);
-        const quirkPathMatch = !!(
-          !strictPlainMatch
-          && plainNow?.pathDigest
-          && anchor.pathDigest
-          && plainNow.pathDigest === anchor.pathDigest
-          && isNativeDriverQuirk(change.path)
-        );
-        if (!strictPlainMatch && !quirkPathMatch) return true;
+        const plainNow = targetFlipped ? directoryAnchor(change.path, root, true) : null;
+        if (!plainNow || plainNow.digest !== digest) return true;
       }
     }
     return false;
@@ -4153,24 +4142,11 @@ function sameTargetPath(a, b, full) {
 /** Windows native final-path error codes where Undo records a fallback directory anchor. */
 const UNDO_NATIVE_FALLBACK = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "ENOTSUP", "UNKNOWN", "ENOENT"]);
 
-/** Whether `fs.realpathSync.native(full)` failed with a Windows SMB/DFS driver quirk (EINVAL/ENOTSUP/ENOSYS/UNKNOWN
- * or an unmappable kernel/volume path like `\Device\Mup\...`), as opposed to `ENOENT` or another share.
- * @param {string} full */
-function isNativeDriverQuirk(full) {
-  if (process.platform !== "win32") return false;
-  try {
-    return !normalizeRealPath(fs.realpathSync.native(path.resolve(full)));
-  } catch (err) {
-    const code = /** @type {any} */ (err)?.code || "";
-    return code === "EINVAL" || code === "ENOTSUP" || code === "ENOSYS" || code === "UNKNOWN";
-  }
-}
-
 /** Compute a durable, privacy-safe directory-chain anchor (depth + sha256 digest)
  * for Undo destination verification when native realpath is unavailable on Windows.
  * Matches the 0.12.8 stored `change.anchor` format so existing records remain valid.
  * @param {string} full @param {string} anchorRoot @param {boolean} [plainOnly]
- * @returns {{depth: number, digest: string, pathDigest?: string} | null}
+ * @returns {{depth: number, digest: string} | null}
  */
 function directoryAnchor(full, anchorRoot, plainOnly = false) {
   const resolved = path.resolve(full);
@@ -4183,8 +4159,6 @@ function directoryAnchor(full, anchorRoot, plainOnly = false) {
     : [String(st.dev), String(st.ino), String(st.birthtimeNs)];
   /** @type {Array<[string, string[]]>} */
   const segments = [];
-  /** @type {Array<[string, string]>} */
-  const pathSegments = [];
   let at = path.dirname(resolved);
   for (let depth = 0; depth < 128; depth++) {
     const atKey = at.toLowerCase();
@@ -4209,23 +4183,14 @@ function directoryAnchor(full, anchorRoot, plainOnly = false) {
     }
     if (lst) {
       if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
-      const segName = path.basename(at) || at;
-      segments.push([segName, dirId(lst)]);
-      pathSegments.push([segName, String(lst.dev)]);
+      segments.push([path.basename(at) || at, dirId(lst)]);
     } else {
       let rootSt;
       try { rootSt = fs.statSync(at, { bigint: true }); } catch { return null; }
       if (!rootSt.isDirectory() || (!rootSt.ino && process.platform !== "win32")) return null;
       segments.push([atKey, dirId(rootSt)]);
-      pathSegments.push([atKey, String(rootSt.dev)]);
-      const rel = path.relative(at, resolved).toLowerCase();
-      const payload = JSON.stringify(["plain", atKey, rel, segments]);
-      const pathPayload = JSON.stringify(["plain-path", atKey, rel, pathSegments]);
-      return {
-        depth,
-        digest: crypto.createHash("sha256").update(payload).digest("hex"),
-        pathDigest: crypto.createHash("sha256").update(pathPayload).digest("hex"),
-      };
+      const payload = JSON.stringify(["plain", atKey, path.relative(at, resolved).toLowerCase(), segments]);
+      return { depth, digest: crypto.createHash("sha256").update(payload).digest("hex") };
     }
     const up = path.dirname(at);
     if (up === at) return null;

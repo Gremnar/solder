@@ -631,6 +631,7 @@
   let brainSubTab = "pages", brainScope = "all", brainQuery = "", brainNotice = "", brainNoticeKind = "";
   let brainOverview = /** @type {any} */ (null);
   let brainActivePage = /** @type {any} */ (null);
+  let brainDraft = /** @type {any} */ (null);
   let brainEditing = false;
   let brainTimeline = /** @type {any[]} */ ([]);
   let brainTimelineIssues = /** @type {[string, string][]} */ ([]);
@@ -667,6 +668,7 @@
     brainContext = "";
     brainMemoryTabNotified = false;
     brainActivePage = null;
+    brainDraft = null;
     brainEditing = false;
     brainLoadError = "";
     brainBusyAction = "";
@@ -695,6 +697,7 @@
       brainRevision = state.brain.revision;
       brainOverview = null;
       brainActivePage = null;
+      brainDraft = null;
       brainEditing = false;
       brainLoadError = "";
       brainBusyAction = "";
@@ -715,6 +718,7 @@
     if (wantPage) {
       delete state.settings.brainOpenPage;
       brainSubTab = "pages";
+      brainDraft = null;
       brainEditing = false;
       brainContext = state.brain.context;
       brainLastFolder = String(brainContext.split("|")[0] || "");
@@ -758,6 +762,7 @@
       if (redrawn && $("memory-page") && !$("memory-page").firstChild) drawBrainUI();
       return;
     }
+    if (brainEditing && $("memory-page")?.firstChild) captureBrainDraft();
     brainRevision = state.brain.revision;
     if (brainOverview && $("memory-page") && !$("memory-page").firstChild) drawBrainUI();
     if (!brainMemoryTabNotified) {
@@ -785,6 +790,7 @@
     if (act === "subtab") {
       invalidateBrainReads();
       brainSubTab = String(el.dataset.val || "pages");
+      brainDraft = null;
       brainEditing = false;
       if (brainSubTab === "timeline") postBrainUI("timeline");
       else if (brainSubTab === "maintenance") postBrainUI("maintenance");
@@ -796,17 +802,20 @@
       invalidateBrainReads();
       brainScope = String(el.dataset.val || "all");
       brainActivePage = null;
+      brainDraft = null;
       brainEditing = false;
       postBrainUI("list", { scope: brainScope, query: brainQuery });
       return;
     }
     if (act === "read") {
+      brainDraft = null;
       brainEditing = false;
       postBrainUI("read", { id: el.dataset.id || "" });
       return;
     }
     if (act === "readRev") {
       brainSubTab = "pages";
+      brainDraft = null;
       brainEditing = false;
       postBrainUI("read", { id: el.dataset.id || "", revision: el.dataset.rev || "" });
       return;
@@ -824,19 +833,31 @@
     if (act === "back") {
       invalidateBrainReads();
       brainActivePage = null;
+      brainDraft = null;
       brainEditing = false;
       drawBrainUI();
       return;
     }
     if (act === "new") {
       invalidateBrainReads();
-      brainActivePage = { id: "", revision: "", title: "", category: "Knowledge", scope: brainOverview?.hasProject ? "project" : "global", summary: "", body: "" };
+      const defaultScope = brainOverview?.hasProject ? "project" : "global";
+      brainActivePage = { id: "", revision: "", title: "", category: "Knowledge", scope: defaultScope, summary: "", body: "" };
+      brainDraft = { title: "", category: "Knowledge", scope: defaultScope, summary: "", body: "" };
       brainEditing = true;
       drawBrainUI();
       return;
     }
     if (act === "edit") {
       invalidateBrainReads();
+      brainDraft = brainActivePage
+        ? {
+          title: brainActivePage.title || "",
+          category: brainActivePage.category || "Knowledge",
+          scope: brainActivePage.scope || "global",
+          summary: brainActivePage.summary || "",
+          body: brainActivePage.body || "",
+        }
+        : null;
       brainEditing = true;
       drawBrainUI();
       return;
@@ -844,6 +865,7 @@
     if (act === "cancelEdit") {
       invalidateBrainReads();
       if (!brainActivePage?.id) brainActivePage = null;
+      brainDraft = null;
       brainEditing = false;
       drawBrainUI();
       return;
@@ -852,11 +874,11 @@
       if (brainBusyAction === "save") return;
       const title = /** @type {HTMLInputElement | null} */ ($("brain-ed-title"))?.value || "";
       const category = /** @type {HTMLInputElement | null} */ ($("brain-ed-cat"))?.value || "Knowledge";
-      const scope = /** @type {HTMLSelectElement | null} */ ($("brain-ed-scope"))?.value || brainActivePage?.scope || "global";
+      const scope = /** @type {HTMLSelectElement | null} */ ($("brain-ed-scope"))?.value || brainDraft?.scope || brainActivePage?.scope || "global";
       const summary = /** @type {HTMLInputElement | null} */ ($("brain-ed-summary"))?.value || "";
       const body = /** @type {HTMLTextAreaElement | null} */ ($("brain-ed-body"))?.value || "";
-      // Preserve typed draft in memory so a validation error (e.g. duplicate title) does not wipe user input.
-      brainActivePage = { ...(brainActivePage || {}), title, category, scope, summary, body };
+      // Preserve typed draft separately from saved brainActivePage so Cancel restores saved values.
+      brainDraft = { title, category, scope, summary, body };
       brainBusyAction = "save";
       brainNotice = BRAIN_BUSY.save;
       brainNoticeKind = "";
@@ -898,7 +920,7 @@
     }
   });
 
-  /** Preserve live inline editor field values before any Settings/Memory redraw. */
+  /** Preserve live inline editor field values in `brainDraft` (without mutating saved `brainActivePage`). */
   function captureBrainDraft() {
     if (!brainEditing || !brainActivePage) return;
     const titleEl = /** @type {HTMLInputElement | null} */ ($("brain-ed-title"));
@@ -907,13 +929,13 @@
     const summaryEl = /** @type {HTMLInputElement | null} */ ($("brain-ed-summary"));
     const bodyEl = /** @type {HTMLTextAreaElement | null} */ ($("brain-ed-body"));
     if (!titleEl && !bodyEl) return;
-    brainActivePage = {
-      ...brainActivePage,
-      title: titleEl ? titleEl.value : (brainActivePage.title || ""),
-      category: catEl ? catEl.value : (brainActivePage.category || "Knowledge"),
-      scope: scopeEl ? scopeEl.value : (brainActivePage.scope || "global"),
-      summary: summaryEl ? summaryEl.value : (brainActivePage.summary || ""),
-      body: bodyEl ? bodyEl.value : (brainActivePage.body || ""),
+    const base = brainDraft || brainActivePage;
+    brainDraft = {
+      title: titleEl ? titleEl.value : (base.title || ""),
+      category: catEl ? catEl.value : (base.category || "Knowledge"),
+      scope: scopeEl ? scopeEl.value : (base.scope || "global"),
+      summary: summaryEl ? summaryEl.value : (base.summary || ""),
+      body: bodyEl ? bodyEl.value : (base.body || ""),
     };
   }
 
@@ -972,10 +994,12 @@
       brainEditing = false;
     } else if (msg.action === "save") {
       brainActivePage = msg.page;
+      brainDraft = null;
       brainEditing = false;
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
     } else if (msg.action === "archive") {
       brainActivePage = null;
+      brainDraft = null;
       brainEditing = false;
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
     } else if (msg.action === "timeline") {
@@ -986,6 +1010,8 @@
       brainTimelineNextStart = msg.nextStart ?? null;
     } else if (msg.action === "restore") {
       brainActivePage = msg.page;
+      brainDraft = null;
+      brainEditing = false;
       brainSubTab = "pages";
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
     } else if (msg.action === "maintenance") {
@@ -994,11 +1020,9 @@
       postBrainUI("maintenance");
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
     } else if (msg.action === "consent" || msg.action === "importLegacyPersonal" || msg.action === "dismissLegacy") {
-      captureBrainDraft();
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
-    } else if (brainEditing) {
-      captureBrainDraft();
     }
+    if (brainEditing) captureBrainDraft();
     drawBrainUI();
   }
 
@@ -1047,8 +1071,8 @@
     let bodyHtml = "";
     if (brainSubTab === "pages") {
       if (brainEditing && brainActivePage) {
-        const p = brainActivePage;
-        const isNew = !p.id;
+        const p = brainDraft ? { ...brainActivePage, ...brainDraft } : brainActivePage;
+        const isNew = !brainActivePage.id;
         bodyHtml = `<div class="brain-card"><div class="memory-row"><b>${isNew ? "New Brain page" : "Edit page"}</b><button class="link" data-brain="cancelEdit">Cancel</button></div>` +
           `<div class="brain-editor">` +
           `<input class="field" id="brain-ed-title" placeholder="Title" maxlength="160" value="${escape(p.title || "")}">` +
