@@ -4605,6 +4605,10 @@ class SolderPanel {
           ack(false, checked.error);
           return;
         }
+        if (typeof run.engine.hasPendingApproval === "function" && !run.engine.hasPendingApproval(id)) {
+          ack(false, "Already saving your answer.");
+          return;
+        }
         const settled = run.engine.waitSettled?.(id) || null;
         run.engine.decide(id, {
           decision: message.decision,

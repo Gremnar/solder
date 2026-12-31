@@ -343,7 +343,7 @@ function formatHistoryLine(record) {
   if (record.status === "answered") {
     const labels = (record.selected || []).map((i) => record.options[i]).filter(Boolean);
     const rawText = typeof record.text === "string" ? record.text : "";
-    const hasText = rawText.trim().length > 0;
+    const hasText = rawText.length > 0;
     if (labels.length && hasText) return `Question: ${q}\nSelected: ${labels.join(" · ")}\nAnswer: ${rawText}`;
     if (labels.length) return `Question: ${q}\nAnswer: ${labels.join(" · ")}`;
     return `Question: ${q}\nAnswer: ${rawText}`;

@@ -53,18 +53,26 @@ function findRequests(text) {
       inside = requestEnd(text, start);
     } else if (PLAIN_TAGS.has(tag) && TOOLISH.test(body)) {
       const tried = attempt(body, true);
-      // A list with any readable request: the rest are requests too (one that can't be used is said, not dropped).
-      if (tried.some((t) => t.call)) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk }))); inside = requestEnd(text, start); }
+      // Restore strict first-entry admission so ordinary data lists stay prose; admit ask-first mixed arrays only for rejection.
+      if (tried[0].call || (/** @type {any} */ (tried[0]).unavailableAsk && tried.some((t) => t.call))) {
+        found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk })));
+        inside = requestEnd(text, start);
+      }
     } else if (CALL_SYNTAX_TAGS.has(tag) && DEFAULT_API_CALL.test(body)) {
       const tried = attempt(body, true);
-      if (tried.some((t) => t.call || /** @type {any} */ (t).unavailableAsk)) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk }))); inside = requestEnd(text, start); }
+      if (tried[0]?.call || /** @type {any} */ (tried[0])?.unavailableAsk) {
+        found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk })));
+        inside = requestEnd(text, start);
+      }
     }
   }
   if (!found.length) {
     const start = trailingStart(text); // unfenced JSON that ends the reply
     if (start !== null) {
       const tried = attempt(text.slice(start));
-      if (tried.some((t) => t.call)) found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk })));
+      if (tried[0].call || (/** @type {any} */ (tried[0]).unavailableAsk && tried.some((t) => t.call))) {
+        found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk })));
+      }
     }
   }
   if (!found.length) {
@@ -80,7 +88,7 @@ function findRequests(text) {
     }
   }
   const spans = found.map((r) => [r.start, requestEnd(text, r.start)]);
-  return found.map((r, n) => ({ ...r, end: spans[n][1] })).filter((r, n) => {
+  const kept = found.map((r, n) => ({ ...r, end: spans[n][1] })).filter((r, n) => {
     if (r.call) return true;
     // Unreadable, among requests that can be read: a request that went wrong, not an example.
     if (r.tagged && found.some((other) => other.call)) return true;
@@ -91,6 +99,70 @@ function findRequests(text) {
     }
     return !/[\p{L}]{3}/u.test(after);
   });
+  // When the reply already contains a runnable tool call, scan text outside matched call spans for any explicit
+  // `ask_user` call (e.g. separate ```json {"name":"ask_user",...} or bare top-level {"tool":"ask_user",...} line)
+  // without looking inside quoted string content of other tool calls and without promoting ordinary data lists.
+  if (kept.some((r) => r.call) && !kept.some((r) => /** @type {any} */ (r).unavailableAsk)) {
+    const outsideStart = findOutsideAskAttempt(text, kept);
+    if (outsideStart >= 0) {
+      kept.push({ start: outsideStart, end: outsideStart, call: null, problem: ASK.unavailable, unknown: ASK_TOOL_NAME, unavailableAsk: true, tagged: true });
+      kept.sort((a, b) => a.start - b.start);
+    }
+  }
+  return kept;
+}
+
+/**
+ * Scan slices of `text` strictly outside matched request spans for explicit `ask_user` call objects across
+ * fenced blocks (`tool`/`json`/call-syntax) and bare top-level JSON lines. Returns the earliest start offset, or -1.
+ * @param {string} text @param {{start: number, end: number}[]} kept
+ * @returns {number}
+ */
+function findOutsideAskAttempt(text, kept) {
+  const ordered = kept.map((r) => [r.start, r.end]).sort((a, b) => a[0] - b[0]);
+  /** @type {[number, number][]} */
+  const gaps = [];
+  let cursor = 0;
+  for (const [s, e] of ordered) {
+    if (s > cursor) gaps.push([cursor, s]);
+    if (e > cursor) cursor = e;
+  }
+  if (cursor < text.length) gaps.push([cursor, text.length]);
+
+  for (const [gapStart, gapEnd] of gaps) {
+    const slice = text.slice(gapStart, gapEnd);
+    /** @type {[number, number][]} */
+    const fencedSpans = [];
+    let inside = -1;
+    for (const match of slice.matchAll(FENCE)) {
+      const start = /** @type {number} */ (match.index);
+      if (start < inside) continue;
+      const tag = match[1].toLowerCase();
+      const body = slice.slice(start + match[0].length);
+      const end = requestEnd(slice, start);
+      fencedSpans.push([start, end]);
+      inside = end;
+      const checkFence = tag.startsWith("tool") || SURELY_TOOL.test(body)
+        || (PLAIN_TAGS.has(tag) && TOOLISH.test(body))
+        || (CALL_SYNTAX_TAGS.has(tag) && DEFAULT_API_CALL.test(body));
+      if (checkFence && attempt(body, true).some((t) => /** @type {any} */ (t).unavailableAsk)) {
+        return gapStart + start;
+      }
+    }
+    const inFence = (/** @type {number} */ pos) => fencedSpans.some(([s, e]) => pos >= s && pos < e);
+    let bareEnd = -1;
+    for (const match of slice.matchAll(/(?:^|\r?\n)[ \t]*(?=\[?\{)/g)) {
+      const at = /** @type {number} */ (match.index) + match[0].length;
+      if (at < bareEnd || inFence(at)) continue;
+      const rest = slice.slice(at);
+      if (!TOOLISH.test(rest)) continue;
+      if (attempt(rest).some((t) => /** @type {any} */ (t).unavailableAsk)) {
+        return gapStart + /** @type {number} */ (match.index);
+      }
+      bareEnd = requestEnd(slice, at);
+    }
+  }
+  return -1;
 }
 
 /**
@@ -935,7 +1007,7 @@ function askResultNote(rec) {
   if (rec.status === "answered") {
     const labels = (rec.selected || []).map((i) => rec.options[i]).filter(Boolean);
     const rawText = typeof rec.text === "string" ? rec.text : "";
-    const hasText = rawText.trim().length > 0;
+    const hasText = rawText.length > 0;
     const parts = [...labels, ...(hasText ? [rawText] : [])];
     return `My answer to "${q}": ${parts.join(" · ")}`;
   }
@@ -1006,7 +1078,10 @@ function carryPieces(chat, resultText, current, from = 0) {
       const one = (/** @type {any} */ t, /** @type {string} */ text, /** @type {boolean} */ closing) => {
         if (validRecord(t.meta?.ask)) {
           const note = askResultNote(t.meta.ask);
-          const extra = t.meta?.steer ? `\n\n${assistResult(TEXTS.steer(t.meta.steer))}` : "";
+          const keepText = typeof t.meta?.keep === "string" && t.meta.keep.trim()
+            ? assistResult(t.meta.keep)
+            : t.meta?.steer ? assistResult(TEXTS.steer(t.meta.steer)) : "";
+          const extra = keepText ? `\n\n${keepText}` : "";
           return note + extra + (closing ? `\n\n${ASSIST.resultClosing}` : "");
         }
         return resultMessage(label(t), assistResult(text), !!t.meta?.failed, closing);

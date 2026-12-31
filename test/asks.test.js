@@ -355,8 +355,9 @@ test("engine: Steer withdraws open & remaining ask cards cleanly and delivers st
 test("engine: trim and pruneCompacted never stub/strip meta.ask; transcriptOf reserves 5 latest verbatim decisions even under heavy later turns", () => {
   const chat = Engine.newChat();
   chat.messages.push({ role: "user", content: "Start" });
-  // Valid boundary fixture: 1,920 codepoints (> STUB_MIN_CHARS 1,200 and <= MAX_TEXT_CHARS 2,000)
+  // Valid boundary fixture: 1,908 codepoints (> STUB_MIN_CHARS 1,200 and <= MAX_TEXT_CHARS 2,000)
   const bigNote = "  " + "decision detail ".repeat(119) + "  ";
+  assert.equal(asks.codepointLength(bigNote), 1908);
   for (let i = 1; i <= 7; i++) {
     const norm = /** @type {any} */ (asks.normalizeQuestion({ question: `Choice ${i}?\nLine 2`, options: ["Yes", "No"] }));
     const res = i === 6 ? /** @type {const} */ ({ status: "skipped" }) : /** @type {const} */ ({ status: "answered", selected: [0], text: i === 7 ? bigNote : `  ans-${i}  ` });
@@ -387,7 +388,13 @@ test("engine: trim and pruneCompacted never stub/strip meta.ask; transcriptOf re
   }
   assert.ok(transcript.includes("Answer: Skipped"), "skipped decision #6 preserved");
   assert.ok(transcript.includes("Answer:   ans-5  "), "raw outer whitespace preserved verbatim");
-  assert.ok(transcript.includes(`Answer: ${bigNote}`), "valid boundary 1920-char raw answer preserved verbatim");
+  assert.ok(transcript.includes(`Answer: ${bigNote}`), "valid boundary 1,908-codepoint raw answer preserved verbatim");
+
+  // Whitespace-only optional note alongside a selected option is preserved verbatim in formatHistoryLine & Assist history
+  const wsNorm = /** @type {any} */ (asks.normalizeQuestion({ question: "Spacing?", options: ["Tabs", "Spaces"] }));
+  const wsRec = asks.buildRecord(wsNorm, 1, 1, { status: "answered", selected: [1], text: "  \t " });
+  assert.equal(asks.validRecord(wsRec), true);
+  assert.equal(asks.formatHistoryLine(wsRec), "Question: Spacing?\nSelected: Spaces\nAnswer:   \t ");
 
   // pruneCompacted never truncates meta.ask tool content
   chat.compaction = { through: chat.messages.length, summary: "Summary" };
@@ -397,20 +404,38 @@ test("engine: trim and pruneCompacted never stub/strip meta.ask; transcriptOf re
   assert.equal(longAsk?.content.length, 7000, "pruneCompacted preserves meta.ask content");
 });
 
-test("assist P1: write-first, ask-first, mixed array block zero sibling writes; plain example stays text; Tool-to-Assist replay omits ask_user tool syntax", async () => {
-  // 1. Plain JSON example control stays visible text (not parsed as a tool request)
+test("assist P1: write-first, ask-first, mixed arrays, separate json fence, bare ask line block zero writes; prose-wrapped data list & quoted ask_user content work cleanly; Tool-to-Assist preserves full steer context", async () => {
+  // 1. Plain JSON example controls stay visible text (including prose-wrapped data list with unknown first item!)
   const plainExample = parseReply('Here is a sample config:\n```json\n{"name":"ask_user","version":"1.0"}\n```\nNothing else.');
   assert.equal(plainExample.found, false);
   assert.equal(plainExample.calls.length, 0);
 
-  // 2. Real Assist-lane Engine dispatch: write-first, ask-first, and mixed JSON arrays execute ZERO writes
+  const proseDataList = 'Here is the data\n```json\n[{"name":"a"},{"name":"write_file","path":"sample-data.txt","content":"changed"}]\n```\nDone with explanation.';
+  const fData = engineFixture({
+    settings: { model: "assist-1", toolModels: "^tool-" },
+    script: [{ content: proseDataList, calls: [] }],
+  });
+  await fData.engine.ask(fData.chat, "Explain sample data");
+  assert.equal(fData.ranTools.length, 0, "prose-wrapped JSON data list must stay text and never execute write_file");
+  assert.equal(fData.requests.length, 1, "no repair loop triggered on prose-wrapped JSON data list");
+
+  // 2. Valid write_file whose content quotes "ask_user" executes cleanly!
+  const quotedContent = '```tool\n{"tool":"write_file","path":"notes.md","content":"Never emit {\\"tool\\":\\"ask_user\\",\\"question\\":\\"x\\"} on Assist."}\n```';
+  const fQuoted = engineFixture({
+    settings: { model: "assist-1", toolModels: "^tool-" },
+    script: [{ content: quotedContent, calls: [] }, { content: "Wrote notes.md.", calls: [] }],
+  });
+  await fQuoted.engine.ask(fQuoted.chat, "Document ask_user");
+  assert.deepEqual(fQuoted.ranTools, ["write_file"], "quoted ask_user text inside write_file content must still execute");
+
+  // 3. Real Assist-lane Engine dispatch: ALL mixed ask_user representations execute ZERO sibling writes
   const cases = [
     {
-      label: "write-first separate blocks",
+      label: "write-first separate tool blocks",
       raw: '```tool\n{"tool":"write_file","path":"write-first.txt","content":"changed"}\n```\n```tool\n{"tool":"ask_user","question":"Make the change?"}\n```',
     },
     {
-      label: "ask-first separate blocks",
+      label: "ask-first separate tool blocks",
       raw: '```tool\n{"tool":"ask_user","question":"Make the change?"}\n```\n```tool\n{"tool":"write_file","path":"ask-first.txt","content":"changed"}\n```',
     },
     {
@@ -420,6 +445,18 @@ test("assist P1: write-first, ask-first, mixed array block zero sibling writes; 
     {
       label: "mixed array ask-first",
       raw: '```json\n[{"name":"ask_user","question":"Confirm?"},{"name":"write_file","path":"arr2.txt","content":"changed"}]\n```',
+    },
+    {
+      label: "write tool fence + separate json name-based ask fence",
+      raw: '```tool\n{"tool":"write_file","path":"mixed-name.txt","content":"changed"}\n```\n```json\n{"name":"ask_user","question":"Make the change?"}\n```',
+    },
+    {
+      label: "separate json name-based ask fence + write tool fence",
+      raw: '```json\n{"name":"ask_user","question":"Make the change?"}\n```\n```tool\n{"tool":"write_file","path":"mixed-name-rev.txt","content":"changed"}\n```',
+    },
+    {
+      label: "write tool fence + bare top-level ask_user line",
+      raw: '```tool\n{"tool":"write_file","path":"mixed-unfenced.txt","content":"changed"}\n```\n{"tool":"ask_user","question":"Make the change?"}',
     },
   ];
   for (const tc of cases) {
@@ -437,14 +474,18 @@ test("assist P1: write-first, ask-first, mixed array block zero sibling writes; 
     assert.match(f.requests[1].messages[0].content, /Question unavailable outside live interactive Tool chats/, `${tc.label}: model told ask_user unavailable`);
   }
 
-  // 3. Tool-to-Assist history replay renders saved ask_user Q&A as plain notes without teaching {"tool":"ask_user"}
+  // 4. Tool-to-Assist history replay omits ask_user syntax, preserves whitespace-only note AND full steer context/attachments
   const chat = Engine.newChat();
   const norm = /** @type {any} */ (asks.normalizeQuestion({ question: "Pick DB?", options: ["Postgres", "SQLite"] }));
-  const rec = asks.buildRecord(norm, 1, 1, { status: "answered", selected: [0], text: "strict" });
+  const rec = asks.buildRecord(norm, 1, 1, { status: "answered", selected: [0], text: "  \t " });
+  const steeredRec = asks.buildRecord(norm, 1, 1, { status: "cancelled" });
+  const fullSteerKeep = `${TEXTS.steer("USE_SELECTED_CODE")}\n\nEDITOR_CONTEXT_374`;
   chat.messages.push(
     { role: "user", content: "Build API" },
     { role: "assistant", content: "Checking DB.", tool_calls: [{ id: "q1", type: "function", function: { name: "ask_user", arguments: JSON.stringify(norm) } }] },
-    { role: "tool", tool_call_id: "q1", content: asks.formatToolOutput(norm, { status: "answered", selected: [0], text: "strict" }), meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec), failed: false, ask: rec } },
+    { role: "tool", tool_call_id: "q1", content: asks.formatToolOutput(norm, { status: "answered", selected: [0], text: "  \t " }), meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec), failed: false, ask: rec } },
+    { role: "assistant", content: "", tool_calls: [{ id: "q2", type: "function", function: { name: "ask_user", arguments: JSON.stringify(norm) } }] },
+    { role: "tool", tool_call_id: "q2", content: `${TEXTS.notRunSteered}\n\n${fullSteerKeep}`, meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(steeredRec), failed: true, ask: steeredRec, steer: "USE_SELECTED_CODE", keep: fullSteerKeep } },
     { role: "assistant", content: "Using Postgres." },
   );
   const pieces = carryPieces(chat, (m) => m.content, chat.messages.length);
@@ -452,7 +493,9 @@ test("assist P1: write-first, ask-first, mixed array block zero sibling writes; 
   assert.doesNotMatch(joined, /"tool"\s*:\s*"ask_user"/, "replay must not emit ask_user tool JSON");
   assert.doesNotMatch(joined, /```tool[\s\S]*ask_user/, "replay must not emit fenced ask_user block");
   assert.match(joined, /Clarifying question asked: Pick DB\?/);
-  assert.match(joined, /My answer to "Pick DB\?": Postgres · strict/);
+  assert.ok(joined.includes('My answer to "Pick DB?": Postgres ·   \t '), "whitespace-only optional note preserved on Assist carry-over");
+  assert.ok(joined.includes("USE_SELECTED_CODE"), "steer instruction preserved on Assist carry-over");
+  assert.ok(joined.includes("EDITOR_CONTEXT_374"), "full steer context/attachments from meta.keep preserved on Assist carry-over");
 });
 
 test("engine P2: exact JSON preserved under finite maxRounds and confirmed empty-reply retry; skip suppression survives Stop + Resume", async () => {
@@ -576,31 +619,110 @@ test("engine + panel P2: winning decideAsk commits before same-turn Stop and con
   assert.equal(tools[0].content, '{"status":"answered","selected":[],"text":"saved-answer"}');
   assert.equal(tools[1].meta?.ask?.status, "cancelled", "card 2 cancelled");
 
-  // 2. Durable save failure resolves waitSettled with ok:false and rolls back unsaved tool message
+  // 2. One-shot save failure keeps card live & draft intact through chat switch while saving, then retry succeeds durably!
+  const { dock, sent, emitMessage } = loadWebviewDom();
   const chatFail = Object.assign(Engine.newChat(), { id: "fail-chat", titleSource: "user", title: "SaveFail" });
-  let failAck = /** @type {any} */ (null);
+  let liveApprovals = /** @type {any[]} */ ([]);
+  let releaseSave1 = /** @type {() => void} */ (() => {});
+  let saveAttempt = 0;
+  const trace = /** @type {string[]} */ ([]);
+  const pushState = (/** @type {string} */ chatId = chatFail.id, /** @type {any[]} */ approvals = liveApprovals, busy = true) => {
+    emitMessage({
+      type: "state",
+      chat: { id: chatId, title: chatId, items: [], itemsKey: `${chatId}:${approvals.length}:${trace.length}`, tokens: 0, context: 0, compactAt: 100000 },
+      chats: [], project: null, projectList: [], projects: null, models: [], model: "model-a", effort: "low", locks: {},
+      busy, finishing: false, elsewhere: null, folder: "", workspaceName: "w", status: "", live: "",
+      approvals, error: null, steers: [], workspace: true, readOnly: false, attachments: [], starters: [], setup: null, settings: null,
+    });
+  };
+  let cardId = "";
   const eng2 = new Engine({
     settings: () => ({ model: "model-a", maxRounds: 5, compactAt: 100_000 }),
     retryDelays: [0, 0],
-    client: { async reply() { return { calls: [askCall("f1", { question: "Save?" })], content: "", finishReason: "tool_calls" }; } },
+    client: {
+      async reply() {
+        return saveAttempt === 0
+          ? { calls: [askCall("f1", { question: "Save?", options: ["Opt 1", "Opt 2"] })], content: "", finishReason: "tool_calls" }
+          : { calls: [], content: "Saved!", finishReason: "stop" };
+      },
+    },
     host: {
       systemPrompt: async () => systemPrompt({ workspace: "C:\\w" }),
       needsApproval: () => null,
       runTool: async () => ({ output: "", summary: "" }),
-      save: async () => { if (failNextSave) { failNextSave = false; throw new Error("disk full"); } },
+      save: async (c) => {
+        const hasAskAnswer = c.messages.some((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === "f1");
+        if (!hasAskAnswer || trace.includes("approval-done")) return;
+        saveAttempt++;
+        trace.push(`save-${saveAttempt}-start`);
+        if (saveAttempt === 1) {
+          await new Promise((r) => { releaseSave1 = r; });
+          trace.push("save-1-fail");
+          throw new Error("disk full");
+        }
+        trace.push("save-2-ok");
+      },
     },
     onEvent: (e) => {
       if (e.type === "approval") {
-        failNextSave = true;
-        const settled = eng2.waitSettled(e.id);
-        eng2.decide(e.id, { decision: "answer", selected: [], text: "keep-draft" });
-        settled?.then((r) => { failAck = r; });
+        cardId = e.id;
+        liveApprovals = [{ id: e.id, chatId: chatFail.id, kind: "ask_user", name: "ask_user", index: e.index, total: e.total, question: e.question, mode: e.mode, options: e.options }];
+        trace.push("approval");
+        pushState(chatFail.id, liveApprovals, true);
+      } else if (e.type === "approval-done") {
+        trace.push("approval-done");
+        liveApprovals = [];
+        pushState(chatFail.id, liveApprovals, true);
       }
     },
   });
-  await eng2.ask(chatFail, "Go");
-  assert.equal(failAck?.ok, false, "failed durable save produces ok:false ack");
-  assert.match(String(failAck?.error || ""), /disk full/);
+
+  const runPromise = eng2.ask(chatFail, "Go");
+  while (!cardId) await new Promise((r) => setImmediate(r));
+
+  // User selects Opt 2, types draft note, submits -> card stays open & locked while save 1 is in flight!
+  const cNode = dock.children[0];
+  cNode.querySelectorAll(".ask-opt-input")[1].checked = true;
+  cNode.querySelectorAll(".ask-opt-input")[1].dispatch("change");
+  cNode.querySelector(".ask-text").value = "keep-draft";
+  cNode.querySelector(".ask-text").dispatch("input");
+  cNode.querySelector('[data-ask-action="submit"]').dispatch("click");
+  const req1 = sent.filter((m) => m.type === "decideAsk")[0];
+  const settled1 = eng2.waitSettled(req1.id);
+  eng2.decide(req1.id, { decision: req1.decision, selected: req1.selected, text: req1.text });
+  while (!trace.includes("save-1-start")) await new Promise((r) => setImmediate(r));
+
+  // Card MUST still be in liveApprovals (no approval-done yet!) and locked across chat switch while saving!
+  assert.equal(liveApprovals.length, 1, "card remains live in run.approvals during save");
+  assert.equal(trace.includes("approval-done"), false, "approval-done not emitted before durable save");
+  pushState("other-chat", [], false);
+  pushState(chatFail.id, liveApprovals, true);
+  assert.equal(dock.classList.contains("hidden"), false, "dock stays visible after switching back mid-save");
+  assert.equal(dock.children[0].querySelector('[data-ask-action="submit"]').disabled, true, "submit stays locked while save is in flight");
+
+  // Trigger one-shot save failure -> negative ack unlocks card with exact selection & draft note intact!
+  releaseSave1();
+  const res1 = await settled1;
+  assert.equal(res1?.ok, false);
+  emitMessage({ type: "ask-ack", id: cardId, chatId: chatFail.id, ok: false, error: res1?.error || "disk full" });
+  const retryNode = dock.children[0];
+  assert.equal(retryNode.querySelector('[data-ask-action="submit"]').disabled, false, "unlocked after failed save ack");
+  assert.equal(retryNode.querySelectorAll(".ask-opt-input")[1].checked, true, "selected option preserved on failed save");
+  assert.equal(retryNode.querySelector(".ask-text").value, "keep-draft", "draft note preserved on failed save");
+  assert.match(retryNode.querySelector(".ask-error").textContent, /disk full/);
+
+  // Retry succeeds -> durable save completes BEFORE approval-done and ok:true ack!
+  retryNode.querySelector('[data-ask-action="submit"]').dispatch("click");
+  const req2 = sent.filter((m) => m.type === "decideAsk")[1];
+  const settled2 = eng2.waitSettled(req2.id);
+  eng2.decide(req2.id, { decision: req2.decision, selected: req2.selected, text: req2.text });
+  const res2 = await settled2;
+  assert.equal(res2?.ok, true, "retry save confirms ok:true");
+  await runPromise;
+  assert.deepEqual(trace, ["approval", "save-1-start", "save-1-fail", "save-2-start", "save-2-ok", "approval-done"]);
+  const finalAsk = chatFail.messages.find((m) => m.role === "tool" && m.tool_call_id === "f1");
+  assert.equal(finalAsk?.content, '{"status":"answered","selected":["Opt 2"],"text":"keep-draft"}');
+  assert.equal(finalAsk?.meta?.ask?.status, "answered");
 });
 
 // ================================================================ 3. Store reload recovery & search
@@ -657,9 +779,9 @@ test("store: view() recovers interrupted valid ask_user batch cleanly without un
   assert.equal(tools2.length, 6);
   assert.ok(tools2.every((/** @type {any} */ m) => m.meta.ask === undefined && m.content === ASK.invalid));
 
-  // Cut-off (askDisposition:"invalid") and ineligible (askDisposition:"unavailable") with 2 syntactically valid questions:
-  // crash recovery must NEVER fabricate interrupted meta.ask records!
-  for (const [disp, expectedContent] of [["invalid", ASK.invalid], ["unavailable", ASK.unavailable]]) {
+  // Cut-off ("invalid"), ineligible ("unavailable"), and over-limit ("limit") with 2 syntactically valid questions:
+  // crash recovery AND raw _settle must NEVER fabricate interrupted/cancelled meta.ask records!
+  for (const [disp, expectedContent] of [["invalid", ASK.invalid], ["unavailable", ASK.unavailable], ["limit", TEXTS.notRunLimit]]) {
     const c = Engine.newChat();
     c.batchOwner = { pid: 99999999, id: "2".repeat(32), guard: "process" };
     c.messages.push(
@@ -674,10 +796,16 @@ test("store: view() recovers interrupted valid ask_user batch cleanly without un
         ],
       },
     );
+    const clone = JSON.parse(JSON.stringify(c));
     const recovered = store.view(c);
     const recoveredTools = recovered.messages.filter((/** @type {any} */ m) => m.role === "tool");
     assert.equal(recoveredTools.length, 2, disp);
     assert.ok(recoveredTools.every((/** @type {any} */ m) => m.meta.ask === undefined && m.content === expectedContent), disp);
+    const settleEng = new Engine({ client: {}, host: /** @type {any} */ ({}), settings: () => /** @type {any} */ ({}), onEvent: () => {} });
+    settleEng._settle(clone, TEXTS.notRunStopped);
+    const settledTools = clone.messages.filter((/** @type {any} */ m) => m.role === "tool");
+    assert.equal(settledTools.length, 2, `settle ${disp}`);
+    assert.ok(settledTools.every((/** @type {any} */ m) => m.meta.ask === undefined && m.content === expectedContent), `settle ${disp}`);
   }
 });
 

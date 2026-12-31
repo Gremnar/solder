@@ -682,6 +682,11 @@ class ChatStore {
         const name = call.function.name;
         const changes = pending?.[at];
         if (askCount > 0 && !changes) {
+          if (askDisp === "limit") {
+            chat.messages.push({ role: "tool", tool_call_id: call.id, content: TEXTS.notRunLimit,
+              meta: { name, label: name === ASK_TOOL_NAME ? "Question" : name, summary: "Not run: " + name, failed: true, interrupted: true } });
+            continue;
+          }
           if (name === ASK_TOOL_NAME) {
             if (canRecoverAsk && validAskBatch && askParsed[at]) {
               const norm = /** @type {import("./asks.js").NormalizedQuestion} */ (askParsed[at]);

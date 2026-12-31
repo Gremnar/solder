@@ -401,6 +401,11 @@ class Engine {
     return this.approvalSettled.get(id) || null;
   }
 
+  /** Whether an approval ID is currently awaiting a decision (not already mid-checkpoint). @param {string} id */
+  hasPendingApproval(id) {
+    return this.approvals.has(id);
+  }
+
   /** A new message or changed permission supersedes an execution card without declining the task. */
   withdrawExecution(name = "") {
     const pending = this.pendingExecution;
@@ -836,16 +841,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this._title(chat);
         return;
       }
-      // Record exact ask_user batch eligibility/cut-off disposition before the owned batch save so crash/reload
-      // recovery never fabricates interrupted cards for cut-off or ineligible batches.
+      // Check the round limit BEFORE marking askDisposition so over-limit ask_user batches never
+      // fabricate interrupted or cancelled ask records on crash/reload recovery.
+      const overLimit = rounds + 1 > maxRounds;
       if (assistant.tool_calls?.some((/** @type {any} */ c) => c.function?.name === ASK_TOOL_NAME)) {
-        const eligibleAsk = offeredAsk && !assistLane && !settings.isSubagent && settings.interactive !== false;
+        const eligibleAsk = !overLimit && offeredAsk && !assistLane && !settings.isSubagent && settings.interactive !== false;
         const askList = assistant.tool_calls.filter((/** @type {any} */ c) => c.function?.name === ASK_TOOL_NAME);
         const validAsk = eligibleAsk && !interrupted && askList.length >= 1 && askList.length <= MAX_CARDS
           && askList.every((/** @type {any} */ c) => !parseArguments(ASK_TOOL_NAME, c.function.arguments, false).problem);
         assistant.meta = {
           ...assistant.meta,
-          askDisposition: validAsk ? "eligible" : !eligibleAsk ? "unavailable" : "invalid",
+          askDisposition: validAsk ? "eligible" : overLimit ? "limit" : !eligibleAsk ? "unavailable" : "invalid",
         };
       }
       // Persist ownership before dispatch, including the gap between a provider
@@ -1668,52 +1674,60 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         cardNumber++;
         const norm = parsed.args;
         const key = canonicalKey(norm);
-        /** @type {import("./asks.js").AskResult} */
-        let result;
-        let content = "";
-        let failed = false;
-        /** @type {((res: {ok: boolean, error?: string}) => void) | null} */
-        let finishAck = null;
-        let approvalId = "";
-        let userCommitted = false;
 
-        if (signal.aborted) {
-          result = { status: "cancelled" };
-          content = ASK.cancelled;
-          failed = true;
-        } else if (this.steers.length) {
-          result = { status: "cancelled" };
-          content = TEXTS.notRunSteered;
-          failed = true;
-        } else if (this.skippedQuestions.has(key)) {
-          result = { status: "skipped" };
-          content = formatToolOutput(norm, result);
-          failed = false;
-        } else {
-          approvalId = crypto.randomUUID();
+        if (signal.aborted || this.steers.length || this.skippedQuestions.has(key)) {
+          /** @type {import("./asks.js").AskResult} */
+          const immediateResult = signal.aborted || this.steers.length ? { status: "cancelled" } : { status: "skipped" };
+          const immediateContent = signal.aborted ? ASK.cancelled
+            : this.steers.length ? TEXTS.notRunSteered
+            : formatToolOutput(norm, immediateResult);
+          const immediateFailed = immediateResult.status === "cancelled";
+          const record = buildRecord(norm, cardNumber, total, immediateResult);
+          /** @type {Stored} */
+          const message = {
+            role: "tool",
+            tool_call_id: call.id,
+            content: immediateContent,
+            meta: { name: ASK_TOOL_NAME, label, summary: formatSummary(record), failed: immediateFailed, ask: record },
+          };
+          chat.messages.push(message);
+          added.push(message);
+          await this._save(chat);
+          batchDirty = false;
+          this.emit({ type: "message", chat: chat.id });
+          continue;
+        }
+
+        const approvalId = crypto.randomUUID();
+        const asked = Date.now();
+        /** @type {() => {answerPromise: Promise<any>, finishAck: (res: {ok: boolean, error?: string}) => void}} */
+        const armWait = () => {
+          /** @type {(res: {ok: boolean, error?: string}) => void} */
+          let finishAck = () => {};
           const settled = new Promise((r) => { finishAck = r; });
           this.approvalSettled.set(approvalId, settled);
-          const asked = Date.now();
-          const answer = await new Promise((resolve) => {
-            this.approvals.set(approvalId, resolve);
-            this.emit({
-              type: "approval",
-              kind: ASK_TOOL_NAME,
-              chat: chat.id,
-              id: approvalId,
-              callId: call.id,
-              name: ASK_TOOL_NAME,
-              label,
-              index: cardNumber,
-              total,
-              question: norm.question,
-              mode: norm.mode,
-              options: norm.options,
-              ...(norm.recommended !== undefined ? { recommended: norm.recommended } : {}),
-            });
-          });
-          this.waited = (this.waited || 0) + (Date.now() - asked);
-          this.emit({ type: "approval-done", chat: chat.id, id: approvalId, decision: answer.decision });
+          const answerPromise = new Promise((resolve) => { this.approvals.set(approvalId, resolve); });
+          return { answerPromise, finishAck };
+        };
+        let wait = armWait();
+        this.emit({
+          type: "approval",
+          kind: ASK_TOOL_NAME,
+          chat: chat.id,
+          id: approvalId,
+          callId: call.id,
+          name: ASK_TOOL_NAME,
+          label,
+          index: cardNumber,
+          total,
+          question: norm.question,
+          mode: norm.mode,
+          options: norm.options,
+          ...(norm.recommended !== undefined ? { recommended: norm.recommended } : {}),
+        });
+
+        for (;;) {
+          const answer = await wait.answerPromise;
           // Check a valid submitted user decision BEFORE signal.aborted so a decision that won the race
           // against Stop/dispose is durably committed while only remaining cards cancel.
           const isSubmitted = answer.decision === "answer" || answer.decision === "skip";
@@ -1725,10 +1739,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
                 typeof answer.text === "string" ? answer.text : "",
               )
             : null;
+          let userCommitted = false;
+          /** @type {import("./asks.js").AskResult} */
+          let result;
+          let content = "";
+          let failed = false;
           if (checked && checked.ok) {
             userCommitted = true;
             result = checked.result;
-            if (result.status === "skipped") this.skippedQuestions.add(key);
             content = formatToolOutput(norm, result);
             failed = false;
           } else if (signal.aborted) {
@@ -1744,40 +1762,68 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             content = ASK.cancelled;
             failed = true;
           }
-        }
 
-        const record = buildRecord(norm, cardNumber, total, result);
-        /** @type {Stored} */
-        const message = {
-          role: "tool",
-          tool_call_id: call.id,
-          content,
-          meta: {
-            name: ASK_TOOL_NAME,
-            label,
-            summary: formatSummary(record),
-            failed,
-            ask: record,
-          },
-        };
-        chat.messages.push(message);
-        added.push(message);
-        // Immediate per-card durable persistence before confirming ask-ack or presenting card i + 1.
-        try {
-          await this._save(chat);
-          batchDirty = false;
-          finishAck?.(userCommitted ? { ok: true } : { ok: false, error: "This question is no longer active." });
-        } catch (err) {
-          if (userCommitted) {
-            chat.messages.pop();
-            added.pop();
+          const record = buildRecord(norm, cardNumber, total, result);
+          /** @type {Stored} */
+          const message = {
+            role: "tool",
+            tool_call_id: call.id,
+            content,
+            meta: { name: ASK_TOOL_NAME, label, summary: formatSummary(record), failed, ask: record },
+          };
+          chat.messages.push(message);
+          added.push(message);
+
+          try {
+            // Durable checkpoint MUST succeed BEFORE emitting approval-done or sending ask-ack ok:true.
+            await this._save(chat);
+            batchDirty = false;
+            if (userCommitted && result.status === "skipped") this.skippedQuestions.add(key);
+            this.waited = (this.waited || 0) + (Date.now() - asked);
+            this.approvalSettled.delete(approvalId);
+            this.emit({ type: "approval-done", chat: chat.id, id: approvalId, decision: answer.decision });
+            wait.finishAck(userCommitted ? { ok: true } : { ok: false, error: "This question is no longer active." });
+            this.emit({ type: "message", chat: chat.id });
+            break;
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : "Could not save your answer.";
+            if (userCommitted) {
+              // Roll back the unsaved in-memory message so the live card stays open and the user can retry.
+              chat.messages.pop();
+              added.pop();
+              if (!signal.aborted && !this.steers.length) {
+                const prevAck = wait.finishAck;
+                // Re-arm BEFORE resolving the failed ack so an immediate retry finds the active approval resolver.
+                wait = armWait();
+                prevAck({ ok: false, error: errMsg });
+                continue;
+              }
+              // Stop or Steer arrived while the failing save was in flight: settle cleanly.
+              const cancelRes = /** @type {const} */ ({ status: "cancelled" });
+              const cancelRec = buildRecord(norm, cardNumber, total, cancelRes);
+              const cancelMsg = {
+                role: "tool",
+                tool_call_id: call.id,
+                content: signal.aborted ? ASK.cancelled : TEXTS.notRunSteered,
+                meta: { name: ASK_TOOL_NAME, label, summary: formatSummary(cancelRec), failed: true, ask: cancelRec },
+              };
+              chat.messages.push(cancelMsg);
+              added.push(cancelMsg);
+              this.waited = (this.waited || 0) + (Date.now() - asked);
+              this.approvalSettled.delete(approvalId);
+              this.emit({ type: "approval-done", chat: chat.id, id: approvalId, decision: signal.aborted ? "decline" : "withdrawn" });
+              wait.finishAck({ ok: false, error: errMsg });
+              await this._save(chat).catch(() => {});
+              this.emit({ type: "message", chat: chat.id });
+              break;
+            }
+            this.waited = (this.waited || 0) + (Date.now() - asked);
+            this.approvalSettled.delete(approvalId);
+            this.emit({ type: "approval-done", chat: chat.id, id: approvalId, decision: answer.decision });
+            wait.finishAck({ ok: false, error: errMsg });
+            throw err;
           }
-          finishAck?.({ ok: false, error: err instanceof Error ? err.message : "Could not save your answer." });
-          throw err;
-        } finally {
-          if (approvalId) this.approvalSettled.delete(approvalId);
         }
-        this.emit({ type: "message", chat: chat.id });
       }
     }
 
@@ -2532,7 +2578,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const isAsk = call.function.name === ASK_TOOL_NAME;
         if (isAsk) askIndex++;
         if (answered.has(call.id)) continue;
-        if (askTotal > 0 && why !== TEXTS.notRunLimit) {
+        if (askTotal > 0 && why !== TEXTS.notRunLimit && askDisp !== "limit") {
           if (isAsk) {
             if (canSettleAsk && validAskBatch && askParsed[at]?.args) {
               const norm = askParsed[at].args;
@@ -2552,7 +2598,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           continue;
         }
         const args = parseArguments(call.function.name, call.function.arguments, false).args;
-        chat.messages.push({ role: "tool", tool_call_id: call.id, content: why, meta: { name: call.function.name,
+        chat.messages.push({ role: "tool", tool_call_id: call.id, content: askDisp === "limit" ? TEXTS.notRunLimit : why, meta: { name: call.function.name,
           label: labelOf(call.function.name, args), summary: "Not run: " + labelOf(call.function.name, args), failed: true } });
       }
       break; // only the latest reply can be owed answers
