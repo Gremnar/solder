@@ -374,6 +374,20 @@ test("Unregistered Solder settings after an in-place update surface Reload Windo
   assert.match(screen.view.notice, /Brain folder saved: \\\\files\.invalid\\share\\brain/);
   assert.match(screen.view.notice, /not moved or deleted/i);
 
+  // P1 #5: Late pickBrainFolder validation completing AFTER Reset to default must NOT overwrite the default!
+  const valEntered = Promise.withResolvers();
+  const valGate = Promise.withResolvers();
+  screen.hooks.validateBrainFolder = async () => { valEntered.resolve(); await valGate.promise; };
+  api.window.showOpenDialog = async () => [{ fsPath: "Q:\\StalePickedBrain" }];
+  const slowPick = screen.handle({ action: "pickBrainFolder" });
+  await valEntered.promise;
+  await screen.handle({ action: "resetBrainFolder" });
+  assert.equal(cfgValues.get("brainFolder"), "", "resetBrainFolder saved empty default immediately");
+  valGate.resolve();
+  await slowPick;
+  assert.equal(cfgValues.get("brainFolder"), "", "stale pickBrainFolder did not overwrite Reset to default");
+  delete screen.hooks.validateBrainFolder;
+
   // Done closes cleanly without trapping the user on an uncorrectable registration error.
   await screen.handle({ action: "close" });
   assert.equal(screen.view, null);

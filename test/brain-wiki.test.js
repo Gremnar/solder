@@ -470,3 +470,165 @@ test("Async head-only scan & local SQLite head cache skip historical revisions 1
   const history = await reader2.historyAsync({ allScopes: true });
   assert.equal(history.length, 13, "4+4+5 revisions visible in Timeline historyAsync");
 });
+
+test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds catches same-size/mtime edit, malformed cache rejected, markerless garbage/read-only, EIO surfaces error, busy cache fail-fast, legacy rev-1 cached", async (t) => {
+  const { DatabaseSync } = require("node:sqlite");
+  const brainDir = makeTempDir();
+  const localDir = makeTempDir();
+  const garbageDir = makeTempDir();
+  const validMarkerless = makeTempDir();
+  const legacyDir = makeTempDir();
+  const legacyLocal = makeTempDir();
+  t.after(() => {
+    for (const d of [brainDir, localDir, garbageDir, validMarkerless, legacyDir, legacyLocal]) {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  // Setup two pages in brainDir
+  const writer = new BrainWiki(brainDir, { writable: true });
+  const p1 = writer.save({ title: "Alpha Page", body: "Content AAA", scope: "global" });
+  const p2 = writer.save({ title: "Beta Page", body: "Content BBB", scope: "global" });
+  const p1File = path.join(brainDir, "wiki", p1.id, `${p1.revision}.md`);
+
+  // 1. P1 #1: Transient EBUSY on p1 head is NOT cached, next scan recovers, and saving p3 during EBUSY does not truncate index.md
+  const origReadAsync = fs.promises.readFile;
+  const origReadSync = fs.readFileSync;
+  const origLstatAsync = fs.promises.lstat;
+  t.after(() => {
+    fs.promises.readFile = origReadAsync;
+    fs.readFileSync = origReadSync;
+    fs.promises.lstat = origLstatAsync;
+  });
+
+  let failP1Once = true;
+  /** @type {any} */ (fs.promises).readFile = async function (p, ...rest) {
+    if (failP1Once && path.resolve(String(p)) === path.resolve(p1File)) {
+      failP1Once = false;
+      const err = /** @type {any} */ (new Error("EBUSY mock"));
+      err.code = "EBUSY";
+      throw err;
+    }
+    return origReadAsync.call(fs.promises, p, ...rest);
+  };
+  const rBusy = new BrainWiki(brainDir, { writable: false, localStorage: localDir });
+  const duringBusy = await rBusy.pagesAsync({ allScopes: true });
+  assert.equal(duringBusy.length, 1, "EBUSY hides p1 only during the failed read");
+  const afterBusy = await rBusy.pagesAsync({ allScopes: true });
+  assert.equal(afterBusy.length, 2, "next scan retries and recovers p1 (EBUSY was not cached)");
+  const afterRestart = await new BrainWiki(brainDir, { writable: false, localStorage: localDir }).pagesAsync({ allScopes: true });
+  assert.equal(afterRestart.length, 2, "p1 remains visible after restart");
+
+  // Inject sync EBUSY during an unrelated save's incremental catalog update -> index.md must NOT drop p1!
+  const beforeIndex = fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8");
+  assert.ok(beforeIndex.includes("Alpha Page"));
+  let syncBusyActive = true;
+  const wBusy = new BrainWiki(brainDir, { writable: true, localStorage: localDir });
+  // Clear in-memory cache entry so _scanHeads inside _updateCatalogs attempts to read p1File
+  wBusy._headCache.delete("wiki:" + p1.id);
+  wBusy._cacheLoaded = true;
+  /** @type {any} */ (fs).readFileSync = function (p, ...rest) {
+    if (syncBusyActive && path.resolve(String(p)) === path.resolve(p1File)) {
+      const err = /** @type {any} */ (new Error("EBUSY sync mock"));
+      err.code = "EBUSY";
+      throw err;
+    }
+    return origReadSync.call(fs, p, ...rest);
+  };
+  const p3 = wBusy.save({ title: "Gamma Page", body: "Content CCC", scope: "global" });
+  syncBusyActive = false;
+  fs.readFileSync = origReadSync;
+  assert.ok(p3.id);
+  assert.ok(wBusy.catalogError, "catalogError recorded when transient read error skipped index rewrite");
+  assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md was not truncated");
+
+  // 2. P1 #2: Equal-size + restored-mtime edit AAA -> ZZZ caught by headsForIds and updates cache; malformed cache row rejected
+  const origBytes = fs.readFileSync(p1File, "utf8");
+  const origStat = fs.statSync(p1File);
+  const editedBytes = origBytes.replaceAll("Content AAA", "Content ZZZ");
+  assert.equal(Buffer.byteLength(editedBytes), Buffer.byteLength(origBytes));
+  fs.writeFileSync(p1File, editedBytes, "utf8");
+  fs.utimesSync(p1File, origStat.atime, origStat.mtime);
+  const liveHeads = rBusy.headsForIds([p1.id], { allScopes: true });
+  assert.equal(liveHeads.get(p1.id)?.body, "Content ZZZ", "headsForIds reads actual disk bytes even with equal size & mtime");
+  const postEditPages = await new BrainWiki(brainDir, { writable: false, localStorage: localDir }).pagesAsync({ allScopes: true });
+  assert.equal(postEditPages.find((p) => p.id === p1.id)?.body, "Content ZZZ", "stale cache row was updated on revalidation");
+
+  // Inject malformed JSON row (`{"scope":"global"}`) into brain-cache.sqlite -> treated as cache miss & re-read from disk
+  const cacheDb = new DatabaseSync(path.join(localDir, "brain-cache.sqlite"));
+  cacheDb.prepare("UPDATE page_heads SET page_json = ? WHERE entry_key = ?").run(JSON.stringify({ scope: "global" }), "wiki:" + p2.id);
+  cacheDb.close();
+  const validatedPages = await new BrainWiki(brainDir, { writable: false, localStorage: localDir }).pagesAsync({ allScopes: true });
+  assert.equal(validatedPages.find((p) => p.id === p2.id)?.title, "Beta Page", "malformed cache row ignored and re-read from disk");
+
+  // 3. P1 #4: Markerless 32-hex dir with garbage revision file does NOT claim wiki; valid markerless read stays read-only
+  const fakeId = "a".repeat(32);
+  const fakeRev = revisionId(fakeId, 1);
+  fs.mkdirSync(path.join(garbageDir, "wiki", fakeId), { recursive: true });
+  fs.writeFileSync(path.join(garbageDir, "wiki", fakeId, `${fakeRev}.md`), "not valid alloy header\n", "utf8");
+  const garbageWiki = new BrainWiki(garbageDir, { writable: true });
+  assert.deepEqual(await garbageWiki.pagesAsync({ allScopes: true }), []);
+  assert.equal(fs.existsSync(path.join(garbageDir, "wiki", MARKER_FILE)), false, "garbage file never triggers .alloy-wiki creation");
+
+  // Valid markerless page dir -> readable by writable pagesAsync without creating .alloy-wiki
+  const seedTmp = new BrainWiki(validMarkerless, { writable: true });
+  seedTmp.save({ title: "Markerless Valid", body: "Valid body.", scope: "global" });
+  fs.unlinkSync(path.join(validMarkerless, "wiki", MARKER_FILE));
+  const readOnlyScan = await new BrainWiki(validMarkerless, { writable: true }).pagesAsync({ allScopes: true });
+  assert.equal(readOnlyScan.length, 1);
+  assert.equal(fs.existsSync(path.join(validMarkerless, "wiki", MARKER_FILE)), false, "pagesAsync never writes .alloy-wiki");
+
+  // 4. P2 #1: Offline EIO on folder lstat surfaces an error instead of returning 0 pages
+  /** @type {any} */ (fs.promises).lstat = async function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(brainDir)) {
+      const err = /** @type {any} */ (new Error("EIO offline share"));
+      err.code = "EIO";
+      throw err;
+    }
+    return origLstatAsync.call(fs.promises, p, ...rest);
+  };
+  await assert.rejects(() => new BrainWiki(brainDir, { writable: false }).validateFolderAsync(), /unavailable.*EIO/i);
+  await assert.rejects(() => new BrainWiki(brainDir, { writable: false }).pagesAsync({ allScopes: true }), /unavailable.*EIO/i);
+  fs.promises.lstat = origLstatAsync;
+
+  // 5. P2 #2: Busy local brain-cache.sqlite fails fast (< 500 ms) instead of blocking 5s
+  const lockDb = new DatabaseSync(path.join(localDir, "brain-cache.sqlite"));
+  lockDb.exec("BEGIN IMMEDIATE");
+  try {
+    const t0 = Date.now();
+    const fastPages = await new BrainWiki(brainDir, { writable: false, localStorage: localDir }).pagesAsync({ allScopes: true });
+    const elapsed = Date.now() - t0;
+    assert.equal(fastPages.length, 3);
+    assert.ok(elapsed < 500, `busy cache skipped fast (${elapsed} ms < 500 ms)`);
+  } finally {
+    lockDb.exec("ROLLBACK");
+    lockDb.close();
+  }
+
+  // 6. P2 #3: Warm legacy import caches rev-1 digest (0 rev-1 re-reads) while still detecting legacy drift
+  fs.mkdirSync(path.join(legacyDir, "facts"), { recursive: true });
+  const factFile = path.join(legacyDir, "facts", "prefs.md");
+  fs.writeFileSync(factFile, "# Prefs\nOriginal legacy text.\n", "utf8");
+  const legWriter = new BrainWiki(legacyDir, { writable: true });
+  const [legPage] = legWriter.pages({ allScopes: true });
+  legWriter.save({ id: legPage.id, expected: "legacy", title: "Prefs", body: "Updated managed body.", scope: "global" });
+
+  const legReader = new BrainWiki(legacyDir, { writable: false, localStorage: legacyLocal });
+  await legReader.pagesAsync({ allScopes: true }); // warms cache (head + legacy + rev-1 import)
+
+  /** @type {string[]} */
+  const warmReads = [];
+  /** @type {any} */ (fs.promises).readFile = async function (p, ...rest) {
+    if (String(p).startsWith(legacyDir)) warmReads.push(path.basename(String(p)));
+    return origReadAsync.call(fs.promises, p, ...rest);
+  };
+  await new BrainWiki(legacyDir, { writable: false, localStorage: legacyLocal }).pagesAsync({ allScopes: true });
+  assert.deepEqual(warmReads, [], "warm scan with legacy import does 0 reads of rev-1 or facts/*.md");
+
+  // Mutate legacy fact file -> drift still detected without re-reading rev 1!
+  fs.writeFileSync(factFile, "# Prefs\nDrifted legacy text after import!\n", "utf8");
+  const driftedReader = new BrainWiki(legacyDir, { writable: false, localStorage: legacyLocal });
+  await driftedReader.pagesAsync({ allScopes: true });
+  assert.equal(driftedReader.issues.get(path.join(legacyDir, "wiki", legPage.id)), "The legacy Markdown changed after import. Review both copies.");
+  assert.equal(warmReads.filter((n) => n.startsWith("00000001-")).length, 0, "drift check used cached rev-1 digest without re-reading rev 1");
+});

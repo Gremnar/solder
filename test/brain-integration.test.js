@@ -16,7 +16,7 @@ const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { Engine } = require("../src/engine.js");
 const { systemPrompt } = require("../src/prompt.js");
-const { BrainService, RECALLED_CHANGED_ERROR, validateBrainFolderOverlap } = require("../src/brain-service.js");
+const { BrainService, RECALLED_CHANGED_ERROR, validateBrainFolderOverlap, validateBrainFolderOverlapAsync } = require("../src/brain-service.js");
 const { ProjectList, logicalProject, createProject } = require("../src/projects.js");
 const { exportGuard } = require("../src/export-guard.js");
 const { DocsIndex } = require("../src/docs.js");
@@ -880,13 +880,46 @@ test("handleUI overview performs single async head-only scan (reusing pages for 
   assert.equal(reply?.pages?.length, 1);
   assert.ok(f.service.brain().queue.list({ status: "pending" }).some((r) => r.kind === "lint"), "queueLint still enqueued missing link from pre-loaded pages");
 
-  // Default-off safety: when automaticMemory is false, zero Brain tools, zero recall, zero brainFolder reads during chat or headerState
+  // Default-off safety: when automaticMemory is false, zero Brain tools, zero recall, zero brainFolder reads during chat, headerState, OR handleUI(overview)
   const fOff = makeServiceFixture(t);
   fOff.settingsObj.automaticMemory = false;
-  fOff.settingsObj.brainFolder = "\\\\files.invalid\\offline\\brain";
+  const offShare = path.join(fOff.dir, "off-brain-share");
+  fs.mkdirSync(path.join(offShare, "wiki"), { recursive: true });
+  fOff.settingsObj.brainFolder = offShare;
   const adapter = fOff.service.engineAdapter();
   assert.deepEqual(adapter.toolDefinitions(fOff.chat), [], "no Brain tools when automaticMemory is off");
   assert.equal(await adapter.recall(fOff.chat, 0, "anything"), null, "no recall when automaticMemory is off");
   const hdr = fOff.service.headerState();
-  assert.equal(hdr.mode, "off", "headerState stays off without touching offline brainFolder");
+  assert.equal(hdr.mode, "off", "headerState stays off without touching brainFolder");
+
+  // P1 #3: handleUI("overview") while Off makes ZERO <brainFolder> FS calls and does not create brain-cache.sqlite
+  let offFolderOps = 0;
+  const origLstatAsync = fs.promises.lstat;
+  const origReaddirAsync = fs.promises.readdir;
+  /** @type {any} */ (fs.promises).lstat = async function (p, ...rest) {
+    if (String(p).toLowerCase().startsWith(offShare.toLowerCase())) offFolderOps++;
+    return origLstatAsync.call(fs.promises, p, ...rest);
+  };
+  /** @type {any} */ (fs.promises).readdir = async function (p, ...rest) {
+    if (String(p).toLowerCase().startsWith(offShare.toLowerCase())) offFolderOps++;
+    return origReaddirAsync.call(fs.promises, p, ...rest);
+  };
+  try {
+    await fOff.service.handleUI({ reqId: 11, action: "overview", scope: "all", query: "" });
+  } finally {
+    fs.promises.lstat = origLstatAsync;
+    fs.promises.readdir = origReaddirAsync;
+  }
+  assert.equal(offFolderOps, 0, "Off handleUI(overview) performs 0 <brainFolder> filesystem calls");
+  assert.equal(fs.existsSync(path.join(fOff.storage, "brain-cache.sqlite")), false, "Off handleUI(overview) does not create brain-cache.sqlite");
+  assert.equal(fOff.posted.at(-1)?.enabled, false);
+  assert.deepEqual(fOff.posted.at(-1)?.pages, []);
+
+  // P2 #4: Async resolved-path overlap check catches NTFS junction pointing to globalStorage while allowing synthetic mapped/UNC paths
+  const junc = path.join(fOff.dir, "storage-junction");
+  fs.symlinkSync(fOff.storage, junc, "junction");
+  await assert.rejects(() => validateBrainFolderOverlapAsync(junc, fOff.storage), /local storage/i);
+  await assert.rejects(() => validateBrainFolderOverlapAsync(path.join(junc, "nested"), fOff.storage), /local storage/i);
+  await assert.doesNotReject(() => validateBrainFolderOverlapAsync("Q:\\SharedBrain", fOff.storage));
+  await assert.doesNotReject(() => validateBrainFolderOverlapAsync("\\\\files.invalid\\share\\brain", fOff.storage));
 });

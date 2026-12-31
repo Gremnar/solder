@@ -626,6 +626,7 @@
   // Brain UI state inside Settings -> Memory (never persisted in webview state).
   let brainContext = "", brainLastFolder = "", brainReqSeq = 0, brainSearchTimer = 0, brainRevision = -1;
   let brainOverviewReqId = 0, brainReadReqId = 0, brainTimelineReqId = 0, brainMaintReqId = 0;
+  let brainViewGen = 0, brainWasOff = false;
   let brainFolderJustChanged = false, brainMemoryTabNotified = false;
   let brainSubTab = "pages", brainScope = "all", brainQuery = "", brainNotice = "", brainNoticeKind = "";
   let brainOverview = /** @type {any} */ (null);
@@ -638,6 +639,16 @@
   let brainLoadError = "";
   let brainMaintItems = /** @type {any[]} */ ([]);
 
+  function isMemoryEnabled() {
+    const v = state?.settings?.automaticMemory;
+    return v === "on" || v === true;
+  }
+
+  function invalidateBrainReads() {
+    brainViewGen++;
+    brainReadReqId = ++brainReqSeq;
+  }
+
   function clearMemoryPage() {
     clearTimeout(brainSearchTimer);
     brainContext = "";
@@ -645,6 +656,7 @@
     brainActivePage = null;
     brainEditing = false;
     brainLoadError = "";
+    invalidateBrainReads();
   }
 
   /** @param {string} action @param {Record<string, any>} [extra] */
@@ -660,6 +672,28 @@
 
   function syncMemoryPage(redrawn = false) {
     if (settingsTab !== "memory" || !state.brain) { clearMemoryPage(); return; }
+    // Gate automatic <brainFolder> scans when Automatic memory is Off; keep folder controls rendered & clickable.
+    if (!isMemoryEnabled()) {
+      const nextContext = state.brain.context;
+      brainContext = nextContext;
+      brainLastFolder = String(nextContext.split("|")[0] || "");
+      brainRevision = state.brain.revision;
+      brainOverview = null;
+      brainActivePage = null;
+      brainEditing = false;
+      brainLoadError = "";
+      brainWasOff = true;
+      brainOverviewReqId = ++brainReqSeq;
+      invalidateBrainReads();
+      if (!brainMemoryTabNotified) {
+        brainMemoryTabNotified = true;
+        vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
+      }
+      drawBrainUI();
+      return;
+    }
+    const turnedOn = brainWasOff;
+    brainWasOff = false;
     const wantPage = state.settings?.brainOpenPage;
     if (wantPage) {
       delete state.settings.brainOpenPage;
@@ -678,10 +712,10 @@
     }
     const nextContext = state.brain.context;
     const nextFolder = String(nextContext.split("|")[0] || "");
-    const contextChanged = brainContext !== nextContext;
+    const contextChanged = brainContext !== nextContext || turnedOn;
     const revisionChanged = brainRevision !== state.brain.revision;
     if (contextChanged) {
-      const folderChanged = !!brainLastFolder && brainLastFolder !== nextFolder;
+      const folderChanged = !turnedOn && !!brainLastFolder && brainLastFolder !== nextFolder;
       clearMemoryPage();
       brainContext = nextContext;
       brainLastFolder = nextFolder;
@@ -732,6 +766,7 @@
     brainNotice = "";
     brainNoticeKind = "";
     if (act === "subtab") {
+      invalidateBrainReads();
       brainSubTab = String(el.dataset.val || "pages");
       brainEditing = false;
       if (brainSubTab === "timeline") postBrainUI("timeline");
@@ -741,6 +776,7 @@
       return;
     }
     if (act === "scope") {
+      invalidateBrainReads();
       brainScope = String(el.dataset.val || "all");
       brainActivePage = null;
       brainEditing = false;
@@ -769,23 +805,27 @@
       return;
     }
     if (act === "back") {
+      invalidateBrainReads();
       brainActivePage = null;
       brainEditing = false;
       drawBrainUI();
       return;
     }
     if (act === "new") {
+      invalidateBrainReads();
       brainActivePage = { id: "", revision: "", title: "", category: "Knowledge", scope: brainOverview?.hasProject ? "project" : "global", summary: "", body: "" };
       brainEditing = true;
       drawBrainUI();
       return;
     }
     if (act === "edit") {
+      invalidateBrainReads();
       brainEditing = true;
       drawBrainUI();
       return;
     }
     if (act === "cancelEdit") {
+      invalidateBrainReads();
       if (!brainActivePage?.id) brainActivePage = null;
       brainEditing = false;
       drawBrainUI();
@@ -878,6 +918,8 @@
       // unless the Memory pane container was rebuilt empty by a Settings redraw.
       if (brainEditing && $("memory-page")?.firstChild) return;
     } else if (msg.action === "read") {
+      // Never let a late read response overwrite an active + New or inline edit draft.
+      if (brainEditing) return;
       brainActivePage = msg.page;
       brainEditing = false;
     } else if (msg.action === "save") {
@@ -915,6 +957,10 @@
     const ov = brainOverview;
     const pill = $("brain-alloy-pill");
     if (pill) pill.innerHTML = ov?.alloyDetected ? `<span class="brain-pill ok">Alloy Brain</span>` : "";
+    if (!isMemoryEnabled()) {
+      root.innerHTML = `<div class="hint">Turn on Automatic memory above to browse or use your Brain.</div>`;
+      return;
+    }
     if (!ov) {
       const targetFolder = state.settings.brainFolder || state.settings.brainFolderDefault || "";
       root.innerHTML = brainLoadError
@@ -4209,7 +4255,10 @@
         if (key.trim()) { pendingKey = null; vscode.postMessage({ type: "settingsScreen", action: "key", key }); }
       } else if (d.sact === "clearKey") { pendingKey = null; vscode.postMessage({ type: "settingsScreen", action: "key", key: "" }); }
       else if (d.sact === "createSkill") createSkill();
-      else vscode.postMessage({ type: "settingsScreen", action: d.sact, index: d.index !== undefined ? Number(d.index) : undefined, name: d.name });
+      else {
+        if (d.sact === "pickBrainFolder" || d.sact === "resetBrainFolder") invalidateBrainReads();
+        vscode.postMessage({ type: "settingsScreen", action: d.sact, index: d.index !== undefined ? Number(d.index) : undefined, name: d.name });
+      }
     } else if (d.sfield) vscode.postMessage({ type: "settingsScreen", action: "set", field: d.sfield, value: d.value });
     else if (d.setup) {
       closeMenus();

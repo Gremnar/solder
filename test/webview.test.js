@@ -1586,4 +1586,25 @@ test("Brain inline editor survives Settings redraw and failed background overvie
   msgHandler({ data: { type: "brainUI", action: "overview", ok: true, enabled: true, consented: true, readOnly: false, folder: uncPath, isDefaultFolder: false, hasProject: false, pages: [{ id: "p1", title: "Shared Page", scope: "global", category: "K", updated_at: "2026-01-01" }], pendingCount: 0, legacy: { show: false } } });
   assert.match(d.getElementById("memory-page").innerHTML, /Using Brain folder \\\\files\.invalid\\share\\brain \(1 page\)/);
   assert.match(d.getElementById("memory-page").innerHTML, /not moved or deleted/i);
+
+  // 6. P1 #5: Delayed read response arriving after clicking + New and typing a draft must NOT clobber the draft!
+  const readBtn = { dataset: { brain: "read", id: "p1" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? readBtn : null };
+  for (const fn of trClicks) fn({ target: readBtn });
+  const readMsg = postedMsgs.filter((m) => m.type === "brainUI" && m.action === "read").at(-1);
+  assert.ok(readMsg?.reqId, "read posted with reqId");
+  for (const fn of trClicks) fn({ target: newBtn });
+  d.getElementById("brain-ed-title").value = "My Fresh Draft";
+  d.getElementById("brain-ed-body").value = "Do not overwrite me.";
+  msgHandler({ data: { type: "brainUI", reqId: readMsg.reqId, action: "read", ok: true, page: { id: "p1", revision: "00000001-a", title: "Shared Page", scope: "global", category: "K", body: "Old body" } } });
+  assert.match(d.getElementById("memory-page").innerHTML, /id="brain-ed-title"/, "editor stayed open after late read response");
+  assert.equal(d.getElementById("brain-ed-title").value, "My Fresh Draft", "draft title preserved");
+
+  // 7. P1 #3: When Automatic memory is Off, opening Memory posts 0 overview scans and keeps folder controls rendered & clickable.
+  const beforeOff = postedMsgs.filter((m) => m.type === "brainUI" && m.action === "overview").length;
+  const offHdr = { mode: "off", label: "Off", pendingCount: 0, context: `${uncPath}|c2|`, revision: 3 };
+  msgHandler({ data: baseState({ brain: offHdr, settings: memSettings({ automaticMemory: "off", brainFolder: uncPath, brainFolderDefault: "C:\\default\\brain" }) }) });
+  assert.equal(postedMsgs.filter((m) => m.type === "brainUI" && m.action === "overview").length, beforeOff, "Off Memory posts 0 overview scans");
+  assert.match(d.getElementById("transcript").innerHTML, /data-sact="pickBrainFolder"/, "Choose folder stays rendered while Off");
+  assert.match(d.getElementById("transcript").innerHTML, /data-sact="resetBrainFolder"/, "Reset to default stays rendered while Off");
+  assert.match(d.getElementById("memory-page").innerHTML, /Turn on Automatic memory above/i);
 });

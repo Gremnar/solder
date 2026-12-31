@@ -42,6 +42,39 @@ function validateBrainFolderOverlap(candidate, storageDir) {
   }
 }
 
+/** Best-effort async realpath resolution (walks up past ENOENT; falls back to path.resolve on SMB/permission errors).
+ * @param {string} target */
+async function resolveBestEffortAsync(target) {
+  const full = path.resolve(String(target || "").trim());
+  /** @type {string[]} */
+  const tail = [];
+  let cur = full;
+  for (;;) {
+    try {
+      const real = await fs.promises.realpath(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (/** @type {any} */ (err)?.code !== "ENOENT") return full;
+      const parent = path.dirname(cur);
+      if (parent === cur) return full;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** Async overlap validation catching local NTFS junctions / symlinks pointing to or inside `<globalStorage>`,
+ * while never blocking mapped drives or UNC shares whose `realpath` is unavailable.
+ * @param {string} candidate @param {string} storageDir */
+async function validateBrainFolderOverlapAsync(candidate, storageDir) {
+  validateBrainFolderOverlap(candidate, storageDir);
+  const [realCandidate, realStorage] = await Promise.all([
+    resolveBestEffortAsync(candidate),
+    resolveBestEffortAsync(storageDir),
+  ]);
+  validateBrainFolderOverlap(realCandidate, realStorage);
+}
+
 /** @param {string} model @returns {boolean} */
 function defaultEmbeddingAllowed(model) {
   try {
@@ -1168,9 +1201,35 @@ class BrainService {
       this.panel.view?.webview.postMessage({ type: "brainUI", reqId, action, ...payload });
     };
     try {
-      const b = this.brain();
       const ctx = this.projectContext(this.panel.chat);
       const s = this.panel.settings?.() || {};
+
+      // When Automatic memory is Off, NEVER touch <brainFolder> or open brain-cache.sqlite on overview/list/timeline.
+      if (!this.enabled && (action === "overview" || action === "list")) {
+        post({
+          ok: true,
+          folder: this.brainFolder,
+          isDefaultFolder: !String(s.brainFolder || "").trim(),
+          alloyDetected: false,
+          enabled: false,
+          readOnly: this.readOnly,
+          consented: this.hasEndpointConsent(),
+          origin: originOf(this.endpoint),
+          pendingCount: 0,
+          issuesCount: 0,
+          legacy: this.legacyStatus(),
+          projectTitle: ctx.projectTitle,
+          hasProject: !!ctx.projectId,
+          pages: [],
+        });
+        return;
+      }
+      if (!this.enabled && action === "timeline") {
+        post({ ok: true, timeline: [], total: 0, start: 0, nextStart: null, issues: [] });
+        return;
+      }
+
+      const b = this.brain();
 
       if (action === "overview" || action === "list") {
         const startFolder = this.brainFolder;
@@ -1464,4 +1523,5 @@ module.exports = {
   loadLocalState,
   saveLocalState,
   validateBrainFolderOverlap,
+  validateBrainFolderOverlapAsync,
 };

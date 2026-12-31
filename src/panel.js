@@ -31,7 +31,7 @@ const { testPlan, trustedRuntime, executeTests, TestPermissions } = require("./t
 const commandRunner = require("./command-runner.js");
 const { TESTS, RUN, systemPrompt, toolDefinitions, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, TEXTS } = require("./prompt.js");
 const { ChatStore, adoptChats } = require("./store.js");
-const { BrainService, validateBrainFolderOverlap } = require("./brain-service.js");
+const { BrainService, validateBrainFolderOverlapAsync } = require("./brain-service.js");
 const { BrainWiki } = require("./brain-wiki.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
@@ -589,7 +589,7 @@ class SolderPanel {
       onBrainEnabled: async () => { await this.brainService.ensureEndpointConsent(true); this.memoryChanged(); },
       confirmBrainEmbed: () => this.brainService.confirmEmbedConsent(),
       validateBrainFolder: async (/** @type {string} */ folder) => {
-        validateBrainFolderOverlap(folder, this.context.globalStorageUri.fsPath);
+        await validateBrainFolderOverlapAsync(folder, this.context.globalStorageUri.fsPath);
         await new BrainWiki(folder, { writable: false }).validateFolderAsync();
       },
       cacheDiscount: () => this.cacheDiscount?.state ?? null,

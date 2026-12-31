@@ -46,6 +46,8 @@ class SettingsScreen {
     this._activeTab = "connection";
     this._tabSeq = 0;
     this._validationSeq = 0;
+    /** Monotonic token invalidating late async Brain folder picker/validation results after a newer Reset/save. */
+    this._brainFolderOp = 0;
     /** @type {AbortController | null} */
     this._checkController = null;
     /** Serializes field-save mutations so an immediate Done/close waits for pending validation. */
@@ -491,6 +493,7 @@ class SettingsScreen {
           }
           await save("brainEmbed", value === "on", field, value);
         } else if (field === "brainFolder") {
+          const op = ++this._brainFolderOp;
           const chosen = String(value || "").trim();
           if (chosen && !path.isAbsolute(chosen)) { fail(field, value, "Brain folder must be a full path."); return; }
           try {
@@ -499,10 +502,11 @@ class SettingsScreen {
               await this.hooks.validateBrainFolder?.(chosen);
             }
           } catch (err) {
+            if (op !== this._brainFolderOp) return;
             fail(field, value, messageOf(err));
             return;
           }
-          if (!current()) return;
+          if (!current() || op !== this._brainFolderOp) return;
           await save("brainFolder", chosen, field, value);
         } else if (field === "notifyWhenAway" && ["on", "off"].includes(value)) {
           await save("notifyWhenAway", value === "on", field, value);
@@ -679,6 +683,7 @@ class SettingsScreen {
         return;
       }
       case "pickBrainFolder": {
+        const op = ++this._brainFolderOp;
         const currentFolder = brainFolder() || path.join(this.context.globalStorageUri.fsPath, "brain");
         const picked = await vscode.window.showOpenDialog({
           canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
@@ -686,16 +691,21 @@ class SettingsScreen {
           ...(currentFolder ? { defaultUri: vscode.Uri.file(currentFolder) } : {}),
         });
         const chosen = picked?.[0]?.fsPath;
-        if (!chosen || !current()) return;
+        if (!chosen || !current() || op !== this._brainFolderOp) return;
         try {
           note("Checking Brain folder…");
           await this.hooks.validateBrainFolder?.(chosen);
-        } catch (err) { note(messageOf(err), "bad"); return; }
-        if (!current()) return;
+        } catch (err) {
+          if (op !== this._brainFolderOp) return;
+          note(messageOf(err), "bad");
+          return;
+        }
+        if (!current() || op !== this._brainFolderOp) return;
         await save("brainFolder", chosen, "brainFolder");
         return;
       }
       case "resetBrainFolder": {
+        ++this._brainFolderOp;
         await save("brainFolder", "", "brainFolder");
         return;
       }
