@@ -2834,7 +2834,7 @@ test("Late same-size same-mtime writer injected during post-apply admission walk
 
 test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, redirected flip, normalizeRealPath, DFS reparse points, and editors() skip", async (t) => {
   if (process.platform !== "win32") return;
-  const { sameEditorPath, collisionStamp, normalizeRealPath, realPath, WorkspaceTools } = require("../src/tools.js");
+  const { sameEditorPath, collisionStamp, sameTargetPath, normalizeRealPath, realPath, WorkspaceTools } = require("../src/tools.js");
   const { top, tools, done } = workspace("smb-usability-0132");
   t.after(() => done());
 
@@ -2972,13 +2972,24 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
   const api = vscodeStub.workspace, origConfig = api.getConfiguration;
   api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
   try {
+    // Classify paths relative to `top` so a mocked mapped-drive EINVAL fails the full ancestor chain
+    // up to the drive root (matching a real mapped drive) instead of escaping to host os.tmpdir(),
+    // which on Windows CI uses an 8.3 short name (e.g. C:\Users\RUNNER~1\AppData\Local\Temp).
+    const topResolved = path.resolve(top);
+    const topKey = topResolved.toLowerCase().replace(/\\+$/, "");
+    const classifyTop = (/** @type {any} */ p) => {
+      const k = path.resolve(String(p)).toLowerCase();
+      if (k === topKey || k.startsWith(topKey + "\\")) return "inside";
+      if (topKey.startsWith(k.endsWith("\\") ? k : k + "\\")) return "ancestor";
+      return "";
+    };
     for (const idMode of ["stable", "zeroIno"]) {
       t.mock.restoreAll();
       let flipToLexical = false;
       let dirTick = 1000n;
       const patchStat = (/** @type {any} */ origFn) => (/** @type {any} */ p, /** @type {any} */ opts) => {
         const st = origFn(p, opts);
-        if (st && typeof st.ino === "bigint" && st.isDirectory() && path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
+        if (st && typeof st.ino === "bigint" && st.isDirectory() && classifyTop(p) === "inside") {
           if (idMode === "zeroIno") { st.ino = 0n; st.birthtimeNs += BigInt(Number(++dirTick) * 1000); }
         }
         return st;
@@ -2988,10 +2999,12 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
         t.mock.method(fs, "lstatSync", patchStat(origLstat));
       }
       t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
-        if (path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
+        const kind = classifyTop(p);
+        if (kind === "inside") {
           if (flipToLexical) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
-          return "\\\\srv\\shareA\\work" + path.resolve(String(p)).slice(top.length);
+          return "\\\\srv\\shareA\\work" + path.resolve(String(p)).slice(topResolved.length);
         }
+        if (kind === "ancestor" && flipToLexical) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
         return origRealNative(p);
       });
       const beforeText = `Write-Output '${idMode}-before'\r\n`;
@@ -3021,10 +3034,12 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
     const repFile = path.join(repWork, "sample.ps1");
     let repFlip = false;
     t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
-      if (path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
+      const kind = classifyTop(p);
+      if (kind === "inside") {
         if (repFlip) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
-        return "\\\\srv\\shareA\\work" + path.resolve(String(p)).slice(top.length);
+        return "\\\\srv\\shareA\\work" + path.resolve(String(p)).slice(topResolved.length);
       }
+      if (kind === "ancestor" && repFlip) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
       return origRealNative(p);
     });
     const repTools = tools.forChat({});
@@ -3039,6 +3054,7 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
     fs.mkdirSync(repWork, { recursive: true });
     fs.writeFileSync(repFile, "Write-Output 'v1'\r\n");
     repFlip = true;
+    assert.equal(sameTargetPath(realPath(repFile), createdRes.change.targets[0], repFile), true, "UNC -> EINVAL fallback matches target path so rejection comes from directoryAnchor");
     assert.equal(repTools.redirected(createdRes.change), true, "same-volume directory replacement under UNC -> EINVAL must be detected as redirected");
     assert.equal(repTools.undoStatus(createdRes.change), "changed", "undoStatus marks replaced directory as changed");
     await assert.rejects(() => repTools.undo(createdRes.change, { force: true }), /points somewhere else/);
